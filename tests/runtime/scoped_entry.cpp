@@ -194,6 +194,51 @@ struct Application {
         bind(std::string(stop->nid), stop->pc, SymbolKind::function);
     }
 };
+
+auto registers(const cpu::Registers& r) {
+    return std::array{r.rip, r.rsp, r.fs, r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp};
+}
+
+auto run_entry(cpu::Engine& engine, const Application& app, const runtime::PreparedStartup& startup) {
+    auto& mem = engine.memory();
+    auto read = [&](uint64_t address) {
+        std::array<uint8_t, 8> bytes;
+        engine.read(address, bytes);
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    const auto& r = startup.entry;
+    const auto& init = app.plan.bindings[1];
+    const auto& deferred = app.plan.bindings[3];
+    const auto lazy = read(deferred.target);
+    check(startup.targets.at(init.value) == &init && init.symbol.starts_with("bzQExy189ZI#") &&
+          startup.targets.at(lazy) == &deferred && deferred.deferred, "wrong PLT identities");
+    const std::array<runtime::Trap, 2> allowed{{{init.value, init.value + 1}, {lazy, lazy + 1}}};
+    const auto thread = engine.create(r);
+    runtime::Session session(engine, std::array{thread}, 8, 32,
+                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    const auto before = session.dispatch(allowed);
+    const auto& frame = before.exit.state;
+    check(before.thread == thread && before.exit.reason == cpu::Reason::service &&
+          before.exit.trap_pc == init.value && frame.rip == init.value + 1 &&
+          frame.rsp == r.rsp - 48 && frame.fs == r.fs && frame.rdi == r.rdi && frame.rsi == r.rsi &&
+          services::init_env(mem, frame, init.target, r.rip + 25), "wrong init_env boundary");
+
+    // Simulate only the handler result. The engine must execute the actual
+    // RET, then the guest must forward the saved exit callback to the next PLT.
+    constexpr uint64_t result = 0x1234;
+    engine.set_rax(thread, result);
+    const auto resumed = session.dispatch({}, r.rip + 25);
+    check(resumed.thread == thread && resumed.exit.reason == cpu::Reason::stopped &&
+          resumed.exit.state.rip == r.rip + 25 && resumed.exit.state.rsp == frame.rsp + 8 &&
+          resumed.exit.state.rax == result && resumed.exit.state.fs == r.fs, "guest RET failed");
+    const auto stop = session.dispatch(allowed);
+    check(stop.thread == thread && stop.exit.reason == cpu::Reason::service &&
+          stop.exit.trap_pc == lazy && stop.exit.state.rip == lazy + 1 &&
+          stop.exit.state.rsp == frame.rsp && read(stop.exit.state.rsp) == r.rip + 33 &&
+          stop.exit.state.rax == result && stop.exit.state.rdi == r.rsi && stop.exit.state.fs == r.fs,
+          "wrong deferred import boundary");
+    return std::array{registers(frame), registers(resumed.exit.state), registers(stop.exit.state)};
+}
 }
 
 int main() try {
@@ -294,36 +339,44 @@ int main() try {
     invalid([](auto& b) { b.deferred = true; });
     invalid([](auto& b) { ++b.value; });
 
-    const auto& init = app.plan.bindings[1];
-    const auto& deferred = app.plan.bindings[3];
-    const auto lazy = read(deferred.target);
-    check(startup.targets.at(init.value) == &init && init.symbol.starts_with("bzQExy189ZI#") &&
-          startup.targets.at(lazy) == &deferred && deferred.deferred, "wrong PLT identities");
-    const std::array<runtime::Trap, 2> allowed{{{init.value, init.value + 1}, {lazy, lazy + 1}}};
-    const auto thread = engine->create(r);
-    runtime::Session session(*engine, std::array{thread}, 8, 32,
-                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
-    const auto before = session.dispatch(allowed);
-    const auto& frame = before.exit.state;
-    check(before.thread == thread && before.exit.reason == cpu::Reason::service &&
-          before.exit.trap_pc == init.value && frame.rip == init.value + 1 &&
-          frame.rsp == r.rsp - 48 && frame.fs == r.fs && frame.rdi == r.rdi && frame.rsi == r.rsi &&
-          services::init_env(mem, frame, init.target, r.rip + 25), "wrong init_env boundary");
+    const auto fresh_objects = backing();
+    const Application fresh_app(fresh_objects);
+    auto fresh = cpu::unicorn();
+    const auto restart = prepare_scoped_entry(*fresh, fresh_app.plan, fresh_app.elf.bytes, fresh_objects);
+    check(!fresh->began_execution() && !engine->began_execution() &&
+          registers(restart.entry) == registers(r) && restart.argument_record == startup.argument_record,
+          "restart changed entry state");
 
-    // Simulate only the handler result. The engine must execute the actual
-    // RET, then the guest must forward the saved exit callback to the next PLT.
-    constexpr uint64_t result = 0x1234;
-    engine->set_rax(thread, result);
-    const auto resumed = session.dispatch({}, r.rip + 25);
-    check(resumed.thread == thread && resumed.exit.reason == cpu::Reason::stopped &&
-          resumed.exit.state.rip == r.rip + 25 && resumed.exit.state.rsp == frame.rsp + 8 &&
-          resumed.exit.state.rax == result && resumed.exit.state.fs == r.fs, "guest RET failed");
-    const auto stop = session.dispatch(allowed);
-    check(stop.thread == thread && stop.exit.reason == cpu::Reason::service &&
-          stop.exit.trap_pc == lazy && stop.exit.state.rip == lazy + 1 &&
-          stop.exit.state.rsp == frame.rsp && read(stop.exit.state.rsp) == r.rip + 33 &&
-          stop.exit.state.rax == result && stop.exit.state.rdi == r.rsi && stop.exit.state.fs == r.fs,
-          "wrong deferred import boundary");
+    // Compare only deterministic ranges. Each preparation generates its own stack guard.
+    auto compare = [&](uint64_t address, size_t size) {
+        std::vector<uint8_t> first(size), second(size);
+        engine->read(address, first);
+        fresh->read(address, second);
+        check(first == second, "restart changed guest bytes");
+    };
+    compare(bias + data, 0x1080);
+    compare(r.fs - 16, 24);
+    compare(r.rsp, top - r.rsp);
+    check(restart.targets.size() == startup.targets.size(), "restart changed trap count");
+    for (const auto& [pc, binding] : startup.targets) {
+        check(restart.targets.contains(pc), "restart lost trap");
+        const auto* other = restart.targets.at(pc);
+        check(other != binding && other->symbol == binding->symbol && other->target == binding->target &&
+              other->deferred == binding->deferred, "restart reused or changed binding");
+        compare(pc, 2);
+    }
+
+    // Dirty unused BSS, TLS padding and stack in just the original engine.
+    for (auto addr : {bias + data + 256, r.fs - 1, r.rsp - 128}) {
+        std::array<uint8_t, 1> marker{0xa5}, clean{};
+        check(mem.write(addr, marker) == cpu::CopyResult::ok && read(addr, uint8_t{}) == marker[0] &&
+              fresh->memory().read(addr, clean) == cpu::CopyResult::ok && !clean[0],
+              "restart shared writable memory");
+    }
+    const auto trace = run_entry(*engine, app, startup);
+    check(!fresh->began_execution() && fresh->memory().read(r.rsp - 48, byte) == cpu::CopyResult::ok &&
+          !byte[0], "first execution dirtied restart stack");
+    check(run_entry(*fresh, fresh_app, restart) == trace, "restart changed startup trace");
 } catch (const std::runtime_error& e) {
     std::cerr << e.what() << '\n';
     return std::string_view(e.what()) == "unicorn_host_cache_unavailable" ? 77 : 1;

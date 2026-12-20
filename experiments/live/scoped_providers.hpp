@@ -2,6 +2,10 @@
 
 #include "scoped_fallback.hpp"
 #include "offline_dependencies.hpp"
+#include "services/scoped_app_content.hpp"
+#include "services/scoped_playgo.hpp"
+#include "services/scoped_ampr.hpp"
+#include "services/scoped_dialogs.hpp"
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
 #include "services/scoped_vm.hpp"
@@ -28,10 +32,15 @@ struct ScopedCall {
     bool terminal;
 };
 
+// ps5rs 6122a08e libScePosix.txt. AnyPS5 7251c7a8 Pthread/Posix/Thread.cpp.
+inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
+    "Jmi+9w9u0E4", "OxhIB8LB-PQ", "h9CcP3J0oVM", "FJrT5LuUBAU"
+};
+
 inline constexpr auto scoped_calls = [] {
     using namespace services;
     std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
-                           native_web_nids.size()> calls{};
+                           native_web_nids.size() + scoped_app_content_nids.size() + scoped_playgo_nids.size() + scoped_msg_nids.size() + scoped_ampr_nids.size() + 1> calls{};
     size_t i = 0;
     auto add = [&](std::string_view dep, std::string_view nid, bool terminal) {
         calls[i] = {dep, nid, scoped_services + 2 * i, terminal};
@@ -40,6 +49,11 @@ inline constexpr auto scoped_calls = [] {
     for (auto nid : native_libc_nids) add("libc.prx", nid, false);
     for (auto trap : native_libc_terminals) add("libc.prx", trap.nid, true);
     for (auto nid : native_web_nids) add("libSceNpCppWebApi.prx", nid, false);
+    for (auto nid : scoped_app_content_nids) add("libSceAppContent.prx", nid, false);
+    for (auto nid : scoped_playgo_nids) add("libScePlayGo.prx", nid, false);
+    for (auto nid : scoped_msg_nids) add("libSceMsgDialog.native.prx", nid, false);
+    add("libSceCommonDialog.prx", common_used_nid, false);
+    for (auto nid : scoped_ampr_nids) add("libSceAmpr.prx", nid, false);
     return calls;
 }();
 
@@ -49,6 +63,14 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     options.scoped_native = true;
     add_offline_dependencies(options);
     auto& catalog = options.native_dependencies;
+    catalog.push_back({"libSceAmpr.prx", "libSceAmpr", "libSceAmpr",
+                       0x101, 1, 0x209, NativeStartup::stateless, {}});
+    catalog.push_back({"libSceMsgDialog.native.prx", "libSceMsgDialog", "libSceMsgDialog.native",
+                       0x101, 1, 0x209, NativeStartup::stateless, {}});
+    catalog.push_back({"libScePlayGo.prx", "libScePlayGo", "libScePlayGo",
+                       0x100, 1, 0x209, NativeStartup::stateless, {}});
+    catalog.push_back({"libSceAppContent.prx", "libSceAppContentUtil", "libSceAppContent",
+                       0x101, 1, 0x209, NativeStartup::stateless, {}});
     catalog.push_back({"libSceNpCppWebApi.prx", "libSceNpCppWebApi", "libSceNpCppWebApi",
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
     catalog.push_back({"libkernel.prx", "libkernel", "libScePosix",
@@ -80,7 +102,14 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
         }
-        if (dep.library == "libScePosix") install_group(services::scoped_posix_nids, 0x200);
+        if (dep.library == "libScePosix") {
+            install_group(services::scoped_posix_nids, 0x200);
+            install_group(services::scoped_posix_attr_nids, 0x240);
+            install_group(services::scoped_posix_key_nids, 0x280);
+            install_group(scoped_worker_nids, 0x2a0);
+            install_group(services::scoped_posix_sched_nids, 0x2b0);
+            install_group(services::scoped_scheduler_nids, 0x2c0);
+        }
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);
             install_group(services::scoped_direct_nids, 0x400);
@@ -140,7 +169,10 @@ inline bool scoped_value(const loader::Binding& b, const services::NativeObjects
 
 inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
                                 const loader::Binding& b, uint64_t pc, const cpu::Registers& regs,
-                                services::FallbackFiles* files = nullptr) {
+                                services::FallbackFiles* files = nullptr,
+                                services::ScopedAppContent* app = nullptr,
+                                services::ScopedPlayGo* playgo = nullptr,
+                                services::ScopedDialogs* dialogs = nullptr) {
     using namespace loader;
     constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
     if (b.decision != BindingDecision::bound || b.deferred || !b.selected ||
@@ -157,7 +189,7 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
         if (pc != call.pc || !b.symbol.starts_with(call.nid)) continue;
         const auto& id = b.selected->identity;
         if (id.identifier != b.symbol || id.module != call.dependency || id.abi != 0x209 ||
-            id.version != "257/1" || id.kind != SymbolKind::function ||
+            id.version != (call.dependency == "libScePlayGo.prx" ? "256/1" : "257/1") || id.kind != SymbolKind::function ||
             b.required.module != id.module || b.required.identifier != id.identifier ||
             b.required.abi != id.abi || b.required.version != id.version || b.required.kind != id.kind)
             break;
@@ -168,6 +200,20 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
                 files->owns_stream(call.nid == services::fread_nid ? regs.rcx : regs.rdi))
                 return files->dispatch(call.nid, engine.memory(), regs);
             return libc.dispatch(call.nid, engine.memory(), regs);
+        }
+        if (call.dependency == "libSceAmpr.prx")
+            return services::scoped_ampr(call.nid, engine.memory(), regs);
+        if (call.dependency == "libSceMsgDialog.native.prx" || call.dependency == "libSceCommonDialog.prx") {
+            if (!dialogs) throw std::runtime_error("missing_dialogs");
+            return dialogs->dispatch(call.nid, engine.memory(), regs.rdi);
+        }
+        if (call.dependency == "libScePlayGo.prx") {
+            if (!playgo) throw std::runtime_error("missing_playgo");
+            return playgo->dispatch(call.nid, engine.memory(), regs);
+        }
+        if (call.dependency == "libSceAppContent.prx") {
+            if (!app) throw std::runtime_error("missing_app_content");
+            return app->dispatch(call.nid, engine.memory(), regs);
         }
         for (size_t i = 0; i < services::native_web_nids.size(); ++i)
             if (call.nid == services::native_web_nids[i])

@@ -37,8 +37,8 @@ static_assert(std::atomic_bool::is_always_lock_free);
 std::atomic_bool interrupted{};
 void interrupt(int) { interrupted = 1; }
 
-// Keep qualification outside the guest deadline. Use this build's tests,
-// never a cached pass file. Leave stdout exclusively for the local report.
+// Keep qualification outside the guest deadline. Local Release launches may
+// reuse an exact verified qualification. Reserve stdout for the local report.
 bool qualify(bool pad) {
     if (std::string_view(LIVE_CONFIG) != "Release" ||
         (uc_version(nullptr, nullptr) >> 8) != 0x020104) return false;

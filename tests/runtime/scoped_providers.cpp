@@ -46,7 +46,7 @@ loader::Plan make_plan() {
         b.symbol_index = static_cast<uint32_t>(m.symbols.size());
         b.type = b.symbol_index % 2 ? 1 : 6;
         b.target = b.offset = slots + 8 * (b.symbol_index - 1);
-        b.required = {std::string(call.dependency), 0x209, "257/1", SymbolKind::function, b.symbol};
+        b.required = {std::string(call.dependency), 0x209, call.dependency == "libScePlayGo.prx" ? "256/1" : "257/1", SymbolKind::function, b.symbol};
         b.selected = Provider{b.required, ProviderSource::runtime, call.pc};
         b.decision = BindingDecision::bound;
         b.value = call.pc;
@@ -83,7 +83,8 @@ int main() try {
     excluded([](auto& d) { d.startup = NativeStartup::offline_lazy; });
     offer_missing_calls(options);
     offer_missing_calls(options);
-    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + 1 &&
+    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + services::scoped_position_nids.size() +
+              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() + 4 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -92,6 +93,12 @@ int main() try {
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
     stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
     const auto actual = scoped_profile(nullptr);
+    const auto content_dep = std::ranges::find(actual.native_dependencies,
+        "libSceAppContent.prx", &NativeDependency::dependency);
+    check(content_dep != actual.native_dependencies.end() &&
+          content_dep->module == "libSceAppContentUtil" && content_dep->library == "libSceAppContent" &&
+          content_dep->startup == NativeStartup::stateless && content_dep->exports.size() == 2,
+          "AppContent identity");
     for (const auto& d : actual.native_dependencies)
         for (const auto& e : d.exports)
             if (e.nid == services::strcmp_nid || e.nid == services::memcmp_nid ||
@@ -122,6 +129,17 @@ int main() try {
         }
     }
     check(primary_count == 8, "primary math coverage");
+    const auto& [area, receive, init_dialog, launch] = scoped_system_nids;
+    check(scoped_system(area, engine->memory(), {.rdi = slots+4096-132}) == 0 &&
+          load<float>(*engine, slots+4096-132) == 1.f && !load<uint32_t>(*engine, slots+4092), "safe area");
+    check(scoped_system(area, engine->memory(), {.rdi = slots+4096-131}) == 0x80a10003 &&
+          scoped_system(receive, engine->memory(), {}) == 0x80a10004, "offline event status");
+    check(scoped_system(init_dialog, engine->memory(), {.rax = 7, .rdi = slots+4032}) == 7 &&
+          load<uint64_t>(*engine, slots+4032) == 64 && load<int32_t>(*engine, slots+4044) == -1,
+          "dialog ABI");
+    stops("invalid_player_dialog_param", [&] { scoped_system(init_dialog, engine->memory(), {}); });
+    check(scoped_system(launch, engine->memory(), {}) == 0x80a10003 &&
+          scoped_system(launch, engine->memory(), {.rdi = slots+4032}) == 0, "offline dialog");
     services::Random random, independent;
     services::FallbackKernel kernel;
     const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
@@ -138,12 +156,63 @@ int main() try {
     check(fallback_dispatch(kernel, engine->memory(), seed.value, seed,
                             {.rax = 42, .rdi = 0x100000000ull}, nullptr, nullptr, 0, &random) == 42 &&
           random.next() == 0 && independent.next() == 0x1851f42d, "srand width and session isolation");
+    for (auto nid : {services::wcstod_nid, services::wcstof_nid}) {
+        auto b = seed;
+        const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offered != libc_dep->exports.end(), "wide float missing");
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offered->address;
+        constexpr auto input = slots + 3000;
+        engine->write(input, std::array<uint8_t, 10>{'2',0,'.',0,'5',0,'x',0,0,0});
+        engine->set_double_result(math_thread, 0);
+        check(fallback_dispatch(kernel, engine->memory(), b.value, b,
+              {.rax = 19, .rdi = input, .rsi = input + 16}, nullptr, engine.get(), math_thread) == 19 &&
+              load<uint64_t>(*engine, input + 16) == input + 6, "wide float ABI");
+        check(nid == services::wcstod_nid ? engine->double_arg(math_thread) == 2.5 :
+              engine->scalar_args(math_thread)[0] == 2.5f, "wide float XMM0");
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        const auto nid = services::scoped_split_nids[i];
+        auto b = seed;
+        const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offered != libc_dep->exports.end(), "modf missing");
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offered->address;
+        constexpr auto integral = slots + 3040;
+        if (i) engine->set_scalar_result(math_thread, -5.25f);
+        else engine->set_double_result(math_thread, -5.25);
+        check(fallback_dispatch(kernel, engine->memory(), b.value, b,
+              {.rax = 19, .rdi = integral}, nullptr, engine.get(), math_thread) == 19, "modf ABI");
+        check(i ? engine->scalar_args(math_thread)[0] == -0.25f && load<float>(*engine, integral) == -5.f :
+                  engine->double_arg(math_thread) == -0.25 && load<double>(*engine, integral) == -5., "modf XMM0");
+    }
     map_locale_tables(*engine);
+    {
+        auto b = seed;
+        const auto offer = std::ranges::find(libc_dep->exports, scoped_setlocale_nid, &NativeExport::nid);
+        check(offer != libc_dep->exports.end(), "setlocale export");
+        b.symbol = "PtsB1Q9wsFA#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offer->address;
+        auto select = [&](uint64_t name) {
+            return fallback_dispatch(kernel, engine->memory(), b.value, b, {.rdi = 6, .rsi = name});
+        };
+        constexpr auto last = slots + page - 1;
+        engine->write(last - 2, std::array<uint8_t, 3>{'C', 'x', 0});
+        check(select(0) == c_locale && select(c_locale) == c_locale && select(last) == c_locale &&
+              !select(last - 2) && !select(UINT64_MAX) && load<uint16_t>(*engine, c_locale) == 'C',
+              "bounded C locale");
+        engine->write(last, std::array<uint8_t, 1>{'C'});
+        check(!select(last) && engine->memory().write(c_locale, std::array<uint8_t, 1>{0}) !=
+              cpu::CopyResult::ok, "locale read boundary and immutable result");
+    }
     for (size_t i = 0; i < locale_nids.size(); ++i) {
         auto b = seed;
         b.symbol = std::string(locale_nids[i]) + "#A#B";
         b.required.identifier = b.selected->identity.identifier = b.symbol;
-        b.value = b.selected->address = fallback_end - 2 * (locale_nids.size() - i);
+        b.value = b.selected->address = locale_first_trap + 2 * i;
         const auto addr = fallback_dispatch(kernel, engine->memory(), b.value, b, {});
         auto entry = [&](int c) { return load<uint16_t>(*engine, addr + 2 * c); };
         check(entry(-1) == (i ? 65535 : 0) && entry(255) == (i ? 255 : 0), "locale limits");
@@ -185,6 +254,26 @@ int main() try {
         }
     } tree;
     services::FallbackFiles files(tree);
+    services::ScopedEqueue queues;
+    services::ScopedApr apr(tree, files.metadata, &queues);
+    engine->map(scoped_errno_address, page, 6);
+    auto apr_call = [&](std::string_view nid, cpu::Registers regs) {
+        auto b = seed;
+        b.symbol = std::string(nid) + "#A#B";
+        b.required = {"libkernel.prx", 0x209, "257/1", SymbolKind::function, b.symbol};
+        const auto it = std::ranges::find(fallback_offers, nid, &FallbackOffer::nid);
+        check(it != fallback_offers.end(), "missing APR offer");
+        b.value = fallback_base + 2 * (it - fallback_offers.begin());
+        b.selected = Provider{b.required, ProviderSource::runtime, b.value};
+        return fallback_dispatch(kernel, engine->memory(), b.value, b, regs, &files, engine.get(),
+                                 0, nullptr, 0, nullptr, &apr, &queues);
+    };
+    const auto err = apr_call("9BcDykPmo1I", {});
+    check(err == scoped_errno_address && !load<uint32_t>(*engine, err), "initial errno");
+    check(apr_call("WvEu7yl3Ivg", {.rdi = 7, .rsi = output}) == UINT32_MAX &&
+          load<uint32_t>(*engine, err) == 45, "APR errno");
+    check(!apr_call("WT-5NKy42fw", {.rdi = slots, .rdx = output}) &&
+          load<uint32_t>(*engine, err) == 45, "success cleared errno");
     services::NativeLibc libc;
     libc.preopen(token, {1, 2, 3, 4});
     auto binding = [&](std::string_view nid) -> const loader::Binding& {
@@ -192,6 +281,106 @@ int main() try {
             if (b.symbol.starts_with(nid)) return *startup.targets.at(load<uint64_t>(*engine, b.target));
         throw std::runtime_error("missing scoped binding");
     };
+    auto constructor = binding("8aI7R7WaOlc");
+    auto construct = [&] {
+        return dispatch_scoped(*engine, libc, constructor, constructor.value, {.rdi = slots + 3000});
+    };
+    engine->write(slots + 3016, std::array<uint8_t,8>{1});
+    check(!construct() && !load<uint64_t>(*engine, slots + 3016), "AMPR constructor");
+    // Round-trip a native record through the two providers and real guest memory.
+    auto ampr_call = [&](std::string_view nid, cpu::Registers regs) {
+        const auto& b = binding(nid);
+        return dispatch_scoped(*engine, libc, b, b.value, regs);
+    };
+    constexpr uint64_t obj = slots + 3000, cmd = slots + 3056, path = slots + 3104;
+    constexpr uint64_t path_ptr = slots + 3120, dest = slots + 3136, ticket = slots + 3168;
+    engine->write(path, std::array<uint8_t,8>{'/', 'a', 'p', 'p', '0', '/', 'x', 0});
+    engine->write(path_ptr, std::bit_cast<std::array<uint8_t,8>>(path));
+    engine->write(dest, std::array<uint8_t,4>{1,2,3,4});
+    engine->write(ticket+16, std::array<uint8_t,8>{});
+    check(!apr_call("WT-5NKy42fw", {.rdi=path_ptr, .rsi=1, .rdx=ticket+4}), "resolve AMPR input");
+    check(!ampr_call("N-FSPA4S3nI", {.rdi=obj, .rsi=cmd, .rdx=24}) &&
+          !ampr_call("mQ16-QdKv7k", {.rsp=ticket+8, .rdi=obj, .rcx=load<uint32_t>(*engine,ticket+4),
+                                     .r8=dest, .r9=4}), "record AMPR read");
+    check(!apr_call("qvMUCyyaCSI", {.rdi=obj, .rdx=ticket}) &&
+          load<uint32_t>(*engine,ticket) == 1 && !apr_call("rqwFKI4PAiM", {.rdi=1}) &&
+          load<uint32_t>(*engine,dest) == 0x807, "APR read and EOF fill");
+    constexpr uint64_t eq = slots + 3200, event = slots + 3232, batch = slots + 3300;
+    check(!apr_call("D0OdFMjp46I", {.rdi=eq, .rsi=path}), "create completion queue");
+    const auto handle = load<uint64_t>(*engine,eq);
+    check(handle && !apr_call("bBfz7kMF2Ho", {.rdi=handle, .rsi=42, .rdx=99}), "register AMPR");
+    engine->write(dest, std::array<uint8_t,4>{9,9,9,9});
+    check(!ampr_call("N-FSPA4S3nI", {.rdi=obj, .rsi=batch, .rdx=60}) &&
+          !ampr_call("mQ16-QdKv7k", {.rsp=ticket+8, .rdi=obj, .rcx=load<uint32_t>(*engine,ticket+4),
+                                     .r8=dest, .r9=4}) &&
+          !ampr_call("o67gODLFpls", {.rdi=obj, .rsi=handle, .rdx=42, .rcx=77}), "record completion");
+    check(!apr_call("eE4Szl8sil8", {.rdi=obj}) &&
+          !apr_call("fzyMKs9kim0", {.rdi=handle, .rsi=event, .rdx=1, .rcx=eq+8}) &&
+          load<uint32_t>(*engine,eq+8)==1 && load<uint32_t>(*engine,dest)==0x807 &&
+          load<uint64_t>(*engine,event)==42 && load<uint64_t>(*engine,event+16)==77 &&
+          load<uint64_t>(*engine,event+24)==99, "read then deliver completion");
+    check(!apr_call("jpFjmgAC5AE", {.rdi=handle}), "close completion queue");
+    constructor.required.version = constructor.selected->identity.version = "256/1";
+    stops("invalid_scoped_call", construct);
+    check(apr_call("eE4Szl8sil8", {}) == UINT32_MAX &&
+          load<uint32_t>(*engine, err) == 22, "APR submission errno");
+    struct LocalTree : content::Tree {
+        std::vector<content::Entry> list(std::string_view) const override { return {}; }
+        std::optional<content::Entry> stat(std::string_view) const override { return {}; }
+        content::Bytes read(std::string_view, uint64_t, size_t) const override {
+            throw std::logic_error("unexpected PlayGo data");
+        }
+    } local;
+    services::ScopedPlayGo playgo(local);
+    check(!playgo.load(131), "PlayGo module load");
+    auto init_call = binding("ts6GlZOKRrE");
+    const auto initialize = [&] {
+        return dispatch_scoped(*engine, libc, init_call, init_call.value, {.rdi = slots+2304},
+                               &files, nullptr, &playgo);
+    };
+    check(!initialize(), "PlayGo initialize");
+    init_call.required.version = init_call.selected->identity.version = "257/1";
+    stops("invalid_scoped_call", initialize);
+    services::ScopedDialogs dialogs;
+    auto dialog = [&](std::string_view nid, uint64_t param = 0) {
+        const auto& b = binding(nid);
+        return dispatch_scoped(*engine, libc, b, b.value, {.rdi = param}, &files, nullptr, nullptr, &dialogs);
+    };
+    const auto [start_msg, status_msg, stop_msg, open_msg, result_msg] = services::scoped_msg_nids;
+    stops("message_dialog_not_loaded", [&] { dialog(start_msg); });
+    check(!dialogs.dispatch(services::common_dialog_initialize_nid, engine->memory(), 0) &&
+          dialogs.dispatch(services::common_dialog_initialize_nid, engine->memory(), 0) == 0x80b80002 &&
+          !dialog(services::common_used_nid), "offline common dialog");
+    check(!dialogs.load() && !dialog(status_msg) && !dialog(start_msg) && dialog(status_msg) == 1 &&
+          dialog(start_msg) == 0x80b80004 && !dialog(stop_msg) && dialog(stop_msg) == 0x80b80003,
+          "native message dialog lifecycle");
+    constexpr uint64_t args = slots+2500, msg = args+96, chars = msg+16, result = chars+32;
+    engine->write(args+56, std::array<uint8_t,4>{1});
+    engine->write(args+64, std::bit_cast<std::array<uint8_t,8>>(msg));
+    engine->write(msg+8, std::bit_cast<std::array<uint8_t,8>>(chars));
+    engine->write(chars, std::array<uint8_t,3>{'o','k',0});
+    check(!dialog(start_msg) && dialog(result_msg, result) == 0x80b80005, "premature result");
+    for (uint8_t button : {1,3,4}) {
+        engine->write(msg, std::array<uint8_t,4>{button});
+        stops("message_dialog_requires_choice", [&] { dialog(open_msg, args); });
+        check(dialog(status_msg) == 1, "choice consumed");
+    }
+    engine->write(msg, std::array<uint8_t,4>{});
+    stops("message_dialog_read_denied", [&] { dialog(open_msg, UINT64_MAX); });
+    check(!dialog(open_msg, args) && dialog(status_msg) == 3 &&
+          dialog(result_msg, UINT64_MAX) == 0x80b8000d && !dialog(result_msg, result) &&
+          load<uint32_t>(*engine, result+8) == 1 && !dialog(stop_msg) && !dialog(status_msg),
+          "single-button notice");
+    services::ScopedAppContent app;
+    auto content_call = [&](std::string_view nid, cpu::Registers regs) {
+        const auto& b = binding(nid);
+        return dispatch_scoped(*engine, libc, b, b.value, regs, &files, &app);
+    };
+    const auto [init, mount] = services::scoped_app_content_nids;
+    stops("app_content_module_not_loaded", [&] { content_call(init, {}); });
+    check(!app.load(180) && !content_call(init, {.rdi = slots+2048, .rsi = slots+2112}) &&
+          !content_call(mount, {.rdi = 1, .rsi = slots+2176}) && app.path() == "/temp0",
+          "scoped AppContent lifecycle");
     auto call = [&](std::string_view nid, cpu::Registers regs) {
         const auto& b = binding(nid);
         return dispatch_scoped(*engine, libc, b, b.value, regs, &files);

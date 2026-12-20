@@ -1,0 +1,161 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+#include <algorithm>
+#include <bit>
+#include <list>
+#include <map>
+#include <string_view>
+#include <vector>
+
+namespace ps5::services {
+// ps5rs libkernel.txt. Create/Delete, AddAmpr, AddUserEdge, TriggerUser,
+// GetEventId/Data and Wait.
+inline constexpr std::array<std::string_view, 8> scoped_equeue_nids{
+    "D0OdFMjp46I", "jpFjmgAC5AE", "bBfz7kMF2Ho", "WDszmSbWuDk",
+    "F6e0kwo4cnk", "mJ7aghmgvfc", "kwGyyjohI50", "fzyMKs9kim0"
+};
+
+// AnyPS5 7251c7a8 libkernel/Equeue/Equeue.cpp:314,528,732-848,869,943.
+// Serialized session. No host descriptors, wall-clock waits or implicit completions.
+class ScopedEqueue {
+    static constexpr uint32_t error = 0x80020000, bad = error + 9, fault = error + 14, invalid = error + 22;
+    static constexpr int16_t user = -11, ampr = -25;
+    struct Event {
+        uint64_t id;
+        int16_t filter;
+        uint16_t flags;
+        uint32_t fflags;
+        uint64_t data, udata;
+    };
+    static_assert(sizeof(Event) == 32 && std::endian::native == std::endian::little);
+    struct Registration {
+        uint64_t id;
+        int16_t filter;
+        uint64_t udata;
+        std::vector<uint64_t> pending;
+    };
+    using Queue = std::list<Registration>;
+    std::map<uint64_t, Queue> queues;
+    uint32_t next = 1;
+
+    static bool store(cpu::GuestMemory& m, uint64_t address, auto value) {
+        return address && address <= UINT64_MAX - (sizeof(value) - 1) &&
+               m.write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value)) == cpu::CopyResult::ok;
+    }
+
+    static auto find(Queue& q, uint64_t id, int16_t filter) {
+        return std::find_if(q.begin(), q.end(), [&](const auto& e) { return e.id == id && e.filter == filter; });
+    }
+
+    uint32_t wait(cpu::GuestMemory& m, const cpu::Registers& r) {
+        auto fail = [&](uint32_t status) {
+            if (r.rcx) store(m, r.rcx, uint32_t{0});
+            return status;
+        };
+        if (int32_t(r.rdx) < 1) return fail(invalid);
+        auto it = queues.find(r.rdi);
+        if (it == queues.end()) return fail(bad);
+        if (!r.rsi) return fail(fault);
+        if (!r.rcx) return invalid;
+        std::array<uint8_t, 4> timeout{};
+        if (r.r8 && (r.r8 > UINT64_MAX - 3 || m.read(r.r8, timeout) != cpu::CopyResult::ok))
+            return fail(fault);
+        const auto cap = std::min<uint32_t>(uint32_t(r.rdx), 1024);
+        auto& queue = it->second;
+        std::vector<Event> events;
+        events.reserve(cap);
+        Queue requeued;
+        // Like CollectTriggered, dequeue before guest copyout and move serviced
+        // registrations behind those that still await their first turn.
+        for (auto pos = queue.begin(); pos != queue.end() && events.size() < cap;) {
+            auto entry = pos++;
+            if (entry->pending.empty()) continue;
+            const auto n = std::min(entry->pending.size(), cap - events.size());
+            for (size_t i = 0; i < n; ++i)
+                events.push_back({entry->id, entry->filter, 0x21, 0, entry->pending[i], entry->udata});
+            entry->pending.erase(entry->pending.begin(), entry->pending.begin() + n);
+            requeued.splice(requeued.end(), queue, entry);
+        }
+        queue.splice(queue.end(), requeued);
+        if (events.empty()) {
+            if (!r.r8 || std::bit_cast<uint32_t>(timeout)) throw std::runtime_error("equeue_would_block");
+            return store(m, r.rcx, uint32_t{0}) ? error + 60 : fault;
+        }
+        const size_t bytes = events.size() * sizeof(Event);
+        if (r.rsi > UINT64_MAX - (bytes - 1) ||
+            m.write(r.rsi, {reinterpret_cast<const uint8_t*>(events.data()), bytes}) != cpu::CopyResult::ok)
+            return fail(fault);
+        return store(m, r.rcx, uint32_t(events.size())) ? 0 : fault;
+    }
+
+public:
+    uint32_t trigger_ampr(uint64_t handle, uint64_t ident, uint64_t data) {
+        auto it = queues.find(handle);
+        if (it == queues.end()) return bad;
+        auto& queue = it->second;
+        auto entry = find(queue, ident, ampr);
+        if (entry == queue.end()) return error + 2;
+        // One active event and up to 64 additional completions.
+        auto& pending = entry->pending;
+        if (pending.size() == 65) pending.erase(pending.begin() + 1);
+        pending.push_back(data);
+        return 0;
+    }
+
+    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r) {
+        const auto& [create, destroy, add_ampr, add_user, trigger, get_id, get_data, wait_id] = scoped_equeue_nids;
+        if (nid == create) {
+            if (!r.rdi || !r.rsi) return invalid;
+            for (unsigned i = 0; i < 32; ++i) {
+                uint8_t c{};
+                if (r.rsi > UINT64_MAX - i || m.read(r.rsi + i, {&c, 1}) != cpu::CopyResult::ok)
+                    return fault;
+                if (!c) break;
+                if (i == 31) return error + 63;
+            }
+            if (queues.size() >= 64 || next > INT32_MAX) return error + 24;
+            const uint64_t handle = (uint64_t(next) << 32) | next;
+            queues.try_emplace(handle);
+            if (!store(m, r.rdi, handle)) {
+                queues.erase(handle);
+                return fault;
+            }
+            ++next;
+            return 0;
+        }
+        if (nid == destroy) return queues.erase(r.rdi) ? 0 : bad;
+        if (nid == wait_id) return wait(m, r);
+        if (nid == get_id || nid == get_data) {
+            const uint64_t at = nid == get_id ? 0 : 16;
+            std::array<uint8_t, 8> bytes;
+            if (!r.rdi || r.rdi > UINT64_MAX - at - 7 ||
+                m.read(r.rdi + at, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("invalid_equeue_event");
+            return std::bit_cast<uint64_t>(bytes);
+        }
+        if (nid != add_ampr && nid != add_user && nid != trigger)
+            throw std::runtime_error("unsupported_equeue_call");
+        auto it = queues.find(r.rdi);
+        if (it == queues.end()) return bad;
+        auto& queue = it->second;
+        const auto id = uint64_t(int32_t(r.rsi));
+        const auto filter = nid == add_ampr ? ampr : user;
+        auto entry = find(queue, id, filter);
+        if (nid == trigger) {
+            if (entry == queue.end()) return error + 2;
+            if (entry->pending.empty()) queue.splice(queue.end(), queue, entry);
+            entry->pending.assign(1, r.rdx);
+            entry->udata = r.rdx;
+        } else {
+            const auto udata = filter == ampr ? r.rdx : 0;
+            if (entry != queue.end()) entry->udata = udata;
+            else {
+                if (queue.size() >= 1024) return error + 12;
+                queue.push_back({id, filter, udata, {}});
+            }
+        }
+        return 0;
+    }
+};
+}

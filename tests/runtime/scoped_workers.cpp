@@ -1,0 +1,181 @@
+#include "scoped_schedule.hpp"
+
+#include <chrono>
+#include <iostream>
+
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+void check(bool ok, const char* why) {
+    if (!ok) throw std::runtime_error(why);
+}
+}
+
+int main() try {
+    constexpr uint64_t text = 0x400000, data = text + page, slot = data + 64;
+    using Word = std::array<uint8_t, 8>;
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    auto read = [&](uint64_t address) {
+        Word bytes{};
+        check(memory.read(address, bytes) == cpu::CopyResult::ok, "read failed");
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    // Copy the private tdata value to *arg, store arg in that thread's
+    // tbss, and return arg. The actual RET must consume the stack link.
+    constexpr auto code = std::to_array<uint8_t>({
+        0x64,0x48,0x8b,0x04,0x25,0xf0,0xff,0xff,0xff, // mov fs:[-16], rax
+        0x48,0x89,0x07,                               // mov rax, [rdi]
+        0x64,0x48,0x89,0x3c,0x25,0xf8,0xff,0xff,0xff, // mov rdi, fs:[-8]
+        0x48,0x89,0xf8,0xc3                           // mov rdi, rax; ret
+    });
+    loader::Mapping image{};
+    image.bias = text;
+    image.module.segments = {{0, 0, code.size(), page, 5}, {page, page, page, page, 6}};
+    image.module.tls = loader::Segment{page, page, 8, 16, 4, 16};
+    engine->map(text, page, 5);
+    engine->write(text, code);
+    engine->map(data, page, 6);
+    engine->map(callbacks, page, 5);
+    constexpr uint64_t seed = 0x123456789abcdeffull;
+    engine->write(data, std::bit_cast<Word>(seed));
+    ScopedWorkers workers(*engine, image);
+    engine->write(data, Word{}); // worker tdata must come from the frozen template
+    services::ScopedThreadAttrs attrs;
+    ScopedWorkers::Worker first{}, second{};
+    cpu::Registers r{.rdi = data + 8, .rsi = slot, .rdx = text, .rcx = data + 24, .r8 = data + 128};
+    const auto& ids = services::scoped_posix_attr_nids;
+    check(!attrs.dispatch(ids[0], memory, {.rdi = slot}) &&
+          !attrs.dispatch(ids[2], memory, {.rdi = slot, .rsi = 16385}), "attribute setup");
+    auto reject = [&](cpu::Registers bad, uint32_t error) {
+        check(workers.create(attrs, bad, true, first) == error && !first.fs && !read(r.rdi),
+              "invalid worker published");
+    };
+    auto bad = r;
+    bad.rdx = text + code.size();
+    reject(bad, 22);
+    bad.rdx = data;
+    reject(bad, 22);
+    bad = r;
+    bad.rdi = text;
+    reject(bad, 14);
+    bad = r;
+    bad.rsi = data + 128;
+    engine->write(bad.rsi, std::bit_cast<Word>(uint64_t{999}));
+    reject(bad, 22);
+    std::array<uint8_t, 32> name;
+    name.fill('x');
+    engine->write(r.r8, name);
+    engine->write(r.rdi, std::bit_cast<Word>(seed));
+    reject(r, 63);
+    name.back() = 0;
+    engine->write(r.r8, name);
+    check(!workers.create(attrs, r, true, first) && read(r.rdi) == first.fs &&
+          first.top - first.bottom == 32768 && !first.detached, "first worker");
+    Word probe{};
+    check(memory.write(first.bottom - 8, probe) != cpu::CopyResult::ok &&
+          memory.write(first.bottom, probe) == cpu::CopyResult::ok, "stack guard");
+    auto run = [&](const auto& worker, uint64_t arg) {
+        check(read(worker.fs) == worker.fs && read(worker.fs - 16) == seed &&
+              !read(worker.fs - 8) && read(worker.top - 8) == ScopedWorkers::return_trap,
+              "bad worker startup");
+        const auto exit = engine->run(worker.thread, 64,
+            std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        check(exit.reason == cpu::Reason::service && exit.trap_pc == ScopedWorkers::return_trap &&
+              exit.state.rip == ScopedWorkers::return_trap + 1 && exit.state.rsp == worker.top &&
+              exit.state.fs == worker.fs && exit.state.rax == arg && read(arg) == seed &&
+              read(worker.fs - 8) == arg, "worker failed to return");
+    };
+    run(first, r.rcx);
+    check(!attrs.dispatch(ids[10], memory, {.rdi = slot, .rsi = 1}), "set detached");
+    const auto old_arg = r.rcx;
+    r.rdi += 8;
+    r.rcx += 8;
+    r.r8 = UINT64_MAX; // unnamed POSIX create must ignore r8
+    check(!attrs.dispatch(ids[4], memory, {.rdi = slot, .rsi = 0}) &&
+          !attrs.dispatch(ids[6], memory, {.rdi = slot, .rsi = 3}), "explicit scheduling");
+    check(!workers.create(attrs, r, false, second) && second.policy == 3 && second.priority == 700 &&
+          second.detached && second.fs != first.fs &&
+          second.thread != first.thread && second.bottom > first.top && read(r.rdi) == second.fs,
+          "worker identities");
+    run(second, r.rcx);
+    check(read(first.fs - 8) == old_arg && read(data) == 0, "shared TLS");
+    // Park a live parent on a join. The following INT3 is observable only
+    // once its saved event completes, even though the child ran in between.
+    constexpr auto parent_pc = text + 128, parent_fs = data + 256;
+    engine->write(parent_pc, std::array<uint8_t, 2>{0xcc, 0xcc});
+    auto parent = engine->create({.rip = parent_pc, .rsp = data + 512, .fs = parent_fs});
+    services::FallbackKernel kernel(nullptr, parent_fs);
+    ScopedCallbacks bridge;
+    runtime::Session session(*engine, std::array{parent}, 64, 16,
+                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    ScopedSchedule schedule(session, kernel, {parent, parent_fs, data, data + page}, bridge, data + 320);
+    const std::array traps{runtime::Trap{parent_pc, parent_pc + 1},
+                           runtime::Trap{parent_pc + 1, parent_pc + 2},
+                           runtime::Trap{ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1}};
+    const auto pending = schedule.next(traps);
+    check(pending.thread == parent && pending.exit.trap_pc == parent_pc, "parent did not enter");
+    schedule.select(pending);
+    ScopedWorkers::Worker third{};
+    r.rsi = 0;
+    r.rcx = data + 384;
+    check(!workers.create(attrs, r, false, third), "scheduled worker");
+    schedule.start(third, bridge, data + 320);
+    auto expect = [](auto call, std::string_view reason) {
+        try { call(); } catch (const std::runtime_error& e) {
+            if (e.what() == reason) return;
+            throw;
+        }
+        throw std::runtime_error("expected failure");
+    };
+    constexpr auto result = data + 400;
+    auto join = [&] { return schedule.join(memory, parent_fs, third.fs, result); };
+    check(schedule.join(memory, parent_fs, 0, result) == 22 &&
+          schedule.join(memory, parent_fs, parent_fs, result) == 11 &&
+          schedule.join(memory, parent_fs, UINT64_MAX, result) == 3, "join identity");
+    expect(join, "scoped_join_wait");
+    schedule.park(pending, 42);
+    ScopedWorkers::Worker fourth{};
+    const auto child_arg = r.rcx;
+    r.rcx = data + 392;
+    check(!workers.create(attrs, r, false, fourth), "competing worker");
+    schedule.start(fourth, bridge, data + 320);
+    check(schedule.join(memory, fourth.fs, third.fs, result) == 45, "competing join accepted");
+    const auto child = schedule.next(traps);
+    check(child.thread == third.thread && child.exit.trap_pc == ScopedWorkers::return_trap &&
+          schedule.select(child).error_slot == data + 324 && !read(result) && read(child_arg) == seed,
+          "parked parent advanced");
+    schedule.finish(child.thread, child.exit.state.rax);
+    check(schedule.join(memory, fourth.fs, third.fs, result) == 45 && !read(result),
+          "completed result stolen from parked joiner");
+    const auto retry = schedule.next(traps);
+    check(retry.thread == parent && retry.exit.trap_pc == parent_pc &&
+          schedule.select(retry).error_slot == data + 320, "join retry");
+    expect([&] { schedule.validate(41); }, "changed_scoped_return");
+    schedule.validate(42);
+    check(!join() && read(result) == child_arg && join() == 3, "join publication");
+    engine->set_rax(parent, 0);
+    const auto other = schedule.next(traps);
+    check(other.thread == fourth.thread && other.exit.trap_pc == ScopedWorkers::return_trap &&
+          schedule.select(other).worker.fs == fourth.fs && other.exit.state.rax == r.rcx,
+          "second worker return");
+    schedule.finish(other.thread, other.exit.state.rax);
+    const auto resumed = schedule.next(traps);
+    check(resumed.exit.trap_pc == parent_pc + 1, "parent did not resume");
+    schedule.select(resumed);
+    check(schedule.join(memory, parent_fs, fourth.fs, text) == 14 &&
+          schedule.join(memory, parent_fs, fourth.fs, result) == 3 &&
+          read(result) == child_arg, "failed copyout allowed another join");
+    schedule.park(resumed, 43);
+    expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
+    for (unsigned i = 4; i < ScopedWorkers::max_workers; ++i)
+        check(!workers.create(attrs, r, false, second), "premature worker limit");
+    const auto last = second.fs;
+    check(workers.create(attrs, r, false, second) == 35 && read(r.rdi) == last &&
+          second.fs == last, "worker capacity");
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return std::string_view(e.what()) == "unicorn_host_cache_unavailable" ? 77 : 1;
+}

@@ -24,7 +24,7 @@ A successful inspection can report a blocked launch. Null decision counts mean p
 |---|---|---|
 | U0 | Compare link decisions and count large relocation tables without materializing every write. Read executable modules in chunks of at most 64 MiB within a 256 MiB preflight budget. | Complete the inventory of fixed launch and shader assumptions. |
 | U1 | Validate initializer ownership and ordering. Two generated layouts call the same native service, return into guest code and execute guest-owned initialization once. | Remove the single-module and fixed entry-prefix assumptions from shared native startup. |
-| U2 | Generated guest workers signal, resume, join and cancel through shared session operations. Fresh sessions start independently. | Connect general imported thread creation and remove recorded call-site requirements. |
+| U2 | Generated guest workers signal, resume, join and cancel through shared session operations. Fresh sessions start independently. | Extend scoped worker coverage to timed waits and guest destructors. |
 | U3 | Check generic flip requests against registration. Exercise third-slot and offscreen writer selection, stale registrations and alias rejection. | Carry authoritative registration through the versioned worker channel. Render the selected writer even when another attachment is last. Qualify compute-only and clear-only submissions. |
 | U4 | With `--experimental-realtime DIR --shader-requests NEW_DIR` an absent index can use an external compiler. The request directory must be fresh. Malformed indexes still fail. | Supply the compiler process, test cold and warm parity across games, and resolve guest-address reuse and the lighting workaround. |
 | U5 | Interactive input is neutral on cancellation. Only explicit `--realtime-gameplay` uses the Animal Well menu hashes and scripted Cross input. | Prove visible interactive restarts on the shared UI. |
@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,437 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,321 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 199 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 315 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -53,7 +53,7 @@ The [AnyPS5 guest module builder](https://github.com/boykopovar/AnyPS5/blob/7251
 
 * The extended provider reconstructs 20 guest libc objects with checked stream buffers, RTTI, vtable offsets and stop sites. The kernel guard remains a separate provider. Initialization of C++ stream and locale state and execution of vtable callbacks remain open.
 * Three libc operations use session-owned read-only streams. Four [web API accessors](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceNpCppWebApi/Export.cpp#L7662-L7680) read existing guest models offline. The exception personality, pure virtual call, exception rethrow helper and longjmp have explicit stop policies.
-* The loader qualified 30 dependencies with only lazy function references and three unused declarations. These 33 policies offer no exports. An eager use, a mismatched version or a reference to an unused module fails preflight. A first call to an unresolved lazy import stops execution.
+* The loader qualified 26 dependencies with only lazy function references and three unused declarations. These 29 policies offer no exports. An eager use, a mismatched version or a reference to an unused module fails preflight. A first call to an unresolved lazy import stops execution.
 
 ### Bounded scoped startup
 
@@ -63,14 +63,44 @@ Run the Release build on a supported application tree with the same backend qual
 build/ps5_live "$SOURCE" --execute-scoped
 ```
 
-This diagnostic starts a single guest thread, validates the entry-owned initializer and maps TLS. The [AnyPS5 application heap](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libc/src/ApplicationHeap.cpp#L182-L220) informs the process-parameter path. The launcher checks replacement tables against the relocated image and runs callbacks in the guest. It tracks virtual reservations and direct allocations separately. Checked fixed direct mappings share a cumulative 128 MiB limit across individual and batch requests. Full CPU and GPU read/write permissions allow shared access. The diagnostic records the first rejected direct mapping’s protection, size and status. POSIX and kernel mutex calls share session state. String length scans read up to 4,096 bytes or UTF-16 units. Character classification covers ASCII.
+This diagnostic starts the main guest thread, validates the entry-owned initializer and maps TLS. The [AnyPS5 application heap](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libc/src/ApplicationHeap.cpp#L182-L220) informs the process-parameter path. The launcher checks replacement tables against the relocated image and runs callbacks in the guest. It tracks virtual reservations and direct allocations separately. Checked fixed direct mappings share a cumulative 128 MiB limit across individual and batch requests. Full CPU and GPU read/write permissions allow shared access. The diagnostic records the first rejected direct mapping’s protection, size and status. POSIX and kernel mutex calls share session state. String length scans read up to 4,096 bytes or UTF-16 units. Character classification covers ASCII.
 
-The result reports service calls and the stop reason. A nonzero exit is expected at an unsupported operation. The scoped launcher offers a small set of AnyPS5-derived libc, kernel and real-time clock adapters after registering primary providers. Only missing functions with matching module, library and ABI identities qualify. A failure in a registered provider never triggers a retry through an adapter. The result counts completed fallback calls separately. Thread-specific keys and their values belong to the single scoped thread. A diagnostic stop does not run guest thread destructors. Unrecognized calls still stop at their first use.
+The result reports service calls and the stop reason. A nonzero exit is expected at an unsupported operation. The scoped launcher offers a small set of AnyPS5-derived libc, kernel and real-time clock adapters after registering primary providers. Only missing functions with matching module, library and ABI identities qualify. A failure in a registered provider never triggers a retry through an adapter. The result counts completed fallback calls separately. Threads share the key registry and have independent values. A diagnostic stop does not run guest thread destructors. Unrecognized calls still stop at their first use.
 
-Scoped file adapters accept regular files under `/app0/` for reading only. The libc stream adapter accepts `r` and `rb` and limits individual transfers to 1 MiB. The primary `fread`, `ftell` and `fclose` handlers select the stream owner before I/O. The guest receives an opaque token and no host file pointer. Writes and guest errno propagation are outside this subset.
+For PlayGo the scoped catalog uses module version 256 and library version 1. The local-install adapter follows [AnyPS5's no-metadata rules](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libScePlayGo/Export.cpp). It rejects package chunk metadata, treats chunk IDs 0 through 999 as local when metadata is absent, and never performs downloads. This compatibility behavior does not verify that every asset is present.
+
+The scoped AppContent provider supports the modern initialization contract and one empty guest-only temporary mount. Path metadata for its root is available after mounting. No host directory is created.
+
+Scoped file adapters open regular files and enumerate directories under `/app0/` for reading only. Directory cursors count entries in a per-handle snapshot. Guest records use the same session inode numbers as stat. The libc stream adapter accepts `r` and `rb` and limits individual transfers to 1 MiB. The primary `fread`, `ftell` and `fclose` handlers select the stream owner before I/O. The guest receives an opaque token and no host file pointer. Writes remain unsupported. APR path resolution shares file metadata with ordinary stat calls. It returns stable per-session IDs for regular files under `/app0/` and reports failures through a guest errno slot. Other file adapters do not yet propagate errno. The scoped AMPR adapter records native file reads in guest buffers. APR snapshots up to 1 MiB of commands and executes up to 64 MiB of read output synchronously per submission. Wait returns the recorded completion status. Completion events are delivered to session-owned queues in stream order. Other command types stop before submission. Empty queues support zero-time polls. A blocking wait without a pending event stops explicitly.
+
+The scoped thread attribute services retain validated requests within a session. The kernel and POSIX interfaces share attribute and thread-key state. Condition waits release the owned mutex and reacquire it after signal or broadcast. Scheduling policy and priority are per-thread guest values. They do not change host scheduling.
+
+C++ mutex and condition handles have a separate session-local registry. A blocked worker keeps its call pending until it can reclaim the mutex. A recursive C++ wait at depth greater than one leaves the lock untouched, following [AnyPS5 Threads.cpp](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libc/src/Threads.cpp#L442-L463).
+
+Named and unnamed POSIX workers run cooperatively with separate stacks, TLS, errno slots and callback state. The session supports up to 64 creations because CPU contexts cannot be reclaimed. Joins and contended locks park at the service trap until another thread progresses. An all-waiting session stops with `scoped_workers_blocked`. Live thread-key destructors and explicit worker affinity attributes remain unsupported.
+
+The offline system-service subset releases the splash, reports foreground status and a full safe area, and acknowledges player dialogs without showing host UI. The native message dialog tracks initialization, completion and termination. Only single-button OK notices can complete without a UI. Choice and progress dialogs stop execution. Console output is discarded after checking the supported format and computing its length.
 
 Use `--execute-scoped --capture-submission NEW_FILE` to save the first verified SubmitDcb snapshot. The launcher checks the command range against GPU-readable mappings and stops before execution. A saved snapshot does not establish GPU completion or presentation. The existing launch and real-time paths keep their own service policies.
 
 Ordinary tables above 65,536 entries use sorted relative targets. Combined ordinary and PLT scans are limited to 1,048,576 records per image. The same limit applies to compact targets across all images. Individual metadata still has a 262,144-record budget. Generated startup checks target spans and conflicts, snapshots original compact bytes and restores committed compact batches if a compact store fails.
 
 Keep all local paths, game data, shader artifacts, captures and logs outside the repository.
+
+### Scoped startup replay
+
+The reproducible boundary currently precedes execution. Build a fresh engine,
+relocate the verified modules, restore the initial TLS template and stack, then
+create fresh session providers. The generated scoped entry test compares the
+initial registers, binding identities, memory isolation, initializer trap, guest
+return and next deferred call across two engines. The canary stays random.
+This check still replays guest initialization.
+
+A later checkpoint must include the full CPU context (including vector and
+floating-point state), page contents and permissions, TLS, direct allocation
+and mapping identities, heap callbacks, per-thread keys, runnable order, parked traps, pending joins, stream offsets, file
+identities, timer state and pending returns. Host pointers into a loader plan
+cannot be serialized as guest state. Validate identity and reconstruct references
+before resuming. Compare the resumed service sequence and effects against a
+fresh execution before using it to shorten startup. The qualification cache
+does not contain guest state.

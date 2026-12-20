@@ -129,7 +129,7 @@ int main() {
     for (size_t i = 64; i; --i) call(abort_guard, 1024 + 8 * (i - 1));
 
     constexpr auto init = "YaHc3GS7y7g", lock = "iS4aWbUonl0", unlock = "gTuXQwP9rrs", destroy = "5Lf51jvohTQ";
-    reject("unsupported_scoped_mutex_type", [&] { call(init, 24, 0x102); });
+    reject("unsupported_scoped_mutex_type", [&] { call(init, 24, 0x202); });
     memory.writable = false;
     reject("invalid_scoped_cxx_write", [&] { call(init, 24, 2); });
     memory.writable = true;

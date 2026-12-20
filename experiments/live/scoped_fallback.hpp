@@ -1,9 +1,14 @@
 #pragma once
 #include "profile.hpp"
+#include "services/scoped_console.hpp"
+#include "services/scoped_numbers.hpp"
+#include "services/scoped_split_math.hpp"
 #include <bit>
 #include "services/fallback_rtc.hpp"
 #include "services/fallback_math.hpp"
 #include "services/fallback_kernel.hpp"
+#include "services/scoped_apr.hpp"
+#include "services/scoped_thread_attrs.hpp"
 #include "services/fallback_files.hpp"
 #include "services/fallback_libc.hpp"
 
@@ -17,7 +22,26 @@ inline constexpr std::array<std::string_view, 3> locale_nids{
     "sUP1hBaouOw", "1uJgoVq3bQU", "rcQCUr0EaRU"
 };
 inline constexpr uint64_t locale_base = guard + page;
+// One writable errno slot per registered context in a reserved session page.
+// libkernel __error, ps5rs 6122a08e.
+inline constexpr uint64_t scoped_errno_address = locale_base + page;
+inline constexpr std::string_view scoped_errno_nid = "9BcDykPmo1I";
 inline constexpr size_t locale_stride = 257 * 2;
+inline constexpr std::string_view scoped_setlocale_nid = "PtsB1Q9wsFA";
+inline constexpr uint64_t c_locale = locale_base + locale_stride * locale_nids.size();
+
+// AnyPS5 7251c7a8 libc/src/StdioExtras.cpp:95. Guest C locale only.
+// A query, an empty string or exactly "C" returns the same read-only name.
+inline uint64_t scoped_setlocale(cpu::GuestMemory& memory, uint64_t name) {
+    if (!name) return c_locale;
+    std::array<uint8_t, 1> ch{};
+    if (memory.read(name, ch) != cpu::CopyResult::ok) return 0;
+    if (!ch[0]) return c_locale;
+    if (ch[0] != 'C' || name == UINT64_MAX || memory.read(name + 1, ch) != cpu::CopyResult::ok)
+        return 0;
+    return ch[0] ? 0 : c_locale;
+}
+
 inline void map_locale_tables(cpu::Engine& engine) {
     std::array<uint16_t, 3 * 257> tables{};
     tables[257] = tables[514] = UINT16_MAX;
@@ -32,9 +56,38 @@ inline void map_locale_tables(cpu::Engine& engine) {
         tables[258 + c] = uint16_t(upper ? c + 32 : c);
         tables[515 + c] = uint16_t(lower ? c - 32 : c);
     }
-    static_assert(sizeof(tables) <= page);
+    static_assert(locale_base + sizeof(tables) == c_locale && sizeof(tables) + 2 <= page);
     engine.map(locale_base, page, 4);
+    engine.write(c_locale, std::array<uint8_t, 2>{'C', 0});
     engine.write(locale_base, std::bit_cast<std::array<uint8_t, sizeof(tables)>>(tables));
+}
+
+// ps5rs 6122a08e libSceSystemService.txt. AnyPS5 7251c7a8,
+// libSceSystemService/Export.cpp and SceTypes.hpp. Offline display and
+// dialog stubs have no host UI, presentation or event side effects.
+inline constexpr std::array<std::string_view, 4> scoped_system_nids{
+    "1n37q1Bvc5Y", "656LMQSrg6U", "m5CYKX20wfg", "uaieF+glFPs"
+};
+inline uint64_t scoped_system(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+    constexpr uint32_t parameter = 0x80a10003, no_event = 0x80a10004;
+    const auto& [area, receive, init, launch] = scoped_system_nids;
+    if (nid == receive) return no_event;
+    if (nid == launch) return r.rdi ? 0 : parameter;
+    auto copy = [&](const auto& bytes) {
+        return r.rdi && r.rdi <= UINT64_MAX - (bytes.size() - 1) &&
+               memory.write(r.rdi, bytes) == cpu::CopyResult::ok;
+    };
+    if (nid == area) {
+        const std::array<uint32_t, 33> value{std::bit_cast<uint32_t>(1.f)};
+        return copy(std::bit_cast<std::array<uint8_t, 132>>(value)) ? 0 : parameter;
+    }
+    if (nid == init) {
+        const std::array<uint32_t, 16> value{64, 0, 0, UINT32_MAX};
+        if (!copy(std::bit_cast<std::array<uint8_t, 64>>(value)))
+            throw std::runtime_error("invalid_player_dialog_param");
+        return r.rax;
+    }
+    throw std::runtime_error("unsupported_system_call");
 }
 
 struct FallbackOffer {
@@ -43,7 +96,8 @@ struct FallbackOffer {
 };
 inline constexpr auto fallback_offers = [] {
     using namespace services;
-    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + 1> out{};
+    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + 8> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -53,9 +107,28 @@ inline constexpr auto fallback_offers = [] {
     out[i++] = {"libc.prx", "libc", srand_nid};
     for (auto nid : fallback_stdio_nids) out[i++] = {"libc.prx", "libc", nid, true};
     for (auto nid : locale_nids) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_fd_meta_nids) out[i++] = {"libkernel.prx", "libkernel", nid, true};
+    for (auto nid : scoped_position_nids) out[i++] = {"libc.prx", "libc", nid, true};
+    for (auto nid : scoped_console_nids) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_numbers_nids) out[i++] = {"libc.prx", "libc", nid};
+    out[i++] = {"libkernel.prx", "libkernel", scoped_tid_nid};
+    for (auto nid : scoped_kernel_attr_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : scoped_aio_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : scoped_apr_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    out[i++] = {"libkernel.prx", "libkernel", scoped_errno_nid};
+    for (auto nid : {scoped_set_affinity, scoped_get_affinity})
+        out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : scoped_system_nids) out[i++] = {"libSceSystemService.prx", "libSceSystemService", nid};
+    for (auto nid : scoped_apr_submit_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : scoped_equeue_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : {wcstod_nid, wcstof_nid}) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_split_nids) out[i++] = {"libc.prx", "libc", nid};
+    out[i++] = {"libc.prx", "libc", scoped_setlocale_nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
+inline constexpr uint64_t locale_first_trap = fallback_base + 2 *
+    (std::ranges::find(fallback_offers, locale_nids.front(), &FallbackOffer::nid) - fallback_offers.begin());
 static_assert(fallback_end <= traps + 3 * page);
 
 // Apply once, after the entire primary catalog is installed. The loader
@@ -82,7 +155,10 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
                                   uint64_t pc, const loader::Binding& b, const cpu::Registers& regs,
                                   services::FallbackFiles* files = nullptr,
                                   cpu::Engine* engine = nullptr, unsigned thread = 0,
-                                  services::Random* random = nullptr) {
+                                  services::Random* random = nullptr, uint64_t stdout_address = 0,
+                                  services::ScopedThreadAttrs* attrs = nullptr,
+                                  services::ScopedApr* apr = nullptr, services::ScopedEqueue* queues = nullptr,
+                                  uint64_t errno_address = scoped_errno_address) {
     using namespace loader;
     if (pc < fallback_base || pc >= fallback_end || (pc & 1))
         throw std::runtime_error("invalid_fallback_trap");
@@ -99,9 +175,50 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     if (provider.identifier != id.identifier || provider.module != id.module ||
         provider.kind != id.kind || provider.version != id.version || provider.abi != id.abi)
         throw std::runtime_error("invalid_fallback_binding");
+    if (f.library == "libSceSystemService") return scoped_system(f.nid, memory, regs);
+    if (std::ranges::count(services::scoped_equeue_nids, f.nid)) {
+        if (!queues) throw std::runtime_error("missing_fallback_context");
+        return queues->dispatch(f.nid, memory, regs);
+    }
+    if (f.nid == scoped_errno_nid) return errno_address;
+    if (std::ranges::count(services::scoped_apr_nids, f.nid) ||
+        std::ranges::count(services::scoped_apr_submit_nids, f.nid)) {
+        if (!apr) throw std::runtime_error("missing_fallback_context");
+        const auto result = apr->dispatch(f.nid, memory, regs);
+        if (result == UINT32_MAX && memory.write(errno_address,
+            std::bit_cast<std::array<uint8_t, 4>>(apr->last_error())) != cpu::CopyResult::ok)
+            throw std::runtime_error("scoped_errno_write_denied");
+        return result;
+    }
+    if (std::ranges::count(services::scoped_kernel_attr_nids, f.nid)) {
+        if (!attrs) throw std::runtime_error("missing_fallback_context");
+        return attrs->dispatch_kernel(f.nid, memory, regs);
+    }
     if (f.library == "libSceRtc") return services::fallback_rtc(f.nid, memory, regs);
+    if (f.nid == scoped_setlocale_nid) return scoped_setlocale(memory, regs.rsi);
     if (const auto it = std::ranges::find(locale_nids, f.nid); it != locale_nids.end())
         return locale_base + size_t(it - locale_nids.begin()) * locale_stride + 2;
+    if (std::ranges::count(services::scoped_console_nids, f.nid))
+        return services::scoped_console(f.nid, memory, regs, stdout_address);
+    const auto& split = services::scoped_split_nids;
+    if (auto it = std::ranges::find(split, f.nid); it != split.end()) {
+        if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
+        // Pairs of double and float entry points share the same integer ABI.
+        if ((it - split.begin()) % 2)
+            engine->set_scalar_result(thread, services::scoped_split(f.nid, memory, regs, engine->scalar_args(thread)[0]));
+        else
+            engine->set_double_result(thread, services::scoped_split(f.nid, memory, regs, engine->double_arg(thread)));
+        return regs.rax;
+    }
+    if (f.nid == services::wcstod_nid || f.nid == services::wcstof_nid) {
+        if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
+        if (f.nid == services::wcstod_nid)
+            engine->set_double_result(thread, services::scoped_wcstod(memory, regs));
+        else engine->set_scalar_result(thread, services::scoped_wcstof(memory, regs));
+        return regs.rax;
+    }
+    if (std::ranges::count(services::scoped_numbers_nids, f.nid))
+        return services::scoped_numbers(f.nid, memory, regs);
     if (f.nid == services::srand_nid) {
         if (!random) throw std::runtime_error("missing_fallback_context");
         random->seed(uint32_t(regs.rdi));

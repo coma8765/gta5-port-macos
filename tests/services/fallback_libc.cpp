@@ -9,9 +9,10 @@ void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::logic_error("fallback libc check at line " + std::to_string(line));
 }
 
+template<size_t N = 8192>
 struct Memory final : cpu::GuestMemory {
     static constexpr uint64_t base = 0x100000000ull;
-    std::array<uint8_t, 8192> bytes{};
+    std::array<uint8_t, N> bytes{};
     unsigned writes{};
     bool writable{true};
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
@@ -38,7 +39,16 @@ int main() {
     for (auto nid : services::fallback_libc_nids)
         check(nid.size() == 11 && names.insert(nid).second);
     Memory memory;
-    constexpr auto a = Memory::base, b = a + 16, last = a + 8191;
+    constexpr auto a = Memory<>::base, b = a + 16, last = a + 8191;
+    {
+        Memory<16388> large;
+        large.bytes.fill(0xff);
+        large.bytes[0] = 'A';
+        large.bytes[1] = large.bytes[2] = large.bytes[3] = 0;
+        check(services::fallback_libc("0nV21JjYCH8", large, {.rdi = a+4, .rsi = a, .rdx = 8192}) == a+4);
+        check(large.writes == 1 && large.bytes[4] == 'A' &&
+              std::all_of(large.bytes.begin()+5, large.bytes.end(), [](auto b) { return b == 0; }));
+    }
     auto call = [&](std::string_view nid, uint64_t x, uint64_t y, uint64_t n = 0) {
         check(names.contains(nid));
         return services::fallback_libc(nid, memory, {.rdi = x, .rsi = y, .rdx = n});
@@ -53,6 +63,8 @@ int main() {
         }
         throw std::logic_error("unexpected fallback success");
     };
+    rejects("fallback_libc_limit", [&] { call("0nV21JjYCH8", b, a, UINT64_MAX); });
+    rejects("fallback_libc_write_denied", [&] { call("0nV21JjYCH8", b, a, 4097); });
     rejects("unsupported_fallback_libc", [&] {
         services::fallback_libc("DfivPArhucg#A#B", memory, {});
     });
@@ -111,6 +123,30 @@ int main() {
     bytes.back() = 0;
     check(call("6sJWiWSRuqk", b, last, 4) == b && memory.writes == 2);
     check(!bytes[16] && !bytes[17] && !bytes[18] && !bytes[19] && bytes[20] == 0xa5);
+
+    constexpr auto copy = "kiZSXIWd9vg", cat = "Ls4tzzhimqQ";
+    bytes.fill(0xa5);
+    rejects("fallback_libc_limit", [&] { call(copy, b, a); });
+    rejects("fallback_libc_limit", [&] { call(cat, a, b); });
+    bytes[0] = 'A'; bytes[1] = 0xff; bytes[2] = 0;
+    check(call(copy, b, a) == b && bytes[16] == 'A' && bytes[17] == 0xff && !bytes[18]);
+    check(call(cat, b, a) == b && bytes[17] == 0xff && bytes[18] == 'A' &&
+          bytes[19] == 0xff && !bytes[20] && bytes[21] == 0xa5);
+    for (auto nid : {copy, cat}) {
+        rejects("fallback_libc_overlap", [&] { call(nid, a, a + 1); });
+        rejects("fallback_libc_overlap", [&] { call(nid, a + 1, a); });
+        rejects("fallback_libc_read_denied", [&] { call(nid, b, last); });
+        memory.writable = false;
+        rejects("fallback_libc_write_denied", [&] { call(nid, b, a); });
+        memory.writable = true;
+    }
+    bytes.back() = 0;
+    check(call(copy, last, a + 2) == last && !bytes.back());
+    rejects("fallback_libc_write_denied", [&] { call(cat, last, a); });
+    bytes.fill('x');
+    bytes[4095] = bytes.back() = 0;
+    check(call(copy, a + 4096, a) == a + 4096 && !bytes.back());
+    rejects("fallback_libc_limit", [&] { call(cat, a, a + 4096); });
 
     // AnyPS5 7251c7a8 FormattingWide.cpp:440-460 uses UTF-16 code units.
     constexpr std::string_view vsw = "u0XOsuOmOzc";

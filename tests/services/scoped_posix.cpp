@@ -37,14 +37,49 @@ struct Memory final : cpu::GuestMemory {
 }
 
 int main() {
+    {
+        Memory m;
+        ScopedPosix p;
+        const auto [yield, maximum, minimum] = scoped_scheduler_nids;
+        require(scoped_scheduler(yield, m, 0, 64) == 0 && scoped_scheduler(minimum, m, 1, 64) == 256 &&
+                scoped_scheduler(maximum, m, 3, 64) == 767 && !m.word(64), "priority range");
+        require(scoped_scheduler(maximum, m, 2, 64) == UINT32_MAX && m.word(64) == 22, "priority errno");
+        auto op = [&](auto nid, uint64_t id) {
+            return p.dispatch(nid, m, {.rdi = nid == mutex_lock || nid == mutex_unlock ||
+                nid == mutex_destroy ? 8ull : 16ull, .rsi = nid == cond_wait ? 8ull : 0ull}, id);
+        };
+        auto blocked = [&](uint64_t id, std::string_view expected) {
+            try { op(cond_wait, id); }
+            catch (const std::runtime_error& e) { if (e.what() == expected) return; throw; }
+            throw std::logic_error("unexpected wake");
+        };
+        require(!op(cond_signal, 3) && !op(mutex_lock, 1) && op(cond_wait, 2) == 1, "ownership");
+        blocked(1, "scoped_cond_release");
+        require(op(mutex_destroy, 3) == 16 && op(cond_destroy, 3) == 16 && !op(mutex_lock, 2), "use");
+        blocked(2, "scoped_cond_release");
+        for (auto slot : {8, 16}) {
+            auto token = m.word(slot);
+            m.put(slot, 0);
+            blocked(1, "changed_condition_wait");
+            m.put(slot, token);
+        }
+        blocked(1, "scoped_lock_wait");
+        require(!op(mutex_lock, 3) && !op(cond_signal, 3), "signal");
+        blocked(1, "scoped_lock_wait");
+        require(!op(mutex_unlock, 3) && !op(cond_wait, 1) && !op(mutex_unlock, 1), "reacquire");
+        blocked(2, "scoped_lock_wait");
+        require(!op(cond_broadcast, 3) && !op(cond_wait, 2) && !op(mutex_unlock, 2) &&
+                !op(cond_destroy, 3) && !op(mutex_destroy, 3), "broadcast");
+    }
     std::set<std::string_view> nids;
     for (auto nid : scoped_posix_nids)
         require(nid.size() == 11 && nids.insert(nid).second, "invalid POSIX catalog");
 
     ScopedPosix session;
     Memory memory;
+    constexpr uint64_t self = 104;
     auto call = [&](std::string_view nid, uint64_t slot, uint64_t arg = 0) {
-        return session.dispatch(nid, memory, {.rdi = slot, .rsi = arg});
+        return session.dispatch(nid, memory, {.rdi = slot, .rsi = arg}, self);
     };
     constexpr uint64_t attr = 8, mutex = 24, other = 48, rw = 72;
     memory.bytes.fill(0xa5); // Explicit init overwrites uninitialized stack and heap slots.
@@ -103,9 +138,48 @@ int main() {
         require(std::string_view(e.what()) == "unsupported_scoped_posix", "wrong unsupported error");
     }
 
+    constexpr uint64_t cond = 120;
+    require(scoped_posix_nids[14] == thread_self && scoped_posix_nids.size() == 20 && scoped_posix_nids[19] == "Op8TBGY5KHg" &&
+            scoped_posix_nids[15] == "0TyVk4MSLt0" && scoped_posix_nids[16] == "RXXqi4CtF8w" &&
+            scoped_posix_nids[17] == "2MOy+rUfuhQ" && scoped_posix_nids[18] == "mkx2fVhNMsg",
+            "condition NIDs must append to existing catalog");
+    for (auto nid : {cond_init, cond_destroy, cond_signal, cond_broadcast})
+        require(call(nid, 0) == 22 && call(nid, 121) == 14 && call(nid, 128) == 14,
+                "invalid condition slot");
+    memory.put(cond, 0);
+    memory.writable = false;
+    require(!call(cond_destroy, cond) && call(cond_signal, cond) == 14 &&
+            call(cond_init, cond) == 14 && !memory.word(cond), "static condition publication");
+    memory.writable = true;
+    require(!call(cond_broadcast, cond), "lazy broadcast");
+    const auto lazy = memory.word(cond);
+    require(lazy > 2 && !call(cond_signal, cond) && memory.word(cond) == lazy &&
+            call(mutex_lock, cond) == 22 && call(rw_destroy, cond) == 22 &&
+            call(attr_init, cond) == 16, "condition ownership");
+    memory.put(other, lazy);
+    require(call(cond_signal, other) == 22 && call(cond_destroy, other) == 22 &&
+            separate.dispatch(cond_broadcast, memory, {.rdi = cond}) == 22, "copied condition");
+    require(!call(attr_init, attr) && call(cond_init, attr) == 16 && call(cond_signal, attr) == 22 &&
+            call(cond_init, cond, attr) == 22 && call(cond_init, cond, 128) == 14 &&
+            !call(attr_destroy, attr), "attribute and condition kind isolation");
+    memory.writable = false;
+    require(call(cond_destroy, cond) == 14 && call(cond_init, cond) == 14 &&
+            !call(cond_broadcast, cond) && memory.word(cond) == lazy, "denied replacement or destroy");
+    memory.writable = true;
+    require(!call(cond_init, cond, attr) && memory.word(cond) != lazy, "default attribute replacement");
+    const auto replacement = memory.word(cond);
+    memory.put(cond, lazy);
+    require(call(cond_destroy, cond) == 22 && call(cond_init, cond) == 22, "stale condition");
+    memory.put(cond, replacement);
+    require(!call(cond_destroy, cond) && memory.word(cond) == 1 && call(cond_destroy, cond) == 22 &&
+            call(cond_signal, cond) == 22 && call(cond_broadcast, cond) == 22, "destroyed condition sentinel");
+    require(!call(cond_init, cond) && !call(cond_destroy, cond), "explicit condition reinit");
+    memory.put(cond, 0);
+    require(!call(cond_signal, cond) && memory.word(cond) > 2 && !call(cond_destroy, cond) &&
+            memory.bytes[cond - 1] == 0xa5, "lazy signal and exact slot width");
+
     for (auto nid : scoped_pthread_nids)
         require(nid.size() == 11 && nids.insert(nid).second, "duplicate pthread NID");
-    constexpr uint64_t self = 104;
     auto kernel = [&](std::string_view nid, uint64_t slot, uint64_t arg = 0) {
         return session.dispatch_kernel(nid, memory, {.rdi = slot, .rsi = arg}, self);
     };
@@ -142,4 +216,57 @@ int main() {
     } catch (const std::runtime_error& e) {
         require(std::string_view(e.what()) == "unsupported_scoped_pthread", "wrong kernel rejection");
     }
+
+    constexpr uint64_t peer = 88, third = 96;
+    auto another = [&](std::string_view nid, uint64_t slot) {
+        return session.dispatch(nid, memory, {.fs = peer, .rdi = slot});
+    };
+    auto peer_kernel = [&](std::string_view nid) {
+        return session.dispatch_kernel(nid, memory, {.rdi = mutex}, peer);
+    };
+    auto writer = [&] { return session.dispatch(rw_write, memory, {.rdi = rw}, third); };
+    auto blocked = [&](auto attempt) {
+        const auto snapshot = memory.bytes;
+        try {
+            attempt();
+            throw std::logic_error("contended lock did not yield");
+        } catch (const std::runtime_error& e) {
+            require(std::string_view(e.what()) == "scoped_lock_wait" && memory.bytes == snapshot,
+                    "wrong scheduler signal or changed slot");
+        }
+    };
+    require(!call(attr_init, attr) && !call(attr_type, attr, 2) &&
+            !call(mutex_init, mutex, attr) && !call(attr_destroy, attr) &&
+            !call(mutex_lock, mutex) && !kernel("upoVrzMHFeE", mutex), "nested recursive owner");
+    require(another(mutex_try, mutex) == 16 && peer_kernel("upoVrzMHFeE") == 0x80020010 &&
+            another(mutex_unlock, mutex) == 1 && peer_kernel("tn3VlD0hG60") == 0x80020001,
+            "foreign recursive owner");
+    blocked([&] { another(mutex_lock, mutex); });
+    require(!call(mutex_unlock, mutex), "release one depth");
+    blocked([&] { peer_kernel("9UK1vLZQft4"); });
+    require(!call(mutex_unlock, mutex) && !peer_kernel("9UK1vLZQft4") &&
+            call(mutex_unlock, mutex) == 1 && !another(mutex_unlock, mutex) &&
+            !call(mutex_destroy, mutex), "recursive ownership transfer");
+
+    memory.put(mutex, 1);
+    require(!call(mutex_lock, mutex) && call(mutex_try, mutex) == 22 &&
+            another(mutex_try, mutex) == 16, "adaptive contention vs self");
+    blocked([&] { another(mutex_lock, mutex); });
+    require(!call(mutex_unlock, mutex) && !another(mutex_lock, mutex) &&
+            !another(mutex_unlock, mutex) && !call(mutex_destroy, mutex), "adaptive retry");
+
+    require(!call(rw_init, rw) && !call(rw_read, rw) && !call(rw_read, rw) &&
+            !another(rw_read, rw) && another(rw_write, rw) == 11 &&
+            session.dispatch(rw_unlock, memory, {.rdi = rw}, third) == 1, "per-thread read depths");
+    blocked(writer);
+    require(!another(rw_unlock, rw) && another(rw_unlock, rw) == 1 &&
+            !call(rw_unlock, rw) && call(rw_destroy, rw) == 16, "reader ownership preserved");
+    blocked(writer);
+    require(!call(rw_unlock, rw) && !writer() && call(rw_unlock, rw) == 1 && writer() == 11,
+            "writer acquisition and ownership");
+    blocked([&] { another(rw_read, rw); });
+    blocked([&] { call(rw_write, rw); });
+    require(!session.dispatch(rw_unlock, memory, {.rdi = rw}, third) &&
+            !another(rw_read, rw) && !another(rw_unlock, rw) && !call(rw_destroy, rw),
+            "reader retry after writer release");
 }

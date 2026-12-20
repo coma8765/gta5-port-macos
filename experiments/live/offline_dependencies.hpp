@@ -15,7 +15,7 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
         options.native_dependencies.push_back({file + ".prx", std::move(module), std::move(library),
                                                version, 1, 0x209, policy, {}});
     };
-    for (auto name : {"libSceAcm", "libSceAmpr", "libSceAudioIn", "libSceErrorDialog",
+    for (auto name : {"libSceAcm", "libSceAudioIn", "libSceErrorDialog",
                       "libSceFiber", "libSceGameLiveStreaming", "libSceGameUpdate",
                       "libSceHttp", "libSceHttp2", "libSceImeDialog", "libSceMouse",
                       "libSceNet", "libSceNetCtl", "libSceNpAuth", "libSceNpCommerce",
@@ -24,11 +24,8 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
                       "libSceVoiceQoS", "libSceWebBrowserDialog"})
         add(name, name, name);
     add("libSceAjm.native", "libSceAjm", "libSceAjm");
-    add("libSceAppContent", "libSceAppContentUtil", "libSceAppContent");
     add("libSceAvPlayer.native", "libSceAvPlayer", "libSceAvPlayer", 0x100);
     add("libSceJson2", "libSceJson", "libSceJson2");
-    add("libSceMsgDialog.native", "libSceMsgDialog", "libSceMsgDialog.native");
-    add("libScePlayGo", "libScePlayGo", "libScePlayGo", 0x100);
     add("libSceSsl", "libSceSsl", "libSceSsl", 0x201);
     for (auto name : {"libSceIme", "libSceRandom", "libSceContentExport"})
         add(name, name, name, 0x101, NativeStartup::offline_unused);

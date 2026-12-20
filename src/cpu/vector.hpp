@@ -206,9 +206,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // Immediate VPERMQ and VPERMPD rearrange identical 64-bit lanes.
     const bool permute64 = map == 3 && pp == 1 && w && wide && (opcode == 0 || opcode == 1);
     const bool wide_and = map == 1 && pp == 1 && wide && opcode == 0xdb;
+    const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
+    const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
     const bool pack_unsigned = map == 1 && pp == 1 && opcode == 0x67;
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && opcode == 0x39;
+    const bool compare_words = pp == 1 && ((map == 2 && opcode == 0x3e) || (map == 1 && opcode == 0x75));
+    const bool extract_byte = map == 3 && pp == 1 && !wide && !w && !lhs && opcode == 0x14;
     const bool signed_bytes = map == 2 && pp == 1 && wide && (opcode == 0x20 || opcode == 0x21);
     const bool broadcast_d = map == 2 && pp == 1 && !w && (opcode == 0x18 || opcode == 0x58);
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && !direct && opcode == 0x19));
@@ -226,9 +230,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !checked_move && !signed_bytes && !wide_and && !permute64 &&
-        !pack_unsigned && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
+        !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !shuffle_pd && !insert_ps && !insert_f128 && !mix_ps && !dup_high && !broadcast_q && !broadcast_d && !unpack_q && !widen_dwords && !logic &&
-        !shuffle_bytes && !widen_words) return delegate;
+        !shuffle_bytes && !widen_words && !compare_words && !extract_byte) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
@@ -323,10 +327,19 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs || wide) return {};
         kind = direct ? Kind::from_gpr : Kind::load;
         length = 4;
+    } else if (compare_words) {
+        kind = opcode == 0x3e ? Kind::max_words : Kind::equal_words;
+    } else if (extract_byte) {
+        kind = Kind::extract_byte;
+        length = 1;
     } else if (extract_lane) {
         if (lhs) return {};
         kind = Kind::extract_lane128;
         length = 16;
+    } else if (pack_unsigned_words) {
+        kind = Kind::pack_unsigned_words;
+    } else if (add_words) {
+        kind = Kind::add_words;
     } else if (pack_unsigned) {
         kind = Kind::pack_unsigned_bytes;
     } else if (signed_bytes) {
@@ -338,10 +351,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::permute_qwords;
     } else if (map == 2 && pp == 1 && wide && direct && opcode == 0x3b) {
         kind = Kind::minimum;
-    } else if (map == 1 && pp == 1 && direct && ((wide && opcode == 0x6b) || opcode == 0x63)) {
+    } else if (map == 1 && pp == 1 && direct && (opcode == 0x6b || opcode == 0x63)) {
         kind = opcode == 0x6b ? Kind::pack_dwords : Kind::pack_words;
-    } else if (map == 1 && pp == 1 && direct && opcode == 0x71 && (reg & 7) == 6) {
-        kind = Kind::shift_words; // VPSLLW /6: VEX.vvvv is the destination.
+    } else if (map == 1 && pp == 1 && direct && opcode == 0x71 && ((reg & 7) == 6 || (reg & 7) == 2)) {
+        kind = Kind::shift_words; // VPSLLW /6 and VPSRLW /2: VEX.vvvv is the destination.
     } else if (map == 1 && pp == 1 && wide && direct && opcode == 0xfc) {
         kind = Kind::add_bytes;
     } else if (broadcast_ps) {
@@ -355,7 +368,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         kind = Kind::expand_bytes; // VPMOVZXBD xmm, m32
         length = 4;
-    } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4a) {
+    } else if (map == 3 && pp == 1 && !w && !wide && direct && (opcode == 0x4a || opcode == 0x4b)) {
         kind = Kind::blend;
     } else if (map == 3 && pp == 1 && !w && !wide && direct && (opcode == 0x22 || opcode == 0x16)) {
         if (opcode == 0x16 && lhs) return {};
@@ -418,7 +431,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const auto operand = op[prefix + 2];
     const bool no_base = sib && mod == 0 && (operand & 7) == 5;
     const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const bool immediate = kind == Kind::insert || kind == Kind::extract || kind == Kind::extract_lane128 ||
+    const bool immediate = extract_byte || kind == Kind::insert || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words ||
                            shuffle_pd || insert_ps || insert_f128 || mix_ps;
@@ -469,6 +482,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         return {next};
     }
 #endif
+    if (kind == Kind::extract_byte) {
+        Vector source{};
+        if (!read(UC_X86_REG_XMM0 + reg, source)) return {};
+        rhs[0] = std::bit_cast<std::array<uint8_t, 32>>(source)[selector & 15];
+        if (direct) {
+            if (!write(bases[rm], uint64_t(rhs[0]))) return {};
+            return {next};
+        }
+    }
     if (kind == Kind::extract_lane128) {
         // ModRM.reg is the source. Snapshot it before an aliased XMM write;
         // rhs starts zeroed, so the upper half of the destination is cleared.
@@ -507,7 +529,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (aligned_move && address % 32)
             return {0, address, aligned_integer_load ? "unaligned_vmovdqa" : "unaligned_vmovaps"};
         auto data = std::span(reinterpret_cast<uint8_t*>(rhs.data()), length);
-        const bool store = kind == Kind::store || kind == Kind::extract_lane128;
+        const bool store = kind == Kind::store || kind == Kind::extract_lane128 || extract_byte;
         if (kind == Kind::store && !read(UC_X86_REG_YMM0 + reg, rhs)) return {};
         const auto status = store ? memory.write(address, data) : memory.read(address, data);
         if (status != CopyResult::ok) {
@@ -537,9 +559,24 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         value = std::bit_cast<Vector>(out);
     } else if (kind == Kind::shift_words) {
         auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);
-        for (auto& word : words) word = selector >= 16 ? 0 : uint16_t(uint32_t(word) << selector);
+        for (auto& word : words) {
+            if (selector >= 16) word = 0;
+            else if ((reg & 7) == 2) word >>= selector;
+            else word = uint16_t(uint32_t(word) << selector);
+        }
         value = std::bit_cast<Vector>(words);
         if (!wide) std::fill(value.begin() + 4, value.end(), 0);
+    } else if (compare_words || add_words) {
+        Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        using Words = std::array<uint16_t, 16>;
+        const auto a = std::bit_cast<Words>(left);
+        const auto b = std::bit_cast<Words>(rhs);
+        Words result{};
+        for (unsigned i = 0; i < length / 2; ++i)
+            result[i] = add_words ? uint16_t(a[i] + b[i]) :
+                        kind == Kind::max_words ? std::max(a[i], b[i]) : (a[i] == b[i] ? UINT16_MAX : 0);
+        value = std::bit_cast<Vector>(result);
     } else if (kind == Kind::greater_signed && opcode == 0x64) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
@@ -549,7 +586,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < length; ++i) result[i] = a[i] > b[i] ? 255 : 0;
         value = std::bit_cast<Vector>(result);
     } else if (kind == Kind::add_bytes || kind == Kind::pack_dwords || kind == Kind::pack_words ||
-               kind == Kind::pack_unsigned_bytes) {
+               kind == Kind::pack_unsigned_bytes || kind == Kind::pack_unsigned_words) {
         Vector x{};
         if (!read(UC_X86_REG_YMM0 + lhs, x)) return {};
         if (kind == Kind::add_bytes) {
@@ -576,19 +613,21 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 return std::bit_cast<Vector>(out);
             };
             if (kind == Kind::pack_dwords) value = pack.template operator()<int32_t, int16_t>();
+            else if (kind == Kind::pack_unsigned_words) value = pack.template operator()<int32_t, uint16_t>();
             else if (kind == Kind::pack_unsigned_bytes) value = pack.template operator()<int16_t, uint8_t>();
             else value = pack.template operator()<int16_t, int8_t>();
         }
     } else if (kind == Kind::expand_bytes) {
         for (unsigned i = 0; i < 4; ++i) value[i] = (rhs[0] >> (8 * i)) & 255;
     } else if (kind == Kind::blend) {
-        // VBLENDVPS: imm8[7:4] names the mask, bit 31 selects each word.
-        // Snapshot both inputs before committing a potentially aliased destination.
-        Vector mask{};
+        // imm8[7:4] names the mask, which may alias the destination.
+        // VBLENDVPS selects dwords by bit 31, VBLENDVPD qwords by bit 63.
+        alignas(uint64_t) Vector mask{};
         if (!read(UC_X86_REG_XMM0 + (selector >> 4), mask) ||
             !read(UC_X86_REG_XMM0 + lhs, value)) return {};
-        for (unsigned i = 0; i < 4; ++i)
-            if (mask[i] >> 31) value[i] = rhs[i];
+        const unsigned words = opcode == 0x4b ? 2 : 1;
+        for (unsigned i = 0; i < 4; i += words)
+            if (mask[i + words - 1] >> 31) std::copy_n(rhs.begin() + i, words, value.begin() + i);
     } else if (kind == Kind::shuffle_bytes) {
         alignas(uint64_t) std::array<uint8_t, 32> source{}, shuffled{};
         if (!read(UC_X86_REG_YMM0 + lhs, source)) return {};

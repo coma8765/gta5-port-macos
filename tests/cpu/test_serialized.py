@@ -1,5 +1,7 @@
 """Check the experiment report independently of CPU availability."""
 import json
+import os
+import tempfile
 from pathlib import Path
 import subprocess
 import unittest
@@ -132,6 +134,177 @@ class SerializedReport(unittest.TestCase):
 
         report = self.result(fail_seed, "fail", "worker_failed", "cancellations_complete")
         self.assertEqual(report["failing_seed"], 32)
+
+
+class QualificationCache(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.build = Path(scratch.name).resolve()
+        self.build_id = "ps5-live-" + "b" * 64
+        self.args = [self.build, self.build_id, ":".join(serialized.LIVE)]
+        self.path = self.build / ".cpu-qualification/success"
+        for name in (*serialized.LIVE, "ps5_rosetta_helper", "ld.lld", "ctest"):
+            target = self.build / name
+            target.write_bytes(self.build_id.encode() + b"\0" + name.encode())
+            target.chmod(0o700)
+        self.script = self.build / "src/tests/cpu/serialized.py"
+        for target in (self.script, self.build / "src/tests/content/parity.py",
+                       self.build / "src/tests/integration/preflight.py",
+                       self.build / "CTestTestfile.cmake", self.build / "tests/CTestTestfile.cmake",
+                       self.build / "fixtures/C/eboot.bin", self.build / "dependency.dylib"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"generated")
+        (self.build / "CMakeCache.txt").write_text(
+            f"CMAKE_HOME_DIRECTORY:INTERNAL={self.build}/src\nCMAKE_BUILD_TYPE:STRING=Release\n"
+            f"PS5_SSH_BENCH:BOOL=OFF\nFIXTURE_LLVM:PATH={self.build}\n"
+            f"CMAKE_CXX_COMPILER:FILEPATH={self.build}/ld.lld\n")
+        self.config = dict(version="2.1.4", build="Release", compiler="clang", page_size=16384)
+        self.tests = [{"name": name, "command": [str(self.build / exe)]}
+                      for name, exe in zip(sorted(serialized.CONTROLS), serialized.LIVE[1:] + ("session_test",))]
+        self.tests[0]["command"].append(str(self.script))
+
+        def probe(cmd, **kwargs):
+            if cmd[0] == "/usr/bin/xcrun":
+                return str(self.build / "ld.lld")
+            self.assertIn("--show-only=json-v1", cmd)
+            return json.dumps({"tests": self.tests})
+
+        def mock(name, **kwargs):
+            context = patch(name, **kwargs)
+            self.addCleanup(context.stop)
+            return context.start()
+
+        mock("serialized.__file__", new=str(self.script))
+        mock("serialized.configuration", return_value=self.config)
+        mock("platform.uname", return_value=("Darwin", "host", "26", "arm64"))
+        mock("platform.machine", return_value="arm64")
+        mock("platform.mac_ver", return_value=("26", (), ""))
+        mock("shutil.which", return_value=str(self.build / "ctest"))
+        mock("subprocess.check_output", side_effect=probe)
+        self.deps = mock("serialized.dependencies", return_value={self.build / "dependency.dylib"})
+        self.qualify = mock("serialized.qualify", return_value=dict(serialized.SUCCESS))
+
+    def test_local_hit_standalone_and_ssh_fresh(self):
+        serialized.run(self.args)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn(str(self.build), self.path.read_text())
+        self.assertEqual(serialized.run(self.args)["qualification_cache"], "hit")
+        self.qualify.assert_called_once()
+        serialized.run([self.build])
+        (self.build / "CMakeCache.txt").unlink()
+        serialized.run(self.args)
+        self.assertEqual(self.qualify.call_count, 3)
+
+    def test_exact_inputs(self):
+        serialized.run(self.args)
+        for name in (*serialized.LIVE, "ps5_rosetta_helper", "ctest", "ld.lld", "dependency.dylib",
+                     "CTestTestfile.cmake", "tests/CTestTestfile.cmake", "fixtures/C/eboot.bin",
+                     "src/tests/cpu/serialized.py", "src/tests/content/parity.py", "CMakeCache.txt"):
+            with self.subTest(name=name):
+                self.qualify.reset_mock()
+                with (self.build / name).open("ab") as stream:
+                    stream.write(b"changed")
+                serialized.run(self.args)
+                self.qualify.assert_called_once()
+        self.config["compiler"] = "other"
+        serialized.run(self.args)
+        self.tests[0]["command"].append("--different")
+        serialized.run(self.args)
+        self.assertEqual(self.qualify.call_count, 3)
+        self.deps.side_effect = ValueError("unresolved")
+        self.qualify.return_value = dict(status="fail")
+        self.assertEqual(serialized.run(self.args)["status"], "fail")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.qualify.call_count, 4)
+
+    def test_uncacheable_variants(self):
+        for field, value in (("build", "Debug"), ("version", "other")):
+            with patch.dict(self.config, {field: value}):
+                serialized.run(self.args)
+                self.assertFalse(self.path.exists())
+        with patch.dict(os.environ, {"DYLD_LIBRARY_PATH": str(self.build)}):
+            serialized.run(self.args)
+            self.assertFalse(self.path.exists())
+        self.assertEqual(self.qualify.call_count, 3)
+
+    def test_incomplete_or_failed_attempt(self):
+        for status in ("blocked", "fail"):
+            self.qualify.return_value = dict(status=status)
+            self.assertEqual(serialized.run(self.args)["status"], status)
+            self.assertFalse(self.path.exists())
+        self.qualify.return_value = dict(serialized.SUCCESS, controls={"cpu_control": "skipped"})
+        with self.assertRaises(SystemExit):
+            serialized.run(self.args)
+        self.assertFalse(self.path.exists())
+
+    def test_mismatch_never_reused(self):
+        serialized.run(self.args)
+        for args in ([self.build, self.build_id, "ps5_live"],
+                     [self.build, "ps5-live-" + "a" * 64, self.args[2]], self.args + [self.path]):
+            with self.assertRaises(SystemExit):
+                serialized.run(args)
+        (self.build / "cpu_test").write_bytes(b"mismatch")
+        with self.assertRaises(SystemExit):
+            serialized.run(self.args)
+        self.qualify.assert_called_once()
+
+    def test_mid_run_change(self):
+        def changed(build):
+            (build / "ps5_live").write_bytes(self.build_id.encode() + b"\0different")
+            return dict(serialized.SUCCESS)
+
+        self.qualify.side_effect = changed
+        with self.assertRaises(SystemExit):
+            serialized.run(self.args)
+        self.assertFalse(self.path.exists())
+        self.qualify.side_effect = None
+        serialized.run(self.args)
+        with patch("serialized.snapshot", side_effect=[json.loads(self.path.read_text())["fingerprint"],
+                                                       "different"]), self.assertRaises(SystemExit):
+            serialized.run(self.args)
+
+    def test_unsafe_or_expired(self):
+        serialized.run(self.args)
+        self.path.write_text('{"status":"pass"}')
+        serialized.run(self.args)
+        os.utime(self.path, (1, 1))
+        serialized.run(self.args)
+        self.path.chmod(0o644)
+        serialized.run(self.args)
+        target = self.build / "copy"
+        self.path.rename(target)
+        self.path.symlink_to(target)
+        serialized.run(self.args)
+        self.assertFalse(self.path.is_symlink())
+        self.path.parent.chmod(0o755)
+        serialized.run(self.args)
+        self.assertEqual(self.qualify.call_count, 6)
+
+    def test_nested_dylibs(self):
+        exe = self.build / "ps5_live"
+        first = self.build / "dependency.dylib"
+        second = self.build / "nested.dylib"
+        second.touch()
+        images = {exe: [("LC_RPATH", "@executable_path"), ("LC_LOAD_DYLIB", "@rpath/dependency.dylib")],
+                  first: [("LC_LOAD_DYLIB", "@loader_path/nested.dylib")],
+                  second: [("LC_LOAD_DYLIB", "/usr/lib/libSystem.B.dylib")]}
+
+        def otool(cmd, **kwargs):
+            image = cmd[-1]
+            text = f"{image}:\nLoad command 0\n cmd LC_SEGMENT_64\n"
+            for i, (kind, path) in enumerate(images[image], 1):
+                text += f"Load command {i}\n cmd {kind}\n name {path} (offset 24)\n"
+            return text
+
+        with patch("subprocess.check_output", side_effect=otool):
+            self.assertEqual(self.deps_original({exe}), {first, second})
+            second.unlink()
+            with self.assertRaises(FileNotFoundError):
+                self.deps_original({exe})
+
+    deps_original = staticmethod(serialized.dependencies)
 
 
 if __name__ == "__main__":

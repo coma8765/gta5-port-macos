@@ -4,6 +4,7 @@
 #include "ps5/loader.hpp"
 #include "services/constructors.hpp"
 #include "services/static_guard.hpp"
+#include "services/scoped_cxx_sync.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -14,9 +15,10 @@
 namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt. Reuse existing
 // libc trap assignments where present. The owner qualifies the binding first.
-inline constexpr std::array<std::string_view, 10> scoped_cxx_nids{
+inline constexpr std::array<std::string_view, 16> scoped_cxx_nids{
     "bzQExy189ZI", "8G2LB+A3rzg", "tsvEmnenz48", guard_acquire_nid, guard_release_nid,
-    "2emaaluWzUw", "YaHc3GS7y7g", mutex_lock_nid, mutex_unlock_nid, "5Lf51jvohTQ"
+    "2emaaluWzUw", "YaHc3GS7y7g", mutex_lock_nid, mutex_unlock_nid, "5Lf51jvohTQ",
+    "0uuqgRz9qfo", "7yMFgcS8EPA", "SreZybSRWpU", "VsP3daJgmVA", "tgioGpKtmbE", "vEaqE-7IZYc"
 };
 
 // Serialized startup only. No host callbacks, locks, or process exit handlers.
@@ -114,8 +116,8 @@ public:
         }
         if (nid == guard_acquire_nid || nid == guard_release_nid || nid == "2emaaluWzUw")
             return guard(nid, memory, r);
-        if (nid == "YaHc3GS7y7g" || nid == mutex_lock_nid || nid == mutex_unlock_nid || nid == "5Lf51jvohTQ")
-            return mutex(nid, memory, r);
+        if (std::ranges::count(scoped_cxx_sync_nids, nid))
+            return sync.dispatch(nid, memory, r, r.fs);
         throw std::runtime_error("unsupported_scoped_cxx");
     }
 
@@ -129,8 +131,7 @@ private:
     std::vector<Exit> exits;
     std::array<uint64_t, 64> active{};
     size_t depth{};
-    struct Mutex { uint64_t slot; bool locked; };
-    std::vector<Mutex> mutexes;
+    ScopedCxxSync sync;
 
     bool executable(uint64_t pc) const {
         return pc && std::ranges::any_of(segments, [&](const auto& s) {
@@ -190,35 +191,6 @@ private:
         store(memory, r.rdi, (word & ~uint64_t{0xffff}) | (nid == guard_release_nid));
         --depth;
         return r.rax;
-    }
-
-    // Threads.cpp:242-314,382. Session-local opaque tokens, no host pointers.
-    uint64_t mutex(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
-        if (nid == "YaHc3GS7y7g") {
-            if (uint32_t(r.rsi) != 1 && uint32_t(r.rsi) != 2)
-                throw std::runtime_error("unsupported_scoped_mutex_type");
-            if (mutexes.size() >= 4096 || std::ranges::any_of(mutexes, [&](auto m) { return m.slot == r.rdi; }))
-                throw std::runtime_error("invalid_scoped_mutex_init");
-            mutexes.reserve(4096);
-            store(memory, r.rdi, mutexes.size() + 1);
-            mutexes.push_back({r.rdi, false});
-            return 0;
-        }
-        auto token = read<uint64_t>(memory, r.rdi);
-        if (!token || token > mutexes.size() || mutexes[token - 1].slot != r.rdi)
-            throw std::runtime_error("invalid_scoped_mutex");
-        auto& m = mutexes[token - 1];
-        if (nid == "5Lf51jvohTQ") {
-            if (m.locked) throw std::runtime_error("scoped_mutex_locked");
-            store(memory, r.rdi, 0);
-            m.slot = 0;
-            return r.rax;
-        }
-        const bool lock = nid == mutex_lock_nid;
-        if (lock && m.locked) return 3; // threadBusy
-        if (!lock && !m.locked) throw std::runtime_error("invalid_scoped_mutex_owner");
-        m.locked = lock;
-        return 0;
     }
 };
 }

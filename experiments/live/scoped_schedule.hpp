@@ -1,0 +1,103 @@
+#pragma once
+#include "scoped_callback.hpp"
+#include "scoped_workers.hpp"
+#include "runtime/session.hpp"
+#include "services/fallback_kernel.hpp"
+#include <deque>
+#include <map>
+
+namespace ps5::runtime::live_profile {
+// A blocked service remains stopped immediately after INT3. Retry its saved
+// event only after another thread makes progress, before executing the RET.
+class ScopedSchedule {
+    struct Pending { Event event; uint64_t caller; };
+    struct Context {
+        ScopedWorkers::Worker worker;
+        ScopedCallbacks bridge;
+        std::optional<uint64_t> result;
+        std::optional<uint64_t> joining_fs;
+        bool joined{};
+        uint64_t error_slot{};
+    };
+    Session& session;
+    services::FallbackKernel& kernel;
+    std::map<unsigned, Context> contexts;
+    std::deque<Pending> waiting;
+    size_t retries{};
+    std::optional<uint64_t> saved_caller;
+public:
+    ScopedSchedule(Session& s, services::FallbackKernel& k, ScopedWorkers::Worker main,
+                   const ScopedCallbacks& initial, uint64_t error_slot) : session(s), kernel(k) {
+        auto& c = contexts[main.thread];
+        c.worker = main;
+        c.bridge.inherit_slots(initial);
+        c.error_slot = error_slot;
+    }
+    void start(ScopedWorkers::Worker worker, const ScopedCallbacks& initial, uint64_t base) {
+        kernel.register_thread(worker.fs, worker.policy, worker.priority);
+        auto& c = contexts.try_emplace(worker.thread).first->second;
+        c.worker = worker;
+        c.bridge.inherit_slots(initial);
+        c.error_slot = base + (contexts.size() - 1) * 4;
+        session.enqueue(worker.thread);
+    }
+    auto& select(const Event& event) {
+        auto& c = contexts.at(event.thread);
+        if (event.exit.state.fs != c.worker.fs) throw std::runtime_error("invalid_scoped_fs");
+        kernel.select_thread(c.worker.fs);
+        return c;
+    }
+    Event next(std::span<const Trap> traps) {
+        saved_caller.reset();
+        if (!retries) {
+            if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
+            return session.dispatch(traps);
+        }
+        --retries;
+        auto pending = std::move(waiting.front());
+        waiting.pop_front();
+        session.enqueue(pending.event.thread);
+        saved_caller = pending.caller;
+        return std::move(pending.event);
+    }
+    void validate(uint64_t caller) const {
+        if (saved_caller && caller != *saved_caller) throw std::runtime_error("changed_scoped_return");
+    }
+    void park(const Event& e, uint64_t caller) {
+        session.retire(e.thread);
+        waiting.push_back({e, caller});
+    }
+    void wake() { retries = waiting.size(); }
+    void finish(unsigned thread, uint64_t value) {
+        auto& c = contexts.at(thread);
+        if (c.bridge.active()) throw std::runtime_error("worker_callback_active");
+        kernel.retire_thread(c.worker.fs);
+        session.retire(thread);
+        c.result = value;
+        wake();
+    }
+    uint32_t join(cpu::GuestMemory& memory, uint64_t self, uint64_t fs, uint64_t output) {
+        // AnyPS5 7251c7a8 Pthread/src/Thread.cpp:1558-1622. A parked
+        // joiner retains its claim through wakeup and result publication.
+        if (!fs) return 22;
+        if (fs == self) return 11;
+        for (auto& [id, c] : contexts) {
+            if (c.worker.fs != fs) continue;
+            if (c.worker.detached) return 22;
+            if (c.joined) return 3;
+            if (c.joining_fs && *c.joining_fs != self) return 45;
+            if (!c.result) {
+                c.joining_fs = self;
+                throw std::runtime_error("scoped_join_wait");
+            }
+            // The thread has already been joined even when copyout fails.
+            c.joining_fs.reset();
+            c.joined = true;
+            if (output && memory.write(output, std::bit_cast<std::array<uint8_t, 8>>(*c.result)) !=
+                          cpu::CopyResult::ok) return 14;
+            return 0;
+        }
+        return 3;
+    }
+};
+}

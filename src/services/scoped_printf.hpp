@@ -28,7 +28,38 @@ inline uint64_t scoped_printf(cpu::GuestMemory& memory, const cpu::Registers& r)
                 continue;
             }
             if (!wide && byte == '%') ++length;
-            else if (!wide && byte == 'p' && used < args.size()) {
+            else if (byte == 's' && used < args.size()) {
+                const auto address = args[used++];
+                if (!address) length += 6; // (null)
+                else if (wide) {
+                    // Guest UTF-16, console UTF-8 byte count. Never copy output to the host.
+                    unsigned n = 0;
+                    auto unit = [&]() {
+                        if (n == 4096) throw std::runtime_error("scoped_printf_unterminated");
+                        const unsigned offset = 2 * n++;
+                        std::array<uint8_t, 2> bytes{};
+                        if (address > UINT64_MAX - offset - 1 ||
+                            memory.read(address + offset, bytes) != cpu::CopyResult::ok)
+                            throw std::runtime_error("scoped_printf_read_denied");
+                        return bytes[0] | (bytes[1] << 8);
+                    };
+                    while (const int c = unit()) {
+                        if (c >= 0xd800 && c <= 0xdfff) {
+                            if (c >= 0xdc00 || (unit() & 0xfc00) != 0xdc00)
+                                throw std::runtime_error("invalid_scoped_printf_encoding");
+                            length += 4;
+                        } else length += c < 128 ? 1 : c < 2048 ? 2 : 3;
+                    }
+                } else for (unsigned n = 0; ; ++n) {
+                    if (n == 4096) throw std::runtime_error("scoped_printf_unterminated");
+                    uint8_t c{};
+                    if (address > UINT64_MAX - n ||
+                        memory.read(address + n, {&c, 1}) != cpu::CopyResult::ok)
+                        throw std::runtime_error("scoped_printf_read_denied");
+                    if (!c) break;
+                    ++length;
+                }
+            } else if (!wide && byte == 'p' && used < args.size()) {
                 const auto value = args[used++];
                 length += value ? (std::bit_width(value) + 3) / 4 : 1;
             } else if ((byte == 'd' || byte == 'i' || byte == 'u') && used < args.size()) {
