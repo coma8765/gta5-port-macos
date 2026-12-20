@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fallback_format.hpp"
 #include "ps5/cpu.hpp"
 
 #include <algorithm>
@@ -13,12 +14,13 @@ namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt.
 // AnyPS5 7251c7a8 core/libs/prx/libc/src/Strings.cpp:30-32,70-95,
 // 692-698,748-782,1121-1145 and StringExtensions.cpp:230-235.
-inline constexpr std::array<std::string_view, 10> fallback_libc_nids{
+inline constexpr std::array<std::string_view, 11> fallback_libc_nids{
     "DfivPArhucg", "8u8lPzUEq+U", // memcmp, memchr
     "Ovb2dSJOAuE", "aesyjrHVWy4", // strcmp, strncmp
     "ob5xAW4ln-0", "9yDWMxEFdJU", // strchr, strrchr
     "5jNubw4vlAA", "6sJWiWSRuqk", // strnlen, strncpy
-    "pNtJdE3x49E", "E8wCoUEbfzk"  // wcscmp, wcsncmp
+    "pNtJdE3x49E", "E8wCoUEbfzk", // wcscmp, wcsncmp
+    "u0XOsuOmOzc" // vswprintf
 };
 
 // Scoped primary memcmp and any missing-import adapter use the same binary
@@ -44,7 +46,8 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
                               const cpu::Registers& r) {
     constexpr uint64_t string_limit = 4096, binary_limit = 1u << 20;
     const auto& [compare_bytes, find_byte, compare, compare_n, find_first, find_last,
-                 length_n, copy_n, compare_wide, compare_wide_n] = fallback_libc_nids;
+                 length_n, copy_n, compare_wide, compare_wide_n, format] = fallback_libc_nids;
+    if (nid == format) return scoped_vswprintf(memory, r);
     auto unit = [&](uint64_t base, uint64_t i, uint64_t width = 1) -> int {
         std::array<uint8_t, 2> bytes{};
         if (!base || base > UINT64_MAX - i * width - (width - 1) ||
