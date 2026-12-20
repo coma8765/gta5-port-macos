@@ -1,4 +1,5 @@
 #include "loader/internal.hpp"
+#include "loader/initializers.hpp"
 
 #include <algorithm>
 #include <set>
@@ -125,6 +126,45 @@ void initialize(Plan& plan) {
     };
     visit(visit, 0);
 }
+}
+
+std::vector<ModuleStartup> initializer_plan(const Plan& plan, std::optional<uint64_t> entry_call) {
+    if (plan.modules.empty() || plan.initialization.size() != plan.modules.size())
+        throw std::runtime_error("incomplete_initialization");
+    std::map<std::string_view, size_t> indices;
+    for (size_t i = 0; i < plan.modules.size(); ++i)
+        if (!indices.emplace(plan.modules[i].name, i).second)
+            throw std::runtime_error("ambiguous_initializer_module");
+
+    std::vector<ModuleStartup> steps;
+    std::set<std::string_view> ready;
+    for (const auto& name : plan.initialization) {
+        auto it = indices.find(name);
+        if (it == indices.end()) throw std::runtime_error("unknown_initializer_module");
+        const auto index = it->second;
+        const auto& m = plan.modules[index].module;
+        for (const auto& candidate : m.candidates)
+            if (candidate.reason.empty() && !ready.contains(candidate.path))
+                throw std::runtime_error("invalid_initialization_order");
+        if (!ready.insert(name).second) throw std::runtime_error("duplicate_initializer_module");
+        if (m.unsupported_preinit) throw std::runtime_error("unsupported_preinit_array");
+        if (entry_call) {
+            if (index || plan.modules.size() != 1 || m.elf_type != 0xfe10 || m.abi != 0x209 ||
+                m.init != entry_call || m.init_array || m.init_array_size || m.entry == *entry_call)
+                throw std::runtime_error("native_init_owner_unverified");
+            steps.push_back({index, InitializerOwner::entry});
+        } else {
+            if (m.module_kind != "elf" || (m.elf_type != 2 && m.elf_type != 3) || m.abi)
+                throw std::runtime_error("unsupported_startup_abi");
+            if (m.init_array.has_value() != bool(m.init_array_size) || m.init_array_size % 8 ||
+                m.init_array_size > 65536)
+                throw std::runtime_error("invalid_initializer_array");
+            steps.push_back({index, m.init || m.init_array ? InitializerOwner::loader
+                                                          : InitializerOwner::none});
+        }
+    }
+    if (steps.back().index != 0) throw std::runtime_error("invalid_initialization_order");
+    return steps;
 }
 
 bool valid_runtime_address(const Plan& plan, const Provider& provider) {

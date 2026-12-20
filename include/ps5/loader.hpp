@@ -56,6 +56,9 @@ struct LinkOptions {
     // An all-runtime profile for one native main image. Cannot be combined
     // with unscoped offers or hand-written import overrides.
     std::vector<NativeDependency> native_dependencies;
+    // Catalog mode selects only modules requested by this guest. The default
+    // keeps the exact dependency contract for pinned launchers.
+    bool select_requested_dependencies{};
 };
 
 enum class BindingDecision { relative, bound, weak_zero, deferred, rejected };

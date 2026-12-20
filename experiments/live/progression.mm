@@ -658,13 +658,13 @@ SubmissionDisposition RealtimeProgression::submit(const Result& result, cpu::Eng
 }
 
 RealtimeGameplay::RealtimeGameplay(Path path, bool compact_readbacks, bool advance, bool record)
-    : directory(std::move(path)), compact(compact_readbacks),
-      benchmark_advance(advance), benchmark_record(record) {
+    : directory(std::move(path)), benchmark(std::in_place, advance, record),
+      source([this] { return sample_script(); }), compact(compact_readbacks) {
     require(mkdir(directory.c_str(), 0700) == 0, "realtime_gameplay_directory_create_failed");
 }
 
 void RealtimeGameplay::failed(const Result& result, std::string_view reason) {
-    if (reason != "realtime_shader_cache_miss" ||
+    if (!benchmark || reason != "realtime_shader_cache_miss" ||
         std::filesystem::exists(directory / std::to_string(result.submission_for_file()->sequence))) return;
     record_live_submission(directory, result);
     save(directory / std::to_string(result.submission_for_file()->sequence) / "failed", reason);
@@ -674,23 +674,15 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
                                const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba) {
     if (hold.retire())
         std::clog << "PAD_RELEASE " << timing.sequence << " samples=" << hold_samples << std::endl;
-    nonblack_pixels = count_rgb(rgba);
-    // The intro is visible before the verified menu. Never send Cross on a logo.
-    if (!menu_seen && timing.sequence == 962)
-        intro_digest = sha256(rgba);
-    const bool intro = !menu_seen && timing.sequence < 963;
-    if (intro && (!compact || benchmark_advance)) return;
-    // In unattended runs the only scripted input is the verified menu Cross.
-    // Completion, guest writes, pixel counting and pad sampling still run.
-    if (menu_seen && benchmark_advance && !benchmark_record) return;
+    if (!observe(timing, rgba, [&] { return sha256(rgba); })) return;
+    const bool intro = benchmark->intro(timing);
     if (!nonblack_pixels) {
-        require(timing.sequence != 963 || menu_seen, "realtime_expected_menu_black");
         last_color.clear();
         return;
     }
 
     const auto digest = sha256(rgba);
-    if (digest == last_color && (intro || menu_seen)) return;
+    if (digest == last_color && (intro || benchmark->allow_compact())) return;
     const auto frame = directory / std::to_string(timing.sequence);
     const auto& capture = *result.submission_for_file();
     const auto decoded = decode_dynamic_frame_metadata(capture);
@@ -699,7 +691,7 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
     const auto attachment = match_registered_attachment(*decoded.frame, *result.submission_registration);
     const auto& surface = attachment.surface;
     std::string receipt_digest;
-    if (compact && (intro || menu_seen)) {
+    if (compact && (intro || benchmark->allow_compact())) {
         require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
         uLongf size = compressBound(rgba.size());
         std::vector<uint8_t> compressed(size);
@@ -735,22 +727,10 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
     last_color = digest;
 
     StepControl action{};
-    if (!menu_seen) {
-        // Verify a complete reference pair. Never accept a tolerance or a
-        // mixture of the two devices' intro and menu readbacks.
-        const bool known_pair =
-            (intro_digest == "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91" &&
-             digest == "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1") ||
-            (intro_digest == "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2" &&
-             digest == "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad");
-        require(timing.sequence == 963 && timing.queue == 1 && timing.slot == 0 && timing.display_ticket == 482 &&
-                nonblack_pixels == 4233724 && known_pair,
-                "realtime_menu_did_not_match");
-        menu_seen = true;
-        save(frame / "step-control", "cross\n" + receipt_digest + "\n");
-        action = StepControl::cross;
-    } else if (benchmark_advance) {
-        action = StepControl::advance;
+    if (auto scripted = benchmark->captured(timing, nonblack_pixels, digest)) {
+        action = *scripted;
+        if (action == StepControl::cross)
+            save(frame / "step-control", "cross\n" + receipt_digest + "\n");
     } else {
         const auto command = frame / "step-control";
         std::clog << "RT_DECISION " << timing.sequence << '\n' << std::flush;
@@ -783,7 +763,7 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
     }
 }
 
-services::Pad::Input RealtimeGameplay::sample_pad() {
+services::Pad::Input RealtimeGameplay::sample_script() {
     services::Pad::Input input{};
     if (hold.active()) {
         ++hold_samples;

@@ -1,6 +1,43 @@
+#include "realtime_shader_cache.hpp"
 #include "realtime_shader_cache_entries.hpp"
+#include "realtime_shader_request.hpp"
+
+#include <unistd.h>
+#include <fstream>
 
 using namespace ps5::gpu;
+
+bool test_requests(const std::filesystem::path& directory) {
+    using namespace std::chrono;
+    if (!realtime_shader_index_missing(directory)) return false;
+    create_shader_requests(directory);
+    if (!realtime_shader_index_missing(directory)) return false;
+    const auto index = directory / "index.json";
+    std::ofstream(index) << "{";
+    if (realtime_shader_index_missing(directory) || realtime_shader_index_missing(index)) return false;
+    std::filesystem::remove(index);
+    std::filesystem::create_symlink("absent", index);
+    if (realtime_shader_index_missing(directory) || realtime_shader_index_missing(index)) return false;
+
+    auto fails = [](auto action, std::string_view expected) {
+        try { action(); }
+        catch (const std::runtime_error& error) { return expected == error.what(); }
+        return false;
+    };
+    auto wait = [&](std::stop_token token = {}, milliseconds timeout = seconds(1)) {
+        wait_for_shader_export(directory, token, steady_clock::now() + timeout);
+    };
+    if (!fails([&] { wait({}, milliseconds(10)); }, "realtime_export_timeout")) return false;
+    std::ofstream(directory / "export.ready") << "1";
+    wait();
+    if (!fails([&] { create_shader_requests(directory); }, "realtime_shader_request_directory_create_failed"))
+        return false;
+    std::stop_source stop;
+    stop.request_stop();
+    if (!fails([&] { wait(stop.get_token()); }, "cancelled")) return false;
+    std::ofstream(directory / "export.failed") << "1";
+    return fails([&] { wait(); }, "realtime_export_failed");
+}
 
 int main() {
     RealtimeShaderCacheEntries cache;
@@ -29,4 +66,10 @@ int main() {
         if (!pinned.seed(std::to_string(i), {})) return 8;
     pinned.remember("extra", first);
     if (pinned.size() != 1024 || pinned.lookup("extra") || pinned.seed("extra", {})) return 9;
+
+    char root[] = "shader-cache-XXXXXX";
+    if (!mkdtemp(root)) return 10;
+    const bool passed = test_requests(std::filesystem::path(root) / "requests");
+    std::filesystem::remove_all(root);
+    if (!passed) return 11;
 }

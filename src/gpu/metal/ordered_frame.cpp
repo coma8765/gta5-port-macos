@@ -17,8 +17,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
     for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
     reset_state = frame.reset_state;
     flip = frame.flip;
-    if (registration.handle != flip.handle || registration.slot != flip.buffer ||
-        (frame.rendering_wait && frame.rendering_wait->handle != registration.handle))
+    if (!frame.matches_flip_registration(registration.handle, registration.slot))
         throw Error{"ordered_flip_registration_mismatch", flip.offset, 0, 0, "packet"};
     flip_target = rgba_tiles(registration.address, registration.width, registration.height);
     if (registration.row_bytes != flip_target.width * 4)

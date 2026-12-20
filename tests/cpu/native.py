@@ -187,9 +187,10 @@ def shader_mapping(site, index, label, output, source, size):
     """
 
 
-def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False, pad=False):
+def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False,
+                pad=False, return_probe=None):
     flags = []
-    if libc:
+    if libc or return_probe:
         deps = ("libc.prx", "libc", "spare")
         if intent:
             deps += ("libSceNpGameIntent.prx", "libSceNpGameIntent", "spare2",
@@ -215,6 +216,11 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
     assemble(root, llvm, "eboot.bin", f"""
         .text
         .global _start, begin
+        .if {int(return_probe == 0x9000)}
+            # Move the entry and change PLT order and count without executing this call.
+            call FillServiceXXXX@PLT
+            .p2align 5
+        .endif
         _start:
             push %rbp
             mov %rsp, %rbp
@@ -225,7 +231,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov (%rdi), %r14d
             mov %rsi, %rbx
             lea 8(%rdi), %r15
-            call {"FirstImportXXXX" if libc else "probe"}@PLT
+            call {"FirstImportXXXX" if libc or return_probe else "probe"}@PLT
             mov %rbx, %rdi
             call {"ExitHandlerXXXX@PLT" if libc else "check_callback"}
             lea {"exit_callback" if libc else "marker"}(%rip), %rdi
@@ -259,6 +265,10 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             .org 0x69, 0x90
         .else
             mov marker(%rip), %eax
+        .if {int(bool(return_probe))}
+            # Signal the post-RET marker through a distinct deferred boundary.
+            call ExitHandlerXXXX@PLT
+        .endif
             int3
             ud2
         check_callback:
@@ -1788,13 +1798,13 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
         callback_table: .zero 656
         callback_result: .quad 0
         .endif
-    """, "-pie", "-Ttext=0x2000", "-init", "begin", "-z", "lazy",
+    """, "-pie", f"-Ttext={return_probe or 0x2000:#x}", "-init", "begin", "-z", "lazy",
              "--unresolved-symbols=ignore-all", *flags)
     path = root / "eboot.bin"
     data = bytearray(path.read_bytes())
     struct.pack_into("<H", data, 7, 0x209)
     struct.pack_into("<H", data, 16, 0xfe10)
-    path.write_bytes(native_imports(data, intent, video, user, pad) if libc else data)
+    path.write_bytes(native_imports(data, intent, video, user, pad) if libc or return_probe else data)
 
 
 if __name__ == "__main__":
@@ -1804,6 +1814,10 @@ if __name__ == "__main__":
         make_native(root, Path(sys.argv[2]), libc)
         command = [sys.argv[1], root / "eboot.bin"]
         status = subprocess.call(command)
+        for text in (0x2000, 0x9000):
+            if status == 0 and not libc:
+                make_native(root, Path(sys.argv[2]), return_probe=text)
+                status = subprocess.call([*command, hex(text)])
         if status == 0 and libc:
             make_native(root, Path(sys.argv[2]), libc=True, constructors=True)
             status = subprocess.call([*command, "--constructors"])

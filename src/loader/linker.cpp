@@ -244,20 +244,30 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
 void link(Plan& plan, const LinkOptions& options, const LegacyServices& services) {
     auto imports = collect_imports(plan);
     LinkOptions native;
-    const bool profile = !options.native_dependencies.empty();
+    const bool profile = options.select_requested_dependencies || !options.native_dependencies.empty();
+    std::vector<NativeDependency> selected;
+    const auto* dependencies = &options.native_dependencies;
     std::string error;
     if (profile) {
         if (!options.imports.empty() || !options.providers.empty())
             error = "mixed_native_providers";
-        else
-            error = qualify_native(plan, options.native_dependencies, native);
+        else {
+            if (options.select_requested_dependencies && plan.modules.size() == 1) {
+                const auto& names = plan.modules.front().module.dependencies;
+                const std::set<std::string_view> requested(names.begin(), names.end());
+                for (const auto& candidate : options.native_dependencies)
+                    if (requested.contains(candidate.dependency)) selected.push_back(candidate);
+                dependencies = &selected;
+            }
+            error = qualify_native(plan, *dependencies, native);
+        }
     }
     const auto& descriptors = profile ? native : options;
     if (error.empty() && !qualify(imports, descriptors)) error = "invalid_import_metadata";
     const bool valid = error.empty();
     if (!valid) plan.blockers.push_back(error);
     else {
-        for (const auto& dep : options.native_dependencies)
+        for (const auto& dep : *dependencies)
             plan.stateless_dependencies.insert(dep.dependency);
     }
     const auto providers = valid ? scope(plan, descriptors) : Scope{};
