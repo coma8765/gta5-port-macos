@@ -118,6 +118,7 @@ def steady(lines, first, last):
             "fex_ns", "fallback_ns", "fallback_calls", "engine_ns", "fp_helpers",
             "services", "direct_jumps", "loads", "stores", "branches", "link_hits", "memory_declines")
     link_keys = ("block_exits", "chained", "fused", "side_exits")
+    ir_keys = ("ir_hits", "ir_misses", "ir_continued", "ir_late_misses")
     schema = None
     rows = {}
     for line in lines:
@@ -125,13 +126,28 @@ def steady(lines, first, last):
             seq, *values = map(int, line.split()[1:])
             require(seq not in rows, f"duplicate CPU frame {seq}")
             if schema is None:
-                schema = keys if len(values) == len(keys) else keys + link_keys
+                schema = keys
+                if len(values) > len(schema):
+                    schema += link_keys
+                if len(values) > len(schema):
+                    schema += ir_keys
             row = dict(zip(schema, values, strict=True))
             row["fallback_instructions"] = (row["charged"] - row["native"] - row["fp_helpers"]
                                             - row["services"] - row["direct_jumps"])
             rows[seq] = row
     require(all(i in rows for i in range(first, last + 1)), "missing CPU frame counters")
     require(last > first, "empty CPU sample")
+    if "ir_hits" in rows[first]:
+        # Each completed checked MOV contributes one load/store. A late
+        # miss follows at least one nonterminal hit within the same call.
+        for seq in range(first, last + 1):
+            current = rows[seq]
+            previous = rows[seq - 1] if seq > first else {}
+            step = {k: current[k] - previous.get(k, 0) for k in ir_keys + ("loads", "stores", "calls")}
+            hits, misses, continued, late = (step[k] for k in ir_keys)
+            require(0 <= late <= continued <= hits <= step["loads"] + step["stores"]
+                    and late <= misses <= step["calls"],
+                    f"inconsistent checked MOV counters at frame {seq}")
     delta = {k: rows[last][k] - rows[first][k] for k in rows[first]}
     require(delta["native"] > 0 and delta["charged"] >= delta["native"],
             "no native gameplay or invalid accounting")
@@ -141,6 +157,9 @@ def steady(lines, first, last):
     if "chained" in delta:
         require(0 <= delta["fused"] <= delta["chained"] <= delta["block_exits"] and
                 0 <= delta["side_exits"] <= delta["calls"], "inconsistent native link counters")
+    if "ir_hits" in delta:
+        attempts = delta["ir_hits"] + delta["ir_misses"]
+        result["ir_hit_fraction"] = delta["ir_hits"] / attempts if attempts else None
     # Includes adapter work, register transfers and scalar helpers inside dispatch.
     result["dispatcher_overhead_ms"] = (result["primary_dispatch_ns"] - result["fex_ns"]) / 1e6
     result["engine_residual_ms"] = (result["engine_ns"] - result["fallback_ns"] - result["fex_ns"]) / 1e6

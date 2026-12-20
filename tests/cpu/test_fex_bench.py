@@ -98,6 +98,25 @@ class FallbackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.steady(lines[:2] + [bad], 1, 3)
 
+    def test_checked_moves(self):
+        def linked(i):
+            fields = frame(i).split()
+            fields[25] = str(5 * i)  # cumulative loads
+            return " ".join(fields) + f" {6*i} {3*i} {2*i} {i}"
+        lines = [linked(i) for i in range(1, 4)]
+        self.assertNotIn("ir_hits", bench.steady(lines, 1, 3))
+        empty = [line + " 0 0 0 0" for line in lines]
+        self.assertIsNone(bench.steady(empty, 1, 3)["ir_hit_fraction"])
+        checked = [line + suffix for line, suffix in zip(lines,
+                   [" 4 2 3 1", " 7 3 5 2", " 10 4 7 3"])]
+        stats = bench.steady(checked, 1, 3)
+        self.assertEqual([stats[k] for k in ("ir_hits", "ir_misses", "ir_continued",
+                         "ir_late_misses", "ir_hit_fraction")], [3, 1, 2, 1, .75])
+        for suffix in ("", " 7", " 3 3 3 1", " 7 3 7 2", " 7 3 5 3",
+                       " 7 3 3 2", " 10 3 5 2", " 7 6 5 2", " 7 3 5 2 1"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                bench.steady([checked[0], lines[1] + suffix, checked[2]], 1, 3)
+
     def test_csv(self):
         stats = bench.steady(self.legacy + self.samples, 1, 2)
         with tempfile.TemporaryDirectory() as folder:
