@@ -480,6 +480,28 @@ void boundary(bool store, unsigned suffix) {
         check(std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0, "partial load changed XMM0");
 }
 
+void low_double_store() {
+    for (bool guarded : {false, true}) {
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07,        // vmovdqu (%rdi), %ymm0
+            0xc5,0xf9,0x13,0x47,0x21,   // vmovlpd %xmm0, 33(%rdi)
+            0xcc,
+        });
+        auto input = pattern(71), expected = pattern(3);
+        cpu->write(data, input);
+        cpu->write(data+32, expected);
+        if (guarded) enable_native_instruction_guard(*cpu);
+        auto t = cpu->create({.rip=code,.rdi=data});
+        auto exit = run(*cpu,t,1);
+        check(exit.reason==Reason::budget && exit.state.rip==code+4 &&
+              read(*cpu,data+32)==expected, "VMOVLPD ran before its budget");
+        std::copy_n(input.begin(),8,expected.begin()+1);
+        exit = run(*cpu,t,1);
+        check(exit.reason==Reason::budget && exit.state.rip==code+9 &&
+              read(*cpu,data+32)==expected, "VMOVLPD store extent");
+    }
+}
+
 void saved_double() {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x4f, 0x40, // vmovdqu 64(%rdi), %ymm1
@@ -1527,6 +1549,7 @@ int main(int argc, char** argv) try {
         boundary(store, 0);
         boundary(store, store ? 4 : 2);
     }
+    low_double_store();
     saved_double();
     scalar_moves();
     scalar_add();
