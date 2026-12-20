@@ -2,9 +2,13 @@
 
     python3 -B tools/inventory_compare.py --probe build/ps5_inventory_probe SOURCE
 
-SOURCE must remain unchanged across both reads. Exit 0 means both static
+SOURCE must remain unchanged across all three reads. Exit 0 means both static
 reports completed, even when blocked. Exit 1 means inspection failed.
 Counts cover relocation decisions across mapped modules. Null means unknown.
+entry_relocations counts raw ELF relocation types in the entry module only,
+separately for DT_RELA and DT_JMPREL (plt). The scan allows 1,048,576 records
+combined and 256 types per table. It does not qualify targets or symbols for
+binding. A reason replaces unavailable counts. Mapping limits still apply.
 Deferred calls must stop before use. No execution or display is tested.
 """
 import argparse
@@ -43,6 +47,10 @@ def main():
     run = subprocess.run([args.probe, "--compare", args.source], stdout=subprocess.PIPE)
     reports = json.loads(run.stdout)
     result = {name: summarize(reports[name]) for name in ("bare", "launch")}
+    tables = reports["entry_relocations"]
+    if "reason" not in tables:
+        tables["total"] = sum(sum(types.values()) for types in tables.values())
+    result["entry_relocations"] = tables
     result.update(schema_version=1, executed=False, launch_profile="execute-launch realtime headless-audio",
                   gpu_completion="unknown", presentation="unknown", interaction="unknown")
     print(json.dumps(result, indent=2))

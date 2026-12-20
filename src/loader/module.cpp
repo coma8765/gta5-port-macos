@@ -1,4 +1,5 @@
 #include "loader/module.hpp"
+#include "loader/relocation_inventory.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -124,7 +125,7 @@ size_t symbol_count(const Module& m, Bytes file, const std::map<uint64_t, uint64
     throw std::runtime_error("invalid_gnu_hash");
 }
 
-void inventory(Module& m, Bytes file, Bytes dynamic) {
+void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts) {
     if (dynamic.size() % 16 || dynamic.size() > 65536)
         throw std::runtime_error("invalid_dynamic");
     std::map<uint64_t, uint64_t> tags;
@@ -138,6 +139,9 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
         else {
             if ((tag == 12 || tag == 25 || tag == 27 || tag == 32 || tag == 33) && tags.contains(tag))
                 throw std::runtime_error("duplicate_initializer_tag");
+            if (counts && tags.contains(tag) &&
+                (tag == 2 || tag == 7 || tag == 8 || tag == 9 || tag == 20 || tag == 23))
+                throw std::runtime_error("duplicate_relocation_tag");
             tags[tag] = value;
         }
     }
@@ -196,15 +200,32 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
             }
         }
     }
+    size_t remaining = 1u << 20; // Aggregate scan only, both tables together.
+    Bytes ordinary;
     auto rela = [&](Bytes entries, bool plt) {
-        if (entries.size() % 24 || entries.size() > 24 * 65536)
+        if (entries.size() % 24 || (!counts && entries.size() > 24 * 65536))
             throw std::runtime_error("invalid_rela");
+        if (counts) {
+            if (entries.size() / 24 > remaining) throw std::runtime_error("relocation_scan_limit");
+            remaining -= entries.size() / 24;
+            if (!plt) ordinary = entries;
+            else if (!ordinary.empty() && !entries.empty() &&
+                     ordinary.data() < entries.data() + entries.size() &&
+                     entries.data() < ordinary.data() + ordinary.size())
+                throw std::runtime_error("overlapping_relocation_tables");
+        }
         for (size_t i = 0; i < entries.size(); i += 24) {
             auto target = get(entries, i);
             auto type = get<uint32_t>(entries, i+8);
-            ++m.relocation_counts[type];
-            m.relocations.push_back({target, get<int64_t>(entries, i+16), type,
-                                     get<uint32_t>(entries, i+12), plt});
+            if (counts) {
+                auto& types = plt ? counts->plt : counts->rela;
+                ++types[type];
+                if (types.size() > 256) throw std::runtime_error("relocation_type_limit");
+            } else {
+                ++m.relocation_counts[type];
+                m.relocations.push_back({target, get<int64_t>(entries, i+16), type,
+                                         get<uint32_t>(entries, i+12), plt});
+            }
             if (type != 8) continue;
             if (get<uint32_t>(entries, i + 12) ||
                 !std::any_of(m.segments.begin(), m.segments.end(), [&](Segment seg) {
@@ -212,7 +233,7 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
                            target - seg.vaddr <= seg.memsz - 8;
                 }))
                 throw std::runtime_error("invalid_relative");
-            m.relative.push_back({target, get<int64_t>(entries, i+16)});
+            if (!counts) m.relative.push_back({target, get<int64_t>(entries, i+16)});
         }
     };
     if (tags.contains(7) || tags.contains(8)) {
@@ -225,6 +246,8 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
     }
     if (tags.contains(17) || tags.contains(36))
         throw std::runtime_error("unsupported_relocation_table");
+
+    if (counts) return;
 
     // Retain the relocation inventory even if symbols cannot be interpreted.
     // The mapping planner treats symbol_error as a startup blocker.
@@ -244,9 +267,8 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
         }
     }
 }
-}
 
-Module inspect(Bytes file, bool main_program) {
+Module parse(Bytes file, bool main_program, RelocationInventory* counts) {
     Wrapper wrapper(file);
     Bytes elf = wrapper.elf;
     auto type = get<uint16_t>(elf, 16);
@@ -308,7 +330,18 @@ Module inspect(Bytes file, bool main_program) {
         return offset;
     };
     if (m.tls && m.tls->filesz) m.tls->offset = physical(*m.tls);
-    if (dynamic) inventory(m, file, range(file, physical(*dynamic), dynamic->filesz));
+    if (dynamic) inventory(m, file, range(file, physical(*dynamic), dynamic->filesz), counts);
     return m;
+}
+}
+
+Module inspect(Bytes file, bool main_program) {
+    return parse(file, main_program, nullptr);
+}
+
+RelocationInventory count_relocations(Bytes file) {
+    RelocationInventory counts;
+    parse(file, true, &counts);
+    return counts;
 }
 }

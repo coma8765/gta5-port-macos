@@ -115,3 +115,75 @@ with tempfile.TemporaryDirectory() as scratch:
     assert summarize(pinned)["counts"]["deferred"] == 2
     pinned["bindings"].pop()
     assert summarize(pinned)["counts"] is None
+
+    assert doc["entry_relocations"] == {"rela": {}, "plt": {"7": 2}, "total": 2}
+
+    # A file-backed read-only table area and a separate writable BSS for slots.
+    ordinary, slots = 708204, 1636
+    base, writable = 0x400000, 0x4000000
+    start = 4096
+    jump = start + ordinary * 24
+    end = jump + slots * 24
+    image = bytearray(end)
+    struct.pack_into("<16sHHIQQQIHHHHHH", image, 0, b"\x7fELF\x02\x01\x01", 2, 62, 1,
+                     base + 512, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+    image[512] = 0xc3
+    # A single undefined function shared by all JUMP_SLOT entries.
+    image[640:646] = b"\0work\0"
+    struct.pack_into("<IBBHQQ", image, 704 + 24, 1, 0x12, 0, 0, 0, 0)
+    struct.pack_into("<5I", image, 768, 1, 2, 1, 0, 0)
+    tags = [(7, base + start), (8, ordinary * 24), (9, 24),
+            (23, base + jump), (2, slots * 24), (20, 7),
+            (5, base + 640), (10, 6), (6, base + 704), (11, 24), (4, base + 768), (0, 0)]
+    dynamic = 256
+    for i, pair in enumerate(tags):
+        struct.pack_into("<QQ", image, dynamic + 16 * i, *pair)
+    for i, (kind, flags, offset, addr, size, memory) in enumerate([
+            (1, 5, 0, base, end, end),
+            (1, 6, 0, writable, 0, (ordinary + slots) * 8),
+            (2, 4, dynamic, base + dynamic, len(tags) * 16, len(tags) * 16)]):
+        struct.pack_into("<IIQQQQQQ", image, 64 + i * 56, kind, flags, offset, addr, addr,
+                         size, memory, 8)
+    for i in range(ordinary + slots):
+        info = 8 if i < ordinary else (1 << 32) | 7
+        struct.pack_into("<QQq", image, start + i * 24, writable + 8 * i, info, 0)
+    entry.write_bytes(image)
+    large = compare(source)
+    assert large["entry_relocations"] == {"rela": {"8": ordinary}, "plt": {"7": slots},
+                                          "total": ordinary + slots}, large
+    for mode in ("bare", "launch"):
+        assert large[mode]["reason"] == "eboot.bin:invalid_rela"
+        assert large[mode]["counts"] is None and large[mode]["status"] == "blocked"
+    pinned = json.loads(subprocess.check_output([probe, source]))
+    assert pinned["reason"] == "eboot.bin:invalid_rela" and not pinned["bindings"]
+
+    def corrupt(offset, value, reason):
+        with entry.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(struct.pack("<Q", value))
+        result = compare(source)
+        assert result["entry_relocations"] == {"reason": reason}, result
+        with entry.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(image[offset:offset + 8])
+
+    corrupt(jump - 24, base, "invalid_relative")
+    corrupt(dynamic + 24, ordinary * 24 - 1, "invalid_rela")
+    corrupt(dynamic + 56, base + jump + 1, "unbacked_address")
+    corrupt(dynamic + 56, base + jump - 24, "overlapping_relocation_tables")
+    corrupt(dynamic + 80, 7, "duplicate_relocation_tag")
+    with entry.open("r+b") as stream:
+        for i in range(257):
+            stream.seek(start + i * 24 + 8)
+            stream.write(struct.pack("<I", 1000 + i))
+    assert compare(source)["entry_relocations"] == {"reason": "relocation_type_limit"}
+    entry.write_bytes(image)
+    # Exceed the aggregate budget with two individually backed tables.
+    with entry.open("r+b") as stream:
+        limit_end = start + ((1 << 20) + 1) * 24
+        stream.truncate(limit_end)
+        stream.seek(64 + 32)
+        stream.write(struct.pack("<QQ", limit_end, limit_end))
+        stream.seek(dynamic + 72)
+        stream.write(struct.pack("<Q", limit_end - jump))
+    assert compare(source)["entry_relocations"] == {"reason": "relocation_scan_limit"}

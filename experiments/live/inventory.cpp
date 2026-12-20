@@ -1,7 +1,45 @@
 #include "profile.hpp"
+#include "loader/relocation_inventory.hpp"
+#include "runtime/module_read.hpp"
 #include "runtime/preflight.hpp"
 #include <iostream>
 #include <string_view>
+
+namespace {
+void print_types(const std::map<uint32_t, size_t>& types) {
+    std::cout << '{';
+    bool first = true;
+    for (auto [type, count] : types) {
+        if (!first) std::cout << ',';
+        std::cout << '"' << type << "\":" << count;
+        first = false;
+    }
+    std::cout << '}';
+}
+
+void entry_relocations(const char* source) {
+    try {
+        auto tree = ps5::content::open_tree(source);
+        auto entry = ps5::content::describe(*tree).entry;
+        auto item = tree->stat(entry);
+        if (!item || item->directory) throw std::runtime_error("missing_entry");
+        auto counts = ps5::loader::count_relocations(ps5::runtime::read_module(*tree, entry, item->size));
+        std::cout << R"({"rela":)";
+        print_types(counts.rela);
+        std::cout << R"(,"plt":)";
+        print_types(counts.plt);
+        std::cout << '}';
+    } catch (const std::exception& error) {
+        // Never serialize arbitrary exception text or partial counts.
+        std::string_view reason = error.what();
+        if (reason == "relocation_scan_limit" || reason == "relocation_type_limit" ||
+            reason == "overlapping_relocation_tables" || reason == "duplicate_relocation_tag" ||
+            reason == "invalid_relative" || reason == "invalid_rela" || reason == "unbacked_address")
+            std::cout << R"({"reason":")" << reason << R"("})";
+        else std::cout << R"({"reason":"inventory_unavailable"})";
+    }
+}
+}
 
 int main(int argc, char** argv) {
     using namespace ps5::runtime;
@@ -11,7 +49,9 @@ int main(int argc, char** argv) {
         auto launch = preflight(argv[2], Request::check,
             live_profile::profile(live_profile::Through::launch, /*dynamic_agc=*/true,
                                   /*progression=*/true, /*headless_audio=*/true));
-        std::cout << R"({"bare":)" << bare.json << R"(,"launch":)" << launch.json << "}\n";
+        std::cout << R"({"bare":)" << bare.json << R"(,"launch":)" << launch.json << R"(,"entry_relocations":)";
+        entry_relocations(argv[2]);
+        std::cout << "}\n";
         return bare.complete && launch.complete && std::cout ? 0 : 1;
     }
     if (argc != 2) return 2;
