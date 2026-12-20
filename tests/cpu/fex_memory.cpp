@@ -15,6 +15,35 @@ void check(bool ok, const char* message) {
 constexpr uint64_t page = 4096;
 constexpr uint64_t base = 0x1000020000;
 
+void translations() {
+    FexMemory m;
+    auto* bytes = m.map(base, 2 * page, 6);
+    check(m.lookup(base + 9, 1, 4) == bytes + 9, "cold read");
+    check(m.lookup(base + page - 16, 16, 2) == bytes + page - 16, "cached last vector");
+    check(!m.lookup(base, UINT64_MAX, 4) && !m.lookup(base, 0, 4) &&
+          !m.lookup(base, 1, 0) && !m.lookup(base, 1, page), "invalid cached request");
+
+    m.protect(base + page, page, 4);
+    check(m.lookup(base + page - 8, 16, 4) == bytes + page - 8, "cross-page read");
+    check(!m.lookup(base + page - 8, 16, 2), "cross-page write used first tag");
+    m.protect(base, page, 4);
+    check(!m.lookup(base + 9, 1, 2), "cached write after downgrade");
+    m.protect(base, 2 * page, 6);
+    check(m.lookup(base, 1, 2) == bytes, "write after upgrade");
+
+    constexpr auto alias = base + 256 * page;
+    auto* text = m.map(alias, page, 7);
+    check(m.lookup(alias, 1, 1) == text && !m.immutable(alias, 1), "colliding execute");
+    check(!m.lookup(alias, 1, 2) && !m.lookup(alias, 1, 3) && !m.lookup(alias, 1, 7),
+          "cached writable text");
+    check(m.lookup(base, 1, 2) == bytes, "colliding translation");
+    m.discard_unpublished(base, 2 * page);
+    check(!m.lookup(base, 1, 4), "discarded backing cached");
+    auto* replacement = m.map(base, page, 5);
+    check(m.lookup(base, 1, 4) == replacement && m.immutable(base, 1) &&
+          !m.lookup(base, 1, 2) && !m.lookup(base + page, 1, 4), "stale remapping");
+}
+
 void backing() {
     FexMemory m;
     auto cpu = shared_unicorn(m);
@@ -77,6 +106,7 @@ void guest_store() {
 }
 
 int main() try {
+    translations();
     backing();
     guest_store();
 } catch (const std::runtime_error& error) {

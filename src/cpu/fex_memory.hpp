@@ -26,7 +26,23 @@ class FexMemory final {
     // one host object, even if they happen to have adjacent host pointers.
     std::map<uint64_t, Region> regions;
     mutable std::array<const Region*, 256> cache{};
-    const Region* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
+    // Guest page base plus raw ELF permissions in the low bits. A zero
+    // tag cannot authorize any access, including a fetch at address zero.
+    struct Translation {
+        uint64_t tag{};
+        uint8_t* host{};
+    };
+    mutable std::array<Translation, 256> tlb{};
+    uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
+    uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
+        if (!size || !required || required > 7) return nullptr;
+        const auto offset = address % page;
+        const auto& entry = tlb[address / page % tlb.size()];
+        const auto mask = ~(page - 1) | required | forbidden;
+        if (size <= page - offset && (entry.tag & mask) == ((address - offset) | required))
+            return entry.host + offset;
+        return fill(address, size, required, forbidden);
+    }
 public:
     template<class Visitor> void executable_regions(Visitor visit) const {
         for (const auto& [end, region] : regions)
@@ -40,8 +56,14 @@ public:
     // Rollback only, before the backing was accepted by uc_mem_map_ptr.
     void discard_unpublished(uint64_t address, uint64_t size);
     void protect(uint64_t address, uint64_t size, unsigned elf);
-    [[nodiscard]] uint8_t* lookup(uint64_t address, uint64_t size, unsigned elf) const;
-    [[nodiscard]] bool immutable(uint64_t address, uint64_t size) const;
+    [[nodiscard]] uint8_t* lookup(uint64_t address, uint64_t size, unsigned elf) const {
+        // Executable writes must take the invalidating backend path.
+        if ((elf & 3) == 3) return nullptr;
+        return resolve(address, size, elf, elf & 2 ? 1 : 0);
+    }
+    [[nodiscard]] bool immutable(uint64_t address, uint64_t size) const {
+        return resolve(address, size, 1, 2) != nullptr;
+    }
 };
 
 // The caller must destroy the engine before its borrowed memory.
