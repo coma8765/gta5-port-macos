@@ -9,9 +9,8 @@ struct Memory final : cpu::GuestMemory {
     size_t reads{};
     cpu::CopyResult read(uint64_t addr, std::span<uint8_t> out) override {
         ++reads;
-        if (addr >= bytes.size() || out.size() != 2 || !addr) return cpu::CopyResult::unmapped;
-        out[0] = bytes[addr - 1];
-        out[1] = bytes[addr];
+        if (!addr || addr > bytes.size() || out.size() > bytes.size() - (addr - 1)) return cpu::CopyResult::unmapped;
+        for (size_t i = 0; i < out.size(); ++i) out[i] = bytes[addr - 1 + i];
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
@@ -48,6 +47,16 @@ int main() {
     rejects("scoped_wcslen_unterminated", [&] { length(1); });
     memory.bytes[8190] = memory.bytes[8191] = 0;
     if (length(1) != 4095) throw std::logic_error("rejected final terminator");
+
+    auto narrow = [&](uint64_t addr) { return scoped_wide("j4ViWNHEgww", memory, {.rdi = addr}); };
+    memory.bytes[8190] = 0xff;
+    if (narrow(8191) != 1 || narrow(8192) != 0 || narrow(4097) != 4095)
+        throw std::logic_error("wrong byte count");
+    rejects("scoped_strlen_unterminated", [&] { narrow(4096); });
+    memory.bytes.back() = 1;
+    rejects("scoped_strlen_read_denied", [&] { narrow(8192); });
+    rejects("scoped_strlen_read_denied", [&] { narrow(0); });
+    rejects("scoped_strlen_read_denied", [&] { narrow(UINT64_MAX); });
 
     auto classify = [&](uint64_t c, uint64_t type) {
         return scoped_wide("CyXs2l-1kNA", memory, {.rdi = c, .rsi = type});

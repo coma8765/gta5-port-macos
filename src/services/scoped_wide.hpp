@@ -7,7 +7,8 @@ namespace ps5::services {
 // claimore22/ps5rs 6122a08e, data/stubs/by_library/libc.txt.
 inline constexpr std::string_view wcslen_nid = "WkkeywLJcgU";
 inline constexpr std::string_view iswctype_class_nid = "CyXs2l-1kNA";
-inline constexpr std::array scoped_wide_nids{wcslen_nid, iswctype_class_nid};
+inline constexpr std::string_view strlen_nid = "j4ViWNHEgww";
+inline constexpr std::array scoped_wide_nids{wcslen_nid, iswctype_class_nid, strlen_nid};
 
 // AnyPS5 7251c7a8 libc/src/RuneLocale.cpp, GuestRune::Type and _Iswctype.
 // The underscored export takes a class index, not an iswctype bitmask.
@@ -38,16 +39,18 @@ inline bool scoped_ascii_class(uint32_t c, uint64_t type) {
 
 inline uint64_t scoped_wide(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
     if (nid == iswctype_class_nid) return scoped_ascii_class(uint32_t(r.rdi), r.rsi);
-    if (nid != wcslen_nid) throw std::runtime_error("unsupported_scoped_wide");
-    // AnyPS5 libc/src/Strings.cpp::Length counts char16_t units. Read only
-    // through the terminator, even if it ends at the last mapped byte.
+    const bool narrow = nid == strlen_nid;
+    if (!narrow && nid != wcslen_nid) throw std::runtime_error("unsupported_scoped_wide");
+    // AnyPS5 libc/src/Strings.cpp counts bytes for strlen and char16_t
+    // units for wcslen. Never read past the terminator.
+    const uint64_t width = narrow ? 1 : 2;
     for (uint64_t i = 0; i < 4096; ++i) {
         std::array<uint8_t, 2> unit{};
-        if (!r.rdi || r.rdi > UINT64_MAX - 2 * i - 1 ||
-            memory.read(r.rdi + 2 * i, unit) != cpu::CopyResult::ok)
-            throw std::runtime_error("scoped_wcslen_read_denied");
+        if (!r.rdi || r.rdi > UINT64_MAX - width * i - (width - 1) ||
+            memory.read(r.rdi + width * i, std::span(unit).first(width)) != cpu::CopyResult::ok)
+            throw std::runtime_error(narrow ? "scoped_strlen_read_denied" : "scoped_wcslen_read_denied");
         if (!unit[0] && !unit[1]) return i;
     }
-    throw std::runtime_error("scoped_wcslen_unterminated");
+    throw std::runtime_error(narrow ? "scoped_strlen_unterminated" : "scoped_wcslen_unterminated");
 }
 }
