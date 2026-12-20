@@ -46,13 +46,16 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--compare") {
         auto bare = preflight(argv[2], Request::check);
         // bind_realtime sets continue_submission, enabling progression in start.cpp.
-        auto launch = preflight(argv[2], Request::check,
-            live_profile::profile(live_profile::Through::launch, /*dynamic_agc=*/true,
-                                  /*progression=*/true, /*headless_audio=*/true));
-        std::cout << R"({"bare":)" << bare.json << R"(,"launch":)" << launch.json << R"(,"entry_relocations":)";
+        auto options = live_profile::profile(live_profile::Through::launch, /*dynamic_agc=*/true,
+                                  /*progression=*/true, /*headless_audio=*/true);
+        auto launch = preflight(argv[2], Request::check, options);
+        options.select_requested_dependencies = true;
+        auto catalog = preflight(argv[2], Request::check, options);
+        std::cout << R"({"bare":)" << bare.json << R"(,"launch":)" << launch.json
+                  << R"(,"catalog":)" << catalog.json << R"(,"entry_relocations":)";
         entry_relocations(argv[2]);
         std::cout << "}\n";
-        return bare.complete && launch.complete && std::cout ? 0 : 1;
+        return bare.complete && launch.complete && catalog.complete && std::cout ? 0 : 1;
     }
     if (argc != 2) return 2;
     auto report = preflight(argv[1], Request::check, live_profile::profile(live_profile::Through::video_out));

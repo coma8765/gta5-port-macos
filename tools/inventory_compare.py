@@ -2,7 +2,9 @@
 
     python3 -B tools/inventory_compare.py --probe build/ps5_inventory_probe SOURCE
 
-SOURCE must remain unchanged across all three reads. Exit 0 means both static
+bare uses no runtime registry. launch uses the exact realtime profile.
+catalog selects only the modules requested by the guest from that profile.
+SOURCE must remain unchanged across all reads. Exit 0 means all static
 reports completed, even when blocked. Exit 1 means inspection failed.
 Counts cover relocation decisions across mapped modules. Null means unknown.
 entry_relocations counts raw ELF relocation types in the entry module only,
@@ -46,7 +48,7 @@ def main():
     args = parser.parse_args()
     run = subprocess.run([args.probe, "--compare", args.source], stdout=subprocess.PIPE)
     reports = json.loads(run.stdout)
-    result = {name: summarize(reports[name]) for name in ("bare", "launch")}
+    result = {name: summarize(reports[name]) for name in ("bare", "launch", "catalog")}
     tables = reports["entry_relocations"]
     if "reason" not in tables:
         tables["total"] = sum(sum(types.values()) for types in tables.values())

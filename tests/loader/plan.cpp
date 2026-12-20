@@ -454,6 +454,20 @@ static void check_native_profile(const fs::path& root) {
            "eboot.bin:incompatible_callable:1:PrintNumber#D#E");
     reject([](auto& d) { d.exports.pop_back(); }, "eboot.bin:unresolved_symbol:1:SharedValue#D#E");
 
+    auto catalog = options;
+    catalog.native_dependencies.push_back({"unused.prx", "Unused", "Unused", 0x0102, 7, 0,
+                                           NativeStartup::stateless, {}});
+    check(build(files, catalog).blockers.at(0) == "unknown_native_dependency");
+    catalog.select_requested_dependencies = true;
+    auto filtered = build(files, catalog);
+    check(filtered.blockers.empty() && filtered.stateless_dependencies == plan.stateless_dependencies);
+    check(filtered.bindings.size() == plan.bindings.size());
+    catalog.native_dependencies.pop_back();
+    catalog.native_dependencies.pop_back();
+    check(build(files, catalog).blockers.at(0) == "missing_native_dependency");
+    catalog.native_dependencies.push_back(catalog.native_dependencies.front());
+    check(build(files, catalog).blockers.at(0) == "ambiguous_dependency");
+
     auto mixed = options;
     mixed.providers.push_back(*plan.bindings.front().selected);
     check(build(files, mixed).blockers.at(0) == "mixed_native_providers");

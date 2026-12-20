@@ -31,6 +31,9 @@ static void service_return(const std::vector<uint8_t>& bytes, bool shifted) {
     loader::LinkOptions options;
     options.native_dependencies.push_back({"libc.prx", "libc", "libc", 0x101, 1, 0x209,
         loader::NativeStartup::stateless, {{"bzQExy189ZI", loader::SymbolKind::function, service}}});
+    options.select_requested_dependencies = true;
+    options.native_dependencies.push_back({"unused.prx", "unused", "unused", 0x101, 1, 0x209,
+                                           loader::NativeStartup::stateless, {}});
     auto plan = loader::plan_typed("eboot.bin", [&](std::string_view name)
         -> std::optional<std::vector<uint8_t>> {
         if (name == "eboot.bin") return bytes;

@@ -89,7 +89,10 @@ with tempfile.TemporaryDirectory() as scratch:
         return data
 
     generate(1)
-    partial = compare(source)["launch"]
+    single = compare(source)
+    partial = single["launch"]
+    assert single["catalog"]["blockers"] == ["backend_unqualified"], single
+    assert single["catalog"]["counts"]["rejected"] == 0
     assert partial["reason"] == "unknown_native_dependency" and partial["counts"]["rejected"] == 2
     # Trailing padding crosses the per-read boundary without changing the ELF.
     with entry.open("r+b") as stream:
@@ -105,6 +108,7 @@ with tempfile.TemporaryDirectory() as scratch:
     assert doc["launch"]["counts"]["bound"] == doc["launch"]["counts"]["deferred"] == 1, doc
     assert doc["launch"]["blockers"] == ["backend_unqualified"], doc
     assert doc["launch"]["status"] == "blocked"
+    assert doc["catalog"] == doc["launch"]
     pinned = json.loads(subprocess.check_output([probe, source]))
     assert pinned["track"] == "check" and len(pinned["deferred_calls"]) == 2
     assert entry.read_bytes() == data
