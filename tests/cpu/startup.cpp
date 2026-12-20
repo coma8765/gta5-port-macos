@@ -27,6 +27,42 @@ int main(int argc, char** argv) try {
     const std::filesystem::path root(argv[1]);
     const std::array<std::string, 2> args{"main", "probe"};
     GeneratedImages files{{"main", load(root / "main")}, {"first.so", load(root / "first.so")}};
+    const auto plan = loader::plan("main", [&](std::string_view name)
+        -> std::optional<std::vector<uint8_t>> {
+        if (auto it = files.find(name); it != files.end()) return it->second;
+        return std::nullopt;
+    });
+    require(plan.blockers.empty() && plan.initialization.size() == 2, "missing startup graph");
+    auto reject_plan = [&](std::string_view reason, auto mutate) {
+        auto invalid = plan;
+        mutate(invalid);
+        auto fresh = cpu::unicorn();
+        try {
+            prepare_generated(*fresh, invalid, files, args);
+        } catch (const std::runtime_error& error) {
+            if (error.what() != reason) throw;
+            require(!fresh->began_execution() && fresh->create({}) == 0,
+                    "invalid ownership reached execution");
+            return;
+        }
+        throw std::runtime_error("invalid initializer plan accepted");
+    };
+    reject_plan("duplicate_initializer_module", [](auto& p) {
+        p.initialization[1] = p.initialization[0];
+    });
+    reject_plan("invalid_initialization_order", [](auto& p) {
+        std::swap(p.initialization[0], p.initialization[1]);
+    });
+    reject_plan("ambiguous_initializer_module", [](auto& p) {
+        p.modules[1].name = p.modules[0].name;
+        for (auto& binding : p.bindings)
+            if (binding.module == "first.so") binding.module = "main";
+    });
+    reject_plan("duplicate_initializer", [](auto& p) {
+        // Direct DT_INIT aliases the first relocated array element (second).
+        p.modules.front().module.init = 0x200a;
+    });
+
     auto engine = cpu::unicorn();
     const auto deadline = Clock::now() + std::chrono::seconds(1);
     auto thread = start_generated(*engine, files, args, deadline);

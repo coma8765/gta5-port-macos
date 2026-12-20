@@ -1,5 +1,8 @@
+#include "runtime/bounded.hpp"
+#include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <fstream>
 #include <iostream>
@@ -23,10 +26,61 @@ static void rejects(std::string_view expected, F operation) {
     throw std::runtime_error("unexpected native startup acceptance");
 }
 
+static void service_return(const std::vector<uint8_t>& bytes, bool shifted) {
+    constexpr uint64_t service = 0x70001000, callbacks = 0x70000000;
+    loader::LinkOptions options;
+    options.native_dependencies.push_back({"libc.prx", "libc", "libc", 0x101, 1, 0x209,
+        loader::NativeStartup::stateless, {{"bzQExy189ZI", loader::SymbolKind::function, service}}});
+    auto plan = loader::plan_typed("eboot.bin", [&](std::string_view name)
+        -> std::optional<std::vector<uint8_t>> {
+        if (name == "eboot.bin") return bytes;
+        return std::nullopt;
+    }, options);
+    if (!plan.blockers.empty()) throw std::runtime_error(plan.blockers.front());
+    const auto prefix = verify_native_prefix(plan, bytes);
+    const auto& image = plan.modules.front();
+    require(image.module.entry == (shifted ? 0x9020 : 0x2000) &&
+            plan.bindings.size() == (shifted ? 3 : 2), "unexpected native probe layout");
+
+    auto engine = cpu::unicorn();
+    for (const auto& s : image.module.segments) {
+        if (!s.memsz) continue;
+        const auto address = image.bias + s.vaddr;
+        engine->map(address & ~4095ull, ((address % 4096 + s.memsz + 4095) & ~4095ull), s.flags);
+        engine->write(address, std::span(bytes).subspan(s.offset, s.filesz));
+    }
+    PreparedStartup startup;
+    relocate(*engine, plan, startup);
+    require(startup.targets.at(service)->target == prefix.slot &&
+            !startup.targets.contains(service + 1), "wrong native service slot");
+    engine->write(service + 1, std::array<uint8_t, 1>{0xc3});
+    startup.init_env = InitEnv{service, prefix.resume_pc};
+    engine->map(callbacks, 4096, 5);
+    engine->write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
+    engine->map(0x7ffee000, 8192, 6);
+    const auto fs = native_tls(*engine, plan, 0x60000000);
+    const std::array<std::string, 2> args{"alpha", "beta"};
+    startup.entry = native_entry(*engine, plan, bytes, args, 0x7fff0000, fs, callbacks, callbacks + 1);
+
+    Result result;
+    run_prepared(*engine, startup, result, {},
+                 std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    // check_marker requires zero before the guest CALL to begin. The guest
+    // then loads the incremented sentinel before the final five-byte CALL.
+    require(result.init_env_returned && result.reason == "unresolved_call" &&
+            result.target == "8G2LB+A3rzg#D#E" && result.return_pc == startup.entry.rip + 61 &&
+            result.exit.state.rax == 1 && result.exit.state.rsp == startup.entry.rsp - 48,
+            "native service did not return through guest-owned initialization");
+}
+
 int main(int argc, char** argv) try {
-    require(argc == 2, "expected native fixture");
+    require(argc == 2 || argc == 3, "expected native fixture");
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
+    if (argc == 3) {
+        service_return(bytes, std::string_view(argv[2]) == "0x9000");
+        return 0;
+    }
     auto plan = loader::plan("eboot.bin", [&](auto) { return bytes; });
     auto prefix = verify_native_prefix(plan, bytes);
     // Pinned LLD link map and independent disassembly of native.py.
@@ -44,6 +98,14 @@ int main(int argc, char** argv) try {
     bad[0x1112] ^= 1;
     rejects("native_slot_unverified", [&] { verify_native_prefix(plan, bad); });
     rejects("native_text_truncated", [&] { verify_native_prefix(plan, std::span(bytes).first(4096)); });
+    bad = bytes;
+    // Retarget the callback forwarding CALL to the same DT_INIT as the final CALL.
+    auto delta = std::bit_cast<std::array<uint8_t, 4>>(int32_t(*main.init - main.entry - 33));
+    std::copy(delta.begin(), delta.end(), bad.begin() + 0x101d);
+    rejects("duplicate_initializer", [&] { verify_native_prefix(plan, bad); });
+    plan.initialization.clear();
+    rejects("incomplete_initialization", [&] { verify_native_prefix(plan, bytes); });
+    plan.initialization.push_back("eboot.bin");
     main.init_array_size = 8;
     rejects("native_initializers_unverified", [&] { verify_native_prefix(plan, bytes); });
     main.init_array_size = 0;

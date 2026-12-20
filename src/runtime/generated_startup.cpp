@@ -1,3 +1,4 @@
+#include "loader/initializers.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/startup.hpp"
 #include "ps5/loader.hpp"
@@ -59,13 +60,15 @@ uint64_t arguments(cpu::Engine& engine, std::span<const std::string> argv, uint6
     return sp;
 }
 
-std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& plan) {
+std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& plan,
+                                      std::span<const loader::ModuleStartup> steps) {
     std::map<std::string_view, const loader::Mapping*> images;
     std::map<uint64_t, const loader::Binding*> writes;
     for (const auto& image : plan.modules) images.emplace(image.name, &image);
     for (const auto& b : plan.bindings) writes.emplace(b.target, &b);
 
     std::vector<Constructor> calls;
+    std::set<uint64_t> scheduled;
     auto append = [&](const loader::Mapping& owner, uint64_t address) {
         require(calls.size() < 128, "initializer_limit");
         require(std::ranges::any_of(owner.module.segments, [&](auto s) {
@@ -84,10 +87,14 @@ std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& p
                 return owner.callable(name) == address;
             }), "invalid_initializer");
         }
+        // Resolve aliases after relocation, including cross-module references.
+        require(scheduled.insert(address).second, "duplicate_initializer");
         calls.push_back({address, owner.name});
     };
-    for (const auto& name : plan.initialization) {
-        const auto& image = *images.at(name);
+    for (const auto& step : steps) {
+        if (step.owner == loader::InitializerOwner::none) continue;
+        require(step.owner == loader::InitializerOwner::loader, "unexpected_initializer_owner");
+        const auto& image = plan.modules.at(step.index);
         const auto& m = image.module;
         if (m.init) append(image, image.bias + *m.init);
         if (!m.init_array) continue;
@@ -203,12 +210,11 @@ PreparedStartup prepare_generated(cpu::Engine& engine, const loader::Plan& plan,
     if (auto blockers = startup_blockers(plan); !blockers.empty())
         throw std::runtime_error(blockers.front());
     const auto& main = plan.modules.front();
+    const auto steps = loader::initializer_plan(plan);
     Layout layout;
     uint64_t remaining = 16u << 20;
     for (const auto& image : plan.modules) {
         const auto& m = image.module;
-        require(m.module_kind == "elf" && (m.elf_type == 2 || m.elf_type == 3) && !m.abi,
-                "unsupported_startup_abi");
         require(&image == &main || !m.tls, "dependency_tls_unsupported");
         auto file = std::span(files.at(image.name));
         for (const auto& s : m.segments) {
@@ -245,7 +251,7 @@ PreparedStartup prepare_generated(cpu::Engine& engine, const loader::Plan& plan,
     }
     const auto stack = layout.reserve(0x7fff0000 - 2 * page, 2 * page);
     const auto sp = arguments(engine, argv, stack + 2 * page);
-    startup.constructors = constructors(engine, plan);
+    startup.constructors = constructors(engine, plan, steps);
     if (!startup.constructors.empty()) {
         startup.landing = layout.reserve(0x70000000, page);
         engine.map(startup.landing, page, rx);
