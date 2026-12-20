@@ -78,6 +78,16 @@ Use flips 1–30 for warm-up and 31–150 for the throughput measurement.
 and 963 when reached. These are headless readbacks. Keep sample and source
 files private.
 
+The real-time Metal path recognizes the title's multiplicative lighting shader
+by its instruction digest, blend and write masks, draw size, and surface formats.
+If every red sample of its 320 × 180 light mask is zero, the pass retains the
+scene RGB and updates alpha. Any nonzero red sample selects ordinary lighting.
+The GPU checks the current texture after earlier draws finish writing it.
+This compatibility rule can reveal an intentionally dark scene if that shader
+uses a completely empty red channel. It does not reconstruct missing lights.
+The intro may contain colored pixels well before the menu. The automatic input
+test ignores those earlier frames and still requires the exact menu readback.
+
 ### Stepping a headless gameplay session
 
 With the real-time option and silent audio enabled, add

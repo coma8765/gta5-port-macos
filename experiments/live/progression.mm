@@ -673,6 +673,8 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
     if (right.retire())
         std::clog << "PAD_RELEASE " << timing.sequence << " samples=" << right_samples << std::endl;
     nonblack_pixels = count_rgb(rgba);
+    // The intro is visible before the verified menu. Never send Cross on a logo.
+    if (!menu_seen && timing.sequence < 963) return;
     if (!nonblack_pixels) {
         require(timing.sequence != 963 || menu_seen, "realtime_expected_menu_black");
         last_color.clear();
@@ -727,8 +729,8 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
     StepControl action{};
     if (!menu_seen) {
         require(timing.sequence == 963 && timing.queue == 1 && timing.slot == 0 && timing.display_ticket == 482 &&
-                nonblack_pixels == 58182 &&
-                digest == "76dc52105d9184cf92c5104bd6d1c78d53d4d7b14adcea0b530607d51d23f3ad",
+                nonblack_pixels == 4233724 &&
+                digest == "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1",
                 "realtime_menu_did_not_match");
         menu_seen = true;
         save(frame / "step-control", "cross\n" + receipt_digest + "\n");
