@@ -183,16 +183,6 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         if (mkdir((options.gameplay_directory / "shader-requests").c_str(), 0700) != 0)
             throw std::runtime_error("realtime_shader_request_directory_create_failed");
         limits.pad_input = [timing] { return timing->gameplay->sample_pad(); };
-        limits.record_submission_attempt = [directory = options.gameplay_directory](const Result& result) {
-            const auto& frame = result.dynamic_frame;
-            if (!frame || !frame->decoded || frame->frame_descriptor_reason || frame->first_draw_scalar_reason ||
-                frame->fragment_phase_prefix_reason || !result.submission_registration) {
-                const auto rejected = directory / "rejected";
-                if (mkdir(rejected.c_str(), 0700) != 0)
-                    throw std::runtime_error("realtime_rejected_directory_create_failed");
-                record_live_submission(rejected, result);
-            }
-        };
     }
     auto consumer = std::make_shared<RealtimeProgression>(
         [renderer](const RealtimeSubmission& input, auto stop) { return renderer->render(input, stop); },

@@ -109,7 +109,6 @@ std::string registration_receipt(const ps5::runtime::Result& result, std::span<c
     try {
         const auto& capture = *result.submission_for_file();
         const auto decoded = ps5::runtime::decode_dynamic_frame_metadata(capture);
-        if (!decoded.frame) return R"({"status":"frame_not_decoded"})";
         const auto& frame = *decoded.frame;
         const auto attachment = ps5::runtime::match_registered_attachment(frame, *registration);
         std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
@@ -314,11 +313,6 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
             std::cout << R"(,"draw_input_reason":)" << std::quoted(inputs.reason);
         if (inputs.enriched)
             std::cout << R"(,"capture_resource_count":)" << inputs.enriched->resources.size();
-        if (inputs.backing_error) {
-            std::cout << R"(,"sampled_backing_error":{"mode":"runtime")";
-            ps5::gpu::diagnostic_fields(std::cout, *inputs.backing_error);
-            std::cout << "}";
-        }
     }
     if (r.submission) {
         const auto& capture = *r.submission;

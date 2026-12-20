@@ -13,18 +13,13 @@ inline constexpr size_t max_linear_capture_bytes = 32 * 1024 * 1024;
 // the entire upload and the submitted queue never writes into it.
 inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& engine, const services::DirectMemory& direct,
                                   const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                                  const LinearTextureUpload& completed,
-                                  std::optional<gpu::BufferRange> descriptor_dcb = {}) {
+                                  const LinearTextureUpload& completed) {
     using namespace gpu;
     const auto& upload = completed.range;
+    if (!direct.mapped(upload.address, upload.bytes) || !engine.gpu_readable(upload.address, upload.bytes))
+        throw Error{"unowned_linear_texture_upload", 0, upload.address, upload.bytes, "resource"};
     if (!upload.bytes || upload.bytes > max_linear_capture_bytes)
         throw Error{"invalid_linear_texture_extent", 0, upload.address, upload.bytes, "resource"};
-    // A descriptor-derived view may occupy part of a live GPU allocation.
-    // Preserve exact allocation identity for the recorded startup upload.
-    const bool owned = descriptor_dcb ? direct.gpu_contains(upload.address, upload.bytes)
-                                      : direct.mapped(upload.address, upload.bytes);
-    if (!owned || !engine.gpu_readable(upload.address, upload.bytes))
-        throw Error{"unowned_linear_texture_upload", 0, upload.address, upload.bytes, "resource"};
     std::optional<std::array<Word, 8>> selected;
     metal::ReplayWrites sync_writes;
     const BufferExtent image{upload.address, 0, 0, upload.bytes};
@@ -63,7 +58,6 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
     }
     if (!selected) return {};
     sync_writes.require_unchanged(upload.address, upload.bytes, capture.commands.words.size());
-    if (descriptor_dcb) writable(descriptor_dcb->address, descriptor_dcb->bytes, 0);
     for (const auto* words : {&capture.commands, &capture.vertex, &capture.fragment})
         writable(words->address, words->words.size() * sizeof(Word), 0);
     for (const auto& existing : capture.resources)
@@ -79,8 +73,7 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
 // The existing capture check proves that it is input-only for this DCB.
 inline std::vector<LinearSampledBacking> capture_linear_sampled_backings(
         cpu::Engine& engine, const services::DirectMemory& direct, const gpu::SubmissionCapture& capture,
-        const gpu::FrameCommands& frame, const std::optional<LinearTextureUpload>& startup_upload,
-        gpu::BufferRange dcb) {
+        const gpu::FrameCommands& frame, const std::optional<LinearTextureUpload>& startup_upload) {
     using namespace gpu;
     constexpr size_t max_images = 8;
     std::vector<LinearSampledBacking> backings;
@@ -105,9 +98,8 @@ inline std::vector<LinearSampledBacking> capture_linear_sampled_backings(
         if (backings.size() == max_images || bytes > remaining)
             throw Error{"linear_sampled_backing_budget", draw->offset, address, bytes, "resource"};
         const LinearTextureUpload extent{{address, bytes}, width * 4};
-        const bool recorded_upload = startup_upload && startup_upload->range.address == address;
-        auto backing = capture_linear_upload(engine, direct, capture, frame, recorded_upload ? *startup_upload : extent,
-                                             recorded_upload ? std::nullopt : std::optional{dcb});
+        const auto& layout = startup_upload && startup_upload->range.address == address ? *startup_upload : extent;
+        auto backing = capture_linear_upload(engine, direct, capture, frame, layout);
         if (!backing) throw Error{"missing_linear_sampled_backing", draw->offset, address, bytes, "resource"};
         remaining -= backing->resource.bytes.size();
         backings.push_back(std::move(*backing));
