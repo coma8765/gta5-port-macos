@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "hot_block_cache.hpp"
 #include <unicorn/unicorn.h>
 #include <algorithm>
 #include <array>
@@ -70,7 +71,7 @@ struct Block {
 };
 
 class Cache {
-    std::array<Block, 128> slots{};
+    HotBlockCache<Block> profile;
     static constexpr int ids[]{
         UC_X86_REG_RAX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RBX,
         UC_X86_REG_RSP,UC_X86_REG_RBP,UC_X86_REG_RSI,UC_X86_REG_RDI,
@@ -87,19 +88,9 @@ public:
         if (length < 5 || length > 32 || length > pc % 4096 ||
             (stop && stop >= pc-length && stop < pc) ||
             (service && service >= pc-length && service < pc)) return true;
-        auto& b = slots[(pc ^ (pc >> 7)) % slots.size()];
-        if (b.pc != pc || b.length != length || std::memcmp(b.text.data(), op-length, length)) {
-            b = {};
-            b.pc = pc;
-            b.length = length;
-            std::memcpy(b.text.data(), op-length, length);
-        }
-        // Profile before decoding. Cache negative decisions as well.
-        if (b.visits < 8) {
-            if (++b.visits < 8) return true;
-            if (!b.decode()) b.count = 0;
-        }
-        if (!b.count) return true;
+        const auto* hit = profile.lookup(pc, {op-length, length});
+        if (!hit) return true;
+        const auto& b = *hit;
         const auto cost = b.count + 2;
         // The hook decrements before polling. Never consume the instruction
         // that takes remaining to a multiple of 1024.

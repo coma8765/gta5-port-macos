@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include "../../src/cpu/hot_block_cache.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -48,6 +49,81 @@ const Bytes arithmetic{0x01,0xd0,0x31,0xc2,0x83,0xe9,1,0x75,0xf7,0x9c,0x5f,0xcc}
 const Bytes decrement{0x48,0x83,0xc0,0xfd,0x48,0xff,0xc9,0x75,0xf7,0x9c,0x5f,0xcc};
 const Bytes mixed{0x4c,0x03,0xc0,0x44,0x31,0xc0,0x48,0x83,0xe9,1,0x75,0xf4,0x9c,0x5f,0xcc};
 const Bytes copy{0xf3,0xa4,0xcc}, fill{0xf3,0xaa,0xcc};
+
+void profile_policy() {
+    struct Probe {
+        uint64_t pc{};
+        unsigned visits{}, length{}, count{};
+        std::array<uint8_t, 4> text{};
+        bool decode() {
+            ++count; // Even failed decoders may have emitted partial operations.
+            ++calls();
+            return text[0] != 0;
+        }
+        static unsigned& calls() { static unsigned n{}; return n; }
+    };
+    native_blocks::HotBlockCache<Probe,1,2> cache;
+    const Bytes valid{1}, invalid{0}, longer{1,2};
+    auto expect = [&](unsigned pc, const Bytes& bytes, bool hot, unsigned calls) {
+        const auto* b = cache.lookup(pc,bytes);
+        if (bool(b)!=hot || Probe::calls()!=calls || (b && b->count!=1))
+            throw std::runtime_error("unexpected block admission or re-decode");
+    };
+    expect(0,valid,false,0);
+    expect(1,valid,false,0);
+    expect(0,valid,true,1);
+    expect(1,valid,true,2);
+    expect(0,valid,true,2);
+    expect(2,invalid,false,2);
+    expect(2,invalid,false,3);
+    expect(2,invalid,false,3);
+    expect(3,valid,false,3);
+    expect(0,valid,true,3);
+    expect(0,invalid,false,3);
+    expect(0,invalid,false,4);
+    expect(0,valid,false,4);
+    expect(0,valid,true,5);
+    expect(0,longer,false,5);
+    expect(0,longer,true,6);
+    decltype(cache) independent;
+    if (independent.lookup(0,longer)) throw std::runtime_error("shared block profile");
+}
+
+// Branch offsets 7 and 134 collide in the original direct-mapped table.
+// Each invocation is too short to batch until a prior visit has trained it.
+constexpr unsigned alias_offset = 127;
+Bytes aliases() {
+    Bytes program = arithmetic;
+    program.resize(alias_offset,0x90);
+    program.insert(program.end(),arithmetic.begin(),arithmetic.end());
+    return program;
+}
+
+void warm_loops() {
+    Machine ref(false,true), fast(true,true);
+    const auto program = aliases();
+    auto run = [&](unsigned offset, unsigned budget, bool accelerated) {
+        auto a=ref.cpu->create({.rip=code+offset,.rsp=data+8000,.rax=123,.rdx=456,.rcx=10});
+        auto b=fast.cpu->create({.rip=code+offset,.rsp=data+8000,.rax=123,.rdx=456,.rcx=10});
+        auto before=native_block_stats(*fast.cpu).iterations;
+        if (ref.step(a,budget)!=fast.step(b,budget) ||
+            (native_block_stats(*fast.cpu).iterations>before)!=accelerated)
+            throw std::runtime_error("unexpected warm loop behavior");
+    };
+    ref.cpu->write(code,program);
+    fast.cpu->write(code,program);
+    run(0,100,false);
+    run(alias_offset,100,false);
+    run(0,16,false);
+    run(0,100,true);
+    run(alias_offset,100,true);
+    auto changed=arithmetic;
+    changed[0]=0x29;
+    ref.cpu->write(code,changed);
+    fast.cpu->write(code,changed);
+    run(0,100,false);
+    run(0,100,true);
+}
 
 void decision_cache() {
     Machine m(true,false);
@@ -202,12 +278,12 @@ void controls(bool guard) {
     check(Path::scalar,{0xfd,0xf3,0xaa,0xfc,0xcc},64,data+4096,500);
 }
 
-void bench(const char* name, const Bytes& program, unsigned count, bool fast) {
+void bench(const char* name, const Bytes& program, unsigned count, bool fast, unsigned alternate=0) {
     Machine m(fast,true);
     auto id=m.prepare(program,count,data+4096);
     std::vector<long long> ns;
     for (int i=0; i<111; ++i) {
-        if (i) id=m.cpu->create({.rip=code,.rsp=data+8000,.rax=123,.rdi=data+4096,
+        if (i) id=m.cpu->create({.rip=code+(i%2 ? alternate : 0),.rsp=data+8000,.rax=123,.rdi=data+4096,
                                   .rsi=data,.rdx=456,.rcx=count});
         auto start=Clock::now();
         auto e=m.cpu->run(id,50000,start+std::chrono::seconds(2));
@@ -220,11 +296,14 @@ void bench(const char* name, const Bytes& program, unsigned count, bool fast) {
 }
 
 int main(int argc,char** argv) try {
+    profile_policy();
+    warm_loops();
     decision_cache();
     controls(false);
     controls(true);
     if (argc==2 && std::string_view(argv[1])=="--benchmark")
         for (bool fast : {false,true}) {
+            bench("aliases",aliases(),10,fast,alias_offset);
             bench("registers",arithmetic,4096,fast);
             bench("add-dec",decrement,4096,fast);
             bench("mixed",mixed,4096,fast);
