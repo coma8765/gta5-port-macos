@@ -490,6 +490,7 @@ struct FexExecutor::Impl {
     struct Pair {
         uint8_t* bytes{};
         Fragment* tail{};
+        const uint8_t* tail_text{};
         std::array<uint8_t, 8> scratch{};
         unsigned from_head{};
         uint64_t pc{};
@@ -503,6 +504,10 @@ struct FexExecutor::Impl {
     struct Slot {
         uint64_t pc{};
         Fragment* block{};
+        // Positive slots only. Executable mappings are permanent, protect()
+        // can only change data pages, and privileged code writes invalidate
+        // every slot and link. Compare the entire live span before running.
+        const uint8_t* text{};
         unsigned visits{};
         uint8_t primary_skip{}, hook_skip{};
         Slot* edges[2]{};
@@ -612,7 +617,7 @@ struct FexExecutor::Impl {
         return Decline::unsupported_vex;
     }
 
-    Fragment* plan(uint64_t pc, Decline& decline, uint32_t* key_out = nullptr) {
+    Fragment* plan(uint64_t pc, Decline& decline, Slot* slot = nullptr) {
         Fragment* block{};
         uint8_t emitted[128]{};
         Fragment b{};
@@ -628,8 +633,8 @@ struct FexExecutor::Impl {
             switch (*src) {
             case 0xc4: case 0xc5:
                 decline = vex_reason(src, span);
-                if (profile_vex && key_out && decline == Decline::unsupported_vex)
-                    *key_out = vex_key(src, span);
+                if (profile_vex && slot && decline == Decline::unsupported_vex)
+                    slot->vex_key = vex_key(src, span);
                 break;
             case 0x0f: decline = Decline::unsupported_0f; break;
             case 0xf0: decline = Decline::unsupported_lock; break;
@@ -658,6 +663,7 @@ struct FexExecutor::Impl {
             ++used;
             intern.emplace(key(*block), block);
         }
+        if (slot) slot->text = src;
         return block;
     }
     Slot& indexed(uint64_t pc) {
@@ -667,7 +673,7 @@ struct FexExecutor::Impl {
         auto& slot = indexed(pc);
         if (!slot.known || slot.pc != pc) {
             slot = {pc};
-            slot.block = plan(pc, slot.decline, &slot.vex_key);
+            slot.block = plan(pc, slot.decline, &slot);
             slot.known = true;
         }
         return slot;
@@ -706,6 +712,7 @@ struct FexExecutor::Impl {
         pair.from_head = from_head;
         pair.pc = next.pc;
         pair.tail = next.block;
+        pair.tail_text = next.text;
         pair.taken = taken;
         pair.bytes = code.allocate(head.emitted + tail.emitted + 1);
         std::memcpy(pair.bytes, head.bytes, head.emitted);
@@ -872,11 +879,13 @@ void FexExecutor::end(uint64_t charged, bool budget) {
 bool FexExecutor::entry(uint64_t pc) {
     auto& x = *impl;
     ++x.callbacks;
-    auto* code = x.memory.lookup(pc, 1, 1);
+    auto& indexed = x.indexed(pc);
+    const bool cached = indexed.known && indexed.pc == pc;
+    const auto* code = cached && indexed.text ? indexed.text : x.memory.lookup(pc, 1, 1);
     // Unicorn already has a checked service exit. Avoid paying for an
     // engine switch simply to recognize the same single-byte trap.
     if (!code || *code == 0xcc) return false;
-    auto& slot = x.lookup(pc);
+    auto& slot = cached ? indexed : x.lookup(pc);
     if (!slot.block) return false;
     if (x.profit) {
         if (!slot.hook_skip) return true;
@@ -1011,7 +1020,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     Impl::Slot* slot{};
     bool have_flags = false;
     for (;;) {
-        auto* code = x.memory.lookup(r.pc, 1, 1);
+        if (!slot) slot = &x.indexed(r.pc);
+        const bool cached = slot->known && slot->pc == r.pc;
+        const auto* code = cached && slot->text ? slot->text : x.memory.lookup(r.pc, 1, 1);
         if (!code) return decline(Decline::code_fetch);
         if (r.pc && (r.pc == r.stop || r.pc == r.service)) return finish(Boundary::stop);
         if (!r.remaining) return finish(Boundary::budget);
@@ -1026,7 +1037,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             ++r.pc;
             return finish(Boundary::service);
         }
-        if (!slot || slot->pc != r.pc || !slot->known) slot = &x.lookup(r.pc);
+        if (!cached) slot = &x.lookup(r.pc);
         auto* block = slot->block;
         if (!block) {
             ++x.rejected;
@@ -1034,7 +1045,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             return decline(slot->decline);
         }
         auto& b = *block;
-        if (!x.memory.immutable(r.pc, b.size) || std::memcmp(code, b.source, b.size)) {
+        if (std::memcmp(code, b.source, b.size)) {
             slot->known = false;
             return decline(Decline::changed_code);
         }
@@ -1055,11 +1066,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         if (pair) {
             const auto& tail = *pair->tail;
             const auto pc = pair->pc;
-            const auto* target = x.memory.lookup(pc, tail.size, 1);
             if (b.count + tail.count > until_poll ||
                 (r.stop && r.stop - pc < tail.size) || (r.service && r.service - pc < tail.size) ||
-                !target || !x.memory.immutable(pc, tail.size) ||
-                std::memcmp(target, tail.source, tail.size)) {
+                std::memcmp(pair->tail_text, tail.source, tail.size)) {
                 pair = nullptr;
             } else {
                 need.read |= tail.regs.read & ~(live.read | b.regs.write);
