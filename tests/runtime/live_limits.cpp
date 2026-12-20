@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "gpu_launch.hpp"
 #include "profile.hpp"
 #include "progression_input.hpp"
 #include <algorithm>
@@ -226,7 +227,34 @@ static void post_join_timing() {
         throw std::logic_error("post-join timing report");
 }
 
+void gpu_selection() {
+    using live_profile::gpu_launch;
+    const char* args[]{"ps5_live", "image", "--execute-launch", "--realtime-frames", "2"};
+    const auto plain = gpu_launch(3, args, "/local/build");
+    const auto limited = gpu_launch(5, args, "/local/build");
+    if (!plain.realtime || plain.library != "/local/optimized" || !limited.realtime ||
+        limited.first_option != 3 || limited.library != plain.library)
+        throw std::logic_error("default realtime selection");
+    for (auto name : {"--experimental-realtime", "--shader-library"}) {
+        args[3] = name;
+        args[4] = "custom";
+        const auto custom = gpu_launch(5, args, "/local/build");
+        if (!custom.realtime || custom.first_option != 5 || custom.library != "custom")
+            throw std::logic_error("explicit shader library");
+    }
+    for (auto name : {"--legacy-gpu-support", "--dynamic-agc", "--capture-submission", "--runtime-stdin"}) {
+        args[3] = name;
+        const auto mode = gpu_launch(4, args, "/local/build");
+        if (mode.realtime || mode.legacy != (std::string_view(name) == "--legacy-gpu-support"))
+            throw std::logic_error("original submission protocol changed");
+    }
+    args[2] = "--prepare-launch";
+    if (gpu_launch(3, args, "/local/build").realtime)
+        throw std::logic_error("preparation enabled GPU");
+}
+
 int main() {
+    gpu_selection();
     stepped_frame_limits();
     using namespace ps5::runtime::live_profile;
     if (step_control("cross\nreceipt\n", "receipt") != StepControl::cross ||
