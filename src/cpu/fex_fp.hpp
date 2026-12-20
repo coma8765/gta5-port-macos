@@ -19,26 +19,26 @@ struct FexFloat {
             using Word = decltype(low);
             const Word a = xmm[lhs][0], b = loaded ? *loaded : xmm[rhs][0];
             constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
-            Word flip_product = 0, flip_sum = 0;
-            Word addend = b;
-            switch (opcode) {
-            case 0x58: // 1 * a + b retains the first NaN payload.
-                low = 0x3f800000;
-                break;
-            case 0x59: // Add zero with the product's sign to preserve -0.
-                low = b;
-                addend = (a ^ b) & sign;
-                break;
-            case 0x5e:
-                return divide(xmm, status, a, b);
-            default:
-                if (opcode & 4) flip_product = sign;
-                if (opcode & 2) flip_sum = sign;
-                break;
-            }
-            if (!fma213_nonfinite(low, a, addend, status, flip_product, flip_sum)) {
-                low ^= flip_product;
-                if (!fused_scalar(low, a, addend ^ flip_sum, status, true)) return false;
+            if (opcode == 0x5e) return divide(xmm, status, a, b);
+            if (opcode == 0x59) {
+                // Match vector_step's operand order. The finite probe can
+                // raise DE for the first operand before finding a NaN in
+                // the second. The exceptional path must retain that flag.
+                const Word zero = (a ^ b) & sign;
+                low = a;
+                if (!fused_scalar(low, b, zero, status, true)) {
+                    low = b;
+                    if (!fma213_nonfinite(low, a, zero, status, Word{}, Word{})) return false;
+                }
+            } else {
+                // VADDSS uses 1 * a + b. Only the FMA variants flip signs.
+                const Word flip_product = opcode != 0x58 && (opcode & 4) ? sign : 0;
+                const Word flip_sum = opcode != 0x58 && (opcode & 2) ? sign : 0;
+                if (opcode == 0x58) low = 0x3f800000;
+                if (!fma213_nonfinite(low, a, b, status, flip_product, flip_sum)) {
+                    low ^= flip_product;
+                    if (!fused_scalar(low, a, b ^ flip_sum, status, true)) return false;
+                }
             }
             if constexpr (sizeof(Word) == 8) xmm[dest][0] = low;
             else xmm[dest][0] = (xmm[merge][0] & 0xffffffff00000000ULL) | low;
