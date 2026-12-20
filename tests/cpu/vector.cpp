@@ -605,6 +605,10 @@ void scalar_add() {
         check(out == Words{expected, 11, 12, 13}, "VADDSS source lanes or YMM upper clearing");
         check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == status, "VADDSS sticky flags");
     };
+    trial(0x7f800000, 0xff800000, 0xffc00000, 0x1f81);
+    trial(0xff812345, 0x7fc54321, 0xffc12345, 0x1f81);
+    trial(1, 2, 3, 0x1f83);
+    trial(0x7f7fffff, 0x7f7fffff, 0x7f800000, 0x1fa9);
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81); // 3 + 1 = 4
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81, true); // dirty YMM0, dst == lhs
     trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1); // 1 + 2^-100 rounds to 1
