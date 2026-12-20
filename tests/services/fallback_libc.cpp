@@ -106,4 +106,70 @@ int main() {
     bytes.back() = 0;
     check(call("6sJWiWSRuqk", b, last, 4) == b && memory.writes == 2);
     check(!bytes[16] && !bytes[17] && !bytes[18] && !bytes[19] && bytes[20] == 0xa5);
+
+    // AnyPS5 7251c7a8 FormattingWide.cpp:440-460 uses UTF-16 code units.
+    constexpr std::string_view vsw = "u0XOsuOmOzc";
+    check(names.contains(vsw));
+    constexpr auto va = a + 64, save = a + 128, overflow = a + 192;
+    constexpr auto fmt = a + 256, text = a + 384, dest = a + 512;
+    auto put = [&](uint64_t addr, uint64_t value, unsigned size) {
+        for (unsigned i = 0; i < size; ++i)
+            bytes.at(addr - a + i) = uint8_t(value >> (8 * i));
+    };
+    auto wide = [&](uint64_t addr, std::u16string_view value) {
+        for (auto unit : value) {
+            put(addr, unit, 2);
+            addr += 2;
+        }
+        put(addr, 0, 2);
+    };
+    auto prepare = [&] {
+        bytes.fill(0xa5);
+        // The last SysV GP slot holds the string pointer. The int spills to the stack.
+        put(va, 40, 4);
+        put(va + 4, 48, 4);
+        put(va + 8, overflow, 8);
+        put(va + 16, save, 8);
+        put(save + 40, text, 8);
+        put(overflow, 37, 8);
+        wide(text, u"\u03a9X");
+        wide(fmt, u"%ls:%04d%%");
+    };
+    auto format = [&](uint64_t capacity, uint64_t args) {
+        return services::fallback_libc(vsw, memory,
+            {.rdi = dest, .rsi = capacity, .rdx = fmt, .rcx = args});
+    };
+    auto output = [&](std::u16string_view expected) {
+        auto i = dest - a;
+        check(bytes[i - 1] == 0xa5);
+        for (auto unit : expected) {
+            check(bytes[i] == uint8_t(unit) && bytes[i + 1] == uint8_t(unit >> 8));
+            i += 2;
+        }
+        check(!bytes[i] && !bytes[i + 1] && bytes[i + 2] == 0xa5);
+    };
+    prepare();
+    check(format(9, va) == 8);
+    output(u"\u03a9X:0037%");
+    prepare();
+    check(format(5, va) == uint32_t(-1));
+    output(u"\u03a9X:0");
+
+    auto reject_format = [&](uint64_t args) {
+        auto before = bytes;
+        auto writes = memory.writes;
+        try { format(32, args); }
+        catch (const std::runtime_error&) {
+            check(bytes == before && memory.writes == writes);
+            return;
+        }
+        throw std::logic_error("unexpected vswprintf success");
+    };
+    prepare();
+    reject_format(last - 7);
+    put(va + 8, last + 1, 8);
+    reject_format(va);
+    prepare();
+    wide(fmt, u"prefix%n");
+    reject_format(va);
 }
