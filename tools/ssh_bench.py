@@ -235,7 +235,7 @@ def window(frames, first, last, deadline):
                 phases=phases, **stats(ms))
 
 
-def score(run, mode, args):
+def score(run, mode, args, *, peak_peers=None):
     terminal = json.loads((run / "stdout.log").read_text())
     require(terminal["executed"] is True and terminal["source_unchanged"] is True
             and terminal["submissions_returned"] == args.frames
@@ -322,6 +322,11 @@ def score(run, mode, args):
         result["gpu_split_frames"] = sum(f["gpu_split"] for f in frames)
     if args.capture_unique:
         result["unique_images"] = unique_pngs(run)
+    if peak_peers is not None:
+        result["peak_other_runners"] = peak_peers
+        if peak_peers:
+            print(f"WARNING {run.name} concurrent timing, up to {peak_peers} other ps5_live processes",
+                  flush=True)
     save(run / "summary.json", result)
     return result
 
@@ -359,10 +364,24 @@ def live_command(root, build, run, mode, args):
     return cmd + args.custom_args
 
 
+def sample_load(pid):
+    # Keep process names private. Only record aggregate usage and the number
+    # of other live runners, including those started after preflight.
+    other_cpu, peers = 0.0, 0
+    for row in output("ps", "-A", "-o", "pid=,pcpu=,comm=").splitlines():
+        process, cpu, *command = row.split(None, 2)
+        if int(process) != pid:
+            other_cpu += float(cpu)
+            if command and Path(command[0]).name == "ps5_live":
+                peers += 1
+    return dict(time=time.time(), load=os.getloadavg(), other_cpu=other_cpu, other_runners=peers)
+
+
 def measure(root, build, run, mode, args, lock):
     preflight()
     run.mkdir()
     cmd = live_command(root, build, run, mode, args)
+    peak_peers = 0
     save(run / "context.json", dict(command=list(map(str, cmd)), power=output("pmset", "-g"),
                                     thermal=output("pmset", "-g", "therm")))
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
@@ -370,10 +389,9 @@ def measure(root, build, run, mode, args, lock):
         with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                               pass_fds=(lock.fileno(),)) as proc:
             while proc.poll() is None:
-                rows = output("ps", "-A", "-o", "pid=,pcpu=").splitlines()
-                other = sum(float(row.split()[1]) for row in rows if int(row.split()[0]) != proc.pid)
-                print(json.dumps(dict(time=time.time(), load=os.getloadavg(), other_cpu=other)),
-                      file=log, flush=True)
+                sample = sample_load(proc.pid)
+                peak_peers = max(peak_peers, sample["other_runners"])
+                print(json.dumps(sample), file=log, flush=True)
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -381,7 +399,7 @@ def measure(root, build, run, mode, args, lock):
     (run / "exit.txt").write_text(str(proc.returncode))
     (run / "thermal.txt").write_text(output("pmset", "-g", "therm"))
     require(proc.returncode == 0, f"runner exited {proc.returncode}, see {run}")
-    return score(run, mode, args)
+    return score(run, mode, args, peak_peers=peak_peers)
 
 
 def acquire(root):
