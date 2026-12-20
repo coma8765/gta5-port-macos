@@ -639,7 +639,9 @@ bool FexExecutor::entry(uint64_t pc) {
     auto& x = *impl;
     ++x.callbacks;
     auto* code = x.memory.lookup(pc, 1, 1);
-    return code && (*code == 0xcc || x.lookup(pc).block);
+    // Unicorn already has a checked service exit. Avoid paying for an
+    // engine switch simply to recognize the same single-byte trap.
+    return code && *code != 0xcc && x.lookup(pc).block;
 }
 
 void FexExecutor::select_fallback(Decline why, Policy policy) {

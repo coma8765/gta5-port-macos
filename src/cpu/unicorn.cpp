@@ -609,7 +609,10 @@ private:
         if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
 #ifdef PS5_FEXCORE
         if (self.executor) {
-            if (self.remaining != self.fallback_start && !self.mixed_loop && self.executor->entry(pc)) {
+            // A checked TCG guard can call us at a deadline poll with its
+            // GPR assignments live. Finish that poll in the owning engine.
+            if (!self.mixed_loop && self.remaining != self.fallback_start &&
+                ((self.remaining - 1) & 1023) && self.executor->entry(pc)) {
                 self.reenter = true;
                 return self.halt(Reason::stopped);
             }
@@ -1159,7 +1162,9 @@ public:
                 fallback_start = remaining;
                 reenter = false;
                 auto start = Clock::now();
-                result = resume_execution(run.pc);
+                // dispatch has already materialized RIP, including at a
+                // rejected preflight. Reuse the current context directly.
+                result = resume_execution(std::nullopt);
                 executor->record_fallback(fallback_start - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now() - start).count());
                 if (gpu_failure) std::rethrow_exception(gpu_failure);
@@ -1272,8 +1277,8 @@ public:
         paired_stores = !classic || std::string_view(classic) != "1";
 #endif
         eligible = blocks ? block_guard_eligible : native_guard_eligible;
-        // Compatibility regions retain checked TCG guards. A full hook
-        // may hand back to the primary dispatcher, so it must spill GPRs.
+        // Guard slow paths only stop or poll. FEX re-entry occurs on
+        // ordinary full hooks, outside the preserved assignment set.
 #ifdef UC_X86_CHECKED_REGISTER_REUSE
         if (const char* value = std::getenv("PS5_TCG_REGISTER_REUSE");
             !value || std::string_view(value) != "0") {
@@ -1295,18 +1300,12 @@ public:
             };
         }
 #endif
-#if defined(PS5_FEXCORE) && defined(UC_X86_CHECKED_REGISTER_REUSE)
-        if (executor) preserves_globals = nullptr;
-#endif
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         // Stops are checked in the adapter. An empty Unicorn exit set avoids
         // invalidating and resolving a dummy exit address after every run.
         check(uc_ctl_exits_enable(engine.get()));
 #ifdef UC_X86_CHECKED_INT3_EXIT
-#ifdef PS5_FEXCORE
-        if (!executor)
-#endif
-            direct_int3 = 1;
+        direct_int3 = 1;
 #endif
 #endif
         check(uc_ctl_flush_tb(engine.get()));
