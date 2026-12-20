@@ -225,10 +225,53 @@ void dependent_load(Pair& p) {
     check(p.step(3, Reason::service).state.r9 == 55, "captured MOV was reread");
 }
 
+void memory_traces(Pair& p) {
+    constexpr auto entry = code + 768;
+    constexpr uint8_t program[]{
+        0x48,0x89,0x17,           // mov [rdi],rdx
+        0x48,0x8b,0x07,           // mov rax,[rdi]
+        0x48,0x89,0x47,0x08,      // mov [rdi+8],rax
+        0x48,0x8b,0x47,0x08,      // mov rax,[rdi+8] (end of head)
+        0xc5,0xf8,0x10,0x07,      // vmovups xmm0,[rdi]
+        0xc5,0xf8,0x11,0x06,      // vmovups [rsi],xmm0
+        0x4c,0x8b,0x46,0x08,0xcc, // mov r8,[rsi+8] ; int3
+    };
+    constexpr auto branch = entry + 64;
+    constexpr uint8_t dependent[]{
+        0x48,0x39,0xd1,           // cmp rcx,rdx
+        0x48,0x8d,0x47,0x08,      // lea rax,[rdi+8]
+        0x75,0x06,                // jne service
+        0x48,0x89,0x10,           // mov [rax],rdx
+        0x4c,0x8b,0x00,0xcc,      // mov r8,[rax] ; int3
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) {
+        e->write(entry, program);
+        e->write(branch, dependent);
+    }
+    for (unsigned i = 0; i < 11; ++i) {
+        p.start({.rip = entry, .rdi = data, .rsi = data + 32, .rdx = i + 42});
+        check(p.step(10, Reason::service).state.r8 == i + 42, "fused vector access");
+        p.start({.rip = branch, .rdi = data, .rdx = i, .rcx = i});
+        check(p.step(10, Reason::service).state.r8 == i, "fused address forwarding");
+    }
+    p.start({.rip = branch, .rdi = data, .rdx = 42});
+    check(p.step(10, Reason::service).state.r8 == 0, "side exit executed tail store");
+    p.start({.rip = branch, .rdi = data + extent - 8, .rdx = 42});
+    p.step(10, Reason::service); // untaken tail with an invalid address
+    p.start({.rip = branch, .rdi = data + extent - 8});
+    auto fault = p.step(10, Reason::fault);
+    check(fault.state.rax == data + extent && fault.state.rip == branch + 9 &&
+          fault.fault_address == data + extent, "fault prefix after fused branch");
+    p.start({.rip = entry, .rdi = data, .rsi = data + 32, .rdx = 85});
+    p.step(10, Reason::stopped, entry + 18);
+    check(p.step(3, Reason::service).state.r8 == 85, "vector tail checkpoint");
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
     linked_branches(p);
+    memory_traces(p);
     dependent_lea(p);
     dependent_load(p);
     // Exercise hot backedges, then split on every instruction of the same loop.

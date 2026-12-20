@@ -54,7 +54,7 @@ struct Fragment {
     FexRegs regs{};
     uint8_t source[64]{};
     unsigned size{}, emitted{}, count{};
-    struct Access { FexOperand op; unsigned offset{}, scratch{}; bool forwarded{}; };
+    struct Access { FexOperand op; unsigned offset{}, scratch{}; bool forwarded{}; unsigned output{}; };
     std::array<Access, 4> accesses{};
     unsigned nmem{}, terminal{};
     int32_t displacement{};
@@ -308,7 +308,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                 std::memcpy(b.prefix, b.bytes, 3);
                 b.prefix[3] = 0xcc;
             }
-            b.accesses[b.nmem++] = {m, b.size, scratch, dependencies != 0};
+            b.accesses[b.nmem++] = {m, b.size, scratch, dependencies != 0, b.emitted};
             b.regs.read |= m.inputs & ~b.regs.write;
             if (m.vex) {
                 if (guard) {
@@ -389,11 +389,13 @@ struct FexExecutor::Impl {
     struct Pair {
         uint8_t* bytes{};
         Fragment* tail{};
+        std::array<uint8_t, 8> scratch{};
+        unsigned from_head{};
         uint64_t pc{};
         bool taken{}, entered{};
     };
     std::vector<std::unique_ptr<Pair>> pairs;
-    uint64_t fused{}, side_exits{};
+    uint64_t fused{}, side_exits{}, memory_links{}, fallthrough_links{};
     struct Slot {
         uint64_t pc{};
         Fragment* block{};
@@ -555,13 +557,31 @@ struct FexExecutor::Impl {
         if (!next.block || &slot == &next || pairs.size() == 4096) return;
         const auto& head = *slot.block;
         const auto& tail = *next.block;
-        // No indirect, stack or helper exits. A register-only successor
-        // cannot introduce another fault or require speculative data access.
-        if (head.zero_high || tail.zero_high || !head.terminal || head.call || head.ret || !head.loop.empty() ||
-            tail.nmem || tail.fp.length || !tail.emitted || !tail.loop.empty()) return;
-        for (unsigned i = 0; i < head.nmem; ++i)
-            if ((tail.regs.read | tail.regs.write) & (1u << head.accesses[i].scratch)) return;
+        // A tail can use ordinary checked pointers, but cannot capture a
+        // speculative MOV or depend on a register whose value isn't known.
+        if (head.fp.length || head.call || head.ret || !head.loop.empty() ||
+            tail.fp.length || tail.call || tail.ret || !tail.emitted || !tail.loop.empty() ||
+            tail.prefix[0] || (head.regs.vwrite & tail.zero_high)) return;
+        unsigned from_head = 0;
+        for (unsigned i = 0; i < tail.nmem; ++i) {
+            const auto& a = tail.accesses[i];
+            if (!a.op.length) return; // stack operation
+            const unsigned dep = ((1u << a.op.base) | (1u << a.op.index)) & head.regs.write;
+            if (!dep) continue;
+            // LEA produces a guest value during preflight, even when the
+            // intervening branch is still unresolved. Never read host RAM here.
+            if (!head.nmem || a.forwarded) return;
+            const auto& last = head.accesses[head.nmem - 1];
+            if (!last.op.lea || last.offset + last.op.length + head.terminal != head.size ||
+                dep != (1u << last.op.reg)) return;
+            from_head |= 1u << i;
+        }
+        // All scratch pointers are injected before either fragment runs.
+        // Reallocate them as one set, excluding both fragments' guest GPRs.
+        unsigned free = 0xcfcf & ~(head.regs.read | head.regs.write | tail.regs.read | tail.regs.write);
+        if (unsigned(std::popcount(free)) < head.nmem + tail.nmem) return;
         auto& pair = *pairs.emplace_back(std::make_unique<Pair>());
+        pair.from_head = from_head;
         pair.pc = next.pc;
         pair.tail = next.block;
         pair.taken = taken;
@@ -571,6 +591,23 @@ struct FexExecutor::Impl {
         // hot successor was fall-through. The opposite arm still traps.
         if (head.conditional && !taken) pair.bytes[head.emitted - 3] ^= 1;
         std::memcpy(pair.bytes + head.emitted, tail.bytes, tail.emitted + 1);
+        // Only patch compiler-generated REX.B / inverted VEX.B and ModRM.rm.
+        // No register encoding selected here can introduce SIB or disp32.
+        auto relocate = [&](const Fragment& f, uint8_t* bytes, unsigned base) {
+            for (unsigned i = 0; i < f.nmem; ++i) {
+                const auto& a = f.accesses[i];
+                const unsigned reg = std::bit_width(free) - 1;
+                free &= ~(1u << reg);
+                pair.scratch[base + i] = reg;
+                auto* p = bytes + a.output;
+                if (a.op.vex) p[1] = (p[1] & ~0x20) | ((~reg & 8) << 2);
+                else p[0] = (p[0] & ~1) | (reg >> 3);
+                auto& modrm = p[a.op.vex ? 4 : a.op.extended ? 3 : 2];
+                modrm = (modrm & ~7) | (reg & 7);
+            }
+        };
+        relocate(head, pair.bytes, 0);
+        relocate(tail, pair.bytes + head.emitted, head.nmem);
         slot.pair = &pair;
     }
 
@@ -649,8 +686,9 @@ struct FexExecutor::Impl {
         }
         ctx->DestroyThread(thread);
         std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
-            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu\n",
-            loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained, fused, side_exits);
+            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu memory_links=%llu fallthrough_links=%llu\n",
+            loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained, fused, side_exits,
+            memory_links, fallthrough_links);
         std::fprintf(stderr, "FEX_CODE pages=%zu\n", code.pages());
         report("total");
         std::fprintf(stderr, "FEX_STATS {\"native_instructions\":%llu,\"fallback_instructions\":%llu,"
@@ -857,7 +895,21 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const auto& high = s.avx_high[std::countr_zero(bits)];
             if (high[0] || high[1]) return decline(Decline::vex_move);
         }
-        uint64_t values[4], saved[4];
+        auto checked_pointer = [&](const FexOperand& op, uint64_t address,
+                                   bool ordinary, Decline& failure) -> const uint8_t* {
+            const auto* host = ordinary && !op.store
+                ? x.memory.ordinary_read(address, op.width)
+                : x.memory.lookup(address, op.width, op.store ? (ordinary ? 6 : 2) : 4);
+            // Scalar TSO lowering may use LDAR/STLR, which require
+            // natural alignment. Packed unaligned moves use SIMD loads/stores.
+            if (!host) failure = op.store ? Decline::memory_write : Decline::memory_read;
+            else if (r.gpu_pending) failure = Decline::memory_gpu;
+            else if ((address & (op.width - 1)) && !(op.unaligned && op.width >= 16))
+                failure = Decline::memory_alignment;
+            else return host;
+            return nullptr;
+        };
+        uint64_t values[8], saved[8];
         for (unsigned i = 0; i < b.nmem; ++i) {
             auto& a = b.accesses[i];
             const auto address = a.forwarded
@@ -866,14 +918,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             values[i] = address;
             if (!a.op.lea) {
                 const bool capture = !i && b.prefix[0];
-                const bool ordinary = capture || a.forwarded;
-                const auto* host = ordinary && !a.op.store
-                    ? x.memory.ordinary_read(address, a.op.width)
-                    : x.memory.lookup(address, a.op.width, a.op.store ? (ordinary ? 6 : 2) : 4);
-                // Scalar TSO lowering may use LDAR/STLR, which require
-                // natural alignment. Packed unaligned moves use SIMD loads/stores.
-                const bool aligned = !(address & (a.op.width - 1));
-                if (!host || r.gpu_pending || (!aligned && !(a.op.unaligned && a.op.width >= 16))) {
+                Decline failure{};
+                const auto* host = checked_pointer(a.op, address, capture || a.forwarded, failure);
+                if (!host) {
                     if (i && b.prefix[0]) {
                         // Commit just the captured MOV. A fallback at the
                         // original PC would incorrectly reread its source.
@@ -900,11 +947,39 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                         r.pc += first.op.length;
                     }
                     ++x.refused;
-                    if (!host) return decline(a.op.store ? Decline::memory_write : Decline::memory_read);
-                    return decline(r.gpu_pending ? Decline::memory_gpu : Decline::memory_alignment);
+                    return decline(failure);
                 }
                 values[i] = capture ? FexAddress::capture(host, a.op.wide)
                                     : reinterpret_cast<uint64_t>(host);
+            }
+        }
+        // Speculate only on translations, never on data. A declined tail
+        // simply runs the original head, preserving its exact branch and
+        // effects before any fault or compatibility fallback at the tail.
+        if (pair) {
+            const auto& tail = *pair->tail;
+            for (unsigned bits = tail.zero_high; bits; bits &= bits - 1) {
+                const auto& high = s.avx_high[std::countr_zero(bits)];
+                if (high[0] || high[1]) { pair = nullptr; break; }
+            }
+            for (unsigned i = 0; pair && i < tail.nmem; ++i) {
+                const auto& a = tail.accesses[i];
+                const unsigned j = b.nmem + i;
+                const bool from_head = pair->from_head & (1u << i);
+                const auto address = from_head
+                    ? FexAddress::forwarded(a.op, b.accesses[b.nmem - 1].op, values[b.nmem - 1], s.gregs)
+                    : a.forwarded
+                    ? FexAddress::forwarded(a.op, tail.accesses[i - 1].op, values[j - 1], s.gregs)
+                    : a.op.address(s.gregs, pair->pc + a.offset);
+                values[j] = address;
+                if (a.op.lea) continue;
+                Decline ignored{};
+                const auto* host = checked_pointer(a.op, address, from_head || a.forwarded, ignored);
+                if (!host) {
+                    pair = nullptr;
+                    break;
+                }
+                values[j] = reinterpret_cast<uint64_t>(host);
             }
         }
         uint64_t return_pc{};
@@ -928,10 +1003,11 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if (conditional && !have_flags && !b.regs.flags)
                 x.ctx->SetFlagsFromCompactedEFLAGS(x.thread, flags);
             have_flags |= conditional || b.regs.flags;
-            for (unsigned i = 0; i < b.nmem; ++i) {
-                auto& a = b.accesses[i];
-                saved[i] = s.gregs[a.scratch];
-                s.gregs[a.scratch] = values[i];
+            const unsigned nmem = b.nmem + (pair ? pair->tail->nmem : 0);
+            auto scratch = [&](unsigned i) { return pair ? pair->scratch[i] : b.accesses[i].scratch; };
+            for (unsigned i = 0; i < nmem; ++i) {
+                saved[i] = s.gregs[scratch(i)];
+                s.gregs[scratch(i)] = values[i];
             }
             const uint64_t saved_r14 = s.gregs[14];
             if (b.call) s.gregs[14] = r.pc + b.size;
@@ -943,7 +1019,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             x.ctx->ExecuteThread(x.thread);
             auto ns = now() - t;
             x.fex_ns += ns;
-            for (unsigned i = 0; i < b.nmem; ++i) s.gregs[b.accesses[i].scratch] = saved[i];
+            for (unsigned i = 0; i < nmem; ++i) s.gregs[scratch(i)] = saved[i];
             if (b.ret) return_pc = s.gregs[14];
             if (b.call || b.ret) s.gregs[14] = saved_r14;
             const auto offset = s.rip - x.hooks.base;
@@ -985,9 +1061,15 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 r.remaining -= b.count + tail.count;
                 r.pc = pair->pc + tail.size;
                 if (tail.terminal && full) r.pc += tail.displacement;
-                x.branches += 1 + bool(tail.terminal);
+                for (unsigned i = 0; i < tail.nmem; ++i) {
+                    const auto& op = tail.accesses[i].op;
+                    if (!op.lea) ++(op.store ? x.stores : x.loads);
+                }
+                x.branches += bool(b.terminal) + bool(tail.terminal);
                 x.block_exits += 2;
                 ++slot->visits;
+                x.memory_links += tail.nmem != 0;
+                x.fallthrough_links += !b.terminal;
                 ++x.fused;
                 ++x.chained;
                 slot = nullptr;
