@@ -1,4 +1,5 @@
 #include "fexcore.hpp"
+#include "fex_code.hpp"
 #include "fex_profile.hpp"
 #include "fex_state.hpp"
 #include "fex_address.hpp"
@@ -48,7 +49,8 @@ struct Hooks final : HLE::SyscallHandler {
 };
 
 struct Fragment {
-    alignas(64) uint8_t bytes[128]{};
+    // Points into the local emission buffer until the fragment is interned.
+    uint8_t* bytes{};
     FexRegs regs{};
     uint8_t source[64]{};
     unsigned size{}, emitted{}, count{};
@@ -368,6 +370,7 @@ struct FexExecutor::Impl {
     FexMemory& memory;
     SignalDelegator signals;
     Hooks hooks;
+    FexCode code;
     fextl::unique_ptr<Context::Context> ctx;
     Core::InternalThreadState* thread{};
     std::vector<std::unique_ptr<Fragment>> pool;
@@ -375,7 +378,7 @@ struct FexExecutor::Impl {
     // Private code stays at one address for the lifetime of the FEX context.
     // An evicted PC slot can discard its link but must never recycle JIT bytes.
     struct Pair {
-        alignas(64) uint8_t bytes[2 * sizeof(Fragment::bytes) + 17]{};
+        uint8_t* bytes{};
         Fragment* tail{};
         uint64_t pc{};
         bool taken{}, entered{};
@@ -490,7 +493,9 @@ struct FexExecutor::Impl {
 
     Fragment* plan(uint64_t pc, Decline& decline, uint32_t* key_out = nullptr) {
         Fragment* block{};
+        uint8_t emitted[128]{};
         Fragment b{};
+        b.bytes = emitted;
         const unsigned span = std::min<uint64_t>(64, 4096 - (pc & 4095));
         auto* src = memory.lookup(pc, span, 1);
         if (!src || !memory.immutable(pc, span)) {
@@ -517,7 +522,9 @@ struct FexExecutor::Impl {
         if (auto it = intern.find(key(b)); it != intern.end()) block = it->second;
         else {
             if (used >= 65536) { decline = Decline::cache_full; return nullptr; }
-            block = pool.emplace_back(std::make_unique<Fragment>(b)).get();
+            b.bytes = code.allocate(b.emitted + 1);
+            std::memcpy(b.bytes, emitted, b.emitted + 1);
+            block = pool.emplace_back(std::make_unique<Fragment>(std::move(b))).get();
             ++used;
             intern.emplace(key(*block), block);
         }
@@ -549,6 +556,7 @@ struct FexExecutor::Impl {
         pair.pc = next.pc;
         pair.tail = next.block;
         pair.taken = taken;
+        pair.bytes = code.allocate(head.emitted + tail.emitted + 1);
         std::memcpy(pair.bytes, head.bytes, head.emitted);
         // Jcc +1 skips the private side exit. Invert Jcc when the observed
         // hot successor was fall-through. The opposite arm still traps.
@@ -634,6 +642,7 @@ struct FexExecutor::Impl {
         std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
             "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu\n",
             loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained, fused, side_exits);
+        std::fprintf(stderr, "FEX_CODE pages=%zu\n", code.pages());
         report("total");
         std::fprintf(stderr, "FEX_STATS {\"native_instructions\":%llu,\"fallback_instructions\":%llu,"
             "\"fallback_calls\":%llu,\"fallback_ns\":%llu,\"dispatches\":%llu,\"native_calls\":%llu,"

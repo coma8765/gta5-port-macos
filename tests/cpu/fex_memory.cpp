@@ -1,4 +1,5 @@
 #include "../../src/cpu/fex_memory.hpp"
+#include "../../src/cpu/fex_code.hpp"
 
 #include <array>
 #include <chrono>
@@ -14,6 +15,22 @@ void check(bool ok, const char* message) {
 
 constexpr uint64_t page = 4096;
 constexpr uint64_t base = 0x1000020000;
+
+void private_code() {
+    FexCode code;
+    std::array<uint8_t*, 512> entries;
+    for (unsigned i = 0; i < entries.size(); ++i) {
+        auto* p = entries[i] = code.allocate(16);
+        check((uintptr_t(p) % page) + 32 <= page, "private RIP spans pages");
+        p[0] = uint8_t(i);
+        p[15] = 0xcc;
+    }
+    check(code.pages() == 4, "sparse private code pages");
+    for (unsigned i = 0; i < entries.size(); ++i) {
+        const auto* p = entries[i];
+        check(p[0] == uint8_t(i) && p[15] == 0xcc && !p[16] && !p[31], "private code changed");
+    }
+}
 
 void translations() {
     FexMemory m;
@@ -106,6 +123,7 @@ void guest_store() {
 }
 
 int main() try {
+    private_code();
     translations();
     backing();
     guest_store();
