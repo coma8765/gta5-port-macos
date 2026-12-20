@@ -291,13 +291,15 @@ int main() {
     cpu_gpu_selection();
     stepped_frame_limits();
     using namespace ps5::runtime::live_profile;
-    RightHold hold;
+    PadHold hold;
     if (hold.active() || hold.retire()) return 1;
-    hold.start();
+    hold.start(StepControl::right);
     for (int i = 0; i < 24; ++i)
         if (!hold.active() || hold.retire() != (i == 23)) return 1;
     if (hold.active() || hold.retire()) return 1;
     if (step_control("right\nreceipt\n", "receipt") != StepControl::right ||
+        step_control("hold-cross\nreceipt\n", "receipt") != StepControl::hold_cross ||
+        step_control("left\nreceipt\n", "receipt") != StepControl::left ||
         step_control("jump-right\nreceipt\n", "receipt") != StepControl::jump_right ||
         step_control("right\nstale\n", "receipt") != StepControl::invalid) return 1;
     if (step_control("cross\nreceipt\n", "receipt") != StepControl::cross ||
