@@ -148,6 +148,23 @@ int main() {
         }
         check(!bytes[i] && !bytes[i + 1] && bytes[i + 2] == 0xa5);
     };
+    bytes.fill(0xa5);
+    wide(text, u"ΩXΩ");
+    check(call("FM5NPnLqBc8", dest, text) == dest);
+    output(u"ΩXΩ");
+    check(call("KZm8HUIX2Rw", dest, text) == dest);
+    output(u"ΩXΩΩXΩ");
+    check(call("Ezzq78ZgHPs", dest, 0x103a9) == dest);
+    check(call("g3ShSirD50I", dest, 0x3a9) == dest + 10);
+    check(call("g3ShSirD50I", dest, 0) == dest + 12);
+    check(call("WDpobjImAb4", dest, text + 2) == dest + 2);
+    check(call("WDpobjImAb4", dest, text + 6) == dest);
+    rejects("fallback_libc_overlap", [&] { call("FM5NPnLqBc8", dest + 2, dest); });
+    rejects("fallback_libc_write_denied", [&] { call("FM5NPnLqBc8", last, text); });
+    rejects("fallback_libc_read_denied", [&] { call("KZm8HUIX2Rw", dest, last); });
+    check(call("0nV21JjYCH8", dest, text, 1) == dest && bytes[dest - a + 2] == 'X');
+    check(call("0nV21JjYCH8", dest, text, 6) == dest);
+    for (unsigned i = 6; i < 12; ++i) check(!bytes[dest - a + i]);
     prepare();
     check(format(9, va) == 8);
     output(u"\u03a9X:0037%");
