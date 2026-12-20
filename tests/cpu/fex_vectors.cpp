@@ -114,6 +114,33 @@ void vector_boundaries(Engine& reference, Engine& candidate) {
     candidate.read(data + 64, packed);
     check(std::equal(packed.begin(), packed.end(), pattern.begin() + 19), "unaligned packed load");
 
+    for (uint8_t prefix : {0xf8, 0xf9}) {
+        install({
+            0xc5,0xfe,0x6f,0x37,          // vmovdqu ymm6,[rdi]
+            0xc5,prefix,0x13,0x36,        // vmovlps/lpd [rsi],xmm6
+            0xc5,0xfe,0x7f,0x77,0x40,     // observe the unchanged source
+            0xcc,
+        });
+        std::array<uint8_t, 32> source{};
+        candidate.read(data, source);
+        // The store aliases lane 1 of the original guest load. XMM6
+        // and RSI also use the same index in distinct register files.
+        run(data + 8, 4, Reason::service);
+        candidate.read(data + 64, packed);
+        check(packed == source, "low move corrupted its source");
+        for (auto* e : {&reference, &candidate}) e->write(data, source);
+        for (unsigned n = 1; n <= 4; ++n) {
+            for (auto* e : {&reference, &candidate}) e->write(boundary - 32, pattern);
+            run(boundary - 8, n, n == 4 ? Reason::service : Reason::budget);
+            auto expected = pattern;
+            std::copy_n(source.begin(), 8, expected.begin() + 24);
+            std::array<uint8_t, 64> actual{};
+            candidate.read(boundary - 32, actual);
+            check(actual == expected, "incorrect low move extent");
+        }
+        run(boundary - 4, 4, Reason::fault);
+        run(boundary, 4, Reason::fault);
+    }
     for (uint8_t prefix : {0xfa, 0xfb}) {
         const unsigned width = prefix == 0xfa ? 4 : 8;
         install({

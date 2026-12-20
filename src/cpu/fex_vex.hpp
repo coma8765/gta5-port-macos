@@ -26,6 +26,11 @@ inline FexMove vex_move(unsigned opcode, unsigned control, bool direct, unsigned
     switch (opcode) {
     case 0x10: case 0x11:
         return {packed, opcode == 0x11, true};
+    case 0x13:
+        // VMOVLPS/VMOVLPD write exactly the low 64 bits. Preserve the
+        // entire source register, including its high YMM lanes.
+        if (!direct && !wide && !(control & 128) && pp <= 1) return {8, true, true};
+        break;
     case 0x28: case 0x29:
         if (pp <= 1) return {packed, opcode == 0x29, false};
         break;
