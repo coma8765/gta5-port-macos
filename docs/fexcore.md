@@ -190,6 +190,62 @@ submission interval including services. First frame time starts at the first
 process monitor sample and includes launch qualification. Cold and warm
 refer to the entry plan, not OS file caches.
 
+## Primary dispatcher gameplay result
+
+One lag-zero Release development pair on the local Apple M3 Pro, on AC
+power with register reuse enabled. The Unicorn control used bb0c2053.
+The JIT candidate used the same base with the primary dispatcher changes
+before rebasing onto 922ecced. The measurements apply to that pair only.
+The benchmark accepted 120 steady gameplay frames from 1821 through 1940.
+
+| Engine | FPS | Mean frame ms | CPU median ms | CPU p95 ms | CPU p99 ms | GPU median ms | GPU p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unicorn | 7.045 | 141.946 | 101.328 | 105.399 | 106.058 | 21.079 | 23.317 |
+| FEX primary | 5.372 | 186.137 | 143.689 | 150.724 | 156.464 | 14.568 | 24.963 |
+
+CPU median rose 41.8%. FEX translated **1.20%** of charged gameplay
+instructions and accounted for **5.12%** of measured engine time. The
+remaining cost was dominated by Unicorn resumes. The candidate missed
+both the 90% coverage goal and the 25–35 ms CPU budget. No asynchronous
+or repeated comparison was warranted. The rewritten AOT path was tested
+for correctness only.
+
+| Mean per steady frame | FEX primary |
+|---|---:|
+| Charged instructions | 24,436,053 |
+| FEX instructions | 293,271 |
+| Unicorn instructions | 24,123,838 |
+| Scalar helpers / direct jumps | 16,276 / 2,668 |
+| FEX calls / compatibility resumes | 174,148 / 70,403 |
+| Engine runs / budget exits | 15,208 / 1,400 |
+| Compatibility entry probes | 82,223 |
+| Checked native loads / stores | 139,433 / 66,497 |
+| Memory declines | 2,314 |
+| Branches / cached successor hits | 38,052 / 186,214 |
+| Fragment reuse | 99.9976% |
+| First use including execution | 0.031 ms |
+| FEX execution / Unicorn resumes | 7.33 / 111.46 ms |
+| Remaining engine work | 24.29 ms |
+
+The full launch recorded 433 directly chained iterations and peak child
+RSS of 1,103,839,232 bytes. Cached successor hits include host dispatch.
+Entry probes are separate from vector corrections. This run has no
+isolated vector correction count, TLB time, compiler-only time or
+control RSS. The remaining engine work includes preflight and state
+transfers and cannot be attributed to memory alone.
+
+All 1,940 frames matched the control on the compared counters including
+dispatches. Inputs, stable guest summary and four available preloading
+captures matched. All measured gameplay frames were nonblack. No raw
+post-transition captures were available for pixel comparison.
+
+The primary dispatcher averaged only 1.68 FEX instructions per call.
+Preflight splits blocks when memory depends on earlier results. Repeated
+unsupported exits then move long mixed regions into compatibility
+execution. Even eliminating the entire cost outside Unicorn would leave
+111.46 ms per frame at this distribution. The next change must allow
+checked dynamic addressing and longer mixed blocks inside FEX.
+
 ## Historical results before the primary dispatcher rewrite
 
 These numbers describe the original hook-based experiment at 0e946d23.
@@ -251,24 +307,20 @@ production choice.
 
 ## Ranked ARM64 execution candidates
 
-1. **Checked loads and stores in long basic blocks.** Add guest-address
-   translation inside FEX IR before permitting general memory operands.
-   Cache a checked guest page tag, mapping generation, permission bits
-   and host addend. Reject cross-page, protected, GPU-pending and executable
-   writes before any effect. A host pointer supplied by the guest must
-   never reach a native memory operation.
-2. **Register-resident arithmetic, compare and branch chains.** Form a
-   control-flow graph from observed edges. Keep GPRs, vectors and pending
-   flags in host registers across safe links. Commit only live outputs at
-   exits, including precise faults. Charge original instruction counts at
-   block boundaries and split blocks before a budget, checkpoint or poll.
-3. **Scalar AVX and FMA inside those blocks.** Start with VADDSS, VMULSS,
-   VFMADD213SS/SD and VDIVSS. Handle guest rounding, sticky exceptions,
-   denormals, NaNs, signed zeros and VEX lane semantics before enabling
-   any new lowering. Use differential traces for exceptional inputs.
-4. **Loops with proven side exits.** Optimize only after memory and
-   register handling can support multiple iterations without a round trip.
-   Check cancellation and deadlines independently of branch direction.
-5. **Native artifact restoration.** Treat this as a startup project. It
-   cannot close the measured gameplay gap when all steady native entries
-   already reuse compiled fragments.
+1. **Checked addressing inside FEX IR.** Lower dependent effective addresses
+   to guarded host pointers with width, protection, mapping generation and
+   pending GPU checks. Side exits must identify the first unexecuted PC.
+   Measure lookup time, misses and invalidations separately.
+2. **Whole mixed blocks.** Identify the first unsupported instruction on
+   hot paths and extend lowering around it. Keep exact accounting at block
+   entries and split at deadlines, stops and short budgets.
+3. **Native successor links.** Extend the bounded self-loop mechanism to
+   validated forward and backward edges. Invalidate both incoming and
+   outgoing edges when executable bytes change.
+4. **Persistent registers.** Carry live mappings and lazy flags through
+   those native edges. Spill only dirty state at an observable exit.
+5. **AVX and FMA.** Move scalar helpers into generated code once rounding,
+   flags, aliases, NaNs, signed zeros and lane behavior match the reference.
+6. **Coverage and cost.** Rank changes by reduced fallback time per frame.
+   Report the FEX instruction share and timed engine share separately.
+   A high cache hit rate alone says little about either measure.
