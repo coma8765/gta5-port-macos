@@ -29,12 +29,14 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     cd "$src"
     export GIT_INDEX_FILE="$prefix/expected-index"
     git read-tree "$revision"
-    if [[ -f "$here/runtime.patch" ]]; then
-        if git diff --quiet; then
-            git apply "$here/runtime.patch"
+    for patch in "$here/runtime.patch" "$here/dispatch.patch"; do
+        # Each patch is disjoint and independently repeatable. A prefix
+        # with the previous checked-MOV patch can gain the dispatcher.
+        if git apply --check "$patch" 2>/dev/null; then
+            git apply "$patch"
         fi
-        git apply --cached "$here/runtime.patch"
-    fi
+        git apply --cached "$patch"
+    done
     git diff --quiet || { echo "Unexpected FEX edits. Use a fresh prefix." >&2; exit 1; }
 )
 
