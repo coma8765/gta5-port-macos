@@ -115,6 +115,21 @@ void aio_parameters() {
 int main() {
     aio_parameters();
     thread_specific_data();
+    {
+        KeyMemory m;
+        services::FallbackKernel keys;
+        check(keys.posix_key("mqULNdimTn0", m, {}) == 22);
+        m.writable = false;
+        check(keys.posix_key("mqULNdimTn0", m, {.rdi = m.slot}) == 14);
+        m.writable = true;
+        check(!keys.posix_key("mqULNdimTn0", m, {.rdi = m.slot}) && m.key == 1);
+        check(!keys.dispatch(set_specific, m, {.rdi = 1, .rsi = UINT64_MAX}));
+        check(keys.posix_key("0-KXaS70xy4", m, {.rdi = 1}) == UINT64_MAX);
+        check(!keys.posix_key("WrOLvHU0yQM", m, {.rdi = 1, .rsi = 0x80020016}));
+        check(keys.dispatch(get_specific, m, {.rdi = 1}) == 0x80020016);
+        check(!keys.posix_key("6BpEZuDT7YI", m, {.rdi = 1}));
+        check(keys.posix_key("WrOLvHU0yQM", m, {.rdi = 1}) == 22);
+    }
     NoMemory memory;
     const cpu::Registers regs{.rdi = UINT64_MAX, .rsi = UINT64_MAX};
     services::FallbackKernel kernel(sample);

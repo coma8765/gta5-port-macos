@@ -88,7 +88,11 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
         }
-        if (dep.library == "libScePosix") install_group(services::scoped_posix_nids, 0x200);
+        if (dep.library == "libScePosix") {
+            install_group(services::scoped_posix_nids, 0x200);
+            install_group(services::scoped_posix_attr_nids, 0x240);
+            install_group(services::scoped_posix_key_nids, 0x280);
+        }
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);
             install_group(services::scoped_direct_nids, 0x400);

@@ -9,6 +9,10 @@
 namespace ps5::services {
 // libkernel.prx / libkernel only. NIDs from claimore22/ps5rs 6122a08e,
 // data/stubs/by_library/libkernel.txt. Reuse the existing counter identities.
+// libScePosix.txt, same revision. Keep the kernel key operation order.
+inline constexpr std::array<std::string_view, 4> scoped_posix_key_nids{
+    "mqULNdimTn0", "6BpEZuDT7YI", "0-KXaS70xy4", "WrOLvHU0yQM"
+};
 inline constexpr std::array<std::string_view, 3> scoped_aio_nids{
     "nu4a0-arQis", "vYU8P9Td2Zo", "9WK-vhNXimw"
 };
@@ -38,6 +42,18 @@ public:
     explicit FallbackKernel(Sample now = nullptr)
         : sample(now ? now : +[]() -> Counter::Time { return Counter::Clock::now(); }),
           origin(sample()) {}
+
+    // AnyPS5 7251c7a8 libkernel/Pthread/Posix/Tsd.cpp shares kernel keys.
+    // Only status results use errno conversion. A pointer can have any bits.
+    uint64_t posix_key(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        for (size_t i = 0; i < scoped_posix_key_nids.size(); ++i) {
+            if (nid != scoped_posix_key_nids[i]) continue;
+            if (!i && !r.rdi) return 22;
+            const auto result = dispatch(fallback_kernel_nids[4 + i], memory, r);
+            return i == 2 ? result : result & 0xffffu;
+        }
+        throw std::runtime_error("unsupported_posix_key");
+    }
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         // AnyPS5 7251c7a8 Pthread/include/Pthread.hpp nextThreadId and

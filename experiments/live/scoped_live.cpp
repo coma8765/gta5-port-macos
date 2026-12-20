@@ -186,6 +186,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.fallback_calls;
         } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
             value = attrs.dispatch_kernel(nid, engine.memory(), regs);
+        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_attr_nids, nid))
+            value = attrs.dispatch(nid, engine.memory(), regs);
+        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_key_nids, nid))
+            value = kernel.posix_key(nid, engine.memory(), regs);
         else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
             value = file_stat.stat(engine.memory(), regs.rdi, regs.rsi, app.path());
         else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
