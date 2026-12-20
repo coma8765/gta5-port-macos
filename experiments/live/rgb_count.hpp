@@ -24,9 +24,9 @@ inline size_t count_rgb(std::span<const uint8_t> rgba) {
                 auto acc = vdupq_n_u32(0);
                 const auto last = (k+1)*j.blocks/shards;
                 for (auto i=k*j.blocks/shards; i<last; ++i) {
-                    const auto p = vld4q_u32(reinterpret_cast<const uint32_t*>(j.data + i*64));
+                    const auto p = vld1q_u8_x4(j.data + i*64);
                     for (unsigned n=0; n<4; ++n)
-                        acc = vsubq_u32(acc, vtstq_u32(p.val[n],vdupq_n_u32(0xffffff)));
+                        acc = vsubq_u32(acc, vtstq_u32(vreinterpretq_u32_u8(p.val[n]),vdupq_n_u32(0xffffff)));
                 }
                 j.counts[k]=vaddvq_u32(acc);
             });
