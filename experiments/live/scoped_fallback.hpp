@@ -6,6 +6,7 @@
 #include "services/fallback_rtc.hpp"
 #include "services/fallback_math.hpp"
 #include "services/fallback_kernel.hpp"
+#include "services/scoped_thread_attrs.hpp"
 #include "services/fallback_files.hpp"
 #include "services/fallback_libc.hpp"
 
@@ -46,7 +47,7 @@ struct FallbackOffer {
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + 2> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + 2> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -61,6 +62,7 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : scoped_console_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_numbers_nids) out[i++] = {"libc.prx", "libc", nid};
     out[i++] = {"libkernel.prx", "libkernel", scoped_tid_nid};
+    for (auto nid : scoped_kernel_attr_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -92,7 +94,8 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
                                   uint64_t pc, const loader::Binding& b, const cpu::Registers& regs,
                                   services::FallbackFiles* files = nullptr,
                                   cpu::Engine* engine = nullptr, unsigned thread = 0,
-                                  services::Random* random = nullptr, uint64_t stdout_address = 0) {
+                                  services::Random* random = nullptr, uint64_t stdout_address = 0,
+                                  services::ScopedThreadAttrs* attrs = nullptr) {
     using namespace loader;
     if (pc < fallback_base || pc >= fallback_end || (pc & 1))
         throw std::runtime_error("invalid_fallback_trap");
@@ -109,6 +112,10 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     if (provider.identifier != id.identifier || provider.module != id.module ||
         provider.kind != id.kind || provider.version != id.version || provider.abi != id.abi)
         throw std::runtime_error("invalid_fallback_binding");
+    if (std::ranges::count(services::scoped_kernel_attr_nids, f.nid)) {
+        if (!attrs) throw std::runtime_error("missing_fallback_context");
+        return attrs->dispatch_kernel(f.nid, memory, regs);
+    }
     if (f.library == "libSceRtc") return services::fallback_rtc(f.nid, memory, regs);
     if (const auto it = std::ranges::find(locale_nids, f.nid); it != locale_nids.end())
         return locale_base + size_t(it - locale_nids.begin()) * locale_stride + 2;

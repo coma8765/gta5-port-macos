@@ -75,6 +75,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     services::ScopedPosix posix;
+    services::ScopedThreadAttrs attrs;
     services::Random random;
     services::Counter counter;
     services::FallbackKernel kernel;
@@ -179,9 +180,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         if (pc >= fallback_base && pc < fallback_end) {
-            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address);
+            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs);
             ++progress.fallback_calls;
-        } else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
+        } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
+            value = attrs.dispatch_kernel(nid, engine.memory(), regs);
+        else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
             value = file_stat.stat(engine.memory(), regs.rdi, regs.rsi);
         else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);

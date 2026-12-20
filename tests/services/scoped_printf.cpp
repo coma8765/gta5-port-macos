@@ -7,8 +7,8 @@ namespace {
 struct Memory final : cpu::GuestMemory {
     std::string bytes;
     cpu::CopyResult read(uint64_t addr, std::span<uint8_t> out) override {
-        if (!addr || addr > bytes.size() || out.size() != 1) return cpu::CopyResult::unmapped;
-        out[0] = bytes[addr - 1];
+        if (!addr || addr > bytes.size() || out.size() > bytes.size() - addr + 1) return cpu::CopyResult::unmapped;
+        bytes.copy(reinterpret_cast<char*>(out.data()), out.size(), addr - 1);
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
@@ -44,7 +44,12 @@ int main() {
     if (scoped_printf(memory, {.rdi = 1, .rsi = 7, .rdx = 0}) != 11)
         throw std::logic_error("printf string length");
     rejects("scoped_printf_read_denied", [&] { count("%s", UINT64_MAX); });
-    for (auto text : {"%", "%ls", "%n", "%08p", "%ll", "%p%p%p%p%p%p", "%1$p", "%lp"})
+    memory.bytes = std::string("%ls\0A\0\xac\x20\x3d\xd8\0\xde\0\0", 14);
+    if (scoped_printf(memory, {.rdi = 1, .rsi = 5}) != 8) throw std::logic_error("UTF-8 count");
+    memory.bytes[11] = 0;
+    rejects("invalid_scoped_printf_encoding", [&] { scoped_printf(memory, {.rdi = 1, .rsi = 5}); });
+    rejects("scoped_printf_read_denied", [&] { count("%ls", UINT64_MAX); });
+    for (auto text : {"%", "%n", "%08p", "%ll", "%p%p%p%p%p%p", "%1$p", "%lp"})
         rejects("unsupported_scoped_printf_format", [&] { count(text); });
     rejects("scoped_printf_unterminated", [&] { count(std::string(4096, 'a')); });
     memory.bytes = "abc";
