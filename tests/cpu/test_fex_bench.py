@@ -101,6 +101,8 @@ class FallbackTests(unittest.TestCase):
                     self.assertGreater(int(ir["misses"]), 0)
                     self.assertGreater(int(ir["continued"]), 0)
                     self.assertGreater(int(ir["late_misses"]), 0)
+                    self.assertGreater(int(ir["linked"]), 0)
+                    self.assertGreaterEqual(int(ir["tail_misses"]), 2)
                 if line.startswith("FEX_STATS "):
                     if os.getenv("PS5_TEST_EXPECT_FEX_IR") == "1":
                         self.assertEqual(sum(row.startswith("FEX_IR ") for row in start), 1)
