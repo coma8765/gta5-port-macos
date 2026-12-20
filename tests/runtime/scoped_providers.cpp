@@ -111,6 +111,8 @@ int main() try {
         unchanged();
     };
     reject([](auto&, auto& pc) { ++pc; });
+    reject([](auto& b, auto&) { b.target += 8; });
+    reject([](auto& b, auto&) { b.target = 0; });
     reject([](auto& b, auto&) { ++b.value; });
     reject([](auto& b, auto&) { b.type = 8; });
     reject([](auto& b, auto&) { b.addend = 1; });

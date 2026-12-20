@@ -1,0 +1,97 @@
+#pragma once
+
+#include "profile.hpp"
+#include "services/native_libc.hpp"
+#include "services/native_objects.hpp"
+#include "services/native_web.hpp"
+
+namespace ps5::runtime::live_profile {
+// An independent catalog for applications with scoped module/library IDs.
+// Leave the existing launcher and its fixed object and trap layout untouched.
+inline constexpr uint64_t object_base = 0x62000000;
+inline constexpr uint64_t scoped_services = traps + 2 * page;
+
+struct ScopedCall {
+    std::string_view dependency, nid;
+    uint64_t pc;
+    bool terminal;
+};
+
+inline constexpr auto scoped_calls = [] {
+    using namespace services;
+    std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
+                           native_web_nids.size()> calls{};
+    size_t i = 0;
+    auto add = [&](std::string_view dep, std::string_view nid, bool terminal) {
+        calls[i] = {dep, nid, scoped_services + 2 * i, terminal};
+        ++i;
+    };
+    for (auto nid : native_libc_nids) add("libc.prx", nid, false);
+    for (auto trap : native_libc_terminals) add("libc.prx", trap.nid, true);
+    for (auto nid : native_web_nids) add("libSceNpCppWebApi.prx", nid, false);
+    return calls;
+}();
+
+inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects) {
+    using namespace loader;
+    auto options = profile(Through::launch, true, true, true);
+    options.scoped_native = true;
+    auto& catalog = options.native_dependencies;
+    catalog.push_back({"libSceNpCppWebApi.prx", "libSceNpCppWebApi", "libSceNpCppWebApi",
+                       0x101, 1, 0x209, NativeStartup::stateless, {}});
+    for (auto& dep : catalog) {
+        if (objects && dep.dependency == "libc.prx") {
+            std::erase_if(dep.exports, [](const auto& e) { return e.kind == SymbolKind::data; });
+            dep.exports.insert(dep.exports.end(), objects->exports().begin(), objects->exports().end());
+        }
+        for (auto call : scoped_calls)
+            if (dep.dependency == call.dependency)
+                dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
+    }
+    return options;
+}
+
+// An absolute relocation may select an interior vtable address. The guest
+// object extent, not just the address of its page, must cover that addend.
+inline bool scoped_value(const loader::Binding& b, const services::NativeObjects* objects) {
+    if (!b.selected || b.selected->source != loader::ProviderSource::runtime) return false;
+    const auto& p = *b.selected;
+    if (p.identity.kind == loader::SymbolKind::function)
+        return !b.addend && b.value == p.address;
+    if (p.identity.kind != loader::SymbolKind::data || b.value != p.address + uint64_t(b.addend))
+        return false;
+    if (p.address == guard) return !b.addend;
+    if (!objects) return p.address == object && !b.addend;
+    return objects->contains(p.address, b.addend);
+}
+
+inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
+                                const loader::Binding& b, uint64_t pc, const cpu::Registers& regs) {
+    using namespace loader;
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+    if (b.decision != BindingDecision::bound || b.deferred || !b.selected ||
+        b.selected->source != ProviderSource::runtime || b.selected->address != pc ||
+        b.value != pc || b.addend || b.symbol.size() != 15 || b.symbol[11] != '#' || b.symbol[13] != '#' ||
+        alphabet.find(b.symbol[12]) == alphabet.npos || alphabet.find(b.symbol[14]) == alphabet.npos ||
+        (b.type != 1 && b.type != 6 && b.type != 7))
+        throw std::runtime_error("invalid_scoped_call");
+    std::array<uint8_t, 8> slot{};
+    if (!b.target || engine.memory().read(b.target, slot) != cpu::CopyResult::ok ||
+        std::bit_cast<uint64_t>(slot) != pc)
+        throw std::runtime_error("invalid_scoped_call");
+    for (auto call : scoped_calls) {
+        if (pc != call.pc || !b.symbol.starts_with(call.nid)) continue;
+        const auto& id = b.selected->identity;
+        if (id.identifier != b.symbol || id.module != call.dependency || id.abi != 0x209 ||
+            id.version != "257/1" || id.kind != SymbolKind::function ||
+            b.required.module != id.module || b.required.identifier != id.identifier ||
+            b.required.abi != id.abi || b.required.version != id.version || b.required.kind != id.kind)
+            break;
+        if (call.dependency == "libc.prx") return libc.dispatch(call.nid, engine.memory(), regs);
+        for (size_t i = 0; i < services::native_web_nids.size(); ++i)
+            if (call.nid == services::native_web_nids[i])
+                return services::native_web(engine, static_cast<services::NativeWeb>(i), regs);
+    }
+    throw std::runtime_error("invalid_scoped_call");
+}
+}
