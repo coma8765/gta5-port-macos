@@ -731,6 +731,33 @@ void create_checks() {
     put(scratch + 200, 1023);
     fails("invalid_ngs2_silent_output", [&] { system.headless_system_render(mem, 1, scratch + 192, 1); });
 
+    // A RESET block with no repeats expires on the second grain. Pausing
+    // and rejecting an output buffer leave the remaining time intact.
+    put(add + 8, data - 1024);
+    put(block + 8, 514 * 2);
+    put(block + 16, 0);
+    put(block + 24, 514);
+    check(!system.headless_voice_control(mem, 0x1000, add, direct));
+    put(event + 8, 1);
+    check(!headless_run());
+    auto render_silence = [&] { return system.headless_system_render(mem, 1, scratch + 192, 1); };
+    put(scratch + 200, 1024);
+    check(!render_silence() && system.voice_playing(0x1000));
+    put(event + 8, 16);
+    check(!headless_run() && !render_silence());
+    check(!system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 5);
+    put(event + 8, 32);
+    check(!headless_run() && system.voice_playing(0x1000));
+    put(scratch + 200, 1023);
+    fails("invalid_ngs2_silent_output", render_silence);
+    check(system.voice_playing(0x1000));
+    put(scratch + 200, 1024);
+    check(!render_silence() && !system.voice_playing(0x1000));
+    check(!system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 0);
+    check(system.voice_playing(0x10ff)); // Infinite-repeat stereo block.
+    put(event + 8, 1);
+    check(!headless_run() && !render_silence() && system.voice_playing(0x1000));
+
     put(event, uint64_t{0x41100} << 32 | 5);
     put(event + 8, scratch + 64);
     const auto before_matrix = mem.writes;

@@ -485,7 +485,9 @@ public:
             block.frames != block.size / stride || !direct.cpu_contains(p.data, block.size))
             throw std::runtime_error("invalid_ngs2_sampler_block");
         sample.queued = true;
-        sample.has_block = true;
+        sample.block_frames = block.frames;
+        sample.looping = block.repeats == UINT32_MAX;
+        sample.playhead_q14 = 0;
         return 0;
     }
 
@@ -637,11 +639,25 @@ public:
         const auto output = sampler_command<Output>(memory, buffers);
         const auto width = output.format == 0x12 || output.format == 0x13 ? 2u :
                            output.format == 0x18 || output.format == 0x19 ? 4u : 0u;
-        const uint64_t size = uint64_t(output.channels) * width * 256;
+        constexpr uint32_t grain = 256;
+        const uint64_t size = uint64_t(output.channels) * width * grain;
         if (!size || output.channels > 8 || size > output.bytes || overlap(buffers, sizeof(Output), output.address, size))
             throw std::runtime_error("invalid_ngs2_silent_output");
         const std::array<uint8_t, 8192> silence{};
         write_result(memory, output.address, std::span(silence).first(size));
+        // Supported sampler and system rates are both 48 kHz. Match the
+        // reference's Q14 pitch step and four-frame lookahead without PCM.
+        // AnyPS5 at 7251c7a, src/Sampler.cpp:72-116 and src/Render.cpp:139-157.
+        const auto* rack = lookup_rack(sampler_handle);
+        for (size_t i = 0; rack && i < rack->voices; ++i) {
+            auto& sample = samples_[i];
+            sample.stopped = false;
+            const auto voice = rack->first_voice + i;
+            if (!sample.block_frames || sample.looping || !voice_playing(voice)) continue;
+            const auto step = std::min(uint32_t(sample.pitch * 16384.0f), 65535u);
+            sample.playhead_q14 += uint64_t(step) * grain;
+            if ((sample.playhead_q14 >> 14) + 4 > sample.block_frames) playing_.erase(voice);
+        }
         return 0;
     }
 
@@ -670,8 +686,10 @@ private:
         uint32_t channels{};
         float pitch{1.0f};
         int32_t matrix{};
+        uint32_t block_frames{};
+        uint64_t playhead_q14{};
         bool queued{};
-        bool has_block{};
+        bool looping{};
         bool paused{};
         bool stopped{};
     };
@@ -730,7 +748,8 @@ private:
             throw std::runtime_error("unsupported_ngs2_voice_event");
         switch (words[2]) {
         case 1: // PLAY
-            if (!sample.has_block) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+            if (!sample.block_frames) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+            sample.playhead_q14 = 0;
             sample.queued = sample.paused = false;
             sample.stopped = false;
             playing_.insert(handle);
@@ -739,7 +758,8 @@ private:
         case 4: // STOP_IMM
         case 8: // KILL
             if (words[2] != 2) {
-                sample.has_block = sample.queued = sample.stopped = false;
+                sample.block_frames = 0;
+                sample.queued = sample.stopped = false;
             } else if (voice_playing(handle) || sample.paused) sample.stopped = true;
             sample.paused = false;
             playing_.erase(handle);
