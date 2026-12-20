@@ -8,6 +8,7 @@
 #include "runtime/module_read.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
+#include "services/game_intent.hpp"
 #include "services/save_stat.hpp"
 #include "services/scoped_stat.hpp"
 #include "services/scalar_math.hpp"
@@ -93,6 +94,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedWeb web;
     services::ScopedOffline offline;
     services::ScopedNp np;
+    services::GameIntent intent;
     services::ScopedJson json;
     services::ScopedNpManager manager;
     ScopedUpdateModule updates;
@@ -250,6 +252,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs))
                 value = regs.rax;
+            else if (pc == intent_trap && b.required.module == "libSceNpGameIntent.prx" &&
+                     nid == services::game_intent_nid)
+                value = intent.initialize(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceGameUpdate.prx")
                 value = updates.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceNpManager.prx")
