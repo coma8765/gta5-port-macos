@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_fallback.hpp"
+#include "scoped_video.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_app_content.hpp"
 #include "services/scoped_playgo.hpp"
@@ -181,6 +182,9 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
         }
+        if (dep.dependency == "libSceVideoOut.prx" && dep.module == "libSceVideoOut" &&
+            dep.library == "libSceVideoOut")
+            install_group(scoped_video_nids, 0x600);
         if (dep.dependency == "libSceSysmodule.prx" && dep.library == "libSceSysmodule")
             install_group(std::array{ScopedUpdateModule::unload_nid, ScopedUpdateModule::query_nid}, 0x580);
         if (dep.startup == NativeStartup::offline_lazy && dep.exports.empty() &&

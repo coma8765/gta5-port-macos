@@ -9,6 +9,11 @@
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
+// ps5rs data/stubs/by_library/libSceVideoOut.txt.
+inline constexpr std::array<std::string_view, 3> scoped_video_nids{
+    "utPrVdxio-8", "uquVH4-Du78", "SbU3dwp80lQ"
+};
+
 class ScopedVideo {
     services::VideoOut port;
     services::VideoBuffers buffers;
@@ -23,6 +28,8 @@ class ScopedVideo {
 public:
     bool handles(uint64_t pc, std::string_view nid) const {
         if (nid == services::video_out_open_nid) return pc == video_trap;
+        for (size_t i = 0; i < scoped_video_nids.size(); ++i)
+            if (nid == scoped_video_nids[i]) return pc == traps + 2 * page + 0x600 + 2 * i;
         if (nid != services::video_attribute_nid && nid != services::video_buffers_nid) return false;
         for (const auto& entry : adapters)
             if (entry.trap == pc && entry.nid == nid && entry.module == "libSceVideoOut") return true;
@@ -37,6 +44,39 @@ public:
                       std::string_view nid, const cpu::Registers& r) {
         auto& memory = engine.memory();
         if (nid == services::video_out_open_nid) return port.open(r.rdi, r.rsi, r.rdx, r.rcx);
+        // AnyPS5 7251c7a8 libSceVideoOut/src/{Output,VideoOutDriver}.cpp
+        // and core/libs/SceTypes.hpp. Only the virtual primary port exists.
+        const auto& [output_status, close, flip_status] = scoped_video_nids;
+        if (nid == output_status || nid == flip_status || nid == close) {
+            constexpr uint32_t invalid_address = 0x80290002, busy = 0x80290009,
+                               invalid_handle = 0x8029000b;
+            const auto handle = uint32_t(r.rdi);
+            if (nid != close && !r.rsi) return invalid_address;
+            if (!port.lookup(handle)) return invalid_handle;
+            if (nid == close) {
+                // No retirement path owns registered buffers in this profile.
+                if (buffers.lookup(handle)) return busy;
+                port = {};
+                return 0;
+            }
+            static_assert(std::endian::native == std::endian::little);
+            const auto write = [&](const auto& words) -> uint32_t {
+                const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(words)>>(words);
+                if (r.rsi > UINT64_MAX - (bytes.size() - 1) ||
+                    memory.write(r.rsi, bytes) != cpu::CopyResult::ok) return invalid_address;
+                return 0;
+            };
+            if (nid == output_status) {
+                // Fixed 2160p SDR output at 59.94 Hz for the 3840x2160 profile.
+                return write(std::array<uint32_t, 12>{2, 1, 3});
+            }
+            // Scoped execution stops on the first submission. The initial PS5
+            // flip state has no flip argument or current buffer, and no ticks.
+            std::array<uint32_t, 32> initial{};
+            initial[6] = initial[7] = UINT32_MAX; // int64_t flipArg = -1
+            initial[14] = UINT32_MAX;             // int32_t currentBuffer = -1
+            return write(initial);
+        }
         if (nid == services::video_attribute_nid) {
             if (!port.lookup(1)) throw std::runtime_error("invalid_video_attribute");
             const auto [dcc, clear] = stack_args(memory, r.rsp);
