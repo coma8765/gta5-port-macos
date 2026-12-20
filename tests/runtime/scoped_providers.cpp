@@ -1,8 +1,10 @@
 #include "scoped_providers.hpp"
 #include "runtime/generated_startup.hpp"
 #include "services/scoped_json.hpp"
+#include "services/scoped_vsnprintf.hpp"
 
 #include <bit>
+#include <cstring>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -305,6 +307,118 @@ void pad_lifecycle(cpu::Engine& engine) {
     engine.write(out, original);
 }
 
+void diagnostic_format(cpu::Engine& engine) {
+    static_assert(std::string_view(services::scoped_vsnprintf_nid) == "Q2V+iqvjgC0");
+    constexpr uint64_t dst = slots + 0xb00, fmt = dst + 96, label = fmt + 96;
+    constexpr uint64_t cursor = label + 32, save = cursor + 32, spill = save + 176;
+    struct Cursor { uint32_t gp, fp; uint64_t overflow, registers; };
+    static_assert(sizeof(Cursor) == 24);
+    const auto original = load<std::array<uint8_t, 512>>(engine, dst);
+    auto store = [&](uint64_t address, auto value) {
+        engine.write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    auto format = [&](const char* value) {
+        engine.write(fmt, {reinterpret_cast<const uint8_t*>(value), std::strlen(value) + 1});
+    };
+    auto call = [&](uint64_t address, uint64_t capacity, uint64_t pattern, uint64_t args) {
+        return services::scoped_vsnprintf(engine.memory(),
+            {.rdi = address, .rsi = capacity, .rdx = pattern, .rcx = args});
+    };
+    // Two GP slots remain. The integer and precision/string pair spill,
+    // but the floating point argument still comes from the XMM save area.
+    constexpr Cursor initial{32, 48, spill, save};
+    store(cursor, initial);
+    store(label, std::to_array("worker"));
+    store(save + 32, std::array<uint64_t, 2>{label, 0x12345678000000abULL});
+    store(save + 48, 1.25);
+    store(spill, std::array<uint64_t, 3>{UINT32_MAX, 3, label});
+    format("[%s] code=%08X rc=%d %.2f ms %.*s 100%%");
+    constexpr std::string_view line = "[worker] code=000000AB rc=-1 1.25 ms wor 100%";
+    using Buffer = std::array<uint8_t, 96>;
+    Buffer poison;
+    poison.fill(0xa5);
+    const auto arguments = load<std::array<uint8_t, 232>>(engine, cursor);
+    for (size_t capacity : std::array<size_t, 5>{0, 1, 12, line.size(), line.size() + 1}) {
+        engine.write(dst, poison);
+        check(call(capacity ? dst : 0, capacity, fmt, cursor) == line.size(),
+              "vsnprintf would-write count");
+        auto expected = poison;
+        if (capacity) {
+            std::copy_n(line.begin(), capacity - 1, expected.begin());
+            expected[capacity - 1] = 0;
+        }
+        check(load<Buffer>(engine, dst) == expected &&
+              load<std::array<uint8_t, 232>>(engine, cursor) == arguments,
+              "vsnprintf truncation or guest va_list mutation");
+    }
+    format("%llu %.1f");
+    store(cursor, Cursor{48, 176, spill, 0});
+    store(spill, std::array<uint64_t, 2>{1ULL << 32, std::bit_cast<uint64_t>(2.5)});
+    check(call(dst, 96, fmt, cursor) == 14 &&
+          load<std::array<char, 15>>(engine, dst) == std::to_array("4294967296 2.5"),
+          "vsnprintf overflow-only arguments");
+    constexpr auto tail = slots + 4096 - 3;
+    const auto saved_tail = load<std::array<uint8_t, 3>>(engine, tail);
+    engine.write(tail, std::array<uint8_t, 3>{'a', 'b', 'c'});
+    store(cursor, initial);
+    store(save + 32, tail);
+    format("%.3s");
+    check(call(dst, 4, fmt, cursor) == 3 && load<std::array<char, 4>>(engine, dst) == std::to_array("abc"),
+          "vsnprintf bounded string at mapping end");
+    engine.write(dst, poison);
+    auto reject = [&](std::string_view reason) {
+        stops(reason, [&] { call(dst, 96, fmt, cursor); });
+        check(load<Buffer>(engine, dst) == poison, "vsnprintf partial output");
+    };
+    format("%.4s");
+    reject("fallback_format_read_denied");
+    store(save + 32, label);
+    format("%4096d");
+    check(call(0, 0, fmt, cursor) == 4096, "vsnprintf exact cap");
+    format("%4096d!");
+    reject("fallback_format_limit");
+    format("%s");
+    stops("snprintf_overlap", [&] { call(label, 8, fmt, cursor); });
+    check(load<std::array<char, 7>>(engine, label) == std::to_array("worker"), "overlap changed source");
+    store(label, std::array<uint16_t, 4>{'A', 0xd83d, 0xde00, 0});
+    store(save + 40, uint64_t{0xabcdef});
+    format("%.4ls %p");
+    check(call(dst, 96, fmt, cursor) == 8 &&
+          load<std::array<char, 9>>(engine, dst) == std::to_array("A abcdef"), "split UTF-8 or pointer");
+    format("%.5ls");
+    check(call(dst, 96, fmt, cursor) == 5 &&
+          load<std::array<uint8_t, 6>>(engine, dst) == std::array<uint8_t, 6>{'A', 0xf0, 0x9f, 0x98, 0x80, 0},
+          "UTF-16 surrogate conversion");
+    engine.write(dst, poison);
+    store(label, std::to_array("worker"));
+    format("prefix %s%n");
+    reject("unsupported_vsnprintf_format");
+    format("%s");
+    store(cursor, Cursor{33, 48, spill, save});
+    reject("invalid_format_cursor");
+    store(cursor, Cursor{32, 48, spill, UINT64_MAX});
+    reject("fallback_format_read_denied");
+    store(cursor, Cursor{48, 48, slots + 4092, save});
+    reject("fallback_format_read_denied");
+    store(cursor, initial);
+    store(save + 32, UINT64_MAX);
+    reject("fallback_format_read_denied");
+    format("%.1f");
+    store(cursor, Cursor{32, 49, spill, save});
+    reject("invalid_format_fp_cursor");
+    store(cursor, initial);
+    stops("fallback_format_read_denied", [&] { call(dst, 96, fmt, slots + 4080); });
+    stops("fallback_format_read_denied", [&] { call(dst, 96, UINT64_MAX, cursor); });
+    format("message");
+    for (auto address : std::array<uint64_t, 4>{0, text, slots + 4092, UINT64_MAX - 1})
+        stops("fallback_format_write_denied", [&] { call(address, 8, fmt, cursor); });
+    check(load<Buffer>(engine, dst) == poison &&
+          load<std::array<uint8_t, 3>>(engine, tail) == std::array<uint8_t, 3>{'a', 'b', 'c'},
+          "vsnprintf failure changed destination");
+    engine.write(tail, saved_tail);
+    engine.write(dst, original);
+}
+
 void scoped_module_counts() {
     using Modules = services::ScopedModules;
     constexpr std::array<uint64_t, 17> ids{
@@ -532,6 +646,7 @@ int main() try {
     game_update_lifecycle(*engine);
     trophy_lifecycle(*engine);
     pad_lifecycle(*engine);
+    diagnostic_format(*engine);
     {
         ScopedUds uds;
         auto call = [&](auto nid, uint64_t a, uint64_t b = 0) {
@@ -658,6 +773,14 @@ int main() try {
     services::FallbackKernel kernel;
     const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
     check(libc_dep != actual.native_dependencies.end(), "missing libc dependency");
+    const auto formatter = std::ranges::find(libc_dep->exports, services::scoped_vsnprintf_nid,
+                                              &NativeExport::nid);
+    check(formatter != libc_dep->exports.end() && formatter->kind == SymbolKind::function &&
+          std::ranges::count(libc_dep->exports, services::scoped_vsnprintf_nid, &NativeExport::nid) == 1 &&
+          formatter->address >= traps + 3 * page && formatter->address < traps + 4 * page &&
+          formatter->address % 16 == 0 &&
+          std::ranges::count(libc_dep->exports, formatter->address, &NativeExport::address) == 1,
+          "vsnprintf needs a unique primary libc slot");
     const auto seed_export = std::ranges::find(libc_dep->exports, services::srand_nid, &NativeExport::nid);
     check(seed_export != libc_dep->exports.end(), "missing srand offer");
     Binding seed;

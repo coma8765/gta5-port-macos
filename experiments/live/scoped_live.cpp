@@ -21,7 +21,7 @@ namespace {
 struct Progress {
     uint64_t workers_started{}, worker_create_errors{}, workers_exited{}, worker_calls{};
     uint64_t fallback_calls{}, calls{}, pc{}, trap{}, caller{}, fault{};
-    uint64_t map_prot{}, map_bytes{}, map_result{};
+    uint64_t map_prot{}, map_bytes{}, map_result{}, mapped_bytes{}, rejected_at_bytes{};
     uint64_t fill_bytes{}, batches{}, batch_result{};
     const char* capture_path{};
     const char* submission = "not_reached";
@@ -43,6 +43,7 @@ struct Progress {
                   << ",\"worker_calls\":" << worker_calls
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
+                  << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
                   << ",\"fill_bytes\":" << fill_bytes
                   << ",\"window_end\":" << window_end << ",\"busiest_return_pc\":" << busiest_return
                   << ",\"busiest_count\":" << busiest_count
@@ -77,7 +78,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto result = mappings.map(engine, args,
             [&](auto start, auto size) { return vm.contains(start, size); },
             [&](auto start, auto size) { return direct.contains(start, size); });
+        progress.mapped_bytes = mappings.mapped_bytes();
         if (result && !progress.map_result) {
+            progress.rejected_at_bytes = progress.mapped_bytes;
             progress.map_prot = uint32_t(args.rdx);
             progress.map_bytes = args.rsi;
             progress.map_result = result;
@@ -137,8 +140,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
     const auto main_thread = engine.create(startup.entry);
     const std::array threads{main_thread};
-    Session session(engine, threads, 100000, 10000000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(180));
+    // Startup can generate sample buffers with tens of millions of scalar
+    // imports while workers run. Keep the independent wall-clock deadline.
+    Session session(engine, threads, 100000, 100'000'000,
+                    std::chrono::steady_clock::now() + std::chrono::seconds(240));
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted)
@@ -242,7 +247,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module == "libSceGameUpdate.prx")
+            if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
+                primary_scalar(engine, thread, pc, nid, regs))
+                value = regs.rax;
+            else if (b.required.module == "libSceGameUpdate.prx")
                 value = updates.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceNpManager.prx")
                 value = manager.dispatch(nid, engine.memory(), regs);
@@ -383,6 +391,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = counter.frequency();
             else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
                 value = counter.read();
+            else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
+                value = services::scoped_vsnprintf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
                 value = services::scoped_printf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {

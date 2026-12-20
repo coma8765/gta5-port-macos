@@ -25,13 +25,15 @@ class ScopedMap {
     }
 
 public:
-    static constexpr uint64_t budget = 128ull << 20;
+    static constexpr uint64_t budget = 512ull << 20;
+    static constexpr uint64_t fill_limit = 128ull << 20;
+    uint64_t mapped_bytes() const { return used; }
 
     // One heap slab can span multiple adjacent physical allocations.
     // map() forbids virtual overlap, so disjoint intersections must sum
     // to the entire request. GuestMemory checks all permissions in one write.
     uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
-        if (!size || size > budget || start > limit - size)
+        if (!size || size > fill_limit || start > limit - size)
             throw std::runtime_error("unowned_direct_fill");
         uint64_t covered = 0;
         for (const auto& m : mappings) {

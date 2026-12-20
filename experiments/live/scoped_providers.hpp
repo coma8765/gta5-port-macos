@@ -12,6 +12,7 @@
 #include "services/scoped_vm.hpp"
 #include "services/scoped_batch.hpp"
 #include "services/scoped_printf.hpp"
+#include "services/scoped_vsnprintf.hpp"
 #include "services/scoped_wide.hpp"
 #include "services/scoped_direct.hpp"
 #include "services/scoped_map.hpp"
@@ -182,6 +183,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+            install(services::scoped_vsnprintf_nid);
         }
         if (dep.dependency == "libScePad.prx" && dep.module == "libScePad" &&
             dep.library == "libScePad")
@@ -275,6 +277,14 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
 inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
                            const cpu::Registers& regs) {
     using namespace services;
+    // Keep repeated sample generation on the same qualified primary adapter.
+    if (nid == sinf_nid) {
+        constexpr auto sine = std::ranges::find(adapters, sinf_nid, &Adapter::nid);
+        static_assert(sine != adapters.end() && sine->module == "libc");
+        if (pc != sine->trap) return false;
+        engine.set_scalar_result(thread, guest_sinf(engine.scalar_args(thread)[0]));
+        return true;
+    }
     auto adapter = std::ranges::find(adapters, pc, &Adapter::trap);
     if (adapter == adapters.end() || adapter->module != "libc" || adapter->nid != nid) return false;
     if (nid == ldexp_nid) {
@@ -293,7 +303,7 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         return true;
     }
     auto op = std::ranges::find(float_math_imports, nid, &FloatMathImport::nid);
-    if (op == float_math_imports.end() && nid != sinf_nid && nid != cosf_nid &&
+    if (op == float_math_imports.end() && nid != cosf_nid &&
         nid != fmodf_nid && nid != remainderf_nid) return false;
     const auto [x, y] = engine.scalar_args(thread);
     if (nid == sincosf_nid) {
@@ -301,8 +311,7 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         return true;
     }
     float result;
-    if (nid == sinf_nid) result = guest_sinf(x);
-    else if (nid == cosf_nid) result = guest_cosf(x);
+    if (nid == cosf_nid) result = guest_cosf(x);
     else if (nid == fmodf_nid) result = guest_fmodf(x, y);
     else if (nid == remainderf_nid) result = guest_remainderf(x, y);
     else if (nid == frexpf_nid) result = guest_frexpf(engine.memory(), x, regs.rdi);

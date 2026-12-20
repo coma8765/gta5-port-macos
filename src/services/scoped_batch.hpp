@@ -23,7 +23,7 @@ inline uint32_t scoped_batch(cpu::Engine& engine, const cpu::Registers& r, auto&
     static_assert(sizeof(Entry) == 32 && offsetof(Entry, operation) == 28);
     constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, unsupported = 0x8002002d;
     constexpr uint64_t limit = 1ull << 47;
-    // At most one entry per 16 KiB page in the 128 MiB mapping budget.
+    // Bound per-call work independently of the cumulative mapping budget.
     const auto count = uint32_t(r.rsi);
     if (!r.rdi || count > 8192) return invalid;
     auto& memory = engine.memory();
