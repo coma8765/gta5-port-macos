@@ -25,6 +25,8 @@ tone to exercise the optional decoder.
 
 See [5A and 5B evidence](docs/plan/ps5-macos-platform/STEP5AB.md) for the import correlations, remaining private blockers and generated CPU qualification. Run the serialized experiment without concurrent builds or tests.
 
+See the [SSH benchmark guide](docs/ssh-bench.md) to compare native Unicorn and the Rosetta helper on a dedicated Mac.
+
 ## Step 6 Live UI
 
 After the Release build, run the local app from its build tree. It uses the
