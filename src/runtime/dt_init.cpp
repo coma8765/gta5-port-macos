@@ -403,6 +403,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return args.rax;
             });
         }
+        case Service::float_math: {
+            const auto& import = services::float_math_imports.at(operation);
+            return run(import.matches, [&](const auto& args) {
+                const auto [value, second] = engine.scalar_args(event.thread);
+                if (import.operation == services::FloatMathOp::sincos) {
+                    services::guest_sincosf(engine.memory(), value, args.rdi, args.rsi);
+                    return args.rax;
+                }
+                const auto result = import.operation == services::FloatMathOp::frexp
+                    ? services::guest_frexpf(engine.memory(), value, args.rdi)
+                    : services::guest_float_math(import.operation, value, second, args.rdi);
+                engine.set_scalar_result(event.thread, result);
+                return args.rax;
+            });
+        }
         case Service::ldexp:
             return run(services::ldexp_binding, [&](const auto& args) {
                 engine.set_double_result(event.thread, services::guest_ldexp(engine.double_arg(event.thread), args.rdi));
@@ -3698,6 +3713,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::scalar_math:
+        case Service::float_math:
         case Service::ldexp:
         case Service::powf:
         case Service::sinf:

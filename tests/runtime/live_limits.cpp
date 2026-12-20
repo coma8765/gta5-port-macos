@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <iostream>
 #include <sstream>
+#include <tuple>
 
 using namespace ps5::runtime;
 
@@ -352,6 +353,19 @@ int main() {
         guest_remainderf(-7, -2) != 1 || !std::signbit(guest_remainderf(-4, 2))) return 1;
     for (float bad : {0.0f, -0.0f, INFINITY, NAN}) {
         try { guest_remainderf(1, bad); return 1; } catch (const std::runtime_error&) {}
+    }
+    using ps5::services::FloatMathOp;
+    using ps5::services::guest_float_math;
+    if (guest_float_math(FloatMathOp::log2, 8, NAN, 0) != 3 ||
+        guest_float_math(FloatMathOp::exp2, -3, NAN, 0) != 0.125f ||
+        guest_float_math(FloatMathOp::ldexp, 2, NAN, 0xa5a5a5a5fffffffeull) != 0.5f ||
+        std::abs(guest_float_math(FloatMathOp::atan2, 1, -1, 0) - 2.35619449f) > 1e-7f ||
+        !std::signbit(guest_float_math(FloatMathOp::asin, -0.f, NAN, 0)) ||
+        std::abs(guest_float_math(FloatMathOp::atan, 1, NAN, 0) - 0.78539816f) > 1e-7f) return 1;
+    for (const auto& [op, value, second] : {
+             std::tuple{FloatMathOp::log2, 0.f, 0.f}, std::tuple{FloatMathOp::asin, 2.f, 0.f},
+             std::tuple{FloatMathOp::atan2, 1.f, INFINITY}, std::tuple{FloatMathOp::exp2, 256.f, 0.f}}) {
+        try { guest_float_math(op, value, second, 0); return 1; } catch (const std::runtime_error&) {}
     }
     using namespace live_profile;
     // Launch shares one mode across imports. The activation key is

@@ -849,6 +849,13 @@ void libc_calls() {
     check(!resolve("88Vv-AzHVj8#D#E", true), "deferred scalar remainder");
     check(resolve("eS+MVq+Lltw#D#E").value().service == Service::remainderf, "nearest-even scalar remainder");
     check(!resolve("eS+MVq+Lltw#D#E", true), "deferred nearest-even scalar remainder");
+    for (size_t i = 0; i < services::float_math_imports.size(); ++i) {
+        const auto symbol = std::string(services::float_math_imports[i].nid) + "#D#E";
+        const auto resolved = resolve(symbol);
+        check(resolved && resolved->service == Service::float_math && resolved->output == i,
+              "typed float math service");
+        check(!resolve(symbol, true), "deferred float math service");
+    }
     r.rdi = 32;
     check(resolve("gQX+4GDQjpM#D#E").value().service == Service::allocate, "malloc");
     check(!resolve("gQX+4GDQjpM#D#E", true), "deferred malloc");

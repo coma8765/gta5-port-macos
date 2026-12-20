@@ -1181,6 +1181,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x2253278, "np6xXcXEnXE#D#E");
                                 activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E");
                                 activate(Through::launch, 0x22532f0, "eS+MVq+Lltw#D#E");
+                                constexpr std::array<uint64_t, services::float_math_imports.size()> float_slots{
+                                    0x22531b8, 0x22531c0, 0x22531c8, 0x2253220, 0x2253258, 0x22532e8, 0x2253308,
+                                    0x2253218
+                                };
+                                for (size_t i = 0; i < float_slots.size(); ++i)
+                                    activate(Through::launch, float_slots[i],
+                                             std::string(services::float_math_imports[i].nid) + "#D#E");
                                 startup.main_call->gain = PlatformCall{Service::sampler_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 200,
                                     inner_frame - 168, image.bias + 0x1794a, 1};

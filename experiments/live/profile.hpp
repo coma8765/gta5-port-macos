@@ -82,7 +82,7 @@ struct Adapter {
 // profile needs a dedicated INT3/RET pair shared by both malloc references.
 inline constexpr uint64_t free_trap = user_trap + 108;
 inline constexpr uint64_t allocation_trap = user_trap + 16;
-inline constexpr std::array adapters{
+inline constexpr std::array base_adapters{
     Adapter{Through::user_service, "libSceUserService", services::user_service_initialize_nid,
             user_trap, services::user_service_binding},
     Adapter{Through::pad_init, "libScePad", services::pad_init_nid,
@@ -273,6 +273,16 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libSceAgc", wait_safe_nid, user_trap + 224, wait_safe_binding},
     Adapter{Through::launch, "libc", services::remainderf_nid, user_trap + 240, services::remainderf_binding},
 };
+inline constexpr auto adapters = [] {
+    std::array<Adapter, base_adapters.size() + services::float_math_imports.size()> result{};
+    for (size_t i = 0; i < base_adapters.size(); ++i) result[i] = base_adapters[i];
+    for (size_t i = 0; i < services::float_math_imports.size(); ++i) {
+        const auto& import = services::float_math_imports[i];
+        result[base_adapters.size() + i] = {Through::launch, "libc", import.nid, user_trap + 242 + 2 * i,
+                                          import.matches};
+    }
+    return result;
+}();
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
         if (!a.matches || a.nid.size() != 11 || a.module.empty() ||

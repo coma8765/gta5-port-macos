@@ -91,6 +91,9 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         for (const auto& [op, matches] : math_bindings)
             if (matches(binding, pc))
                 return PlatformCall{Service::scalar_math, pc, ret, r.rsp, static_cast<uint64_t>(op)};
+        for (size_t i = 0; i < services::float_math_imports.size(); ++i)
+            if (services::float_math_imports[i].matches(binding, pc))
+                return PlatformCall{Service::float_math, pc, ret, r.rsp, i};
     }
     if (services::ldexp_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
         return PlatformCall{Service::ldexp, pc, ret, r.rsp, 0};
