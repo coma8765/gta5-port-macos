@@ -125,7 +125,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
     const auto main_thread = engine.create(startup.entry);
     const std::array threads{main_thread};
-    Session session(engine, threads, 100000, 3000000,
+    Session session(engine, threads, 100000, 10000000,
                     std::chrono::steady_clock::now() + std::chrono::seconds(180));
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
@@ -258,6 +258,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
             } else if (pc >= fallback_base && pc < fallback_end) {
                 value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
+                // Both AMPR completions and user events originate in the fallback providers.
+                schedule.notify_queues(queues);
                 ++progress.fallback_calls;
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
                 value = attrs.dispatch_kernel(nid, engine.memory(), regs);
@@ -349,6 +351,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 reason != "equeue_would_block") throw;
             if (reason == "scoped_cond_release" && nid == services::scoped_posix::cond_wait)
                 schedule.sleep_on_condition(event, progress.caller);
+            else if (reason == "equeue_would_block" && !regs.r8)
+                schedule.sleep_on_queue(event, progress.caller);
             else schedule.park(event, progress.caller);
             continue;
         }

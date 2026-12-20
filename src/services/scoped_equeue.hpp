@@ -90,6 +90,14 @@ class ScopedEqueue {
     }
 
 public:
+    // A destroyed queue must wake the waiter so it can report EBADF.
+    bool can_resume(uint64_t handle) const {
+        const auto it = queues.find(handle);
+        return it == queues.end() || std::ranges::any_of(it->second, [](const auto& entry) {
+            return !entry.pending.empty();
+        });
+    }
+
     uint32_t trigger_ampr(uint64_t handle, uint64_t ident, uint64_t data) {
         auto it = queues.find(handle);
         if (it == queues.end()) return bad;

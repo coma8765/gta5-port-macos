@@ -64,14 +64,18 @@ int main() {
         check(stopped);
     }
     m.bytes[40] = 0;
+    check(!q.can_resume(handle));
     constexpr uint64_t token = 0xfedcba9876543210ull;
     check(!call(trigger, handle, 7, 1) && !call(trigger, handle, 7, token));
+    check(q.can_resume(handle));
     check(!call(wait, handle, events, 3, count) && m.get<uint32_t>(count) == 1);
+    check(!q.can_resume(handle));
     check(call(get_id, events) == 7 && call(get_data, events) == token);
     check(m.get<int16_t>(events + 8) == -11 && m.get<uint16_t>(events + 10) == 0x21);
     check(!m.get<uint32_t>(events + 12) && m.get<uint64_t>(events + 24) == token);
     check(poll(1) == err + 60 && !m.get<uint32_t>(count));
     for (unsigned i = 0; i < 3; ++i) check(!q.trigger_ampr(handle, 7, token + i));
+    check(q.can_resume(handle));
     check(!call(add_ampr, handle, 7, 0x6789));
     check(!poll(2) && m.get<uint32_t>(count) == 2);
     for (unsigned i = 0; i < 2; ++i) {
@@ -83,6 +87,7 @@ int main() {
     check(!call(add_user, handle, UINT32_MAX) && !call(trigger, handle, UINT32_MAX, 0));
     check(!poll(1) && call(get_id, events) == UINT64_MAX && !call(get_data, events));
     check(!call(destroy, handle) && call(destroy, handle) == err + 9);
+    check(q.can_resume(handle));
     check(poll(1) == err + 9 && !m.get<uint32_t>(count));
     check(!call(create, base, name) && m.get<uint64_t>(base) != handle);
     check(q.trigger_ampr(handle, 7, 1) == err + 9);

@@ -3,6 +3,7 @@
 #include "scoped_workers.hpp"
 #include "runtime/session.hpp"
 #include "services/fallback_kernel.hpp"
+#include "services/scoped_equeue.hpp"
 #include <deque>
 #include <map>
 
@@ -22,7 +23,7 @@ class ScopedSchedule {
     Session& session;
     services::FallbackKernel& kernel;
     std::map<unsigned, Context> contexts;
-    std::deque<Pending> waiting, sleeping;
+    std::deque<Pending> waiting, sleeping, queue_waits;
     size_t retries{};
     std::optional<uint64_t> saved_caller;
 public:
@@ -82,6 +83,20 @@ public:
             }
             waiting.push_back(std::move(*it));
             it = sleeping.erase(it);
+        }
+    }
+    void sleep_on_queue(const Event& e, uint64_t caller) {
+        session.retire(e.thread);
+        queue_waits.push_back({e, caller});
+    }
+    void notify_queues(const services::ScopedEqueue& queues) {
+        for (auto it = queue_waits.begin(); it != queue_waits.end();) {
+            if (!queues.can_resume(it->event.exit.state.rdi)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(*it));
+            it = queue_waits.erase(it);
         }
     }
     void wake() { retries = waiting.size(); }

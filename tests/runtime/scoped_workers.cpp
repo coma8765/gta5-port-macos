@@ -186,6 +186,22 @@ int main() try {
     const auto notified = schedule.next(traps);
     schedule.validate(43);
     check(notified.thread == parent && !sync(cond_wait), "notified worker did not reacquire");
+    services::ScopedEqueue queues;
+    const auto& ops = services::scoped_equeue_nids;
+    check(!queues.dispatch(ops[0], memory, {.rdi = data + 432, .rsi = data + 440}), "create queue");
+    auto idle = resumed;
+    idle.exit.state.rdi = read(data + 432);
+    const auto handle = idle.exit.state.rdi;
+    check(!queues.dispatch(ops[3], memory, {.rdi = handle, .rsi = 9}), "register user event");
+    schedule.sleep_on_queue(idle, 44);
+    schedule.notify_queues(queues);
+    schedule.wake();
+    expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
+    check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}), "trigger event");
+    schedule.notify_queues(queues);
+    schedule.wake();
+    check(schedule.next(traps).thread == parent, "missing event wake");
+    schedule.validate(44);
     schedule.park(resumed, 43);
     expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
     for (unsigned i = 4; i < ScopedWorkers::max_workers; ++i)
