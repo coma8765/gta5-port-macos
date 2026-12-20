@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,380 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,376 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 256 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 260 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -73,7 +73,7 @@ The scoped AppContent provider supports the modern initialization contract and o
 
 Scoped file adapters accept regular files under `/app0/` for reading only. The libc stream adapter accepts `r` and `rb` and limits individual transfers to 1 MiB. The primary `fread`, `ftell` and `fclose` handlers select the stream owner before I/O. The guest receives an opaque token and no host file pointer. Writes remain unsupported. APR path resolution shares file metadata with ordinary stat calls. It returns stable per-session IDs for regular files under `/app0/` and reports failures through a guest errno slot. Other file adapters do not yet propagate errno. APR command submission remains unsupported.
 
-The scoped thread attribute services retain validated requests within a session. The kernel and POSIX interfaces share attribute and thread-key state. Condition variables support setup, notification without waiters, and destruction. Guest workers and blocking waits remain unsupported in this path. The offline system-service subset releases the splash, reports foreground status and a full safe area, and acknowledges player dialogs without showing host UI. Console output is discarded after checking the supported format and computing its length.
+The scoped thread attribute services retain validated requests within a session. The kernel and POSIX interfaces share attribute and thread-key state. Condition variables support setup, notification without waiters, and destruction. Guest workers and blocking waits remain unsupported in this path. The offline system-service subset releases the splash, reports foreground status and a full safe area, and acknowledges player dialogs without showing host UI. The native message dialog tracks initialization and termination. Opening a modal prompt and accepting an answer remain unsupported. Console output is discarded after checking the supported format and computing its length.
 
 Use `--execute-scoped --capture-submission NEW_FILE` to save the first verified SubmitDcb snapshot. The launcher checks the command range against GPU-readable mappings and stops before execution. A saved snapshot does not establish GPU completion or presentation. The existing launch and real-time paths keep their own service policies.
 
