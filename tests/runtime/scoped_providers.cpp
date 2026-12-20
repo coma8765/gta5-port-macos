@@ -83,7 +83,7 @@ int main() try {
     excluded([](auto& d) { d.startup = NativeStartup::offline_lazy; });
     offer_missing_calls(options);
     offer_missing_calls(options);
-    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + 1 &&
+    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + 1 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -138,6 +138,20 @@ int main() try {
     check(fallback_dispatch(kernel, engine->memory(), seed.value, seed,
                             {.rax = 42, .rdi = 0x100000000ull}, nullptr, nullptr, 0, &random) == 42 &&
           random.next() == 0 && independent.next() == 0x1851f42d, "srand width and session isolation");
+    map_locale_tables(*engine);
+    for (size_t i = 0; i < locale_nids.size(); ++i) {
+        auto b = seed;
+        b.symbol = std::string(locale_nids[i]) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = fallback_end - 2 * (locale_nids.size() - i);
+        const auto addr = fallback_dispatch(kernel, engine->memory(), b.value, b, {});
+        auto entry = [&](int c) { return load<uint16_t>(*engine, addr + 2 * c); };
+        check(entry(-1) == (i ? 65535 : 0) && entry(255) == (i ? 255 : 0), "locale limits");
+        check(i == 0 ? entry(9) == 0x4c0 && entry('A') == 3 && entry('0') == 33 && entry('!') == 8
+                     : entry('A') == (i == 1 ? 'a' : 'A') && entry('z') == (i == 2 ? 'Z' : 'z'),
+              "locale data");
+        check(engine->memory().write(addr, std::array<uint8_t, 1>{0}) != cpu::CopyResult::ok, "locale mutable");
+    }
     const auto rtc = [&](int i, uint64_t out, uint64_t in = 0) {
         return services::fallback_rtc(services::fallback_rtc_nids[i], engine->memory(),
                                       {.rdi = out, .rsi = in}, std::chrono::system_clock::time_point{});

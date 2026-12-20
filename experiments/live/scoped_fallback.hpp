@@ -1,5 +1,6 @@
 #pragma once
 #include "profile.hpp"
+#include <bit>
 #include "services/fallback_rtc.hpp"
 #include "services/fallback_math.hpp"
 #include "services/fallback_kernel.hpp"
@@ -10,13 +11,39 @@ namespace ps5::runtime::live_profile {
 // Reserved within the scoped service page, outside the callback trampoline
 // page. Each index has a stable address even when a primary export wins.
 inline constexpr uint64_t fallback_base = traps + 2 * page + 0x800;
+// AnyPS5 7251c7a8 libc/src/LocaleSupport.cpp:639-671,4973-4983.
+// The guest indexes shorts from EOF (-1) through unsigned byte 255.
+inline constexpr std::array<std::string_view, 3> locale_nids{
+    "sUP1hBaouOw", "1uJgoVq3bQU", "rcQCUr0EaRU"
+};
+inline constexpr uint64_t locale_base = guard + page;
+inline constexpr size_t locale_stride = 257 * 2;
+inline void map_locale_tables(cpu::Engine& engine) {
+    std::array<uint16_t, 3 * 257> tables{};
+    tables[257] = tables[514] = UINT16_MAX;
+    for (unsigned c = 0; c <= 255; ++c) {
+        const bool upper = c >= 'A' && c <= 'Z', lower = c >= 'a' && c <= 'z';
+        const bool digit = c >= '0' && c <= '9';
+        const bool hex = digit || (upper && c <= 'F') || (lower && c <= 'f');
+        const bool punct = c > 32 && c < 127 && !upper && !lower && !digit;
+        tables[c + 1] = (c < 32 || c == 127 ? 128 : 0) | (c == 32 ? 4 : 0) |
+            (c >= 9 && c <= 13 ? 64 : 0) | (c == 9 ? 1024 : 0) |
+            (upper ? 2 : 0) | (lower ? 16 : 0) | (digit ? 32 : 0) | (hex ? 1 : 0) | (punct ? 8 : 0);
+        tables[258 + c] = uint16_t(upper ? c + 32 : c);
+        tables[515 + c] = uint16_t(lower ? c - 32 : c);
+    }
+    static_assert(sizeof(tables) <= page);
+    engine.map(locale_base, page, 4);
+    engine.write(locale_base, std::bit_cast<std::array<uint8_t, sizeof(tables)>>(tables));
+}
+
 struct FallbackOffer {
     std::string_view dependency, library, nid;
     bool file{}, scalar{};
 };
 inline constexpr auto fallback_offers = [] {
     using namespace services;
-    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + 1> out{};
+    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + 1> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -25,6 +52,7 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : fallback_rtc_nids) out[i++] = {"libSceRtc.prx", "libSceRtc", nid};
     out[i++] = {"libc.prx", "libc", srand_nid};
     for (auto nid : fallback_stdio_nids) out[i++] = {"libc.prx", "libc", nid, true};
+    for (auto nid : locale_nids) out[i++] = {"libc.prx", "libc", nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -72,6 +100,8 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         provider.kind != id.kind || provider.version != id.version || provider.abi != id.abi)
         throw std::runtime_error("invalid_fallback_binding");
     if (f.library == "libSceRtc") return services::fallback_rtc(f.nid, memory, regs);
+    if (const auto it = std::ranges::find(locale_nids, f.nid); it != locale_nids.end())
+        return locale_base + size_t(it - locale_nids.begin()) * locale_stride + 2;
     if (f.nid == services::srand_nid) {
         if (!random) throw std::runtime_error("missing_fallback_context");
         random->seed(uint32_t(regs.rdi));
