@@ -217,10 +217,14 @@ def score(run, mode, args):
     require(terminal["executed"] is True and terminal["source_unchanged"] is True
             and terminal["submissions_returned"] == args.frames
             and terminal["reason"] == "live_frame_limit", "incomplete live execution")
-    frames, helpers = [], []
+    frames, helpers, batches, blocks = [], [], [], []
     for line in (run / "stderr.log").read_text().splitlines():
         if line.startswith("RT_FRAME "):
             frames.append(json.loads(line[9:]))
+        if line.startswith("arm64_batches="):
+            batches.append({k: int(v) for k, v in re.findall(r"(arm64_\w+)=(\d+)", line)})
+        if line.startswith("native_block_iterations="):
+            blocks.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
         if line.startswith("rosetta_translated="):
             helpers.append(dict((k, int(v)) for k, v in re.findall(r"(rosetta_\w+)=(\d+)", line)))
     require(len(frames) == args.frames, "wrong frame count")
@@ -229,6 +233,20 @@ def score(run, mode, args):
                                 for h in helpers), "unverified Rosetta helper")
     else:
         require(not helpers, "unexpected Rosetta helper")
+    # A legacy native runner can predate batching counters. Explicit
+    # feature comparisons must prove which acceleration paths were enabled.
+    if mode == "native":
+        require(not blocks, "unexpected native blocks")
+    if blocks:
+        required = {"native_block_iterations", "native_string_bytes", "plain_instruction_hits"}
+        require(all(required <= b.keys() for b in blocks), "incomplete native block counters")
+    if mode in ("unbatched", "rosetta"):
+        require(not batches and not blocks, "unexpected ARM64 acceleration")
+    if mode in ("batched", "blocks") or batches:
+        required = {"arm64_hits", "arm64_misses", "arm64_blocks", "arm64_bytes", "arm64_instructions"}
+        require(batches and all(b.get("arm64_batches") == 1 and required <= b.keys() for b in batches),
+                "missing ARM64 batching marker")
+        require(bool(blocks) == (mode == "blocks"), "wrong native block mode")
     previous, ticket = 0, 0
     for seq, f in enumerate(frames, 1):
         require(f["sequence"] == seq and f["queue"] == frames[0]["queue"] > 0
@@ -245,7 +263,7 @@ def score(run, mode, args):
     windows = {"warm": window(frames, args.warmup + 1, len(frames), args.within_ms)}
     if len(frames) >= 965:
         windows["post_menu"] = window(frames, 965, len(frames), args.within_ms)
-    result = dict(mode=mode, windows=windows, helpers=helpers,
+    result = dict(mode=mode, windows=windows, helpers=helpers, batches=batches, blocks=blocks,
                   nonblack=sum(f["nonblack_pixels"] > 0 for f in frames))
     if args.capture_unique:
         result["unique_images"] = unique_pngs(run)
@@ -254,7 +272,8 @@ def score(run, mode, args):
 
 
 def modes(backend, runs):
-    order = ["native", "rosetta"] if backend == "both" else [backend]
+    order = {"both": ["native", "rosetta"],
+             "features": ["unbatched", "batched", "blocks"]}.get(backend, [backend])
     for i in range(runs):
         yield from (order if i % 2 == 0 else reversed(order))
 
@@ -273,8 +292,11 @@ def measure(root, build, run, mode, args, lock):
     preflight()
     run.mkdir()
     cmd = [build / "ps5_live", root / "input.ffpfsc", "--execute-launch"]
-    if mode == "rosetta":
-        cmd.append("--experimental-rosetta")
+    options = {"rosetta": "--experimental-rosetta",
+               "unbatched": "--unset-experimental-arm64-batching",
+               "blocks": "--experimental-native-blocks"}
+    if mode in options:
+        cmd.append(options[mode])
     cmd += ["--shader-library", root / "shaders", "--headless-audio",
             "--realtime-gameplay", run / "observations", "--realtime-frames", str(args.frames),
             "--realtime-samples", run / "samples"]
@@ -321,7 +343,7 @@ def execute(root, folder, args, lock):
     record = dict(cpu=output("sysctl", "-n", "machdep.cpu.brand_string"), os=output("sw_vers"),
                   runner=digest(build / "ps5_live"), image=digest(root / "input.ffpfsc"),
                   shaders=digest(root / "shaders/index.json"), results=[])
-    if args.backend != "native":
+    if args.backend in ("both", "rosetta"):
         record["helper"] = digest(build / "ps5_rosetta_helper")
         require(output("arch", "-x86_64", "/usr/sbin/sysctl", "-n", "sysctl.proc_translated") == "1",
                 "Rosetta 2 required on the server")
@@ -332,6 +354,11 @@ def execute(root, folder, args, lock):
         record["results"].append(result)
         save(folder / "results.json", record)
         for key, w in result["windows"].items():
+            for phase in ("unicorn", "gpu"):
+                if phase in w["phases"]:
+                    stats = w["phases"][phase]
+                    label = "CPU" if phase == "unicorn" else "GPU"
+                    print(f"{name} {key} {label} mean {stats['mean_ms']:.3f} ms, p95 {stats['p95_ms']:.3f} ms")
             print(f"{name} {key} {w['fps']:.2f} FPS, mean {w['mean_ms']:.2f} ms, "
                   f"p95 {w['p95_ms']:.2f} ms, {w['within_count']}/{w['frames']} "
                   f"within {args.within_ms:g} ms", flush=True)
@@ -397,7 +424,7 @@ def parse(argv):
     p.add_argument("--image", type=Path, help="seed an absent remote game image")
     p.add_argument("--shaders", type=Path, help="seed a v2 shader library")
     p.add_argument("--prepare-only", action="store_true")
-    p.add_argument("--backend", choices=["both", "native", "rosetta"], default="both")
+    p.add_argument("--backend", choices=["both", "native", "rosetta", "features", "unbatched", "batched", "blocks"], default="both")
     p.add_argument("--runs", type=int, default=1, help="repetitions per backend, alternating order")
     p.add_argument("--frames", type=int, default=1803)
     p.add_argument("--warmup", type=int, default=30)

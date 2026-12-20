@@ -35,6 +35,33 @@ different private directory under the remote account's home.
   Requests sharing the directory use the same lock. A running ps5_live
   outside that directory is also checked before starting a measurement.
 
+## Compare native CPU features
+
+On a prepared host, install a matching portable build and run three modes
+serially with the same executable, image and shader index.
+
+```sh
+python3 tools/ssh_bench.py user@mac --prepare build-ssh --backend features --frames 1803
+```
+
+| Mode | CPU option | Verification |
+|---|---|---|
+| `unbatched` | `--unset-experimental-arm64-batching` | No batch, block or Rosetta counters |
+| `batched` | Default | ARM64 counters present, no block counters |
+| `blocks` | `--experimental-native-blocks` | ARM64 and block counters present |
+
+Select a single row with `--backend MODE`. The unbatched control retains
+Unicorn's small batches. A counter of zero means the path did no work.
+The original `native` option still runs the installed default, which may
+predate ARM64 batching. The `both` option still compares native and Rosetta.
+Use separate builds to compare compiler profiles. Runtime switches cannot
+disable compiler optimizations.
+
+CPU time uses the engine's `unicorn_us` interval and includes native work.
+GPU time uses `gpu_us`. The console and results report per-frame means and
+nearest-rank p95 in milliseconds. Compare the same frame window and check
+the CPU, image and shader hashes before comparing two archived reports.
+
 ## Prepare a new server
 
 Use a trusted private Mac on AC power with low power mode disabled, enough

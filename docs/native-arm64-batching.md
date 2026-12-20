@@ -112,3 +112,31 @@ Classification calls fell from 488,465,924 to 25,181,719. These are adapter
 counts over the full launch. Concurrent host work and training instrumentation
 limit timing comparisons. Keep the extended paths opt-in until a representative
 workload shows an end-to-end benefit.
+
+### SSH comparison on Apple M1 Pro
+
+Measured with tools/ssh_bench.py on macOS 26.3.1 using the same game image,
+shader index, offscreen Metal output and headless audio. Each configuration
+ran once for 1,803 frames. The table excludes frames 1–30. CPU measures the
+engine interval including native work. CPU and GPU timings are milliseconds
+per frame. The previous rows use archived measurements from the same host.
+
+| Configuration | FPS | CPU mean | CPU p95 | GPU mean | GPU p95 |
+|---|---:|---:|---:|---:|---:|
+| Previous native | 19.120 | 17.678 | 18.723 | 12.568 | 20.114 |
+| Previous Rosetta | 18.175 | 20.618 | 21.948 | 12.582 | 18.610 |
+| Release, batching off | 18.103 | 20.688 | 21.969 | 12.558 | 19.222 |
+| PGO, batching off | 19.335 | 17.239 | 18.256 | 12.561 | 20.918 |
+| PGO, default batching | 18.414 | 19.772 | 21.056 | 12.566 | 19.394 |
+| PGO, batching and experimental blocks | 19.637 | 16.349 | 17.345 | 12.788 | 19.886 |
+
+The three PGO rows use the same executable with backend features. Default
+batching alone regressed CPU p95 by 15.3% versus PGO with batching disabled.
+The extended mode reduced CPU p95 by 5.0% versus that same control. It
+recorded 567,993,233 instruction decision cache hits over the full launch,
+zero native register loop iterations and zero native string bytes.
+
+All six runs matched on four RGBA checkpoint hashes, frame order, dispatch
+counts and fast service returns. Only frames 963 and 964 reported nonblack
+pixels. This sequence measures opening and loading performance. Recheck on
+sustained gameplay before choosing defaults from these timings.

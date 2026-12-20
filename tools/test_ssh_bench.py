@@ -26,6 +26,9 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(list(bench.modes("native", 2)), ["native"] * 2)
         self.assertEqual(list(bench.modes("rosetta", 2)), ["rosetta"] * 2)
 
+        order = ["unbatched", "batched", "blocks"]
+        self.assertEqual(list(bench.modes("features", 2)), order + order[::-1])
+
     def test_arguments(self):
         args = bench.parse(["user@host", "--runs", "2", "--within-ms", "16.67", "--port", "2222"])
         self.assertEqual((args.runs, args.within_ms, args.port), (2, 16.67, 2222))
@@ -126,7 +129,7 @@ class BenchTests(unittest.TestCase):
         frames = []
         for i, ms in enumerate([1, 21, 61], 1):
             t = ms * 1_000_000
-            frames.append(dict(sequence=i, ticket=i, slot=i % 2, queue=1, gpu_us=1, origin="live",
+            frames.append(dict(sequence=i, ticket=i, slot=i % 2, queue=1, gpu_us=100*i, unicorn_us=200*i, origin="live",
                                backend="metal", status="gpu_completed", output_reused=False, clock="monotonic",
                                resume_ns=t-2000, submit_ns=t-1800, gpu_commit_ns=t-1500, gpu_complete_ns=t-500,
                                retire_ns=t-100, guest_ret_ns=t, nonblack_pixels=0))
@@ -144,6 +147,19 @@ class BenchTests(unittest.TestCase):
             w = score()["windows"]["warm"]
             self.assertEqual((w["mean_ms"], w["p95_ms"], w["within_count"]), (30, 40, 1))
             self.assertAlmostEqual(w["fps"], 1000 / 30)
+            self.assertEqual(w["phases"]["unicorn"]["p95_ms"], 0.6)
+            self.assertEqual(w["phases"]["gpu"]["p95_ms"], 0.3)
+            marker = ("arm64_batches=1 arm64_hits=42 arm64_misses=1 arm64_blocks=43 "
+                      "arm64_bytes=2048 arm64_instructions=3000")
+            both = marker + "\nnative_block_iterations=0 native_string_bytes=0 plain_instruction_hits=123"
+            score("unbatched")
+            self.assertEqual(score("batched", marker)["batches"][0]["arm64_hits"], 42)
+            self.assertEqual(score("blocks", both)["blocks"][0]["plain_instruction_hits"], 123)
+            for mode, text in [("unbatched", marker), ("batched", ""), ("batched", both),
+                               ("blocks", marker), ("rosetta", both), ("native", both),
+                               ("blocks", marker+"\nnative_block_iterations="), ("batched", "arm64_batches=1")]:
+                with self.assertRaises(ValueError):
+                    score(mode, text)
             with self.assertRaises(ValueError):
                 score("rosetta")
             score("rosetta", "rosetta_translated=1 rosetta_failures=0")
