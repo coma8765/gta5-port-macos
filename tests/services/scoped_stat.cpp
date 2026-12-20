@@ -112,4 +112,13 @@ int main() {
     mem.writable = true;
     check(call("/app0", output + 1) == 0);
     check(call("/app0/dir/file", 1) == 0 && mem.data[5] == 1);
+    auto temp = [&](std::string name) {
+        std::memcpy(mem.data.data()+1, name.c_str(), name.size()+1);
+        return service.stat(mem, 1, output, "/temp0");
+    };
+    const auto prior = tree.calls;
+    check(call("/temp0") == 0x8002000d);
+    check(temp("/temp0") == 0 && temp("/temp0/") == 0);
+    check(temp("/temp0/unwritten") == 0x80020002 && temp("/temp01") == 0x8002000d);
+    check(temp("/temp0/../app0") == 0x80020016 && tree.calls == prior);
 }

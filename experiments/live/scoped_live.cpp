@@ -76,6 +76,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     services::ScopedPosix posix;
     services::ScopedThreadAttrs attrs;
+    services::ScopedAppContent app;
     services::Random random;
     services::Counter counter;
     services::FallbackKernel kernel;
@@ -185,7 +186,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
             value = attrs.dispatch_kernel(nid, engine.memory(), regs);
         else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
-            value = file_stat.stat(engine.memory(), regs.rdi, regs.rsi);
+            value = file_stat.stat(engine.memory(), regs.rdi, regs.rsi, app.path());
         else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
         else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
@@ -234,8 +235,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             value = regs.rax;
         } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
             value = regs.rax;
+        else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid)
+            value = app.load(regs.rdi);
         else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
-            value = dispatch_scoped(engine, libc, b, pc, regs, &files);
+            value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app);
         else throw std::runtime_error("unsupported_scoped_service");
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");

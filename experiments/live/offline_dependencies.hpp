@@ -24,7 +24,6 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
                       "libSceVoiceQoS", "libSceWebBrowserDialog"})
         add(name, name, name);
     add("libSceAjm.native", "libSceAjm", "libSceAjm");
-    add("libSceAppContent", "libSceAppContentUtil", "libSceAppContent");
     add("libSceAvPlayer.native", "libSceAvPlayer", "libSceAvPlayer", 0x100);
     add("libSceJson2", "libSceJson", "libSceJson2");
     add("libSceMsgDialog.native", "libSceMsgDialog", "libSceMsgDialog.native");

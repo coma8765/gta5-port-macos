@@ -18,7 +18,8 @@ class ScopedStat {
 public:
     ScopedStat(const content::Tree& source, ScopedFileMeta& meta) : tree(source), metadata(meta) {}
 
-    uint32_t stat(cpu::GuestMemory& memory, uint64_t path, uint64_t output) {
+    uint32_t stat(cpu::GuestMemory& memory, uint64_t path, uint64_t output,
+                  std::string_view temporary = {}) {
         constexpr auto error = [](unsigned n) { return 0x80020000u | n; };
         std::array<uint8_t, 1024> bytes{};
         size_t n = 0;
@@ -32,6 +33,17 @@ public:
         if (!n) return error(2);
         std::string_view name(reinterpret_cast<const char*>(bytes.data()), n);
         const bool directory = name.ends_with('/');
+        // Empty session-local namespace. Never forward temporary paths to the source tree.
+        if (!temporary.empty() && name.starts_with(temporary)) {
+            const auto tail = name.substr(temporary.size());
+            if (tail.empty() || tail == "/")
+                return metadata.copy_out(memory, output, temporary, 0, true);
+            if (tail.starts_with('/')) {
+                try { content::detail::validate(tail.substr(1)); }
+                catch (const std::runtime_error&) { return error(22); }
+                return error(2);
+            }
+        }
         if (name == "/app0") name = {};
         else if (name.starts_with("/app0/")) name.remove_prefix(6);
         else return error(13); // EACCES

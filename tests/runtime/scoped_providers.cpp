@@ -93,6 +93,12 @@ int main() try {
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
     stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
     const auto actual = scoped_profile(nullptr);
+    const auto content_dep = std::ranges::find(actual.native_dependencies,
+        "libSceAppContent.prx", &NativeDependency::dependency);
+    check(content_dep != actual.native_dependencies.end() &&
+          content_dep->module == "libSceAppContentUtil" && content_dep->library == "libSceAppContent" &&
+          content_dep->startup == NativeStartup::stateless && content_dep->exports.size() == 2,
+          "AppContent identity");
     for (const auto& d : actual.native_dependencies)
         for (const auto& e : d.exports)
             if (e.nid == services::strcmp_nid || e.nid == services::memcmp_nid ||
@@ -193,6 +199,16 @@ int main() try {
             if (b.symbol.starts_with(nid)) return *startup.targets.at(load<uint64_t>(*engine, b.target));
         throw std::runtime_error("missing scoped binding");
     };
+    services::ScopedAppContent app;
+    auto content_call = [&](std::string_view nid, cpu::Registers regs) {
+        const auto& b = binding(nid);
+        return dispatch_scoped(*engine, libc, b, b.value, regs, &files, &app);
+    };
+    const auto [init, mount] = services::scoped_app_content_nids;
+    stops("app_content_module_not_loaded", [&] { content_call(init, {}); });
+    check(!app.load(180) && !content_call(init, {.rdi = slots+2048, .rsi = slots+2112}) &&
+          !content_call(mount, {.rdi = 1, .rsi = slots+2176}) && app.path() == "/temp0",
+          "scoped AppContent lifecycle");
     auto call = [&](std::string_view nid, cpu::Registers regs) {
         const auto& b = binding(nid);
         return dispatch_scoped(*engine, libc, b, b.value, regs, &files);
