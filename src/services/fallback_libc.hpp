@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt.
@@ -71,15 +72,17 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
     if (nid == wide_copy || nid == wide_copy_n || nid == wide_cat) {
         const bool bounded = nid == wide_copy_n;
         if (bounded && !r.rdx) return r.rdi;
-        if (bounded && r.rdx > string_limit) throw std::runtime_error("fallback_libc_limit");
+        // wcsncpy takes an explicit output capacity in UTF-16 units. Bound
+        // the entire padded write before converting to bytes or allocating.
+        if (bounded && r.rdx > binary_limit / 2) throw std::runtime_error("fallback_libc_limit");
         uint64_t prefix = 0;
         if (nid == wide_cat) {
             while (prefix < string_limit && unit(r.rdi, prefix, 2)) ++prefix;
             if (prefix == string_limit) throw std::runtime_error("fallback_libc_limit");
         }
         const auto dest = r.rdi + prefix * 2;
-        std::array<uint8_t, 2 * string_limit> data{};
         const auto limit = bounded ? r.rdx : string_limit - prefix;
+        std::vector<uint8_t> data(2 * limit);
         uint64_t read = 0;
         for (; read < limit;) {
             const int value = unit(r.rsi, read, 2);

@@ -9,9 +9,10 @@ void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::logic_error("fallback libc check at line " + std::to_string(line));
 }
 
+template<size_t N = 8192>
 struct Memory final : cpu::GuestMemory {
     static constexpr uint64_t base = 0x100000000ull;
-    std::array<uint8_t, 8192> bytes{};
+    std::array<uint8_t, N> bytes{};
     unsigned writes{};
     bool writable{true};
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
@@ -38,7 +39,16 @@ int main() {
     for (auto nid : services::fallback_libc_nids)
         check(nid.size() == 11 && names.insert(nid).second);
     Memory memory;
-    constexpr auto a = Memory::base, b = a + 16, last = a + 8191;
+    constexpr auto a = Memory<>::base, b = a + 16, last = a + 8191;
+    {
+        Memory<16388> large;
+        large.bytes.fill(0xff);
+        large.bytes[0] = 'A';
+        large.bytes[1] = large.bytes[2] = large.bytes[3] = 0;
+        check(services::fallback_libc("0nV21JjYCH8", large, {.rdi = a+4, .rsi = a, .rdx = 8192}) == a+4);
+        check(large.writes == 1 && large.bytes[4] == 'A' &&
+              std::all_of(large.bytes.begin()+5, large.bytes.end(), [](auto b) { return b == 0; }));
+    }
     auto call = [&](std::string_view nid, uint64_t x, uint64_t y, uint64_t n = 0) {
         check(names.contains(nid));
         return services::fallback_libc(nid, memory, {.rdi = x, .rsi = y, .rdx = n});
@@ -53,6 +63,8 @@ int main() {
         }
         throw std::logic_error("unexpected fallback success");
     };
+    rejects("fallback_libc_limit", [&] { call("0nV21JjYCH8", b, a, UINT64_MAX); });
+    rejects("fallback_libc_write_denied", [&] { call("0nV21JjYCH8", b, a, 4097); });
     rejects("unsupported_fallback_libc", [&] {
         services::fallback_libc("DfivPArhucg#A#B", memory, {});
     });
