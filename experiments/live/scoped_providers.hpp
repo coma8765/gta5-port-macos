@@ -77,6 +77,27 @@ inline constexpr std::array<std::string_view, services::scoped_web_nids.size()> 
     "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
     "libSceNpWebApi2.prx", "libSceNpWebApi2.prx"
 };
+// Scoped live dispatch has already checked the primary module and trap.
+class ScopedUds {
+    services::Sysmodule modules;
+    services::Uds uds;
+public:
+    uint32_t load(uint64_t id) {
+        if (id != services::uds_module_id) throw std::runtime_error("unsupported_sysmodule_id");
+        return modules.load(id);
+    }
+    uint32_t dispatch(std::string_view nid, cpu::GuestMemory& mem, const cpu::Registers& r) {
+        if (!modules.uds_loaded()) throw std::runtime_error("uds_not_loaded");
+        if (nid == services::uds_initialize_nid)
+            return uds.initialize(mem, r.rdi, services::Uds::PoolPolicy::offline);
+        if (nid == services::uds_create_context_nid)
+            return uds.create_context(mem, r.rdi, r.rsi, r.rdx, r.rcx);
+        if (nid == services::uds_create_handle_nid) return uds.create_handle(mem, r.rdi);
+        if (nid == services::uds_register_context_nid) return uds.register_context(r.rdi, r.rsi, r.rdx);
+        throw std::runtime_error("unsupported_scoped_service");
+    }
+};
+
 inline constexpr uint64_t web_first = scoped_services + 0x500;
 inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_view nid) {
     if (pc < web_first || (pc - web_first) % 2) return false;

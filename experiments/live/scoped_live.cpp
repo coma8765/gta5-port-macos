@@ -89,6 +89,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedWeb web;
     services::ScopedOffline offline;
     services::ScopedNp np;
+    ScopedUds uds;
     services::Agc agc;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
@@ -238,6 +239,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = offline.share(nid);
             else if (b.required.module == "libSceSaveData.native.prx" && std::ranges::count(services::scoped_save_nids, nid))
                 value = offline.save(nid);
+            else if (b.required.module == "libSceNpUniversalDataSystem.prx")
+                value = uds.dispatch(nid, engine.memory(), regs);
             else if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
                 value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
             else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
@@ -350,6 +353,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
                 switch (regs.rdi) {
+                case services::uds_module_id: value = uds.load(regs.rdi); break;
                 case services::share_module_id: value = offline.load_share(); break;
                 case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
                 case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;

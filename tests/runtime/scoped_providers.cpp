@@ -141,6 +141,32 @@ int main() try {
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
     {
+        ScopedUds uds;
+        auto call = [&](auto nid, uint64_t a, uint64_t b = 0) {
+            return uds.dispatch(nid, engine->memory(), {.rdi = a, .rsi = b});
+        };
+        constexpr auto params = output + 128;
+        engine->write(params, std::bit_cast<std::array<uint8_t, 16>>(
+            std::array<uint64_t, 2>{16, services::Uds::pool_size}));
+        stops("uds_not_loaded", [&] { call(services::uds_initialize_nid, params); });
+        stops("unsupported_sysmodule_id", [&] { uds.load(0x10105); });
+        check(!uds.load(0x105), "UDS module");
+        for (auto pair : {std::array<uint64_t, 2>{16, 0}, std::array<uint64_t, 2>{8, 1}}) {
+            engine->write(params, std::bit_cast<std::array<uint8_t, 16>>(pair));
+            stops("unsupported_uds_parameters", [&] { call(services::uds_initialize_nid, params); });
+        }
+        engine->write(params, std::bit_cast<std::array<uint8_t, 16>>(
+            std::array<uint64_t, 2>{16, UINT64_MAX}));
+        services::Uds profiled;
+        stops("unsupported_uds_parameters", [&] { profiled.initialize(engine->memory(), params); });
+        check(!call(services::uds_initialize_nid, params) &&
+              !call(services::uds_create_context_nid, params + 16, 1) &&
+              !call(services::uds_create_handle_nid, params + 20) &&
+              !call(services::uds_register_context_nid, load<uint32_t>(*engine, params + 16),
+                    load<uint32_t>(*engine, params + 20)), "scoped UDS lifecycle");
+        stops("unsupported_scoped_service", [&] { call("unknown", 0); });
+    }
+    {
         services::ScopedNp np;
         const auto& [params, destroy, context, init, term] = services::scoped_np_nids;
         auto call = [&](auto id, uint64_t a, uint64_t b = 0) {
