@@ -1,5 +1,9 @@
 """Full serialized run, separate from CTest. Usage: python3 tests/cpu/serialized.py build"""
+import hashlib
 import json
+import os
+import shutil
+import stat
 import math
 import platform
 import re
@@ -95,6 +99,13 @@ CONTROLS = {"cpu_control", "runtime.startup", "runtime.indirect", "runtime.sessi
             "runtime.live_backing", "runtime.live_limits"}
 
 
+PATTERN = "^(" + "|".join(map(re.escape, sorted(CONTROLS))) + ")$"
+
+
+def configuration(build):
+    return json.loads(subprocess.check_output([build / "ps5_serialized", "configuration"], timeout=5))
+
+
 def qualify(build):
     """Require the controls from this build before assigning timing results."""
     result = dict(schema_version=1, track="cpu", backend="unicorn", mode="serialized",
@@ -102,7 +113,7 @@ def qualify(build):
                   host=dict(architecture=platform.machine(), macos=platform.mac_ver()[0]),
                   status="blocked", reason="missing_worker", last_stage="none")
     try:
-        config = json.loads(subprocess.check_output([build / "ps5_serialized", "configuration"], timeout=5))
+        config = configuration(build)
         result["configuration"] = config
         if (config["version"] != "2.1.4" or config["build"] != "Release"
                 or result["host"]["architecture"] != "arm64" or not result["host"]["macos"]):
@@ -111,8 +122,7 @@ def qualify(build):
         result.update(last_stage="configuration_checked", reason="missing_controls")
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "controls.xml"
-            pattern = "^(" + "|".join(map(re.escape, sorted(CONTROLS))) + ")$"
-            run = subprocess.run(["ctest", "--test-dir", build, "-R", pattern, "--output-junit", path],
+            run = subprocess.run(["ctest", "--test-dir", build, "-R", PATTERN, "--output-junit", path],
                                  stdout=sys.stderr, timeout=120)
             checks = {}
             for case in ET.parse(path).iter("testcase"):
@@ -121,6 +131,8 @@ def qualify(build):
                     status = "fail"
                 elif status == "run" and case.find("skipped") is not None:
                     status = "skipped"
+                if case.attrib["name"] in checks:
+                    raise ValueError("duplicate control")
                 checks[case.attrib["name"]] = status
         result["controls"] = checks
         # CTest also returns 8 for a registered executable that was never built.
@@ -147,25 +159,217 @@ def qualify(build):
     return result
 
 
-if __name__ == "__main__":
-    build = Path(sys.argv[1]).resolve()
-    # The live caller passes its linked runtime ID and CMake's control list.
-    # Standalone diagnostics still support the original single argument.
-    def same_build():
-        if len(sys.argv) == 2:
-            return True
-        if len(sys.argv) != 4 or not re.fullmatch(r"ps5-live-[0-9a-f]{64}", sys.argv[2]):
-            return False
-        try:
-            marker = sys.argv[2].encode() + b"\0"
-            return all(marker in (build / name).read_bytes() for name in sys.argv[3].split(":"))
-        except OSError:
-            return False
+# The live target links this entire list with the archive ID. Never accept a
+# caller-selected subset, additional paths or a caller-supplied cache location.
+LIVE = ("ps5_serialized", "cpu_test", "startup_test", "indirect_test", "session_test",
+        "ps5run", "bounded_test", "traps_test", "loader_plan_test", "native_startup_test",
+        "native_boundary_test", "live_backing_test", "live_limits_test", "ps5_live")
 
-    if not same_build():
-        sys.exit("qualification build mismatch")
-    result = qualify(build)
-    if not same_build():
-        sys.exit("qualification build changed")
+
+def verify_build(build, build_id, names):
+    if not re.fullmatch(r"ps5-live-[0-9a-f]{64}", build_id) or names != ":".join(LIVE):
+        raise SystemExit("qualification build mismatch")
+    marker = build_id.encode() + b"\0"
+    for name in LIVE:
+        path = build / name
+        if not path.is_file() or not os.access(path, os.X_OK) or marker not in path.read_bytes():
+            raise SystemExit("qualification build mismatch")
+
+
+def load_commands(images):
+    # One process per batch. The system tools can be arm64e and the Rosetta
+    # helper is x86_64. Keep each universal binary's native slice separate.
+    info = subprocess.check_output(["/usr/bin/otool", "-l", *sorted(images)], text=True, timeout=10)
+    sections = re.split(r"^(/.+?)(?: \(architecture ([^()]+)\))?:\n", info, flags=re.M)
+    commands = {}
+    for i in range(1, len(sections), 3):
+        name, arch, body = sections[i:i + 3]
+        if arch in (None, "arm64", "arm64e") or Path(name) not in commands:
+            commands[Path(name)] = body
+    if set(commands) != images or any("cmd LC_SEGMENT_64" not in text for text in commands.values()):
+        raise ValueError("unknown image")
+    return commands
+
+
+def dependencies(executables):
+    """Follow each Mach-O load chain with its own dyld run-path stack."""
+    found = set()
+    images = {path.resolve(strict=True) for path in executables}
+    commands = load_commands(images)
+    for exe in images:
+        pending, seen = [(exe, [])], set()
+        while pending:
+            image, inherited = pending.pop()
+            if image in seen:
+                continue
+            seen.add(image)
+            if image not in commands:
+                commands.update(load_commands({image}))
+            info = commands[image]
+            paths, loads = [], []
+            for command in info.split("Load command ")[1:]:
+                kind = command.split(None, 3)[2]
+                if kind == "LC_ID_DYLIB" or not (kind.endswith("_DYLIB") or kind == "LC_RPATH"):
+                    continue
+                name = re.search(r"^\s*(?:name|path) (.+) \(offset \d+\)$", command, re.M)
+                if not name:
+                    raise ValueError("unrecognized load command")
+                path = name[1].replace("@loader_path", str(image.parent)).replace(
+                    "@executable_path", str(exe.parent))
+                (paths if kind == "LC_RPATH" else loads).append(path)
+            paths += inherited
+            for path in loads:
+                if path.startswith(("/usr/lib/", "/System/Library/")):
+                    continue
+                if path.startswith("@rpath/"):
+                    path = next((root + path[6:] for root in paths if Path(root + path[6:]).is_file()), "")
+                if not Path(path).is_absolute():
+                    raise ValueError("unresolved library")
+                library = Path(path).resolve(strict=True)
+                found.add(library)
+                pending.append((library, paths))
+    return found
+
+
+def snapshot(build, build_id):
+    """Only digest local generated controls. No input image or launch arguments."""
+    cache = build / "CMakeCache.txt"
+    settings = dict(re.findall(r"^(\w+):\w+=(.*)$", cache.read_text(), re.M))
+    script = Path(__file__).resolve()
+    root = script.parents[2]
+    config = configuration(build)
+    if (settings["CMAKE_BUILD_TYPE"] != "Release" or settings["PS5_SSH_BENCH"] != "OFF"
+            or Path(settings["CMAKE_HOME_DIRECTORY"]).resolve() != root
+            or platform.machine() != "arm64" or not platform.mac_ver()[0]
+            or config["version"] != "2.1.4" or config["build"] != "Release"
+            or not config["compiler"] or not config["page_size"]
+            or any(key.startswith("DYLD_") for key in os.environ)):
+        raise ValueError("uncacheable configuration")
+
+    ctest = Path(shutil.which("ctest") or "").resolve(strict=True)
+    tests = json.loads(subprocess.check_output(
+        [ctest, "--test-dir", build, "-R", PATTERN, "--show-only=json-v1"], timeout=10))["tests"]
+    if len(tests) != len(CONTROLS) or {t["name"] for t in tests} != CONTROLS:
+        raise ValueError("different controls")
+    args = {Path(arg) for test in tests for arg in test["command"] if os.path.isabs(arg)}
+    if not {build / name for name in LIVE[1:]}.issubset(args):
+        raise ValueError("different executables")
+    clang = subprocess.check_output(["/usr/bin/xcrun", "--find", "clang"], text=True, timeout=5).strip()
+    tools = {ctest, Path(sys.executable), Path(clang), Path(settings["CMAKE_CXX_COMPILER"]),
+             Path(settings["FIXTURE_LLVM"]) / "ld.lld", build / "ps5_rosetta_helper",
+             *(Path(test["command"][0]) for test in tests)}
+    tools.update(build / name for name in LIVE)
+    if not all(os.access(tool, os.X_OK) for tool in tools):
+        raise ValueError("missing tool")
+    files = {cache, script, build / "CTestTestfile.cmake", root / "tests/content/parity.py",
+             root / "tests/integration/preflight.py", *tools, *dependencies(tools)}
+    files.update(build.rglob("CTestTestfile.cmake"))
+    files.update(arg for arg in args if not arg.is_dir())
+    files.update(p for p in (build / "fixtures").rglob("*") if not p.is_dir())
+    env = {k: v for k, v in os.environ.items()
+           if k.startswith(("CTEST_", "PYTHON", "SDKROOT", "DEVELOPER_DIR", "PATH"))}
+    identity = [build_id, LIVE, config, platform.uname(), platform.mac_ver(), os.cpu_count(),
+                sys.version, tests, env]
+    for path in sorted(files):
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        identity.append((str(path), str(path.resolve()), digest.hexdigest()))
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def private_cache(build):
+    parent = build.stat()
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+        raise PermissionError("unsafe build directory")
+    directory = build / ".cpu-qualification"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if info.st_uid != os.getuid() or info.st_mode != stat.S_IFDIR | 0o700:
+        raise PermissionError("unsafe cache")
+    return directory / "success"
+
+
+# Store only a canonical successful summary, never paths, environment, or timing.
+SUCCESS = dict(status="pass", reason="ok", last_stage="benchmark_complete",
+               controls={name: "run" for name in CONTROLS}, cold_launches=20,
+               cancellations=100, first_seed=0, last_seed=99, seed_count=100)
+
+
+def receipt(key):
+    return json.dumps(dict(SUCCESS, fingerprint=key), sort_keys=True).encode()
+
+
+def matches(path, key):
+    try:
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            info = os.fstat(f.fileno())
+            return (info.st_uid == os.getuid() and info.st_mode == stat.S_IFREG | 0o600
+                    and info.st_nlink == 1 and 0 <= time.time() - info.st_mtime < 86400
+                    and f.read(4096) == receipt(key))
+    except OSError:
+        return False
+
+
+def publish(path, key):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(receipt(key))
+            f.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def live_qualification(build, build_id, names):
+    verify_build(build, build_id, names)
+    # SSH packages omit CMakeCache.txt. Incomplete dependency inspection and
+    # unsafe cache directories also fall back to the original full gate.
+    errors = (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError)
+    path = None
+    try:
+        if (build / "CMakeCache.txt").is_file():
+            path = private_cache(build)
+        key = snapshot(build, build_id) if path else None
+        hit = bool(key and matches(path, key))
+    except errors:
+        key, hit = None, False
+    # Retire a previous success even if the fresh run is interrupted or
+    # dependency inspection was inconclusive this time.
+    if path and not hit:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            key = None
+    result = dict(SUCCESS, qualification_cache="hit") if hit else qualify(build)
+    verify_build(build, build_id, names)
+    if key and result["status"] == "pass":
+        try:
+            if key != snapshot(build, build_id):
+                raise SystemExit("qualification inputs changed")
+        except errors:
+            raise SystemExit("qualification inputs unavailable") from None
+        if not hit:
+            if any(result.get(k) != v for k, v in SUCCESS.items()):
+                raise SystemExit("incomplete qualification")
+            try:
+                publish(path, key)
+            except OSError:
+                pass
+    return result
+
+
+def run(args):
+    if len(args) == 1:
+        return qualify(Path(args[0]).resolve())
+    if len(args) == 3:
+        return live_qualification(Path(args[0]).resolve(), *args[1:])
+    raise SystemExit("qualification build mismatch")
+
+
+if __name__ == "__main__":
+    result = run(sys.argv[1:])
     print(json.dumps(result, indent=2))
     sys.exit({"pass": 0, "blocked": 77, "fail": 1}[result["status"]])
