@@ -4,6 +4,7 @@
 
 #include "compiled_artifact.hpp"
 #include "realtime_surface_write.hpp"
+#include "realtime_light_mask.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/metal/metal_blend.hpp"
@@ -399,6 +400,7 @@ struct CompletionBytes {
 };
 
 struct ReplayCache {
+    LightMaskCheck light_mask;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLTexture> zero_texture = metal::compiled_null_texture(device);
@@ -488,7 +490,8 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
                                   Word reset_state, TiledSurface target, const PrimitiveViews& views,
                                   std::span<const Snapshot> snapshots, std::span<const uint8_t> lib,
                                   bool after_suspend = false, ReplayCache* cache = nullptr,
-                                  const ReplayCache::LibraryBytes& stable_library = {}) {
+                                  const ReplayCache::LibraryBytes& stable_library = {},
+                                  bool alpha_only = false) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
@@ -518,7 +521,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     const auto target_mask = draw.require(0xa08e);
     const auto shader_mask = draw.require(0xa08f);
     if ((target_mask | shader_mask) & ~Word{15}) throw reject("unsupported_compiled_color_mask");
-    const auto write_mask = target_mask & shader_mask &
+    const auto write_mask = alpha_only ? 8u : target_mask & shader_mask &
         (target.format == TiledPixelFormat::rg16_float ? 3u : 15u);
     if (!write_mask) throw reject("unsupported_compiled_color_mask");
     const auto vertices = views.checked_vertices();
@@ -811,7 +814,8 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
                  const StageResources& fragment_resources, id<MTLTexture> target_texture,
                  std::span<const id<MTLTexture>> sampled_textures, CompiledSampler sampling,
                  id<MTLBuffer> visibility = nil, ReplayCache* cache = nullptr,
-                 id<MTLRenderCommandEncoder> open_pass = nil) {
+                 id<MTLRenderCommandEncoder> open_pass = nil,
+                 id<MTLBuffer> light_args = nil, id<MTLRenderPipelineState> alpha_only = nil) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
@@ -837,7 +841,14 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
     [encoder setScissorRect:MTLScissorRect{raster.left,raster.top,raster.scissor_width,raster.scissor_height}];
     if (visibility) [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
     const auto topology = raster.topology == PrimitiveTopology::line_list ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
-    [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
+    if (light_args) {
+        [encoder drawPrimitives:topology indirectBuffer:light_args indirectBufferOffset:0];
+        [encoder setRenderPipelineState:alpha_only];
+        [encoder drawPrimitives:topology indirectBuffer:light_args
+            indirectBufferOffset:sizeof(MTLDrawPrimitivesIndirectArguments)];
+    } else {
+        [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
+    }
     if (!open_pass) [encoder endEncoding];
 }
 
@@ -1527,6 +1538,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     struct PreparedDraw {
         PreparedPipeline graphics;
         StageResources vertex, fragment;
+        id<MTLRenderPipelineState> alpha_only;
     };
     std::vector<PreparedDraw> prepared;
     prepared.reserve(plan.draws.size());
@@ -1554,7 +1566,18 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
         plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
         plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
-        prepared.push_back({std::move(pipeline), vertex, fragment});
+        id<MTLRenderPipelineState> alpha_only = nil;
+        const auto& target = plan.draws[i].target;
+        if (completion && target.format == TiledPixelFormat::rgba8_unorm &&
+            target.width == 320 && target.height == 180 &&
+            is_light_pass(draw.require(0xa08e) & draw.require(0xa08f), draw.require(0xa1e0),
+                          compiled.vertex_count, compiled.fragment.guest_entry, snapshots,
+                          [](std::span<const uint8_t> code) { return std::string(digest(code).UTF8String); })) {
+            alpha_only = prepare_pipeline(device, compiled, draw, plan.reset_state, target,
+                views, snapshots, artifacts[i].library, after_suspend, &cache,
+                artifacts[i].stable_library, true).pipeline;
+        }
+        prepared.push_back({std::move(pipeline), vertex, fragment, alpha_only});
     }
 
     std::vector<OrderedReplayLabel> labels;
@@ -1668,6 +1691,13 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             samples[slot] = address ? textures.at(address) : cache.zero_texture;
         }
         const auto target = textures.at(draw.target.address);
+        id<MTLBuffer> light_args = nil;
+        if (ready.alpha_only && image.count == 1 && draw.sampled[0] &&
+            samples[0].pixelFormat == MTLPixelFormatRGBA8Unorm &&
+            samples[0].width == 320 && samples[0].height == 180) {
+            close_pass();
+            light_args = cache.light_mask.encode(device, commands, samples[0], ready.graphics.raster.first_vertex);
+        }
         // Consecutive draws to the same attachment cannot sample it: the
         // ordered plan rejects attachment feedback before encoding.
         if (completion && (!open_pass || open_target != draw.target.address)) {
@@ -1676,7 +1706,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             open_target = draw.target.address;
         }
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
-                    target, std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache, open_pass);
+                    target, std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache, open_pass, light_args, ready.alpha_only);
     }
     close_pass();
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
