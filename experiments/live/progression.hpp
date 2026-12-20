@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/bounded.hpp"
+#include "progression_input.hpp"
 
 #include <filesystem>
 
@@ -15,10 +16,16 @@ class LiveProgression {
     };
     std::array<Slot, 2> slots{};
     gpu::Word last_sequence{};
+    bool controlled{};
+    bool controlling{};
+    std::filesystem::path cross_frame;
+    CrossPulse cross_pulse{};
 public:
-    explicit LiveProgression(std::filesystem::path run_directory) : directory(std::move(run_directory)) {}
+    explicit LiveProgression(std::filesystem::path run_directory, bool step_input = false)
+        : directory(std::move(run_directory)), controlled(step_input) {}
     void record(const Result&);
     SubmissionDisposition submit(const Result&, cpu::Engine&, std::stop_token);
+    services::Pad::Input sample_pad();
 };
 std::string registration_receipt(const Result&, std::span<const uint8_t>);
 }

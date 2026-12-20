@@ -1,5 +1,6 @@
 #include "live.hpp"
 #include "profile.hpp"
+#include "progression_input.hpp"
 #include <algorithm>
 #include <iostream>
 #include <sstream>
@@ -211,6 +212,16 @@ static void post_join_timing() {
 }
 
 int main() {
+    using namespace ps5::runtime::live_profile;
+    if (step_control("cross\nreceipt\n", "receipt") != StepControl::cross ||
+        step_control("advance\nreceipt\n", "receipt") != StepControl::advance ||
+        step_control("stop\nreceipt\n", "receipt") != StepControl::stop ||
+        step_control("cross\nstale\n", "receipt") != StepControl::invalid ||
+        step_control("cross\n", "receipt") != StepControl::invalid ||
+        step_control("cross\nreceipt\nextra\n", "receipt") != StepControl::invalid) return 1;
+    auto pulse = CrossPulse::press;
+    if (next_cross_sample(pulse) != CrossPulse::press || next_cross_sample(pulse) != CrossPulse::release ||
+        next_cross_sample(pulse) != CrossPulse::idle || next_cross_sample(pulse) != CrossPulse::idle) return 1;
     LiveReport event_report;
     event_report.result.reason = "invalid_event_caller";
     std::ostringstream event_json;

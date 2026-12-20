@@ -376,7 +376,43 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
                   << "}\n";
         save(frame / "flip-lifecycle.json", lifecycle.str());
         save(frame / "accepted", nonblack ? "nonblack\n" : "black\n");
-        return nonblack ? SubmissionDisposition::stop : SubmissionDisposition::resume;
+        if (!controlled) return nonblack ? SubmissionDisposition::stop : SubmissionDisposition::resume;
+        controlling = controlling || nonblack;
+        if (!controlling) return SubmissionDisposition::resume;
+
+        const auto command = frame / "step-control";
+        const auto control_deadline = std::chrono::steady_clock::now() + 10min;
+        while (!std::filesystem::exists(command)) {
+            require(!cancel.stop_requested(), "cancelled");
+            require(!std::filesystem::exists(frame / "renderer.failed"), "live_submission_renderer_failed");
+            require(std::chrono::steady_clock::now() < control_deadline, "live_step_control_timeout");
+            std::this_thread::sleep_for(50ms);
+        }
+        const auto control = read_file(command, 96);
+        const std::string text(control.begin(), control.end());
+        const auto action = step_control(text, receipt_digest);
+        if (action == StepControl::stop) return SubmissionDisposition::stop;
+        if (action == StepControl::cross) {
+            require(cross_frame.empty(), "live_cross_not_released");
+            cross_frame = frame;
+            cross_pulse = CrossPulse::press;
+        } else require(action == StepControl::advance, "invalid_live_step_control");
+        return SubmissionDisposition::resume;
     }
+}
+
+services::Pad::Input LiveProgression::sample_pad() {
+    switch (next_cross_sample(cross_pulse)) {
+    case CrossPulse::press:
+        save(cross_frame / "cross-pressed", "1\n");
+        return {.buttons = 0x4000};
+    case CrossPulse::release:
+        save(cross_frame / "cross-released", "1\n");
+        cross_frame.clear();
+        break;
+    case CrossPulse::idle:
+        break;
+    }
+    return {};
 }
 }

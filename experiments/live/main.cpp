@@ -295,7 +295,9 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    const bool headless_audio = argc == 7 && std::string_view(argv[6]) == "--headless-audio";
+    const bool step_input = argc == 8 && std::string_view(argv[7]) == "--step-input" &&
+                            std::string_view(argv[6]) == "--headless-audio";
+    const bool headless_audio = step_input || (argc == 7 && std::string_view(argv[6]) == "--headless-audio");
     const bool progression = (argc == 6 || headless_audio) && std::string_view(argv[3]) == "--dynamic-agc" &&
                              std::string_view(argv[4]) == "--continue-submissions";
     const bool capture = (argc == 5 && std::string_view(argv[3]) == "--capture-submission") ||
@@ -311,7 +313,7 @@ int main(int argc, char** argv) {
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -371,7 +373,8 @@ int main(int argc, char** argv) {
             std::cerr << "reason=progression_directory_create_failed\n";
             return 1;
         }
-        auto progression_state = std::make_shared<ps5::runtime::live_profile::LiveProgression>(directory);
+        auto progression_state = std::make_shared<ps5::runtime::live_profile::LiveProgression>(directory, step_input);
+        if (step_input) limits.pad_input = [progression_state] { return progression_state->sample_pad(); };
         limits.record_submission_attempt = [progression_state](const auto& result) { progression_state->record(result); };
         limits.continue_submission = [progression_state](const auto& result, auto& engine, auto stop) {
             return progression_state->submit(result, engine, stop);
