@@ -4,12 +4,32 @@
 #include <cstdint>
 #include <map>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace ps5::loader {
 // Descriptive entry-module evidence only. Never supplies records to the linker.
 struct RelocationInventory {
     std::map<uint32_t, size_t> rela, plt;
 };
+
+// Opt-in diagnostic only. Keep the two ID spaces independent of import_hints.
+struct NativeImports {
+    struct Tag {
+        std::string name, dependency;
+        uint16_t version;
+    };
+    struct Reference {
+        std::string nid;
+        uint8_t library, module, type;
+    };
+    std::map<uint8_t, Tag> modules, libraries;
+    std::vector<Reference> symbols;
+    uint16_t abi{};
+    bool valid{};
+};
+
+RelocationInventory count_relocations(std::span<const uint8_t> file, NativeImports& imports);
 
 RelocationInventory count_relocations(std::span<const uint8_t> file);
 }

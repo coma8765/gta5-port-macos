@@ -67,6 +67,7 @@ def main():
     run = subprocess.run([args.probe, "--compare", args.source], stdout=subprocess.PIPE)
     reports = json.loads(run.stdout)
     result = {name: summarize(reports[name]) for name in ("bare", "launch", "catalog")}
+    result["native_imports"] = reports["native_imports"]
     tables = reports["entry_relocations"]
     if "reason" not in tables:
         tables["total"] = sum(sum(types.values()) for types in tables.values())
