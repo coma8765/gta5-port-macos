@@ -22,6 +22,7 @@
 #include "services/scoped_json.hpp"
 #include "services/scoped_np_manager.hpp"
 #include "services/scoped_game_update.hpp"
+#include "services/scoped_modules.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"

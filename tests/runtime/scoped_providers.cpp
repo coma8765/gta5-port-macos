@@ -201,6 +201,40 @@ void game_update_lifecycle(cpu::Engine& engine) {
     engine.write(params, original);
 }
 
+void scoped_module_counts() {
+    using Modules = services::ScopedModules;
+    constexpr std::array<uint64_t, 16> ids{
+        0x06, 0x0b, 0x1b, 0x81, 0x88, 0x96, 0xa0, 0xa5,
+        0xa8, 0xa9, 0xab, 0xac, 0xcf, 0x10b, 0x10d, 0x112};
+    static_assert(Modules::supports(0x112) && !Modules::supports(0x100000112ULL));
+    constexpr uint32_t unloaded = 0x805a1001;
+    Modules modules, independent;
+    auto reject = [&](uint64_t id) {
+        check(!Modules::supports(id), "unexpected scoped module");
+        stops("unsupported_sysmodule_id", [&] { modules.load(id); });
+        stops("unsupported_sysmodule_id", [&] { modules.unload(id); });
+        stops("unsupported_sysmodule_id", [&] { modules.loaded(id); });
+    };
+    for (auto id : ids) {
+        check(Modules::supports(id) && !modules.loaded(id) && modules.unload(id) == unloaded,
+              "scoped module initial state");
+        check(!modules.load(id) && !modules.load(id) && modules.loaded(id) && !independent.loaded(id),
+              "scoped module session isolation");
+        reject(id | 0x10000);
+        reject(id | 0x80000000);
+        reject(id | 0x100000000ULL);
+    }
+    // Dedicated providers own AppContent, PlayGo, GameUpdate, UDS and NP loads.
+    for (auto id : {0xb4u, 0x83u, 0xccu, 0x105u}) reject(id);
+    for (auto id : services::scoped_np_modules) reject(id);
+    reject(0);
+    reject(UINT64_MAX);
+    for (auto id : ids)
+        check(!modules.unload(id) && modules.loaded(id) && !modules.unload(id) &&
+              !modules.loaded(id) && modules.unload(id) == unloaded,
+              "scoped module unbalanced reference count");
+}
+
 loader::Plan make_plan() {
     using namespace loader;
     Plan plan;
@@ -230,6 +264,7 @@ loader::Plan make_plan() {
 }
 
 int main() try {
+    scoped_module_counts();
     // Only an absent function on a qualified pair can receive a fallback.
     using namespace loader;
     LinkOptions options;

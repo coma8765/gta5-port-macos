@@ -92,6 +92,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedJson json;
     services::ScopedNpManager manager;
     ScopedUpdateModule updates;
+    services::ScopedModules modules;
     ScopedUds uds;
     services::Agc agc;
     services::SystemStatus system;
@@ -243,7 +244,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libSceNpManager.prx")
                 value = manager.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid)
-                value = updates.unload(regs.rdi);
+                value = regs.rdi == ScopedUpdateModule::id ? updates.unload(regs.rdi) : modules.unload(regs.rdi);
             else if (b.required.module == "libSceJson2.prx") {
                 check(np.json_loaded(), "json_module_not_loaded");
                 value = json.dispatch(nid, engine.memory(), regs, json_allocator_vptr);
@@ -373,7 +374,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
                 case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;
                 case services::ScopedDialogs::module_id: value = dialogs.load(); break;
-                default: value = np.load(regs.rdi); break;
+                default:
+                    value = modules.supports(regs.rdi) ? modules.load(regs.rdi) : np.load(regs.rdi);
+                    break;
                 }
             } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
