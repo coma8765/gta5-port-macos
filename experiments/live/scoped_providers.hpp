@@ -1,6 +1,6 @@
 #pragma once
 
-#include "profile.hpp"
+#include "scoped_fallback.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
@@ -94,6 +94,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             if (dep.dependency == call.dependency)
                 dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
     }
+    offer_missing_calls(options);
     return options;
 }
 

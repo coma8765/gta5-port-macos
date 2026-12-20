@@ -187,6 +187,9 @@ struct Application {
             bind(nid, offer->address, SymbolKind::function);
         }
         bind("BBBBBBBBBBB", 0, SymbolKind::function);
+        const auto fallback = std::ranges::find(libc->exports, "8u8lPzUEq+U", &NativeExport::nid);
+        check(fallback != libc->exports.end(), "missing memchr");
+        bind(fallback->nid, fallback->address, SymbolKind::function);
         const auto stop = std::ranges::find(scoped_calls, true, &ScopedCall::terminal);
         bind(std::string(stop->nid), stop->pc, SymbolKind::function);
     }
@@ -267,6 +270,29 @@ int main() try {
     for (auto pc : {read(bias + data + 32), app.plan.bindings.back().value})
         check(startup.targets.contains(pc) && read(pc, uint8_t{}) == 0xcc &&
               read(pc + 1, uint8_t{}) != 0xc3, "unsupported return enabled");
+
+    const auto& call = app.plan.bindings[4];
+    check(read(call.target) == call.value && read(call.value, uint16_t{}) == 0xc3cc,
+          "missing fallback slot or RET");
+    services::FallbackKernel kernel;
+    const cpu::Registers search{.rdi = arg, .rsi = 0, .rdx = app.plan.modules[0].name.size() + 1};
+    check(fallback_dispatch(kernel, mem, call.value, call, search) == arg + search.rdx - 1,
+          "wrong fallback memchr");
+    auto invalid = [&](auto change) {
+        auto copy = call;
+        change(copy);
+        try { fallback_dispatch(kernel, mem, call.value, copy, search); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "invalid_fallback_binding") return;
+            throw;
+        }
+        throw std::runtime_error("invalid fallback accepted");
+    };
+    invalid([](auto& b) { b.required.module = "libkernel.prx"; });
+    invalid([](auto& b) { b.selected->identity.version = "257/2"; });
+    invalid([](auto& b) { b.selected->source = loader::ProviderSource::guest; });
+    invalid([](auto& b) { b.deferred = true; });
+    invalid([](auto& b) { ++b.value; });
 
     const auto& init = app.plan.bindings[1];
     const auto& deferred = app.plan.bindings[3];

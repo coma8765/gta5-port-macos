@@ -59,6 +59,39 @@ loader::Plan make_plan() {
 }
 
 int main() try {
+    // Only an absent function on a qualified pair can receive a fallback.
+    using namespace loader;
+    LinkOptions options;
+    options.native_dependencies.push_back({"libc.prx", "libc", "libc", 0x101, 1, 0x209,
+        NativeStartup::stateless, {{"DfivPArhucg", SymbolKind::function, 0x1234},
+                                   {"Ovb2dSJOAuE", SymbolKind::data, 0x5678}}});
+    auto& dep = options.native_dependencies.front();
+    offer_missing_calls(options);
+    check(dep.exports.size() == 2, "default catalog changed");
+    options.scoped_native = true;
+    auto excluded = [&](auto mutate) {
+        auto copy = options;
+        mutate(copy.native_dependencies.front());
+        offer_missing_calls(copy);
+        check(copy.native_dependencies.front().exports.size() == 2, "unqualified fallback");
+    };
+    excluded([](auto& d) { d.library = "libScePosix"; });
+    excluded([](auto& d) { d.module = "other"; });
+    excluded([](auto& d) { ++d.abi; });
+    excluded([](auto& d) { ++d.module_bits; });
+    excluded([](auto& d) { ++d.library_bits; });
+    excluded([](auto& d) { d.startup = NativeStartup::offline_lazy; });
+    offer_missing_calls(options);
+    offer_missing_calls(options);
+    check(dep.exports.size() == services::fallback_libc_nids.size() &&
+          dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
+          dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
+    const auto actual = scoped_profile(nullptr);
+    for (const auto& d : actual.native_dependencies)
+        for (const auto& e : d.exports)
+            if (e.nid == services::strcmp_nid || e.nid == services::memcmp_nid ||
+                e.nid == services::counter_nid || e.nid == services::counter_frequency_nid)
+                check(e.address < fallback_base || e.address >= fallback_end, "fallback shadowed primary");
     auto engine = cpu::unicorn();
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
