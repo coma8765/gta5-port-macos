@@ -203,7 +203,8 @@ int main() try {
         }
     } tree;
     services::FallbackFiles files(tree);
-    services::ScopedApr apr(tree, files.metadata);
+    services::ScopedEqueue queues;
+    services::ScopedApr apr(tree, files.metadata, &queues);
     engine->map(scoped_errno_address, page, 6);
     auto apr_call = [&](std::string_view nid, cpu::Registers regs) {
         auto b = seed;
@@ -214,7 +215,7 @@ int main() try {
         b.value = fallback_base + 2 * (it - fallback_offers.begin());
         b.selected = Provider{b.required, ProviderSource::runtime, b.value};
         return fallback_dispatch(kernel, engine->memory(), b.value, b, regs, &files, engine.get(),
-                                 0, nullptr, 0, nullptr, &apr);
+                                 0, nullptr, 0, nullptr, &apr, &queues);
     };
     const auto err = apr_call("9BcDykPmo1I", {});
     check(err == scoped_errno_address && !load<uint32_t>(*engine, err), "initial errno");
@@ -253,6 +254,21 @@ int main() try {
     check(!apr_call("qvMUCyyaCSI", {.rdi=obj, .rdx=ticket}) &&
           load<uint32_t>(*engine,ticket) == 1 && !apr_call("rqwFKI4PAiM", {.rdi=1}) &&
           load<uint32_t>(*engine,dest) == 0x807, "APR read and EOF fill");
+    constexpr uint64_t eq = slots + 3200, event = slots + 3232, batch = slots + 3300;
+    check(!apr_call("D0OdFMjp46I", {.rdi=eq, .rsi=path}), "create completion queue");
+    const auto handle = load<uint64_t>(*engine,eq);
+    check(handle && !apr_call("bBfz7kMF2Ho", {.rdi=handle, .rsi=42, .rdx=99}), "register AMPR");
+    engine->write(dest, std::array<uint8_t,4>{9,9,9,9});
+    check(!ampr_call("N-FSPA4S3nI", {.rdi=obj, .rsi=batch, .rdx=60}) &&
+          !ampr_call("mQ16-QdKv7k", {.rsp=ticket+8, .rdi=obj, .rcx=load<uint32_t>(*engine,ticket+4),
+                                     .r8=dest, .r9=4}) &&
+          !ampr_call("o67gODLFpls", {.rdi=obj, .rsi=handle, .rdx=42, .rcx=77}), "record completion");
+    check(!apr_call("eE4Szl8sil8", {.rdi=obj}) &&
+          !apr_call("fzyMKs9kim0", {.rdi=handle, .rsi=event, .rdx=1, .rcx=eq+8}) &&
+          load<uint32_t>(*engine,eq+8)==1 && load<uint32_t>(*engine,dest)==0x807 &&
+          load<uint64_t>(*engine,event)==42 && load<uint64_t>(*engine,event+16)==77 &&
+          load<uint64_t>(*engine,event+24)==99, "read then deliver completion");
+    check(!apr_call("jpFjmgAC5AE", {.rdi=handle}), "close completion queue");
     constructor.required.version = constructor.selected->identity.version = "256/1";
     stops("invalid_scoped_call", construct);
     check(apr_call("eE4Szl8sil8", {}) == UINT32_MAX &&

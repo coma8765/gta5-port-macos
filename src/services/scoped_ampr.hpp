@@ -7,12 +7,12 @@
 
 namespace ps5::services {
 // ps5rs libSceAmpr.txt. Generic and APR lifecycle, storage, accessors,
-// native read recording and measurement, in that order.
-inline constexpr std::array<std::string_view, 14> scoped_ampr_nids{
+// native read and kernel event queue completion recording and measurement.
+inline constexpr std::array<std::string_view, 16> scoped_ampr_nids{
     "8aI7R7WaOlc", "GuchCTefuZw", "a8uLzYY--tM", "Qs1xtplKo0U",
     "N-FSPA4S3nI", "ULvXMDz56po", "baQO9ez2gL4", "RPCAhx-aabE",
     "GnxKOHEawhk", "gzndltBEzWc", "tZDDEo2tE5k", "VEDMaQmJZng",
-    "mQ16-QdKv7k", "vWU-odnS+fU"
+    "mQ16-QdKv7k", "vWU-odnS+fU", "o67gODLFpls", "Zi3dBUjgyXI"
 };
 
 namespace ampr_detail {
@@ -23,6 +23,8 @@ struct Buffer {
     uint64_t base;
 };
 static_assert(sizeof(Buffer) == 24 && std::endian::native == std::endian::little);
+using EventCommand = std::array<uint64_t, 5>;
+static_assert(sizeof(EventCommand) == 40);
 
 template<class T>
 inline auto bytes(T& value) {
@@ -38,7 +40,7 @@ inline bool valid(uint64_t address, size_t n) {
 struct Output {
     uint64_t address;
     std::span<const uint8_t> data;
-    std::array<uint8_t, 24> prior{};
+    std::array<uint8_t, sizeof(EventCommand)> prior{};
 };
 
 inline bool publish(cpu::GuestMemory& memory, std::initializer_list<Output> outputs) {
@@ -81,15 +83,18 @@ inline uint32_t read_size(uint64_t dest, uint64_t size, uint64_t offset) {
 inline uint64_t scoped_ampr(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
     using namespace ampr_detail;
     const auto& [ctor, dtor, apr_ctor, apr_dtor, set, clear, reset, base, offset, count,
-                 size, type, read, measure] = scoped_ampr_nids;
+                 size, type, read, measure, event, measure_event] = scoped_ampr_nids;
     constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, busy = 0x80020010, perm = 0x80020001;
     if (nid == dtor || nid == apr_dtor) return 0;
+    if (nid == measure_event) return sizeof(EventCommand);
+    if (nid == event && !r.rsi) return invalid;
     if (nid == measure) {
         const auto n = read_size(r.rsi, r.rdx, r.rcx);
         return n ? n : invalid;
     }
     const bool getter = nid == base || nid == offset || nid == count || nid == size || nid == type;
-    if (!getter && nid != ctor && nid != apr_ctor && nid != set && nid != clear && nid != reset && nid != read)
+    if (!getter && nid != ctor && nid != apr_ctor && nid != set && nid != clear && nid != reset &&
+        nid != read && nid != event)
         throw std::runtime_error("unsupported_ampr_call");
     const bool pointer_result = getter || nid == clear;
     if (!r.rdi) return pointer_result ? 0 : invalid;
@@ -110,19 +115,31 @@ inline uint64_t scoped_ampr(std::string_view nid, cpu::GuestMemory& memory, cons
     if (nid == count) return b.count;
     if (nid == size) return b.size;
     if (nid == type) return b.type;
-    if (nid == read) {
+    if (nid == read || nid == event) {
+        if (nid == event) {
+            if (b.recording & 2) return perm; // MapActive
+            n = sizeof(EventCommand);
+        }
         if (!b.base) return perm;
         if (n > b.size || b.offset > b.size - n) return busy;
         if (b.count > 0x7ffffffeu) return invalid;
         if (b.base > UINT64_MAX - b.offset) return fault;
         const auto dest = b.base + b.offset;
+        b.offset += n;
+        ++b.count;
+        if (nid == event) {
+            // Export.cpp RecordWriteKernelEventQueue: opcode/bytes, queue,
+            // sign-extended int32 ident, opaque data, reserved userData.
+            const auto ident = uint64_t(int64_t(int32_t(r.rdx)));
+            EventCommand command{(uint64_t(n) << 32) | 6, r.rsi, ident, r.rcx, 0};
+            b.recording |= 4; // HostEncoded
+            return publish(memory, {{dest, bytes(command)}, {r.rdi, bytes(b)}}) ? 0 : fault;
+        }
         std::array<uint32_t, 6> words{
             (n == 20 ? 0x428u : 0x528u) | ((uint32_t(at) & 0x3ffffu) << 12),
             uint32_t(r.r9 - 1), uint32_t(r.rcx) & 0x7fffffffu, uint32_t(r.r8),
             (uint32_t(at) & 0xfffc0000u) | uint32_t(r.r8 >> 32), uint32_t(at >> 32)
         };
-        b.offset += n;
-        ++b.count;
         b.recording |= 1;
         return publish(memory, {{dest, bytes(words).first(n)}, {r.rdi, bytes(b)}}) ? 0 : fault;
     }

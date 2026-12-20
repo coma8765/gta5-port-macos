@@ -3,6 +3,8 @@
 #include "content/internal.hpp"
 #include "services/scoped_file_meta.hpp"
 
+#include "services/scoped_equeue.hpp"
+#include <variant>
 #include <algorithm>
 
 namespace ps5::services {
@@ -20,6 +22,7 @@ inline constexpr std::array<std::string_view, 4> scoped_apr_submit_nids{
 // _resolve and _fail. One serialized session with a stable, read-only /app0.
 class ScopedApr {
     const content::Tree& tree;
+    ScopedEqueue* queues;
     ScopedFileMeta& metadata;
     struct File { std::string name; uint64_t size; };
     std::vector<File> files;
@@ -93,15 +96,28 @@ class ScopedApr {
         uint64_t destination, size, offset;
     };
 
-    // Apr.cpp _execute, native reads only. Validate the entire immutable
+    struct Event { uint64_t queue, ident, data; };
+    using Operation = std::variant<Read, Event>;
+
+    // Apr.cpp _execute, native reads and completion events. Validate the entire immutable
     // snapshot before publishing outputs or running any command.
-    static std::vector<Read> decode(std::span<const uint8_t> commands) {
-        std::vector<Read> reads;
+    std::vector<Operation> decode(std::span<const uint8_t> commands) const {
+        std::vector<Operation> ops;
         uint64_t budget = 64u << 20; // session work cap per submit
         while (!commands.empty()) {
             if (commands.size() < 4) throw std::runtime_error("truncated_apr_command");
             const content::detail::View view{commands};
             const auto first = view.get<uint32_t>(0);
+            if (first == 6) {
+                // AprCommandBuffer.hpp WriteKernelEventQueueCommand (host encoding).
+                if (!queues) throw std::runtime_error("missing_apr_equeue");
+                if (commands.size() < 40) throw std::runtime_error("truncated_apr_command");
+                if (view.get<uint32_t>(4) != 40 || !view.get<uint64_t>(8) || view.get<uint64_t>(32))
+                    throw std::runtime_error("invalid_apr_event");
+                ops.emplace_back(Event{view.get<uint64_t>(8), view.get<uint64_t>(16), view.get<uint64_t>(24)});
+                commands = commands.subspan(40);
+                continue;
+            }
             const auto format = first & 0xc0000fffu;
             if (format != 0x428 && format != 0x528)
                 throw std::runtime_error("unsupported_apr_command");
@@ -120,10 +136,10 @@ class ScopedApr {
             if (size > budget) throw std::runtime_error("apr_read_budget");
             budget -= size;
             const uint64_t offset = (uint64_t(high) << 32) | (packed & 0xfffc0000u) | (first >> 12);
-            reads.push_back({file, destination, size, offset});
+            ops.emplace_back(Read{file, destination, size, offset});
             commands = commands.subspan(length);
         }
-        return reads;
+        return ops;
     }
 
     uint32_t execute(cpu::GuestMemory& memory, const Read& read) const {
@@ -154,14 +170,20 @@ class ScopedApr {
         if (bytes > (1u << 20)) throw std::runtime_error("apr_command_budget");
         content::Bytes commands(bytes);
         if (bytes && memory.read(base, commands) != cpu::CopyResult::ok) return fail(14);
-        const auto reads = decode(commands);
+        const auto ops = decode(commands);
         if (issued == UINT32_MAX) throw std::runtime_error("apr_id_limit");
         const auto id = ++issued;
         if ((id_out && !store(memory, id_out, 0, id)) ||
             (result_out && !store(memory, result_out, 0, uint32_t{}))) return fail(14);
         uint32_t status = 0;
-        for (const auto& read : reads)
-            if (const auto code = execute(memory, read); code && !status) status = 0x80020000u | code;
+        for (const auto& op : ops) {
+            if (const auto* event = std::get_if<Event>(&op)) {
+                // Like Apr.cpp, signal in order even after a read failure.
+                (void)queues->trigger_ampr(event->queue, event->ident, event->data);
+            } else if (const auto code = execute(memory, std::get<Read>(op)); code && !status) {
+                status = 0x80020000u | code;
+            }
+        }
         if (status) {
             failures.emplace(id, status);
             if (failures.size() > 4096) failures.erase(failures.begin());
@@ -170,7 +192,8 @@ class ScopedApr {
     }
 
 public:
-    ScopedApr(const content::Tree& source, ScopedFileMeta& meta) : tree(source), metadata(meta) {}
+    ScopedApr(const content::Tree& source, ScopedFileMeta& meta, ScopedEqueue* events = nullptr)
+        : tree(source), queues(events), metadata(meta) {}
 
     // On EAX == -1 the dispatcher must copy this positive errno to guest
     // thread state. Successful calls leave errno unchanged.

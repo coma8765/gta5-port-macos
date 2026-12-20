@@ -42,7 +42,7 @@ int main() {
     Memory m;
     m.data.fill(0xab);
     const auto& [ctor, dtor, apr_ctor, apr_dtor, set, clear, reset, base, offset, count,
-                 size, type, read, measure] = services::scoped_ampr_nids;
+                 size, type, read, measure, event, measure_event] = services::scoped_ampr_nids;
     auto call = [&](std::string_view nid, uint64_t a = object, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
         return services::scoped_ampr(nid, m, {.rdi = a, .rsi = b, .rdx = c, .rcx = d});
     };
@@ -92,5 +92,36 @@ int main() {
     check(append() == err + 22 && call(count) == 0x7fffffff);
     check(call(clear) == commands && !call(base) && !call(size) && !call(count) && call(type) == 1);
     check(!call(clear, 0) && !call(base, UINT64_MAX));
+    constexpr uint64_t queue = 0x1234567800000004ull, payload = 0xff00998877665544ull;
+    check(event == "o67gODLFpls" && measure_event == "Zi3dBUjgyXI");
+    check(call(measure_event, 0) == 40 && call(event, 0, queue) == err + 22);
+    check(call(event, object, queue) == err + 1);
+    check(!call(set, object, commands, 60));
+    m.put(stack + 8, uint64_t{0});
+    check(!append(stack, 1));
+    m.put(object + 2, uint16_t{3});
+    const auto in_map = m.data;
+    check(call(event, object, 0) == err + 22 && call(event, object, queue) == err + 1);
+    check(m.data == in_map);
+    m.put(object + 2, uint16_t{1});
+    const auto prior = m.data;
+    for (auto addr : {commands + 20, object}) {
+        m.denied = addr;
+        check(call(event, object, queue, 42, payload) == err + 14 && m.data == prior);
+    }
+    m.denied = 0;
+    check(!call(event, object, queue, 0x1234567880000001ull, payload));
+    check(m.get<std::array<uint64_t, 5>>(commands + 20) ==
+          std::array<uint64_t, 5>{0x2800000006ull, queue, 0xffffffff80000001ull, payload, 0});
+    check(call(offset) == 60 && call(count) == 2 && m.get<uint16_t>(object + 2) == 5);
+    check(m.get<uint32_t>(commands + 60) == 0xabababab);
+    const auto complete = m.data;
+    check(call(event, object, queue) == err + 16 && m.data == complete);
+    check(!call(reset) && m.get<uint16_t>(object + 2) == 1);
+    check(!call(set, object, commands, 39) && call(event, object, queue) == err + 16);
+    check(!call(set, object, UINT64_MAX - 38, 40) && call(event, object, queue) == err + 14);
+    check(!call(set, object, object + 16, 40));
+    const auto alias = m.data;
+    check(call(event, object, queue) == err + 14 && m.data == alias);
     check(!call(apr_dtor) && !call(dtor));
 }

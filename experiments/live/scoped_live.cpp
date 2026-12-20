@@ -85,7 +85,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::FallbackKernel kernel(nullptr, scoped_fs);
     services::FallbackFiles files(tree);
     services::ScopedStat file_stat(tree, files.metadata);
-    services::ScopedApr apr(tree, files.metadata);
+    services::ScopedEqueue queues;
+    services::ScopedApr apr(tree, files.metadata, &queues);
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
     services::Heap heap;
@@ -185,7 +186,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         if (pc >= fallback_base && pc < fallback_end) {
-            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr);
+            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues);
             ++progress.fallback_calls;
         } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
             value = attrs.dispatch_kernel(nid, engine.memory(), regs);
