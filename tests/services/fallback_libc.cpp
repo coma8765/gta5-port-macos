@@ -155,6 +155,13 @@ int main() {
     check(format(5, va) == uint32_t(-1));
     output(u"\u03a9X:0");
 
+    prepare();
+    wide(fmt, u"%.*f:%+.3d");
+    put(save + 40, 2, 8);
+    put(save + 48, 0x4004000000000000ull, 8); // 2.5, first FP register
+    check(format(16, va) == 9);
+    output(u"2.50:+037");
+
     auto reject_format = [&](uint64_t args) {
         auto before = bytes;
         auto writes = memory.writes;

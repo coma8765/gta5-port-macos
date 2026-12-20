@@ -2,6 +2,7 @@
 #include "ps5/cpu.hpp"
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <charconv>
 #include <string>
 #include <stdexcept>
@@ -20,14 +21,19 @@ inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers&
     struct Cursor { uint32_t gp, fp; uint64_t overflow, save; } args{};
     static_assert(sizeof(Cursor) == 24);
     bool ready = false;
-    auto next = [&]() {
+    auto next = [&](bool floating = false) {
         if (!ready) {
             read(r.rcx, 0, args);
             if (args.gp > 48 || args.gp % 8) throw std::runtime_error("invalid_format_cursor");
             ready = true;
         }
         uint64_t value{};
-        if (args.gp < 48) {
+        if (floating && (args.fp < 48 || args.fp % 16))
+            throw std::runtime_error("invalid_format_fp_cursor");
+        if (floating && args.fp < 176) {
+            read(args.save, args.fp, value);
+            args.fp += 16;
+        } else if (!floating && args.gp < 48) {
             read(args.save, args.gp, value);
             args.gp += 8;
         } else {
@@ -50,14 +56,36 @@ inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers&
             out.push_back(c);
             continue;
         }
-        const bool left = c == '-';
-        if (left) c = take();
-        const bool zero = c == '0' && !left;
-        size_t width = 0;
-        while (c >= '0' && c <= '9') {
-            width = width * 10 + c - '0';
-            if (width > limit) throw std::runtime_error("fallback_format_limit");
+        bool left = false, zero = false;
+        char16_t sign = 0;
+        while (c == '-' || c == '+' || c == ' ' || c == '0') {
+            if (c == '-') left = true;
+            if (c == '0') zero = true;
+            if (c == '+' || (c == ' ' && !sign)) sign = c;
             c = take();
+        }
+        auto number = [&]() -> int {
+            if (c == '*') {
+                c = take();
+                int value = std::bit_cast<int32_t>(uint32_t(next()));
+                if (value < -int(limit) || value > int(limit)) throw std::runtime_error("fallback_format_limit");
+                return value;
+            }
+            int n = 0;
+            while (c >= '0' && c <= '9') {
+                n = n * 10 + c - '0';
+                if (n > int(limit)) throw std::runtime_error("fallback_format_limit");
+                c = take();
+            }
+            return n;
+        };
+        int field = number();
+        if (field < 0) left = true;
+        size_t width = field < 0 ? -field : field;
+        int precision = -1;
+        if (c == '.') {
+            c = take();
+            precision = number();
         }
         const bool wide = c == 'l' || c == 'z';
         if (wide) {
@@ -68,8 +96,9 @@ inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers&
         std::u16string text;
         if (c == 's') {
             const auto p = next();
-            if (!p) text = u"(null)";
+            if (!p) text = std::u16string(u"(null)").substr(0, size_t(precision));
             else for (size_t i = 0;; ++i) {
+                if (i == size_t(precision)) break;
                 if (i == limit) throw std::runtime_error("fallback_format_limit");
                 char16_t ch{};
                 if (wide) read(p, 2 * i, ch);
@@ -87,6 +116,16 @@ inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers&
             auto value = next();
             if (!wide && uint8_t(value) >= 128) throw std::runtime_error("unsupported_format_encoding");
             text.push_back(wide ? char16_t(value) : uint8_t(value));
+        } else if (c == 'f' || c == 'g' || c == 'e') {
+            const auto value = std::bit_cast<double>(next(true));
+            char buf[limit + 1];
+            const int digits = precision < 0 ? 6 : precision;
+            const int n = c == 'f' ? std::snprintf(buf, sizeof(buf), "%.*f", digits, value)
+                        : c == 'e' ? std::snprintf(buf, sizeof(buf), "%.*e", digits, value)
+                                   : std::snprintf(buf, sizeof(buf), "%.*g", digits, value);
+            if (n < 0 || n > int(limit)) throw std::runtime_error("fallback_format_limit");
+            text.assign(buf, buf + n);
+            if (sign && !text.starts_with(u'-')) text.insert(0, 1, sign);
         } else if (c == 'd' || c == 'i' || c == 'u' || c == 'X' || c == 'x' || c == 'p') {
             auto raw = next();
             char buf[32];
@@ -98,10 +137,18 @@ inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers&
                 format(wide ? std::bit_cast<int64_t>(raw) : std::bit_cast<int32_t>(uint32_t(raw)), 10);
             else format(wide || c == 'p' ? raw : uint32_t(raw), c == 'u' ? 10 : 16);
             if (c == 'X') for (auto& digit : text) if (digit >= 'a') digit -= 32;
-        } else throw std::runtime_error("unsupported_wide_format");
+            if (precision >= 0) {
+                zero = false;
+                if (!precision && text == u"0") text.clear();
+                size_t offset = text.starts_with(u'-');
+                if (text.size() < size_t(precision) + offset)
+                    text.insert(offset, size_t(precision) + offset - text.size(), u'0');
+            }
+            if ((c == 'd' || c == 'i') && sign && !text.starts_with(u'-')) text.insert(0, 1, sign);
+        } else throw std::runtime_error("unsupported_wide_format_" + std::to_string(uint16_t(c)));
         if (width > text.size()) {
             bool pad_zero = zero && c != 's' && c != 'c';
-            text.insert(left ? text.size() : size_t(pad_zero && text.starts_with(u'-')),
+            text.insert(left ? text.size() : size_t(pad_zero && !text.empty() && (text.front() == '-' || text.front() == '+' || text.front() == ' ')),
                         width - text.size(), pad_zero ? u'0' : u' ');
         }
         if (text.size() > limit - out.size()) throw std::runtime_error("fallback_format_limit");
