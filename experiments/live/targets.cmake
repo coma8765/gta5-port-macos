@@ -117,6 +117,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     ps5_sign_cpu(ps5_live)
     add_test(NAME runtime.live_gate COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/live.py" "$<TARGET_FILE:ps5_live>")
+    add_test(NAME integration.animal_well.runner COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/integration/animal_well/test_runner.py")
     if(PS5_PRIVATE_IMAGE)
         add_executable(live_plan_test tests/integration/live_plan.cpp)
         target_include_directories(live_plan_test PRIVATE experiments/live)
@@ -137,4 +139,6 @@ target_link_libraries(ps5_inventory_probe PRIVATE ps5_runtime)
 if(BUILD_TESTING)
     add_test(NAME runtime.inventory COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/inventory.py")
+    add_test(NAME runtime.inventory_compare COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/inventory_compare.py" "$<TARGET_FILE:ps5_inventory_probe>" "${FIXTURE_LLVM}")
 endif()

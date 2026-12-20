@@ -1,7 +1,8 @@
 #include "live.hpp"
 #include "gpu_launch.hpp"
 #include "profile.hpp"
-#include "progression_input.hpp"
+#include "progression.hpp"
+#include "macos/pad_channel.hpp"
 #include <algorithm>
 #include <iostream>
 #include <sstream>
@@ -286,18 +287,99 @@ void gpu_selection() {
         throw std::logic_error("preparation enabled GPU");
 }
 
+void gameplay_policies() {
+    using namespace ps5::runtime::live_profile;
+    using Input = ps5::services::Pad::Input;
+    const auto neutral = [](Input i) {
+        return !i.buttons && i.left_x == 128 && i.left_y == 128 && i.right_x == 128 &&
+               i.right_y == 128 && !i.l2 && !i.r2;
+    };
+    RealtimeGameplay session;
+    RealtimeFrameTiming frame{};
+    const std::array<uint8_t, 4> logo{255, 0, 42, 255}, black{0, 0, 0, 255};
+    for (auto seq : {1, 962, 963, 964, 5000}) {
+        frame.sequence = seq;
+        const auto& pixels = seq == 1 || seq == 5000 ? logo : black;
+        if (session.observe(frame, pixels, []() -> std::string { throw std::logic_error("unexpected hash"); }) ||
+            session.nonblack_pixels != size_t(pixels[0] != 0) || !neutral(session.sample_pad()) || session.finish)
+            throw std::logic_error("normal play reacted to a logo, black intro or late menu");
+    }
+
+    auto channel = std::make_shared<ps5::macos::PadChannel>();
+    std::stop_source stop;
+    RealtimeGameplay controlled(ps5::macos::pad_source(channel), stop.get_token());
+    if (!neutral(controlled.sample_pad())) throw std::logic_error("initial input");
+    const Input state{.buttons = 0x4020, .left_x = 240, .r2 = 71};
+    channel->publish(state, false);
+    for (int poll = 0; poll < 30; ++poll) {
+        auto sample = controlled.sample_pad();
+        if (sample.buttons != state.buttons || sample.left_x != 240 || sample.r2 != 71)
+            throw std::logic_error("lost held input");
+    }
+    channel->publish({}, false);
+    if (!neutral(controlled.sample_pad())) throw std::logic_error("stuck input");
+    channel->publish(state, false);
+    channel->publish({}, true); // Focus loss discards pending events.
+    if (!neutral(controlled.sample_pad())) throw std::logic_error("stale input after focus loss");
+    channel->publish(state, false);
+    stop.request_stop();
+    if (!neutral(controlled.sample_pad()) || !neutral(RealtimeGameplay{}.sample_pad()))
+        throw std::logic_error("input survived cancellation or restart");
+
+    constexpr std::string_view intros[]{
+        "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91",
+        "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2"};
+    constexpr std::string_view menus[]{
+        "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1",
+        "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad"};
+    frame.queue = 1;
+    frame.display_ticket = 482;
+    for (auto [device, advance, record] : {std::tuple{0, false, false}, {1, true, false}, {0, true, true}}) {
+        AnimalWellBenchmark script(advance, record);
+        frame.sequence = 962;
+        auto intro = [&] { return intros[device]; };
+        if (script.observe(frame, 1, intro)) throw std::logic_error("captured intro");
+        if (!script.intro(frame) || script.observe(frame, 1, intro, true) != !advance)
+            throw std::logic_error("wrong compact intro policy");
+        frame.sequence = 963;
+        if (script.intro(frame)) throw std::logic_error("menu classified as intro");
+        try {
+            script.observe(frame, 0, intro);
+            throw std::logic_error("accepted black menu");
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "realtime_expected_menu_black") throw;
+        }
+        try {
+            script.captured(frame, 4233724, menus[1 - device]);
+            throw std::logic_error("mixed device references");
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "realtime_menu_did_not_match") throw;
+        }
+        if (!script.observe(frame, 4233724, intro) || script.allow_compact() ||
+            script.captured(frame, 4233724, menus[device]) != StepControl::cross || !script.allow_compact())
+            throw std::logic_error("verified menu did not trigger Cross");
+        frame.sequence++;
+        if (script.observe(frame, 1, intro) != (!advance || record) ||
+            script.captured(frame, 1, {}) != (advance ? std::optional{StepControl::advance} : std::nullopt))
+            throw std::logic_error("incorrect post-menu action");
+    }
+}
+
 int main() {
+    gameplay_policies();
     gpu_selection();
     cpu_gpu_selection();
     stepped_frame_limits();
     using namespace ps5::runtime::live_profile;
-    RightHold hold;
+    PadHold hold;
     if (hold.active() || hold.retire()) return 1;
-    hold.start();
+    hold.start(StepControl::right);
     for (int i = 0; i < 24; ++i)
         if (!hold.active() || hold.retire() != (i == 23)) return 1;
     if (hold.active() || hold.retire()) return 1;
     if (step_control("right\nreceipt\n", "receipt") != StepControl::right ||
+        step_control("hold-cross\nreceipt\n", "receipt") != StepControl::hold_cross ||
+        step_control("left\nreceipt\n", "receipt") != StepControl::left ||
         step_control("jump-right\nreceipt\n", "receipt") != StepControl::jump_right ||
         step_control("right\nstale\n", "receipt") != StepControl::invalid) return 1;
     if (step_control("cross\nreceipt\n", "receipt") != StepControl::cross ||

@@ -1,3 +1,4 @@
+#include "runtime/module_read.hpp"
 #include "runtime/preflight.hpp"
 
 #include "ps5/content.hpp"
@@ -215,6 +216,9 @@ void mapping(Json& j, const loader::Mapping& image, const loader::Plan& plan) {
         j << R"({"name":)"; j.quote(symbol.first);
         j << R"(,"address":)" << symbol.second << "}";
     });
+    // Compact entries contribute to type 8 totals but have no binding indices.
+    if (m.compact_relative)
+        j << R"(,"compact_relative_count":)" << m.relative.size();
     j << R"(,"relocation_counts":{)";
     bool first = true;
     for (auto [type, count] : m.relocation_counts) {
@@ -393,15 +397,9 @@ void bindings(Json& j, const loader::Plan& plan, BindingFormat format) {
 
 loader::Plan plan_tree(const content::Tree& tree, const std::string& entry,
                        const loader::LinkOptions& options = {}) {
-    uint64_t remaining = 256u << 20;
+    uint64_t remaining = module_read_budget;
     return loader::plan_typed(entry, [&](string_view path) -> std::optional<content::Bytes> {
-        auto item = tree.stat(path);
-        if (!item) return std::nullopt;
-        if (item->directory) throw std::runtime_error("not_regular_file");
-        if (item->size > (64u << 20) || item->size > remaining)
-            throw std::runtime_error("module_read_limit");
-        remaining -= item->size;
-        return tree.read(path, 0, item->size);
+        return read_planned_module(tree, path, remaining);
     }, options);
 }
 

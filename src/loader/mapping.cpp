@@ -1,4 +1,5 @@
 #include "loader/internal.hpp"
+#include "loader/initializers.hpp"
 
 #include <algorithm>
 #include <set>
@@ -37,6 +38,9 @@ void exports(Mapping& image) {
 }
 
 void validate(const Mapping& image, const Plan& plan) {
+    // Every relative target has already passed the full writable span
+    // check. Bounding each biased segment also bounds all compact writes.
+    if (image.bias >= limit) throw std::runtime_error("address_limit");
     if (image.module.unsupported_preinit) throw std::runtime_error("unsupported_preinit_array");
     for (const auto& s : image.module.segments) {
         if (s.align && image.bias % s.align) throw std::runtime_error("misaligned_bias");
@@ -127,6 +131,45 @@ void initialize(Plan& plan) {
 }
 }
 
+std::vector<ModuleStartup> initializer_plan(const Plan& plan, std::optional<uint64_t> entry_call) {
+    if (plan.modules.empty() || plan.initialization.size() != plan.modules.size())
+        throw std::runtime_error("incomplete_initialization");
+    std::map<std::string_view, size_t> indices;
+    for (size_t i = 0; i < plan.modules.size(); ++i)
+        if (!indices.emplace(plan.modules[i].name, i).second)
+            throw std::runtime_error("ambiguous_initializer_module");
+
+    std::vector<ModuleStartup> steps;
+    std::set<std::string_view> ready;
+    for (const auto& name : plan.initialization) {
+        auto it = indices.find(name);
+        if (it == indices.end()) throw std::runtime_error("unknown_initializer_module");
+        const auto index = it->second;
+        const auto& m = plan.modules[index].module;
+        for (const auto& candidate : m.candidates)
+            if (candidate.reason.empty() && !ready.contains(candidate.path))
+                throw std::runtime_error("invalid_initialization_order");
+        if (!ready.insert(name).second) throw std::runtime_error("duplicate_initializer_module");
+        if (m.unsupported_preinit) throw std::runtime_error("unsupported_preinit_array");
+        if (entry_call) {
+            if (index || plan.modules.size() != 1 || m.elf_type != 0xfe10 || m.abi != 0x209 ||
+                m.init != entry_call || m.init_array || m.init_array_size || m.entry == *entry_call)
+                throw std::runtime_error("native_init_owner_unverified");
+            steps.push_back({index, InitializerOwner::entry});
+        } else {
+            if (m.module_kind != "elf" || (m.elf_type != 2 && m.elf_type != 3) || m.abi)
+                throw std::runtime_error("unsupported_startup_abi");
+            if (m.init_array.has_value() != bool(m.init_array_size) || m.init_array_size % 8 ||
+                m.init_array_size > 65536)
+                throw std::runtime_error("invalid_initializer_array");
+            steps.push_back({index, m.init || m.init_array ? InitializerOwner::loader
+                                                          : InitializerOwner::none});
+        }
+    }
+    if (steps.back().index != 0) throw std::runtime_error("invalid_initialization_order");
+    return steps;
+}
+
 bool valid_runtime_address(const Plan& plan, const Provider& provider) {
     if (provider.address >= limit) return false;
     if (provider.identity.kind != SymbolKind::function) return true;
@@ -193,6 +236,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
     // Read each dependency once in breadth-first DT_NEEDED order.
     std::map<std::string, std::vector<Candidate>> seen;
     size_t edges = 0, records = 0;
+    size_t compact = main.module.compact_relative ? main.module.relative.size() : 0;
     for (size_t i = 0; i < result.modules.size(); ++i) {
         auto& m = result.modules[i].module;
         records += m.symbols.size() + m.relocations.size();
@@ -208,7 +252,21 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
                 result.blockers.push_back(result.modules[i].name + ":dependency_limit");
                 return result;
             }
-            if (!seen.contains(dep)) seen.emplace(dep, discover(result, dep, read));
+            if (!seen.contains(dep)) {
+                const auto before = result.modules.size();
+                seen.emplace(dep, discover(result, dep, read));
+                // Charge at discovery, before a wide graph can accumulate
+                // large children waiting for breadth-first processing.
+                if (result.modules.size() != before) {
+                    const auto& child = result.modules.back();
+                    if (child.module.compact_relative) compact += child.module.relative.size();
+                    if (compact > relocation_scan_limit) {
+                        result.blockers.push_back(child.name + ":relocation_scan_limit");
+                        result.modules.pop_back();
+                        return result;
+                    }
+                }
+            }
             const auto& found = seen.at(dep);
             for (const auto& candidate : found) records += candidate.dependencies.size();
             if (records > 262144) {

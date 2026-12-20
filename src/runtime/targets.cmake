@@ -201,6 +201,12 @@ if(BUILD_TESTING)
         add_test(NAME runtime.dynamic_register_range COMMAND dynamic_register_range_test)
         set_tests_properties(runtime.dynamic_register_range PROPERTIES TIMEOUT 10)
 
+        add_executable(guest_worker_test tests/runtime/guest_worker.cpp)
+        target_link_libraries(guest_worker_test PRIVATE ps5_runtime)
+        ps5_sign_cpu(guest_worker_test)
+        add_test(NAME runtime.guest_worker COMMAND guest_worker_test)
+        set_tests_properties(runtime.guest_worker PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
+
         add_executable(dynamic_memset_engine_test tests/runtime/dynamic_memset_engine.cpp)
         target_include_directories(dynamic_memset_engine_test PRIVATE src)
         target_link_libraries(dynamic_memset_engine_test PRIVATE ps5_runtime)

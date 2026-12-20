@@ -107,7 +107,10 @@ action starts both together. The next decision follows the hold.
 `PAD_RELEASE` reports the sample count. These inputs do not prove visible
 movement.
 
-Add `--compact-readbacks` to store changed images after the menu as
+The [automated integration runner](../../../tests/integration/animal_well/README.md)
+drives the pad, checks submission and input evidence, and can export a timestamped video.
+
+Add `--compact-readbacks` to store changed intro and post-menu images as
 zlib-compressed RGBA8 in `pixels.z`, with the uncompressed SHA-256 in
 `hash`. This omits full submission and tiled copies for these images.
 The menu and shader requests keep their normal capture formats.

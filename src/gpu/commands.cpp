@@ -308,8 +308,6 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     const auto packets = inspect(input);
     std::span<const Packet> body = packets;
     if (frame) {
-        // runtime/agc_queue.hpp and agc_flip.hpp. Limit the request to the
-        // primary port and two-buffer group used by the live startup profile.
         const bool reset_packet = !body.empty() && input.words[0] == 0xc0001200;
         if ((!reset_packet && policy != FramePolicy::generic) ||
             (reset_packet && body[0].payload[0] > 15))
@@ -321,7 +319,12 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             throw Error{reset_packet ? "unsupported_frame_flip" : "unsupported_frame_reset", flip_offset};
         const auto w = body[flip_index].payload;
         const auto argument = pointer(w.subspan(3));
-        if (w[0] != 1 || w[1] > 1 || w[2] != 1 || argument)
+        // Generic decoding records a positive port and nonnegative slot.
+        // Only the consumer has the current registration for this submission.
+        const bool valid_request = policy == FramePolicy::generic
+            ? w[0] && w[0] <= INT32_MAX && w[1] <= INT32_MAX
+            : w[0] == 1 && w[1] <= 1;
+        if (!valid_request || w[2] != 1 || argument)
             throw Error{"unsupported_frame_flip", flip_offset};
         if (body.size() == prefix_count) throw Error{"missing_frame_body", input.words.size()};
         frame->reset_state = reset_packet ? body[0].payload[0] : no_frame_reset_packet;

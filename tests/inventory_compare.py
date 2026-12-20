@@ -1,0 +1,306 @@
+"""Static checks only. Generate native imports without invoking a guest."""
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+tests = Path(__file__).resolve().parent
+sys.path.insert(0, str(tests / "loader"))
+from plan import assemble, library
+
+sys.path.insert(0, str(tests.parent / "tools"))
+from inventory_compare import summarize
+
+probe, llvm = sys.argv[1:]
+tool = tests.parent / "tools" / "inventory_compare.py"
+
+
+def compare(source, code=0):
+    run = subprocess.run([sys.executable, "-B", tool, "--probe", probe, source],
+                         stdout=subprocess.PIPE, timeout=15)
+    assert run.returncode == code, run
+    doc = json.loads(run.stdout)
+    assert doc["executed"] is False
+    assert all(doc[key] == "unknown" for key in ("gpu_completion", "presentation", "interaction"))
+    return doc
+
+
+with tempfile.TemporaryDirectory() as scratch:
+    root = Path(scratch)
+    source = root / "app"
+    (source / "sce_sys").mkdir(parents=True)
+    failed = compare(source, 1)
+    for name in ("bare", "launch"):
+        assert failed[name]["status"] == "fail" and failed[name]["counts"] is None
+    (source / "sce_sys/param.json").write_text("{}")
+    entry = source / "eboot.bin"
+    entry.write_bytes(b"invalid")
+    blocked = compare(source)
+    for name in ("bare", "launch"):
+        assert blocked[name]["status"] == "blocked" and blocked[name]["counts"] is None
+
+    # The live profile currently requires an exact dependency set.
+    names = ["libSceNgs2", "libSceAgcDriver", "libSceAgc", "libSceUserService",
+             "libSceNpUniversalDataSystem", "libSceAudioOut", "libSceSysmodule",
+             "libSceSystemService", "libSceVideoOut", "libSceNpGameIntent", "libScePad",
+             "libSceCommonDialog", "libSceRtc", "libSceSaveData.native",
+             "libSceSaveDataDialog.native", "libkernel", "libc"]
+    deps = []
+    for i, name in enumerate(names):
+        module = {"libSceSaveData.native": "libSceSaveData_native",
+                  "libSceSaveDataDialog.native": "libSceSaveDataDialog"}.get(name, name)
+        deps.extend([name + ".prx", module, name if name == "libSceSaveDataDialog.native" else f"spare{i}"])
+    for dep in deps:
+        library(root, llvm, dep, ".text\nret")
+
+    def generate(count):
+        assemble(root, llvm, "app/eboot.bin", """
+            .text
+            .global _start
+            _start:
+                call FirstImportXXXX@PLT
+                call ExitHandlerXXXX@PLT
+                ret
+        """, "-pie", "-Ttext=0x2000", "-z", "lazy", "--unresolved-symbols=ignore-all",
+                 "--no-as-needed", *deps[:3 * count])
+        data = bytearray(entry.read_bytes())
+        struct.pack_into("<H", data, 7, 0x209)
+        struct.pack_into("<H", data, 16, 0xfe10)
+        # Repurpose two DT_NEEDED entries per dependency as module/library tags.
+        phoff, = struct.unpack_from("<Q", data, 32)
+        size, num = struct.unpack_from("<HH", data, 54)
+        dynamic, = (struct.unpack_from("<Q", data, h + 8)[0]
+                    for h in range(phoff, phoff + size * num, size)
+                    if struct.unpack_from("<I", data, h)[0] == 2)
+        for i in range(count):
+            base = dynamic + i * 48
+            module, = struct.unpack_from("<Q", data, base + 24)
+            lib, = struct.unpack_from("<Q", data, base + 40)
+            if names[i] != "libSceSaveDataDialog.native":
+                lib = module
+            struct.pack_into("<QQQQ", data, base + 16,
+                             0x61000045, i << 48 | 0x101 << 32 | module,
+                             0x61000049, i << 48 | 1 << 32 | lib)
+        data = data.replace(b"FirstImportXXXX", b"rEh728kXk3w#A#A")
+        data = data.replace(b"ExitHandlerXXXX", b"XXXXXXXXXXX#A#A")
+        entry.write_bytes(data)
+        return data
+
+    def diagnostic(image):
+        entry.write_bytes(image)
+        report = json.loads(subprocess.check_output([probe, "--compare", source]))
+        assert report["entry_relocations"] == {"rela": {}, "plt": {"7": 2}}
+        return report["native_imports"]
+
+    pair = generate(2)
+    phoff, = struct.unpack_from("<Q", pair, 32)
+    size, num = struct.unpack_from("<HH", pair, 54)
+    headers = [struct.unpack_from("<IIQQQQQQ", pair, h) for h in range(phoff, phoff + size * num, size)]
+    (dyn, dyn_size), = ((h[2], h[5]) for h in headers if h[0] == 2)
+    tags = dict(struct.iter_unpack("<QQ", pair[dyn:dyn + dyn_size]))
+
+    def address_offset(addr):
+        offset, = (h[2] + addr - h[3] for h in headers if h[0] == 1 and h[3] <= addr < h[3] + h[5])
+        return offset
+
+    def patch(image, offset, fmt, *values):
+        copy = bytearray(image)
+        struct.pack_into("<" + fmt, copy, offset, *values)
+        return copy
+
+    unavailable = {"reason": "native_imports_unavailable"}
+    assert diagnostic(patch(pair, dyn + 78, "H", 0)) == unavailable  # duplicate module
+    assert diagnostic(patch(pair, dyn + 94, "H", 0)) == unavailable  # duplicate library
+    assert diagnostic(patch(pair, dyn + 16, "Q", 0x60000001)) == unavailable  # missing module
+    assert diagnostic(patch(pair, dyn + 46, "H", 64)) == unavailable
+    assert diagnostic(pair.replace(b"#A#A", b"#C#A")) == unavailable
+    assert diagnostic(pair.replace(b"#A#A", b"#A#C")) == unavailable
+    assert diagnostic(pair.replace(b"#A#A", b"#A!A")) == unavailable
+
+    # One module, two independent library tags. The matching library is last.
+    multi = patch(pair, dyn + 48, "Q", 0x60000001)
+    struct.pack_into("<Q", multi, dyn + 64, 0x60000002)
+    multi[dyn + 32:dyn + 48], multi[dyn + 80:dyn + 96] = multi[dyn + 80:dyn + 96], multi[dyn + 32:dyn + 48]
+    expected = dict(referenced=2, dependencies=1, libraries=2, exact=1, missing=1, incompatible=0,
+                    eager=0, eager_unmatched=0)
+    # DT_BIND_NOW makes even PLT-only references eager.
+    assert diagnostic(patch(multi, dyn + 48, "Q", 24)) == dict(expected, eager=2, eager_unmatched=1)
+    for mod, lib, suffix in [(26, 52, b"#0#a"), (62, 63, b"#-#+")]:
+        scoped = patch(multi, dyn + 30, "H", mod)
+        struct.pack_into("<H", scoped, dyn + 94, lib)
+        scoped = scoped.replace(b"rEh728kXk3w#A#A", b"rEh728kXk3w" + suffix)
+        scoped = scoped.replace(b"XXXXXXXXXXX#A#A", b"XXXXXXXXXXX#B#" + suffix[-1:])
+        assert diagnostic(scoped) == expected
+    incompatible = dict(expected, exact=0, incompatible=1)
+    assert diagnostic(patch(multi, 7, "H", 0x309)) == incompatible
+    assert diagnostic(patch(multi, dyn + 92, "H", 2)) == incompatible
+    assert diagnostic(multi.replace(b"#A#A", b"#B#A")) == incompatible
+
+    # Repeat the same symbol index in both slots. The unused symbol is ignored.
+    slot = address_offset(tags[23])
+    assert diagnostic(patch(multi, slot + 12, "I", 65536)) == unavailable
+    assert diagnostic(patch(multi, slot + 12, "I", 0)) == unavailable
+    symbols = address_offset(tags[6])
+    objects = patch(multi, symbols + 24 + 4, "B", 0x11)
+    assert diagnostic(patch(objects, symbols + 48 + 4, "B", 0x11)) == incompatible
+    repeated = multi.copy()
+    repeated[slot + 36:slot + 40] = repeated[slot + 12:slot + 16]
+    assert diagnostic(repeated)["referenced"] == 1
+
+    generate(1)
+    single = compare(source)
+    partial = single["launch"]
+    assert single["catalog"]["blockers"] == ["backend_unqualified"], single
+    assert single["catalog"]["counts"]["rejected"] == 0
+    assert partial["reason"] == "unknown_native_dependency" and partial["counts"]["rejected"] == 2
+    # Trailing padding crosses the per-read boundary without changing the ELF.
+    with entry.open("r+b") as stream:
+        stream.truncate((64 << 20) + 1)
+    assert compare(source)["launch"] == partial
+    with entry.open("r+b") as stream:
+        stream.truncate((256 << 20) + 1)
+    assert compare(source)["launch"]["reason"] == "eboot.bin:module_read_limit"
+    data = generate(len(names))
+    doc = compare(source)
+    assert doc["bare"]["counts"]["bound"] == 0 and doc["bare"]["counts"]["deferred"] == 2, doc
+    assert "missing_dependency" in doc["bare"]["reason"], doc
+    assert doc["launch"]["counts"]["bound"] == doc["launch"]["counts"]["deferred"] == 1, doc
+    assert doc["launch"]["blockers"] == ["backend_unqualified"], doc
+    assert doc["launch"]["status"] == "blocked"
+    assert doc["catalog"] == doc["launch"]
+    # A candidate larger than the remaining aggregate budget cannot be
+    # treated as absent when qualifying a stateless replacement.
+    candidate = source / "libSceNgs2.prx"
+    with candidate.open("xb") as stream:
+        stream.truncate(256 << 20)
+    exhausted = compare(source)
+    for key in ("launch", "catalog"):
+        assert exhausted[key]["reason"] == "module_read_limit", exhausted
+    candidate.unlink()
+    pinned = json.loads(subprocess.check_output([probe, source]))
+    assert pinned["track"] == "check" and len(pinned["deferred_calls"]) == 2
+    assert entry.read_bytes() == data
+
+    # Compact reports share diagnostics. Count slots, including repeated decisions.
+    pinned["diagnostics"] = [{"decision": "deferred"}]
+    assert "compact_relative_count" not in pinned["modules"][0]
+    assert summarize(pinned)["compact_relative_count"] == 0
+    for binding in pinned["bindings"]:
+        del binding["decision"]
+        binding["diagnostic"] = 0
+    assert summarize(pinned)["counts"]["deferred"] == 2
+    pinned["bindings"].pop()
+    assert summarize(pinned)["counts"] is None
+
+    assert doc["entry_relocations"] == {"rela": {}, "plt": {"7": 2}, "total": 2}
+
+    # A file-backed read-only table area and a separate writable BSS for slots.
+    ordinary, slots = 708204, 1636
+    base, writable = 0x400000, 0x4000000
+    start = 4096
+    jump = start + ordinary * 24
+    end = jump + slots * 24
+    image = bytearray(end)
+    struct.pack_into("<16sHHIQQQIHHHHHH", image, 0, b"\x7fELF\x02\x01\x01", 0xfe10, 62, 1,
+                     base + 512, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+    image[512] = 0xc3
+    struct.pack_into("<H", image, 7, 0x209)
+    # The catalog can bind this one native dependency without the full profile.
+    strings = b"\0rEh728kXk3w#A#A\0libSceNgs2.prx\0libSceNgs2\0"
+    image[640:640 + len(strings)] = strings
+    module = strings.index(b"libSceNgs2\0")
+    struct.pack_into("<IBBHQQ", image, 704 + 24, 1, 0x12, 0, 0, 0, 0)
+    struct.pack_into("<5I", image, 768, 1, 2, 1, 0, 0)
+    tags = [(7, base + start), (8, ordinary * 24), (9, 24),
+            (23, base + jump), (2, slots * 24), (20, 7),
+            (5, base + 640), (10, len(strings)), (6, base + 704), (11, 24), (4, base + 768),
+            (1, strings.index(b"libSceNgs2.prx")), (0x61000045, 0x101 << 32 | module),
+            (0x61000049, 1 << 32 | module), (0, 0)]
+    dynamic = 256
+    for i, pair in enumerate(tags):
+        struct.pack_into("<QQ", image, dynamic + 16 * i, *pair)
+    for i, (kind, flags, offset, addr, size, memory) in enumerate([
+            (1, 5, 0, base, end, end),
+            (1, 6, 0, writable, 0, (ordinary + slots) * 8),
+            (2, 4, dynamic, base + dynamic, len(tags) * 16, len(tags) * 16)]):
+        struct.pack_into("<IIQQQQQQ", image, 64 + i * 56, kind, flags, offset, addr, addr,
+                         size, memory, 8)
+    for i in range(ordinary + slots):
+        info = 8 if i < ordinary else (1 << 32) | 7
+        struct.pack_into("<QQq", image, start + i * 24, writable + 8 * i, info, 0)
+    entry.write_bytes(image)
+    large = compare(source)
+    assert large["entry_relocations"] == {"rela": {"8": ordinary}, "plt": {"7": slots},
+                                          "total": ordinary + slots}, large
+    for mode in ("bare", "launch", "catalog"):
+        summary = large[mode]
+        assert summary["status"] == "blocked" and "backend_unqualified" in summary["blockers"]
+        assert summary["compact_relative_count"] == ordinary, summary["reason"]
+        assert summary["counts"]["relative"] == 0 and sum(summary["counts"].values()) == slots
+    assert large["bare"]["counts"]["deferred"] == slots
+    assert large["catalog"]["blockers"] == ["backend_unqualified"]
+    assert large["catalog"]["counts"]["bound"] == slots
+    assert large["launch"]["counts"]["rejected"] == slots
+    raw = json.loads(subprocess.check_output([probe, "--compare", source]))["catalog"]
+    main = raw["modules"][0]
+    assert main["relocation_counts"] == {"8": ordinary, "7": slots}
+    assert main["compact_relative_count"] == ordinary
+    assert len(raw["bindings"]) == slots and raw["startup_writes"] == list(range(slots))
+    assert not raw["deferred_calls"]
+    main["compact_relative_count"] -= 1
+    assert summarize(raw)["counts"] is None
+    main["compact_relative_count"] += 1
+    raw["bindings"][0]["type"] = 8
+    assert summarize(raw)["counts"] is None
+
+    # One symbol referenced by both tables still counts once.
+    native = patch(image, start + 8, "Q", 1 << 32 | 6)
+    entry.write_bytes(native)
+    assert compare(source)["native_imports"] == dict(referenced=1, dependencies=1, libraries=1,
+                                                     exact=1, missing=0, incompatible=0,
+                                                     eager=1, eager_unmatched=0)
+    entry.write_bytes(native.replace(b"rEh728kXk3w", b"XXXXXXXXXXX"))
+    unresolved = compare(source)["native_imports"]
+    assert unresolved["eager"] == unresolved["eager_unmatched"] == 1
+    entry.write_bytes(image)
+
+    def corrupt(offset, value, reason, scan_fails=True):
+        with entry.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(struct.pack("<Q", value))
+        result = compare(source)
+        if scan_fails:
+            assert result["entry_relocations"] == {"reason": reason}, result
+        else:
+            assert result["entry_relocations"]["total"] == ordinary + slots
+        for mode in ("bare", "launch", "catalog"):
+            assert result[mode]["reason"] == "eboot.bin:" + reason, result[mode]["reason"]
+            assert result[mode]["counts"] is None and result[mode]["compact_relative_count"] is None
+        with entry.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(image[offset:offset + 8])
+
+    corrupt(jump - 24, base, "invalid_relative")
+    corrupt(jump - 24, writable, "overlapping_relocations", scan_fails=False)
+    corrupt(jump + 8, 8, "unsupported_plt_relative", scan_fails=False)
+    corrupt(dynamic + 24, ordinary * 24 - 1, "invalid_rela")
+    corrupt(dynamic + 56, base + jump + 1, "unbacked_address")
+    corrupt(dynamic + 56, base + jump - 24, "overlapping_relocation_tables")
+    corrupt(dynamic + 80, 7, "duplicate_relocation_tag")
+    with entry.open("r+b") as stream:
+        for i in range(257):
+            stream.seek(start + i * 24 + 8)
+            stream.write(struct.pack("<I", 1000 + i))
+    assert compare(source)["entry_relocations"] == {"reason": "relocation_type_limit"}
+    entry.write_bytes(image)
+    # Exceed the aggregate budget with two individually backed tables.
+    with entry.open("r+b") as stream:
+        limit_end = start + ((1 << 20) + 1) * 24
+        stream.truncate(limit_end)
+        stream.seek(64 + 32)
+        stream.write(struct.pack("<QQ", limit_end, limit_end))
+        stream.seek(dynamic + 72)
+        stream.write(struct.pack("<Q", limit_end - jump))
+    assert compare(source)["entry_relocations"] == {"reason": "relocation_scan_limit"}

@@ -187,7 +187,7 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     // Stored values use modulo 2^64 arithmetic, independently of write bounds.
     if (r.type == 8) {
         b.provider = image.name;
-        b.value = image.bias + uint64_t(r.addend);
+        b.value = Relative{r.vaddr, r.addend}.value(image.bias);
         b.decision = BindingDecision::relative;
         return {};
     }
@@ -244,20 +244,30 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
 void link(Plan& plan, const LinkOptions& options, const LegacyServices& services) {
     auto imports = collect_imports(plan);
     LinkOptions native;
-    const bool profile = !options.native_dependencies.empty();
+    const bool profile = options.select_requested_dependencies || !options.native_dependencies.empty();
+    std::vector<NativeDependency> selected;
+    const auto* dependencies = &options.native_dependencies;
     std::string error;
     if (profile) {
         if (!options.imports.empty() || !options.providers.empty())
             error = "mixed_native_providers";
-        else
-            error = qualify_native(plan, options.native_dependencies, native);
+        else {
+            if (options.select_requested_dependencies && plan.modules.size() == 1) {
+                const auto& names = plan.modules.front().module.dependencies;
+                const std::set<std::string_view> requested(names.begin(), names.end());
+                for (const auto& candidate : options.native_dependencies)
+                    if (requested.contains(candidate.dependency)) selected.push_back(candidate);
+                dependencies = &selected;
+            }
+            error = qualify_native(plan, *dependencies, native);
+        }
     }
     const auto& descriptors = profile ? native : options;
     if (error.empty() && !qualify(imports, descriptors)) error = "invalid_import_metadata";
     const bool valid = error.empty();
     if (!valid) plan.blockers.push_back(error);
     else {
-        for (const auto& dep : options.native_dependencies)
+        for (const auto& dep : *dependencies)
             plan.stateless_dependencies.insert(dep.dependency);
     }
     const auto providers = valid ? scope(plan, descriptors) : Scope{};
@@ -271,6 +281,15 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
         for (auto& c : image.module.candidates)
             if (!resolved.contains(c.dependency) && !plan.stateless_dependencies.contains(c.dependency))
                 plan.blockers.push_back(image.name + ":" + c.reason + ":" + c.path);
+        // Compact offsets are already sorted and disjoint. Compare in
+        // module coordinates so we need no second, biased copy of the table.
+        auto overlaps_relative = [&](uint64_t offset) {
+            const auto& m = image.module;
+            if (!m.compact_relative) return false;
+            auto next = std::ranges::lower_bound(m.relative, offset, {}, &Relative::vaddr);
+            return (next != m.relative.end() && next->vaddr - offset < 8) ||
+                   (next != m.relative.begin() && offset - std::prev(next)->vaddr < 8);
+        };
         std::set<uint64_t> writes;
         for (const auto& r : image.module.relocations) {
             Binding b;
@@ -280,7 +299,7 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
             b.reason = resolve(image, imports, valid ? &providers : nullptr, services, r, b);
             if (b.reason.empty() || b.deferred) {
                 auto next = writes.lower_bound(b.target);
-                if ((next != writes.end() && *next - b.target < 8) ||
+                if (overlaps_relative(r.vaddr) || (next != writes.end() && *next - b.target < 8) ||
                     (next != writes.begin() && b.target - *std::prev(next) < 8)) {
                     b.reason = "overlapping_relocations";
                     b.deferred = false;

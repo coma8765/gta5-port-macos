@@ -1,4 +1,5 @@
 #include "ps5/loader.hpp"
+#include "loader/relocation_inventory.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -454,6 +455,20 @@ static void check_native_profile(const fs::path& root) {
            "eboot.bin:incompatible_callable:1:PrintNumber#D#E");
     reject([](auto& d) { d.exports.pop_back(); }, "eboot.bin:unresolved_symbol:1:SharedValue#D#E");
 
+    auto catalog = options;
+    catalog.native_dependencies.push_back({"unused.prx", "Unused", "Unused", 0x0102, 7, 0,
+                                           NativeStartup::stateless, {}});
+    check(build(files, catalog).blockers.at(0) == "unknown_native_dependency");
+    catalog.select_requested_dependencies = true;
+    auto filtered = build(files, catalog);
+    check(filtered.blockers.empty() && filtered.stateless_dependencies == plan.stateless_dependencies);
+    check(filtered.bindings.size() == plan.bindings.size());
+    catalog.native_dependencies.pop_back();
+    catalog.native_dependencies.pop_back();
+    check(build(files, catalog).blockers.at(0) == "missing_native_dependency");
+    catalog.native_dependencies.push_back(catalog.native_dependencies.front());
+    check(build(files, catalog).blockers.at(0) == "ambiguous_dependency");
+
     auto mixed = options;
     mixed.providers.push_back(*plan.bindings.front().selected);
     check(build(files, mixed).blockers.at(0) == "mixed_native_providers");
@@ -591,9 +606,98 @@ static void check_typed_data(const fs::path& root) {
     }
 }
 
+static void check_compact(const fs::path& root) {
+    constexpr uint64_t count = 65537, start = 4096, slots = 0x4000000;
+    constexpr auto jump = start + count * 24;
+    Files files{{"eboot.bin", load(root / "compact")}};
+    auto& elf = files.at("eboot.bin");
+    auto put = [](Bytes& bytes, size_t offset, uint64_t value) {
+        check(offset + 8 <= bytes.size());
+        std::memcpy(bytes.data() + offset, &value, 8);
+    };
+    auto corrupt = [&](size_t offset, uint64_t value, std::string_view reason) {
+        uint64_t old;
+        std::memcpy(&old, elf.data() + offset, 8);
+        put(elf, offset, value);
+        blocked(files, reason);
+        put(elf, offset, old);
+    };
+    {
+        auto p = build(files);
+        check(p.blockers.empty() && p.bindings.size() == 1 && p.bindings.front().deferred);
+        const auto& image = p.modules.at(0);
+        const auto& m = image.module;
+        check(m.compact_relative && m.relocations.size() == 1 && m.relocations.front().plt);
+        check(m.relocation_counts.at(8) == count && m.relative.size() == count);
+        check(m.relocation_counts.at(7) == 1 && image.bias == 0x800000);
+        auto inventory = count_relocations(elf);
+        check(inventory.rela.at(8) == count && inventory.plt.at(7) == 1);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& r = m.relative[i];
+            check(r.vaddr == slots + 8 * (i + 1) && r.value(image.bias) == 0x800000 + i - count);
+        }
+    }
+    corrupt(start, slots + 8, "overlapping_relocations");
+    corrupt(start, slots + 9, "overlapping_relocations");
+    corrupt(start, UINT64_MAX, "invalid_relative");
+    corrupt(start, slots + 8 * (count + 3) - 7, "invalid_relative");
+    corrupt(start + 8, (1ull << 32) | 8, "invalid_relative");
+    corrupt(jump, slots + 1, "overlapping_relocations");
+    corrupt(jump, slots + count * 8 + 7, "overlapping_relocations");
+    corrupt(jump + 8, 8, "unsupported_plt_relative");
+    corrupt(256 + 24, count * 24 - 1, "invalid_rela");
+    corrupt(256 + 56, jump - 24, "overlapping_relocation_tables");
+    corrupt(256 + 80, 7, "duplicate_relocation_tag");
+    // The virtual range fits before adding the ET_DYN bias, but not after.
+    constexpr uint64_t high = (1ull << 47) - 0x100000;
+    put(elf, 64 + 56 + 16, high);
+    for (size_t i = 0; i <= count; ++i) put(elf, start + i * 24, high + i * 8);
+    blocked(files, "address_limit");
+    elf = load(root / "compact");
+
+    // Keep a symbol relocation in ordinary RELA ahead of the PLT record.
+    put(elf, start + 8, (1ull << 32) | 6);
+    put(elf, start + 16, 0);
+    LinkOptions options;
+    options.providers.push_back({{{}, 0, {}, SymbolKind::function, "work"},
+                                 ProviderSource::runtime, 0x70000000});
+    auto mixed = build(files, options);
+    check(mixed.blockers.empty() && mixed.bindings.size() == 2);
+    check(mixed.bindings[0].type == 6 && mixed.bindings[1].type == 7);
+    check(mixed.modules.at(0).module.relative.size() == count - 1);
+    for (size_t i = 0; i < count; ++i) put(elf, start + i * 24 + 8, (1ull << 32) | 6);
+    blocked(files, "invalid_rela");
+
+    elf = load(root / "compact");
+    put(elf, 256 + 24, (count - 1) * 24);
+    {
+        auto small = build(files);
+        check(small.blockers.empty() && !small.modules.at(0).module.compact_relative);
+        check(small.bindings.size() == count && small.bindings.front().decision == BindingDecision::relative);
+    }
+    elf = load(root / "compact-limit");
+    blocked(files, "relocation_scan_limit"); // One PLT record over the combined cap.
+    put(elf, 256 + 72, 0);
+    put(elf, start + 16, uint64_t(-0x800001));
+    {
+        auto full = build(files);
+        check(full.blockers.empty() && full.bindings.empty());
+        const auto& image = full.modules.at(0);
+        check(image.module.relative.size() == (1u << 20));
+        check(image.module.relative.back().value(image.bias) == UINT64_MAX);
+    }
+    elf = load(root / "compact-main");
+    files["child.so"] = load(root / "compact-child");
+    blocked(files, "child.so:relocation_scan_limit");
+    put(files.at("child.so"), 256 + 24, 524288 * 24);
+    auto pair = build(files);
+    check(pair.blockers.empty() && pair.modules.size() == 2 && pair.bindings.size() == 2);
+}
+
 int main(int argc, char** argv) {
     check(argc == 3);
     fs::path fixtures(argv[1]), extra(argv[2]);
+    check_compact(extra);
     check_protected(extra);
     check_defined(extra);
     check_got(extra);

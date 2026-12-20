@@ -1,3 +1,4 @@
+#include "loader/initializers.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
 #include "services/atexit.hpp"
@@ -94,7 +95,12 @@ NativePrefix verify_native_prefix(const loader::Plan& plan, std::span<const uint
     expect(33, {0x48, 0x8d, 0x3d});
     expect(40, {0xe8});
     expect(45, {0xe8});
-    require(relative(entry, m.entry + entry.size()) == *m.init, "native_init_owner_unverified");
+    const auto target = relative(entry, m.entry + entry.size());
+    require(target < m.entry || target >= m.entry + entry.size(), "native_init_owner_unverified");
+    const auto steps = loader::initializer_plan(plan, target);
+    require(steps.front().owner == loader::InitializerOwner::entry, "native_init_owner_unverified");
+    for (size_t end : {25, 33, 45})
+        require(relative(entry.first(end), m.entry + end) != target, "duplicate_initializer");
     return import_call(image, file, 20);
 }
 
@@ -136,6 +142,7 @@ MainCall verify_main_call(const loader::Plan& plan, std::span<const uint8_t> fil
     require(std::ranges::equal(setup.first(sizeof args), args), "native_main_unverified");
     const auto ret = m.entry + 63;
     const auto target = relative(setup, ret);
+    require(target != *m.init, "duplicate_initializer");
     code(m, file, target, 1);
     return {image.bias + target, image.bias + ret};
 }

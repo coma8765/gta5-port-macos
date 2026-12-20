@@ -214,7 +214,42 @@ def make_native(root, llvm):
     (root / "native-duplicate").write_bytes(data)
 
 
+def make_compact(root, name, count, dependency_tag=0):
+    # ET_DYN, RX table storage and a separate writable BSS. Reverse the
+    # ordinary records so sorting must keep each signed addend with its slot.
+    start, slots = 4096, 0x4000000
+    jump = start + count * 24
+    size = jump + 24
+    data = bytearray(size)
+    struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\x02\x01\x01", 3, 62, 1,
+                     512, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+    data[512] = 0xc3
+    strings = b"\0work\0child.so\0"
+    data[640:640 + len(strings)] = strings
+    struct.pack_into("<IBBHQQ", data, 704 + 24, 1, 0x12, 0, 0, 0, 0)
+    struct.pack_into("<5I", data, 768, 1, 2, 1, 0, 0)
+    tags = [(7, start), (8, count * 24), (9, 24), (23, jump), (2, 24), (20, 7),
+            (5, 640), (10, len(strings)), (6, 704), (11, 24), (4, 768),
+            (dependency_tag, 6), (0, 0)]
+    for i, tag in enumerate(tags):
+        struct.pack_into("<QQ", data, 256 + i * 16, *tag)
+    for i, (kind, flags, offset, addr, length, memory) in enumerate([
+            (1, 5, 0, 0, size, size),
+            (1, 6, 0, slots, 0, (count + 3) * 8),
+            (2, 4, 256, 256, len(tags) * 16, len(tags) * 16)]):
+        struct.pack_into("<IIQQQQQQ", data, 64 + i * 56, kind, flags, offset, addr, addr,
+                         length, memory, 8)
+    for i in range(count):
+        struct.pack_into("<QQq", data, start + i * 24, slots + 8 * (count - i), 8, -i - 1)
+    struct.pack_into("<QQq", data, jump, slots + (count + 1) * 8, (1 << 32) | 7, 0)
+    (root / name).write_bytes(data)
+
+
 def generate(root, llvm):
+    make_compact(root, "compact", 65537)
+    make_compact(root, "compact-main", 524288, 1)  # DT_NEEDED
+    make_compact(root, "compact-child", 524289, 14)  # DT_SONAME
+    make_compact(root, "compact-limit", 1 << 20)
     make_native(root, llvm)
     make_typed(root, llvm)
     calls = root / "calls"

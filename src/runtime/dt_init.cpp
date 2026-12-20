@@ -410,6 +410,105 @@ bool drain_dynamic_services(Event& event, bool& pending_boundary, auto&& dispatc
 }
 }
 
+void Session::launch_worker(const Event& event, uint64_t entry, uint64_t tls, uint64_t sentinel) {
+    const auto& args = event.exit.state;
+    if (event.exit.reason != cpu::Reason::service || runnable.size() != 1 || runnable.front() != event.thread ||
+        waiting_parent || joining || !entry || !sentinel || !tls || tls % 4096 ||
+        tls > UINT64_MAX - worker_stack_top || tls == args.fs)
+        throw std::runtime_error("invalid_worker_launch");
+    if (parked_count == parked.size()) throw std::runtime_error("worker_capacity");
+    const auto ret = stack_word(engine, args.rsp);
+    const auto top = tls + worker_stack_top;
+    // A distinct self pointer, unmapped guard and 256 KiB stack per worker.
+    engine.map(tls, 4096, 6);
+    engine.map(tls + worker_stack_offset, worker_stack_top - worker_stack_offset, 6);
+    auto put = [&](uint64_t address, uint64_t value) {
+        if (engine.memory().write(address, std::bit_cast<std::array<uint8_t, 8>>(value)) != cpu::CopyResult::ok)
+            throw std::runtime_error("worker_stack_unwritable");
+    };
+    put(tls, tls);
+    put(top - 8, sentinel);
+    const auto child = engine.create({entry, top - 8, tls, 0, args.rdi});
+    thread_pad.begin_launch(engine.memory(), args.rdi, args.rsi, tls, entry);
+    parked[parked_count] = Worker{child, {.fs = tls}, sentinel};
+    waiting_parent = WaitingParent{event.thread, args, ret};
+    runnable.front() = child;
+}
+
+void Session::signal_worker(const Event& event) {
+    const auto& args = event.exit.state;
+    if (!waiting_parent || event.exit.reason != cpu::Reason::service ||
+        event.thread != parked[parked_count].thread || args.fs != parked[parked_count].state.fs)
+        throw std::runtime_error("invalid_worker_release");
+    thread_pad.child_release(engine.memory(), args.rdi, args.fs);
+}
+
+Event Session::resume_launch(const Event& event, uint64_t pad, uint64_t payload) {
+    if (!waiting_parent || event.exit.reason != cpu::Reason::stopped ||
+        event.thread != parked[parked_count].thread || event.exit.state.fs != parked[parked_count].state.fs)
+        throw std::runtime_error("invalid_worker_release");
+    const auto parent = *waiting_parent;
+    if (stack_word(engine, parent.state.rsp) != parent.return_pc)
+        throw std::runtime_error("invalid_worker_parent");
+    thread_pad.finish_launch(engine.memory(), pad);
+    auto& worker = parked[parked_count++];
+    worker.state = event.exit.state;
+    worker.payload = payload;
+    waiting_parent.reset();
+    runnable.front() = parent.thread;
+    last_state = parent.state;
+    auto result = dispatch({}, parent.return_pc);
+    const auto& after = result.exit.state;
+    if (result.exit.reason == cpu::Reason::stopped &&
+        (result.thread != parent.thread || after.rip != parent.return_pc ||
+         after.rsp != parent.state.rsp + 8 || after.fs != parent.state.fs || after.rax != parent.state.rax))
+        throw std::runtime_error("invalid_worker_return");
+    return result;
+}
+
+void Session::join_worker(const Event& event) {
+    const auto& args = event.exit.state;
+    if (event.exit.reason != cpu::Reason::service || runnable.size() != 1 || runnable.front() != event.thread ||
+        waiting_parent || joining || !args.rdi || args.rsi || args.rdi == args.fs)
+        throw std::runtime_error("invalid_join");
+    for (size_t i = 0; i < parked_count; ++i) {
+        if (parked[i].state.fs != args.rdi) continue;
+        services::current_thread_id(engine.memory(), args.rdi);
+        joining = WaitingParent{event.thread, args, stack_word(engine, args.rsp)};
+        joined_worker = &parked[i];
+        runnable.front() = joined_worker->thread;
+        last_state = joined_worker->state;
+        return;
+    }
+    throw std::runtime_error("unknown_join_worker");
+}
+
+Event Session::resume_join(const Event& event) {
+    const auto& state = event.exit.state;
+    if (!joining || event.exit.reason != cpu::Reason::stopped || event.thread != joined_worker->thread ||
+        state.fs != joined_worker->state.fs || state.rip != joined_worker->sentinel ||
+        state.rsp != state.fs + worker_stack_top)
+        throw std::runtime_error("invalid_join_return");
+    const auto parent = *joining;
+    if (stack_word(engine, parent.state.rsp) != parent.return_pc)
+        throw std::runtime_error("invalid_join_parent");
+    joined_worker->state.fs = 0;
+    joining.reset();
+    joined_worker = nullptr;
+    runnable.front() = parent.thread;
+    last_state = parent.state;
+    engine.set_rax(parent.thread, 0);
+    last_state.rax = 0;
+    auto result = dispatch({}, parent.return_pc);
+    if (result.exit.reason != cpu::Reason::stopped) return result;
+    const auto& after = result.exit.state;
+    if (result.thread != parent.thread || after.rip != parent.return_pc ||
+        after.rsp != parent.state.rsp + 8 || after.fs != parent.state.fs || after.rax)
+        throw std::runtime_error("invalid_join_parent_return");
+    ++joined_workers;
+    return result;
+}
+
 Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            const PreparedStartup& startup, std::stop_token cancel) try {
     const auto& init = *startup.dt_init;
@@ -495,21 +594,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         !valid_arguments(engine, startup, regs))
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
-    struct WaitingParent {
-        unsigned thread;
-        cpu::Registers state;
-        uint64_t return_pc;
-    };
-    std::optional<WaitingParent> waiting_parent;
-    struct Worker {
-        unsigned thread;
-        cpu::Registers state;
-        uint64_t payload{};
-    };
-    std::array<Worker, 16> parked{};
-    size_t parked_count{};
-    std::optional<WaitingParent> joining;
-    Worker* joined_worker{};
     std::set<uint64_t> worker_allocations;
     auto platform_budget = [&](uint64_t ret) {
         if (!cancel.stop_requested() && elapsed != max_ticks &&
@@ -1286,28 +1370,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     // The child must actually return through its entry sentinel.
                     // No parent RET on service boundaries, faults or cancellation.
                     if (stream.active() || sample != main.sample_upload.begin() || event.thread != joined_worker->thread ||
-                        (main.worker_delete && joined_worker->payload) || event.exit.state.rsp != active_fs + 0x42000)
+                        (main.worker_delete && joined_worker->payload) || event.exit.state.rsp != active_fs + worker_stack_top)
                         throw std::runtime_error("invalid_join_return");
-                    const auto parent = *joining;
-                    if (stack_word(engine, parent.state.rsp) != parent.return_pc)
-                        throw std::runtime_error("invalid_join_parent");
                     if (decoder) engine.set_service_stop(event.thread, 0);
-                    joined_worker->state.fs = 0;
-                    joining.reset();
-                    joined_worker = nullptr;
                     worker_allocations.clear();
-                    runnable.front() = parent.thread;
                     active_fs = caller.fs;
-                    last_state = parent.state;
-                    engine.set_rax(parent.thread, 0);
-                    last_state.rax = 0;
-                    event = dispatch({}, parent.return_pc);
+                    event = resume_join(event);
                     if (event.exit.reason != cpu::Reason::stopped) return event;
-                    const auto& after = event.exit.state;
-                    if (event.thread != parent.thread || after.rip != parent.return_pc ||
-                        after.rsp != parent.state.rsp + 8 || after.fs != active_fs || after.rax)
-                        throw std::runtime_error("invalid_join_parent_return");
-                    slices.joined(++joined_workers, elapsed, cancel, max_ticks, deadline);
+                    slices.joined(joined_workers, elapsed, cancel, max_ticks, deadline);
                     ++main_services;
                     ++platform_calls;
                     if (slices.dispatches && joined_workers == parked.size())
@@ -1984,7 +2054,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         parent_lock - sample->rsp > 0x40000 - depth ||
                         sample->service == Service::sampler_block || sample->service == Service::sampler_play)
                         return event;
-                    const auto worker_lock = active_fs + 0x42000 - depth;
+                    const auto worker_lock = active_fs + worker_stack_top - depth;
                     next->rsp = worker_lock - (parent_lock - sample->rsp);
                     if (sample->service != Service::mutex_lock && sample->service != Service::mutex_unlock)
                         next->output = next->rsp + (sample->output - sample->rsp);
@@ -2007,12 +2077,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (joining) {
                 const auto& ranges = *main.continuation;
                 LibcContinuation worker{ranges.image_begin, ranges.image_end,
-                                        active_fs + 0x2000, active_fs + 0x42000 - 8, ranges.temporary_begin};
+                                        active_fs + worker_stack_offset, active_fs + worker_stack_top - 8, ranges.temporary_begin};
                 next = next_libc_call(worker, heap, binding, event.exit, ret, main.update_calls);
                 const auto& r = event.exit.state;
                 if (main.worker_delete && ret == main.worker_delete->return_pc) {
                     next = *main.worker_delete;
-                    next->rsp = active_fs + 0x42000 - next->rsp;
+                    next->rsp = active_fs + worker_stack_top - next->rsp;
                     next->output = joined_worker->payload;
                     if (stream.active() || !next->output || r.rdi != next->output || r.rsp != next->rsp ||
                         r.rbp != r.rsp + 40 || stack_word(engine, r.rbp - 24) != r.rdi ||
@@ -3340,7 +3410,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::thread_pad_destroy_binding, [&](const auto& args) {
                 if (args.rdi != call.output || active_fs != caller.fs || waiting_parent)
                     throw std::runtime_error("invalid_worker_destroy");
-                thread_pad.destroy(engine.memory(), args.rdi);
+                destroy_pad(args.rdi);
                 return args.rax;
             })) return event;
             break;
@@ -3348,39 +3418,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::thread_pad_release_binding, [&](const auto& args) {
                 if (args.rdi != call.output || !waiting_parent || active_fs == caller.fs)
                     throw std::runtime_error("invalid_worker_release");
-                thread_pad.child_release(engine.memory(), args.rdi, active_fs);
+                signal_worker(event);
                 return args.rax;
             })) return event;
             // The worker owns its callable and has returned from _Release.
             // Resume only the waiting parent for the remainder of _Launch.
-            auto& worker = parked[parked_count];
-            worker = Worker{event.thread, event.exit.state};
+            uint64_t payload{};
             if (main.worker_delete) {
                 const auto& release = *main.worker_delete;
-                const auto payload = stack_word(engine, active_fs + 0x42000 - 72);
+                payload = stack_word(engine, active_fs + worker_stack_top - 72);
                 if (release.length != 16 || payload != release.output + parked_count * 16 ||
                     last_allocation != payload || !heap.owns(payload, 16) ||
                     uint32_t(stack_word(engine, payload)) != parked_count ||
                     stack_word(engine, payload + 8) != release.source)
                     throw std::runtime_error("invalid_worker_payload");
-                worker.payload = payload;
             }
-            ++parked_count;
-            const auto parent = *waiting_parent;
-            thread_pad.finish_launch(engine.memory(), call.output);
-            waiting_parent.reset();
-            runnable.front() = parent.thread;
             active_fs = caller.fs;
-            last_state = parent.state;
-            if (stack_word(engine, parent.state.rsp) != parent.return_pc)
-                throw std::runtime_error("invalid_worker_parent");
-            event = dispatch({}, parent.return_pc);
+            event = resume_launch(event, call.output, payload);
             if (event.exit.reason != cpu::Reason::stopped) return event;
-            const auto& after = event.exit.state;
-            if (event.thread != parent.thread || after.rip != parent.return_pc ||
-                after.rsp != parent.state.rsp + 8 || after.fs != active_fs ||
-                after.rax != parent.state.rax)
-                throw std::runtime_error("invalid_worker_return");
             ++main_services;
             break;
         }
@@ -3390,22 +3445,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     args.rsi != call.source || call.length < init.text_begin ||
                     call.length >= init.text_end || active_fs != caller.fs)
                     throw std::runtime_error("invalid_worker_launch");
-                if (parked_count == parked.size()) throw std::runtime_error("worker_capacity");
-                const uint64_t tls = 0x68000000 + parked_count * 0x50000, top = tls + 0x42000;
-                // A distinct TCB, an unmapped guard and a 256 KiB stack.
-                // All mappings and context snapshots die with the engine.
-                engine.map(tls, 4096, 6);
-                engine.map(top - 0x40000, 0x40000, 6);
-                auto put = [&](uint64_t address, uint64_t value) {
-                    if (engine.memory().write(address, std::bit_cast<std::array<uint8_t, 8>>(value))
-                        != cpu::CopyResult::ok) throw std::runtime_error("worker_stack_unwritable");
-                };
-                put(tls, tls);
-                put(top - 8, main.return_pc);
-                const auto child = engine.create({call.length, top - 8, tls, 0, args.rdi});
-                thread_pad.begin_launch(engine.memory(), args.rdi, args.rsi, tls, call.length);
-                waiting_parent = WaitingParent{event.thread, args, call.return_pc};
-                runnable.front() = child;
+                // Compatibility profile supplies its reserved TCB and stack region.
+                const uint64_t tls = 0x68000000 + parked_count * 0x50000;
+                launch_worker(event, call.length, tls, main.return_pc);
                 active_fs = tls;
                 return args.rax;
             })) return event;
@@ -3413,7 +3455,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::thread_pad_construct:
             if (!run(services::thread_pad_construct_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
-                thread_pad.construct(engine.memory(), args.rdi);
+                construct_pad(args.rdi);
                 return args.rax;
             })) return event;
             break;
@@ -3842,18 +3884,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (runnable.size() != 1 || waiting_parent || joining || active_fs != caller.fs ||
                     !args.rdi || args.rsi || args.rdi == active_fs)
                     throw std::runtime_error("invalid_join");
-                for (size_t i = 0; i < parked_count; ++i) {
-                    if (parked[i].state.fs != args.rdi) continue;
-                    services::current_thread_id(engine.memory(), args.rdi);
-                    joined_worker = &parked[i];
-                    joining = WaitingParent{event.thread, args, call.return_pc};
-                    runnable.front() = joined_worker->thread;
-                    active_fs = args.rdi;
-                    if (main.decoder) engine.set_service_stop(joined_worker->thread, first_decoder_entry(*main.decoder));
-                    last_state = joined_worker->state;
-                    return args.rax;
-                }
-                throw std::runtime_error("unknown_join_worker");
+                join_worker(event);
+                active_fs = args.rdi;
+                if (main.decoder) engine.set_service_stop(joined_worker->thread, first_decoder_entry(*main.decoder));
+                return args.rax;
             })) return event;
             continue;
         case Service::sort_u32:

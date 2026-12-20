@@ -153,6 +153,33 @@ static void consecutive_attachment_draws() {
         if (draw < 3) result[0] = rgba_tiles(draw == 1 ? b : a, 320, 180);
         return result;
     };
+    // Resolve the same capture against a fresh registration each time.
+    auto alternate = frame.capture;
+    auto& packets = alternate.commands.words;
+    packets[3] = 17;
+    packets[4] = 2;
+    packets.insert(packets.end(), {0xc0021018, 17, 0, 0});
+    const ReplayRegistration third{17, 2, b, 320, 180, 1280};
+    const OrderedFrameReplay accepted(alternate, third, samples);
+    check(accepted.complete && accepted.flip_target.address == b &&
+          accepted.flip_writer == accepted.draws.back().versions.after);
+    auto reject_registration = [&](ReplayRegistration current, std::string_view reason) {
+        try { OrderedFrameReplay invalid(alternate, current, samples); }
+        catch (const Error& e) { if (e.reason != reason || e.offset != 2) throw; return; }
+        throw std::runtime_error("accepted wrong flip registration");
+    };
+    auto wrong = third;
+    wrong.slot = 1;
+    reject_registration(wrong, "ordered_flip_registration_mismatch");
+    wrong = third;
+    wrong.handle = 1;
+    reject_registration(wrong, "ordered_flip_registration_mismatch");
+    wrong = third;
+    wrong.address += 0x100000;
+    reject_registration(wrong, "ordered_flip_target_not_rendered");
+    packets[packets.size() - 3] = 1;
+    reject_registration(third, "ordered_flip_registration_mismatch");
+
     const OrderedFrameReplay ordered(duplicate, registration, samples);
     check(ordered.draws.size() == 4 && ordered.draws[2].target == ordered.draws[3].target &&
           ordered.draws[3].versions.before == ordered.draws[2].versions.after &&
