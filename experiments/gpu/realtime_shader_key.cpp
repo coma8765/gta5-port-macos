@@ -6,12 +6,14 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <array>
 #include <bit>
+#include <map>
 
 namespace ps5::gpu {
 namespace {
 void append(std::vector<uint8_t>& bytes, uint64_t value) {
-    for (unsigned shift = 0; shift != 64; shift += 8)
-        bytes.push_back(static_cast<uint8_t>(value >> shift));
+    static_assert(std::endian::native == std::endian::little);
+    const auto* first = reinterpret_cast<const uint8_t*>(&value);
+    bytes.insert(bytes.end(), first, first + sizeof(value));
 }
 
 void append(std::vector<uint8_t>& bytes, std::span<const uint8_t> value) {
@@ -20,25 +22,23 @@ void append(std::vector<uint8_t>& bytes, std::span<const uint8_t> value) {
 }
 
 void append_program(std::vector<uint8_t>& bytes, const SubmissionCapture& capture,
-                    const CommandEvent& draw, bool vertex) {
-    const auto low = vertex ? 0x2cc8u : 0x2c08u;
-    const fragment_resource::Binding program{draw.require(low), draw.require(low + 1), draw.offset};
+                    fragment_resource::Binding program, bool vertex) {
     const auto stage = vertex ? fragment_resource::Stage::primitive : fragment_resource::Stage::pixel;
     const Resource* header = nullptr;
     fragment_resource::Allocation allocation{};
     for (const auto& resource : capture.resources) {
         const auto candidate = fragment_resource::match(resource, program, stage);
         if (!candidate) continue;
-        if (header) throw Error{"ambiguous_realtime_shader_header", draw.offset};
+        if (header) throw Error{"ambiguous_realtime_shader_header", program.offset};
         header = &resource;
         allocation = *candidate;
     }
-    if (!header) throw Error{"missing_realtime_shader_header", draw.offset};
+    if (!header) throw Error{"missing_realtime_shader_header", program.offset};
     const auto code = std::ranges::find(capture.resources, allocation.address, &Resource::address);
     const auto entry = program.entry();
     if (code == capture.resources.end() || code->bytes.size() != allocation.size ||
         entry < allocation.address || allocation.size < 8 || entry - allocation.address > allocation.size - 8)
-        throw Error{"invalid_realtime_shader_code", draw.offset, allocation.address, allocation.size, "resource"};
+        throw Error{"invalid_realtime_shader_code", program.offset, allocation.address, allocation.size, "resource"};
     append(bytes, program.entry());
     append(bytes, header->address);
     append(bytes, header->bytes);
@@ -56,19 +56,41 @@ size_t append_users(std::vector<uint8_t>& bytes, const CommandEvent& draw, Word 
 }
 }
 
-std::string realtime_shader_key(const SubmissionCapture& capture, const CommandEvent& draw,
-                                std::span<const Snapshot> snapshots) {
-    static_assert(std::endian::native == std::endian::little);
+struct RealtimeShaderKeys::State {
+    const SubmissionCapture& capture;
+    std::span<const Snapshot> snapshots;
+    std::map<std::array<Word, 4>, CC_SHA256_CTX> prefixes;
+    std::vector<uint8_t> bytes;
+};
+
+RealtimeShaderKeys::RealtimeShaderKeys(const SubmissionCapture& capture, std::span<const Snapshot> snapshots)
+    : state(new State{capture, snapshots, {}, {}}) {
+    state->bytes.reserve(8192);
+}
+
+RealtimeShaderKeys::~RealtimeShaderKeys() = default;
+
+std::string RealtimeShaderKeys::key(const CommandEvent& draw) {
+    auto& [capture, snapshots, prefixes, bytes] = *state;
     const auto& commands = capture.commands.words;
     if (!draw.is_reduced_draw() || draw.offset > commands.size() || commands.size() - draw.offset < 3 ||
         commands[draw.offset] != 0xc0012d00 || commands[draw.offset + 1] != draw.count ||
         commands[draw.offset + 2] != 2)
         throw Error{"unsupported_draw", draw.offset};
-    std::vector<uint8_t> bytes;
-    bytes.reserve(8192);
-    append(bytes, 2);
-    append_program(bytes, capture, draw, true);
-    append_program(bytes, capture, draw, false);
+    const std::array programs{draw.require(0x2cc8), draw.require(0x2cc9), draw.require(0x2c08), draw.require(0x2c09)};
+    auto prefix = prefixes.find(programs);
+    if (prefix == prefixes.end()) {
+        bytes.clear();
+        append(bytes, 2);
+        append_program(bytes, capture, {programs[0], programs[1], draw.offset}, true);
+        append_program(bytes, capture, {programs[2], programs[3], draw.offset}, false);
+        CC_SHA256_CTX hash;
+        CC_SHA256_Init(&hash);
+        CC_SHA256_Update(&hash, bytes.data(), static_cast<CC_LONG>(bytes.size()));
+        prefix = prefixes.emplace(programs, hash).first;
+    }
+
+    bytes.clear();
     append_users(bytes, draw, 0x2c8b);
     const auto fragment_users = append_users(bytes, draw, 0x2c0b);
 
@@ -102,7 +124,9 @@ std::string realtime_shader_key(const SubmissionCapture& capture, const CommandE
     append(bytes, draw.count);
 
     std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest;
-    CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
+    auto hash = prefix->second;
+    CC_SHA256_Update(&hash, bytes.data(), static_cast<CC_LONG>(bytes.size()));
+    CC_SHA256_Final(digest.data(), &hash);
     constexpr std::string_view hex = "0123456789abcdef";
     std::string key;
     key.reserve(digest.size() * 2);
@@ -111,5 +135,9 @@ std::string realtime_shader_key(const SubmissionCapture& capture, const CommandE
         key.push_back(hex[byte & 15]);
     }
     return key;
+}
+std::string realtime_shader_key(const SubmissionCapture& capture, const CommandEvent& draw,
+                                std::span<const Snapshot> snapshots) {
+    return RealtimeShaderKeys(capture, snapshots).key(draw);
 }
 } // namespace ps5::gpu

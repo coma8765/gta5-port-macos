@@ -8,6 +8,13 @@
 
 namespace ps5::gpu {
 
+struct RealtimeSurfaceWrite {
+    TiledSurface surface;
+    std::span<const uint8_t> linear;
+    std::span<uint8_t> guest;
+    std::span<const uint8_t> padding;
+};
+
 namespace realtime_detail {
 template<Word PixelBytes, Word TileHeight>
 void tile_rows(TiledSurface surface, std::span<const uint8_t> linear, std::span<uint8_t> guest,
@@ -50,45 +57,52 @@ void tile_rows(TiledSurface surface, std::span<const uint8_t> linear, std::span<
     }
 }
 
-template<Word PixelBytes, Word TileHeight>
-void tile_surface(TiledSurface surface, std::span<const uint8_t> linear, std::span<uint8_t> guest,
-                  std::span<const uint8_t> padding_source) {
+
+struct TileRows {
+    const RealtimeSurfaceWrite& write;
+    Word first, end;
+
+    void run() const {
+        const auto& [surface, linear, guest, padding] = write;
+        if (surface.pixel_bytes() == 8) tile_rows<8, 64>(surface, linear, guest, padding, first, end);
+        else tile_rows<4, 128>(surface, linear, guest, padding, first, end);
+    }
+};
+}
+
+// Destination allocations must be disjoint. Each job owns whole tile rows,
+// including their padding. Join all jobs before publishing any of the bytes.
+inline void write_realtime_guest_surfaces(std::span<const RealtimeSurfaceWrite> writes) {
+    size_t bytes = 0;
+    for (const auto& [surface, linear, guest, padding] : writes) {
+        if (surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
+            guest.size() != surface.size || linear.size() != std::size_t(surface.row_bytes()) * surface.height ||
+            (!padding.empty() && padding.size() != surface.size))
+            throw Error{"invalid_guest_surface_write_extent", 0, surface.address, surface.size, "resource"};
+        bytes += linear.size();
+    }
 #ifdef __APPLE__
-    // A full 4K output is the large copy on the paused guest's critical
-    // path. The two ranges own disjoint whole tile rows, including padding.
-    const auto split = ((surface.height + TileHeight - 1) / TileHeight / 2) * TileHeight;
-    if (!padding_source.empty() && linear.size() >= 16u * 1024 * 1024 && split) {
-        struct TileJob {
-            TiledSurface surface;
-            std::span<const uint8_t> linear, padding_source;
-            std::span<uint8_t> guest;
-            Word split;
-        } job{surface, linear, padding_source, guest, split};
-        dispatch_apply_f(2, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job,
-            [](void* context, size_t part) {
-                const auto& job = *static_cast<TileJob*>(context);
-                tile_rows<PixelBytes, TileHeight>(job.surface, job.linear, job.guest, job.padding_source,
-                    part ? job.split : 0, part ? job.surface.height : job.split);
+    if (bytes >= 16u * 1024 * 1024) {
+        std::vector<realtime_detail::TileRows> jobs;
+        for (const auto& write : writes) {
+            const auto height = write.surface.height;
+            const auto tile_height = write.surface.pixel_bytes() == 8 ? 64u : 128u;
+            const size_t stride = ((size_t(write.surface.width) + 127) / 128) * 65536;
+            // Group narrow strips to keep scheduling overhead small.
+            const auto rows = std::max<size_t>(1, (1024 * 1024) / stride);
+            const auto step = Word(rows * tile_height);
+            for (Word first = 0; first < height; first += step)
+                jobs.push_back({write, first, std::min(height, first + step)});
+        }
+        dispatch_apply_f(jobs.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), jobs.data(),
+            [](void* context, size_t index) {
+                static_cast<const realtime_detail::TileRows*>(context)[index].run();
             });
         return;
     }
 #endif
-    tile_rows<PixelBytes, TileHeight>(surface, linear, guest, padding_source, 0, surface.height);
-}
-}
-
-// Same active-texel copy as write_guest_surface, with a bounded lookup
-// table and one copy per contiguous swizzle block. If supplied, padding
-// comes from the GPU fill of the same allocation. Only edge tiles need it.
-inline void write_realtime_guest_surface(TiledSurface surface, std::span<const uint8_t> linear,
-                                         std::span<uint8_t> guest,
-                                         std::span<const uint8_t> padding_source = {}) {
-    if (surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
-        guest.size() != surface.size || linear.size() != std::size_t(surface.row_bytes()) * surface.height ||
-        (!padding_source.empty() && padding_source.size() != surface.size))
-        throw Error{"invalid_guest_surface_write_extent", 0, surface.address, surface.size, "resource"};
-    if (surface.pixel_bytes() == 8) realtime_detail::tile_surface<8, 64>(surface, linear, guest, padding_source);
-    else realtime_detail::tile_surface<4, 128>(surface, linear, guest, padding_source);
+    for (const auto& write : writes)
+        realtime_detail::TileRows{write, 0, write.surface.height}.run();
 }
 
 }

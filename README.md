@@ -162,9 +162,16 @@ baseline. It reports zero dispatches even when all imports are available.
 The separate Release experiment requires a complete build with tests, Unicorn
 and the exact image in the plan. Keep its reports local.
 
+For live rendering, `--execute-launch` defaults to real-time Metal with Unicorn.
+Prepare the [shader library](docs/plan/animal-well-mvp/EXECUTION.md#default-metal-launch-and-legacy-verification)
+in `optimized/` beside the build directory or pass `--shader-library DIR`.
+For the original verification flow use `--legacy-gpu-support`.
+The optional [Rosetta loop helper](docs/rosetta-cpu.md) works with either
+GPU mode. Put `--experimental-rosetta` immediately after `--execute-launch`.
+
 ```sh
 build/ps5_live "$SOURCE" --prepare-launch
-build/ps5_live "$SOURCE" --execute-launch
+build/ps5_live "$SOURCE" --execute-launch --legacy-gpu-support
 build/ps5_live "$SOURCE" --prepare
 build/ps5_live "$SOURCE" --execute
 build/ps5_live "$SOURCE" --execute-init-env

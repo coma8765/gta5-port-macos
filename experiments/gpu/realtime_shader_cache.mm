@@ -2,7 +2,6 @@
 #import <CommonCrypto/CommonDigest.h>
 
 #include "realtime_shader_cache.hpp"
-#include "realtime_shader_key.hpp"
 
 #include <fstream>
 #include <map>
@@ -93,6 +92,7 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory)
             auto artifacts = import_realtime_shader_artifacts(capture, bytes, path.c_str(), pack.c_str(),
                 std::filesystem::exists(proof) ? proof.c_str() : nullptr);
             const auto snapshots = resources(capture);
+            RealtimeShaderKeys keys(capture, snapshots);
             const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
                 capture.commands.address, FramePolicy::generic);
             size_t ordinal = 0;
@@ -101,7 +101,7 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory)
                 if (!draw || draw->kind != CommandKind::draw) continue;
                 if (ordinal >= artifacts.size()) fail("realtime_shader_source_draw_count", draw->offset);
                 auto& artifact = artifacts[ordinal++];
-                const auto key = realtime_shader_key(capture, *draw, snapshots);
+                const auto key = keys.key(*draw);
                 if (!pending.erase(key)) continue;
                 if (!artifact.library || artifact.library->empty())
                     fail("missing_realtime_shader_library", draw->offset);
@@ -131,12 +131,13 @@ void RealtimeShaderCache::remember(const SubmissionCapture& capture, const Comma
     state->entries.try_emplace(realtime_shader_key(capture, event, snapshots), artifact);
 }
 
-OrderedReplayArtifact RealtimeShaderCache::bind(const SubmissionCapture& capture,
-                                                 const CommandEvent& event) {
-    const auto snapshots = resources(capture);
-    const auto key = realtime_shader_key(capture, event, snapshots);
-    const auto found = state->entries.find(key);
-    if (found == state->entries.end()) fail("realtime_shader_cache_miss", event.offset);
+RealtimeShaderCache::Frame::Frame(const RealtimeShaderCache& cache, const SubmissionCapture& capture)
+    : cache(cache), capture(capture), snapshots(resources(capture)), keys(capture, snapshots) {}
+
+OrderedReplayArtifact RealtimeShaderCache::Frame::bind(const CommandEvent& event) {
+    const auto key = keys.key(event);
+    const auto found = cache.state->entries.find(key);
+    if (found == cache.state->entries.end()) fail("realtime_shader_cache_miss", event.offset);
 
     auto result = found->second;
     result.draw.queue = capture.queue_id;

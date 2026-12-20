@@ -47,6 +47,11 @@ struct OrderedFrameReplay {
     using SampleResolver = std::function<SampledSurfaces(const CommandEvent&, size_t, const FillBatch&, const ReplayWrites&)>;
     OrderedFrameReplay(const SubmissionCapture&, ReplayRegistration, const SampleResolver&, size_t diagnostic_prefix = 0,
                        std::span<const TiledSurface> initial = {});
+
+private:
+    // FillBatch validates and reduces this same submission before planning.
+    OrderedFrameReplay(const SubmissionCapture&, ReplayRegistration, const SampleResolver&, size_t diagnostic_prefix,
+                       std::span<const TiledSurface>, FrameCommands);
 };
 
 }

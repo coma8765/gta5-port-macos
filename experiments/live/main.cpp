@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "gpu_launch.hpp"
 #include "progression.hpp"
 #include "realtime_launch.hpp"
 #include "macos/runtime_worker.hpp"
@@ -53,13 +54,12 @@ bool qualify(bool pad) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-ps5::runtime::live_profile::RealtimeOptions realtime_options(int argc, char** argv) {
+ps5::runtime::live_profile::RealtimeOptions realtime_options(
+        int argc, char** argv, const ps5::runtime::live_profile::GpuLaunch& launch) {
     ps5::runtime::live_profile::RealtimeOptions options;
-    if (argc < 5 || !*argv[4] || std::string_view(argv[4]).starts_with("--"))
-        throw std::invalid_argument("realtime_shader_library_required");
-    options.shader_library = argv[4];
+    options.shader_library = launch.library;
     bool frame_limit_set = false;
-    for (int index = 5; index < argc; ++index) {
+    for (int index = launch.first_option; index < argc; ++index) {
         const std::string_view option{argv[index]};
         if (option == "--headless-audio" && !options.headless_audio) {
             options.headless_audio = true;
@@ -349,16 +349,21 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    bool rosetta = false;
-    for (int i = 3; i < argc; ++i) {
-        if (std::string_view(argv[i]) != "--experimental-rosetta") continue;
-        if (rosetta) return 2;
-        rosetta = true;
-        std::move(argv + i + 1, argv + argc + 1, argv + i);
-        --argc;
-        --i;
+    ps5::runtime::live_profile::GpuLaunch launch;
+    ps5::runtime::live_profile::RealtimeOptions realtime_config;
+    try {
+        launch = ps5::runtime::live_profile::select_launch(argc, argv, LIVE_BUILD);
+        if (launch.realtime) realtime_config = realtime_options(argc, argv, launch);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "reason=" << error.what() << '\n';
+        return 2;
     }
-    const bool realtime = argc >= 4 && std::string_view(argv[3]) == "--experimental-realtime";
+    if (launch.legacy) {
+        // Remove only the selector, preserving the original positional parser and argv terminator.
+        std::move(argv + 4, argv + argc + 1, argv + 3);
+        --argc;
+    }
+    const bool realtime = launch.realtime;
     std::optional<ps5::gpu::Word> extended_after;
     if (!realtime && argc == 10 && std::string_view(argv[8]) == "--long-frame-after") {
         const std::string_view sequence = argv[9];
@@ -379,15 +384,6 @@ int main(int argc, char** argv) {
     const bool capture = (argc == 5 && std::string_view(argv[3]) == "--capture-submission") ||
                          (argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
                           std::string_view(argv[4]) == "--capture-submission");
-    ps5::runtime::live_profile::RealtimeOptions realtime_config;
-    if (realtime) {
-        try {
-            realtime_config = realtime_options(argc, argv);
-        } catch (const std::invalid_argument& error) {
-            std::cerr << "reason=" << error.what() << '\n';
-            return 2;
-        }
-    }
     const bool pad = realtime_config.pad_stdin || (argc == 4 && std::string_view(argv[3]) == "--pad-stdin");
     const bool runtime = argc == 4 && std::string_view(argv[3]) == "--runtime-stdin";
     const bool dynamic_agc = realtime || progression || (argc == 4 && std::string_view(argv[3]) == "--dynamic-agc") ||
@@ -399,8 +395,9 @@ int main(int argc, char** argv) {
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
         std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
-        std::cerr << "  --execute-launch --experimental-realtime SHADER_LIBRARY [--realtime-frames N] [--realtime-samples NEW_DIR] [--headless-audio] [--pad-stdin]\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta] [--shader-library DIR | --experimental-realtime DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--long-frame-after SEQUENCE]\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta] --legacy-gpu-support [original launch options]\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -408,9 +405,8 @@ int main(int argc, char** argv) {
     bool execute = !preparation_only(mode);
     if (capture && !execute) return 2;
     if (dynamic_agc && (mode != LiveMode::launch || !execute)) return 2;
-    if (rosetta && !execute) return 2;
     ps5::runtime::Limits limits;
-    limits.experimental_rosetta = rosetta;
+    limits.experimental_rosetta = launch.rosetta;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
     if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;

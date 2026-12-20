@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compiled_artifact.hpp"
+#include "realtime_shader_key.hpp"
 
 #include <filesystem>
 
@@ -16,7 +17,16 @@ public:
     explicit RealtimeShaderCache(const std::filesystem::path& directory);
     ~RealtimeShaderCache();
     void remember(const SubmissionCapture&, const CommandEvent&, const OrderedReplayArtifact&);
-    OrderedReplayArtifact bind(const SubmissionCapture&, const CommandEvent&);
+    class Frame {
+        const RealtimeShaderCache& cache;
+        const SubmissionCapture& capture;
+        std::vector<Snapshot> snapshots;
+        RealtimeShaderKeys keys;
+
+    public:
+        Frame(const RealtimeShaderCache&, const SubmissionCapture&);
+        OrderedReplayArtifact bind(const CommandEvent&);
+    };
 };
 
 } // namespace ps5::gpu

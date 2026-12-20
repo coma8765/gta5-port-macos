@@ -145,18 +145,21 @@ inline gpu::SubmissionCapture capture_impl(
         const DynamicAgcState& state, const DynamicVertexAuthority& authority,
         std::optional<ScalarCaptureFailure>& prefix_failure, bool full_fragment_phase_view,
         gpu::WindowOffset initial_window_offset, bool reuse_shader_proof,
+        std::optional<gpu::FrameCommands>* paused_frame,
         std::span<const gpu::CapturedLinearImage> captured_linear) {
     if (authority.top != dcb_top)
         throw gpu::Error{"unverified_dcb", 0};
     validate_authority(engine, direct, capture, state, authority);
-    const auto plan = gpu::first_draw_inputs(capture, full_fragment_phase_view, initial_window_offset, captured_linear);
+    const auto* frame = paused_frame && *paused_frame ? &**paused_frame : nullptr;
+    const auto plan = gpu::first_draw_inputs(capture, full_fragment_phase_view, initial_window_offset, captured_linear, frame);
 
     std::vector<gpu::Snapshot> snapshots;
     snapshots.reserve(capture.resources.size());
     for (const auto& resource : capture.resources)
         snapshots.push_back({resource.address, resource.bytes});
 
-    const auto fill_writes = gpu::draw_detail::collect_geometry_fill_writes(capture, reuse_shader_proof);
+    const auto fill_writes = gpu::draw_detail::collect_geometry_fill_writes(
+        capture, reuse_shader_proof, paused_frame);
     std::vector<gpu::BufferRange> protected_ranges;
     protected_ranges.push_back({authority.bottom, authority.top - authority.bottom});
     protected_ranges.push_back({capture.commands.address,
@@ -271,12 +274,13 @@ inline FirstDrawCaptureResult capture_agc_first_draw_inputs(
         bool full_fragment_phase_view = false,
         gpu::WindowOffset initial_window_offset = gpu::WindowOffset::unknown,
         bool reuse_shader_proof = false,
+        std::optional<gpu::FrameCommands>* paused_frame = nullptr,
         std::span<const gpu::CapturedLinearImage> captured_linear = {}) {
     try {
         FirstDrawCaptureResult result{};
         result.capture = first_draw_capture_detail::capture_impl(
             engine, direct, capture, dcb_top, state, authority, result.prefix_failure,
-            full_fragment_phase_view, initial_window_offset, reuse_shader_proof, captured_linear);
+            full_fragment_phase_view, initial_window_offset, reuse_shader_proof, paused_frame, captured_linear);
         return result;
     } catch (const gpu::Error& error) {
         return {capture, ScalarCaptureFailure{error.reason, error.address, error.bytes}};

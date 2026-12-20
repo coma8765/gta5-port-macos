@@ -64,12 +64,13 @@ public:
         std::vector<gpu::OrderedReplayAttachment> initial;
         for (const auto& backing : input.result.draw_inputs->initial_attachments)
             initial.push_back({backing.surface, backing.bytes});
+        gpu::RealtimeShaderCache::Frame shader_frame(shaders, input.capture);
         std::vector<gpu::OrderedReplayArtifact> fresh;
         auto frame = replay.run(input.capture,
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings, initial},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 try {
-                    return shaders.bind(input.capture, draw);
+                    return shader_frame.bind(draw);
                 } catch (const gpu::Error& error) {
                     if (shader_requests.empty() || std::string_view(error.reason) != "realtime_shader_cache_miss")
                         throw;

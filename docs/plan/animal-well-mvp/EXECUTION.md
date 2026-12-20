@@ -44,7 +44,18 @@ service, connected handle and typed payload. They leave the pad input sample
 untouched and perform no host peripheral I/O. The report counts their verified
 returns under `pad_feedback_calls`.
 
-### In-process Metal experiment
+### Default Metal launch and legacy verification
+
+`BUILD/ps5_live IMAGE --execute-launch` selects in-process real-time Metal.
+By default it reads `optimized/index.json` from the directory containing BUILD.
+Pass `--shader-library CACHE` immediately after the mode for another directory.
+Existing `--experimental-realtime CACHE` invocations remain supported.
+
+Use `BUILD/ps5_live IMAGE --execute-launch --legacy-gpu-support` for the
+original launch flow without the shader index. Put the selector before any
+original launch options. The dedicated capture, dynamic AGC verification and
+shared-memory UI protocols remain available with their existing arguments.
+
 
 Use a signed Release build with the private SMEM collector configured. Build
 `ps5_live` and `realtime_shader_keys`. Prepare a local shader index from accepted
@@ -56,7 +67,7 @@ Metal. An unknown shader variant stops the run.
 ```sh
 python3 -B tools/anyps5/realtime_shader_index.py \
   --keys BUILD/experiments/gpu/realtime_shader_keys --output CACHE ACCEPTED_DIRS...
-BUILD/ps5_live IMAGE --execute-launch --experimental-realtime CACHE \
+BUILD/ps5_live IMAGE --execute-launch --shader-library CACHE \
   --headless-audio --realtime-frames 150
 ```
 

@@ -230,7 +230,8 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
 struct StageResources {
     std::array<uint8_t,128> push{};
     std::array<Word,3> sizes{};
-    std::vector<std::span<const uint8_t>> buffers;
+    std::array<std::span<const uint8_t>, 2> buffers;
+    size_t buffer_count{};
     std::span<const Word> shader_data;
     Word storage_base = 1;
 };
@@ -239,19 +240,21 @@ StageResources stage_resources(const CompiledModule& module, const CompiledBindi
                                std::span<const Snapshot> snapshots, const FillBatch& fills,
                                const std::array<Float4Buffer,2>& guest_buffers, std::size_t offset,
                                const metal::ReplayWrites* writes = nullptr) {
+    const auto checked_reads = [](const std::vector<bool>& flags) {
+        return flags.size() == 2 && std::ranges::none_of(flags, std::identity{});
+    };
     if (storage.descriptor_set || storage.kind != CompiledBindingKind::storage_buffer ||
         storage.role != CompiledBindingRole::guest_buffers ||
         storage.count != 2 || storage.guest_descriptor.size() != 8 ||
         storage.buffer_extent.size() != 2 || storage.buffer_read_bound.size() != 2 ||
-        storage.buffer_written != std::vector<bool>{false, false} ||
-        storage.buffer_atomic != std::vector<bool>{false, false} ||
+        !checked_reads(storage.buffer_written) || !checked_reads(storage.buffer_atomic) ||
         module.push_offset || module.push_constants.empty() || module.push_constants.size() > 128)
         throw Error{"unsupported_metal_compiled_storage", offset, 0, 0, "renderer"};
 
     StageResources result{};
     std::ranges::copy(module.push_constants, result.push.begin());
-    result.buffers.resize(storage.count);
-    for (size_t i = 0; i < result.buffers.size(); ++i) {
+    result.buffer_count = storage.count;
+    for (size_t i = 0; i < result.buffer_count; ++i) {
         const auto* d = storage.guest_descriptor.data() + 4 * i;
         const Address address = d[0] | (Address(d[1] & 0xffff) << 32);
         if (d[1] >> 16 != 16 || d[3] != 0 || d[2] != guest_buffers[i].records() ||
@@ -260,8 +263,8 @@ StageResources stage_resources(const CompiledModule& module, const CompiledBindi
         const auto extent = storage.buffer_extent[i];
         if (!extent || extent % 4 || extent > Address(d[2]) * 16 || storage.buffer_read_bound[i] != extent)
             throw Error{"unsupported_compiled_storage_extent", offset, address, extent, "resource"};
-        for (size_t step = 0; step < fills.dispatches(); ++step)
-            if (fill_overlaps(fills.step(step).extent, address, extent))
+        for (size_t slot = 0; slot < fills.destinations(); ++slot)
+            if (fill_overlaps(fills.extent(slot), address, extent))
                 throw Error{"compiled_storage_fill_alias", offset, address, extent, "resource"};
         if (writes) writes->require_unchanged(address, extent, offset);
         try {
@@ -287,8 +290,59 @@ const CompiledBinding& binding(const CompiledModule& module, CompiledBindingKind
     return *it;
 }
 
+struct DrawUpload {
+    id<MTLBuffer> buffer;
+    NSUInteger offset{};
+};
+
+class DrawUploads {
+public:
+    void begin_frame() {
+        next = 0;
+        tried = false;
+    }
+
+    DrawUpload copy(id<MTLDevice> device, std::span<const uint8_t> bytes, size_t prefix) {
+        // A buffer binding must be aligned for both constant and device
+        // address spaces. Each draw gets a distinct range until GPU retirement.
+        constexpr size_t alignment = 256;
+        constexpr size_t capacity = 4u * 1024 * 1024;
+        const auto offset = (next + alignment - 1) & ~(alignment - 1);
+        const auto length = prefix + bytes.size();
+        if (offset <= capacity && length <= capacity - offset) {
+            if (!buffer && !tried) {
+                tried = true;
+                buffer = [device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+            }
+            if (buffer) {
+                std::memcpy(static_cast<uint8_t*>(buffer.contents) + offset + prefix, bytes.data(), bytes.size());
+                next = offset + length;
+                return {buffer, offset};
+            }
+        }
+        return standalone(device, bytes, prefix);
+    }
+
+    static DrawUpload standalone(id<MTLDevice> device, std::span<const uint8_t> bytes, size_t prefix) {
+        auto buffer = prefix ?
+            [device newBufferWithLength:prefix + bytes.size() options:MTLResourceStorageModeShared] :
+            [device newBufferWithBytes:bytes.data() length:bytes.size() options:MTLResourceStorageModeShared];
+        if (buffer && prefix)
+            std::memcpy(static_cast<uint8_t*>(buffer.contents) + prefix, bytes.data(), bytes.size());
+        return {buffer, 0};
+    }
+
+private:
+    id<MTLBuffer> buffer;
+    size_t next{};
+    bool tried{};
+};
+
 void bind_stage(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
-                const StageResources& resources, bool vertex, std::size_t offset) {
+                const StageResources& resources, bool vertex, std::size_t offset, DrawUploads* uploads) {
+    const auto upload = [&](std::span<const uint8_t> payload) {
+        return uploads ? uploads->copy(device, payload, 0) : DrawUploads::standalone(device, payload, 0);
+    };
     const auto bytes = [&](const auto& payload, NSUInteger index) {
         if (vertex) [encoder setVertexBytes:payload.data() length:sizeof(payload) atIndex:index];
         else [encoder setFragmentBytes:payload.data() length:sizeof(payload) atIndex:index];
@@ -296,19 +350,20 @@ void bind_stage(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
     if (resources.shader_data.empty()) {
         bytes(resources.push, 0);
     } else {
-        auto data = [device newBufferWithBytes:resources.shader_data.data() length:resources.shader_data.size_bytes()
-                                         options:MTLResourceStorageModeShared];
-        if (!data) throw Error{"compiled_metal_shader_data_allocation", offset, 0, 0, "renderer"};
-        [encoder setFragmentBuffer:data offset:0 atIndex:1];
+        const auto data = upload({reinterpret_cast<const uint8_t*>(resources.shader_data.data()),
+                                  resources.shader_data.size_bytes()});
+        if (!data.buffer) throw Error{"compiled_metal_shader_data_allocation", offset, 0, 0, "renderer"};
+        [encoder setFragmentBuffer:data.buffer offset:data.offset atIndex:1];
     }
     bytes(resources.sizes, 25);
-    for (size_t i = 0; i < resources.buffers.size(); ++i) {
+    for (size_t i = 0; i < resources.buffer_count; ++i) {
         const auto payload = resources.buffers[i];
-        auto buffer = [device newBufferWithBytes:payload.data() length:payload.size() options:MTLResourceStorageModeShared];
-        if (!buffer || buffer.length != payload.size() || resources.sizes[resources.storage_base + i] != payload.size())
+        const auto [buffer, buffer_offset] = upload(payload);
+        const auto index = resources.storage_base + i;
+        if (!buffer || resources.sizes[index] != payload.size())
             throw Error{"compiled_metal_storage_allocation", offset, 0, 0, "renderer"};
-        if (vertex) [encoder setVertexBuffer:buffer offset:0 atIndex:resources.storage_base + i];
-        else [encoder setFragmentBuffer:buffer offset:0 atIndex:resources.storage_base + i];
+        if (vertex) [encoder setVertexBuffer:buffer offset:buffer_offset atIndex:index];
+        else [encoder setFragmentBuffer:buffer offset:buffer_offset atIndex:index];
     }
 }
 
@@ -348,6 +403,7 @@ struct ReplayCache {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLTexture> zero_texture = metal::compiled_null_texture(device);
     FillRenderer fills;
+    DrawUploads uploads;
     std::map<CompiledSampler, id<MTLSamplerState>> samplers;
     std::map<Address, id<MTLTexture>> textures;
     Address previous_flip{};
@@ -358,6 +414,7 @@ struct ReplayCache {
         id<MTLLibrary> library;
         std::map<PipelineKey, id<MTLRenderPipelineState>> pipelines;
         std::vector<Word> guarded_spirv;
+        std::vector<Word> null_sampling_spirv;
         Word guarded_element{};
     };
     using LibraryBytes = std::shared_ptr<const std::vector<uint8_t>>;
@@ -365,6 +422,7 @@ struct ReplayCache {
     size_t program_bytes{}, pipeline_count{};
 
     void begin_frame() {
+        uploads.begin_frame();
         // The previous frame has retired. Bound retention even when the
         // selected title changes libraries or creates new fixed-function states.
         if (program_bytes > 64u * 1024 * 1024 || pipeline_count > 512) {
@@ -390,6 +448,17 @@ struct ReplayCache {
         program_bytes -= program.guarded_spirv.size() * sizeof(Word);
         program.guarded_spirv.assign(spirv.begin(), spirv.end());
         program.guarded_element = element;
+        program_bytes += spirv.size_bytes();
+        return true;
+    }
+
+    bool verify_null_sampling(const LibraryBytes& library, std::span<const Word> spirv) {
+        auto& verified = program_for(library).null_sampling_spirv;
+        // A library can be shared by variants with different source words.
+        if (!verified.empty() && std::ranges::equal(verified, spirv)) return true;
+        if (!supports_compiled_null_sampling(spirv)) return false;
+        program_bytes -= verified.size() * sizeof(Word);
+        verified.assign(spirv.begin(), spirv.end());
         program_bytes += spirv.size_bytes();
         return true;
     }
@@ -595,7 +664,9 @@ LinearImageBacking linear_image_layout(std::array<Word, 8> image, size_t offset)
 CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEvent& draw,
                                  std::span<const Snapshot> snapshots = {},
                                  const metal::ReplayWrites* writes = nullptr,
-                                 const LinearImages* linear_images = nullptr) {
+                                 const LinearImages* linear_images = nullptr,
+                                 ReplayCache* cache = nullptr,
+                                 const ReplayCache::LibraryBytes& library = {}) {
     const auto& images = binding(fragment, CompiledBindingKind::sampled_image, CompiledBindingRole::guest_images, 68, draw.offset);
     const auto& samplers = binding(fragment, CompiledBindingKind::sampler, CompiledBindingRole::guest_samplers, 122, draw.offset);
     metal::SampledSurfaces result{};
@@ -618,7 +689,9 @@ CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEv
             throw Error{"compiled_image_metadata_mismatch", draw.offset, 0, 0, "renderer"};
         if (null_compiled_image(image)) {
             if (!null_sampling_verified) {
-                if (!supports_compiled_null_sampling(fragment.spirv))
+                const auto verified = cache ? cache->verify_null_sampling(library, fragment.spirv)
+                                            : supports_compiled_null_sampling(fragment.spirv);
+                if (!verified)
                     throw Error{"unsupported_compiled_null_image_operation", draw.offset, 0, 0, "renderer"};
                 null_sampling_verified = true;
             }
@@ -660,12 +733,13 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
             fragment.shader_data_dwords != users + 1 || data->guest_descriptor.size() != users + 1 ||
             data->guest_descriptor.back() != 0)
             throw Error{"unsupported_compiled_shader_data_layout", draw.offset, 0, 0, "renderer"};
-        std::set<Word> registers;
+        Word registers = 0;
         for (size_t i = 0; i < users; ++i) {
             const auto reg = fragment.shader_data_user_words[i];
-            if (reg >= 32 || !registers.insert(reg).second ||
+            if (reg >= 32 || (registers & (Word{1} << reg)) ||
                 draw.get(0x2c0c + reg).value_or(0) != data->guest_descriptor[i])
                 throw Error{"compiled_shader_data_register_mismatch", draw.offset, 0, 0, "renderer"};
+            registers |= Word{1} << reg;
         }
         result.shader_data = data->guest_descriptor;
         result.storage_base = 0;
@@ -678,11 +752,14 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
 
     const auto& storage = binding(fragment, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 65, draw.offset);
     const size_t count = storage.count;
+    const auto checked_reads = [count](const std::vector<bool>& flags) {
+        return flags.size() == count && std::ranges::none_of(flags, std::identity{});
+    };
     if (!count || count > (materialized ? 1 : 2) || storage.guest_descriptor.size() != count * 4 ||
         storage.buffer_extent.size() != count || storage.buffer_read_bound.size() != count ||
-        storage.buffer_written != std::vector<bool>(count, false) ||
-        storage.buffer_atomic != std::vector<bool>(count, false))
+        !checked_reads(storage.buffer_written) || !checked_reads(storage.buffer_atomic))
         throw Error{"unsupported_metal_compiled_storage", draw.offset, 0, 0, "renderer"};
+    result.buffer_count = count;
     for (size_t element = 0; element < count; ++element) {
         std::array<Word,4> descriptor{};
         std::copy_n(storage.guest_descriptor.begin() + element * 4, 4, descriptor.begin());
@@ -701,13 +778,13 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
         }
         if (!size || size % 4 || size > Address(guest.records()) * 16)
             throw Error{"unsupported_compiled_storage_extent", draw.offset, guest.address(), size, "resource"};
-        for (size_t i = 0; i < fills.dispatches(); ++i)
-            if (fill_overlaps(fills.step(i).extent, guest.address(), size))
+        for (size_t slot = 0; slot < fills.destinations(); ++slot)
+            if (fill_overlaps(fills.extent(slot), guest.address(), size))
                 throw Error{"compiled_storage_fill_alias", draw.offset, guest.address(), size, "resource"};
         writes.require_unchanged(guest.address(), size, draw.offset);
         result.sizes[result.storage_base + element] = static_cast<Word>(size);
         try {
-            result.buffers.push_back(resource_range(guest.address(), size, snapshots));
+            result.buffers[element] = resource_range(guest.address(), size, snapshots);
         } catch (Error& error) {
             error.offset = draw.offset;
             if (std::string_view(error.reason) == "missing_range") error.reason = "missing_compiled_storage_range";
@@ -732,7 +809,7 @@ id<MTLRenderCommandEncoder> begin_compiled_render(id<MTLCommandBuffer> commands,
 void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const CommandEvent& draw,
                  const PreparedPipeline& prepared, const StageResources& vertex_resources,
                  const StageResources& fragment_resources, id<MTLTexture> target_texture,
-                 NSArray<id<MTLTexture>>* sampled_textures, CompiledSampler sampling,
+                 std::span<const id<MTLTexture>> sampled_textures, CompiledSampler sampling,
                  id<MTLBuffer> visibility = nil, ReplayCache* cache = nullptr,
                  id<MTLRenderCommandEncoder> open_pass = nil) {
     const auto reject = [&](const char* reason) {
@@ -743,17 +820,17 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
     const size_t vertex_prefix = size_t(raster.first_vertex) * vertices.stride;
     if (vertex_prefix > 16u * 1024 * 1024 || vertices.bytes.size() > 16u * 1024 * 1024 - vertex_prefix)
         throw reject("compiled_vertex_upload_budget");
-    auto vertex_data = [device newBufferWithLength:vertex_prefix + vertices.bytes.size()
-                                          options:MTLResourceStorageModeShared];
-    if (vertex_data) std::memcpy(static_cast<uint8_t*>(vertex_data.contents) + vertex_prefix,
-                                 vertices.bytes.data(), vertices.bytes.size());
+    auto* uploads = open_pass && cache ? &cache->uploads : nullptr;
+    const auto [vertex_data, vertex_offset] = uploads ?
+        uploads->copy(device, vertices.bytes, vertex_prefix) :
+        DrawUploads::standalone(device, vertices.bytes, vertex_prefix);
     if (!sampler || !vertex_data) throw reject("compiled_metal_draw_resources");
     auto encoder = open_pass ? open_pass : begin_compiled_render(commands, target_texture, visibility, draw.offset);
     [encoder setRenderPipelineState:pipeline];
-    [encoder setVertexBuffer:vertex_data offset:0 atIndex:3];
-    bind_stage(device, encoder, vertex_resources, true, draw.offset);
-    bind_stage(device, encoder, fragment_resources, false, draw.offset);
-    for (NSUInteger slot = 0; slot < sampled_textures.count; ++slot)
+    [encoder setVertexBuffer:vertex_data offset:vertex_offset atIndex:3];
+    bind_stage(device, encoder, vertex_resources, true, draw.offset, uploads);
+    bind_stage(device, encoder, fragment_resources, false, draw.offset, uploads);
+    for (NSUInteger slot = 0; slot < sampled_textures.size(); ++slot)
         [encoder setFragmentTexture:sampled_textures[slot] atIndex:slot];
     [encoder setFragmentSamplerState:sampler atIndex:0];
     [encoder setViewport:MTLViewport{raster.x,raster.y,raster.width,raster.height,0,1}];
@@ -914,7 +991,7 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
         if (!visibility) throw reject("compiled_metal_visibility_allocation");
         *static_cast<uint64_t*>(visibility.contents) = 0;
         encode_draw(device, commands, draw, prepared, vertex_resources, fragment_resources,
-                    target_texture, @[sampled_texture], sampling.sampler, visibility);
+                    target_texture, std::span{&sampled_texture, 1}, sampling.sampler, visibility);
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) throw reject("compiled_metal_execution_failed");
@@ -1584,11 +1661,11 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         const auto& ready = prepared[i];
         const auto& image = binding(artifacts[i].draw.fragment, CompiledBindingKind::sampled_image,
                                     CompiledBindingRole::guest_images, 68, draw.packet.offset);
-        auto samples = [NSMutableArray<id<MTLTexture>> arrayWithCapacity:image.count];
+        std::array<id<MTLTexture>, metal::ordered_image_slots> samples;
         for (size_t slot = 0; slot < image.count; ++slot) {
             const auto& sample = draw.sampled[slot];
             const auto address = sample ? sample->address : artifacts[i].linear[slot];
-            [samples addObject:address ? textures.at(address) : cache.zero_texture];
+            samples[slot] = address ? textures.at(address) : cache.zero_texture;
         }
         const auto target = textures.at(draw.target.address);
         // Consecutive draws to the same attachment cannot sample it: the
@@ -1599,7 +1676,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             open_target = draw.target.address;
         }
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
-                    target, samples, artifacts[i].sampler, nil, &cache, open_pass);
+                    target, std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache, open_pass);
     }
     close_pass();
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
@@ -1637,6 +1714,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         }
         payloads.resize(encoder.destinations().size() + drawn_without_fill.size());
         completion->resources.reserve(payloads.size());
+        std::vector<RealtimeSurfaceWrite> tiled_writes;
+        tiled_writes.reserve(payloads.size());
         for (size_t i = 0; i < encoder.destinations().size(); ++i) {
             const auto& destination = encoder.destinations()[i];
             const auto extent = plan.fills.extent(i);
@@ -1648,7 +1727,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             if (payload.size() != extent.size) payload = std::vector<uint8_t>(extent.size);
             if (writer.writer == SurfaceWriter::draw) {
                 const auto& surface = plan.textures.at(extent.address);
-                write_realtime_guest_surface(surface, readback.pixels(surface), payload, {bytes, extent.size});
+                tiled_writes.push_back({surface, readback.pixels(surface), payload, {bytes, extent.size}});
             } else {
                 std::memcpy(payload.data(), bytes, extent.size);
             }
@@ -1658,9 +1737,10 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             const auto& surface = backing->surface;
             auto& payload = payloads.at(completion->resources.size());
             payload.resize(surface.size);
-            write_realtime_guest_surface(surface, readback.pixels(surface), payload, backing->bytes);
+            tiled_writes.push_back({surface, readback.pixels(surface), payload, backing->bytes});
             completion->resources.push_back({surface.address, payload, plan.final_writers.at(surface.address)});
         }
+        write_realtime_guest_surfaces(tiled_writes);
         completion->byte_storage = cache.completion_bytes;
         completion->labels = std::move(labels);
         completion->readback_us = elapsed_us(readback_start);
@@ -1972,7 +2052,8 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
                 if (code_bytes > budget || artifact.library->size() > budget - code_bytes)
                     fail("ordered_frame_artifact_budget");
                 budget -= code_bytes + artifact.library->size();
-                const auto sampled = compiled_samples(artifact.draw.fragment, packet, snapshots, &writes, &linear);
+                const auto sampled = compiled_samples(artifact.draw.fragment, packet, snapshots, &writes, &linear,
+                                                       &state->cache, artifact.library);
                 std::optional<StorageProof> proof;
                 if (artifact.storage) {
                     const auto [element, bytes] = *artifact.storage;

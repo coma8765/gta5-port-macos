@@ -71,6 +71,7 @@
 #include <bit>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace ps5::runtime {
 namespace {
@@ -123,19 +124,14 @@ bool allocator_callback(cpu::Engine& engine, const PreparedStartup& startup,
            stack_word(engine, regs.rbp - 8) == regs.rdi;
 }
 
-// Qualify the direct CALL and RIP-relative PLT jump before dispatching
-// a constructor service. Only immutable executable bytes may supply them.
-bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0,
-                  bool shader_guard = false, const PlatformCall* queue = nullptr) {
-    if (ret < init.text_begin + 5 || ret >= init.text_end) return false;
+int32_t displacement(const auto& bytes) {
+    return std::bit_cast<int32_t>(std::array<uint8_t, 4>{
+        bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
+}
+
+bool service_target(cpu::Engine& engine, const DtInit& init, uint64_t plt, uint64_t slot, uint64_t thunk,
+                    bool shader_guard, const PlatformCall* queue) {
     std::array<uint8_t, 5> call{};
-    engine.read(ret - 5, call);
-    if (call[0] != 0xe8) return false;
-    auto displacement = [](auto bytes) {
-        return std::bit_cast<int32_t>(std::array<uint8_t, 4>{
-            bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
-    };
-    auto plt = ret + displacement(call);
     if (queue && (queue->service == Service::sh_upload || queue->service == Service::compute_list ||
                   queue->service == Service::register_owner || queue->service == Service::set_flip || queue->service == Service::sh_direct ||
                   queue->service == Service::pixel_direct || queue->service == Service::event_write ||
@@ -245,6 +241,184 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
     engine.read(plt, jump);
     return jump[0] == 0xff && jump[1] == 0x25 && plt + 6 + displacement(jump) == slot;
 }
+
+// Qualify the direct CALL and RIP-relative PLT jump before dispatching
+// a constructor service. Only immutable executable bytes may supply them.
+bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0,
+                  bool shader_guard = false, const PlatformCall* queue = nullptr) {
+    if (ret < init.text_begin + 5 || ret >= init.text_end) return false;
+    std::array<uint8_t, 5> call{};
+    engine.read(ret - 5, call);
+    return call[0] == 0xe8 &&
+           service_target(engine, init, ret + displacement(call), slot, thunk, shader_guard, queue);
+}
+
+struct DynamicImport {
+    const loader::Binding* binding;
+    std::optional<Service> service;
+    uint64_t operation{};
+    bool matches{};
+    bool scalar{};
+    bool ordinary{};
+};
+
+DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
+    using Matcher = bool (*)(const loader::Binding&, uint64_t);
+    struct AgcImport {
+        std::string_view nid;
+        Service service;
+        Matcher match;
+        uint64_t operation{};
+    };
+    static constexpr AgcImport agc[] = {
+        {cx_indirect_nid, Service::cx_indirect, cx_indirect_binding},
+        {cx_address_nid, Service::cx_address, cx_address_binding},
+        {cx_add_nid, Service::cx_add, cx_add_binding},
+        {sh_indirect_nid, Service::sh_indirect, sh_indirect_binding},
+        {sh_address_nid, Service::sh_address, sh_address_binding},
+        {sh_add_nid, Service::sh_add, sh_add_binding},
+        {uc_indirect_nid, Service::uc_indirect, uc_indirect_binding},
+        {uc_address_nid, Service::uc_address, uc_address_binding},
+        {uc_add_nid, Service::uc_add, uc_add_binding},
+        {interpolant_nid, Service::interpolant, interpolant_binding},
+        {prim_nid, Service::prim, prim_binding},
+        {sh_direct_nid, Service::sh_direct, sh_direct_binding},
+        {compute_list_nid, Service::compute_list, compute_list_binding},
+        {compute_dispatch_nid, Service::compute_dispatch, compute_dispatch_binding},
+        {event_write_nid, Service::event_write, event_write_binding},
+        {scratch_nop_nid, Service::scratch, scratch_nop_binding, uint64_t(ScratchOp::nop)},
+        {scratch_write_nid, Service::scratch, scratch_write_binding, uint64_t(ScratchOp::write)},
+        {scratch_release_nid, Service::scratch, scratch_release_binding, uint64_t(ScratchOp::release)},
+        {scratch_wait_nid, Service::scratch, scratch_wait_binding, uint64_t(ScratchOp::wait)},
+        {wait_safe_nid, Service::wait_safe, wait_safe_binding},
+        {patch_write_nid, Service::scratch_patch, patch_write_binding, uint64_t(PatchOp::write)},
+        {patch_wait_nid, Service::scratch_patch, patch_wait_binding, uint64_t(PatchOp::wait)},
+        {patch_release_nid, Service::scratch_patch, patch_release_binding, uint64_t(PatchOp::release)},
+        {payload_nid, Service::payload, payload_binding, uint64_t(PatchOp::payload)},
+        {acquire_nid, Service::acquire, acquire_binding},
+        {draw_auto_nid, Service::draw_auto, draw_auto_binding},
+    };
+    for (const auto& entry : agc)
+        if (binding.symbol.size() > entry.nid.size() && binding.symbol.starts_with(entry.nid) &&
+            binding.symbol[entry.nid.size()] == '#')
+            return {&binding, entry.service, entry.operation, entry.match(binding, pc)};
+    struct Import {
+        Service service;
+        Matcher match;
+        bool scalar{};
+    };
+    static constexpr Import libc_and_platform[] = {
+        {Service::ldexp, services::ldexp_binding, true},
+        {Service::powf, services::powf_binding, true},
+        {Service::sinf, services::sinf_binding, true},
+        {Service::cosf, services::cosf_binding, true},
+        {Service::fmodf, services::fmodf_binding, true},
+        {Service::random, services::rand_binding},
+        {Service::port_info, services::ngs2_voice_get_port_info_binding},
+        {Service::sampler_gain, services::ngs2_voice_run_binding},
+        {Service::fill, services::memset_binding},
+        {Service::copy, services::memcpy_binding},
+    };
+    for (const auto& [op, match] : math_bindings)
+        if (match(binding, pc)) return {&binding, Service::scalar_math, uint64_t(op), true, true};
+    for (const auto& entry : libc_and_platform)
+        if (entry.match(binding, pc)) return {&binding, entry.service, 0, true, entry.scalar};
+    return {&binding, std::nullopt};
+}
+
+bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit, uint64_t ret) {
+    // Keep the reserved callers and frame bounds from next_libc_call. The
+    // immutable binding has already matched an exact scalar operation.
+    const auto& r = exit.state;
+    return exit.reason == cpu::Reason::service && exit.trap_pc && r.rip == exit.trap_pc + 1 &&
+           r.rsp >= ranges.stack_begin && r.rsp < ranges.stack_end && (r.rsp & 15) == 8 &&
+           ret >= ranges.image_begin && ret < ranges.image_end &&
+           (!ranges.buffer_copy || ret != ranges.buffer_copy->return_pc) &&
+           (!ranges.allocator || ret != ranges.allocator->return_pc);
+}
+
+bool dynamic_service_call(cpu::Engine& engine, const DtInit& init, Service service,
+                          uint64_t ret, uint64_t slot, uint64_t operation) {
+    std::array<uint8_t, 5> call{};
+    if (ret < call.size() || !agc_text_range(ret - call.size(), call.size(), init.text_begin, init.text_end) ||
+        ret >= init.text_end) return false;
+    engine.read(ret - call.size(), call);
+    const auto call_target = agc_relative_target(ret - call.size(), call);
+    if (call[0] != 0xe8 || !call_target || !agc_text_range(*call_target, 2, init.text_begin, init.text_end))
+        return false;
+
+    const auto target = *call_target;
+    std::array<uint8_t, 6> prefix{};
+    bool full_plt = agc_text_range(target, prefix.size(), init.text_begin, init.text_end);
+    if (full_plt) {
+        try {
+            engine.read(target, prefix);
+        } catch (const std::runtime_error&) {
+            // A five-byte thunk can end at a mapping boundary.
+            full_plt = false;
+        }
+    }
+    if (!full_plt) engine.read(target, std::span(prefix).first<2>());
+    if (prefix[0] == 0xff && prefix[1] == 0x25)
+        return full_plt && target + prefix.size() + displacement(prefix) == slot;
+    if (prefix[0] == 0xe9) return service_target(engine, init, target, slot, target, false, nullptr);
+
+    // Preserve the same checked wrapper forms as the profiled dispatch.
+    switch (service) {
+    case Service::scratch_patch:
+    case Service::payload:
+    case Service::compute_dispatch:
+    case Service::compute_list:
+    case Service::sh_direct:
+    case Service::interpolant:
+    case Service::prim:
+    case Service::draw_auto: {
+        PlatformCall site{service, 0, ret, 0, 0, 0, operation, target};
+        if (service == Service::prim &&
+            !conditional_prim_slot(engine, target, slot, init.text_begin, init.text_end)) {
+            const auto helper = dynamic_prim_tail_helper(engine, target, slot, init.text_begin, init.text_end);
+            if (!helper) return false;
+            site.length = target;
+            site.options = *helper;
+        }
+        return service_target(engine, init, target, slot, site.options, false, &site);
+    }
+    default:
+        return false;
+    }
+}
+
+bool service_slot_and_stub(cpu::Engine& engine, uint64_t slot_address, uint64_t trap_pc) {
+    auto& memory = engine.memory();
+    std::array<uint8_t, 8> slot{};
+    std::array<uint8_t, 2> stub{};
+    return memory.read(slot_address, slot) == cpu::CopyResult::ok &&
+           std::bit_cast<uint64_t>(slot) == trap_pc &&
+           memory.read(trap_pc, stub) == cpu::CopyResult::ok &&
+           stub == std::array<uint8_t, 2>{0xcc, 0xc3};
+}
+
+template<class T>
+std::optional<T> take_pending(std::optional<T>& pending) {
+    if (!pending) return std::nullopt;
+    auto state = std::move(*pending);
+    pending.reset();
+    return state;
+}
+
+// Pass an already dispatched boundary to the full checkpoint if the live
+// service handler declines it. A serviced trap has completed its own RET.
+bool drain_dynamic_services(Event& event, bool& pending_boundary, auto&& dispatch, auto&& service) {
+    for (;;) {
+        event = dispatch();
+        const auto handled = service();
+        if (!handled) {
+            pending_boundary = true;
+            return true;
+        }
+        if (!*handled) return false;
+    }
+}
 }
 
 Event Session::run_dt_init(Event event, std::span<const Trap> traps,
@@ -348,6 +522,31 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<WaitingParent> joining;
     Worker* joined_worker{};
     std::set<uint64_t> worker_allocations;
+    auto platform_budget = [&](uint64_t ret) {
+        if (!cancel.stop_requested() && elapsed != max_ticks &&
+            std::chrono::steady_clock::now() < deadline) return true;
+        event = dispatch({}, ret);
+        return false;
+    };
+    auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
+                                    const char* bad_return) {
+        // Launch suspends the caller at its trap. Only _Release can
+        // enable that caller's RET after the worker owns its arguments.
+        if (waiting_parent && waiting_parent->thread == event.thread) return true;
+        if (joining && joining->thread == event.thread) return true;
+        engine.set_rax(event.thread, status);
+        last_state.rax = status;
+        // Only a verified ordinary service may request this shortcut. The
+        // separate submission path continues to execute its guest RET.
+        event = dispatch({}, ret, returned_dcbs ? &event : nullptr);
+        if (event.exit.reason != cpu::Reason::stopped) return false;
+        const auto& after = event.exit.state;
+        if (after.rip != ret || after.rsp != before.rsp + 8 ||
+            after.fs != active_fs || after.rax != status)
+            throw std::runtime_error(bad_return);
+        ++main_services;
+        return true;
+    };
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
@@ -359,41 +558,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return false;
         const auto& binding = *startup.targets.at(site.trap_pc);
         const auto before = event.exit.state;
-        std::array<uint8_t, 8> slot{};
-        std::array<uint8_t, 2> stub{};
         if (!binding_matches(binding, site.trap_pc) ||
             before.fs != active_fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
             !(callback ? allocator_callback(engine, startup, *callback, before)
                        : service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard, queue)) ||
-            engine.memory().read(binding.target, slot) != cpu::CopyResult::ok ||
-            std::bit_cast<uint64_t>(slot) != site.trap_pc ||
-            engine.memory().read(site.trap_pc, stub) != cpu::CopyResult::ok ||
-            stub != std::array<uint8_t, 2>{0xcc, 0xc3})
+            !service_slot_and_stub(engine, binding.target, site.trap_pc))
             throw std::runtime_error(bad_call);
-        if (cancel.stop_requested() || elapsed == max_ticks ||
-            std::chrono::steady_clock::now() >= deadline) {
-            event = dispatch({}, site.return_pc);
-            return false;
-        }
-
-        const auto status = invoke(before);
-        // Launch suspends the caller at its trap. Only _Release can
-        // enable that caller's RET after the worker owns its arguments.
-        if (waiting_parent && waiting_parent->thread == event.thread) return true;
-        if (joining && joining->thread == event.thread) return true;
-        engine.set_rax(event.thread, status);
-        last_state.rax = status;
-        // Only a verified ordinary service may request this shortcut. The
-        // separate submission path continues to execute its guest RET.
-        event = dispatch({}, site.return_pc, returned_dcbs ? &event : nullptr);
-        if (event.exit.reason != cpu::Reason::stopped) return false;
-        const auto& after = event.exit.state;
-        if (after.rip != site.return_pc || after.rsp != before.rsp + 8 ||
-            after.fs != active_fs || after.rax != status)
-            throw std::runtime_error(bad_return);
-        ++main_services;
-        return true;
+        return platform_budget(site.return_pc) &&
+               finish_platform_call(site.return_pc, before, invoke(before), bad_return);
     };
     auto run_scalar = [&](Service service, uint64_t operation, auto run) -> std::optional<bool> {
         switch (service) {
@@ -460,202 +633,137 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool dynamic_agc_active = false;
     DynamicScratchState dynamic_scratch;
     services::Random random;
-    auto dynamic_agc_call = [&]() -> std::optional<bool> {
-        if (!dynamic_agc || !dynamic_agc_active || event.exit.reason != cpu::Reason::service)
-            return std::nullopt;
-        const auto binding_it = startup.targets.find(event.exit.trap_pc);
-        if (binding_it == startup.targets.end()) return std::nullopt;
-        const auto& binding = *binding_it->second;
-        if (suspended_dcbs && main.continuation) {
-            const auto ret = stack_word(engine, event.exit.state.rsp);
-            const auto call = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
-            if (call) {
-                const auto scalar = run_scalar(call->service, call->output, [&](auto matches, auto invoke) {
-                    pending_boundary = true;
-                    return platform_call(*call, matches, invoke, "invalid_live_scalar_call", "invalid_live_scalar_return");
-                });
-                if (scalar) {
-                    if (*scalar) ++continued_calls;
-                    return scalar;
-                }
-            }
+    // The prepared loader plan lives for the whole dispatch. Trap addresses
+    // identify individual import records, including distinct importers of a NID.
+    std::unordered_map<uint64_t, DynamicImport> dynamic_imports;
+    if (dynamic_agc) {
+        dynamic_imports.reserve(startup.targets.size());
+        for (const auto& [pc, binding] : startup.targets) {
+            if (!binding) continue;
+            auto import = dynamic_import(*binding, pc);
+            // Dedicated frame, save, and audio handlers get the first look.
+            import.ordinary = import.matches &&
+                (!startup.graphics || pc != startup.graphics->trap_pc) &&
+                (!startup.agc_suspend_point || pc != startup.agc_suspend_point->trap_pc) &&
+                (!main.continuing_save_mount || pc != main.continuing_save_mount->trap_pc) &&
+                binding->required.module != "libSceNgs2.prx" &&
+                binding->required.module != "libScePad.prx" &&
+                !services::save_unmount_binding(*binding, pc) &&
+                std::ranges::none_of(main.update_upload, [pc](const auto& call) { return call.trap_pc == pc; });
+            dynamic_imports.emplace(pc, import);
         }
-        const auto& symbol = binding.symbol;
-        auto service = [&]() -> std::optional<Service> {
-            auto nid = [&](std::string_view value) {
-                return symbol.size() > value.size() && symbol.starts_with(value) && symbol[value.size()] == '#';
-            };
-            if (nid(cx_indirect_nid)) return Service::cx_indirect;
-            if (nid(cx_address_nid)) return Service::cx_address;
-            if (nid(cx_add_nid)) return Service::cx_add;
-            if (nid(sh_indirect_nid)) return Service::sh_indirect;
-            if (nid(sh_address_nid)) return Service::sh_address;
-            if (nid(sh_add_nid)) return Service::sh_add;
-            if (nid(uc_indirect_nid)) return Service::uc_indirect;
-            if (nid(uc_address_nid)) return Service::uc_address;
-            if (nid(uc_add_nid)) return Service::uc_add;
-            if (nid(interpolant_nid)) return Service::interpolant;
-            if (nid(prim_nid)) return Service::prim;
-            if (nid(sh_direct_nid)) return Service::sh_direct;
-            if (nid(compute_list_nid)) return Service::compute_list;
-            if (nid(compute_dispatch_nid)) return Service::compute_dispatch;
-            if (nid(event_write_nid)) return Service::event_write;
-            if (nid(scratch_nop_nid) || nid(scratch_write_nid) || nid(scratch_release_nid) || nid(scratch_wait_nid))
-                return Service::scratch;
-            if (nid(wait_safe_nid)) return Service::wait_safe;
-            if (nid(patch_write_nid) || nid(patch_wait_nid) || nid(patch_release_nid) ||
-                (nid(payload_nid) && dynamic_scratch.expects_patch()))
-                return Service::scratch_patch;
-            if (nid(payload_nid)) return Service::payload;
-            if (nid(acquire_nid)) return Service::acquire;
-            if (nid(draw_auto_nid)) return Service::draw_auto;
-            if (suspended_dcbs && services::rand_binding(binding, event.exit.trap_pc)) return Service::random;
-            if (suspended_dcbs && services::ngs2_voice_get_port_info_binding(binding, event.exit.trap_pc))
-                return Service::port_info;
-            if (suspended_dcbs && services::ngs2_voice_run_binding(binding, event.exit.trap_pc) &&
-                stack_word(engine, event.exit.state.rsp) == main.topology_bias + 0x184be)
-                return Service::sampler_gain;
-            if (services::memset_binding(binding, event.exit.trap_pc)) return Service::fill;
-            if (services::memcpy_binding(binding, event.exit.trap_pc)) return Service::copy;
-            return std::nullopt;
-        }();
-        if (!service) return std::nullopt;
-        auto is_nid = [&](std::string_view value) {
-            return symbol.size() > value.size() && symbol.starts_with(value) && symbol[value.size()] == '#';
-        };
-        // The current service trap is already the boundary claimed by this
-        // live import.  Let platform_call consume it without redispatching;
-        // unmatched imports leave the ordinary checkpoint path untouched.
-        pending_boundary = true;
-        const auto ret = stack_word(engine, event.exit.state.rsp);
-        std::array<uint8_t, 5> call{};
-        if (ret < 5 || !agc_text_range(ret - 5, call.size(), init.text_begin, init.text_end))
-            throw std::runtime_error("invalid_dynamic_agc_call");
-        engine.read(ret - 5, call);
-        const auto call_target = agc_relative_target(ret - 5, call);
-        if (call[0] != 0xe8 || !call_target ||
-            !agc_text_range(*call_target, 2, init.text_begin, init.text_end))
-            throw std::runtime_error("invalid_dynamic_agc_call");
-        const auto target = *call_target;
-        PlatformCall site{*service, event.exit.trap_pc, ret, event.exit.state.rsp, 0};
-        std::array<uint8_t, 2> target_prefix{};
-        engine.read(target, target_prefix);
-        const bool direct_plt = target_prefix == std::array<uint8_t, 2>{0xff, 0x25};
-        const bool plain_e9 = target_prefix[0] == 0xe9;
-        const auto thunk = plain_e9 ? target : 0;
-        const bool queue_wrapper = !direct_plt && !plain_e9 &&
-                                    (*service == Service::scratch_patch || *service == Service::payload ||
-                                     *service == Service::compute_dispatch || *service == Service::compute_list ||
-                                     *service == Service::sh_direct || *service == Service::interpolant ||
-                                     *service == Service::prim || *service == Service::draw_auto);
-        if (*service == Service::scratch_patch) {
-            site.length = is_nid(payload_nid) ? uint64_t(PatchOp::payload) :
-                          is_nid(patch_write_nid) ? uint64_t(PatchOp::write) :
-                          is_nid(patch_wait_nid) ? uint64_t(PatchOp::wait) : uint64_t(PatchOp::release);
-            site.options = queue_wrapper ? target : thunk;
-        } else site.options = queue_wrapper ? target : thunk;
-        if (*service == Service::prim && queue_wrapper &&
-            !conditional_prim_slot(engine, target, binding.target, init.text_begin, init.text_end)) {
-            const auto helper = dynamic_prim_tail_helper(engine, target, binding.target,
-                                                         init.text_begin, init.text_end);
-            if (!helper) throw std::runtime_error("invalid_dynamic_agc_call");
-            site.length = target;
-            site.options = *helper;
+    }
+    std::vector<Trap> ordered_traps;
+    if (dynamic_agc && fast_service_ret) {
+        ordered_traps.assign(traps.begin(), traps.end());
+        // The allowlist scanner stops on the first exact PC. Keep the same
+        // entries and preserve the order of any duplicate PC.
+        std::stable_partition(ordered_traps.begin(), ordered_traps.end(), [&](Trap trap) {
+            const auto found = dynamic_imports.find(trap.pc);
+            return found != dynamic_imports.end() && found->second.matches;
+        });
+        traps = ordered_traps;
+    }
+    auto dynamic_agc_call = [&](const DynamicImport& import) -> std::optional<bool> {
+        if (!dynamic_agc_active || !import.service) return std::nullopt;
+        const auto pc = event.exit.trap_pc;
+        const auto before = event.exit.state;
+        const auto& binding = *import.binding;
+        auto service = *import.service;
+        if (import.scalar) {
+            if (!suspended_dcbs || !main.continuation) return std::nullopt;
+            const auto ret = stack_word(engine, before.rsp);
+            if (!dynamic_scalar_frame(*main.continuation, event.exit, ret)) return std::nullopt;
+            if (cancel.stop_requested()) engine.cancel();
+            if (before.fs != active_fs || before.rsp >= regs.rsp ||
+                !service_call(engine, init, ret, binding.target) ||
+                !service_slot_and_stub(engine, binding.target, pc))
+                throw std::runtime_error("invalid_live_scalar_call");
+            if (!platform_budget(ret)) return false;
+            return run_scalar(service, import.operation, [&](auto, auto invoke) {
+                const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
+                if (ok) ++continued_calls;
+                return ok;
+            });
         }
-        auto run = [&](auto matches, auto invoke) {
-            return platform_call(site, matches, invoke, "invalid_dynamic_agc_call",
-                                 "invalid_dynamic_agc_return", site.options, false, nullptr,
-                                          queue_wrapper ? &site : nullptr);
+        if ((service == Service::random || service == Service::port_info ||
+             service == Service::sampler_gain) && !suspended_dcbs) return std::nullopt;
+        const auto ret = stack_word(engine, before.rsp);
+        if (service == Service::sampler_gain && ret != main.topology_bias + 0x184be) return std::nullopt;
+        if (service == Service::payload && dynamic_scratch.expects_patch()) service = Service::scratch_patch;
+
+        // The enclosing checkpoint has already consumed this service trap.
+        if (cancel.stop_requested()) engine.cancel();
+        if (!import.matches || before.fs != active_fs ||
+            (before.rsp & 15) != 8 || before.rsp >= regs.rsp ||
+            !dynamic_service_call(engine, init, service, ret, binding.target, import.operation) ||
+            !service_slot_and_stub(engine, binding.target, pc))
+            throw std::runtime_error("invalid_dynamic_agc_call");
+        auto run = [&](auto invoke) {
+            return platform_budget(ret) &&
+                   finish_platform_call(ret, before, invoke(before), "invalid_dynamic_agc_return");
         };
-        switch (*service) {
+        switch (service) {
         case Service::cx_indirect:
         case Service::sh_indirect:
         case Service::uc_indirect: {
-            const auto header = *service == Service::cx_indirect ? indirect::cx :
-                                *service == Service::sh_indirect ? indirect::sh : indirect::uc;
-            const auto matcher = *service == Service::cx_indirect ? cx_indirect_binding :
-                                 *service == Service::sh_indirect ? sh_indirect_binding : uc_indirect_binding;
-            const auto ok = run(matcher, [&](const auto& args) {
+            const auto header = service == Service::cx_indirect ? indirect::cx :
+                                service == Service::sh_indirect ? indirect::sh : indirect::uc;
+            return run([&](const auto& args) {
                 return dynamic_agc_state.indirect(engine, args, header).packet;
             });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
         }
         case Service::cx_address:
         case Service::sh_address:
         case Service::uc_address: {
-            const auto header = *service == Service::cx_address ? indirect::cx :
-                                *service == Service::sh_address ? indirect::sh : indirect::uc;
-            const auto matcher = *service == Service::cx_address ? cx_address_binding :
-                                 *service == Service::sh_address ? sh_address_binding : uc_address_binding;
-            const auto ok = run(matcher, [&](const auto& args) {
+            const auto header = service == Service::cx_address ? indirect::cx :
+                                service == Service::sh_address ? indirect::sh : indirect::uc;
+            return run([&](const auto& args) {
                 dynamic_agc_state.address(engine, args, header);
                 return uint64_t{};
             });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
         }
         case Service::cx_add:
         case Service::sh_add:
         case Service::uc_add: {
-            const auto header = *service == Service::cx_add ? indirect::cx :
-                                *service == Service::sh_add ? indirect::sh : indirect::uc;
-            const auto matcher = *service == Service::cx_add ? cx_add_binding :
-                                 *service == Service::sh_add ? sh_add_binding : uc_add_binding;
-            const auto ok = run(matcher, [&](const auto& args) {
+            const auto header = service == Service::cx_add ? indirect::cx :
+                                service == Service::sh_add ? indirect::sh : indirect::uc;
+            return run([&](const auto& args) {
                 dynamic_agc_state.add(engine, args, header);
                 return uint64_t{};
             });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
         }
         case Service::copy:
-            {
-            const auto ok = run(services::memcpy_binding, [&](const auto& args) {
-                    if (dynamic_scratch.copy(engine, args)) return args.rdi;
-                    if (!dynamic_agc_state.copy(engine, args))
-                        return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
-                    return args.rdi;
-                });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
-            }
-        case Service::fill: {
-            const auto ok = run(services::memset_binding, [&](const auto& args) {
+            return run([&](const auto& args) {
+                if (dynamic_scratch.copy(engine, args)) return args.rdi;
+                if (!dynamic_agc_state.copy(engine, args))
+                    return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                return args.rdi;
+            });
+        case Service::fill:
+            return run([&](const auto& args) {
                 if (on_dcb && returned_dcbs && returned_dcbs == suspended_dcbs &&
                     event.thread == main_thread && !joining)
                     return services::guest_owned_memset(engine.memory(), heap, args.rdi, args.rsi, args.rdx);
                 return services::guest_memset(engine.memory(), args.rdi, args.rsi, args.rdx);
             });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
-        }
-        case Service::scratch: {
-            const auto op = is_nid(scratch_nop_nid) ? ScratchOp::nop :
-                            is_nid(scratch_write_nid) ? ScratchOp::write :
-                            is_nid(scratch_release_nid) ? ScratchOp::release : ScratchOp::wait;
-            const auto ok = run(op == ScratchOp::nop ? scratch_nop_binding :
-                                op == ScratchOp::write ? scratch_write_binding :
-                                op == ScratchOp::release ? scratch_release_binding : scratch_wait_binding,
-                                [&](const auto& args) { return dynamic_scratch.scratch(engine, args, op); });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
-        }
-        case Service::scratch_patch: {
-            const auto op = is_nid(payload_nid) ? PatchOp::payload :
-                            is_nid(patch_write_nid) ? PatchOp::write :
-                            is_nid(patch_wait_nid) ? PatchOp::wait : PatchOp::release;
-            const auto ok = run(op == PatchOp::payload ? payload_binding :
-                                op == PatchOp::write ? patch_write_binding :
-                                op == PatchOp::wait ? patch_wait_binding : patch_release_binding,
-                                [&](const auto& args) { return dynamic_scratch.patch(engine, args, op); });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
-        }
+        case Service::scratch:
+            return run([&](const auto& args) {
+                return dynamic_scratch.scratch(engine, args, ScratchOp(import.operation));
+            });
+        case Service::scratch_patch:
+            return run([&](const auto& args) {
+                return dynamic_scratch.patch(engine, args, PatchOp(import.operation));
+            });
         case Service::acquire: {
-            const auto ok = run(acquire_binding, [&](const auto& args) {
+            return run([&](const auto& args) {
                 return dynamic_scratch.acquire(engine, args);
             });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
         }
         case Service::interpolant:
         case Service::prim: {
-            const auto ok = run(*service == Service::prim ? prim_binding : interpolant_binding,
-                                [&](const auto& args) {
-                const bool primitive = *service == Service::prim;
+            return run([&](const auto& args) {
+                const bool primitive = service == Service::prim;
                 const auto geometry = primitive ? args.rcx : args.rsi;
                 const auto* gs = shaders.verified(engine.memory(), geometry);
                 if (!gs || gs->type != 2)
@@ -667,21 +775,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_dynamic_interpolant_shader");
                 return agc_pixel_mapping(engine, args.rdi, geometry, args.rdx);
             });
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
         }
         case Service::random: {
-            const auto ok = run(services::rand_binding, [&](const auto&) { return random.next(); });
+            const auto ok = run([&](const auto&) { return random.next(); });
             if (ok) ++continued_calls;
             return ok;
         }
         case Service::port_info: {
             auto owner = std::ranges::find_if(main.update_calls, [&](const auto& candidate) {
-                return candidate.service == *service && candidate.trap_pc == site.trap_pc &&
-                       candidate.return_pc == site.return_pc && candidate.rsp == site.rsp;
+                return candidate.service == service && candidate.trap_pc == pc &&
+                       candidate.return_pc == ret && candidate.rsp == before.rsp;
             });
             if (owner == main.update_calls.end())
                 throw std::runtime_error("unverified_live_platform_caller");
-            const auto ok = run(services::ngs2_voice_get_port_info_binding, [&](const auto& args) {
+            const auto ok = run([&](const auto& args) {
                 const auto index = stack_word(engine, args.rsp + 32);
                 if (args.rbp != args.rsp + 72 || args.rdx != owner->output || args.rcx != 24 ||
                     index >= services::Ngs2::sampler_voices ||
@@ -697,7 +804,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             // Same gain builder as startup, now called at ordinary update
             // depth. The stored command frame and NGS2's owned voice routing
             // authorize the update instead of the first-frame stack address.
-            const auto ok = run(services::ngs2_voice_run_binding, [&](const auto& args) {
+            const auto ok = run([&](const auto& args) {
                 if (args.rsp > UINT64_MAX - 56 || args.rbp != args.rsp + 56 ||
                     args.rsi != args.rsp + 32 || stack_word(engine, args.rsp + 24) != args.rdi ||
                     args.rdx != 1)
@@ -712,33 +819,27 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::draw_auto: {
             uint64_t dcb{}, draw_packet{};
             uint32_t draw_count{};
-            const auto ok = run(draw_auto_binding, [&](const auto& args) {
+            const auto ok = run([&](const auto& args) {
                 dcb = args.rdi;
                 draw_count = static_cast<uint32_t>(args.rsi);
                 draw_packet = dynamic_agc_state.draw(engine, args);
                 return draw_packet;
             });
             if (ok) dynamic_agc_state.commit_draw(engine, dcb, draw_packet, draw_count);
-            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+            return ok;
         }
         case Service::sh_direct:
-            return run(sh_direct_binding, [&](const auto& args) { return agc_sh_register_range(engine, args); })
-                ? std::optional<bool>{true} : std::optional<bool>{false};
+            return run([&](const auto& args) { return agc_sh_register_range(engine, args); });
         case Service::compute_list:
-            return run(compute_list_binding, [&](const auto& args) { return agc_compute_list(engine, args); })
-                ? std::optional<bool>{true} : std::optional<bool>{false};
+            return run([&](const auto& args) { return agc_compute_list(engine, args); });
         case Service::compute_dispatch:
-            return run(compute_dispatch_binding, [&](const auto& args) { return agc_compute_dispatch(engine, args); })
-                ? std::optional<bool>{true} : std::optional<bool>{false};
+            return run([&](const auto& args) { return agc_compute_dispatch(engine, args); });
         case Service::payload:
-            return run(payload_binding, [&](const auto& args) { return agc_packet_payload_address(engine, args); })
-                ? std::optional<bool>{true} : std::optional<bool>{false};
+            return run([&](const auto& args) { return agc_packet_payload_address(engine, args); });
         case Service::wait_safe:
-            return run(wait_safe_binding, [&](const auto& args) { return agc_wait_safe(engine, args, video_out); })
-                ? std::optional<bool>{true} : std::optional<bool>{false};
+            return run([&](const auto& args) { return agc_wait_safe(engine, args, video_out); });
         case Service::event_write:
-            return run(event_write_binding, [&](const auto& args) { return agc_event_write(engine, args); })
-                ? std::optional<bool>{true} : std::optional<bool>{false};
+            return run([&](const auto& args) { return agc_event_write(engine, args); });
         default: return std::nullopt;
         }
     };
@@ -925,9 +1026,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     CycleSync cycle_sync;
     OuterViewport stream_viewport{};
     SurfaceAppend stream_surface;
-    PostPixelSurfaceSync post_pixel_sync;
+    std::optional<PostPixelSurfaceSync> post_pixel_sync;
     std::optional<PostPixelSurfaceSync::Completion> completed_post_pixel_sync;
-    PostSurfaceSamplerSync post_surface_sampler;
+    std::optional<PostSurfaceSamplerSync> post_surface_sampler;
     std::optional<IndexedSamplerBinding> post_surface_binding;
     std::optional<PostPixelSurfaceSync::Completion> post_surface_sampler_done;
     PostSamplerUc post_sampler_uc;
@@ -1151,15 +1252,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
     bool copied_pad_history = false;
+    bool uc_checkpoint_begun = false;
     for (;;) {
         if (cancel.stop_requested() && post_sampler_tail)
             post_sampler_tail.reset();
         // Consume before any early exit or continuation, even for non-graphics services.
         const auto previous_stream = stream_history.consume(cancel);
-        uc_pair.begin(cancel);
-        auto successor = std::exchange(stream_successor, std::nullopt);
-        auto sync_predecessor = std::exchange(post_pixel_sync, {});
-        auto sampler_sync = std::exchange(post_surface_sampler, {});
+        if (!std::exchange(uc_checkpoint_begun, false)) uc_pair.begin(cancel);
+        auto successor = take_pending(stream_successor);
+        // Move retained command snapshots only when a predecessor was armed.
+        auto sync_predecessor = take_pending(post_pixel_sync);
+        auto sampler_sync = take_pending(post_surface_sampler);
         const bool continuing_restore = successor && successor->continuing();
         const bool post_pixel_color = successor && successor->color_append();
         auto cycle_compute = cycle_sync.take_compute();
@@ -1302,11 +1405,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             };
             if (event.exit.reason != cpu::Reason::service || event.exit.state.fs != active_fs ||
                 event.exit.state.rsp >= regs.rsp ||
-                ((completed_post_pixel_sync || sampler_sync.pending()) && !startup.targets.contains(event.exit.trap_pc))) {
+                ((completed_post_pixel_sync || (sampler_sync && sampler_sync->pending())) &&
+                 !startup.targets.contains(event.exit.trap_pc))) {
                 if (completed_post_pixel_sync) diagnose_sampler(completed_post_pixel_sync);
                 return event;
             }
-            const auto& binding = *startup.targets.at(event.exit.trap_pc);
+            const auto import = dynamic_imports.find(event.exit.trap_pc);
+            const auto& binding = import != dynamic_imports.end() ? *import->second.binding :
+                                  *startup.targets.at(event.exit.trap_pc);
             if (on_dcb && startup.graphics && event.exit.trap_pc == startup.graphics->trap_pc) {
                 const auto before = event.exit.state;
                 const auto ret = stack_word(engine, before.rsp);
@@ -1686,10 +1792,32 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!copying_pad_history) ++frame_site;
                 continue;
             }
-            if (dynamic_agc) {
-                if (const auto handled = dynamic_agc_call(); handled) {
-                    if (*handled) continue;
-                    return event;
+            if (import != dynamic_imports.end()) {
+                if (const auto handled = dynamic_agc_call(import->second); handled) {
+                    if (!*handled) return event;
+                    if (fast_service_ret && runnable.size() == 1 && suspended_dcbs && returned_dcbs == suspended_dcbs &&
+                        !joining && !waiting_parent && !pending_save_lookup &&
+                        !completed_post_pixel_sync && !post_surface_sampler_done && !post_sampler_tail) {
+                        // This iteration already consumed the legacy predecessor
+                        // snapshots. Dynamic services do not publish new ones.
+                        const auto advance = [&] {
+                            uc_pair.begin(cancel);
+                            if (cancel.stop_requested()) engine.cancel();
+                            return dispatch(traps, main.return_pc);
+                        };
+                        const auto ordinary = [&]() -> std::optional<bool> {
+                            if (event.exit.reason != cpu::Reason::service || event.thread != main_thread ||
+                                event.exit.state.fs != active_fs || event.exit.state.rsp >= regs.rsp)
+                                return std::nullopt;
+                            const auto next_import = dynamic_imports.find(event.exit.trap_pc);
+                            if (next_import == dynamic_imports.end() || !next_import->second.ordinary)
+                                return std::nullopt;
+                            return dynamic_agc_call(next_import->second);
+                        };
+                        if (!drain_dynamic_services(event, pending_boundary, advance, ordinary)) return event;
+                        uc_checkpoint_begun = true;
+                    }
+                    continue;
                 }
             }
             const bool agc_import = binding.required.module && *binding.required.module == "libSceAgc.prx" &&
@@ -1784,9 +1912,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         first->source == 16 && args.rsi == 16 && !args.rdx && first->callers &&
                         first->callers->matches(args, word))
                         post_surface_binding = indexed_sampler_binding(main, command_buffer, word, read_index);
-                    if (site && post_surface_binding && sampler_sync.begin(engine, completed_post_pixel_sync, *site,
-                            allocation, context, published_context, cancel, true))
-                        diagnostic.reset();
+                    if (site && post_surface_binding) {
+                        if (!sampler_sync) sampler_sync.emplace();
+                        if (sampler_sync->begin(engine, completed_post_pixel_sync, *site,
+                                allocation, context, published_context, cancel, true))
+                            diagnostic.reset();
+                    }
                 } catch (...) {
                     // Leave an unreadable candidate at the original terminal trap.
                 }
@@ -1830,8 +1961,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (owned_post_sampler_uc) {
                 post_sampler_uc_step = true;
                 next = *owned_post_sampler_uc;
-            } else if (sampler_sync.pending()) {
-                const auto* op = sampler_sync.select(*main.post_surface_sampler_sync, event.exit.trap_pc,
+            } else if (sampler_sync && sampler_sync->pending()) {
+                const auto* op = sampler_sync->select(*main.post_surface_sampler_sync, event.exit.trap_pc,
                                                      ret, event.exit.state.rsp);
                 if (!standalone_sync_ready() || !op || cancel.stop_requested()) return event;
                 post_surface_sampler_step = true;
@@ -1843,10 +1974,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !successor->registered_color_call(main, *registered) ||
                     !registered->callers->matches(event.exit.state, word)) return event;
                 next = *registered;
-            } else if (sync_predecessor.pending()) {
-                const auto* surface_sync = sync_predecessor.select(main, event.exit.trap_pc, ret, event.exit.state.rsp);
+            } else if (sync_predecessor && sync_predecessor->pending()) {
+                const auto* surface_sync = sync_predecessor->select(main, event.exit.trap_pc, ret, event.exit.state.rsp);
                 if (!standalone_sync_ready() || !surface_sync ||
-                    (sync_predecessor.first() && (scratch_ready || relocated || acquire_label || acquire_builder || global_pending)))
+                    (sync_predecessor->first() && (scratch_ready || relocated || acquire_label || acquire_builder || global_pending)))
                     return event;
                 post_pixel_sync_step = true;
                 next = *surface_sync;
@@ -3007,10 +3138,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const CommandAllocation allocation{command_buffer, command_base, queue_generation,
                                                    pixel_cursor.end, pixel_cursor.table};
                 if (post_pixel_sync_step)
-                    sync_predecessor.authorize(engine, *main.post_pixel_surface_sync, call, args, agc.initialized(),
+                    sync_predecessor->authorize(engine, *main.post_pixel_surface_sync, call, args, agc.initialized(),
                         allocation, context, published_context, cancel, rejected_event_caller, word);
                 if (post_surface_sampler_step)
-                    sampler_sync.authorize(engine, *main.post_surface_sampler_sync, call, args, agc.initialized(),
+                    sampler_sync->authorize(engine, *main.post_surface_sampler_sync, call, args, agc.initialized(),
                         allocation, context, published_context, cancel, rejected_event_caller, word,
                         [&](uint64_t parent) {
                             const auto& frame = *main.post_surface_sampler_sync->calls.front().callers;
@@ -5089,9 +5220,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 post_sampler_tail->phase == 2 && uc_owner.operation == UcOperation::direct_vertices &&
                 call.service == Service::uc_copy)
                 post_sampler_tail->config_copied();
-            if (post_pixel_color && stream_surface_site && call.service == Service::cx_add && main.post_pixel_surface_sync)
-                post_pixel_sync.published({command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
-                                          published_context.list, call.callers->parent);
+            if (post_pixel_color && stream_surface_site && call.service == Service::cx_add && main.post_pixel_surface_sync) {
+                if (!post_pixel_sync) post_pixel_sync.emplace();
+                post_pixel_sync->published({command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
+                                           published_context.list, call.callers->parent);
+            }
             if (topology_step && call.service == Service::uc_add) {
                 successor->phase = StreamTopology::Phase::primitive;
                 stream_successor = *successor;
@@ -5232,7 +5365,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto prior_libc = continued_calls;
         sync_builder.returned(call);
         if (post_pixel_sync_step) {
-            if (auto done = sync_predecessor.returned(engine, *main.post_pixel_surface_sync, call.service)) {
+            if (auto done = sync_predecessor->returned(engine, *main.post_pixel_surface_sync, call.service)) {
                 const auto end = done->allocation.end;
                 if (!valid_command_buffer(engine, command_buffer, command_base, end, false, pixel_cursor.table))
                     throw std::runtime_error("post_pixel_sync_final_cursor");
@@ -5241,7 +5374,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else post_pixel_sync = std::move(sync_predecessor);
         }
         if (post_surface_sampler_step) {
-            if (auto done = sampler_sync.returned(engine, *main.post_surface_sampler_sync, call.service, cancel)) {
+            if (auto done = sampler_sync->returned(engine, *main.post_surface_sampler_sync, call.service, cancel)) {
                 restart_end = pixel_cursor.end = done->allocation.end;
                 post_surface_binding.reset();
                 post_surface_sampler_done = std::move(done);

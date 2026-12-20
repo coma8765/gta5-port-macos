@@ -16,6 +16,11 @@
 #define PS5_NATIVE_CHECKED_RET 1
 #endif
 
+#if __has_include(<unicorn/x86-resident-dispatch.h>)
+#include <unicorn/x86-resident-dispatch.h>
+#define PS5_NATIVE_RESIDENT_DISPATCH 1
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -242,6 +247,10 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         bool at_service{};
     };
     std::vector<Thread> threads;
+    // While resident, the engine owns this thread's registers. All other
+    // threads own their saved context, and the allocation survives switches.
+    uc_context* resident{};
+    bool resident_dispatch{};
     std::unique_ptr<rosetta::Worker> worker;
     bool batch_complement_copy{};
     Clock::time_point deadline;
@@ -256,6 +265,39 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         Context context(raw, uc_context_free);
         check(uc_context_save(engine.get(), raw));
         return context;
+    }
+
+    void spill_resident() {
+        if (!resident) return;
+        check(uc_context_save(engine.get(), resident));
+        resident = nullptr;
+    }
+
+    void load_context(uc_context* context) {
+        if (resident == context) return;
+        spill_resident();
+        check(uc_context_restore(engine.get(), context));
+        if (resident_dispatch) resident = context;
+    }
+
+    void read_register(uc_context* context, int reg, void* value) const {
+        check(resident == context ? uc_reg_read(engine.get(), reg, value)
+                                  : uc_context_reg_read(context, reg, value));
+    }
+
+    void write_register(uc_context* context, int reg, const void* value) {
+        check(resident == context ? uc_reg_write(engine.get(), reg, value)
+                                  : uc_context_reg_write(context, reg, value));
+    }
+
+    uc_err resume_execution(std::optional<uint64_t> retry_pc) {
+        if (retry_pc) return uc_emu_start(engine.get(), *retry_pc, UINT64_MAX, 0, 0);
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+        if (resident) return uc_x86_resume_resident_dispatch(engine.get());
+#endif
+        uint64_t pc{};
+        check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
+        return uc_emu_start(engine.get(), pc, UINT64_MAX, 0, 0);
     }
 
     void halt(Reason why, const char* message = "") {
@@ -279,11 +321,62 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     enum class Correction { none, vex, rounds, paeth, fill, copy, complement };
 
 #ifdef PS5_NATIVE_CHECKED_GUARD
+    // Keep this conservative alongside correct_vex(), vector_step(), and
+    // bmi_step(). Only classify opcodes after Unicorn decoded their full
+    // prefix, opcode and ModRM. Operand-level rejections still use the hook.
+    static bool vex_may_need_hook(const uint8_t* op, size_t size) {
+        const bool vex3 = op[0] == 0xc4;
+        const size_t prefix = vex3 ? 3 : 2;
+        if (size < prefix + 2) return true;
+        const auto opcode = op[prefix];
+        if (vex3 && opcode == 0xf7) return true; // BMI2
+        const unsigned map = vex3 ? op[1] & 31 : 1;
+        switch (map) {
+        case 1:
+            switch (opcode) {
+            case 0x58: case 0x59: case 0x5e:
+                return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
+            case 0x10: case 0x11: case 0x13:
+            case 0x57: case 0x62: case 0x6e: case 0x6f: case 0x70:
+            case 0x76: case 0x77:
+            case 0x7e: case 0x7f: case 0xd6: case 0xdb: case 0xdf:
+            case 0xef: case 0xfa: case 0xfe:
+                return true;
+            default:
+                return false;
+            }
+        case 2:
+            switch (opcode) {
+            case 0x18: case 0x31: case 0x3f: case 0x45: case 0x47: case 0x58:
+            case 0xa9: case 0xab: case 0xad: case 0xaf:
+                return true;
+            default:
+                return false;
+            }
+        case 3:
+            return opcode == 0x16 || opcode == 0x22 || opcode == 0x4a;
+        default:
+            return false;
+        }
+    }
+
     // Keep this paired with correction(). Use only decoded bytes inside
     // this instruction, conservatively declining any possible pattern.
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
         if (size < 3 || size > 9 || size == 7) return true;
-        if ((op[0] & 0xfe) == 0xc4) return false;
+        // Only decoded C5 forms that correct_vex always delegates. VMOVUPS
+        // cannot encode the extended SIB handled by vector_step. Preserve
+        // reserved-vvvv rejection and the wide VMOVUPD memory correction.
+        if (op[0] == 0xc5 && size >= 4) {
+            if (op[2] == 0x10 || op[2] == 0x11) {
+                const auto pp = op[1] & 3;
+                return pp >= 2 || (pp == 0 && (op[1] & 0x78) == 0x78) ||
+                    (pp == 1 && (!(op[1] & 4) || op[3] >= 0xc0));
+            }
+            if (op[2] == 0x28 || op[2] == 0x29 || op[2] == 0x2a || op[2] == 0x2c)
+                return true;
+        }
+        if ((op[0] & 0xfe) == 0xc4) return !vex_may_need_hook(op, size);
         if (size == 3)
             return !((op[0] == 0x8b && op[1] == 0x45) ||
                      (op[0] == 0x8a && op[1] == 0x4d));
@@ -368,10 +461,12 @@ class Unicorn final : public Engine, private CheckedInstructionState {
 #ifdef PS5_TEST_DEADLINE_POLLS
             const auto before = self.remaining;
 #endif
-            auto cancelled = [&] { return std::atomic_ref(self.cancelled).load(std::memory_order_relaxed); };
+            auto cancelled = [&] { return std::atomic_ref(self.cancelled).load(std::memory_order_relaxed) != 0; };
             auto poll = [&] { return !self.deadline_expired(); };
-            if (!complement_copy::batch<false>(uc, self.checked, op, pc, self.checkpoint, self.remaining, self.worker.get(), poll, cancelled) ||
-                !complement_copy::batch<true>(uc, self.checked, op, pc, self.checkpoint, self.remaining, self.worker.get(), poll, cancelled))
+            if (!complement_copy::batch<false>(uc, self.checked, op, pc, self.checkpoint, self.remaining,
+                                               self.worker.get(), poll, cancelled) ||
+                !complement_copy::batch<true>(uc, self.checked, op, pc, self.checkpoint, self.remaining,
+                                              self.worker.get(), poll, cancelled))
                 self.halt(Reason::fault, self.worker ? "rosetta_batch_failed" : "complement_copy_commit_failed");
 #ifdef PS5_TEST_DEADLINE_POLLS
             if (self.remaining < before) ++complement_batches;
@@ -379,7 +474,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             return;
         }
         case Correction::vex:
-            const auto step = correct_vex(uc, self.checked, pc, size);
+            const auto step = correct_vex(uc, self.checked, pc, size, self.resident_dispatch);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
                     self.halt(Reason::fault, "invalid_instruction");
@@ -417,14 +512,25 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         execute_instruction(uc, self, pc, size);
     }
 
-    static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
-        auto& self = *static_cast<Unicorn*>(arg);
+    void classify_interrupt(uc_engine* uc, uint32_t vector) {
         // INT $3 also raises vector 3. Only the single-byte INT3 is a service trap.
-        uint8_t opcode{};
-        if (vector == 3 && uc_mem_read(uc, self.instruction_pc, &opcode, 1) == UC_ERR_OK &&
-            opcode == 0xcc)
-            self.halt(Reason::service, "int3");
-        else self.halt(Reason::fault, "unsupported_interrupt");
+        if (vector == 3) {
+            uint8_t opcode{};
+            const auto* cached = resident ? checked.cached_text(instruction_pc) : nullptr;
+            if ((cached || uc_mem_read(uc, instruction_pc, &opcode, 1) == UC_ERR_OK) &&
+                (cached ? *cached : opcode) == 0xcc) {
+                reason = Reason::service;
+                detail = "int3";
+                return;
+            }
+        }
+        reason = Reason::fault;
+        detail = "unsupported_interrupt";
+    }
+
+    static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
+        static_cast<Unicorn*>(arg)->classify_interrupt(uc, vector);
+        uc_emu_stop(uc);
     }
 
     static void syscall(uc_engine*, void* arg) {
@@ -437,6 +543,13 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     }
 
     Registers state() const {
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+        if (resident) {
+            std::array<uint64_t, 12> result;
+            uc_x86_read_resident_dispatch_regs(engine.get(), result.data());
+            return std::bit_cast<Registers>(result);
+        }
+#endif
         static constexpr std::array<int, 12> registers{
             UC_X86_REG_RIP, UC_X86_REG_RSP, UC_X86_REG_FS_BASE, UC_X86_REG_RAX,
             UC_X86_REG_RDI, UC_X86_REG_R11, UC_X86_REG_RSI, UC_X86_REG_RDX,
@@ -552,6 +665,7 @@ public:
 
     unsigned create(Registers regs) override {
         // Always start with pristine general, SIMD, flag and segment registers.
+        spill_resident();
         check(uc_context_restore(engine.get(), initial.get()));
         auto set = [&](int id, uint64_t value) { check(uc_reg_write(engine.get(), id, &value)); };
         set(UC_X86_REG_RIP, regs.rip);
@@ -583,55 +697,62 @@ public:
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
         uint64_t pc{}, sp{};
-        check(uc_context_reg_read(context, UC_X86_REG_RIP, &pc));
-        check(uc_context_reg_read(context, UC_X86_REG_RSP, &sp));
+        read_register(context, UC_X86_REG_RIP, &pc);
+        read_register(context, UC_X86_REG_RSP, &sp);
         if (!t.at_service || t.service_stop != entry || pc != entry || sp != rsp)
             throw std::runtime_error("invalid_service_context");
         const auto* op = checked.immutable_text(engine.get(), ret_instruction);
         if (!op || *op != 0xc3 || ret_instruction == entry)
             throw std::runtime_error("invalid_service_ret");
-        check(uc_context_reg_write(context, UC_X86_REG_RAX, &value));
-        check(uc_context_reg_write(context, UC_X86_REG_RIP, &ret_instruction));
+        write_register(context, UC_X86_REG_RAX, &value);
+        write_register(context, UC_X86_REG_RIP, &ret_instruction);
         t.at_service = false;
     }
 
     void set_rax(unsigned thread, uint64_t value) override {
-        check(uc_context_reg_write(threads.at(thread).saved.get(), UC_X86_REG_RAX, &value));
+        auto* context = threads.at(thread).saved.get();
+#ifdef UC_X86_RESIDENT_RAX
+        if (resident == context) {
+            uc_x86_write_resident_rax(engine.get(), value);
+            return;
+        }
+#endif
+        write_register(context, UC_X86_REG_RAX, &value);
     }
 
     std::array<float, 2> scalar_args(unsigned thread) override {
         auto* context = threads.at(thread).saved.get();
         std::array<float, 4> x{}, y{};
-        check(uc_context_reg_read(context, UC_X86_REG_XMM0, x.data()));
-        check(uc_context_reg_read(context, UC_X86_REG_XMM1, y.data()));
+        read_register(context, UC_X86_REG_XMM0, x.data());
+        read_register(context, UC_X86_REG_XMM1, y.data());
         return {x[0], y[0]};
     }
 
     void set_scalar_result(unsigned thread, float value) override {
         auto* context = threads.at(thread).saved.get();
         std::array<float, 4> lanes{};
-        check(uc_context_reg_read(context, UC_X86_REG_XMM0, lanes.data()));
+        read_register(context, UC_X86_REG_XMM0, lanes.data());
         lanes[0] = value;
-        check(uc_context_reg_write(context, UC_X86_REG_XMM0, lanes.data()));
+        write_register(context, UC_X86_REG_XMM0, lanes.data());
     }
 
     double double_arg(unsigned thread, unsigned index) override {
         if (index > 1) throw std::invalid_argument("invalid_double_arg");
         std::array<uint64_t, 2> xmm{};
-        check(uc_context_reg_read(threads.at(thread).saved.get(), index ? UC_X86_REG_XMM1 : UC_X86_REG_XMM0, xmm.data()));
+        read_register(threads.at(thread).saved.get(), index ? UC_X86_REG_XMM1 : UC_X86_REG_XMM0, xmm.data());
         return std::bit_cast<double>(xmm[0]);
     }
 
     void set_double_result(unsigned thread, double value) override {
         auto* context = threads.at(thread).saved.get();
         std::array<uint64_t, 2> xmm{};
-        check(uc_context_reg_read(context, UC_X86_REG_XMM0, xmm.data()));
+        read_register(context, UC_X86_REG_XMM0, xmm.data());
         xmm[0] = std::bit_cast<uint64_t>(value);
-        check(uc_context_reg_write(context, UC_X86_REG_XMM0, xmm.data()));
+        write_register(context, UC_X86_REG_XMM0, xmm.data());
     }
 
     void set_r11(unsigned thread, uint64_t value) override {
-        check(uc_context_reg_write(threads.at(thread).saved.get(), UC_X86_REG_R11, &value));
+        write_register(threads.at(thread).saved.get(), UC_X86_REG_R11, &value);
     }
 
 #ifdef PS5_NATIVE_CHECKED_RET
@@ -658,16 +779,30 @@ public:
         const auto* opcode = checked.immutable_text(engine.get(), pc);
         if (!opcode || *opcode != 0xc3) return std::nullopt;
         uint64_t word{};
-        if (uc_mem_read(engine.get(), rsp, &word, sizeof(word)) != UC_ERR_OK || word != stop ||
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+        const bool read = resident == t.saved.get()
+            ? uc_x86_read_resident_stack_word(engine.get(), rsp, &word)
+            : uc_mem_read(engine.get(), rsp, &word, sizeof(word)) == UC_ERR_OK;
+#else
+        const bool read = uc_mem_read(engine.get(), rsp, &word, sizeof(word)) == UC_ERR_OK;
+#endif
+        if (!read || word != stop ||
             std::atomic_ref(cancelled).load(std::memory_order_relaxed) || Clock::now() >= limit)
             return std::nullopt;
 
         // Match the one-instruction guard and its polling/accounting cadence.
         deadline = limit;
         if (((budget - 1) & 1023) == 0 && deadline_expired()) return std::nullopt;
-        std::array<uint64_t, 12> result{};
-        if (!uc_x86_commit_checked_ret(engine.get(), t.saved.get(), pc, rsp, stop, result.data()))
-            return std::nullopt;
+        std::array<uint64_t, 12> result;
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+        auto* context = t.saved.get();
+        const bool committed = resident == context
+            ? uc_x86_commit_resident_checked_ret(engine.get(), pc, rsp, stop, result.data())
+            : uc_x86_commit_checked_ret(engine.get(), context, pc, rsp, stop, result.data());
+#else
+        const bool committed = uc_x86_commit_checked_ret(engine.get(), t.saved.get(), pc, rsp, stop, result.data());
+#endif
+        if (!committed) return std::nullopt;
         remaining = budget - 1;
         checkpoint = instruction_pc = stop;
         service_stop = 0;
@@ -677,15 +812,14 @@ public:
         rejected_tail_write = false;
         reason = Reason::stopped;
         detail = "";
-        return Exit{Reason::stopped, {result[0], result[1], result[2], result[3],
-            result[4], result[5], result[6], result[7], result[8], result[9], result[10], result[11]}, {}};
+        return Exit{Reason::stopped, std::bit_cast<Registers>(result), {}};
     }
 #endif
 
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
-        check(uc_context_restore(engine.get(), context));
+        load_context(context);
         if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
         if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
         if (!budget) return {Reason::budget, state(), {}};
@@ -700,11 +834,16 @@ public:
         rejected_tail_write = false;
         detail = "";
         uc_err result;
-        uint64_t resume{};
-        check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &resume));
+        std::optional<uint64_t> retry_pc;
         for (;;) {
             instruction_pc = UINT64_MAX;
-            result = uc_emu_start(engine.get(), resume, UINT64_MAX, 0, 0);
+#ifdef UC_X86_CHECKED_INT3_EXIT
+            int3_exit = 0;
+#endif
+            result = resume_execution(retry_pc);
+#ifdef UC_X86_CHECKED_INT3_EXIT
+            if (int3_exit && result == UC_ERR_OK) classify_interrupt(engine.get(), 3);
+#endif
             if (result != UC_ERR_INSN_INVALID || reason != Reason::stopped) break;
             uint64_t pc{};
             check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
@@ -723,7 +862,7 @@ public:
                 result = UC_ERR_OK;
                 break;
             }
-            auto step = vector_step(engine.get(), checked, pc);
+            auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
                 if (step.detail && std::string_view(step.detail) != "invalid_instruction") {
@@ -734,15 +873,15 @@ public:
                 }
                 break;
             }
-            resume = step.next;
-            check(uc_reg_write(engine.get(), UC_X86_REG_RIP, &resume));
+            retry_pc = step.next;
+            check(uc_reg_write(engine.get(), UC_X86_REG_RIP, &step.next));
         }
         // A fetch fault can precede the next instruction hook. In that case
         // the saved bytes belong to a store that already completed.
         if (saved_start != UINT64_MAX && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
                             result == UC_ERR_WRITE_PROT))
             write(saved_start, std::span(saved).first(tail_end - saved_start));
-        check(uc_context_save(engine.get(), context));
+        if (resident != context) check(uc_context_save(engine.get(), context));
         const auto regs = state();
 #ifdef PS5_TEST_DEADLINE_POLLS
         check(uc_reg_read(engine.get(), UC_X86_REG_EFLAGS, &observed_flags));
@@ -776,8 +915,22 @@ public:
 #ifdef PS5_NATIVE_CHECKED_GUARD
         if (eligible) return;
         eligible = native_guard_eligible;
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+        // Stops are checked in the adapter. An empty Unicorn exit set avoids
+        // invalidating and resolving a dummy exit address after every run.
+        check(uc_ctl_exits_enable(engine.get()));
+#ifdef UC_X86_CHECKED_INT3_EXIT
+        direct_int3 = 1;
+#endif
+#endif
         check(uc_ctl_flush_tb(engine.get()));
         check(uc_x86_set_checked_guard(engine.get(), this));
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+#ifdef UC_X86_OWNED_CODE_RAM
+        uc_x86_enable_owned_code_ram(engine.get());
+#endif
+        resident_dispatch = true;
+#endif
 #endif
     }
 

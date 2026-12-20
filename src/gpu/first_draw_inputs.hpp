@@ -72,7 +72,8 @@ struct FillProducer {
 inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
                                         bool full_fragment_phase_view = false,
                                         WindowOffset initial_window_offset = WindowOffset::unknown,
-                                        std::span<const CapturedLinearImage> captured_linear = {}) {
+                                        std::span<const CapturedLinearImage> captured_linear = {},
+                                        const FrameCommands* paused_frame = nullptr) {
     validate_submission(capture, runtime_layout(capture.origin));
 
     std::vector<Snapshot> memory;
@@ -80,9 +81,11 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
     for (const auto& resource : capture.resources)
         memory.push_back({resource.address, resource.bytes});
 
-    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
-                                                      capture.commands.address,
-                                                      FramePolicy::generic);
+    std::optional<FrameCommands> local_frame;
+    if (!paused_frame)
+        local_frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
+                                                    capture.commands.address, FramePolicy::generic);
+    const auto& frame = paused_frame ? *paused_frame : *local_frame;
     const CommandEvent* draw = nullptr;
     for (const auto& event : frame.events) {
         const auto* candidate = std::get_if<CommandEvent>(&event);

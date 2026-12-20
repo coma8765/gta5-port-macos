@@ -53,7 +53,7 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
 // Unicorn may decode VEX instructions as legacy SSE and silently ignore
 // operands or upper-lane clearing. Intercept the same qualified encodings
 // as the invalid-instruction fallback when the backend already decoded one.
-inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t size) {
+inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t size, bool accelerated=false) {
     constexpr VectorStep delegate{0, {}, nullptr};
     std::array<uint8_t, 4> op{};
     if (memory.fetch(pc, std::span(op).first(std::min<size_t>(size, op.size()))) != CopyResult::ok) return {};
@@ -65,6 +65,6 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
         return delegate;
     }
     if (op[0] == 0xc4 && op[3] == 0xf7) return bmi_step(uc, memory, pc, size);
-    return vector_step(uc, memory, pc, size);
+    return vector_step(uc, memory, pc, size, accelerated);
 }
 }
