@@ -65,6 +65,8 @@ int main() {
     check(!memory.writes && memory.word == 0x1234);
 
     check(!reserve(page) && memory.word == base);
+    check(vm.contains(base, page) && !vm.contains(base, 0) && !vm.contains(base, 2 * page));
+    check(!vm.contains(base + 1, page) && !vm.contains(UINT64_MAX, page));
     check(!reserve(page, 4 * page) && memory.word == base + 4 * page);
     memory.word = 0;
     check(!reserve(3 * page) && memory.word == base + page);

@@ -7,6 +7,7 @@
 #include "services/scalar_math.hpp"
 
 #include <iostream>
+#include <thread>
 
 namespace ps5::runtime::live_profile {
 namespace {
@@ -44,6 +45,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const volatile std::sig_atomic_t& interrupted) {
     using scoped_detail::check;
     services::ScopedVm vm;
+    services::ScopedDirect direct;
+    services::ScopedMap mappings;
+    services::ScopedPosix posix;
     services::Heap heap;
     engine.map(heap.base, heap.capacity, 6);
     engine.map(heap.secondary_base, heap.secondary_capacity, 6);
@@ -67,6 +71,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const std::array threads{thread};
     Session session(engine, threads, 100000, 1000000,
                     std::chrono::steady_clock::now() + std::chrono::seconds(60));
+    // Session::dispatch can execute many budget slices between services.
+    std::jthread cancel([&](std::stop_token stop) {
+        while (!stop.stop_requested() && !interrupted)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (interrupted) engine.cancel();
+    });
     const auto& image = plan.modules.front();
     while (!interrupted) {
         const auto event = session.dispatch(allowed);
@@ -92,7 +102,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         check(regs.rsp >= top - scoped_stack_size && regs.rsp <= top - 8 &&
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
         progress.caller = std::bit_cast<uint64_t>(bytes);
-        check(std::ranges::any_of(image.module.segments, [&](const auto& s) {
+        check(bridge.accepts_tail(regs, progress.caller) || std::ranges::any_of(image.module.segments, [&](const auto& s) {
             return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
                    progress.caller - image.bias - s.vaddr < s.filesz;
         }), "invalid_scoped_return");
@@ -120,7 +130,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
         else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
-            value = vm.munmap(regs.rdi, regs.rsi);
+            value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
+        else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid)
+            value = mappings.map(engine, regs,
+                [&](auto start, auto size) { return vm.contains(start, size); },
+                [&](auto start, auto size) { return direct.contains(start, size); });
+        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
+            if (nid == services::scoped_direct_nids[2] && mappings.overlaps_physical(regs.rdi, regs.rsi))
+                value = 0x80020010u; // EBUSY, active mapping
+            else value = direct.dispatch(nid, engine.memory(), regs);
+        } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid))
+            value = posix.dispatch(nid, engine.memory(), regs, scoped_fs);
+        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
+            value = posix.dispatch_kernel(nid, engine.memory(), regs, scoped_fs);
         else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
             value = cxx.dispatch(nid, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
@@ -132,6 +154,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
             value = dispatch_scoped(engine, libc, b, pc, regs);
         else throw std::runtime_error("unsupported_scoped_service");
+        check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
+              std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
         ++progress.calls;
     }

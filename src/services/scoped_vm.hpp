@@ -77,6 +77,14 @@ public:
         return 0;
     }
 
+    bool contains(uint64_t start, uint64_t size) const {
+        if (!size || start % page || size % page) return false;
+        for (size_t i = 0; i < count; ++i)
+            if (start >= ranges[i].start && start < ranges[i].end && size <= ranges[i].end - start)
+                return true;
+        return false;
+    }
+
     // Only an exact live reservation can be removed. No unmapping of guest
     // pages, partial releases, or releases spanning adjacent reservations.
     uint32_t munmap(uint64_t address, uint64_t length) {
