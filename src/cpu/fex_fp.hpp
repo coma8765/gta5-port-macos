@@ -28,6 +28,41 @@ struct FexFloat {
         return true;
     }
 
+    // The reference handles VSUBSS as SSE SUBSS. Its first operand and
+    // merge lanes come from the destination and its high YMM half survives.
+    // The dispatcher checks zero YMMH and default masked MXCSR before entry.
+    // Admit only equivalent operands and effects, including sticky precision.
+    bool subtract(uint64_t (*xmm)[2], uint32_t word, uint32_t mxcsr) const {
+#if defined(__APPLE__) && defined(__aarch64__)
+        auto& dst = xmm[dest];
+        if (lhs != dest && (dst[0] != xmm[lhs][0] || dst[1] != xmm[lhs][1])) return false;
+        auto ordinary = [](uint32_t bits) {
+            const unsigned exponent = (bits >> 23) & 255;
+            return !(bits << 1) || (exponent && exponent != 255);
+        };
+        const uint32_t left = dst[0];
+        if (!ordinary(left) || !ordinary(word)) return false;
+        uint64_t control, saved, flags;
+        asm volatile("mrs %0, fpcr" : "=r"(control));
+        if (control) return false;
+        float result;
+        asm volatile("mrs %0, fpsr\n\t"
+                     "msr fpsr, xzr\n\t"
+                     "fsub %s2, %s3, %s4\n\t"
+                     "mrs %1, fpsr\n\t"
+                     "msr fpsr, %0"
+                     : "=&r"(saved), "=r"(flags), "=w"(result)
+                     : "w"(std::bit_cast<float>(left)), "w"(std::bit_cast<float>(word))
+                     : "memory");
+        const auto bits = std::bit_cast<uint32_t>(result);
+        if (!ordinary(bits) || ((flags & 16) && !(mxcsr & 32))) return false;
+        dst[0] = (dst[0] & 0xffffffff00000000ULL) | bits;
+        return true;
+#else
+        return false;
+#endif
+    }
+
     bool execute(uint64_t (*xmm)[2], uint32_t& mxcsr, const uint64_t* loaded = nullptr) const {
         if (!length || (mxcsr & ~63u) != 0x1f80) return false;
         uint32_t status = mxcsr;
@@ -123,28 +158,31 @@ inline FexFloat decode_float(std::span<const uint8_t> bytes) {
     return {n, dest, uint16_t(inputs), lhs, rhs, bytes[n - 2], fma && (bytes[2] & 128)};
 }
 
-// Decode separately from decode_float: the ModRM source is a GPR or
-// signed dword, never the XMM operand of a folded VMOV + arithmetic pair.
-inline FexFloat decode_convert_i32(std::span<const uint8_t> bytes, FexOperand& access) {
+// Keep legacy SSE compatibility checks separate from folded VMOV pairs.
+inline FexFloat decode_legacy_scalar(std::span<const uint8_t> bytes, FexOperand& access) {
     if (bytes.size() < 4) return {};
     const bool c4 = bytes[0] == 0xc4;
     const unsigned i = c4 ? 4 : 3;
     if (c4 ? (bytes.size() <= i || (bytes[1] & 31) != 1 || (bytes[2] & 128))
            : bytes[0] != 0xc5) return {};
-    if (bytes[i - 1] != 0x2a || (bytes[i - 2] & 7) != 2) return {};
+    const auto op = bytes[i - 1];
+    if ((op != 0x5c && op != 0x2a) || (bytes[i - 2] & 7) != 2) return {};
     const unsigned rex = (~bytes[1] >> 5) & (c4 ? 7 : 4);
     const unsigned dst = ((bytes[i] >> 3) & 7) | ((rex & 4) << 1);
-    const unsigned merge = (~bytes[i - 2] & 120) >> 3;
-    const unsigned id = (bytes[i] & 7) | ((rex & 1) << 3);
+    const unsigned lhs = (~bytes[i - 2] & 120) >> 3;
+    const unsigned rhs = (bytes[i] & 7) | ((rex & 1) << 3);
+    unsigned inputs = (1u << dst) | (1u << lhs);
     unsigned length = i + 1;
     if (bytes[i] < 0xc0) {
         access = decode_address(bytes, i, rex, {.width = 4});
         if (!access.length) return {};
         length = access.length;
+    } else if (op == 0x2a) {
+        access.inputs = 1u << rhs; // VCVTSI2SS uses a GPR
     } else {
-        access.inputs = 1u << id;
+        inputs |= 1u << rhs; // VSUBSS reads an XMM register
     }
-    return {length, dst, uint16_t((1u << dst) | (1u << merge)), merge, id, 0x2a, false};
+    return {length, dst, uint16_t(inputs), lhs, rhs, op, false};
 }
 
 // Memory scalar arithmetic is delegated to legacy SSE in the reference.

@@ -31,7 +31,8 @@ void differential(bool aot) {
     uint64_t pc = code;
     auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
                      uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,
-                     bool fp64 = false, bool legacy_alias = false, bool memory = false, bool pair = false) {
+                     bool fp64 = false, bool legacy_alias = false, bool memory = false, bool pair = false,
+                     uint32_t mode = 0x1f84, bool reference_only = false) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,        // vmovdqu ymm0,[rdi]
             0xc5,0xfe,0x6f,0x4f,0x20,   // vmovdqu ymm1,[rdi+32]
@@ -46,7 +47,7 @@ void differential(bool aot) {
             0xc5,0xfe,0x7f,0x57,0x40,
             0x0f,0xae,0x5f,0x60,0xcc,   // stmxcsr [rdi+96], int3
         });
-        State initial{{{dst, 11, 12, 13}, {lhs, 21, 22, 23}, {rhs, 31, 32, 33}, {0x1f84}}};
+        State initial{{{dst, 11, 12, 13}, {lhs, 21, 22, 23}, {rhs, 31, 32, 33}, {mode}}};
         if (!fp64)
             for (uint64_t i = 0; i < 3; ++i) initial[i][0] |= (100 + i) << 32;
         if (memory) initial[pair ? 2 : 0][2] = initial[pair ? 2 : 0][3] = 0;
@@ -78,7 +79,7 @@ void differential(bool aot) {
                 expected[0][2] = 12;
                 expected[0][3] = 13;
             }
-            check(result == expected, name);
+            if (!reference_only) check(result == expected, name);
         }
         pc += program.size();
     };
@@ -92,6 +93,28 @@ void differential(bool aot) {
           0x4b800000, 0, 0, false, false, true);
     trial("VCVTSI2SS merge fallback", {0xc5,0xf2,0x2a,0xc0}, 0, 1, 1,
           0x3f800000, 0, 0, false, true);
+    trial("VSUBSS register", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0, 0x3f800000,
+          0x40000000, 0, 0, false, false, true);
+    trial("VSUBSS signed zero", {0xc5,0xfa,0x5c,0xc2}, 0x80000000, 0, 0,
+          0x80000000, 0, 0, false, false, true);
+    trial("VSUBSS all alias", {0xc5,0xfa,0x5c,0xc0}, 0x40000000, 0, 0,
+          0, 0, 0, false, false, true);
+    trial("VSUBSS memory", {0xc5,0xfa,0x5c,0x47,0x40}, 0x40000000, 0, 0x40400000,
+          0xbf800000, 0, 0, false, false, true);
+    trial("VSUBSS unmasked invalid with exact inputs", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0,
+          0x3f800000, 0x40000000, 0, 0, false, false, true, false, 0x1f04);
+    // Legacy SUBSS can retain YMMH, use the old destination as lhs or
+    // select a different NaN payload. Compare the full state after fallback.
+    trial("VSUBSS alias rhs", {0xc5,0xf2,0x5c,0xc0}, 0x40000000, 0x40400000, 0,
+          0, 0, 0, false, false, true, false, 0x1f84, true);
+    trial("VSUBSS dirty upper", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0, 0x3f800000,
+          0x40000000, 0, 0, false, true);
+    trial("VSUBSS sNaN", {0xc5,0xfa,0x5c,0xc2}, 0xff812345, 0, 0x7fc54321,
+          0, 0, 0, false, false, true, false, 0x1f84, true);
+    trial("VSUBSS infinite memory", {0xc5,0xfa,0x5c,0x47,0x40}, 0x7f800000, 0, 0x7f800000,
+          0, 0, 0, false, false, true, false, 0x1f84, true);
+    trial("VSUBSS inexact", {0xc5,0xfa,0x5c,0xc2}, 0x3f800000, 0, 0x33000000,
+          0, 0, 0, false, false, true, false, 0x1f84, true);
     trial("VADDSS memory", {0xc5,0xfa,0x58,0x47,0x40}, 0x3f800000, 0, 0x40400000,
           0x40800000, 0, 0, false, false, true);
     trial("VMULSS memory", {0xc5,0xfa,0x59,0x47,0x40}, 0x40000000, 0, 0x40400000,

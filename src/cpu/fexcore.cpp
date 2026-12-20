@@ -413,8 +413,8 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                 b.fp = decode_float({p, left});
                 if (!b.fp.length) {
                     FexOperand access;
-                    b.fp = decode_scalar_access({p, left}, access);
-                    if (!b.fp.length) b.fp = decode_convert_i32({p, left}, access);
+                    b.fp = decode_legacy_scalar({p, left}, access);
+                    if (!b.fp.length) b.fp = decode_scalar_access({p, left}, access);
                     if (b.fp.length) {
                         b.regs.read = access.inputs;
                         b.zero_high = 1u << b.fp.dest;
@@ -1151,7 +1151,13 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 throw std::runtime_error("fex_mxcsr");
             have_mxcsr = true;
             if ((mxcsr & ~63u) != 0x1f80) return decline(Decline::fp_mode);
-            if (b.fp.opcode == 0x2a) {
+            if (b.fp.opcode == 0x5c) {
+                const uint32_t word = b.nmem
+                    ? FexAddress::capture(reinterpret_cast<const uint8_t*>(values[0]), false)
+                    : s.xmm.sse.data[b.fp.rhs][0];
+                if (!b.fp.subtract(s.xmm.sse.data, word, mxcsr)) return decline(Decline::fp_input);
+                x.loads += b.nmem;
+            } else if (b.fp.opcode == 0x2a) {
                 const uint32_t word = b.nmem
                     ? FexAddress::capture(reinterpret_cast<const uint8_t*>(values[0]), false)
                     : s.gregs[b.fp.rhs];
