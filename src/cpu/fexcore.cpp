@@ -352,7 +352,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             b.regs = regs;
             b.zero_high = zero_high;
         } else if (auto m = decode_operand({p, left}); m.length) {
-            if (!b.count && m.vex && !m.store && m.opcode == 0x10 && m.width <= 8) {
+            if (!b.count && m.legacy_scalar_load()) {
                 // Reference memory FMA is unsupported. Combine an explicit
                 // scalar load and its register consumer, never a guest mFMA.
                 const auto fp = decode_float({p + m.length, left - m.length});
@@ -364,7 +364,9 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                     b.regs.read = m.inputs;
                     b.regs.vread = fp.inputs;
                     b.regs.vwrite = (1u << fp.dest) | (1u << m.reg);
-                    b.zero_high = 1u << m.reg;
+                    // The helper updates only the loaded XMM. Its YMMH
+                    // remains an input, also on a partial VMOV commit.
+                    b.regs.vread |= 1u << m.reg;
                     b.accesses[b.nmem++].op = m;
                     break;
                 }
@@ -396,7 +398,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             }
             const unsigned bit = 1u << m.reg;
             const unsigned occupied = m.inputs | (m.vex ? 0 : bit);
-            const bool guard = m.vex && !m.store && m.width < 32;
+            const bool guard = m.vex && !m.store && m.width < 32 && !m.legacy_scalar_load();
             if (guard && (b.regs.vwrite & bit)) break;
             if (occupied & reserved) break;
             // Exclude RSP/R12 (SIB) and RBP/R13 (displacement escape).
@@ -419,8 +421,8 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                     b.zero_high |= bit;
                     b.regs.vread |= bit;
                 }
-                if (m.store) b.regs.vread |= bit & ~b.regs.vwrite;
-                else b.regs.vwrite |= bit;
+                if (m.store || m.legacy_scalar_load()) b.regs.vread |= bit & ~b.regs.vwrite;
+                if (!m.store) b.regs.vwrite |= bit;
             } else if (!m.store && !m.compare) b.regs.write |= bit;
             if (m.arithmetic) {
                 b.regs.flags = true;
@@ -429,7 +431,13 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             }
             // Only this compiler-created ModRM can access host data.
             // LEA moves a guest value, never a host pointer.
-            if (m.vex) {
+            if (m.legacy_scalar_load()) {
+                // FEX's legacy encoding clears the rest of XMM and retains
+                // YMMH, even when a later op uses the full YMM in this block.
+                b.bytes[b.emitted++] = m.width == 4 ? 0xf3 : 0xf2;
+                b.bytes[b.emitted++] = 0x40 | ((m.reg & 8) >> 1) | (scratch >> 3);
+                b.bytes[b.emitted++] = 0x0f;
+            } else if (m.vex) {
                 // Canonical C4 map 0F, inverted R/X/B, no SIB or displacement.
                 b.bytes[b.emitted++] = 0xc4;
                 b.bytes[b.emitted++] = 0xe1 ^ ((m.reg & 8) << 4) ^ ((scratch & 8) << 2);
@@ -825,7 +833,8 @@ struct FexExecutor::Impl {
                 free &= ~(1u << reg);
                 pair.scratch[base + i] = reg;
                 auto* p = bytes + a.output;
-                if (a.op.vex) p[1] = (p[1] & ~0x20) | ((~reg & 8) << 2);
+                if (a.op.legacy_scalar_load()) p[1] = (p[1] & ~1) | (reg >> 3);
+                else if (a.op.vex) p[1] = (p[1] & ~0x20) | ((~reg & 8) << 2);
                 else p[0] = (p[0] & ~1) | (reg >> 3);
                 auto& modrm = p[a.op.vex ? 4 : a.op.extended ? 3 : 2];
                 modrm = (modrm & ~7) | (reg & 7);

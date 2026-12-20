@@ -18,6 +18,12 @@ struct FexOperand {
     bool relative{};
     int32_t displacement{};
 
+    // The checked reference delegates narrow 0F 10 memory forms with
+    // F3/F2 to Unicorn's MOVSS/MOVSD path. These preserve YMM[255:128].
+    bool legacy_scalar_load() const {
+        return vex && opcode == 0x10 && !store && (width == 4 || width == 8);
+    }
+
     uint64_t address(const uint64_t* gpr, uint64_t pc) const {
         // Long-mode effective addresses wrap modulo 2^64. A 32-bit LEA
         // truncates only when the result is written to the destination.

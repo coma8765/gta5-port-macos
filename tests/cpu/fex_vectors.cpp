@@ -114,6 +114,34 @@ void vector_boundaries(Engine& reference, Engine& candidate) {
     candidate.read(data + 64, packed);
     check(std::equal(packed.begin(), packed.end(), pattern.begin() + 19), "unaligned packed load");
 
+    // The checked engine delegates VMOVSS/SD memory to legacy SSE.
+    // Seed dirty YMMH in XMM8's parent, cross a linkable branch and
+    // observe the complete register in the same block as the load.
+    for (uint8_t prefix : {0x7a, 0x7b}) {
+        const unsigned width = prefix == 0x7a ? 4 : 8;
+        install({
+            0xc5,0x7e,0x6f,0x07,        // vmovdqu ymm8,[rdi]
+            0xeb,0x00,                  // jump to scalar block
+            0xc5,prefix,0x10,0x06,      // vmovss/sd xmm8,[rsi]
+            0xc5,0x7e,0x7f,0x47,0x40,   // vmovdqu [rdi+64],ymm8
+            0xcc,
+        });
+        std::array<uint8_t, 32> expected{};
+        candidate.read(data, expected);
+        check(std::any_of(expected.begin() + 16, expected.end(), [](uint8_t v) { return v; }),
+              "missing dirty YMMH seed");
+        std::fill_n(expected.begin(), 16, 0);
+        std::copy_n(pattern.begin() + 32, width, expected.begin());
+        for (unsigned n = 0; n < 12; ++n) {
+            run(boundary, 5, Reason::service);
+            candidate.read(data + 64, packed);
+            check(packed == expected, "scalar load lost YMMH or merged stale XMM bits");
+        }
+        for (unsigned n = 1; n < 5; ++n) run(boundary, n, Reason::budget);
+        run(boundary + extent, 5, Reason::fault);
+        run(boundary + extent - width + 1, 5, Reason::fault);
+    }
+
     for (uint8_t prefix : {0xf8, 0xf9}) {
         install({
             0xc5,0xfe,0x6f,0x37,          // vmovdqu ymm6,[rdi]

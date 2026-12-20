@@ -50,9 +50,11 @@ void differential(bool aot) {
         State initial{{{dst, 11, 12, 13}, {lhs, 21, 22, 23}, {rhs, 31, 32, 33}, {mode}}};
         if (!fp64)
             for (uint64_t i = 0; i < 3; ++i) initial[i][0] |= (100 + i) << 32;
-        if (memory) initial[pair ? 2 : 0][2] = initial[pair ? 2 : 0][3] = 0;
+        if (memory && !pair) initial[0][2] = initial[0][3] = 0;
         State expected = initial;
-        if (pair) expected[2] = {rhs, 0, 0, 0};
+        // A scalar memory move paired with arithmetic still preserves
+        // the reference engine's upper 128 bits of the loaded register.
+        if (pair) expected[2] = {rhs, 0, initial[2][2], initial[2][3]};
         if (!fp64) value |= initial[merge][0] & 0xffffffff00000000ULL;
         expected[0] = {value, initial[merge][1], 0, 0};
         expected[3][0] |= sticky;
