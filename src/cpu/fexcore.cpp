@@ -608,12 +608,12 @@ void FexExecutor::invalidate() {
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
     x.report(std::to_string(sequence));
-    std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+    std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
         sequence, x.total, x.native, x.calls, x.native_ns, x.fallback, x.elapsed - x.native_ns,
         x.dispatches, x.budgets, x.callbacks, x.used, x.hits, x.cold_ns, x.rejected, x.short_span,
         clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), x.precompiled_insns,
         x.fex_ns, x.fallback_ns, x.fallback_calls, x.elapsed, x.fp_insns, x.services, x.jumps,
-        x.loads, x.stores, x.branches, x.links, x.refused);
+        x.loads, x.stores, x.branches, x.links, x.refused, x.block_exits, x.chained, x.fused, x.side_exits);
 }
 bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     if (!impl->aot || impl->prepared) return false;

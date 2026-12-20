@@ -16,7 +16,7 @@ REGIONS = Path(sys.argv.pop()) if len(sys.argv) == 2 and Path(sys.argv[1]).is_fi
 
 
 def frame(seq):
-    values = [15, 6, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    values = [15, 6, 3, 15, 0, 25, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0,
               10, 20, 2, 40, 1, 1, 1, 0, 0, 0, 0, 0]
     return f"FEX_FRAME {seq} " + " ".join(str(seq * x) for x in values)
 
@@ -68,6 +68,20 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(stats["fallback_reasons"]["repeat_pc.memory_gpu"],
                          dict(calls=1, instructions=4.5, ns=10, instruction_fraction=.75,
                               time_fraction=.5))
+
+    def test_dispatch(self):
+        legacy = bench.steady(self.legacy, 1, 3)
+        self.assertNotIn("chained", legacy)
+        self.assertEqual(legacy["dispatcher_overhead_ms"], 5 / 1e6)
+        self.assertEqual(legacy["engine_residual_ms"], 10 / 1e6)
+        self.assertEqual(legacy["instructions_per_fex_call"], 2)
+        lines = [frame(i) + f" {6*i} {3*i} {2*i} {i}" for i in range(1, 4)]
+        stats = bench.steady(lines, 1, 3)
+        self.assertEqual([stats[k] for k in ("block_exits", "chained", "fused", "side_exits")],
+                         [6, 3, 2, 1])
+        for bad in [frame(3), frame(3) + " 18 6 9 3"]:
+            with self.assertRaises(ValueError):
+                bench.steady(lines[:2] + [bad], 1, 3)
 
     def test_csv(self):
         stats = bench.steady(self.legacy + self.samples, 1, 2)

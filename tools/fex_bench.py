@@ -117,12 +117,16 @@ def steady(lines, first, last):
             "first_use_ns", "rejected", "boundary", "thread_ns", "precompiled",
             "fex_ns", "fallback_ns", "fallback_calls", "engine_ns", "fp_helpers",
             "services", "direct_jumps", "loads", "stores", "branches", "link_hits", "memory_declines")
+    link_keys = ("block_exits", "chained", "fused", "side_exits")
+    schema = None
     rows = {}
     for line in lines:
         if line.startswith("FEX_FRAME "):
             seq, *values = map(int, line.split()[1:])
             require(seq not in rows, f"duplicate CPU frame {seq}")
-            row = dict(zip(keys, values, strict=True))
+            if schema is None:
+                schema = keys if len(values) == len(keys) else keys + link_keys
+            row = dict(zip(schema, values, strict=True))
             row["fallback_instructions"] = (row["charged"] - row["native"] - row["fp_helpers"]
                                             - row["services"] - row["direct_jumps"])
             rows[seq] = row
@@ -132,6 +136,15 @@ def steady(lines, first, last):
     require(delta["native"] > 0 and delta["charged"] >= delta["native"],
             "no native gameplay or invalid accounting")
     result = {k: v / (last - first) for k, v in delta.items()}
+    require(delta["calls"] > 0 and delta["primary_dispatch_ns"] >= delta["fex_ns"],
+            "inconsistent FEX dispatch counters")
+    if "chained" in delta:
+        require(0 <= delta["fused"] <= delta["chained"] <= delta["block_exits"] and
+                0 <= delta["side_exits"] <= delta["calls"], "inconsistent native link counters")
+    # Includes adapter work, register transfers and scalar helpers inside dispatch.
+    result["dispatcher_overhead_ms"] = (result["primary_dispatch_ns"] - result["fex_ns"]) / 1e6
+    result["engine_residual_ms"] = (result["engine_ns"] - result["fallback_ns"] - result["fex_ns"]) / 1e6
+    result["instructions_per_fex_call"] = delta["native"] / delta["calls"]
     result["fex_time_fraction"] = delta["fex_ns"] / delta["engine_ns"]
     result["fallback_time_fraction"] = delta["fallback_ns"] / delta["engine_ns"]
     reasons = fallback_rows(lines)
