@@ -812,7 +812,17 @@ void libc_calls() {
         b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, symbol};
         b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, pc};
         b.decision = loader::BindingDecision::bound;
-        return next_libc_call(ranges, heap, b, exit, 0x800123, updates);
+        const auto scalar = scalar_import(b, pc);
+        const auto call = next_libc_call(ranges, heap, b, exit, 0x800123, updates);
+        if (scalar) {
+            check(call && call->service == scalar->service && call->output == scalar->operation,
+                  "scalar import must match checked continuation");
+            check(!scalar_import(b, pc + 1), "reject wrong scalar trap");
+            b.required.module = "unrelated.prx";
+            check(!scalar_import(b, pc), "reject wrong scalar provider");
+        }
+        if (deferred) check(!scalar, "deferred import must not enter scalar cache");
+        return call;
     };
     {
         auto engine = cpu::unicorn();

@@ -305,24 +305,18 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
     struct Import {
         Service service;
         Matcher match;
-        bool scalar{};
     };
     static constexpr Import libc_and_platform[] = {
-        {Service::ldexp, services::ldexp_binding, true},
-        {Service::powf, services::powf_binding, true},
-        {Service::sinf, services::sinf_binding, true},
-        {Service::cosf, services::cosf_binding, true},
-        {Service::fmodf, services::fmodf_binding, true},
         {Service::random, services::rand_binding},
         {Service::port_info, services::ngs2_voice_get_port_info_binding},
         {Service::sampler_gain, services::ngs2_voice_run_binding},
         {Service::fill, services::memset_binding},
         {Service::copy, services::memcpy_binding},
     };
-    for (const auto& [op, match] : math_bindings)
-        if (match(binding, pc)) return {&binding, Service::scalar_math, uint64_t(op), true, true};
+    if (const auto scalar = scalar_import(binding, pc))
+        return {&binding, scalar->service, scalar->operation, true, true};
     for (const auto& entry : libc_and_platform)
-        if (entry.match(binding, pc)) return {&binding, entry.service, 0, true, entry.scalar};
+        if (entry.match(binding, pc)) return {&binding, entry.service, 0, true, false};
     return {&binding, std::nullopt};
 }
 
