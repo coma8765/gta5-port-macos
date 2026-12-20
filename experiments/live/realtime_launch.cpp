@@ -200,6 +200,10 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
                 record_live_submission(rejected, result);
             }
         };
+    } else if (limits.pad_input) {
+        // Interactive input is session-local and never opts into the benchmark.
+        auto input = std::make_shared<RealtimeGameplay>(limits.pad_input, limits.cancel);
+        limits.pad_input = [input] { return input->sample_pad(); };
     }
     if (!requests.empty()) gpu::create_shader_requests(requests);
     auto consumer = std::make_shared<RealtimeProgression>(
