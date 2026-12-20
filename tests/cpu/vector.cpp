@@ -1171,6 +1171,24 @@ void avx2_indexed_memory() {
     check(fault.reason == Reason::fault && fault.detail == "read_unmapped" &&
           fault.state.rip == code + 4 && fault.fault_address == edge - 31, "VPAND short YMM operand");
 
+    for (uint8_t prefix : {0xfc, 0xfd}) {
+        auto logical = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, prefix, 0x54, 0x8f, 0x03, 0x02, 0, 0, // unaligned disp32, ymm0 -> ymm1
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+            0xcc,
+        });
+        logical->write(data, bits);
+        logical->write(data + 0x203, mask);
+        id = logical->create({.rip = code, .rdi = data});
+        check(run(*logical, id).trap_pc == code + 17 && read(*logical, data + 32) == expected,
+              "VANDPS/PD unaligned YMM mask");
+        id = logical->create({.rip = code, .rdi = edge - 31 - 0x203});
+        fault = run(*logical, id);
+        check(fault.reason == Reason::fault && fault.state.rip == code + 4 &&
+              fault.fault_address == edge - 31, "VANDPS/PD incomplete operand");
+    }
+
     for (uint8_t lane : {0, 1}) {
         auto extract = program({
             0xc5, 0xfe, 0x6f, 0x0f,                   // vmovdqu (%rdi), %ymm1

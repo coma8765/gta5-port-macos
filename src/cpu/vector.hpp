@@ -205,7 +205,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool checked_move = move && (wide || (sib && pp == 2));
     // Immediate VPERMQ and VPERMPD rearrange identical 64-bit lanes.
     const bool permute64 = map == 3 && pp == 1 && w && wide && (opcode == 0 || opcode == 1);
-    const bool wide_and = map == 1 && pp == 1 && wide && opcode == 0xdb;
+    // VPAND and VANDPS/PD operate on bits without FP exceptions or conversion.
+    const bool wide_and = map == 1 && wide &&
+        ((pp == 1 && opcode == 0xdb) || (pp <= 1 && opcode == 0x54));
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
     const bool pack_unsigned = map == 1 && pp == 1 && opcode == 0x67;
