@@ -37,8 +37,8 @@ class RealtimeGameplay {
     std::string intro_digest;
     bool compact{};
     bool benchmark_advance{}, benchmark_record{};
-    RightHold right;
-    unsigned right_samples{};
+    PadHold hold;
+    unsigned hold_samples{};
 public:
     bool finish{};
     size_t nonblack_pixels{};
