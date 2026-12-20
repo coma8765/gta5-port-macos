@@ -24,6 +24,19 @@ BLACK = "875500e4445f5bd9ff4efe7d2d4b74b116cb61964f6b7304fafe72471c925f58"
 MENU = "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1"
 INTRO = "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91"
 CHECKPOINTS = {1: BLACK, 21: BLACK, 962: INTRO, 963: MENU}
+# The M1 Pro produces a second exact RGBA pair. Do not mix reference sets.
+M1_INTRO = "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2"
+M1_MENU = "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad"
+
+
+def check_samples(actual):
+    expected = {k: CHECKPOINTS[k] for k in actual}
+    if actual.get(962) == M1_INTRO:
+        expected[962] = M1_INTRO
+        if 963 in expected:
+            expected[963] = M1_MENU
+    for seq, value in expected.items():
+        require(actual[seq] == value, f"frame {seq} differs")
 
 
 def require(ok, message):
@@ -267,13 +280,12 @@ def score(run, mode, args):
                 <= f["gpu_commit_ns"] < f["gpu_complete_ns"] <= f["retire_ns"] <= f["guest_ret_ns"],
                 f"unverified frame {seq}")
         previous, ticket = f["guest_ret_ns"], f["ticket"]
-    for seq, expected in CHECKPOINTS.items():
-        if seq <= args.frames:
-            require(digest(run / "samples" / f"{seq}.rgba") == expected, f"frame {seq} differs")
+    samples = {seq: digest(run / "samples" / f"{seq}.rgba") for seq in CHECKPOINTS if seq <= args.frames}
+    check_samples(samples)
     windows = {"warm": window(frames, args.warmup + 1, len(frames), args.within_ms)}
     if len(frames) >= 965:
         windows["post_menu"] = window(frames, 965, len(frames), args.within_ms)
-    result = dict(mode=mode, windows=windows, helpers=helpers, batches=batches, blocks=blocks,
+    result = dict(mode=mode, windows=windows, samples=samples, helpers=helpers, batches=batches, blocks=blocks,
                   nonblack=sum(f["nonblack_pixels"] > 0 for f in frames))
     if has_split_metrics:
         result["gpu_split_frames"] = sum(f["gpu_split"] for f in frames)
@@ -311,6 +323,8 @@ def live_command(root, build, run, mode, args):
     cmd += ["--shader-library", root / "shaders", "--headless-audio",
             "--realtime-gameplay", run / "observations", "--realtime-frames", str(args.frames),
             "--realtime-samples", run / "samples"]
+    if args.frames > 963:
+        cmd.append("--benchmark-record" if args.capture_unique else "--benchmark-advance")
     return cmd + args.custom_args
 
 
@@ -466,7 +480,7 @@ def parse(argv):
         p.error("specify --prepare, --image or --shaders")
     if a.custom_build_args is not None and not a.prepare:
         p.error("--custom-build-args requires --prepare BUILD")
-    reserved = {"--execute-launch", "--shader-library", "--experimental-realtime", "--headless-audio",
+    reserved = {"--benchmark-record", "--benchmark-advance", "--execute-launch", "--shader-library", "--experimental-realtime", "--headless-audio",
                 "--realtime-gameplay", "--realtime-frames", "--realtime-samples",
                 "--experimental-rosetta", "--experimental-arm64-batching",
                 "--unset-experimental-arm64-batching", "--experimental-native-blocks"}

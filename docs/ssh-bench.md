@@ -90,7 +90,8 @@ Runtime options appear in remote logs. Build options stay local. Omit
 
 ## Compare asynchronous and synchronous Metal execution
 
-Run these serially with the same current executable and CPU selection.
+Prepare a current build before testing beyond the menu. Run these serially
+with the same executable and CPU selection.
 
 ```sh
 python3 tools/ssh_bench.py user@mac --backend native
@@ -108,6 +109,19 @@ estimates the portion spent executing the first buffer during host encoding.
 These intervals overlap `encode_us`. GPU time counts the union of both GPU
 execution intervals and `wait_us` starts at the final commit. Compare total
 frame times to account for the cost of splitting command buffers.
+
+For runs beyond frame 963 the tool supplies `--benchmark-advance`. After
+the verified menu press, subsequent changes advance with neutral input
+without waiting for an interactive decision or writing every changed frame.
+With `--capture-unique`, it uses `--benchmark-record` instead to retain the
+changed frames. Allow extra disk space and compare like recording modes.
+Without either option the interactive launcher still waits for decisions.
+
+The live input gate and benchmark require one complete pair of known intro
+and menu hashes. On the M1 Pro the intro and menu differed from the original
+references by one level in 61 and 73 RGB channels respectively. The check
+accepts the exact second pair without permitting arbitrary pixel differences.
+The output JSON includes the sample hashes and number of split frames.
 
 ## Prepare a new server
 

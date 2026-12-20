@@ -657,8 +657,9 @@ SubmissionDisposition RealtimeProgression::submit(const Result& result, cpu::Eng
     throw std::runtime_error(e.reason);
 }
 
-RealtimeGameplay::RealtimeGameplay(Path path, bool compact_readbacks)
-    : directory(std::move(path)), compact(compact_readbacks) {
+RealtimeGameplay::RealtimeGameplay(Path path, bool compact_readbacks, bool advance, bool record)
+    : directory(std::move(path)), compact(compact_readbacks),
+      benchmark_advance(advance), benchmark_record(record) {
     require(mkdir(directory.c_str(), 0700) == 0, "realtime_gameplay_directory_create_failed");
 }
 
@@ -675,7 +676,12 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
         std::clog << "PAD_RELEASE " << timing.sequence << " samples=" << right_samples << std::endl;
     nonblack_pixels = count_rgb(rgba);
     // The intro is visible before the verified menu. Never send Cross on a logo.
+    if (!menu_seen && timing.sequence == 962)
+        intro_digest = sha256(rgba);
     if (!menu_seen && timing.sequence < 963) return;
+    // In unattended runs the only scripted input is the verified menu Cross.
+    // Completion, guest writes, pixel counting and pad sampling still run.
+    if (menu_seen && benchmark_advance && !benchmark_record) return;
     if (!nonblack_pixels) {
         require(timing.sequence != 963 || menu_seen, "realtime_expected_menu_black");
         last_color.clear();
@@ -729,13 +735,21 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
 
     StepControl action{};
     if (!menu_seen) {
+        // Verify a complete reference pair. Never accept a tolerance or a
+        // mixture of the two devices' intro and menu readbacks.
+        const bool known_pair =
+            (intro_digest == "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91" &&
+             digest == "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1") ||
+            (intro_digest == "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2" &&
+             digest == "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad");
         require(timing.sequence == 963 && timing.queue == 1 && timing.slot == 0 && timing.display_ticket == 482 &&
-                nonblack_pixels == 4233724 &&
-                digest == "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1",
+                nonblack_pixels == 4233724 && known_pair,
                 "realtime_menu_did_not_match");
         menu_seen = true;
         save(frame / "step-control", "cross\n" + receipt_digest + "\n");
         action = StepControl::cross;
+    } else if (benchmark_advance) {
+        action = StepControl::advance;
     } else {
         const auto command = frame / "step-control";
         std::clog << "RT_DECISION " << timing.sequence << '\n' << std::flush;

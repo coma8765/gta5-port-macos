@@ -34,13 +34,15 @@ class RealtimeGameplay {
     CrossPulse cross_pulse{};
     std::string last_color;
     bool menu_seen{};
+    std::string intro_digest;
     bool compact{};
+    bool benchmark_advance{}, benchmark_record{};
     RightHold right;
     unsigned right_samples{};
 public:
     bool finish{};
     size_t nonblack_pixels{};
-    explicit RealtimeGameplay(std::filesystem::path, bool compact_readbacks = false);
+    explicit RealtimeGameplay(std::filesystem::path, bool compact_readbacks, bool advance, bool record);
     void retired(const Result&, cpu::Engine&, std::stop_token, const RealtimeFrameTiming&,
                  std::span<const uint8_t>);
     void failed(const Result&, std::string_view);

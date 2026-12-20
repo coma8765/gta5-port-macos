@@ -48,6 +48,22 @@ class BenchTests(unittest.TestCase):
             self.assertEqual("--experimental-native-blocks" in cmd, mode == "blocks")
             self.assertEqual("--experimental-arm64-batching" in cmd, mode == "batched")
 
+    def test_benchmark_controls(self):
+        for flags, expected in [([], "--benchmark-advance"), (["--capture-unique"], "--benchmark-record"),
+                                (["--frames", "963"], None)]:
+            args = bench.parse(["host", *flags])
+            cmd = bench.live_command(self.root, self.root, self.root, "native", args)
+            self.assertEqual([x for x in cmd if str(x).startswith("--benchmark-")],
+                             [expected] if expected else [])
+
+    def test_exact_checkpoint_pairs(self):
+        bench.check_samples(bench.CHECKPOINTS)
+        bench.check_samples({962: bench.M1_INTRO, 963: bench.M1_MENU})
+        for a, b in [(bench.M1_INTRO, bench.MENU), (bench.INTRO, bench.M1_MENU),
+                     (bench.BLACK, bench.MENU), (bench.INTRO, bench.BLACK)]:
+            with self.assertRaises(ValueError):
+                bench.check_samples({962: a, 963: b})
+
     def test_custom_local_build(self):
         args = bench.parse(["host", "--prepare", "build path",
                             "--custom-build-args=-DPROFILE='a b' -- --parallel 4"])

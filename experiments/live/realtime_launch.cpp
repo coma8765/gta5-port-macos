@@ -189,7 +189,8 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     auto timing = std::make_shared<RunTiming>();
     timing->sample_directory = options.sample_directory;
     if (!options.gameplay_directory.empty()) {
-        timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks);
+        timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks,
+                                                            options.benchmark_advance, options.benchmark_record);
         if (mkdir((options.gameplay_directory / "shader-requests").c_str(), 0700) != 0)
             throw std::runtime_error("realtime_shader_request_directory_create_failed");
         limits.pad_input = [timing] { return timing->gameplay->sample_pad(); };
