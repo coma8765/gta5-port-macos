@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <iostream>
@@ -57,6 +58,86 @@ void compare(Engine& reference, Engine& candidate, Registers start, uint64_t bud
     };
     step(budget, stop, expected);
     if (expected == Reason::budget || expected == Reason::stopped) step(64, 0, Reason::service);
+}
+
+// A writable page followed by a protected page in the same host allocation.
+// Make the boundary visible to both the FEX TLB and the reference engine.
+void vector_boundaries(Engine& reference, Engine& candidate) {
+    constexpr uint64_t extent = 4 * page, boundary = 0x204000;
+    constexpr uint64_t entry = code + 2048;
+    std::array<uint8_t, 64> pattern{};
+    for (unsigned i = 0; i < pattern.size(); ++i) pattern[i] = 0xff ^ (11 * i);
+    for (auto* e : {&reference, &candidate}) {
+        e->map(boundary - extent, 2 * extent, 6);
+        e->write(boundary - 32, pattern);
+        e->protect_data(boundary, extent, 4);
+    }
+    auto install = [&](const Bytes& bytes) {
+        for (auto* e : {&reference, &candidate}) e->write(entry, bytes);
+    };
+    auto run = [&](uint64_t address, unsigned budget, Reason reason) {
+        Registers start{.rip = entry, .rdi = data, .rsi = address};
+        compare(reference, candidate, start, budget, reason);
+        std::array<uint8_t, 64> a{}, b{};
+        reference.read(boundary - 32, a);
+        candidate.read(boundary - 32, b);
+        check(a == b, "vector page boundary mismatch");
+    };
+
+    for (uint8_t opcode : {0x6f, 0x28}) {
+        install({
+            0xc5,0xfd,opcode,0x07,      // vmovdqa / vmovapd ymm0,[rdi]
+            0xc5,0xfe,0x7f,0x47,0x40,   // compare seeded high lanes via vmovdqu
+            0xcc,
+        });
+        run(boundary, 3, Reason::service);
+        run(boundary, 1, Reason::budget);
+    }
+
+    install({
+        0xc5,0xfe,0x6f,0x06,           // vmovdqu ymm0,[rsi] across RW/R
+        0xc5,0xfe,0x7f,0x47,0x40,      // observe all 32 bytes
+        0xc5,0xf8,0x28,0xc0,           // vmovaps xmm0,xmm0 with nonzero upper lanes
+        0xc5,0xfe,0x7f,0x47,0x60,
+        0xc5,0xf8,0x57,0xc0,           // clear lanes before reusing the same destination
+        0xc5,0xfa,0x10,0xc0,           // vmovss xmm0,xmm0,xmm0
+        0xc5,0xfe,0x7f,0x87,0x80,0,0,0,
+        0xcc,
+    });
+    for (unsigned n = 1; n <= 8; ++n)
+        run(boundary - 13, n, n == 8 ? Reason::service : Reason::budget);
+    std::array<uint8_t, 32> packed{};
+    candidate.read(data + 64, packed);
+    check(std::equal(packed.begin(), packed.end(), pattern.begin() + 19), "unaligned packed load");
+
+    for (uint8_t prefix : {0xfa, 0xfb}) {
+        const unsigned width = prefix == 0xfa ? 4 : 8;
+        install({
+            0xc5,0xf8,0x57,0xc0,
+            0xc5,prefix,0x10,0x06,       // vmovss/sd xmm0,[rsi]
+            0xc5,0xfe,0x7f,0x47,0x40,    // expose any accidental wide read
+            0xc5,0xfe,0x6f,0x0f,
+            0xc5,prefix,0x11,0x0e,       // store exactly to the page end
+            0xcc,
+        });
+        for (unsigned n = 1; n <= 6; ++n) {
+            for (auto* e : {&reference, &candidate}) e->write(boundary - 32, pattern);
+            run(boundary - width, n, n == 6 ? Reason::service : Reason::budget);
+            candidate.read(data + 64, packed);
+            check(std::equal(packed.begin(), packed.begin() + width, pattern.begin() + 32 - width),
+                  "narrow load payload");
+        }
+    }
+    install({
+        0xc5,0xfe,0x6f,0x07,
+        0xc5,0xfe,0x7f,0x06, // vmovdqu [rsi],ymm0
+        0xcc,
+    });
+    run(boundary - 32, 3, Reason::service);
+    run(boundary - 16, 3, Reason::fault);
+    run(boundary, 3, Reason::fault);
+    for (auto* e : {&reference, &candidate}) e->protect_data(boundary, extent, 6);
+    run(boundary - 16, 3, Reason::service);
 }
 
 void differential(bool aot) {
@@ -154,6 +235,7 @@ void differential(bool aot) {
     start.rip = fault;
     start.rax = 0x200000;
     for (unsigned i = 0; i < 8; ++i) compare(*reference, *candidate, start, 16, Reason::fault);
+    vector_boundaries(*reference, *candidate);
 }
 }
 
