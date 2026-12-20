@@ -50,7 +50,9 @@ void translations() {
 
     constexpr auto alias = base + 256 * page;
     auto* text = m.map(alias, page, 7);
+    check(!m.ordinary_read(alias, 8), "executable pointer capture");
     check(m.lookup(alias, 1, 1) == text && !m.immutable(alias, 1), "colliding execute");
+    check(!m.ordinary_read(alias, 8), "cached executable pointer capture");
     check(!m.lookup(alias, 1, 2) && !m.lookup(alias, 1, 3) && !m.lookup(alias, 1, 7),
           "cached writable text");
     check(m.lookup(base, 1, 2) == bytes, "colliding translation");

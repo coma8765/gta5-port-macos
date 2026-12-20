@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <bit>
 #include <cstdio>
 #include <stdexcept>
 #include <string_view>
@@ -186,11 +187,50 @@ void dependent_lea(Pair& p) {
           "dependent LEA fault prefix");
 }
 
+void dependent_load(Pair& p) {
+    constexpr auto entry = code + 576;
+    constexpr uint8_t program[]{
+        0x48,0x8b,0x07,            // mov rax,[rdi]
+        0x48,0x89,0x50,0x08,       // mov [rax+8],rdx
+        0x4c,0x8b,0x49,0x08,0xcc,  // mov r9,[rcx+8] ; int3
+        0x8b,0x07,                 // mov eax,[rdi]
+        0x4c,0x8b,0x04,0x01,0xcc,  // mov r8,[rcx+rax] ; int3
+    };
+    auto pointer = [&](uint64_t value) {
+        for (auto* e : {p.control.get(), p.trial.get()})
+            e->write(data, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, program);
+    pointer(data + 24);
+    for (unsigned split = 0; split < 4; ++split) {
+        p.start({.rip = entry, .rdi = data, .rdx = 51 + split, .rcx = data + 24});
+        if (split) p.step(split, Reason::budget);
+        auto out = p.step(4 - split, Reason::service);
+        check(out.state.rax == data + 24 && out.state.r9 == 51 + split, "dependent MOV store");
+    }
+    pointer((1ULL << 32) + 32);
+    p.start({.rip = entry + 12, .rax = UINT64_MAX, .rdi = data, .rcx = data});
+    auto narrow = p.step(3, Reason::service);
+    check(narrow.state.rax == 32 && narrow.state.r8 == 54, "dependent MOV zero extension");
+    pointer(data + extent - 8);
+    p.start({.rip = entry, .rdi = data, .rdx = 42, .rcx = data});
+    auto fault = p.step(4, Reason::fault);
+    check(fault.state.rax == data + extent - 8 && fault.state.rip == entry + 3 &&
+          fault.fault_address == data + extent, "dependent MOV fault prefix");
+    pointer(data + 24);
+    p.start({.rip = entry, .rdi = data, .rdx = 55, .rcx = data + 24});
+    auto at = p.step(4, Reason::stopped, entry + 3);
+    check(at.state.rax == data + 24, "dependent MOV checkpoint");
+    pointer(data + extent);
+    check(p.step(3, Reason::service).state.r9 == 55, "captured MOV was reread");
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
     linked_branches(p);
     dependent_lea(p);
+    dependent_load(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {
         for (auto* e : {p.control.get(), p.trial.get()})

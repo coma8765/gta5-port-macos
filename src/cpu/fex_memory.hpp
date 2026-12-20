@@ -61,6 +61,11 @@ public:
         if ((elf & 3) == 3) return nullptr;
         return resolve(address, size, elf, elf & 2 ? 1 : 0);
     }
+    // Aligned pointer chasing must exclude all executable storage, including
+    // readable text. Partial, hooked tails have no published backing here.
+    [[nodiscard]] const uint8_t* ordinary_read(uint64_t address, uint64_t size) const {
+        return resolve(address, size, 4, 1);
+    }
     [[nodiscard]] bool immutable(uint64_t address, uint64_t size) const {
         return resolve(address, size, 1, 2) != nullptr;
     }

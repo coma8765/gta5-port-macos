@@ -64,6 +64,8 @@ struct Fragment {
     // Optional private chain of eight copies with a precise exit per copy.
     std::vector<uint8_t> loop;
     bool loop_entered{};
+    uint8_t prefix[4 + 16]{};
+    bool prefix_entered{};
 };
 
 // A positive length proves a complete instruction with no guest memory,
@@ -299,6 +301,13 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             if (!free) break;
             const unsigned scratch = std::bit_width(free) - 1;
             reserved |= 1u << scratch;
+            if (dependencies && !b.accesses[b.nmem - 1].op.lea) {
+                // The first instruction is REX MOV reg,[scratch]. Give it
+                // the captured guest value instead of a host pointer.
+                b.bytes[2] |= 0xc0;
+                std::memcpy(b.prefix, b.bytes, 3);
+                b.prefix[3] = 0xcc;
+            }
             b.accesses[b.nmem++] = {m, b.size, scratch, dependencies != 0};
             b.regs.read |= m.inputs & ~b.regs.write;
             if (m.vex) {
@@ -856,16 +865,46 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 : a.op.address(s.gregs, r.pc + a.offset);
             values[i] = address;
             if (!a.op.lea) {
-                auto* host = x.memory.lookup(address, a.op.width, a.op.store ? 2 : 4);
+                const bool capture = !i && b.prefix[0];
+                const bool ordinary = capture || a.forwarded;
+                const auto* host = ordinary && !a.op.store
+                    ? x.memory.ordinary_read(address, a.op.width)
+                    : x.memory.lookup(address, a.op.width, a.op.store ? (ordinary ? 6 : 2) : 4);
                 // Scalar TSO lowering may use LDAR/STLR, which require
                 // natural alignment. Packed unaligned moves use SIMD loads/stores.
                 const bool aligned = !(address & (a.op.width - 1));
                 if (!host || r.gpu_pending || (!aligned && !(a.op.unaligned && a.op.width >= 16))) {
+                    if (i && b.prefix[0]) {
+                        // Commit just the captured MOV. A fallback at the
+                        // original PC would incorrectly reread its source.
+                        const auto& first = b.accesses[0];
+                        const auto saved_reg = s.gregs[first.scratch];
+                        s.gregs[first.scratch] = values[0];
+                        x.hooks.base = s.rip = reinterpret_cast<uint64_t>(b.prefix);
+                        x.hooks.length = 4;
+                        frame.SynchronousFaultData = {};
+                        auto t = now();
+                        x.ctx->ExecuteThread(x.thread);
+                        auto ns = now() - t;
+                        x.fex_ns += ns;
+                        s.gregs[first.scratch] = saved_reg;
+                        if (frame.SynchronousFaultData.TrapNo != 3 || s.rip != x.hooks.base + x.hooks.length)
+                            throw std::runtime_error("fex_prefix_exit");
+                        if (b.prefix_entered) ++x.hits;
+                        else { b.prefix_entered = true; x.cold_ns += ns; }
+                        ++x.calls;
+                        ++x.native;
+                        ++x.loads;
+                        dirty.write |= 1u << first.op.reg;
+                        --r.remaining;
+                        r.pc += first.op.length;
+                    }
                     ++x.refused;
                     if (!host) return decline(a.op.store ? Decline::memory_write : Decline::memory_read);
                     return decline(r.gpu_pending ? Decline::memory_gpu : Decline::memory_alignment);
                 }
-                values[i] = reinterpret_cast<uint64_t>(host);
+                values[i] = capture ? FexAddress::capture(host, a.op.wide)
+                                    : reinterpret_cast<uint64_t>(host);
             }
         }
         uint64_t return_pc{};
