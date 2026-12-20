@@ -392,7 +392,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
                 return false;
             }
         case 3:
-            return opcode == 0x00 || opcode == 0x01 || opcode == 0x04 || opcode == 0x16 || opcode == 0x22 || opcode == 0x39 || opcode == 0x4a;
+            return opcode == 0x00 || opcode == 0x01 || opcode == 0x04 || opcode == 0x0c || opcode == 0x16 || opcode == 0x22 || opcode == 0x39 || opcode == 0x4a;
         default:
             return false;
         }

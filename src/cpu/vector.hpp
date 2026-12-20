@@ -203,8 +203,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && opcode == 0x39;
     const bool signed_bytes = map == 2 && pp == 1 && wide && opcode == 0x21;
+    const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
+    const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
+    const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !checked_move && !signed_bytes && !wide_and && !permute64 &&
-        !pack_unsigned && !extract_lane) return delegate;
+        !pack_unsigned && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps) return delegate;
     // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
     // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
     if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
@@ -306,7 +309,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::shift_words; // VPSLLW /6: VEX.vvvv is the destination.
     } else if (map == 1 && pp == 1 && wide && direct && opcode == 0xfc) {
         kind = Kind::add_bytes;
-    } else if (map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a) {
+    } else if (broadcast_ps) {
         kind = Kind::broadcast_lane; // VBROADCASTF128 ymm, m128
         length = 16;
     } else if (map == 2 && pp == 1 && !w &&
@@ -325,7 +328,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = opcode == 0x22 ? Kind::insert : Kind::extract;
     } else if (map == 1 && pp <= 1 && opcode == 0x50 && direct && !lhs) {
         kind = Kind::mask_to_gpr; // VMOVMSKPS / VMOVMSKPD
-    } else if (map == 3 && pp == 1 && opcode == 0x04 && !w && !lhs) {
+    } else if (blend_ps) {
+        kind = Kind::blend_immediate;
+    } else if (shuffle_ps) {
         kind = Kind::shuffle; // VPERMILPS immediate, independent 128-bit lanes
     } else if (map == 1 && pp == 1 && opcode == 0x70 && !wide && direct) {
         if (lhs) return {};
@@ -355,7 +360,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool no_base = sib && mod == 0 && (operand & 7) == 5;
     const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
     const bool immediate = kind == Kind::insert || kind == Kind::extract || kind == Kind::extract_lane128 ||
-                           kind == Kind::shuffle || kind == Kind::blend ||
+                           kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words;
     const unsigned size = prefix + 2 + sib + displacement + immediate;
     // Invalid translations may first report just the prefix and opcode.
@@ -508,6 +513,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             !read(UC_X86_REG_XMM0 + lhs, value)) return {};
         for (unsigned i = 0; i < 4; ++i)
             if (mask[i] >> 31) value[i] = rhs[i];
+    } else if (kind == Kind::blend_immediate) {
+        Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        for (unsigned i = 0; i < length / 4; ++i)
+            value[i] = (selector & (1u << i)) ? rhs[i] : left[i];
     } else if (kind == Kind::shuffle) {
         for (unsigned lane = 0; lane < length / 4; lane += 4)
             for (unsigned i = 0; i < 4; ++i)

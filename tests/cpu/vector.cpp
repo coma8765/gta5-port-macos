@@ -771,6 +771,17 @@ void integer_lanes() {
 }
 
 void avx2_integer_moves() {
+    auto indexed = program({
+        0xc4, 0xe3, 0x79, 0x04, 0x5c, 0x4f, 0x10, 0xe0, // vpermilps $224, 16(%rdi,%rcx,2), %xmm3
+        0xc4, 0xe3, 0x61, 0x0c, 0x1f, 0x05, // vblendps $5, (%rdi), %xmm3, %xmm3
+        0xc5, 0xfe, 0x7f, 0x1f, 0xcc,
+    });
+    indexed->write(data, std::bit_cast<Ymm>(Words{9, 8, 7, 6}));
+    indexed->write(data + page - 32, std::bit_cast<Ymm>(Words{0, 0, 0, 0, 1, 2, 3, 4}));
+    auto ix = indexed->create({.rip = code, .rdi = data, .rcx = (page - 32) / 2});
+    check(run(*indexed, ix, 4).trap_pc == code + 18 &&
+          read(*indexed, data) == std::bit_cast<Ymm>(Words{9, 1, 7, 4}),
+          "VPERMILPS indexed m128, VBLENDPS mask and upper lanes");
     auto mask = program({
         0xc5, 0xfe, 0x6f, 0x17, // vmovdqu (%rdi), %ymm2
         0xc4, 0xe3, 0x79, 0x04, 0xd2, 0x60, // vpermilps $96, %xmm2, %xmm2
