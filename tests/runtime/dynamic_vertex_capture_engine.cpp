@@ -951,9 +951,31 @@ void test_paused_frame_reuse() {
     checked_recording = reused_recording = {};
     const auto invalid_a = run(checked, checked_recording, false);
     const auto invalid_b = run(reused, reused_recording, true);
+    // Inspect the scalar proof before the optional fragment-pair fallback.
+    auto expect_rejection = [](const auto& capture, const gpu::FrameCommands* frame) {
+        try {
+            (void)gpu::draw_detail::collect(capture, [](const gpu::CommandEvent&) {},
+                                            gpu::FramePolicy::generic, frame);
+        } catch (const gpu::Error& error) {
+            require(std::string_view(error.reason) == "unsupported_input_control",
+                    "unexpected scalar rejection");
+            return;
+        }
+        throw std::runtime_error("invalid input control accepted");
+    };
+    require(invalid_b.paused_frame.has_value(), "missing reused frame");
+    expect_rejection(checked, nullptr);
+    expect_rejection(reused, &*invalid_b.paused_frame);
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+    // This fixture has no fragment-pair user-data register for the fallback.
+    constexpr auto expected = "missing_register";
+#else
+    constexpr auto expected = "unsupported_input_control";
+#endif
     require(invalid_a.verified && invalid_b.verified && checked == reused &&
+            !checked_recording.enriched && !reused_recording.enriched &&
             checked_recording.reason && reused_recording.reason &&
-            std::string_view(checked_recording.reason) == "unsupported_input_control" &&
+            std::string_view(checked_recording.reason) == expected &&
             std::string_view(reused_recording.reason) == checked_recording.reason,
             "optimized shader proof accepted different draw input control");
 }
