@@ -851,6 +851,21 @@ void avx2_integer_registers() {
     trial({0xc5, 0xf5, 0x71, 0xf1, 16}, a, b, {}, "VPSLLW count at word width");
 
     using Shorts = std::array<int16_t, 16>;
+    const auto signed_a = std::bit_cast<Ymm>(Shorts{-1, 0, 1, 127, 128, 254, 255, 256,
+                                                    11, 12, 13, 14, -32768, 32767, 300, 200});
+    const auto signed_b = std::bit_cast<Ymm>(Shorts{21, 22, 23, 24, 25, 26, 27, 28,
+                                                    -3, 42, 255, 256, 231, 232, 233, 234});
+    Ymm packed{0, 0, 1, 127, 128, 254, 255, 255, 21, 22, 23, 24, 25, 26, 27, 28,
+               11, 12, 13, 14, 0, 255, 255, 200, 0, 42, 255, 255, 231, 232, 233, 234};
+    trial({0xc5, 0xfd, 0x67, 0xc9}, signed_a, signed_b, packed, "VPACKUSWB lane-local saturation");
+    std::fill(packed.begin() + 16, packed.end(), 0);
+    trial({0xc5, 0xf9, 0x67, 0xc9}, signed_a, signed_b, packed, "VPACKUSWB XMM upper clearing");
+
+    trial({0xc4, 0xe3, 0x7d, 0x39, 0xc9, 1}, a, b,
+          std::bit_cast<Ymm>(Words{5, 6, 7, 8}), "VEXTRACTI128 high half into aliased XMM");
+    trial({0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0}, a, b,
+          std::bit_cast<Ymm>(Words{UINT32_MAX, 0x80000001, 32, 11}), "VEXTRACTI128 low half into XMM");
+
     trial({0xc5, 0xfd, 0x6b, 0xc9},
           std::bit_cast<Ymm>(std::array<int32_t, 8>{-32769, -32768, 32767, 32768, 9, -10, INT32_MIN, INT32_MAX}),
           std::bit_cast<Ymm>(std::array<int32_t, 8>{1, 2, 3, 4, 50000, -50000, 7, -8}),
@@ -861,6 +876,72 @@ void avx2_integer_registers() {
           std::bit_cast<Ymm>(Shorts{21, 22, 23, 24, 25, 26, 27, 28, -32768, 32767, -1, 0, 4, 5, 6, 7}),
           Ymm{128, 128, 127, 127, 0, 1, 254, 3, 21, 22, 23, 24, 25, 26, 27, 28,
               9, 10, 11, 12, 13, 14, 15, 16, 128, 127, 255, 0, 4, 5, 6, 7}, "VPACKSSWB lane order");
+}
+
+void avx2_indexed_memory() {
+    constexpr auto edge = data + page;
+    const auto bits = pattern(139), mask = pattern(71), guard = pattern(9);
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07,             // vmovdqu (%rdi), %ymm0
+        0xc5, 0xfd, 0xdb, 0x44, 0x8a, 0xf8, // vpand -8(%rdx,%rcx,4), %ymm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x20,       // vmovdqu %ymm0, 32(%rdi)
+        0xcc,
+    });
+    cpu->write(data, bits);
+    cpu->write(edge - 32, mask);
+    Ymm expected{};
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = bits[i] & mask[i];
+    auto id = cpu->create({.rip = code, .rdi = data, .rdx = edge - 36, .rcx = 3});
+    check(run(*cpu, id).trap_pc == code + 15 && read(*cpu, data + 32) == expected,
+          "VPAND scaled index and negative displacement");
+    id = cpu->create({.rip = code, .rdi = data, .rdx = edge - 35, .rcx = 3});
+    auto fault = run(*cpu, id);
+    check(fault.reason == Reason::fault && fault.detail == "read_unmapped" &&
+          fault.state.rip == code + 4 && fault.fault_address == edge - 31, "VPAND short YMM operand");
+
+    for (uint8_t lane : {0, 1}) {
+        auto extract = program({
+            0xc5, 0xfe, 0x6f, 0x0f,                   // vmovdqu (%rdi), %ymm1
+            0xc4, 0xe3, 0x7d, 0x39, 0x0a, lane,       // vextracti128 $lane, %ymm1, (%rdx)
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20,             // vmovdqu %ymm1, 32(%rdi)
+            0xcc,
+        });
+        extract->write(data, bits);
+        extract->write(edge - 32, guard);
+        auto saved = guard;
+        std::copy_n(bits.begin() + 16 * lane, 16, saved.begin() + 16);
+        id = extract->create({.rip = code, .rdi = data, .rdx = edge - 16});
+        check(run(*extract, id).trap_pc == code + 15 && read(*extract, edge - 32) == saved &&
+              read(*extract, data + 32) == bits, "VEXTRACTI128 memory width or source mutation");
+        extract->write(edge - 32, guard);
+        id = extract->create({.rip = code, .rdi = data, .rdx = edge - 15});
+        fault = run(*extract, id);
+        check(fault.reason == Reason::fault && fault.detail == "write_unmapped" &&
+              fault.state.rip == code + 4 && fault.fault_address == edge - 15 &&
+              read(*extract, edge - 32) == guard, "VEXTRACTI128 partial store");
+    }
+
+    auto moves = program({
+        0xc5, 0xfe, 0x6f, 0x07,             // vmovdqu (%rdi), %ymm0
+        0xc5, 0xfa, 0x6f, 0x44, 0x4a, 0xfc, // vmovdqu -4(%rdx,%rcx,2), %xmm0
+        0xc5, 0xfa, 0x7f, 0x44, 0x24, 0x08, // vmovdqu %xmm0, 8(%rsp)
+        0xc5, 0xfe, 0x7f, 0x47, 0x20,       // vmovdqu %ymm0, 32(%rdi)
+        0xcc,
+    });
+    moves->write(data, bits);
+    moves->write(edge - 32, mask);
+    moves->write(data + 64, guard);
+    id = moves->create({.rip = code, .rsp = data + 64, .rdi = data, .rdx = edge - 18, .rcx = 3});
+    Ymm narrow{}, stored = guard;
+    std::copy_n(mask.begin() + 16, 16, narrow.begin());
+    std::copy_n(narrow.begin(), 16, stored.begin() + 8);
+    check(run(*moves, id).trap_pc == code + 21 && read(*moves, data + 32) == narrow &&
+          read(*moves, data + 64) == stored, "VMOVDQU XMM SIB width and upper clearing");
+    id = moves->create({.rip = code, .rsp = edge - 23, .rdi = data, .rdx = data, .rcx = 3});
+    fault = run(*moves, id);
+    check(fault.reason == Reason::fault && fault.detail == "write_unmapped" &&
+          fault.state.rip == code + 10 && fault.fault_address == edge - 15 &&
+          read(*moves, edge - 32) == mask, "VMOVDQU XMM SIB partial store");
 }
 
 void packed_xor() {
@@ -1559,6 +1640,7 @@ int main(int argc, char** argv) try {
     integer_lanes();
     avx2_integer_moves();
     avx2_integer_registers();
+    avx2_indexed_memory();
     packed_xor();
     broadcast_indirect();
     dword_loads();
