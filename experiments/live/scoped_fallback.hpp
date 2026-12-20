@@ -120,11 +120,12 @@ inline constexpr std::array<std::string_view, 3> scoped_double_nids{
 };
 inline constexpr auto fallback_offers = [] {
     using namespace services;
-    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
+    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + readonly_mutation_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
         scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + 8> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : readonly_mutation_nids) out[i++] = {"libkernel.prx", "libkernel", nid, true};
     for (auto nid : fallback_file_nids) out[i++] = {"libkernel.prx", "libkernel", nid, true};
     for (auto nid : fallback_math_nids) out[i++] = {"libc.prx", "libc", nid, false, true};
     for (auto nid : fallback_rtc_nids) out[i++] = {"libSceRtc.prx", "libSceRtc", nid};

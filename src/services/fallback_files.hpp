@@ -15,6 +15,12 @@
 
 namespace ps5::services {
 // libkernel.txt, claimore22/ps5rs 6122a08e. Open, Read, Pread, Lseek, Close, Getdents, Getdirentries.
+// ps5rs 6122a08e libkernel: mkdir, chmod, rename, rmdir, unlink, utimes.
+// Like write-mode open, reject mutations before resolving any host paths.
+inline constexpr std::array<std::string_view, 6> readonly_mutation_nids{
+    "1-LFLmRFxxM", "fgIsQ10xYVA", "52NcYU9+lEo", "naInUjYt3so", "AUXVxWeJU-A", "0Cq8ipKr9n0"
+};
+
 inline constexpr std::array<std::string_view, 7> fallback_file_nids{
     "1G3lF1Gg1k8", "Cg4srZ6TKbU", "+r3rMFwItV4", "oib76F-12fk", "UK2Tl2DWUns",
     "j2AIqSqJP0w", "taRWhTJFTgE"
@@ -247,6 +253,8 @@ public:
             return ScopedFileMeta::position(nid, memory, r, streams);
         if (std::ranges::count(fallback_stdio_nids, nid)) return stdio(nid, memory, r);
         const auto& [open_id, read_id, pread_id, seek_id, close_id, dents_id, entries_id] = fallback_file_nids;
+        if (std::ranges::count(readonly_mutation_nids, nid))
+            return error(30); // EROFS
         if (nid == open_id) return open_file(memory, r.rdi, uint32_t(r.rsi));
         const auto fd = uint32_t(r.rdi);
         if (nid == close_id) return files.erase(fd) ? 0 : error(9);
