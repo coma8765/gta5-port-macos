@@ -2,6 +2,7 @@
 #include "vex.hpp"
 #include "aes_rounds.hpp"
 #include "forward_copy.hpp"
+#include "complement_copy.hpp"
 #include "paeth.hpp"
 #include "vector.hpp"
 #include <unicorn/unicorn.h>
@@ -18,7 +19,8 @@
 
 namespace ps5::cpu {
 #ifdef PS5_TEST_DEADLINE_POLLS
-thread_local unsigned deadline_polls{}, round_batches{}, fill_batches{};
+thread_local unsigned deadline_polls{}, round_batches{}, fill_batches{}, complement_batches{};
+thread_local uint32_t observed_flags{};
 #endif
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -33,6 +35,7 @@ class CheckedMemory final : public GuestMemory {
     struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
+    uint64_t immutable_end{};
     // Engine-local, direct-mapped instruction bytes. Keep tags contiguous
     // so invalidating every slot never touches the 64 KiB of text.
     static constexpr size_t page_size = 4096, slots = 16;
@@ -91,7 +94,17 @@ public:
         return bytes.data() + (pc - base);
     }
 
+    bool overlaps_immutable_code(uint64_t address, size_t size) const {
+        if (address >= immutable_end) return false;
+        for (auto it = mappings.upper_bound(address); it != mappings.end(); ++it) {
+            if (it->second.start > address && it->second.start - address >= size) break;
+            if ((it->second.flags & 3) == 1) return true;
+        }
+        return false;
+    }
+
     void record(uint64_t address, uint64_t size, unsigned flags) {
+        if ((flags & 3) == 1) immutable_end = std::max(immutable_end, address + size);
         invalidate_text();
         mappings.emplace(address + size, Mapping{address, flags});
     }
@@ -194,6 +207,8 @@ class Unicorn final : public Engine {
         bool at_service{};
     };
     std::vector<Thread> threads;
+    std::unique_ptr<rosetta::Worker> worker;
+    bool batch_complement_copy{};
     std::atomic<bool> cancelled{};
     bool started{};
     Clock::time_point deadline;
@@ -243,6 +258,22 @@ class Unicorn final : public Engine {
             self.started = true;
             if (size < 3 || size > 9 || size == 7) return;
             if (const auto* op = self.checked.immutable_text(uc, pc)) {
+                if (self.batch_complement_copy && !self.service_stop && size == 5 &&
+                    pc % 4096 <= 4096 - complement_copy::update_width &&
+                    complement_copy::bytes(op, {0x48,0x63,0x44,0x24})) {
+#ifdef PS5_TEST_DEADLINE_POLLS
+                    const auto before = self.remaining;
+#endif
+                    auto cancelled = [&] { return self.cancelled.load(std::memory_order_relaxed); };
+                    auto poll = [&] { return !self.deadline_expired(); };
+                    if (!complement_copy::batch<false>(uc, self.checked, op, pc, self.checkpoint, self.remaining, self.worker.get(), poll, cancelled) ||
+                        !complement_copy::batch<true>(uc, self.checked, op, pc, self.checkpoint, self.remaining, self.worker.get(), poll, cancelled))
+                        self.halt(Reason::fault, self.worker ? "rosetta_batch_failed" : "complement_copy_commit_failed");
+#ifdef PS5_TEST_DEADLINE_POLLS
+                    if (self.remaining < before) ++complement_batches;
+#endif
+                    return;
+                }
 #ifdef __ARM_FEATURE_AES
                 if (!self.service_stop && size == 4 && op[0] == 0x83 && pc % 4096 <= 4096 - aes_rounds::width &&
                     op[1] == 0x7d && op[3] == 10) {
@@ -412,6 +443,10 @@ public:
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (bytes.empty()) return;
+        // Host writes can replace guest read-only instructions. Unicorn may
+        // retain their old translation even when the byte cache is invalid.
+        if (!threads.empty() && checked.overlaps_immutable_code(address, bytes.size()))
+            check(uc_ctl_flush_tb(engine.get()));
         checked.invalidate_write(address, bytes.size());
         check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
@@ -566,6 +601,9 @@ public:
             write(*saved_start, std::span(saved).first(tail_end - *saved_start));
         check(uc_context_save(engine.get(), context));
         regs = state();
+#ifdef PS5_TEST_DEADLINE_POLLS
+        check(uc_reg_read(engine.get(), UC_X86_REG_EFLAGS, &observed_flags));
+#endif
         switch (result) {
         case UC_ERR_OK: break;
         case UC_ERR_READ_UNMAPPED: return {Reason::fault, regs, "read_unmapped", 0, fault_address};
@@ -584,9 +622,24 @@ public:
                 reason == Reason::service || reason == Reason::fault ? instruction_pc : 0, fault_address};
     }
 
+    void enable_rosetta() {
+        if (!worker) worker = std::make_unique<rosetta::Worker>();
+        enable_loop_batching();
+    }
+
+    void enable_loop_batching() { batch_complement_copy = true; }
+
     bool began_execution() const override { return started; }
     void cancel() override { cancelled.store(true); }
 };
+}
+
+void enable_rosetta(Engine& engine) {
+    dynamic_cast<Unicorn&>(engine).enable_rosetta();
+}
+
+void enable_loop_batching(Engine& engine) {
+    if (auto* backend = dynamic_cast<Unicorn*>(&engine)) backend->enable_loop_batching();
 }
 
 std::unique_ptr<Engine> unicorn() { return std::make_unique<Unicorn>(); }

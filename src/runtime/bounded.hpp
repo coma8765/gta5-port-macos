@@ -38,6 +38,7 @@ struct Limits {
     std::function<void(const Result&)> record_submission_attempt{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
+    bool experimental_rosetta{};
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
 };
 

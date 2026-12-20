@@ -100,3 +100,5 @@ Rosetta cold p50/p95 were 7.80/10.25 ms and maximum cancellation 6.51 ms.
 
 The tick measures a synthetic subset. AVX, game cadence, real software speed,
 complete guest isolation and the guest service ABI remain unverified here.
+
+For the isolated data-only loop accelerator, see [experimental Rosetta CPU usage and results](../../docs/rosetta-cpu.md). The direct native probe above remains synthetic-only.

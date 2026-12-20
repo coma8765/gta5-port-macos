@@ -235,6 +235,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             "unexpected_initializer");
     prep.check();
     auto engine = cpu::unicorn();
+    if (prep.limits.experimental_rosetta) cpu::enable_rosetta(*engine);
     result.stage = "mapping";
     map_main(*engine, plan.modules.front(), file, prep);
     prep.check();

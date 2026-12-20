@@ -295,6 +295,12 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
+    const bool rosetta = argc > 3 && std::string_view(argv[3]) == "--experimental-rosetta";
+    if (rosetta) {
+        if (std::string_view(argv[2]) != "--execute-launch") return 2;
+        std::move(argv + 4, argv + argc + 1, argv + 3);
+        --argc;
+    }
     const bool headless_audio = argc == 7 && std::string_view(argv[6]) == "--headless-audio";
     const bool progression = (argc == 6 || headless_audio) && std::string_view(argv[3]) == "--dynamic-agc" &&
                              std::string_view(argv[4]) == "--continue-submissions";
@@ -311,7 +317,7 @@ int main(int argc, char** argv) {
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -320,6 +326,7 @@ int main(int argc, char** argv) {
     if (capture && !execute) return 2;
     if (dynamic_agc && (mode != LiveMode::launch || !execute)) return 2;
     ps5::runtime::Limits limits;
+    limits.experimental_rosetta = rosetta;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
     if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;
