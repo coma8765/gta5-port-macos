@@ -57,6 +57,8 @@ class FallbackTests(unittest.TestCase):
                     ir = dict(field.split("=") for field in line.split()[1:])
                     self.assertGreater(int(ir["hits"]), 0)
                     self.assertGreater(int(ir["misses"]), 0)
+                    self.assertGreater(int(ir["continued"]), 0)
+                    self.assertGreater(int(ir["late_misses"]), 0)
                 if line.startswith("FEX_STATS "):
                     backend = start[0].split()[1]
                     stats = bench.check_backend(start, backend)["fallback_reasons"]

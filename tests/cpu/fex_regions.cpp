@@ -343,6 +343,58 @@ void insert_ps(Pair& p) {
     check(p.step(2, Reason::fault).state.rip == truncated, "missing VINSERTPS immediate");
 }
 
+// Exercise a four-marker pointer chase whose penultimate access is a
+// store. Every fault must observe the preceding writes exactly once.
+void chained_moves(Pair& p) {
+    constexpr auto entry = code + 1808;
+    constexpr uint8_t program[]{
+        0x48,0x89,0xf8,              // mov rax,rdi
+        0x48,0x8b,0x08,              // mov rcx,[rax]       marker 1
+        0x48,0x83,0xc1,0x08,         // add rcx,8
+        0x48,0x8b,0x11,              // mov rdx,[rcx]       marker 2
+        0x48,0x83,0xc2,0x08,         // add rdx,8
+        0x4c,0x89,0x02,              // mov [rdx],r8        marker 3
+        0x4c,0x8b,0x4a,0x08,         // mov r9,[rdx+8]      marker 4
+        0x75,0x03,                   // jnz service         use ADD flags
+        0x4d,0x31,0xc9,0xcc,         // xor r9,r9 ; int3
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, program);
+    auto put = [&](uint64_t address, uint64_t value) {
+        for (auto* e : {p.control.get(), p.trial.get()})
+            e->write(address, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    put(data, data + 8);
+    put(data + 16, data + 24);
+    put(data + 40, 1234);
+    constexpr Registers start{.rip = entry, .rdi = data, .r8 = 4567, .r9 = 99};
+    for (unsigned split = 0; split < 9; ++split) {
+        p.start(start);
+        if (split) p.step(split, Reason::budget);
+        auto result = p.step(9 - split, Reason::service);
+        check(result.state.r9 == 1234, "inline MOV flags lost");
+    }
+    constexpr unsigned offsets[]{3,10,17,20};
+    constexpr auto bad = data + extent;
+    for (unsigned i = 0; i < 4; ++i) {
+        auto state = start;
+        if (!i) state.rdi = bad;
+        put(data, i == 1 ? bad - 8 : data + 8);
+        put(data + 16, i == 2 ? bad - 8 : i == 3 ? bad - 16 : data + 24);
+        p.start(state);
+        auto fault = p.step(9, Reason::fault);
+        check(fault.state.rip == entry + offsets[i] && fault.fault_address == bad &&
+              fault.state.r9 == 99, "inline MOV committed past a fault");
+    }
+    put(data + 16, data + 24);
+    put(data + 32, 0);
+    p.start(start);
+    p.step(9, Reason::stopped, entry + offsets[2]);
+    std::array<uint8_t,8> bytes{};
+    p.trial->read(data + 32, bytes);
+    check(std::bit_cast<uint64_t>(bytes) == 0, "inline store crossed checkpoint");
+    p.step(4, Reason::service);
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
@@ -351,6 +403,7 @@ void regions(bool aot) {
     dependent_lea(p);
     dependent_load(p);
     dynamic_moves(p);
+    chained_moves(p);
     insert_ps(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {
