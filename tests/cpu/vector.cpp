@@ -867,6 +867,18 @@ void avx2_integer_moves() {
     check(run(*indexed, ix, 4).trap_pc == code + 18 &&
           read(*indexed, data) == std::bit_cast<Ymm>(Words{9, 1, 7, 4}),
           "VPERMILPS indexed m128, VBLENDPS mask and upper lanes");
+    auto extract = program({
+        0xc5, 0xfe, 0x6f, 0x17,
+        0xc4, 0xe3, 0x79, 0x14, 0xd1, 0x1f, // vpextrb $31, %xmm2, %ecx
+        0xc4, 0xe3, 0x79, 0x14, 0x54, 0x77, 0x01, 0x0f, // byte store, indexed
+        0xcc,
+    });
+    extract->write(data, std::bit_cast<Ymm>(Words{0, 0, 0, 0xfe000000}));
+    auto et = extract->create({.rip = code, .rdi = data, .rsi = 2, .rcx = UINT64_MAX});
+    auto ex = run(*extract, et, 4);
+    const auto stored = read(*extract, data);
+    check(ex.trap_pc == code + 18 && ex.state.rcx == 254 && stored[5] == 254 &&
+          stored[4] == 0 && stored[6] == 0, "VPEXTRB indexed byte store and GPR zero extension");
     auto byte_mask = program({
         0xc5, 0xfe, 0x6f, 0x17,
         0xc5, 0xf9, 0xd7, 0xca, // vpmovmskb %xmm2, %ecx
@@ -1014,6 +1026,13 @@ void avx2_integer_registers() {
     trial({0xc5, 0xf9, 0x64, 0xc9}, Ymm{127, 0, 255, 128}, Ymm{128, 255, 255, 127},
           Ymm{255, 255}, "VPCMPGTB signed bytes");
     trial({0xc5, 0xf1, 0x71, 0xf1, 7}, a, Ymm{1, 1}, Ymm{128, 128}, "VPSLLW XMM");
+    const auto wa = std::bit_cast<Ymm>(Shorts{-1, 0, 8, -32768, 0, 0, 0, 0, 1});
+    const auto wb = std::bit_cast<Ymm>(Shorts{2, 1, 8, 32767, 0, 0, 0, 0, 2});
+    trial({0xc4, 0xe2, 0x7d, 0x3e, 0xc9}, wa, wb,
+          std::bit_cast<Ymm>(Shorts{-1, 1, 8, -32768, 0, 0, 0, 0, 2}), "VPMAXUW unsigned words");
+    trial({0xc5, 0xfd, 0x75, 0xc9}, wa, wb,
+          std::bit_cast<Ymm>(Shorts{0, 0, -1, 0, -1, -1, -1, -1, 0, -1, -1, -1, -1, -1, -1, -1}),
+          "VPCMPEQW full lane masks");
     const auto signed_a = std::bit_cast<Ymm>(Shorts{-1, 0, 1, 127, 128, 254, 255, 256,
                                                     11, 12, 13, 14, -32768, 32767, 300, 200});
     const auto signed_b = std::bit_cast<Ymm>(Shorts{21, 22, 23, 24, 25, 26, 27, 28,
