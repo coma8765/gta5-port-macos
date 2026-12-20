@@ -1,5 +1,6 @@
 #include "profile.hpp"
 #include "loader/relocation_inventory.hpp"
+#include "loader/native_imports.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/preflight.hpp"
 #include <iostream>
@@ -17,13 +18,14 @@ void print_types(const std::map<uint32_t, size_t>& types) {
     std::cout << '}';
 }
 
-void entry_relocations(const char* source) {
+void entry_relocations(const char* source, std::span<const ps5::loader::NativeDependency> catalog) {
+    ps5::loader::NativeImports imports;
     try {
         auto tree = ps5::content::open_tree(source);
         auto entry = ps5::content::describe(*tree).entry;
         auto item = tree->stat(entry);
         if (!item || item->directory) throw std::runtime_error("missing_entry");
-        auto counts = ps5::loader::count_relocations(ps5::runtime::read_module(*tree, entry, item->size));
+        auto counts = ps5::loader::count_relocations(ps5::runtime::read_module(*tree, entry, item->size), imports);
         std::cout << R"({"rela":)";
         print_types(counts.rela);
         std::cout << R"(,"plt":)";
@@ -38,6 +40,20 @@ void entry_relocations(const char* source) {
             std::cout << R"({"reason":")" << reason << R"("})";
         else std::cout << R"({"reason":"inventory_unavailable"})";
     }
+    std::cout << R"(,"native_imports":)";
+    if (!imports.valid) {
+        std::cout << R"({"reason":"native_imports_unavailable"})";
+        return;
+    }
+    const auto counts = ps5::loader::compare_native_imports(imports, catalog);
+    std::cout << R"({"referenced":)" << counts.referenced
+              << R"(,"dependencies":)" << counts.dependencies
+              << R"(,"libraries":)" << counts.libraries
+              << R"(,"exact":)" << counts.exact
+              << R"(,"missing":)" << counts.missing
+              << R"(,"incompatible":)" << counts.incompatible
+              << R"(,"eager":)" << counts.eager
+              << R"(,"eager_unmatched":)" << counts.eager_unmatched << '}';
 }
 }
 
@@ -53,7 +69,7 @@ int main(int argc, char** argv) {
         auto catalog = preflight(argv[2], Request::check, options);
         std::cout << R"({"bare":)" << bare.json << R"(,"launch":)" << launch.json
                   << R"(,"catalog":)" << catalog.json << R"(,"entry_relocations":)";
-        entry_relocations(argv[2]);
+        entry_relocations(argv[2], options.native_dependencies);
         std::cout << "}\n";
         return bare.complete && launch.complete && catalog.complete && std::cout ? 0 : 1;
     }

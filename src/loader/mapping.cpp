@@ -38,6 +38,9 @@ void exports(Mapping& image) {
 }
 
 void validate(const Mapping& image, const Plan& plan) {
+    // Every relative target has already passed the full writable span
+    // check. Bounding each biased segment also bounds all compact writes.
+    if (image.bias >= limit) throw std::runtime_error("address_limit");
     if (image.module.unsupported_preinit) throw std::runtime_error("unsupported_preinit_array");
     for (const auto& s : image.module.segments) {
         if (s.align && image.bias % s.align) throw std::runtime_error("misaligned_bias");
@@ -233,6 +236,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
     // Read each dependency once in breadth-first DT_NEEDED order.
     std::map<std::string, std::vector<Candidate>> seen;
     size_t edges = 0, records = 0;
+    size_t compact = main.module.compact_relative ? main.module.relative.size() : 0;
     for (size_t i = 0; i < result.modules.size(); ++i) {
         auto& m = result.modules[i].module;
         records += m.symbols.size() + m.relocations.size();
@@ -248,7 +252,21 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
                 result.blockers.push_back(result.modules[i].name + ":dependency_limit");
                 return result;
             }
-            if (!seen.contains(dep)) seen.emplace(dep, discover(result, dep, read));
+            if (!seen.contains(dep)) {
+                const auto before = result.modules.size();
+                seen.emplace(dep, discover(result, dep, read));
+                // Charge at discovery, before a wide graph can accumulate
+                // large children waiting for breadth-first processing.
+                if (result.modules.size() != before) {
+                    const auto& child = result.modules.back();
+                    if (child.module.compact_relative) compact += child.module.relative.size();
+                    if (compact > relocation_scan_limit) {
+                        result.blockers.push_back(child.name + ":relocation_scan_limit");
+                        result.modules.pop_back();
+                        return result;
+                    }
+                }
+            }
             const auto& found = seen.at(dep);
             for (const auto& candidate : found) records += candidate.dependencies.size();
             if (records > 262144) {

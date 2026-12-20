@@ -2,6 +2,7 @@
 #include "runtime/session.hpp"
 #include "runtime/generated_startup.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <filesystem>
@@ -22,6 +23,82 @@ static std::vector<uint8_t> load(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
+static uint64_t read_word(cpu::Engine& engine, uint64_t address) {
+    std::array<uint8_t, 8> bytes;
+    engine.read(address, bytes);
+    return std::bit_cast<uint64_t>(bytes);
+}
+
+static void compact_writes() {
+    constexpr uint64_t bias = 0x800000, data = 0x4000, first = bias + data;
+    loader::Plan plan;
+    auto& image = plan.modules.emplace_back();
+    image.name = "compact";
+    image.bias = bias;
+    auto& m = image.module;
+    m.entry = 0x1000;
+    m.segments = {{0, 0x1000, 1, 4096, 5}, {0, data, 0, 0x4000, 6}};
+    m.compact_relative = true;
+    for (int i = 0; i < 1024; ++i) m.relative.push_back({data + i * 8, i - 1});
+    m.relative.push_back({data + 0x3ff8, 0x1234});
+    m.relocation_counts[8] = m.relative.size();
+    m.relocations.push_back({data + 0x2000, 0, 6, 1, false});
+    auto& b = plan.bindings.emplace_back();
+    b.module = image.name;
+    b.type = 6;
+    b.offset = data + 0x2000;
+    b.target = bias + b.offset;
+    b.decision = loader::BindingDecision::bound;
+    b.value = 0x70000000;
+    b.selected = loader::Provider{{{}, 0, {}, loader::SymbolKind::function, "probe"},
+                                  loader::ProviderSource::runtime, b.value};
+
+    auto apply = [&](const loader::Plan& candidate, std::string_view failure, bool protect = false) {
+        auto engine = cpu::unicorn();
+        engine->map(first, 0x3000, 6);
+        engine->map(first + 0x3000, 4096, protect ? 4 : 6);
+        std::array<uint8_t, 0x4000> original, actual;
+        original.fill(0xa5);
+        engine->write(first, original);
+        PreparedStartup prepared;
+        try {
+            relocate(*engine, candidate, prepared);
+        } catch (const std::runtime_error& e) {
+            if (e.what() != failure) throw;
+            engine->read(first, actual);
+            require(actual == original && prepared.targets.empty() && prepared.function_slots.empty(),
+                    "partial relocation survived rejection");
+            return;
+        }
+        require(failure.empty(), "invalid compact plan accepted");
+        require(read_word(*engine, first) == bias - 1 &&
+                read_word(*engine, first + 0x1ff8) == bias + 1022 &&
+                read_word(*engine, first + 0x2000) == b.value &&
+                prepared.function_slots.at(b.target) == b.value && prepared.targets.at(b.value) == &b &&
+                read_word(*engine, first + 0x2008) == 0xa5a5a5a5a5a5a5a5ull &&
+                read_word(*engine, first + 0x3ff8) == bias + 0x1234, "wrong compact writes");
+    };
+    apply(plan, {});
+    apply(plan, "startup_write_denied", true);
+    auto reject = [&](std::string_view reason, auto mutate) {
+        auto bad = plan;
+        mutate(bad.modules.front());
+        apply(bad, reason);
+    };
+    reject("invalid_compact_relative", [](auto& i) { --i.module.relocation_counts[8]; });
+    reject("invalid_compact_relative", [](auto& i) { i.module.relocations.push_back({0, 0, 8, 0, true}); });
+    reject("address_limit", [](auto& i) { i.bias = UINT64_MAX - 4096; });
+    reject("invalid_relocation_target", [](auto& i) { ++i.module.relative.back().vaddr; });
+    reject("invalid_relocation_target", [](auto& i) { i.module.relative.front().vaddr = 0x1000; });
+    reject("overlapping_relocations", [](auto& i) { std::swap(i.module.relative[1], i.module.relative[2]); });
+    reject("overlapping_relocations", [](auto& i) { --i.module.relative[1].vaddr; });
+    reject("overlapping_relocations", [](auto& i) { i.module.relative.back().vaddr = 0x6007; });
+    reject("invalid_initializer", [](auto& i) {
+        i.module.init_array = 0x7ff7;
+        i.module.init_array_size = 8;
+    });
+}
+
 int main(int argc, char** argv) try {
     require(argc == 2, "expected fixture directory");
     const std::filesystem::path root(argv[1]);
@@ -33,6 +110,22 @@ int main(int argc, char** argv) try {
         return std::nullopt;
     });
     require(plan.blockers.empty() && plan.initialization.size() == 2, "missing startup graph");
+    compact_writes();
+    {
+        // Exercise compact DT_INIT_ARRAY slots alongside the normal GOT binding
+        // in the same assembled ELF used by the ordinary startup path below.
+        auto compact = plan;
+        auto& m = compact.modules.front().module;
+        m.compact_relative = true;
+        std::ranges::sort(m.relative, {}, &loader::Relative::vaddr);
+        std::erase_if(m.relocations, [](const auto& r) { return r.type == 8; });
+        std::erase_if(compact.bindings, [](const auto& b) { return b.module == "main" && b.type == 8; });
+        auto fresh = cpu::unicorn();
+        const auto prepared = prepare_generated(*fresh, compact, files, args);
+        require(prepared.constructors.size() == 3 && prepared.constructors[1].address == 0x80200a &&
+                prepared.constructors[2].address == 0x80201f && read_word(*fresh, 0x804228) == 0x5000128f,
+                "compact initializer order or symbol binding");
+    }
     auto reject_plan = [&](std::string_view reason, auto mutate) {
         auto invalid = plan;
         mutate(invalid);

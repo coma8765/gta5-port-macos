@@ -3,6 +3,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
+#include <memory>
+#include <set>
+#include <string_view>
 #include <cstring>
 #include <stdexcept>
 
@@ -93,8 +97,9 @@ std::string string_at(Bytes strings, uint64_t index) {
 
 // No section headers required. A SysV hash has one chain per dynamic symbol.
 // For GNU hash, follow the final bucket to its end marker.
+constexpr size_t symbol_limit = 65536;
 size_t symbol_count(const Module& m, Bytes file, const std::map<uint64_t, uint64_t>& tags) {
-    constexpr size_t limit = 65536;
+    constexpr size_t limit = symbol_limit;
     auto view = [&](uint64_t addr, uint64_t size) {
         return range(file, translate(m, addr, size), size);
     };
@@ -125,11 +130,71 @@ size_t symbol_count(const Module& m, Bytes file, const std::map<uint64_t, uint64
     throw std::runtime_error("invalid_gnu_hash");
 }
 
-void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts) {
+constexpr std::string_view native_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+struct References {
+    std::bitset<symbol_limit> used, called, eager;
+    bool invalid{};
+};
+
+NativeImports native_imports(const Module& m, Bytes dynamic, Bytes strings, const References& refs) {
+    NativeImports out;
+    if (m.elf_type != 0xfe10 || refs.invalid || !m.symbol_error.empty() || m.versioned) return {};
+    out.abi = m.abi;
+    std::set<std::string> dependencies;
+    // Only a module must immediately follow DT_NEEDED. Library IDs are global to this image.
+    bool pending = false;
+    size_t next = 0;
+    for (size_t i = 0; i < dynamic.size(); i += 16) {
+        const auto tag = get(dynamic, i);
+        if (pending != (tag == 0x61000045)) return {};
+        if (!tag) break;
+        pending = tag == 1;
+        if (tag != 0x61000045 && tag != 0x61000049) continue;
+        const auto value = get(dynamic, i + 8);
+        const auto id = value >> 48;
+        if (id >= native_alphabet.size()) return {};
+        NativeImports::Tag entry{string_at(strings, uint32_t(value)), {}, uint16_t(value >> 32)};
+        if (entry.name.empty() || entry.name == "." || entry.name == ".." || entry.name.find_first_not_of(
+                "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") != entry.name.npos)
+            return {};
+        if (tag == 0x61000045) {
+            entry.dependency = m.dependencies.at(next++);
+            if (!dependencies.insert(entry.dependency).second || !out.modules.emplace(id, entry).second) return {};
+        } else if (!out.libraries.emplace(id, entry).second) return {};
+    }
+    if (out.modules.empty() || out.libraries.empty()) return {};
+    for (size_t i = 1; i < refs.used.size(); ++i) {
+        if (!refs.used[i]) continue;
+        if (i >= m.symbols.size()) return {};
+        const auto& sym = m.symbols[i];
+        if (sym.section) continue;
+        const auto& name = sym.name;
+        if (name.size() != 15 || name[11] != '#' || name[13] != '#' ||
+            name.find_first_not_of(native_alphabet) != 11 || (sym.visibility & 3) ||
+            ((sym.info >> 4) != 1 && (sym.info >> 4) != 2)) return {};
+        auto lib = native_alphabet.find(name[12]), mod = native_alphabet.find(name[14]);
+        if (lib == native_alphabet.npos || mod == native_alphabet.npos ||
+            !out.libraries.contains(lib) || !out.modules.contains(mod)) return {};
+        uint8_t type = sym.info & 15;
+        if (type > 2) return {};
+        // JUMP_SLOT supplies function evidence for STT_NOTYPE, but an
+        // explicit STT_OBJECT in a call slot cannot match either kind.
+        if (refs.called[i]) type = type == 1 ? 0 : 2;
+        out.symbols.push_back({name.substr(0, 11), uint8_t(lib), uint8_t(mod), type, refs.eager[i]});
+    }
+    out.valid = true;
+    return out;
+}
+
+void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts, NativeImports* imports) {
     if (dynamic.size() % 16 || dynamic.size() > 65536)
         throw std::runtime_error("invalid_dynamic");
     std::map<uint64_t, uint64_t> tags;
     std::vector<size_t> needed;
+    constexpr size_t table_limit = 65536;
+    bool duplicate_relocation_tag = false;
+    std::unique_ptr<References> refs;
+    if (imports) refs = std::make_unique<References>();
     for (size_t i = 0; ; i += 16) {
         if (i == dynamic.size()) throw std::runtime_error("unterminated_dynamic");
         auto tag = get(dynamic, i), value = get(dynamic, i + 8);
@@ -139,9 +204,15 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
         else {
             if ((tag == 12 || tag == 25 || tag == 27 || tag == 32 || tag == 33) && tags.contains(tag))
                 throw std::runtime_error("duplicate_initializer_tag");
-            if (counts && tags.contains(tag) &&
+            if (tags.contains(tag) &&
                 (tag == 2 || tag == 7 || tag == 8 || tag == 9 || tag == 20 || tag == 23))
+                duplicate_relocation_tag = true;
+            if (!counts && tag == 8 && value > 24 * table_limit) m.compact_relative = true;
+            if ((counts || m.compact_relative) && duplicate_relocation_tag)
                 throw std::runtime_error("duplicate_relocation_tag");
+            if (refs && tags.contains(tag) &&
+                (tag == 4 || tag == 5 || tag == 6 || tag == 10 || tag == 11 || tag == 0x6ffffef5))
+                refs->invalid = true;
             tags[tag] = value;
         }
     }
@@ -200,12 +271,12 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
             }
         }
     }
-    size_t remaining = 1u << 20; // Aggregate scan only, both tables together.
+    size_t remaining = relocation_scan_limit; // Both tables together.
     Bytes ordinary;
     auto rela = [&](Bytes entries, bool plt) {
-        if (entries.size() % 24 || (!counts && entries.size() > 24 * 65536))
+        if (entries.size() % 24 || (!counts && plt && entries.size() / 24 > table_limit))
             throw std::runtime_error("invalid_rela");
-        if (counts) {
+        if (counts || m.compact_relative) {
             if (entries.size() / 24 > remaining) throw std::runtime_error("relocation_scan_limit");
             remaining -= entries.size() / 24;
             if (!plt) ordinary = entries;
@@ -218,13 +289,30 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
             auto target = get(entries, i);
             auto type = get<uint32_t>(entries, i+8);
             if (counts) {
+                if (refs) {
+                    const auto index = get<uint32_t>(entries, i + 12);
+                    if (index >= refs->used.size() || (!index && (type == 6 || type == 7)))
+                        refs->invalid = true;
+                    else if (index) {
+                        refs->used.set(index);
+                        if (type == 7) refs->called.set(index);
+                        // A single non-lazy use requires this symbol at startup.
+                        if (!plt || type != 7 || m.bind_now) refs->eager.set(index);
+                    }
+                }
                 auto& types = plt ? counts->plt : counts->rela;
                 ++types[type];
                 if (types.size() > 256) throw std::runtime_error("relocation_type_limit");
             } else {
                 ++m.relocation_counts[type];
-                m.relocations.push_back({target, get<int64_t>(entries, i+16), type,
-                                         get<uint32_t>(entries, i+12), plt});
+                if (m.compact_relative && type == 8) {
+                    if (plt) throw std::runtime_error("unsupported_plt_relative");
+                } else {
+                    if (!plt && m.relocations.size() >= table_limit)
+                        throw std::runtime_error("invalid_rela");
+                    m.relocations.push_back({target, get<int64_t>(entries, i+16), type,
+                                             get<uint32_t>(entries, i+12), plt});
+                }
             }
             if (type != 8) continue;
             if (get<uint32_t>(entries, i + 12) ||
@@ -247,7 +335,13 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
     if (tags.contains(17) || tags.contains(36))
         throw std::runtime_error("unsupported_relocation_table");
 
-    if (counts) return;
+    if (counts && !imports) return;
+    if (m.compact_relative) {
+        std::ranges::sort(m.relative, {}, &Relative::vaddr);
+        for (size_t i = 1; i < m.relative.size(); ++i)
+            if (m.relative[i].vaddr - m.relative[i - 1].vaddr < 8)
+                throw std::runtime_error("overlapping_relocations");
+    }
 
     // Retain the relocation inventory even if symbols cannot be interpreted.
     // The mapping planner treats symbol_error as a startup blocker.
@@ -266,9 +360,17 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
             m.symbol_error = error.what();
         }
     }
+    if (imports) {
+        try {
+            *imports = native_imports(m, dynamic, strings, *refs);
+        } catch (const std::runtime_error&) {
+            // Bad diagnostic tag strings must not invalidate the relocation counts.
+            *imports = {};
+        }
+    }
 }
 
-Module parse(Bytes file, bool main_program, RelocationInventory* counts) {
+Module parse(Bytes file, bool main_program, RelocationInventory* counts, NativeImports* imports = nullptr) {
     Wrapper wrapper(file);
     Bytes elf = wrapper.elf;
     auto type = get<uint16_t>(elf, 16);
@@ -330,13 +432,20 @@ Module parse(Bytes file, bool main_program, RelocationInventory* counts) {
         return offset;
     };
     if (m.tls && m.tls->filesz) m.tls->offset = physical(*m.tls);
-    if (dynamic) inventory(m, file, range(file, physical(*dynamic), dynamic->filesz), counts);
+    if (dynamic) inventory(m, file, range(file, physical(*dynamic), dynamic->filesz), counts, imports);
     return m;
 }
 }
 
 Module inspect(Bytes file, bool main_program) {
     return parse(file, main_program, nullptr);
+}
+
+RelocationInventory count_relocations(Bytes file, NativeImports& imports) {
+    RelocationInventory counts;
+    imports = {};
+    parse(file, true, &counts, &imports);
+    return counts;
 }
 
 RelocationInventory count_relocations(Bytes file) {
