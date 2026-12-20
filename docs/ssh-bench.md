@@ -32,7 +32,8 @@ different private directory under the remote account's home.
 - `--detach` prints the remote path and returns after spawning the worker.
   Read `status` and `bench.log` there for completion. Foreground mode waits
   and propagates failure. A competing invocation prints BUSY and exits 75.
-  Requests sharing the directory use the same lock. A running ps5_live
+  SSH and local FEX benchmarks share an exclusive per-user host lock across
+  worktrees and remote roots. The lock survives detached launches. A running ps5_live
   outside that directory is also checked before starting a measurement.
   During a run, five-second load samples count other `ps5_live` processes.
   A nonzero `peak_other_runners` in the result triggers a concurrency warning.

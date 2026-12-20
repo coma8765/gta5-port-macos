@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import statistics
 import struct
 import subprocess
@@ -20,6 +21,7 @@ import time
 import zlib
 
 BUSY = 75
+HOST_LOCK = Path("/tmp") / f"ps5-live-benchmark-{os.getuid()}.lock"
 BLACK = "875500e4445f5bd9ff4efe7d2d4b74b116cb61964f6b7304fafe72471c925f58"
 MENU = "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1"
 INTRO = "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91"
@@ -381,7 +383,7 @@ def sample_load(pid):
     return dict(time=time.time(), load=os.getloadavg(), other_cpu=other_cpu, other_runners=peers)
 
 
-def measure(root, build, run, mode, args, lock):
+def measure(root, build, run, mode, args, lock, lease):
     preflight()
     run.mkdir()
     cmd = live_command(root, build, run, mode, args)
@@ -391,7 +393,7 @@ def measure(root, build, run, mode, args, lock):
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
             (run / "load.jsonl").open("w") as log:
         with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                              pass_fds=(lock.fileno(),)) as proc:
+                              pass_fds=(lock.fileno(), lease.fileno())) as proc:
             while proc.poll() is None:
                 sample = sample_load(proc.pid)
                 peak_peers = max(peak_peers, sample["other_runners"])
@@ -404,6 +406,27 @@ def measure(root, build, run, mode, args, lock):
     (run / "thermal.txt").write_text(output("pmset", "-g", "therm"))
     require(proc.returncode == 0, f"runner exited {proc.returncode}, see {run}")
     return score(run, mode, args, peak_peers=peak_peers)
+
+
+def host_lock():
+    # A fixed local namespace also covers SSH sessions with a different TMPDIR.
+    # Never unlink or replace this inode. Closing the last inherited descriptor
+    # releases the lease even after an interrupted or detached launcher.
+    fd = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077 and info.st_nlink == 1,
+                "expected a private owned benchmark lock file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("BUSY: another benchmark holds the host lock", file=sys.stderr, flush=True)
+            raise SystemExit(BUSY)
+        return os.fdopen(fd, "r+b", buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def acquire(root):
@@ -421,7 +444,7 @@ def acquire(root):
     return lock
 
 
-def execute(root, folder, args, lock):
+def execute(root, folder, args, lock, lease):
     build = (root / "ssh-current").resolve() if (root / "ssh-current").exists() else root
     os.environ["PATH"] = f"{build}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -435,7 +458,7 @@ def execute(root, folder, args, lock):
     for i, mode in enumerate(modes(args.backend, args.runs), 1):
         name = f"{i:03}-{mode}"
         print(name, "starting", flush=True)
-        result = measure(root, build, folder / name, mode, args, lock)
+        result = measure(root, build, folder / name, mode, args, lock, lease)
         record["results"].append(result)
         save(folder / "results.json", record)
         for key, w in result["windows"].items():
@@ -460,7 +483,7 @@ def server(args, source):
     require(not root.is_symlink() and root.stat().st_uid == os.getuid()
             and not root.stat().st_mode & 0o077, "need a private owned benchmark directory")
     os.chdir(root)
-    with acquire(root) as lock:
+    with acquire(root) as lock, host_lock() as lease:
         if args.prepare or args.image or args.shaders:
             receive(root, sys.stdin.buffer)
             print("Prepared", root, flush=True)
@@ -477,9 +500,9 @@ def server(args, source):
         save(folder / "args.json", dict(vars(args), prepare=None, image=None, shaders=None))
         with (folder / "bench.log").open("w") as log:
             task = subprocess.Popen(["caffeinate", "-i", "/usr/bin/python3", "-B", worker,
-                                     "--worker", str(lock.fileno())], stdin=subprocess.DEVNULL,
+                                     "--worker", str(lock.fileno()), str(lease.fileno())], stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                    pass_fds=(lock.fileno(),))
+                                    pass_fds=(lock.fileno(), lease.fileno()))
         if args.detach:
             return 0
         with (folder / "bench.log").open() as log:
@@ -490,14 +513,14 @@ def server(args, source):
         return task.returncode
 
 
-def worker(fd):
+def worker(fd, lease_fd):
     folder = Path(__file__).parent
     args = argparse.Namespace(**json.loads((folder / "args.json").read_text()))
     status = folder / "status"
     status.write_text("running\n")
     try:
-        with os.fdopen(fd, "a") as lock:
-            execute(folder.parent.parent, folder, args, lock)
+        with os.fdopen(fd, "a") as lock, os.fdopen(lease_fd, "r+b") as lease:
+            execute(folder.parent.parent, folder, args, lock, lease)
     except BaseException:
         status.write_text("failed\n")
         raise
@@ -591,6 +614,6 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--server"]:
         sys.exit(server(argparse.Namespace(**json.loads(sys.argv[2])), source))
     if sys.argv[1:2] == ["--worker"]:
-        worker(int(sys.argv[2]))
+        worker(int(sys.argv[2]), int(sys.argv[3]))
     else:
         sys.exit(client(sys.argv[1:]))

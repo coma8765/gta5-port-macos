@@ -328,6 +328,11 @@ def main():
     require(bench.output("uname", "-m") == "arm64", "requires Apple silicon")
     power_source = bench.output("pmset", "-g", "batt").splitlines()[0]
     require("lowpowermode 1" not in " ".join(bench.output("pmset", "-g").split()), "low power mode")
+    with bench.host_lock() as lease:
+        run_locked(args, power_source, lease)
+
+
+def run_locked(args, power_source, lease):
     idle = interactive_peer()
     run = args.output.resolve()
     binary = args.build.resolve() / "ps5_live"
@@ -350,7 +355,8 @@ def main():
     peers = 0
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
             (run / "load.jsonl").open("w") as load:
-        with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err) as proc:
+        with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                              pass_fds=(lease.fileno(),)) as proc:
             while proc.poll() is None:
                 sample = bench.sample_load(proc.pid)
                 sample["monotonic_ns"] = time.monotonic_ns()
