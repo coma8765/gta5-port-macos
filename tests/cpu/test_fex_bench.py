@@ -38,9 +38,40 @@ class FallbackTests(unittest.TestCase):
                         sample(3, [4, 9, 40], [2, 9, 20]),
                         sample("total", [4, 9, 40], [2, 9, 20])]
 
+    def check_opcodes(self, lines):
+        buckets = bench.fallback_rows([line.replace("FEX_OPCODES ", "FEX_FALLBACK ", 1)
+                                       for line in lines if line.startswith("FEX_OPCODES ")])
+        totals = bench.fallback_rows(lines)
+        self.assertEqual(buckets.keys(), totals.keys())
+        for seq, row in buckets.items():
+            sums = {}
+            for key, values in row.items():
+                policy, reason, encoding = key.split(".", 2)
+                self.assertIn(reason, ("unsupported", "vex_move"))
+                if reason == "vex_move":
+                    kind, encoding = encoding.split(".", 1)
+                    self.assertIn(kind, ("high_guard", "unhandled"))
+                self.assertRegex(encoding, r"^(?:partial|op(?:0f(?:38|3a)?)?[0-9a-f]{2}|m[0-9]+[.]op[0-9a-f]{2}[.]pp[0-3][.]w[01][.]l[01][.](?:reg|mem|none|partial))$")
+                target = sums.setdefault(policy + "." + reason, [0, 0, 0])
+                for i, value in enumerate(values):
+                    target[i] += value
+            self.assertEqual(sums, {k: v for k, v in totals[seq].items()
+                                    if k.endswith((".unsupported", ".vex_move"))})
+        return buckets["total"]
+
+    def test_opcode_accounting(self):
+        lines = ['FEX_FALLBACK total {"normal.vex_move":[3,8,10],"repeat_pc.unsupported":[1,2,3]}',
+                 'FEX_OPCODES total {"normal.vex_move.high_guard.op89":[1,2,3],'
+                 '"normal.vex_move.unhandled.m1.op10.pp3.w0.l1.mem":[2,6,7],'
+                 '"repeat_pc.unsupported.op0fc8":[1,2,3]}']
+        self.check_opcodes(lines)
+        with self.assertRaises(AssertionError):
+            self.check_opcodes([lines[0], lines[1].replace("[2,6,7]", "[2,6,8]")])
+
     @unittest.skipUnless(REGIONS, "requires the FEX region test executable")
     def test_region_counters(self):
-        run = subprocess.run([REGIONS], capture_output=True, check=True, text=True)
+        run = subprocess.run([REGIONS], capture_output=True, check=True, text=True,
+                             env={**os.environ, "PS5_FEX_VEX_PROFILE": "1"})
         start = None
         seen = []
         for line in run.stderr.splitlines():
@@ -63,6 +94,8 @@ class FallbackTests(unittest.TestCase):
                 if line.startswith("FEX_STATS "):
                     if os.getenv("PS5_TEST_EXPECT_FEX_IR") == "1":
                         self.assertEqual(sum(row.startswith("FEX_IR ") for row in start), 1)
+                    opcodes = self.check_opcodes(start)
+                    self.assertTrue(any(k.endswith(".unsupported.op0fc8") for k in opcodes))
                     backend = start[0].split()[1]
                     stats = bench.check_backend(start, backend)["fallback_reasons"]
                     for reason in ("memory_gpu", "memory_alignment", "memory_read", "memory_write",

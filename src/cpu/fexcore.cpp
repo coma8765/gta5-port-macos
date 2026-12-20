@@ -515,7 +515,7 @@ struct FexExecutor::Impl {
         bool known{};
         Decline decline{Decline::unsupported};
         uint8_t short_runs{}, skip{};
-        uint32_t vex_key{};
+        uint32_t encoding{};
     };
     std::array<Slot, 131072> slots{};
     uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
@@ -537,8 +537,8 @@ struct FexExecutor::Impl {
         const auto* option = std::getenv("PS5_FEX_VEX_PROFILE");
         return option && std::string_view(option) == "1";
     }();
-    uint32_t declined_vex{};
-    std::unordered_map<uint32_t, Cost> vex_costs;
+    uint32_t declined_key{};
+    std::unordered_map<uint32_t, Cost> vex_costs, opcode_costs;
     Cost* current_vex{};
 
     // Diagnostic only. Never inspect a ModRM across the validated source span.
@@ -551,6 +551,31 @@ struct FexExecutor::Impl {
         const unsigned form = map == 1 && src[n] == 0x77 ? 3 :
                               span == n + 1 ? 0 : src[n + 1] >= 0xc0 ? 1 : 2;
         return (1u << 19) | (map << 14) | (src[n] << 6) | ((ctrl & 7) << 3) | (w << 2) | form;
+    }
+
+    // Only classify the instruction at the declined PC. For a high-lane
+    // guard the guarded move itself can be later in that fragment.
+    static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22;
+    static uint32_t leading_key(const uint8_t* src, unsigned span) {
+        const unsigned end = std::min(span, 15u);
+        for (unsigned i = 0; i < end; ++i) {
+            const unsigned op = src[i];
+            if ((op & 0xf0) == 0x40) continue;
+            switch (op) {
+            case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x64: case 0x65:
+            case 0x66: case 0x67: case 0xf0: case 0xf2: case 0xf3: continue;
+            case 0xc4: case 0xc5: return vex_key(src + i, end - i);
+            case 0x0f:
+                if (++i == end) return 0;
+                if (src[i] == 0x38 || src[i] == 0x3a) {
+                    if (i + 1 == end) return 0;
+                    return (src[i] == 0x38 ? 0x300u : 0x400u) | src[i + 1];
+                }
+                return 0x200u | src[i];
+            default: return 0x100u | op;
+            }
+        }
+        return 0;
     }
 
     void report(const std::string& label) const {
@@ -581,21 +606,32 @@ struct FexExecutor::Impl {
         if (!profile_vex) return;
         row.clear();
         static constexpr const char* forms[]{"partial", "reg", "mem", "none"};
-        for (const auto& [key, cost] : vex_costs) {
+        auto append = [&](uint32_t key, const Cost& cost, const char* reason) {
             char encoding[64] = "partial";
             if (key & (1u << 19))
                 std::snprintf(encoding, sizeof(encoding), "m%u.op%02x.pp%u.w%u.l%u.%s",
                     (key >> 14) & 31, (key >> 6) & 255, (key >> 3) & 3,
                     (key >> 2) & 1, (key >> 5) & 1, forms[key & 3]);
+            else if (key & 0xfff) {
+                static constexpr const char* maps[]{"", "", "0f", "0f38", "0f3a"};
+                std::snprintf(encoding, sizeof(encoding), "op%s%02x", maps[(key >> 8) & 7], key & 255);
+            }
             if (!row.empty()) row += ',';
             row += '"';
-            row += policies[key >> 20];
+            row += policies[(key >> 20) & 3];
+            row += reason;
             row += '.';
             row += encoding;
             row += "\":[" + std::to_string(cost.calls) + "," + std::to_string(cost.instructions) +
                    "," + std::to_string(cost.ns) + "]";
-        }
+        };
+        for (const auto& [key, cost] : vex_costs) append(key, cost, "");
         std::fprintf(stderr, "FEX_VEX %s {%s}\n", label.c_str(), row.c_str());
+        row.clear();
+        for (const auto& [key, cost] : opcode_costs)
+            append(key, cost, key & high_guard ? ".vex_move.high_guard" :
+                   key & unhandled_move ? ".vex_move.unhandled" : ".unsupported");
+        std::fprintf(stderr, "FEX_OPCODES %s {%s}\n", label.c_str(), row.c_str());
     }
 
     // Diagnostic encoding families only. Never use this to admit an instruction.
@@ -633,12 +669,15 @@ struct FexExecutor::Impl {
             switch (*src) {
             case 0xc4: case 0xc5:
                 decline = vex_reason(src, span);
-                if (profile_vex && slot && decline == Decline::unsupported_vex)
-                    slot->vex_key = vex_key(src, span);
+                if (profile_vex && slot)
+                    slot->encoding = vex_key(src, span) | (decline == Decline::vex_move ? unhandled_move : 0);
                 break;
             case 0x0f: decline = Decline::unsupported_0f; break;
             case 0xf0: decline = Decline::unsupported_lock; break;
-            default: decline = Decline::unsupported; break;
+            default:
+                decline = Decline::unsupported;
+                if (profile_vex && slot) slot->encoding = leading_key(src, span);
+                break;
             }
             return nullptr;
         }
@@ -920,9 +959,11 @@ void FexExecutor::observe_reentry(uint64_t pc, uint64_t instructions) {
 
 void FexExecutor::select_fallback(Decline why, Policy policy) {
     impl->current = &impl->costs[size_t(policy)][size_t(why)];
-    if (impl->profile_vex)
-        impl->current_vex = why == Decline::unsupported_vex
-            ? &impl->vex_costs[impl->declined_vex | (uint32_t(policy) << 20)] : nullptr;
+    if (impl->profile_vex) {
+        const auto key = impl->declined_key | (uint32_t(policy) << 20);
+        impl->current_vex = why == Decline::unsupported_vex ? &impl->vex_costs[key] :
+            (why == Decline::unsupported || why == Decline::vex_move) ? &impl->opcode_costs[key] : nullptr;
+    }
 }
 
 void FexExecutor::charge_invalid() {
@@ -1049,7 +1090,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         auto* block = slot->block;
         if (!block) {
             ++x.rejected;
-            x.declined_vex = slot->vex_key;
+            x.declined_key = slot->encoding;
             return decline(slot->decline);
         }
         auto& b = *block;
@@ -1091,7 +1132,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         // clearing VEX move when both interpretations have the same result.
         for (unsigned bits = b.zero_high; bits; bits &= bits - 1) {
             const auto& high = s.avx_high[std::countr_zero(bits)];
-            if (high[0] || high[1]) return decline(Decline::vex_move);
+            if (high[0] || high[1]) {
+                if (x.profile_vex) x.declined_key = Impl::high_guard | Impl::leading_key(b.source, b.size);
+                return decline(Decline::vex_move);
+            }
         }
         uint64_t staged_read;
         auto checked_pointer = [&](const FexOperand& op, uint64_t address,
