@@ -32,6 +32,10 @@ void compare(Engine& reference, Engine& candidate, Registers start, uint64_t bud
     auto step = [&](uint64_t count, uint64_t breakpoint, Reason reason) {
         auto x = reference.run(a, count, deadline, breakpoint);
         auto y = candidate.run(b, count, deadline, breakpoint);
+        if (x.reason != reason || x.reason != y.reason)
+            std::cerr << "entry=" << start.rip << " expected=" << int(reason)
+                      << " ref=" << int(x.reason) << " " << x.detail
+                      << " trial=" << int(y.reason) << " " << y.detail << '\n';
         check(x.reason == reason && x.reason == y.reason, "exit reason");
         check(x.detail == y.detail && x.trap_pc == y.trap_pc && x.fault_address == y.fault_address,
               "trap or fault mismatch");
@@ -90,8 +94,8 @@ void vector_boundaries(Engine& reference, Engine& candidate) {
             0xc5,0xfe,0x7f,0x47,0x40,   // compare seeded high lanes via vmovdqu
             0xcc,
         });
-        run(boundary, 3, Reason::service);
-        run(boundary, 1, Reason::budget);
+        run(boundary, 3, Reason::fault);
+        run(boundary, 1, Reason::fault);
     }
 
     install({

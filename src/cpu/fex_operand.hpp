@@ -48,7 +48,7 @@ inline FexOperand decode_operand(std::span<const uint8_t> bytes) {
     if (vex) {
         // C5 carries R in bit 7, while its implied W is zero.
         op.vex = bytes[i - 2] & (i == 3 ? 0x7f : 0xff);
-        const auto move = vex_move(op.opcode, op.vex, false);
+        const auto move = vex_move(op.opcode, op.vex, false, 0, (bytes[i] & 0xc7) == 5);
         if (!move.width) return {};
         op.width = move.width;
         op.store = move.store;

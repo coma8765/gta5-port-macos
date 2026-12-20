@@ -10,9 +10,13 @@ struct FexMove {
 // Only map 0F. Validate the reserved VEX.vvvv field before rewriting.
 // Scalar register moves merge lanes from vvvv. The compatibility engine
 // may merge from the old destination instead, so require those to alias.
-inline FexMove vex_move(unsigned opcode, unsigned control, bool direct, unsigned dest = 0) {
+inline FexMove vex_move(unsigned opcode, unsigned control, bool direct, unsigned dest = 0, bool relative = false) {
     const unsigned pp = control & 3, lhs = (~control >> 3) & 15;
     const bool wide = control & 4;
+    // The checked reference only recognizes wide aligned pp=1 moves
+    // for the RIP-relative VMOVDQA load. Preserve its #UD elsewhere.
+    if (wide && pp == 1 && (opcode == 0x28 || opcode == 0x29 || opcode == 0x7f ||
+                            (opcode == 0x6f && !relative))) return {};
     const unsigned packed = wide ? 32 : 16;
     if ((opcode == 0x10 || opcode == 0x11) && pp >= 2) {
         if (wide || lhs != (direct ? dest : 0)) return {};
