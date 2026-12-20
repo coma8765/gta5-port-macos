@@ -6,6 +6,10 @@
 #include "paeth.hpp"
 #include "vector.hpp"
 #include <unicorn/unicorn.h>
+#if __has_include(<unicorn/x86-checked-guard.h>)
+#include <unicorn/x86-checked-guard.h>
+#define PS5_NATIVE_CHECKED_GUARD 1
+#endif
 
 #include <algorithm>
 #include <array>
@@ -194,8 +198,17 @@ public:
     }
 };
 
+#ifdef PS5_NATIVE_CHECKED_GUARD
+using CheckedInstructionState = uc_x86_checked_guard;
+#else
+struct CheckedInstructionState {
+    uint64_t remaining, instruction_pc, checkpoint, service_stop, saved_start;
+    uint8_t cancelled, started;
+};
+#endif
+
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
-class Unicorn final : public Engine {
+class Unicorn final : public Engine, private CheckedInstructionState {
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
     CheckedMemory checked{*this};
     Context initial{nullptr, uc_context_free};
@@ -205,11 +218,8 @@ class Unicorn final : public Engine {
         bool at_service{};
     };
     std::vector<Thread> threads;
-    std::atomic<bool> cancelled{};
-    bool started{};
     bool batch_complement_copy{};
     Clock::time_point deadline;
-    uint64_t remaining{}, instruction_pc{};
     std::optional<uint64_t> fault_address;
     Reason reason{};
     const char* detail = "";
@@ -238,11 +248,28 @@ class Unicorn final : public Engine {
 
     // A new stop can lie inside a block cached on an earlier dispatch.
     // Unicorn's translation-time end address alone misses those stops.
-    uint64_t checkpoint{}, service_stop{};
     bool at_stop(uint64_t pc) const {
         return pc && (pc == checkpoint || pc == service_stop);
     }
     enum class Correction { none, vex, rounds, paeth, fill, copy, complement };
+
+#ifdef PS5_NATIVE_CHECKED_GUARD
+    // Keep this paired with correction(). Use only decoded bytes inside
+    // this instruction, conservatively declining any possible pattern.
+    static bool native_guard_eligible(const uint8_t* op, size_t size) {
+        if (size < 3 || size > 9 || size == 7) return true;
+        if ((op[0] & 0xfe) == 0xc4) return false;
+        if (size == 3)
+            return !((op[0] == 0x8b && op[1] == 0x45) ||
+                     (op[0] == 0x8a && op[1] == 0x4d));
+        if (size == 4)
+            return !((op[0] == 0x83 && op[1] == 0x7d && op[3] == 10) ||
+                     (op[0] == 0x48 && op[1] == 0x8b && op[2] == 0x45));
+        if (size == 5)
+            return !complement_copy::bytes(op, {0x48,0x63,0x44,0x24});
+        return true;
+    }
+#endif
 
     static Correction correction(const Unicorn& self, uint64_t pc, uint32_t size, const uint8_t* op) {
         if (!op || (op[0] & 0xfe) == 0xc4) return Correction::vex;
@@ -355,10 +382,10 @@ class Unicorn final : public Engine {
     static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
         self.instruction_pc = pc;
-        self.saved_start.reset();
+        self.saved_start = UINT64_MAX;
         if (self.at_stop(pc)) return self.halt(Reason::stopped);
         if (!self.remaining) return self.halt(Reason::budget);
-        if (self.cancelled.load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
+        if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
         if ((--self.remaining & 1023) == 0) return poll_and_execute(uc, self, pc, size);
         execute_instruction(uc, self, pc, size);
     }
@@ -398,7 +425,7 @@ class Unicorn final : public Engine {
     }
 
 public:
-    Unicorn() {
+    Unicorn() : CheckedInstructionState{} {
         // Unicorn's arm64 code generator can trap during initialization
         // if a host sandbox prevents discovery of the cache line size.
         uint64_t line{};
@@ -427,7 +454,6 @@ public:
     // up to one 64-byte operand across fragments of the same instruction.
     uint64_t tail_end{};
     std::array<uint8_t, 64> saved{};
-    std::optional<uint64_t> saved_start;
     bool rejected_tail_write{};
 
     static void tail_access(uc_engine* uc, uc_mem_type type, uint64_t address, int width,
@@ -435,7 +461,7 @@ public:
         auto& self = *static_cast<Unicorn*>(arg);
         // uc_emu_stop can finish the current store, including the valid
         // prefix of a rejected operand. Snapshot that prefix first.
-        if (type == UC_MEM_WRITE && address < self.tail_end && !self.saved_start) {
+        if (type == UC_MEM_WRITE && address < self.tail_end && self.saved_start == UINT64_MAX) {
             const auto count = self.tail_end - address;
             if (count > self.saved.size() ||
                 uc_mem_read(uc, address, self.saved.data(), count) != UC_ERR_OK) {
@@ -581,7 +607,7 @@ public:
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
         check(uc_context_restore(engine.get(), context));
-        if (cancelled.load()) return {Reason::cancelled, state(), "cancelled"};
+        if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
         if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
         if (!budget) return {Reason::budget, state(), {}};
         deadline = limit;
@@ -591,7 +617,7 @@ public:
         t.at_service = false;
         reason = Reason::stopped;
         fault_address.reset();
-        saved_start.reset();
+        saved_start = UINT64_MAX;
         rejected_tail_write = false;
         detail = "";
         uc_err result;
@@ -612,9 +638,9 @@ public:
                 instruction_pc = pc;
                 started = true;
             }
-            if (cancelled.load() || Clock::now() >= deadline) {
+            if (std::atomic_ref(cancelled).load() || Clock::now() >= deadline) {
                 reason = Reason::cancelled;
-                detail = cancelled.load() ? "cancelled" : "deadline";
+                detail = std::atomic_ref(cancelled).load() ? "cancelled" : "deadline";
                 result = UC_ERR_OK;
                 break;
             }
@@ -634,9 +660,9 @@ public:
         }
         // A fetch fault can precede the next instruction hook. In that case
         // the saved bytes belong to a store that already completed.
-        if (saved_start && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
+        if (saved_start != UINT64_MAX && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
                             result == UC_ERR_WRITE_PROT))
-            write(*saved_start, std::span(saved).first(tail_end - *saved_start));
+            write(saved_start, std::span(saved).first(tail_end - saved_start));
         check(uc_context_save(engine.get(), context));
         const auto regs = state();
 #ifdef PS5_TEST_DEADLINE_POLLS
@@ -662,13 +688,26 @@ public:
 
     void enable_loop_batching() { batch_complement_copy = true; }
 
+    void enable_native_instruction_guard() {
+#ifdef PS5_NATIVE_CHECKED_GUARD
+        if (eligible) return;
+        eligible = native_guard_eligible;
+        check(uc_ctl_flush_tb(engine.get()));
+        check(uc_x86_set_checked_guard(engine.get(), this));
+#endif
+    }
+
     bool began_execution() const override { return started; }
-    void cancel() override { cancelled.store(true); }
+    void cancel() override { std::atomic_ref(cancelled).store(1); }
 };
 }
 
 void enable_loop_batching(Engine& engine) {
     if (auto* backend = dynamic_cast<Unicorn*>(&engine)) backend->enable_loop_batching();
+}
+
+void enable_native_instruction_guard(Engine& engine) {
+    if (auto* backend = dynamic_cast<Unicorn*>(&engine)) backend->enable_native_instruction_guard();
 }
 
 std::unique_ptr<Engine> unicorn() { return std::make_unique<Unicorn>(); }

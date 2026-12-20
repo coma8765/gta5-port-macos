@@ -68,4 +68,5 @@ struct Engine {
 };
 std::unique_ptr<Engine> unicorn();
 void enable_loop_batching(Engine&);
+void enable_native_instruction_guard(Engine&);
 }
