@@ -771,6 +771,19 @@ void integer_lanes() {
 }
 
 void avx2_integer_moves() {
+    auto mask = program({
+        0xc5, 0xfe, 0x6f, 0x17, // vmovdqu (%rdi), %ymm2
+        0xc4, 0xe3, 0x79, 0x04, 0xd2, 0x60, // vpermilps $96, %xmm2, %xmm2
+        0xc5, 0xf9, 0x50, 0xca, // vmovmskpd %xmm2, %ecx
+        0xc5, 0xfe, 0x7f, 0x17, 0xcc,
+    });
+    mask->write(data, std::bit_cast<Ymm>(Words{1, UINT32_MAX, 3, 4, 5, 6, 7, 8}));
+    auto m = mask->create({.rip = code, .rdi = data, .rcx = UINT64_MAX});
+    auto event = run(*mask, m, 5);
+    check(event.trap_pc == code + 18 && event.state.rcx == 2 &&
+          read(*mask, data) == std::bit_cast<Ymm>(Words{1, 1, 3, UINT32_MAX}),
+          "VPERMILPS alias, upper lanes and VMOVMSKPD zero extension");
+
     auto aligned = program({
         0xc5, 0xfd, 0x6f, 0x0d, 0xf8, 0x0f, 0, 0, // vmovdqa 4088(%rip), %ymm1
         0xc5, 0xfe, 0x7f, 0x0f,                   // vmovdqu %ymm1, (%rdi)

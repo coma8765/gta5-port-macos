@@ -323,6 +323,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (map == 3 && pp == 1 && !w && !wide && direct && (opcode == 0x22 || opcode == 0x16)) {
         if (opcode == 0x16 && lhs) return {};
         kind = opcode == 0x22 ? Kind::insert : Kind::extract;
+    } else if (map == 1 && pp <= 1 && opcode == 0x50 && direct && !lhs) {
+        kind = Kind::mask_to_gpr; // VMOVMSKPS / VMOVMSKPD
+    } else if (map == 3 && pp == 1 && opcode == 0x04 && !w && !lhs) {
+        kind = Kind::shuffle; // VPERMILPS immediate, independent 128-bit lanes
     } else if (map == 1 && pp == 1 && opcode == 0x70 && !wide && direct) {
         if (lhs) return {};
         kind = Kind::shuffle;
@@ -369,6 +373,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         value[selector & 3] = static_cast<uint32_t>(source);
         if (length == 8) value[1] = source >> 32;
         if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
+        return {next};
+    }
+    if (kind == Kind::mask_to_gpr) {
+        if (!read(UC_X86_REG_YMM0 + rm, rhs)) return {};
+        uint64_t mask = 0;
+        const unsigned step = pp ? 2 : 1;
+        for (unsigned i = 0; i < length / 4; i += step)
+            mask |= uint64_t(rhs[i + step - 1] >> 31) << (i / step);
+        if (!write(bases[reg], mask)) return {};
         return {next};
     }
     if (kind == Kind::to_gpr || kind == Kind::extract) {
@@ -496,7 +509,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < 4; ++i)
             if (mask[i] >> 31) value[i] = rhs[i];
     } else if (kind == Kind::shuffle) {
-        for (unsigned i = 0; i < 4; ++i) value[i] = rhs[(selector >> (i * 2)) & 3];
+        for (unsigned lane = 0; lane < length / 4; lane += 4)
+            for (unsigned i = 0; i < 4; ++i)
+                value[lane + i] = rhs[lane + ((selector >> (i * 2)) & 3)];
     } else if (kind == Kind::load) value = rhs;
     else {
         Vector x{};
