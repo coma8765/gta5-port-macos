@@ -245,6 +245,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = kernel.posix_key(nid, engine.memory(), regs);
             else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_sched_nids, nid))
                 value = kernel.posix_sched(nid, engine.memory(), regs);
+            else if (b.required.module == "libkernel.prx" && nid == services::scoped_gettimeofday_nid)
+                value = services::scoped_gettimeofday(engine.memory(), regs.rdi, regs.rsi, context.error_slot);
             else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_scheduler_nids, nid))
                 value = services::scoped_scheduler(nid, engine.memory(), uint32_t(regs.rdi), context.error_slot);
             else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)

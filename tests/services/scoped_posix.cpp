@@ -39,6 +39,18 @@ struct Memory final : cpu::GuestMemory {
 int main() {
     {
         Memory m;
+        m.put(32, UINT64_MAX);
+        require(!scoped_gettimeofday(m, 8, 32, 64) && m.word(8) && m.word(16) < 1000000 &&
+                !m.word(32) && !m.word(64), "gettimeofday UTC");
+        require(!scoped_gettimeofday(m, 0, 0, 64), "optional outputs");
+        m.put(8, 0);
+        require(scoped_gettimeofday(m, 8, 121, 64) == UINT32_MAX && m.word(8) && m.word(64) == 14,
+                "late timezone fault");
+        m.put(32, 17);
+        require(scoped_gettimeofday(m, 113, 32, 64) == UINT32_MAX && m.word(32) == 17, "timeval fault");
+    }
+    {
+        Memory m;
         ScopedPosix p;
         const auto [yield, maximum, minimum] = scoped_scheduler_nids;
         require(scoped_scheduler(yield, m, 0, 64) == 0 && scoped_scheduler(minimum, m, 1, 64) == 256 &&

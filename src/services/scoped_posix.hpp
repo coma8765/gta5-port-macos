@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <ctime>
 #include <map>
 #include <vector>
 #include <string_view>
@@ -47,6 +48,25 @@ inline constexpr auto scoped_pthread_nids = [] {
     for (size_t i = 0; i < nids.size(); ++i) nids[i] = scoped_posix::aliases[i].kernel;
     return nids;
 }();
+
+// ps5rs libScePosix + AnyPS5 7251c7a8 libkernel/Time/Time.cpp:931.
+// Publish timeval before the optional timezone, including on a late EFAULT.
+inline constexpr std::string_view scoped_gettimeofday_nid = "n88vx3C5nW8";
+inline uint32_t scoped_gettimeofday(cpu::GuestMemory& memory, uint64_t tv,
+                                    uint64_t zone, uint64_t error_slot) {
+    timespec now{};
+    if (::clock_gettime(CLOCK_REALTIME, &now)) return UINT32_MAX;
+    const std::array<int64_t, 2> time{now.tv_sec, now.tv_nsec / 1000};
+    if ((tv && (tv > UINT64_MAX - 15 ||
+                memory.write(tv, std::bit_cast<std::array<uint8_t, 16>>(time)) != cpu::CopyResult::ok)) ||
+        (zone && (zone > UINT64_MAX - 7 ||
+                  memory.write(zone, std::array<uint8_t, 8>{}) != cpu::CopyResult::ok))) {
+        if (!error_slot || memory.write(error_slot, std::array<uint8_t, 4>{14}) != cpu::CopyResult::ok)
+            throw std::runtime_error("invalid_scoped_errno");
+        return UINT32_MAX;
+    }
+    return 0;
+}
 
 // AnyPS5 7251c7a8 System/src/Process.cpp and Pthread/Posix/Thread.cpp.
 // Each service trap already yields to the next runnable guest.

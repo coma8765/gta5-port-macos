@@ -9,11 +9,12 @@
 #include <vector>
 
 namespace ps5::services {
-// ps5rs 6122a08e libc.txt. These are the void** Dinkumware exports,
-// distinct from the mangled __sce_v2 pthread wrappers.
-inline constexpr std::array<std::string_view, 10> scoped_cxx_sync_nids{
+// ps5rs 6122a08e libc.txt. Dinkumware void** exports followed by
+// _Locksyslock and _Unlocksyslock, which take no arguments.
+inline constexpr std::array<std::string_view, 12> scoped_cxx_sync_nids{
     "0uuqgRz9qfo", "5Lf51jvohTQ", "7yMFgcS8EPA", "SreZybSRWpU", "VsP3daJgmVA",
-    "YaHc3GS7y7g", "gTuXQwP9rrs", "iS4aWbUonl0", "tgioGpKtmbE", "vEaqE-7IZYc"
+    "YaHc3GS7y7g", "gTuXQwP9rrs", "iS4aWbUonl0", "tgioGpKtmbE", "vEaqE-7IZYc",
+    "kALvdgEv5ME", "9nf8joUTSaQ"
 };
 
 // AnyPS5 7251c7a8 libc/src/Threads.cpp:112-122,209-310,382-465,494-501.
@@ -36,6 +37,9 @@ class ScopedCxxSync {
     uint64_t next = destroyed + 8;
     std::map<uint64_t, Object> objects;
     std::vector<Pending> pending;
+    // RuntimeSupport.cpp:82,410-416 uses one recursive mutex per process.
+    // Token zero is private to this lock and never assigned to a guest slot.
+    Object system_lock{0, false, true};
 
     static uint64_t load(cpu::GuestMemory& m, uint64_t slot) {
         Word bytes{};
@@ -58,7 +62,7 @@ class ScopedCxxSync {
 public:
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r, uint64_t fs) {
         const auto& [signal, destroy_mutex, destroy_cond, init_cond, broadcast,
-                     init_mutex, unlock, lock, init_named, wait] = scoped_cxx_sync_nids;
+                     init_mutex, unlock, lock, init_named, wait, sys_lock, sys_unlock] = scoped_cxx_sync_nids;
         if (nid == init_mutex || nid == init_named || nid == init_cond) {
             // _Mtx_init_with_name ignores its third argument.
             const bool condition = nid == init_cond;
@@ -77,10 +81,11 @@ public:
             next += 8;
             return 0;
         }
-        if (nid != signal && nid != broadcast && nid != destroy_cond && nid != destroy_mutex &&
+        const bool system = nid == sys_lock || nid == sys_unlock;
+        if (!system && nid != signal && nid != broadcast && nid != destroy_cond && nid != destroy_mutex &&
             nid != lock && nid != unlock && nid != wait)
             throw std::runtime_error("unsupported_cxx_sync");
-        const auto token = load(m, r.rdi);
+        const auto token = system ? system_lock.token : load(m, r.rdi);
         if (nid == destroy_cond || nid == destroy_mutex) {
             if (!token || (nid == destroy_mutex && token == destroyed)) return r.rax;
             if (resolve(r.rdi, token, nid == destroy_cond).depth)
@@ -104,10 +109,12 @@ public:
         const bool waiting = nid == wait;
         if (waiting) resolve(r.rdi, token, true);
         const auto mutex = waiting ? load(m, r.rsi) : token;
-        auto& obj = resolve(waiting ? r.rsi : r.rdi, mutex, false);
-        if (nid == unlock) {
+        auto& obj = system ? system_lock : resolve(waiting ? r.rsi : r.rdi, mutex, false);
+        if (nid == unlock || nid == sys_unlock) {
+            if (system && (!obj.depth || obj.owner != fs))
+                throw std::runtime_error("invalid_scoped_syslock_unlock");
             if (obj.depth && obj.owner == fs && !--obj.depth) obj.owner = 0;
-            return 0;
+            return system ? r.rax : 0;
         }
         const uint64_t condition = waiting ? token : 0;
         const auto p = std::ranges::find(pending, fs, &Pending::fs);
@@ -133,7 +140,7 @@ public:
         }
         obj.owner = fs;
         ++obj.depth;
-        return 0;
+        return system ? r.rax : 0;
     }
 };
 }

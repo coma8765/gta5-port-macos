@@ -110,6 +110,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             install_group(scoped_worker_nids, 0x2a0);
             install_group(services::scoped_posix_sched_nids, 0x2b0);
             install_group(services::scoped_scheduler_nids, 0x2c0);
+            install_group(std::array{services::scoped_gettimeofday_nid}, 0x2d0);
         }
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);

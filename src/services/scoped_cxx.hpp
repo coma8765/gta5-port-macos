@@ -15,10 +15,11 @@
 namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt. Reuse existing
 // libc trap assignments where present. The owner qualifies the binding first.
-inline constexpr std::array<std::string_view, 16> scoped_cxx_nids{
+inline constexpr std::array<std::string_view, 18> scoped_cxx_nids{
     "bzQExy189ZI", "8G2LB+A3rzg", "tsvEmnenz48", guard_acquire_nid, guard_release_nid,
     "2emaaluWzUw", "YaHc3GS7y7g", mutex_lock_nid, mutex_unlock_nid, "5Lf51jvohTQ",
-    "0uuqgRz9qfo", "7yMFgcS8EPA", "SreZybSRWpU", "VsP3daJgmVA", "tgioGpKtmbE", "vEaqE-7IZYc"
+    "0uuqgRz9qfo", "7yMFgcS8EPA", "SreZybSRWpU", "VsP3daJgmVA", "tgioGpKtmbE", "vEaqE-7IZYc",
+    "kALvdgEv5ME", "9nf8joUTSaQ"
 };
 
 // Serialized startup only. No host callbacks, locks, or process exit handlers.

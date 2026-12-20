@@ -10,12 +10,14 @@ void check(bool ok) {
 
 struct Memory final : cpu::GuestMemory {
     std::array<uint8_t, 12288> bytes{};
+    uint64_t denied = UINT64_MAX;
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
         if (address > bytes.size() || out.size() > bytes.size() - address) return cpu::CopyResult::unmapped;
         std::memcpy(out.data(), bytes.data() + address, out.size());
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t address, std::span<const uint8_t> in) override {
+        if (address == denied) return cpu::CopyResult::protected_access;
         if (address > bytes.size() || in.size() > bytes.size() - address) return cpu::CopyResult::unmapped;
         std::memcpy(bytes.data() + address, in.data(), in.size());
         return cpu::CopyResult::ok;
@@ -34,7 +36,8 @@ int main() {
     auto call = [&](std::string_view nid, uint64_t input = 16, uint64_t fs = 4096) {
         return services::scoped_time(nid, m, {.fs = fs, .rdi = input}, error);
     };
-    const auto& [seconds, utc, local, ticks] = services::scoped_time_nids;
+    const auto& [seconds, utc, local, ticks, make] = services::scoped_time_nids;
+    check(make == "n7AepwR0s34");
     check(seconds == "wLlFkwG9UcQ" && utc == "1mecP7RgI2A" && local == "efhK-YSUYYQ" && ticks == "Cj+Fw5q1tUo");
     const auto before = call(seconds);
     check(before == m.load<uint64_t>(timer));
@@ -75,4 +78,39 @@ int main() {
     reject(UINT64_MAX, main_fs, "scoped_time_read_denied");
     reject(timer, 0, "invalid_scoped_time_fs");
     reject(timer, m.bytes.size(), "scoped_time_write_denied");
+
+    // Carry signed fields through a leap day and across the Unix epoch.
+    constexpr uint64_t arg = 256;
+    auto prepare = [&](Fields fields) {
+        std::memset(m.bytes.data() + arg, 0xff, 57); // includes an invalid incoming zone pointer
+        check(m.write(arg, std::bit_cast<std::array<uint8_t, 36>>(fields)) == cpu::CopyResult::ok);
+        m.bytes[error] = 7;
+    };
+    prepare({60, -1, 24, 28, 13, 99, 55, 77, 1});
+    check(call(make, arg, child_fs) == 951782400 && m.load<Fields>(arg) == leap);
+    const auto zone = m.load<uint64_t>(arg + 48);
+    check(zone == child_fs + 0xff8 && !m.load<int64_t>(arg + 40) && m.bytes[arg + 56] == 0xff);
+    check(m.load<std::array<char, 4>>(zone) == std::array<char, 4>{'U','T','C',0});
+    check(call(make, b) == 0 && m.load<Fields>(b) == epoch && m.load<uint64_t>(b + 48) == b + 56);
+    prepare({-1, 0, 0, 32, -1, 70, 0, 0, -1});
+    check(call(make, arg) == UINT64_MAX && m.load<Fields>(arg) == prior && m.load<uint32_t>(error) == 7);
+
+    prepare({0, 0, 0, 1, 12, INT32_MAX});
+    const auto overflow = m.bytes;
+    check(call(make, arg) == UINT64_MAX && overflow == m.bytes);
+    prepare(epoch);
+    m.bytes[zone] = 'X';
+    auto failed = [&](uint64_t input, uint64_t deny) {
+        m.bytes[error] = 7;
+        auto expected = m.bytes;
+        expected[error] = 14;
+        m.denied = deny;
+        check(call(make, input, child_fs) == UINT64_MAX && m.bytes == expected);
+        m.denied = UINT64_MAX;
+    };
+    failed(0, UINT64_MAX);
+    failed(UINT64_MAX - 10, UINT64_MAX);
+    failed(zone - 48, UINT64_MAX);
+    failed(arg, zone);
+    failed(arg, arg);
 }
