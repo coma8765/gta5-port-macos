@@ -95,6 +95,16 @@ int main() try {
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
     stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
     const auto actual = scoped_profile(nullptr);
+    const auto user_dep = std::ranges::find(actual.native_dependencies,
+        "libSceUserService.prx", &NativeDependency::dependency);
+    check(user_dep != actual.native_dependencies.end(), "missing UserService");
+    for (auto nid : services::scoped_user_nids) {
+        auto matches = [&](const auto& e) { return e.nid == nid; };
+        check(std::ranges::count_if(user_dep->exports, matches) == 1, "UserService binding");
+        const auto pc = std::ranges::find_if(user_dep->exports, matches)->address;
+        if (nid == services::user_service_initialize_nid) check(pc == user_trap, "user init displaced");
+        if (nid == services::initial_user_nid) check(pc == user_trap + 4, "initial user displaced");
+    }
     const auto content_dep = std::ranges::find(actual.native_dependencies,
         "libSceAppContent.prx", &NativeDependency::dependency);
     check(content_dep != actual.native_dependencies.end() &&

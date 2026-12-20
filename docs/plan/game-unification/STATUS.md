@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,280 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,275 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 356 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 361 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -81,7 +81,7 @@ Named and unnamed POSIX workers run cooperatively with separate stacks, TLS, err
 
 The offline system-service subset releases the splash, reports foreground status and a full safe area, and acknowledges player dialogs without showing host UI. The native message dialog tracks initialization, completion and termination. Only single-button OK notices can complete without a UI. Choice and progress dialogs stop execution. Console output is discarded after checking the supported format and computing its length.
 
-The scoped console reports US English and UTC with no daylight saving adjustment. Its integer conversions and string searches use bounded guest reads. Four 32-bit atomic operations rely on the serialized guest scheduler. The scoped graphics adapter accepts the existing AGC initialization contract and checks guest mapping ownership before registering display buffers. These checks do not execute draw commands.
+The scoped console uses an offline Player account with a single pending login event on initialization. It reports US English and UTC with no daylight saving adjustment. Its integer conversions and string searches use bounded guest reads. Four 32-bit atomic operations rely on the serialized guest scheduler. The scoped graphics adapter accepts the existing AGC initialization contract and checks guest mapping ownership and GPU visibility before registering display buffers. These checks do not execute draw commands.
 
 Use `--execute-scoped --capture-submission NEW_FILE` to save the first verified SubmitDcb snapshot. The launcher checks the command range against GPU-readable mappings and stops before execution. A saved snapshot does not establish GPU completion or presentation. The existing launch and real-time paths keep their own service policies.
 

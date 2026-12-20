@@ -15,6 +15,7 @@
 #include "services/scoped_direct.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_posix.hpp"
+#include "services/scoped_user.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
@@ -102,6 +103,15 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+        }
+        if (dep.library == "libSceUserService" && dep.dependency == "libSceUserService.prx") {
+            // Keep the primary initialization and initial-user traps.
+            uint64_t offset = 0x440;
+            for (auto nid : services::scoped_user_nids) {
+                if (std::ranges::none_of(dep.exports, [&](const auto& e) { return e.nid == nid; }))
+                    dep.exports.push_back({std::string(nid), SymbolKind::function, scoped_services + offset});
+                offset += 2;
+            }
         }
         if (dep.library == "libScePosix") {
             install_group(services::scoped_posix_nids, 0x200);

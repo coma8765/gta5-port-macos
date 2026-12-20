@@ -33,8 +33,9 @@ public:
         return buffers.lookup(handle);
     }
 
-    uint64_t dispatch(cpu::GuestMemory& memory, const services::ScopedMap& mappings,
+    uint64_t dispatch(cpu::Engine& engine, const services::ScopedMap& mappings,
                       std::string_view nid, const cpu::Registers& r) {
+        auto& memory = engine.memory();
         if (nid == services::video_out_open_nid) return port.open(r.rdi, r.rsi, r.rdx, r.rcx);
         if (nid == services::video_attribute_nid) {
             if (!port.lookup(1)) throw std::runtime_error("invalid_video_attribute");
@@ -47,7 +48,7 @@ public:
             const auto [category, option] = stack_args(memory, r.rsp);
             return buffers.register_buffers(memory, port, r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9,
                                             uint32_t(category), option, [&](uint64_t address, uint64_t size) {
-                return mappings.owns_virtual(address, size);
+                return mappings.owns_virtual(address, size) && engine.gpu_readable(address, size);
             });
         }
         throw std::runtime_error("invalid_scoped_video_call");

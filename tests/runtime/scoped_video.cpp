@@ -28,7 +28,7 @@ int main() try {
     };
     services::ScopedMap mappings;
     auto call = [&](std::string_view nid, const cpu::Registers& r) {
-        return video.dispatch(engine->memory(), mappings, nid, r);
+        return video.dispatch(*engine, mappings, nid, r);
     };
     auto reject = [&](std::string_view nid, cpu::Registers r, std::string_view reason) {
         try { call(nid, r); }
@@ -65,14 +65,20 @@ int main() try {
     reject(group, reg, "unsupported_video_buffer_group");
     store(stack + 8, uint64_t{0});
     auto all = [](uint64_t, uint64_t) { return true; };
-    auto map = [&](uint64_t offset) {
+    auto map = [&](uint64_t offset, uint64_t prot = 0x32) {
         store(slot, base + offset);
-        check(!mappings.map(*engine, {.rdi = slot, .rsi = size, .rdx = 0x32, .rcx = 0x10, .r8 = offset},
+        check(!mappings.map(*engine, {.rdi = slot, .rsi = size, .rdx = prot, .rcx = 0x10, .r8 = offset},
                             all, all));
     };
     map(0);
     reject(group, reg, "video_buffer_unmapped");
     check(!video.registration(1));
+    map(2 * size, 2);
+    store(entries, std::array<uint64_t, 8>{base, 0, 0, 0, base + 2 * size});
+    check(mappings.owns_virtual(base + 2 * size, size) && !engine->gpu_readable(base + 2 * size, size));
+    reject(group, reg, "video_buffer_unmapped");
+    check(!video.registration(1));
+    store(entries, std::array<uint64_t, 8>{base, 0, 0, 0, base + size});
     map(size);
     check(call(group, reg) == 0);
     const auto* registered = video.registration(1);

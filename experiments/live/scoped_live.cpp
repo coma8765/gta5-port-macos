@@ -80,6 +80,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    services::ScopedUser users;
     services::Agc agc;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
@@ -209,12 +210,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid)
+            if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
+                value = users.dispatch(nid, engine.memory(), regs);
+            else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid)
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
             else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
                 value = agc.trinity(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
-                value = video.dispatch(engine.memory(), mappings, nid, regs);
+                value = video.dispatch(engine, mappings, nid, regs);
             else if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
                 if (nid == scoped_worker_nids[3]) {
                     check(thread != main_thread, "scoped_main_exit");
