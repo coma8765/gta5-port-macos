@@ -271,6 +271,9 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     std::vector<GpuWriteRange> fenced;
     std::function<void()> retire;
     std::exception_ptr gpu_failure;
+    std::optional<GpuWriteRange> ticket;
+    std::optional<uint64_t> prior_ticket;
+    bool ticket_rewritten{};
 
     bool pending_access(uint64_t address, uint64_t size) const {
         if (!retire || !size) return false;
@@ -617,9 +620,26 @@ class Unicorn final : public Engine, private CheckedInstructionState {
 
     // A pre-access hook drains before Unicorn loads or stores the operand.
     // Remapping a page from a fault hook can invalidate the active translation.
-    static void gpu_access(uc_engine*, uc_mem_type, uint64_t address, int width, int64_t, void* arg) {
+    static void gpu_access(uc_engine* uc, uc_mem_type kind, uint64_t address, int width, int64_t, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
         try {
+            // The previous frame has already retired (the initial slot is empty).
+            // Forward the current ticket only to an exact guest poll. The worker
+            // never accesses guest memory. Restore the word before real publication.
+            if (self.ticket && address == self.ticket->address && width == 8 && self.prior_ticket) {
+                // A guest acknowledgement after the poll belongs to the next
+                // generation. Its value supersedes the outstanding GPU store.
+                if (kind == UC_MEM_WRITE) self.ticket_rewritten = true;
+                return;
+            }
+            if (kind == UC_MEM_READ && self.ticket && address == self.ticket->address && width == 8) {
+                uint64_t previous{};
+                if (uc_mem_read(uc, address, &previous, 8) == UC_ERR_OK &&
+                    uc_mem_write(uc, address, &*self.ticket->virtual_ticket, 8) == UC_ERR_OK) {
+                    self.prior_ticket = previous;
+                    return;
+                }
+            }
             self.synchronize(address, width);
         } catch (...) {
             self.halt(Reason::fault, "gpu_retirement_failed");
@@ -727,9 +747,20 @@ public:
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (retire || !callback || ranges.empty()) return false;
         fenced.clear();
+        std::optional<GpuWriteRange> next_ticket;
         for (const auto& range : ranges) {
+            if (range.virtual_ticket) {
+                if (next_ticket || range.size != 8 || range.address % 8) return false;
+                next_ticket = range;
+            }
             if (!gpu_writable(range.address, range.size)) return false;
             fenced.push_back(range);
+        }
+        if (next_ticket) {
+            const auto at = next_ticket->address;
+            for (const auto& range : fenced)
+                if (!range.virtual_ticket && range.address < at + 8 && at < range.address + range.size)
+                    return false;
         }
         std::sort(fenced.begin(), fenced.end(), [](auto a, auto b) { return a.address < b.address; });
         // Hook ranges are inclusive and test the start of an operand. Include
@@ -750,6 +781,7 @@ public:
             hook_end = end;
             check(uc_ctl_flush_tb(engine.get()));
         }
+        ticket = next_ticket;
         retire = std::move(callback);
         return true;
     }
@@ -761,7 +793,16 @@ public:
         callback.swap(retire);
         try {
             fenced.clear();
+            const auto address = ticket ? ticket->address : 0;
+            const bool preserve = ticket_rewritten;
+            uint64_t acknowledged{};
+            if (preserve) check(uc_mem_read(engine.get(), address, &acknowledged, 8));
+            if (prior_ticket) check(uc_mem_write(engine.get(), address, &*prior_ticket, 8));
+            ticket_rewritten = false;
+            prior_ticket.reset();
+            ticket.reset();
             callback();
+            if (preserve) check(uc_mem_write(engine.get(), address, &acknowledged, 8));
         } catch (...) {
             gpu_failure = std::current_exception();
             throw;

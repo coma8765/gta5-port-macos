@@ -29,7 +29,12 @@ struct GuestMemory {
     [[nodiscard]] virtual CopyResult read(uint64_t address, std::span<uint8_t>) = 0;
     [[nodiscard]] virtual CopyResult write(uint64_t address, std::span<const uint8_t>) = 0;
 };
-struct GpuWriteRange { uint64_t address, size; };
+struct GpuWriteRange {
+    uint64_t address, size;
+    // Exact guest polls and subsequent acknowledgements may run ahead.
+    // Host copies, partial accesses and unpolled stores wait for retirement.
+    std::optional<uint64_t> virtual_ticket{};
+};
 struct Engine {
     virtual ~Engine() = default;
     virtual GuestMemory& memory() = 0;
@@ -44,7 +49,7 @@ struct Engine {
     [[nodiscard]] virtual bool gpu_readable(uint64_t, uint64_t) const { return false; }
     [[nodiscard]] virtual bool gpu_writable(uint64_t, uint64_t) const { return false; }
     // A single pending GPU submission. A successful installation fences all
-    // accesses to its outputs, including host copies. Only the engine owner
+    // data accesses except a virtual ticket poll. Only the engine owner
     // retires it. A false return requires synchronous publication instead.
     virtual bool defer_gpu_writes(std::span<const GpuWriteRange>, std::function<void()>) { return false; }
     virtual void finish_gpu_writes() {}

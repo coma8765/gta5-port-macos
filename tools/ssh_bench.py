@@ -279,7 +279,15 @@ def score(run, mode, args):
             require(type(split) is bool and 0 <= overlap <= prefix <= f["encode_us"]
                     and (split or prefix == 0) and not (synchronous and split),
                     "inconsistent asynchronous GPU timing")
-    cross = "--cross-frame" in getattr(args, "custom_args", ())
+    custom = getattr(args, "custom_args", ())
+    explicit = "--cross-frame" in custom or "--experimental-frame-lag=1" in custom
+    zero = "--experimental-frame-lag=0" in custom
+    reports_lag = any("frame_lag" in f for f in frames)
+    cross = explicit or (reports_lag and not synchronous and not zero)
+    if reports_lag or zero or "--experimental-frame-lag=1" in custom:
+        require(not (cross and (synchronous or zero)) and all(
+            type(f.get("frame_lag")) is int and f["frame_lag"] == int(cross) for f in frames),
+            "wrong frame lag")
     previous, retired, ticket, deferred = 0, 0, 0, 0
     for seq, f in enumerate(frames, 1):
         early = f.get("cross_frame", False)
@@ -307,7 +315,7 @@ def score(run, mode, args):
     windows = {"warm": window(frames, args.warmup + 1, len(frames), args.within_ms)}
     if len(frames) >= 965:
         windows["post_menu"] = window(frames, 965, len(frames), args.within_ms)
-    result = dict(mode=mode, cross_frame_count=deferred, windows=windows, samples=samples,
+    result = dict(mode=mode, frame_lag=int(cross), cross_frame_count=deferred, windows=windows, samples=samples,
                   helpers=helpers, batches=batches, blocks=blocks,
                   nonblack=sum(f["nonblack_pixels"] > 0 for f in frames))
     if has_split_metrics:

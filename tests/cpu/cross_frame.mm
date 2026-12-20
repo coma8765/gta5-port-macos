@@ -15,8 +15,10 @@ int main() try {
         engine->map(code, page, 5);
         engine->map(output, page, 6);
         engine->protect_data(output, page, 6);
-        // Independent next-frame store, then a dependent read of the prior output.
-        engine->write(code, std::array<uint8_t, 8>{0xc6, 0x47, 0x10, 0x07, 0x0f, 0xb6, 0x07, 0xcc});
+        // Poll the frame ticket, store its low byte in independent next-frame
+        // memory, then read the actual GPU output.
+        engine->write(code, std::array<uint8_t, 11>{
+            0x48, 0x8b, 0x47, 0x18, 0x88, 0x47, 0x10, 0x0f, 0xb6, 0x07, 0xcc});
         auto thread = engine->create({.rip = code, .rdi = output});
 
         auto device = MTLCreateSystemDefaultDevice();
@@ -33,7 +35,7 @@ int main() try {
         [blit endEncoding];
 
         unsigned joins = 0;
-        constexpr std::array writes{GpuWriteRange{output, 16}};
+        constexpr std::array writes{GpuWriteRange{output, 16}, GpuWriteRange{output + 24, 8, 7}};
         if (!engine->defer_gpu_writes(writes, [&] {
             ++joins;
             gate.signaledValue = 1;
@@ -43,7 +45,7 @@ int main() try {
             engine->write(output, {static_cast<const uint8_t*>(bytes.contents), 16});
         })) return 1;
         [commands commit];
-        const auto stop = engine->run(thread, 8, std::chrono::steady_clock::now() + 2s, code + 4);
+        const auto stop = engine->run(thread, 8, std::chrono::steady_clock::now() + 2s, code + 7);
         std::array<uint8_t, 1> independent{};
         engine->read(output + 16, independent);
         if (stop.reason != Reason::stopped || independent[0] != 7 || joins || gate.signaledValue) {

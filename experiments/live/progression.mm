@@ -634,7 +634,16 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     std::vector<cpu::GpuWriteRange> ranges;
     if (defer) {
         for (const auto& [address, resource] : expected.resources) ranges.push_back({address, resource.bytes});
-        for (const auto& label : expected.labels) ranges.push_back({label.address, label.bytes});
+        for (const auto& label : expected.labels) {
+            cpu::GpuWriteRange range{label.address, label.bytes};
+            // Only the terminal RELEASE_MEM immediately before the registered
+            // rendering wait is a frame ticket. Scratch labels stay fenced.
+            if (wait && wait->handle == registered.handle && label.bytes == 8 &&
+                label.offset + 8 == wait->offset &&
+                !overlaps(label.address, 8, capture.commands.address, capture.commands.words.size() * sizeof(Word)))
+                range.virtual_ticket = label.value;
+            ranges.push_back(range);
+        }
     }
     auto publish = [owner = state, request, &engine, expected = std::move(expected),
                     start, slot_ticket, wait_ticket, cancel]() mutable {

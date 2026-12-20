@@ -123,6 +123,7 @@ struct RunTiming {
     std::optional<LiveCpuTiming> cpu;
     std::optional<RealtimeFrameTiming> frame;
     std::unique_ptr<RealtimeGameplay> gameplay;
+    bool frame_lag{};
     uint64_t checked_return{};
     ps5::cpu::Engine* pending_engine{};
     std::stop_token pending_stop;
@@ -157,6 +158,7 @@ struct RunTiming {
             << R"(,"flip_offset":)" << t.flip_offset
             << R"(,"resume_ns":)" << resume_ns << R"(,"submit_ns":)" << t.submit_ns
             << R"(,"retire_ns":)" << t.retire_ns << R"(,"guest_ret_ns":)" << after_ret
+            << R"(,"frame_lag":)" << unsigned(frame_lag)
             << R"(,"join_ns":)" << t.join_ns
             << R"(,"cross_frame":)" << (after_ret < t.join_ns ? "true" : "false")
             << R"(,"renderer_us":)" << t.renderer_us << R"(,"gpu_us":)" << t.gpu_us
@@ -197,6 +199,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         throw std::runtime_error("realtime_sample_directory_create_failed");
 
     auto timing = std::make_shared<RunTiming>();
+    timing->frame_lag = options.frame_lag;
     timing->sample_directory = options.sample_directory;
     if (!options.gameplay_directory.empty()) {
         timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks,
@@ -222,7 +225,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     limits.fast_live_service_ret = true;
     limits.optimize_live_capture = true;
     limits.profile_live_cpu = true;
-    limits.continue_submission = [consumer, timing, cross = options.cross_frame, limit = options.frames](const Result& result, auto& engine, auto stop) {
+    limits.continue_submission = [consumer, timing, cross = options.frame_lag, limit = options.frames](const Result& result, auto& engine, auto stop) {
         timing->cpu = result.live_cpu_timing;
         timing->pending_engine = &engine;
         timing->pending_stop = stop;

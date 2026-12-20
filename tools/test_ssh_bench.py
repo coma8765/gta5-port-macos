@@ -205,7 +205,18 @@ class BenchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid GPU join"):
                 score()
             frames[0]["join_ns"] = join
+            for f in frames:
+                f["frame_lag"] = 1
+            args.custom_args = []
+            self.assertEqual(score()["frame_lag"], 1)
+            args.custom_args = ["--experimental-frame-lag=0"]
+            with self.assertRaisesRegex(ValueError, "wrong frame lag"):
+                score()
+            args.custom_args = ["--experimental-frame-lag=1"]
             async_result = score()
+            for f in frames:
+                del f["frame_lag"]
+            args.custom_args = ["--cross-frame"]
             self.assertEqual(async_result["cross_frame_count"], 1)
             self.assertAlmostEqual(async_result["windows"]["warm"]["mean_ms"], 30.00005)
             self.assertAlmostEqual(bench.window(frames, 2, 3, 20)["phases"]["cross_frame_in_flight"]["mean_ms"], 0)
@@ -218,6 +229,12 @@ class BenchTests(unittest.TestCase):
             frames[0] = original
             with self.assertRaisesRegex(ValueError, "no cross-frame"):
                 score()
+            args.custom_args = ["--experimental-frame-lag=0"]
+            for f in frames:
+                f["frame_lag"] = 0
+            self.assertEqual(score()["cross_frame_count"], 0)
+            for f in frames:
+                del f["frame_lag"]
             args.custom_args = []
             marker = ("arm64_batches=1 arm64_hits=42 arm64_misses=1 arm64_blocks=43 "
                       "arm64_bytes=2048 arm64_instructions=3000")
