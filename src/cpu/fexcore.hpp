@@ -12,7 +12,17 @@ class FexExecutor {
 public:
     explicit FexExecutor(FexMemory&, bool);
     ~FexExecutor();
-    bool execute(uc_engine*, uint64_t pc, uint64_t& remaining, uint64_t stop, uint64_t service);
+    enum class Boundary { fallback, service, stop, budget, cancelled, deadline };
+    struct Run {
+        uint64_t pc, remaining, stop, service;
+        uint8_t& cancelled;
+        std::chrono::steady_clock::time_point deadline;
+        bool gpu_pending;
+    };
+    Boundary dispatch(uc_engine*, Run&);
+    bool entry(uint64_t pc);
+    void fallback_time(uint64_t ns);
+    void invalidate();
     void frame(uint64_t);
     bool prepare(uint8_t&, std::chrono::steady_clock::time_point);
     void begin();

@@ -1,0 +1,105 @@
+#pragma once
+
+#include <cstdint>
+#include <span>
+
+namespace ps5::cpu {
+// An address recipe only. Resolve and check the full access on every
+// execution. Registers follow x86 encoding order and width is in bytes.
+struct FexOperand {
+    unsigned length{}, reg{}, width{};
+    bool store{}, lea{}, wide{}, extended{}, arithmetic{}, compare{};
+    uint8_t opcode{};
+    uint16_t inputs{};
+    static constexpr uint8_t none = 16;
+    uint8_t base{none}, index{none}, shift{};
+    bool relative{};
+    int32_t displacement{};
+
+    uint64_t address(const uint64_t* gpr, uint64_t pc) const {
+        // Long-mode effective addresses wrap modulo 2^64. A 32-bit LEA
+        // truncates only when the result is written to the destination.
+        uint64_t result = static_cast<uint64_t>(displacement);
+        if (relative) result += pc + length;
+        if (base != none) result += gpr[base];
+        if (index != none) result += gpr[index] << shift;
+        return result;
+    }
+};
+
+// Reject unsupported prefixes, register-only forms and truncated operands
+// with length zero. The caller supplies only validated executable bytes.
+inline FexOperand decode_operand(std::span<const uint8_t> bytes) {
+    if (bytes.size() < 2) return {};
+    unsigned i = 0, rex = 0;
+    if ((bytes[0] & 0xf0) == 0x40) rex = bytes[i++];
+    if (bytes.size() < i + 2) return {};
+    FexOperand op;
+    op.wide = rex & 8;
+    op.width = op.wide ? 8 : 4;
+    op.opcode = bytes[i++];
+    switch (op.opcode) {
+    case 0x89: op.store = true; break;
+    case 0x8d: op.lea = true; break;
+    case 0x8b: break;
+    case 0x63:
+        if (!op.wide) return {};
+        op.width = 4;
+        break;
+    case 0x0f:
+        if (bytes.size() < i + 2) return {};
+        op.extended = true;
+        op.opcode = bytes[i++];
+        if (op.opcode != 0xb6 && op.opcode != 0xb7 &&
+            op.opcode != 0xbe && op.opcode != 0xbf) return {};
+        op.width = 1 + (op.opcode & 1);
+        break;
+    case 0x39: case 0x3b: case 0x85:
+        op.compare = true;
+        [[fallthrough]];
+    case 0x03: case 0x0b: case 0x23: case 0x2b: case 0x33:
+        op.arithmetic = true;
+        break;
+    default: return {};
+    }
+    const unsigned modrm = bytes[i++];
+    const unsigned mod = modrm >> 6;
+    if (mod == 3) return {};
+
+    op.reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+    if (op.store || op.arithmetic) op.inputs |= 1u << op.reg;
+
+    unsigned base = modrm & 7;
+    const bool sib = base == 4;
+    if (sib) {
+        if (i == bytes.size()) return {};
+        const unsigned value = bytes[i++];
+        base = value & 7;
+        const unsigned index = ((value >> 3) & 7) | ((rex & 2) << 2);
+        if (index != 4) { // REX.X makes index 12 a real register.
+            op.index = index;
+            op.shift = value >> 6;
+            op.inputs |= 1u << index;
+        }
+    }
+    // The mod=00 base=101 escape ignores REX.B in both forms. SIB
+    // selects no base, while plain ModRM selects the following RIP.
+    const bool escape = mod == 0 && base == 5;
+    if (escape) op.relative = !sib;
+    else {
+        op.base = base | ((rex & 1) << 3);
+        op.inputs |= 1u << op.base;
+    }
+    if (mod == 1) {
+        if (i == bytes.size()) return {};
+        op.displacement = static_cast<int8_t>(bytes[i++]);
+    } else if (mod == 2 || escape) {
+        if (bytes.size() < i + 4) return {};
+        uint32_t disp = 0;
+        for (unsigned j = 0; j < 4; ++j) disp |= uint32_t(bytes[i++]) << (8 * j);
+        op.displacement = static_cast<int32_t>(disp);
+    }
+    op.length = i;
+    return op;
+}
+}

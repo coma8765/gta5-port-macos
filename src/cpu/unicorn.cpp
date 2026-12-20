@@ -256,13 +256,17 @@ struct CheckedInstructionState {
 #endif
 
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
-class Unicorn : public Engine, private CheckedInstructionState {
+class CheckedEngine : public Engine, private CheckedInstructionState {
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
     CheckedMemory checked{*this};
 #ifdef PS5_FEXCORE
     FexMemory* shared_memory{};
 protected:
     FexExecutor* executor{};
+    bool reenter{}, mixed_loop{};
+    uint64_t fallback_start{};
+    std::array<uint64_t, 16> recent_exits{};
+    unsigned exits_seen{};
     uint64_t unspent() const { return remaining; }
 private:
 #endif
@@ -451,7 +455,7 @@ private:
     }
 #endif
 
-    static Correction correction(const Unicorn& self, uint64_t pc, uint32_t size, const uint8_t* op) {
+    static Correction correction(const CheckedEngine& self, uint64_t pc, uint32_t size, const uint8_t* op) {
         if (!op || (op[0] & 0xfe) == 0xc4) return Correction::vex;
         if (self.service_stop) return Correction::none;
         const auto offset = pc % 4096;
@@ -479,7 +483,7 @@ private:
     }
 
     [[gnu::noinline]] static void apply_correction(
-            uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size, const uint8_t* op, Correction kind) {
+            uc_engine* uc, CheckedEngine& self, uint64_t pc, uint32_t size, const uint8_t* op, Correction kind) {
         if (!op) {
             op = self.checked.immutable_text(uc, pc);
             kind = correction(self, pc, size, op);
@@ -550,11 +554,8 @@ private:
         }
     }
 
-    static void execute_instruction(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
+    static void execute_instruction(uc_engine* uc, CheckedEngine& self, uint64_t pc, uint32_t size) {
         self.mark_started();
-#ifdef PS5_FEXCORE
-        if (self.executor && self.executor->execute(uc, pc, self.remaining, self.checkpoint, self.service_stop)) return;
-#endif
         if (size == 2 && self.blocks && pc % 4096 <= 4094) {
             const auto* code = self.checked.immutable_text(uc,pc);
             if (!code) return;
@@ -592,22 +593,30 @@ private:
         if (kind != Correction::none) apply_correction(uc, self, pc, size, op, kind);
     }
 
-    [[gnu::noinline]] static void poll_and_execute(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
+    [[gnu::noinline]] static void poll_and_execute(uc_engine* uc, CheckedEngine& self, uint64_t pc, uint32_t size) {
         if (self.deadline_expired()) return self.halt(Reason::cancelled, "deadline");
         execute_instruction(uc, self, pc, size);
     }
 
     static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) try {
-        auto& self = *static_cast<Unicorn*>(arg);
+        auto& self = *static_cast<CheckedEngine*>(arg);
         self.instruction_pc = pc;
         self.save_tail(0);
         if (self.at_stop(pc)) return self.halt(Reason::stopped);
         if (!self.remaining) return self.halt(Reason::budget);
         if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
+#ifdef PS5_FEXCORE
+        if (self.executor) {
+            if (self.remaining != self.fallback_start && !self.mixed_loop && self.executor->entry(pc)) {
+                self.reenter = true;
+                return self.halt(Reason::stopped);
+            }
+        }
+#endif
         if ((--self.remaining & 1023) == 0) return poll_and_execute(uc, self, pc, size);
         execute_instruction(uc, self, pc, size);
     } catch (...) {
-        static_cast<Unicorn*>(arg)->halt(Reason::fault, "instruction_callback_failed");
+        static_cast<CheckedEngine*>(arg)->halt(Reason::fault, "instruction_callback_failed");
     }
 
     void classify_interrupt(uc_engine* uc, uint32_t vector) {
@@ -627,23 +636,23 @@ private:
     }
 
     static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
-        static_cast<Unicorn*>(arg)->classify_interrupt(uc, vector);
+        static_cast<CheckedEngine*>(arg)->classify_interrupt(uc, vector);
         uc_emu_stop(uc);
     }
 
     static void syscall(uc_engine*, void* arg) {
-        static_cast<Unicorn*>(arg)->halt(Reason::fault, "unsupported_syscall");
+        static_cast<CheckedEngine*>(arg)->halt(Reason::fault, "unsupported_syscall");
     }
 
     static bool invalid_access(uc_engine*, uc_mem_type, uint64_t address, int, int64_t, void* arg) {
-        static_cast<Unicorn*>(arg)->fault_address = address;
+        static_cast<CheckedEngine*>(arg)->fault_address = address;
         return false; // Never map or retry an access from the fault handler.
     }
 
     // A pre-access hook drains before Unicorn loads or stores the operand.
     // Remapping a page from a fault hook can invalidate the active translation.
     static void gpu_access(uc_engine* uc, uc_mem_type kind, uint64_t address, int width, int64_t, void* arg) {
-        auto& self = *static_cast<Unicorn*>(arg);
+        auto& self = *static_cast<CheckedEngine*>(arg);
         try {
             // The previous frame has already retired (the initial slot is empty).
             // Forward the current ticket only to an exact guest poll. The worker
@@ -694,7 +703,7 @@ private:
     }
 
 public:
-    Unicorn() : CheckedInstructionState{} {
+    CheckedEngine() : CheckedInstructionState{} {
         // Unicorn's arm64 code generator can trap during initialization
         // if a host sandbox prevents discovery of the cache line size.
         uint64_t line{};
@@ -717,7 +726,7 @@ public:
     }
 
 #ifdef PS5_FEXCORE
-    explicit Unicorn(FexMemory& memory) : Unicorn() { shared_memory = &memory; }
+    explicit CheckedEngine(FexMemory& memory) : CheckedEngine() { shared_memory = &memory; }
 #endif
 
     GuestMemory& memory() override { return checked; }
@@ -754,7 +763,7 @@ public:
 
     static void tail_access(uc_engine* uc, uc_mem_type type, uint64_t address, int width,
                             int64_t, void* arg) {
-        auto& self = *static_cast<Unicorn*>(arg);
+        auto& self = *static_cast<CheckedEngine*>(arg);
         // uc_emu_stop can finish the current store, including the valid
         // prefix of a rejected operand. Snapshot that prefix first.
         if (type == UC_MEM_WRITE && address < self.tail_end && !self.saved_tail()) {
@@ -902,8 +911,12 @@ public:
         synchronize(address, bytes.size());
         // Host writes can replace guest read-only instructions. Unicorn may
         // retain their old translation even when the byte cache is invalid.
-        if (!threads.empty() && checked.overlaps_immutable_code(address, bytes.size()))
+        if (!threads.empty() && checked.overlaps_immutable_code(address, bytes.size())) {
             check(uc_ctl_flush_tb(engine.get()));
+#ifdef PS5_FEXCORE
+            if (executor) executor->invalidate();
+#endif
+        }
         checked.invalidate_write(address, bytes.size());
         check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
@@ -1067,7 +1080,10 @@ public:
     }
 #endif
 
-    Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+    // Both adapters own saved uc_contexts for runtime interoperability.
+    // Select the primary dispatcher once at the quantum boundary.
+    template<bool PrimaryFex>
+    Exit run_quantum(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
@@ -1077,7 +1093,11 @@ public:
         if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
         if (!budget) return {Reason::budget, state(), {}};
 #ifdef PS5_FEXCORE
-        if (executor && executor->prepare(cancelled, limit)) {
+        if constexpr (PrimaryFex) {
+            exits_seen = 0;
+            mixed_loop = false;
+        }
+        if (PrimaryFex && executor->prepare(cancelled, limit)) {
             if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
             if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
         }
@@ -1097,6 +1117,49 @@ public:
             instruction_pc = UINT64_MAX;
 #ifdef UC_X86_CHECKED_INT3_EXIT
             int3_exit = 0;
+#endif
+#ifdef PS5_FEXCORE
+            if (PrimaryFex && mixed_loop) {
+                auto start = Clock::now();
+                result = resume_execution(retry_pc);
+                executor->fallback_time(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Clock::now() - start).count());
+            } else if constexpr (PrimaryFex) {
+                uint64_t pc{};
+                check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
+                FexExecutor::Run run{pc, remaining, checkpoint, service_stop, cancelled, deadline, bool(retire)};
+                auto boundary = executor->dispatch(engine.get(), run);
+                if (remaining != run.remaining) mark_started();
+                remaining = run.remaining;
+                using B = FexExecutor::Boundary;
+                if (boundary != B::fallback) {
+                    result = UC_ERR_OK;
+                    if (boundary == B::service) {
+                        reason = Reason::service;
+                        detail = "int3";
+                        instruction_pc = run.pc - 1;
+                    } else if (boundary == B::budget) reason = Reason::budget;
+                    else if (boundary != B::stop) {
+                        reason = Reason::cancelled;
+                        detail = boundary == B::deadline ? "deadline" : "cancelled";
+                    }
+                    break;
+                }
+                // A repeated unsupported PC or a full exit history bounds
+                // handoffs for a mixed region until the next quantum.
+                for (unsigned i = 0; i < exits_seen; ++i)
+                    if (recent_exits[i] == run.pc) mixed_loop = true;
+                recent_exits[exits_seen++] = run.pc;
+                if (exits_seen == recent_exits.size()) mixed_loop = true;
+                fallback_start = remaining;
+                reenter = false;
+                auto start = Clock::now();
+                result = resume_execution(run.pc);
+                executor->fallback_time(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Clock::now() - start).count());
+                if (gpu_failure) std::rethrow_exception(gpu_failure);
+                if (reenter && result == UC_ERR_OK) continue;
+            } else
 #endif
             result = resume_execution(retry_pc);
             if (gpu_failure) std::rethrow_exception(gpu_failure);
@@ -1186,7 +1249,7 @@ public:
     NativeBlockStats block_stats() const {
         return blocks ? NativeBlockStats{blocks->iterations, blocks->bytes, blocks->plain_hits} : NativeBlockStats{};
     }
-    ~Unicorn() override {
+    ~CheckedEngine() override {
         if (blocks)
             std::fprintf(stderr, "native_block_iterations=%llu native_string_bytes=%llu plain_instruction_hits=%llu\n",
                          blocks->iterations, blocks->bytes, blocks->plain_hits);
@@ -1201,6 +1264,8 @@ public:
         paired_stores = !classic || std::string_view(classic) != "1";
 #endif
         eligible = blocks ? block_guard_eligible : native_guard_eligible;
+        // Compatibility regions retain checked TCG guards. A full hook
+        // may hand back to the primary dispatcher, so it must spill GPRs.
 #ifdef UC_X86_CHECKED_REGISTER_REUSE
         if (const char* value = std::getenv("PS5_TCG_REGISTER_REUSE");
             !value || std::string_view(value) != "0") {
@@ -1216,7 +1281,7 @@ public:
                 case 0x21: case 0x23: case 0x29: case 0x2b:
                 case 0x31: case 0x33: case 0x39: case 0x3b:
                 case 0x85: case 0x89: case 0x8b:
-                    return static_cast<Unicorn*>(state)->checked.immutable_exec_range(pc, size);
+                    return static_cast<CheckedEngine*>(state)->checked.immutable_exec_range(pc, size);
                 default: return false;
                 }
             };
@@ -1230,7 +1295,10 @@ public:
         // invalidating and resolving a dummy exit address after every run.
         check(uc_ctl_exits_enable(engine.get()));
 #ifdef UC_X86_CHECKED_INT3_EXIT
-        direct_int3 = 1;
+#ifdef PS5_FEXCORE
+        if (!executor)
+#endif
+            direct_int3 = 1;
 #endif
 #endif
         check(uc_ctl_flush_tb(engine.get()));
@@ -1256,15 +1324,24 @@ public:
     }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
 };
+
+class Unicorn final : public CheckedEngine {
+public:
+    using CheckedEngine::CheckedEngine;
+    Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+        return run_quantum<false>(thread, budget, limit, stop);
+    }
+};
+
 #ifdef PS5_FEXCORE
 // The backing must outlive uc_close. Keep one architectural context per
 // guest thread and one scratch FEX frame per single-owner engine.
 struct Backing { FexMemory pages; };
-class FexEngine final : private Backing, public Unicorn {
+class FexEngine final : private Backing, public CheckedEngine {
     FexExecutor native;
 public:
     void profile_frame(uint64_t sequence) override { native.frame(sequence); }
-    explicit FexEngine(bool aot) : Unicorn(pages), native(pages, aot) {
+    explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
         enable_batches(rosetta::Backend::arm64);
         enable_native_blocks();
@@ -1272,7 +1349,7 @@ public:
     }
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
         native.begin();
-        auto result = Unicorn::run(thread, budget, limit, stop);
+        auto result = run_quantum<true>(thread, budget, limit, stop);
         native.end(budget - unspent(), result.reason == Reason::budget);
         return result;
     }
@@ -1289,27 +1366,27 @@ std::unique_ptr<Engine> fexcore(bool) { throw std::runtime_error("fexcore_unavai
 #endif
 
 void enable_rosetta(Engine& engine) {
-    dynamic_cast<Unicorn&>(engine).enable_batches(rosetta::Backend::rosetta);
+    dynamic_cast<CheckedEngine&>(engine).enable_batches(rosetta::Backend::rosetta);
 }
 
 NativeBlockStats native_block_stats(const Engine& engine) {
-    return dynamic_cast<const Unicorn&>(engine).block_stats();
+    return dynamic_cast<const CheckedEngine&>(engine).block_stats();
 }
 
 void enable_native_blocks(Engine& engine) {
-    dynamic_cast<Unicorn&>(engine).enable_native_blocks();
+    dynamic_cast<CheckedEngine&>(engine).enable_native_blocks();
 }
 
 void enable_arm64_batches(Engine& engine) {
-    dynamic_cast<Unicorn&>(engine).enable_batches(rosetta::Backend::arm64);
+    dynamic_cast<CheckedEngine&>(engine).enable_batches(rosetta::Backend::arm64);
 }
 
 void enable_loop_batching(Engine& engine) {
-    if (auto* backend = dynamic_cast<Unicorn*>(&engine)) backend->enable_loop_batching();
+    if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) backend->enable_loop_batching();
 }
 
 void enable_native_instruction_guard(Engine& engine) {
-    if (auto* backend = dynamic_cast<Unicorn*>(&engine)) backend->enable_native_instruction_guard();
+    if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) backend->enable_native_instruction_guard();
 }
 
 #ifdef PS5_FEXCORE

@@ -36,35 +36,82 @@ Cephes when distributing a binary. [Sogen](https://github.com/momo5502/sogen/blo
 was an integration reference only. Its identity-mapped guest address space
 and GPL code are not used here.
 
-## Execution and isolation
+## Primary dispatch and isolation
 
-The loader installs owned host backing through uc_mem_map_ptr. A small
-region lookup cache checks 4 KiB guest permissions independently of host
-page size. Permissions remain authoritative in Unicorn. Partial tails, GPU
-retirement, services, stacks and all guest data accesses stay on its checked
-path. The Engine interface has no general unmap/remap operation. Executable
-writes through the loader invalidate Unicorn translations. Each FEX entry
-rechecks its complete source bytes. A change drops that entry and executes
-the current instruction on the reference path.
+With either FEX selector, every scheduler quantum enters the FEX dispatcher
+first. Unicorn provides the saved context and compatibility execution.
+Only unsupported code, a failed preflight or a precise boundary that splits
+a compiled block can start the fallback. The fallback hook yields before
+the next eligible full instruction hook. Checked TCG guards can keep
+ordinary instructions inside the compatibility region. A repeated unsupported PC or 16 exits in
+one quantum keeps the remaining mixed region in Unicorn through the next
+runtime or scheduling boundary. The next quantum starts in FEX again.
+This bounds transition costs but can sharply reduce FEX coverage.
 
-FEX sees private immutable copies of whole register instructions. There is
-no guest pointer dereference or guest branch into host memory. The compiler
-accepts register forms of MOV, ADD, SUB, AND, OR, XOR, CMP, TEST, VXORPS and
-VMOVD/Q. FEX works on a scratch frame with split NEON YMM storage. One batch
-imports live inputs and one exports modified registers and arithmetic flags.
-Logical operations resolve undefined AF like Unicorn. Other flags, TLS,
-x87 and MXCSR remain in the owning guest context. Raw FEX probes on this
-host produced correct ordinary scalar results but failed to update MXCSR on
-division by zero and overflow. Scalar FP including FMA therefore stays on
-the existing correction path.
+```mermaid
+flowchart TD
+    A[PS5 guest] --> B[FEXCore dispatcher]
+    B --> C[Native ARM64 regions]
+    C --> D[Arithmetic and vectors]
+    D --> E[Checked guest memory]
+    E --> F[Native links and cached successors]
+    F --> C
+    C --> G{Execution boundary}
+    G -->|System service| H[PS5 runtime]
+    G -->|Unsupported region| I[Unicorn fallback]
+    H --> B
+    I --> B
+    style B fill:#a7f3d0,color:#111
+    style C fill:#a7f3d0,color:#111
+    style I fill:#fde68a,color:#111
+```
 
-Each straight-line fragment ends in a private trap that spills FEX registers
-and returns to the dispatcher. It never delivers a guest service. A different
-trap or unexpected end address fails the run. Real INT3, syscalls, faults,
-branches, memory operands, single stepping and service returns stay with
-Unicorn. Shorten execution by declining a fragment at a stop or deadline
-poll boundary. Charge its original instruction count once. Cancellation is
-observed at fragment boundaries. No changes are made to guest synchronization.
+The loader installs owned host backing through uc_mem_map_ptr. A region
+lookup cache checks guest permissions in 4 KiB units independently of host
+page size. Only immutable executable bytes enter the compiler. A privileged
+code write invalidates Unicorn translations and every native dispatch
+rechecks the entire source span. The public engine has no general
+unmap/remap operation.
+
+The compiler decodes a bounded straight-line sequence, including an optional
+terminal relative branch. It handles 32/64-bit MOV and arithmetic, register
+immediates, LEA, sign and zero extending loads, comparisons, VXORPS and
+VMOVD/Q. Supported register PUSH/POP, relative CALL and near RET use the
+same preflight for the complete stack slot. The compiler emits an explicit
+stack adjustment that leaves arithmetic flags intact. A loaded return PC
+is a guest address and must pass dispatch checks before execution. The generated private x86 stream contains no raw guest addresses.
+Each load or store uses an unused scratch GPR selected by the compiler.
+Before execution the dispatcher resolves each effective address, validates
+its full width and permissions and injects the host pointer into that
+scratch slot. The original value is restored after execution. LEA uses
+the computed guest value directly. An address dependent on an earlier
+write starts a new region. Partial tails, misaligned accesses, pending GPU
+writes, failed lookups and writes to executable pages take the precise
+compatibility path before any instruction in the region executes.
+
+FEX uses split NEON YMM storage and imports only missing inputs. Register
+and flag values remain live across linked blocks. Only dirty outputs spill
+to the authoritative thread at a boundary. Arithmetic flag reconstruction
+matches Unicorn's resolution of undefined logical AF. TLS and x87 remain
+in the owning context. The dispatcher handles guest INT3 directly. Private
+traps used for FEX exits never signal the runtime. Other interrupts and
+system calls use the existing checked handling.
+
+Conditional branches select their successor through distinct private exit
+PCs. At an invariant-address backward edge, up to eight block copies can
+link directly inside FEX code with one fall-through exit per iteration.
+Every branch remains conditional on the real guest flags. The trap PC
+identifies the exact number of iterations. Other edges use a validated
+successor cache in the dispatcher. A chain cannot cross a stop, budget or
+deadline poll. Cancellation is observed between bounded chains.
+
+Raw FEX did not update MXCSR on exceptional scalar operations. ARM64
+helpers on the resident frame handle eligible register forms of VADDSS,
+VMULSS, VDIVSS and FMA213 SS/SD. They preserve lane merging, clear high
+lanes and update sticky bits. Non-default modes, exceptional division
+and the destructive divide alias stay on the compatibility path. Helper
+instructions, direct jump bookkeeping and runtime services are excluded
+from the FEX instruction numerator.
 
 ## Ahead-of-time experiment
 
@@ -93,14 +140,7 @@ runtime shares identical byte sequences across addresses and keeps guest
 registers resident within each fragment. This is launch-time precompilation,
 with no persistent native-code restore.
 
-Direct links, loop transforms and cross-block allocation would require
-checked memory lowering plus precise exits on each control-flow edge.
-Blindly chaining host translations would bypass stop checks and could
-dereference guest addresses as host pointers. Dead flag elimination is
-safe only when a later writer covers the flags before any possible exit.
-NEON arithmetic also requires an exact guest FP status implementation.
-
-The AOT mode additionally walks each straight-line region backwards,
+The AOT mode additionally walks pure register spans backwards,
 eliminates fully overwritten register and flag writes, and avoids importing
 an input for VXORPS with identical sources. No eliminated operation can
 fault. An interior checkpoint or a short instruction budget rejects the
@@ -136,16 +176,23 @@ a fresh path. Keep the plan, captures and benchmark folders out of Git.
 The existing unicorn_us timer measures the entire engine interval. FEX_FRAME
 contains cumulative counters at each submission. The tool differences
 these across the steady interval. Charged instructions exclude the separate
-checked service RET shortcut. Native time includes state transfer, execution
-and return. Residual time includes all other work in Engine::run, including
-admission and Unicorn. A mixed run counts once toward fallback. The hit
+checked service RET shortcut. The FEX time fraction divides time around ExecuteThread by total run time.
+It includes FEX dispatch, first-use compilation and the private exit. It
+excludes external adapter work, scalar helpers and state transfers. The
+fallback time fraction measures Unicorn resumes, including hooks. Other
+time includes planning, preflight, helpers, state transfer and invalid
+instruction correction. Native instruction coverage only counts guest
+instructions translated into FEX blocks. Each compatibility resume is
+counted separately. A mixed run increments the mixed-run counter once. The hit
 fraction measures fragment reuse, not FEX internal lookup-cache hits.
 First use includes compilation and execution. Thread time spans the full
 submission interval including services. First frame time starts at the first
 process monitor sample and includes launch qualification. Cold and warm
 refer to the entry plan, not OS file caches.
 
-## Local gameplay results
+## Historical results before the primary dispatcher rewrite
+
+These numbers describe the original hook-based experiment at 0e946d23.
 
 Apple M3 Pro, Release, automatic PGO, register reuse requested, headless
 audio, lag zero. Control bb0c2053 and the experimental adapter used the

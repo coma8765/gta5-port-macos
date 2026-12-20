@@ -1,6 +1,8 @@
 #include "fexcore.hpp"
 #include "fex_profile.hpp"
 #include "fex_state.hpp"
+#include "fex_operand.hpp"
+#include "fex_fp.hpp"
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Config/Config.h>
@@ -34,7 +36,7 @@ struct Hooks final : HLE::SyscallHandler {
     uint64_t base{}, length{};
     Hooks() { OSABI = HLE::SyscallOSABI::OS_GENERIC; }
     uint64_t HandleSyscall(Core::CpuStateFrame*, HLE::SyscallArguments*) override {
-        std::terminate(); // Unreachable in the register-only grammar.
+        std::terminate(); // Unreachable in the admitted grammar.
     }
     HLE::ExecutableRangeInfo QueryGuestExecutableRange(Core::InternalThreadState*, uint64_t) override {
         return {base, length, false};
@@ -48,7 +50,15 @@ struct Fragment {
     FexRegs regs{};
     uint8_t source[64]{};
     unsigned size{}, emitted{}, count{};
-    bool entered{}, precompiled{};
+    struct Access { FexOperand op; unsigned offset{}, scratch{}; };
+    std::array<Access, 4> accesses{};
+    unsigned nmem{}, terminal{};
+    int32_t displacement{};
+    bool entered{}, precompiled{}, conditional{}, call{}, ret{};
+    FexFloat fp{};
+    // Optional private chain of eight copies with a precise exit per copy.
+    std::vector<uint8_t> loop;
+    bool loop_entered{};
 };
 
 // A positive length proves a complete instruction with no guest memory,
@@ -71,6 +81,11 @@ unsigned decode(const uint8_t* p, FexRegs& r) {
         }
     } else if ((p[0] & 0xf0) == 0x40) ext = p[i++];
     const auto op = p[i++];
+    if (!vex && op >= 0xb8 && op <= 0xbf) {
+        r.write |= 1u << ((op & 7) | ((ext & 1) << 3));
+        return i + (ext & 8 ? 8 : 4);
+    }
+    if (!vex && !ext && op == 0x90) return i;
     const auto modrm = p[i++];
     if (modrm < 0xc0) return 0;
     const unsigned reg = 1u << (((modrm >> 3) & 7) | ((ext & 4) << 1));
@@ -87,6 +102,20 @@ unsigned decode(const uint8_t* p, FexRegs& r) {
             r.write |= rm;
         } else return 0;
     } else {
+        if (op == 0x81 || op == 0x83 || op == 0xc7) {
+            const auto sub = (modrm >> 3) & 7;
+            if (op == 0xc7) {
+                if (sub) return 0;
+                r.write |= rm;
+            } else {
+                if (sub == 2 || sub == 3) return 0;
+                r.read |= rm & ~r.write;
+                if (sub != 7) r.write |= rm;
+                r.flags = true;
+                r.logical = sub == 1 || sub == 4 || sub == 6;
+            }
+            return i + (op == 0x83 ? 1 : 4);
+        }
         switch (op) {
         case 0x89: case 0x8b:
             r.read |= (op == 0x89 ? reg : rm) & ~r.write;
@@ -111,14 +140,14 @@ unsigned decode(const uint8_t* p, FexRegs& r) {
 // identity, stop checks and instruction accounting.
 void optimize(Fragment& b) {
     struct Op { unsigned offset, size; FexRegs regs; };
-    std::array<Op, 32> ops{};
+    std::array<Op, 64> ops{};
     unsigned n = 0;
     for (unsigned i = 0; i < b.size;) {
         auto& op = ops[n++];
         op.offset = i;
         op.size = decode(b.source + i, op.regs);
         if (!op.size) throw std::logic_error("fex_plan_decode");
-        if (b.source[i + op.size - 2] == 0x57 && std::has_single_bit(op.regs.vread))
+        if (op.regs.vwrite && op.size >= 4 && b.source[i + op.size - 2] == 0x57 && std::has_single_bit(op.regs.vread))
             op.regs.vread = 0; // VXORPS with identical sources
         i += op.size;
     }
@@ -154,6 +183,147 @@ void optimize(Fragment& b) {
     }
 }
 
+// Lower a stack operation without giving FEX the guest RSP as a pointer.
+// The only data address in the generated code is a checked scratch GPR.
+// A return target is just a guest value until the next dispatch preflight.
+bool stack_op(Fragment& b, const uint8_t* p, unsigned span) {
+    const bool call = p[0] == 0xe8, ret = p[0] == 0xc3;
+    const unsigned prefix = p[0] == 0x41;
+    if (span <= prefix) return false;
+    const uint8_t op = p[prefix];
+    if (!call && !ret && (op & 0xf0) != 0x50) return false;
+    const unsigned reg = call || ret ? 14 : (op & 7) + prefix * 8;
+    if (reg == 4 || (call && span < 5)) return false;
+    const bool push = call || (!ret && op < 0x58);
+    const unsigned scratch = reg == 15 ? 11 : 15;
+    b.size = call ? 5 : 1 + prefix;
+    b.count = 1;
+    b.call = call;
+    b.ret = ret;
+    if (call) std::memcpy(&b.displacement, p + 1, 4);
+    if (call || ret) b.terminal = b.size;
+    b.regs.read = b.regs.write = 1u << 4;
+    if (!call && !ret) (push ? b.regs.read : b.regs.write) |= 1u << reg;
+    FexOperand m;
+    m.base = 4;
+    m.width = 8;
+    m.store = push;
+    m.displacement = push ? -8 : 0;
+    b.accesses[b.nmem++] = {m, 0, scratch};
+    b.bytes[0] = 0x49 | ((reg & 8) >> 1);
+    b.bytes[1] = push ? 0x89 : 0x8b;
+    b.bytes[2] = ((reg & 7) << 3) | (scratch & 7);
+    // lea rsp,[rsp +/- 8] leaves condition codes unchanged.
+    b.bytes[3] = 0x48;
+    b.bytes[4] = 0x8d;
+    b.bytes[5] = 0x64;
+    b.bytes[6] = 0x24;
+    b.bytes[7] = push ? 0xf8 : 8;
+    b.emitted = 8;
+    b.bytes[b.emitted] = 0xcc;
+    std::memcpy(b.source, p, b.size);
+    return true;
+}
+
+bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
+    if (stack_op(b, src, span)) return true;
+    // Padding permits decoder lookahead but never admits partial instructions.
+    uint8_t input[80]{};
+    std::memcpy(input, src, span);
+    uint16_t reserved{};
+    while (b.size < span) {
+        auto p = input + b.size;
+        const unsigned left = span - b.size;
+        unsigned n = 0;
+        if (p[0] == 0xeb || p[0] == 0xe9 || (p[0] & 0xf0) == 0x70 ||
+            (p[0] == 0x0f && (p[1] & 0xf0) == 0x80)) {
+            n = p[0] == 0xe9 ? 5 : p[0] == 0x0f ? 6 : 2;
+            if (n > left) break;
+            if (n == 2) b.displacement = static_cast<int8_t>(p[1]);
+            else std::memcpy(&b.displacement, p + n - 4, 4);
+            b.terminal = n;
+            b.conditional = p[0] != 0xeb && p[0] != 0xe9;
+            if (b.conditional) {
+                // Both arms stay in private code. Their distinct trap PCs
+                // select the successor without emulating condition flags.
+                b.bytes[b.emitted++] = 0x70 | (p[n == 6 ? 1 : 0] & 15);
+                b.bytes[b.emitted++] = 1;
+                b.bytes[b.emitted++] = 0xcc;
+            }
+            b.size += n;
+            ++b.count;
+            break;
+        }
+        auto regs = b.regs;
+        n = decode(p, regs);
+        if (n) {
+            if (n > left || ((regs.read | regs.write) & reserved)) break;
+            std::memcpy(b.bytes + b.emitted, p, n);
+            b.emitted += n;
+            b.regs = regs;
+        } else if (auto m = decode_operand({p, left}); m.length) {
+            // An address produced here must be checked after its producer
+            // executes, never against stale inputs.
+            const unsigned addresses = (1u << m.base) | (1u << m.index);
+            if ((addresses & b.regs.write) || b.nmem == b.accesses.size()) break;
+            const unsigned occupied = m.inputs | (1u << m.reg);
+            if (occupied & reserved) break;
+            // Exclude RSP/R12 (SIB) and RBP/R13 (displacement escape).
+            const uint16_t free = 0xcfcf & ~(occupied | reserved | b.regs.read | b.regs.write);
+            if (!free) break;
+            const unsigned scratch = std::bit_width(free) - 1;
+            reserved |= 1u << scratch;
+            b.accesses[b.nmem++] = {m, b.size, scratch};
+            b.regs.read |= m.inputs & ~b.regs.write;
+            if (!m.store && !m.compare) b.regs.write |= 1u << m.reg;
+            if (m.arithmetic) {
+                b.regs.flags = true;
+                b.regs.logical = m.opcode == 0x0b || m.opcode == 0x23 ||
+                                 m.opcode == 0x33 || m.opcode == 0x85;
+            }
+            // Only this compiler-created ModRM can access host data.
+            // LEA moves a guest value, never a host pointer.
+            b.bytes[b.emitted++] = 0x40 | (m.wide ? 8 : 0) |
+                                   ((m.reg & 8) >> 1) | (scratch >> 3);
+            if (m.extended) b.bytes[b.emitted++] = 0x0f;
+            b.bytes[b.emitted++] = m.lea ? 0x8b : m.opcode;
+            b.bytes[b.emitted++] = (m.lea ? 0xc0 : 0) | ((m.reg & 7) << 3) | (scratch & 7);
+            n = m.length;
+        } else {
+            if (!b.count) {
+                b.fp = decode_float({p, left});
+                if (b.fp.length) {
+                    b.size = b.fp.length;
+                    b.regs.vread = b.fp.inputs;
+                    b.regs.vwrite = 1u << b.fp.dest;
+                    b.count = 1;
+                }
+            }
+            break;
+        }
+        b.size += n;
+        ++b.count;
+    }
+    if (!b.count) return false;
+    std::memcpy(b.source, src, b.size);
+    if (aot && !b.nmem && !b.terminal && !b.fp.length) optimize(b);
+    b.bytes[b.emitted] = 0xcc;
+    bool stable = b.conditional && b.displacement == -int(b.size) && b.count > 1;
+    for (unsigned i = 0; i < b.nmem; ++i) {
+        const auto& m = b.accesses[i].op;
+        if (((1u << m.base) | (1u << m.index)) & b.regs.write) stable = false;
+    }
+    if (stable) {
+        // Taken Jcc skips its own private trap directly to the next copy.
+        // No host dispatch between iterations. Every memory address is
+        // invariant, and every exit identifies exactly how much ran.
+        b.loop.resize(8 * b.emitted + 17, 0xcc);
+        for (unsigned i = 0; i < 8; ++i)
+            std::memcpy(b.loop.data() + i * b.emitted, b.bytes, b.emitted);
+    }
+    return true;
+}
+
 }
 
 struct FexExecutor::Impl {
@@ -162,10 +332,18 @@ struct FexExecutor::Impl {
     Hooks hooks;
     fextl::unique_ptr<Context::Context> ctx;
     Core::InternalThreadState* thread{};
-    std::array<Fragment, 4096> pool{};
+    std::vector<std::unique_ptr<Fragment>> pool;
     std::unordered_map<std::string_view, Fragment*> intern;
-    struct Slot { uint64_t pc{}; Fragment* block{}; unsigned visits{}; };
-    std::array<Slot, 65536> slots{};
+    struct Slot {
+        uint64_t pc{};
+        Fragment* block{};
+        unsigned visits{};
+        Slot* edges[2]{};
+        bool known{};
+    };
+    std::array<Slot, 131072> slots{};
+    uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
+             fallback_ns{}, fallback_calls{}, fex_ns{}, block_exits{};
     uint64_t used{}, hits{}, native{}, calls{}, total{}, dispatches{}, fallback{}, elapsed{},
              start{}, before{}, native_ns{}, cold_ns{}, budgets{}, callbacks{}, rejected{}, short_span{};
     bool aot{}, prepared{};
@@ -177,32 +355,26 @@ struct FexExecutor::Impl {
         const unsigned span = std::min<uint64_t>(64, 4096 - (pc & 4095));
         auto* src = memory.lookup(pc, span, 1);
         if (!src || !memory.immutable(pc, span)) return nullptr;
-        while (b.size + 5 <= span) {
-            auto n = decode(src + b.size, b.regs);
-            if (!n) break;
-            b.size += n;
-            ++b.count;
-        }
-        if (!b.count) return nullptr;
-        std::memcpy(b.bytes, src, b.size);
-        std::memcpy(b.source, src, b.size);
-        b.emitted = b.size;
-        if (aot) optimize(b);
-        b.bytes[b.emitted] = 0xcc;
-        // Copied register operations are independent of guest RIP. Share
-        // translations across aliases and collisions without recycling a
-        // host address that FEX may still have cached.
+        if (!translate(b, src, span, aot)) return nullptr;
         auto key = [](const Fragment& f) {
             return std::string_view(reinterpret_cast<const char*>(f.source), f.size);
         };
         if (auto it = intern.find(key(b)); it != intern.end()) block = it->second;
         else {
-            if (used == pool.size()) return nullptr;
-            block = &pool[used++];
-            *block = b;
+            if (used >= 65536) return nullptr;
+            block = pool.emplace_back(std::make_unique<Fragment>(b)).get();
+            ++used;
             intern.emplace(key(*block), block);
         }
         return block;
+    }
+    Slot& lookup(uint64_t pc) {
+        auto& slot = slots[(pc ^ (pc >> 16)) % slots.size()];
+        if (!slot.known || slot.pc != pc) {
+            slot = {pc, plan(pc)};
+            slot.known = true;
+        }
+        return slot;
     }
     template<class Stop> void precompile(Stop stop) {
         prepared = true;
@@ -212,12 +384,18 @@ struct FexExecutor::Impl {
         fegetenv(&saved);
         auto seed = [&](uint64_t pc) {
             auto* block = plan(pc);
-            if (!block) return;
-            slots[(pc ^ (pc >> 16)) % slots.size()] = {pc, block};
+            if (!block || block->fp.length) return;
+            lookup(pc);
             if (block->precompiled) return;
             hooks.base = reinterpret_cast<uint64_t>(block->bytes);
             hooks.length = block->emitted + 1;
             ctx->CompileRIP(thread, hooks.base);
+            if (!block->loop.empty()) {
+                hooks.base = reinterpret_cast<uint64_t>(block->loop.data());
+                hooks.length = 8 * block->emitted + 1;
+                ctx->CompileRIP(thread, hooks.base);
+                block->loop_entered = true;
+            }
             block->entered = block->precompiled = true;
             ++compiled;
         };
@@ -240,7 +418,7 @@ struct FexExecutor::Impl {
     void persist() {
         std::vector<std::pair<unsigned, uint64_t>> ranked;
         for (auto& slot : slots)
-            if (slot.block && slot.visits) ranked.emplace_back(slot.visits, slot.pc);
+            if (slot.block && !slot.block->fp.length && slot.visits) ranked.emplace_back(slot.visits, slot.pc);
         std::sort(ranked.rbegin(), ranked.rend());
         FexProfile::Entries entries;
         for (auto [visits, pc] : ranked) entries.push_back(pc);
@@ -271,23 +449,34 @@ struct FexExecutor::Impl {
             std::fprintf(stderr, "FEX_AOT instructions=%llu\n", precompiled_insns);
         }
         ctx->DestroyThread(thread);
+        std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
+            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu\n",
+            loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained);
         std::fprintf(stderr, "FEX_STATS {\"native_instructions\":%llu,\"fallback_instructions\":%llu,"
             "\"fallback_calls\":%llu,\"fallback_ns\":%llu,\"dispatches\":%llu,\"native_calls\":%llu,"
             "\"native_ns\":%llu,\"cold_ns\":%llu,\"fragments\":%llu,\"hits\":%llu,\"budget_exits\":%llu,"
             "\"callbacks\":%llu,\"unsupported_or_cold\":%llu,\"boundary\":%llu}\n",
-            native, total - native, fallback, elapsed - native_ns, dispatches, calls, native_ns,
+            native, total - native - fp_insns - services - jumps, fallback_calls, fallback_ns, dispatches, calls, fex_ns,
             cold_ns, used, hits, budgets, callbacks, rejected, short_span);
     }
 };
 
 FexExecutor::FexExecutor(FexMemory& mem, bool aot) : impl(std::make_unique<Impl>(mem, aot)) {}
 FexExecutor::~FexExecutor() = default;
+void FexExecutor::invalidate() {
+    // Content-interned private bytes stay valid. Both positive and negative
+    // guest-PC lookups, including cached branch edges, must be discarded.
+    impl->slots.fill({});
+}
+
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
-    std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+    std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
         sequence, x.total, x.native, x.calls, x.native_ns, x.fallback, x.elapsed - x.native_ns,
         x.dispatches, x.budgets, x.callbacks, x.used, x.hits, x.cold_ns, x.rejected, x.short_span,
-        clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), x.precompiled_insns);
+        clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), x.precompiled_insns,
+        x.fex_ns, x.fallback_ns, x.fallback_calls, x.elapsed, x.fp_insns, x.services, x.jumps,
+        x.loads, x.stores, x.branches, x.links, x.refused);
 }
 bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     if (!impl->aot || impl->prepared) return false;
@@ -297,7 +486,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
     return true;
 }
 void FexExecutor::begin() {
-    impl->before = impl->native;
+    impl->before = impl->fallback_calls;
     impl->start = now();
 }
 void FexExecutor::end(uint64_t charged, bool budget) {
@@ -305,66 +494,182 @@ void FexExecutor::end(uint64_t charged, bool budget) {
     x.elapsed += now() - x.start;
     ++x.dispatches;
     x.total += charged;
-    x.fallback += charged > x.native - x.before;
+    x.fallback += x.fallback_calls != x.before;
     x.budgets += budget;
 }
 
-bool FexExecutor::execute(uc_engine* uc, uint64_t pc, uint64_t& remaining, uint64_t stop, uint64_t service) {
+bool FexExecutor::entry(uint64_t pc) {
     auto& x = *impl;
     ++x.callbacks;
-    auto& slot = x.slots[(pc ^ (pc >> 16)) % x.slots.size()];
-    if (slot.pc != pc) slot = {pc};
-    auto* block = slot.block;
-    if (block) {
-        auto* src = x.memory.lookup(pc, block->size, 1);
-        if (!src || std::memcmp(src, block->source, block->size)) {
-            slot = {pc};
-            return false;
-        }
-    } else {
-        ++x.rejected;
-        if (x.used >= 64 && ++slot.visits != 8) return false;
-        block = x.plan(pc);
-        if (!block) return false;
-        slot.block = block;
-        slot.visits = 0;
-        --x.rejected;
-    }
-    uint32_t flags{};
-    if (uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK || (flags & 0x100) ||
-        stop - pc < block->size || service - pc < block->size ||
-        (block->count > 1 && block->count > (remaining & 1023))) {
-        ++x.short_span;
-        return false;
-    }
-    const auto started = now();
+    auto* code = x.memory.lookup(pc, 1, 1);
+    return code && (*code == 0xcc || x.lookup(pc).block);
+}
+
+void FexExecutor::fallback_time(uint64_t ns) {
+    impl->fallback_ns += ns;
+    ++impl->fallback_calls;
+}
+
+FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
+    auto& x = *impl;
     auto& frame = *x.thread->CurrentFrame;
-    x.hooks.base = frame.State.rip = reinterpret_cast<uint64_t>(block->bytes);
-    x.hooks.length = block->emitted + 1;
-    frame.SynchronousFaultData = {};
-    if (!transfer(uc, *x.ctx, x.thread, block->regs, true)) throw std::runtime_error("fex_import");
-    fenv_t saved;
-    fegetenv(&saved);
-    x.ctx->ExecuteThread(x.thread);
-    fesetenv(&saved);
-    uint64_t next = pc + block->size;
-    if (frame.SynchronousFaultData.TrapNo != 3 || frame.State.rip != x.hooks.base + x.hooks.length ||
-        !transfer(uc, *x.ctx, x.thread, block->regs, false) ||
-        uc_reg_write(uc, UC_X86_REG_RIP, &next) != UC_ERR_OK) throw std::runtime_error("fex_exit");
-    remaining -= block->count - 1;
-    if (x.aot) {
-        ++slot.visits;
-        if (block->precompiled) x.precompiled_insns += block->count;
+    auto& s = frame.State;
+    uint32_t flags{}, mxcsr{};
+    FexRegs live{}, dirty{};
+    bool have_mxcsr = false, changed_fp = false;
+    if (uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK)
+        throw std::runtime_error("fex_flags");
+    if (flags & 0x100) return Boundary::fallback;
+    const auto start = now();
+    fenv_t env;
+    fegetenv(&env);
+    auto finish = [&](Boundary result) {
+        fesetenv(&env);
+        if (!transfer(uc, *x.ctx, x.thread, dirty, false) ||
+            (changed_fp && uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK) ||
+            uc_reg_write(uc, UC_X86_REG_RIP, &r.pc) != UC_ERR_OK)
+            throw std::runtime_error("fex_export");
+        x.native_ns += now() - start;
+        return result;
+    };
+    Impl::Slot* slot{};
+    bool have_flags = false;
+    for (;;) {
+        auto* code = x.memory.lookup(r.pc, 1, 1);
+        if (!code) return finish(Boundary::fallback);
+        if (r.pc && (r.pc == r.stop || r.pc == r.service)) return finish(Boundary::stop);
+        if (!r.remaining) return finish(Boundary::budget);
+        if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
+            return finish(Boundary::cancelled);
+        const uint64_t until_poll = (r.remaining - 1) & 1023;
+        if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
+            return finish(Boundary::deadline);
+        if (*code == 0xcc) {
+            ++x.services;
+            --r.remaining;
+            ++r.pc;
+            return finish(Boundary::service);
+        }
+        if (!slot || slot->pc != r.pc || !slot->known) slot = &x.lookup(r.pc);
+        auto* block = slot->block;
+        if (!block) {
+            ++x.rejected;
+            return finish(Boundary::fallback);
+        }
+        auto& b = *block;
+        if (!x.memory.immutable(r.pc, b.size) || std::memcmp(code, b.source, b.size)) {
+            slot->known = false;
+            return finish(Boundary::fallback);
+        }
+        if ((r.stop && r.stop - r.pc < b.size) || (r.service && r.service - r.pc < b.size) ||
+            b.count > (until_poll ? until_poll : 1)) {
+            ++x.short_span;
+            return finish(Boundary::fallback);
+        }
+        FexRegs need;
+        need.read = b.regs.read & ~live.read;
+        need.vread = b.regs.vread & ~live.vread;
+        if ((need.read || need.vread) && !transfer(uc, *x.ctx, x.thread, need, true))
+            throw std::runtime_error("fex_import");
+        live.read |= need.read;
+        live.vread |= need.vread;
+        uint64_t values[4], saved[4];
+        for (unsigned i = 0; i < b.nmem; ++i) {
+            auto& a = b.accesses[i];
+            auto address = a.op.address(s.gregs, r.pc + a.offset);
+            values[i] = address;
+            if (!a.op.lea) {
+                auto* host = x.memory.lookup(address, a.op.width, a.op.store ? 2 : 4);
+                if (!host || r.gpu_pending || (address & (a.op.width - 1))) {
+                    ++x.refused;
+                    return finish(Boundary::fallback);
+                }
+                values[i] = reinterpret_cast<uint64_t>(host);
+            }
+        }
+        uint64_t return_pc{};
+        bool taken = false;
+        unsigned runs = 1;
+        if (b.fp.length) {
+            if (!have_mxcsr && uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
+                throw std::runtime_error("fex_mxcsr");
+            have_mxcsr = true;
+            if (!b.fp.execute(s.xmm.sse.data, mxcsr)) return finish(Boundary::fallback);
+            std::memset(s.avx_high[b.fp.dest], 0, 16);
+            changed_fp = true;
+            ++x.fp_insns;
+        } else {
+            if (b.conditional && !have_flags && !b.regs.flags)
+                x.ctx->SetFlagsFromCompactedEFLAGS(x.thread, flags);
+            have_flags |= b.conditional || b.regs.flags;
+            for (unsigned i = 0; i < b.nmem; ++i) {
+                auto& a = b.accesses[i];
+                saved[i] = s.gregs[a.scratch];
+                s.gregs[a.scratch] = values[i];
+            }
+            const uint64_t saved_r14 = s.gregs[14];
+            if (b.call) s.gregs[14] = r.pc + b.size;
+            const bool chain = !b.loop.empty() && until_poll >= 8 * b.count;
+            x.hooks.base = s.rip = reinterpret_cast<uint64_t>(chain ? b.loop.data() : b.bytes);
+            x.hooks.length = (chain ? 8 : 1) * b.emitted + 1;
+            frame.SynchronousFaultData = {};
+            auto t = now();
+            x.ctx->ExecuteThread(x.thread);
+            auto ns = now() - t;
+            x.fex_ns += ns;
+            for (unsigned i = 0; i < b.nmem; ++i) s.gregs[b.accesses[i].scratch] = saved[i];
+            if (b.ret) return_pc = s.gregs[14];
+            if (b.call || b.ret) s.gregs[14] = saved_r14;
+            const auto offset = s.rip - x.hooks.base;
+            if (frame.SynchronousFaultData.TrapNo != 3 ||
+                (offset != x.hooks.length && !(b.conditional && offset &&
+                    offset < x.hooks.length && offset % b.emitted == 0)))
+                throw std::runtime_error("fex_unexpected_exit");
+            taken = b.terminal && offset == x.hooks.length;
+            if (chain) {
+                runs = taken ? 8 : offset / b.emitted;
+                x.chained += runs - 1;
+            }
+            for (unsigned i = 0; i < b.nmem; ++i) {
+                auto& op = b.accesses[i].op;
+                if (!op.lea) (op.store ? x.stores : x.loads) += runs;
+            }
+            const unsigned jump = b.terminal && !b.conditional && !b.call && !b.ret;
+            x.jumps += jump;
+            x.native += b.count * runs - jump;
+            ++x.calls;
+            auto& entered = chain ? b.loop_entered : b.entered;
+            if (entered) ++x.hits;
+            else {
+                entered = true;
+                x.cold_ns += ns;
+            }
+            if (b.precompiled) x.precompiled_insns += b.count * runs - jump;
+        }
+        if (b.regs.flags) {
+            dirty.flags = true;
+            dirty.logical = b.regs.logical;
+        }
+        live.read |= b.regs.write;
+        live.vread |= b.regs.vwrite;
+        dirty.write |= b.regs.write;
+        dirty.vwrite |= b.regs.vwrite;
+        r.remaining -= b.count * runs;
+        r.pc += b.size;
+        if (b.ret) r.pc = return_pc;
+        else if (taken) r.pc += b.displacement;
+        if (b.terminal) x.branches += runs;
+        ++slot->visits;
+        x.block_exits += runs;
+        auto*& edge = slot->edges[taken];
+        if (!edge || !edge->known || edge->pc != r.pc) {
+            auto* next = &x.lookup(r.pc);
+            if (next != slot || next->block == block) edge = next;
+            slot = next;
+        } else {
+            ++x.links;
+            slot = edge;
+        }
     }
-    x.native += block->count;
-    ++x.calls;
-    auto duration = now() - started;
-    x.native_ns += duration;
-    if (block->entered) ++x.hits;
-    else {
-        block->entered = true;
-        x.cold_ns += duration;
-    }
-    return true;
 }
 }

@@ -55,9 +55,11 @@ def check_backend(lines, backend):
 
 
 def steady(lines, first, last):
-    keys = ("charged", "native", "calls", "native_ns", "mixed_or_fallback_runs",
-            "residual_ns", "runs", "budget", "callbacks", "fragments", "hits",
-            "first_use_ns", "rejected", "boundary", "thread_ns", "precompiled")
+    keys = ("charged", "native", "calls", "primary_dispatch_ns", "mixed_or_fallback_runs",
+            "outside_primary_ns", "runs", "budget", "callbacks", "fragments", "hits",
+            "first_use_ns", "rejected", "boundary", "thread_ns", "precompiled",
+            "fex_ns", "fallback_ns", "fallback_calls", "engine_ns", "fp_helpers",
+            "services", "direct_jumps", "loads", "stores", "branches", "link_hits", "memory_declines")
     rows = {}
     for line in lines:
         if line.startswith("FEX_FRAME "):
@@ -68,6 +70,13 @@ def steady(lines, first, last):
     require(delta["native"] > 0 and delta["charged"] >= delta["native"],
             "no native gameplay or invalid accounting")
     result = {k: v / (last - first) for k, v in delta.items()}
+    result["fex_time_fraction"] = delta["fex_ns"] / delta["engine_ns"]
+    result["fallback_time_fraction"] = delta["fallback_ns"] / delta["engine_ns"]
+    result["fallback_instructions"] = (result["charged"] - result["native"] -
+        result["fp_helpers"] - result["services"] - result["direct_jumps"])
+    require(result["fallback_instructions"] >= 0 and
+            delta["fex_ns"] + delta["fallback_ns"] <= delta["engine_ns"],
+            "overlapping or inconsistent FEX counters")
     result["native_fraction"] = delta["native"] / delta["charged"]
     result["precompiled_fraction"] = delta["precompiled"] / delta["charged"]
     result["reuse_fraction"] = delta["hits"] / delta["calls"]

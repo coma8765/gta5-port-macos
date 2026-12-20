@@ -143,7 +143,7 @@ if(PS5_FEXCORE)
         add_test(NAME cpu.fex_profile COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/cpu/fex_profile.py" "$<TARGET_FILE:fex_vectors_test>")
         set_tests_properties(cpu.fex_profile PROPERTIES TIMEOUT 30)
-        foreach(case IN ITEMS fex_memory fex_vectors)
+        foreach(case IN ITEMS fex_memory fex_vectors fex_regions fex_float)
             add_executable(${case}_test tests/cpu/${case}.cpp)
             target_link_libraries(${case}_test PRIVATE ps5_cpu)
             ps5_sign_cpu(${case}_test)
