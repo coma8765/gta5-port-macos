@@ -3,13 +3,15 @@
 #include "ps5/cpu.hpp"
 #include "services/counter.hpp"
 
+#include <bit>
 #include <string_view>
 
 namespace ps5::services {
 // libkernel.prx / libkernel only. NIDs from claimore22/ps5rs 6122a08e,
 // data/stubs/by_library/libkernel.txt. Reuse the existing counter identities.
-inline constexpr std::array<std::string_view, 4> fallback_kernel_nids{
-    "4J2sUJmuHZQ", counter_nid, counter_frequency_nid, "g0VTBxfJyu0"
+inline constexpr std::array<std::string_view, 8> fallback_kernel_nids{
+    "4J2sUJmuHZQ", counter_nid, counter_frequency_nid, "g0VTBxfJyu0",
+    "geDaqgH9lTg", "PrdHuuDekhY", "eoht7mQOCmo", "+BzXYkqYeLE"
 };
 
 // AnyPS5 7251c7a8 core/libs/prx/libkernel/Time/Time.cpp:366-379,
@@ -20,13 +22,20 @@ class FallbackKernel {
     const Sample sample;
     const Counter::Time origin;
 
+    // AnyPS5 7251c7a8 libkernel/Pthread/src/Tsd.cpp:91-135.
+    // The scoped session owns exactly one guest thread. Clear its value
+    // on key reuse. Keep destructor addresses opaque until a guest exit
+    // path exists. A diagnostic stop never invokes a guest destructor.
+    struct Key { bool used{}; uint64_t destructor{}, value{}; };
+    std::array<Key, 512> keys{};
+
 public:
     // Construct once per session. An injected time source must be monotonic.
     explicit FallbackKernel(Sample now = nullptr)
         : sample(now ? now : +[]() -> Counter::Time { return Counter::Clock::now(); }),
           origin(sample()) {}
 
-    uint64_t dispatch(std::string_view nid, cpu::GuestMemory&, const cpu::Registers&) const {
+    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         if (nid == counter_frequency_nid) return Counter::frequency();
         if (nid == counter_nid) return Counter(origin).read(sample());
         if (nid == "4J2sUJmuHZQ") {
@@ -37,6 +46,27 @@ public:
             return ns / 1000;
         }
         if (nid == "g0VTBxfJyu0") return 0;
+        constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x80020023;
+        if (nid == fallback_kernel_nids[4]) {
+            for (uint32_t i = 0; i < keys.size(); ++i) {
+                if (keys[i].used) continue;
+                const auto encoded = std::bit_cast<std::array<uint8_t, 4>>(uint32_t(i + 1));
+                if (!r.rdi || r.rdi > UINT64_MAX - 3 ||
+                    memory.write(r.rdi, encoded) != cpu::CopyResult::ok) return fault;
+                keys[i] = {true, r.rsi, 0};
+                return 0;
+            }
+            return exhausted;
+        }
+        const auto index = uint32_t(r.rdi) - 1u;
+        const bool live = index < keys.size() && keys[index].used;
+        if (nid == fallback_kernel_nids[6]) return live ? keys[index].value : 0;
+        if (nid == fallback_kernel_nids[5] || nid == fallback_kernel_nids[7]) {
+            if (!live) return invalid;
+            if (nid == fallback_kernel_nids[5]) keys[index] = {};
+            else keys[index].value = r.rsi;
+            return 0;
+        }
         throw std::runtime_error("unsupported_fallback_kernel");
     }
 };
