@@ -14,9 +14,10 @@
 #include <utility>
 
 namespace ps5::services {
-// libkernel.txt, claimore22/ps5rs 6122a08e. Open, Read, Pread, Lseek, Close.
-inline constexpr std::array<std::string_view, 5> fallback_file_nids{
-    "1G3lF1Gg1k8", "Cg4srZ6TKbU", "+r3rMFwItV4", "oib76F-12fk", "UK2Tl2DWUns"
+// libkernel.txt, claimore22/ps5rs 6122a08e. Open, Read, Pread, Lseek, Close, Getdents, Getdirentries.
+inline constexpr std::array<std::string_view, 7> fallback_file_nids{
+    "1G3lF1Gg1k8", "Cg4srZ6TKbU", "+r3rMFwItV4", "oib76F-12fk", "UK2Tl2DWUns",
+    "j2AIqSqJP0w", "taRWhTJFTgE"
 };
 
 // libc.txt, same revision. AnyPS5 libc/src/FileAndHeap.cpp:709,1247,1356-1399.
@@ -27,12 +28,14 @@ inline constexpr std::array<std::string_view, 11> fallback_stdio_nids{
 };
 
 // AnyPS5 7251c7a8 core/libs/prx/libkernel/{KernelErrors.hpp,File/include/FileFlags.hpp,
-// File/src/Open.cpp,File/src/Stdio.cpp}. Only regular files under the borrowed
+// File/src/Open.cpp,File/src/Stdio.cpp}. Read-only files and directories under the borrowed
 // session tree are supported. Descriptors never refer to host handles.
 class FallbackFiles {
     struct File {
         std::string path;
         uint64_t size, position{};
+        bool directory{};
+        std::vector<content::Entry> children{};
     };
     struct Stream {
         File file;
@@ -47,7 +50,7 @@ class FallbackFiles {
     static constexpr uint32_t error(unsigned number) { return 0x80020000u | number; }
     static constexpr uint64_t io_error(unsigned number) { return 0xffffffff00000000ull | error(number); }
 
-    uint32_t open_file(cpu::GuestMemory& memory, uint64_t address, uint32_t flags) {
+    uint32_t open_file(cpu::GuestMemory& memory, uint64_t address, uint32_t flags, bool allow_directory = true) {
         if ((flags & 3) == 3) return error(22);
         if (flags & (3 | 8 | 0x200 | 0x400)) return error(30); // write, append, create, truncate
         if (flags) return error(22);
@@ -63,9 +66,11 @@ class FallbackFiles {
             if (!byte) break;
             path.push_back(static_cast<char>(byte));
         }
-        if (path == "/app0" || path == "/app0/") return error(21);
+        if (path == "/app0") path += "/";
         if (!path.starts_with("/app0/")) return error(13);
         path.erase(0, 6);
+        const bool trailing = path.ends_with('/');
+        if (trailing && path.size() > 1) path.pop_back();
         try { content::detail::validate(path); }
         catch (const std::runtime_error&) { return error(22); }
 
@@ -73,16 +78,79 @@ class FallbackFiles {
         try {
             const auto entry = tree.stat(path);
             if (!entry) return error(2);
-            if (entry->directory) return error(21);
+            if (entry->directory) {
+                if (!allow_directory) return error(21);
+                auto children = tree.list(path);
+                if (children.size() > 65534) return error(12);
+                for (const auto& child : children) {
+                    if (child.name.size() > 255) return error(63);
+                    if (child.name.empty() || child.name.find('/') != std::string::npos) return error(22);
+                    content::detail::validate(child.name);
+                }
+                files.emplace(next_fd, File{std::move(path), 0, 0, true, std::move(children)});
+                return next_fd++;
+            }
+            if (trailing) return error(20);
             if (entry->size > INT64_MAX) return error(84);
             files.emplace(next_fd, File{std::move(path), entry->size});
             return next_fd++;
         } catch (const std::runtime_error&) { return error(5); }
     }
 
+    // AnyPS5 7251c7a8 File/src/DirectoryDescriptor.cpp. Guest cursors
+    // count entries. Record headers use the same session inode IDs as stat.
+    uint32_t entries(File& file, cpu::GuestMemory& memory, uint64_t dest,
+                     uint32_t limit, uint64_t base) {
+        if (!file.directory) return error(22);
+        if (!dest) return error(14);
+        if (!limit || limit > INT32_MAX) return error(22);
+        limit = std::min(limit, 1u << 20);
+        auto cursor = file.position;
+        std::vector<uint8_t> out;
+        while (cursor < file.children.size() + 2) {
+            auto path = file.path;
+            std::string_view name = ".";
+            bool directory = true;
+            if (cursor == 1) {
+                name = "..";
+                const auto slash = path.rfind('/');
+                path.resize(slash == path.npos ? 0 : slash);
+            } else if (cursor >= 2) {
+                const auto& child = file.children[cursor - 2];
+                name = child.name;
+                directory = child.directory;
+                if (!path.empty()) path += '/';
+                path += name;
+            }
+            const uint16_t length = (8 + name.size() + 4) & ~size_t{3};
+            if (out.size() + length > limit) {
+                if (out.empty()) return error(22);
+                break;
+            }
+            const auto inode = metadata.number(path);
+            if (!inode) return error(12);
+            const auto at = out.size();
+            out.resize(at + length);
+            std::memcpy(out.data() + at, &inode, 4);
+            std::memcpy(out.data() + at + 4, &length, 2);
+            out[at + 6] = directory ? 4 : 8;
+            out[at + 7] = uint8_t(name.size());
+            std::memcpy(out.data() + at + 8, name.data(), name.size());
+            ++cursor;
+        }
+        if (!out.empty() && (dest > UINT64_MAX - (out.size() - 1) ||
+            memory.write(dest, out) != cpu::CopyResult::ok)) return error(14);
+        if (base && (base > UINT64_MAX - 7 ||
+            memory.write(base, std::bit_cast<std::array<uint8_t, 8>>(file.position)) != cpu::CopyResult::ok))
+            return error(14);
+        file.position = cursor;
+        return uint32_t(out.size());
+    }
+
     static uint64_t seek(File& file, uint64_t offset, uint32_t whence) {
         if (whence > 2) return io_error(22);
-        const uint64_t base = whence == 0 ? 0 : whence == 1 ? file.position : file.size;
+        const uint64_t base = whence == 0 ? 0 : whence == 1 ? file.position :
+            file.directory ? file.children.size() + 2 : file.size;
         if (offset > INT64_MAX) {
             // Unsigned magnitude also handles INT64_MIN.
             if (0 - offset > base) return io_error(22);
@@ -103,7 +171,7 @@ class FallbackFiles {
                 mode.push_back(char(c));
             }
             if (mode != "r" && mode != "rb") return 0;
-            const auto fd = open_file(memory, r.rdi, 0);
+            const auto fd = open_file(memory, r.rdi, 0, false);
             if (fd > INT32_MAX) return 0;
             const auto token = 0x400000000000ull + 16ull * fd;
             streams.emplace(token, Stream{std::move(files.at(fd))});
@@ -176,10 +244,15 @@ public:
         if (std::ranges::count(scoped_position_nids, nid))
             return ScopedFileMeta::position(nid, memory, r, streams);
         if (std::ranges::count(fallback_stdio_nids, nid)) return stdio(nid, memory, r);
-        const auto& [open_id, read_id, pread_id, seek_id, close_id] = fallback_file_nids;
+        const auto& [open_id, read_id, pread_id, seek_id, close_id, dents_id, entries_id] = fallback_file_nids;
         if (nid == open_id) return open_file(memory, r.rdi, uint32_t(r.rsi));
         const auto fd = uint32_t(r.rdi);
         if (nid == close_id) return files.erase(fd) ? 0 : error(9);
+        if (nid == dents_id || nid == entries_id) {
+            const auto it = files.find(fd);
+            if (it == files.end()) return error(9);
+            return entries(it->second, memory, r.rsi, uint32_t(r.rdx), nid == entries_id ? r.rcx : 0);
+        }
         if (nid != read_id && nid != pread_id && nid != seek_id)
             throw std::runtime_error("unsupported_fallback_file");
         const auto it = files.find(fd);
@@ -187,6 +260,7 @@ public:
         auto& file = it->second;
         if (nid == seek_id) return seek(file, r.rsi, uint32_t(r.rdx));
 
+        if (file.directory) return io_error(21);
         const auto at = nid == pread_id ? r.rcx : file.position;
         if (at > INT64_MAX || r.rdx > INT64_MAX) return io_error(22);
         if (!r.rdx) return 0;

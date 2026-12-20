@@ -11,12 +11,15 @@ constexpr uint64_t length = (1ull << 32) + 17;
 struct Tree final : content::Tree {
     mutable unsigned stats{};
     bool fail{}, truncated{};
-    std::vector<content::Entry> list(std::string_view) const override {
+    std::vector<content::Entry> list(std::string_view path) const override {
+        if (path.empty()) return {{"dir", 0, true}, {"huge", UINT64_MAX}};
+        if (path == "dir") return {{"data", length}};
         throw std::logic_error("unexpected directory access");
     }
     std::optional<content::Entry> stat(std::string_view path) const override {
         ++stats;
         if (fail) throw std::runtime_error("stat");
+        if (path.empty()) return content::Entry{"", 0, true};
         if (path == "dir") return content::Entry{"dir", 0, true};
         if (path == "dir/data") return content::Entry{"data", length};
         if (path == "huge") return content::Entry{"huge", UINT64_MAX};
@@ -57,7 +60,7 @@ int main() {
     Tree tree;
     Memory memory;
     services::FallbackFiles files(tree), other(tree);
-    const auto& [op, rd, pr, sk, cl] = services::fallback_file_nids;
+    const auto& [op, rd, pr, sk, cl, dents, entries] = services::fallback_file_nids;
     auto call = [&](std::string_view nid, uint64_t a, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
         return files.dispatch(nid, memory, {.rdi = a, .rsi = b, .rdx = c, .rcx = d});
     };
@@ -74,20 +77,76 @@ int main() {
     check(call(op, base) == err + 63);
     for (auto path : {"dir/data", "/app01/data", "/other/file"})
         check(open_path(path) == err + 13);
-    for (auto path : {"/app0/../a", "/app0/./a", "/app0/a/", "/app0//a", "/app0/a\\b"})
+    for (auto path : {"/app0/../a", "/app0/./a", "/app0//a", "/app0/a\\b"})
         check(open_path(path) == err + 22);
     for (auto flags : {1, 2, 8, 0x200, 0x400})
         check(open_path("/app0/dir/data", flags) == err + 30);
     check(open_path("/app0/dir/data", 0x10000) == err + 22);
     check(tree.stats == 0);
+    check(open_path("/app0/a/") == err + 2);
+    check(open_path("/app0/dir/data/") == err + 20);
+    check(!call(cl, open_path("/app0/dir/")));
     check(open_path("/app0/missing") == err + 2);
-    check(open_path("/app0/dir") == err + 21);
+    const auto root = open_path("/app0");
+    const auto dir = open_path("/app0/dir");
+    check(root >= 3 && root <= INT32_MAX && dir >= 3 && dir <= INT32_MAX && root != dir);
+    memory.data[128] = 'r';
+    memory.data[129] = 0;
+    check(!call(services::fallback_stdio_nids[0], base, base + 128));
+    check(call(rd, dir, out, 1) == io + 21);
+    check(call(pr, dir, out, 1, 0) == io + 21);
+
+    constexpr auto cookie = base + 256;
+    auto field = [&](uint64_t address, size_t bytes) {
+        uint64_t value = 0;
+        for (size_t i = 0; i < bytes; ++i)
+            value |= uint64_t(memory.data[address - base + i]) << (8 * i);
+        return value;
+    };
+    auto record = [&](size_t offset, std::string_view name, unsigned type, size_t size) {
+        const auto at = out + offset;
+        check(field(at, 4) != 0 && field(at + 4, 2) == size);
+        check(field(at + 6, 1) == type && field(at + 7, 1) == name.size());
+        check(std::equal(name.begin(), name.end(), memory.data.begin() + (at - base + 8)));
+        for (size_t i = 8 + name.size(); i < size; ++i) check(field(at + i, 1) == 0);
+    };
+    for (auto handle : {root, dir}) {
+        check(call(services::scoped_fd_meta_nids[0], handle, out) == 0);
+        check(field(out + 8, 2) == 0040555 && field(out + 10, 2) == 2);
+        check(field(out + 88, 4) == 65536);
+    }
+    check(call(dents, root, 0, 12) == err + 14);
+    check(call(dents, root, out, 0) == err + 22);
+    check(call(entries, root, out, UINT32_MAX, cookie) == err + 22);
+    check(call(entries, root, out, 11, cookie) == err + 22);
+    memory.writable = false;
+    check(call(dents, root, out, 12) == err + 14);
+    memory.writable = true;
+    // getdents ignores RCX. A failed getdirentries cookie copy must permit retry.
+    check(call(dents, root, out, 23, base - 1) == 12);
+    record(0, ".", 4, 12);
+    check(call(entries, root, out, 12, base - 1) == err + 14);
+    check(call(entries, root, out, 24, cookie) == 24 && field(cookie, 8) == 1);
+    record(0, "..", 4, 12);
+    record(12, "dir", 4, 12);
+    check(call(entries, root, out, 15, cookie) == err + 22);
+    check(call(entries, root, out, 16, cookie) == 16 && field(cookie, 8) == 3);
+    record(0, "huge", 8, 16);
+    check(call(entries, root, out, 64, cookie) == 0 && field(cookie, 8) == 4);
+    check(call(entries, dir, out, 64, cookie) == 40 && field(cookie, 8) == 0);
+    record(0, ".", 4, 12);
+    record(12, "..", 4, 12);
+    record(24, "data", 8, 16);
+    check(call(dents, dir, out, 64) == 0);
+    check(call(cl, root) == 0 && call(cl, dir) == 0);
+    check(call(dents, root, out, 64) == err + 9);
     check(open_path("/app0/huge") == err + 84);
     tree.fail = true;
     check(open_path("/app0/dir/data") == err + 5);
     tree.fail = false;
     const auto fd = open_path("/app0/dir/data");
     check(fd >= 3 && fd <= INT32_MAX);
+    check(call(entries, fd, out, 64, cookie) == err + 22);
     check(other.dispatch(cl, memory, {.rdi = fd}) == err + 9);
     check(call(rd, fd, 0, 0) == 0);
     check(call(rd, fd, out, 3) == 3 && memory.data[4098] == 2);

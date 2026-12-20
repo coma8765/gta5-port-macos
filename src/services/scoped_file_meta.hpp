@@ -24,6 +24,12 @@ class ScopedFileMeta {
     static constexpr uint32_t error(unsigned n) { return 0x80020000u | n; }
 
 public:
+    uint32_t number(std::string_view path) {
+        if (const auto it = inodes.find(path); it != inodes.end()) return it->second;
+        if (inodes.size() >= 65536) return 0;
+        return inodes.emplace(std::string(path), uint32_t(inodes.size() + 1)).first->second;
+    }
+
     uint32_t copy_out(cpu::GuestMemory& memory, uint64_t output, std::string_view name,
                       uint64_t size, bool directory) {
         if (size > INT64_MAX) return error(84);
@@ -65,7 +71,7 @@ public:
         if (it == files.end()) return error(9);
         if (nid == truncate) return error(22);
         if (nid == sync) return 0;
-        return copy_out(memory, r.rsi, it->second.path, it->second.size, false);
+        return copy_out(memory, r.rsi, it->second.path, it->second.size, it->second.directory);
     }
 
     // AnyPS5 7251c7a8 prx/libc/src/FileAndHeap.cpp:1401-1433.
