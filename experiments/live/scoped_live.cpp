@@ -102,7 +102,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedOptional optional;
     services::ScopedTrophy trophy;
     ScopedUds uds;
-    services::Agc agc;
+    services::ScopedAgc agc;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
     services::ScopedPosix posix;
@@ -308,8 +308,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libSceAgc.prx" &&
                      ((pc == user_trap + 68 && nid == services::agc_defaults_nid) ||
                       (pc == user_trap + 70 && nid == services::agc_internal_nid))) {
-                check(agc.initialized(), "invalid_agc_setup");
-                value = services::Defaults::get(engine, regs.rdi, pc == user_trap + 70);
+                value = agc.get(engine, regs.rdi, pc == user_trap + 70);
             } else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
                 value = agc.trinity(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
