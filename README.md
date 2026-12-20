@@ -164,14 +164,16 @@ baseline. It reports zero dispatches even when all imports are available.
 The separate Release experiment requires a complete build with tests, Unicorn
 and the exact image in the plan. Keep its reports local.
 
-For live rendering, `--execute-launch` defaults to real-time Metal with Unicorn.
+For live rendering, `--execute-launch` defaults to real-time Metal with Unicorn and native ARM64 loop batching.
 Prepare the [shader library](docs/plan/animal-well-mvp/EXECUTION.md#default-metal-launch-and-legacy-verification)
 in `optimized/` beside the build directory or pass `--shader-library DIR`.
 For the original verification flow use `--legacy-gpu-support`.
-For either GPU mode, optionally put one CPU flag immediately after `--execute-launch`.
-Use [`--experimental-arm64-batching`](docs/native-arm64-batching.md) to batch two
-byte loops in process, or [`--experimental-rosetta`](docs/rosetta-cpu.md) to use the
-isolated Rosetta helper. Both keep Unicorn for the rest of the guest code.
+For either GPU mode, put at most one CPU flag immediately after `--execute-launch`.
+The default [ARM64 batching](docs/native-arm64-batching.md) runs two checked
+byte loops in process. Use `--unset-experimental-arm64-batching` for the original
+Unicorn control, `--experimental-native-blocks` to add the experimental register
+and string batches, or [`--experimental-rosetta`](docs/rosetta-cpu.md) to switch
+to the isolated Rosetta helper. All modes use Unicorn for other guest code.
 
 ```sh
 build/ps5_live "$SOURCE" --prepare-launch

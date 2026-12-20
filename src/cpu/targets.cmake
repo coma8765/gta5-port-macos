@@ -16,6 +16,24 @@ add_library(ps5_cpu STATIC src/cpu/unicorn.cpp src/cpu/rosetta.cpp)
 target_include_directories(ps5_cpu PUBLIC include PRIVATE "${CPU_INCLUDE}")
 target_link_libraries(ps5_cpu PRIVATE "${CPU_LIBRARY}")
 
+option(PS5_CPU_PROFILE_GENERATE "Instrument the CPU adapter for Clang PGO" OFF)
+set(PS5_CPU_PROFILE_USE "" CACHE FILEPATH "Merged Clang profile for the CPU adapter")
+if(PS5_CPU_PROFILE_GENERATE AND PS5_CPU_PROFILE_USE)
+    message(FATAL_ERROR "Choose either CPU profile generation or use")
+endif()
+if(PS5_CPU_PROFILE_GENERATE)
+    target_compile_options(ps5_cpu PRIVATE -fprofile-instr-generate)
+    target_link_options(ps5_cpu INTERFACE -fprofile-instr-generate)
+elseif(PS5_CPU_PROFILE_USE)
+    if(NOT EXISTS "${PS5_CPU_PROFILE_USE}")
+        message(FATAL_ERROR "Missing CPU profile")
+    endif()
+    target_compile_options(ps5_cpu PRIVATE "-fprofile-instr-use=${PS5_CPU_PROFILE_USE}"
+        -Werror=profile-instr-out-of-date)
+    set_property(SOURCE src/cpu/unicorn.cpp src/cpu/rosetta.cpp APPEND PROPERTY
+        OBJECT_DEPENDS "${PS5_CPU_PROFILE_USE}")
+endif()
+
 function(ps5_sign_cpu target)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND codesign --force --sign - --options runtime --entitlements
@@ -24,6 +42,11 @@ function(ps5_sign_cpu target)
 endfunction()
 
 if(BUILD_TESTING)
+    add_executable(native_blocks_test tests/cpu/native_blocks.cpp)
+    target_link_libraries(native_blocks_test PRIVATE ps5_cpu)
+    ps5_sign_cpu(native_blocks_test)
+    add_test(NAME cpu.native_blocks COMMAND native_blocks_test)
+    set_tests_properties(cpu.native_blocks PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     add_executable(shifts_test tests/cpu/shifts.cpp)
     target_link_libraries(shifts_test PRIVATE ps5_cpu)
     ps5_sign_cpu(shifts_test)

@@ -55,6 +55,7 @@ struct Limits {
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
     bool experimental_rosetta{};
     bool experimental_arm64_batches{};
+    bool experimental_native_blocks{};
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
     bool optimize_guest_cpu{}; // Enable guarded loop batching after the first live submission.
     bool fast_live_service_ret{}; // Opt in only with the experimental realtime launch.

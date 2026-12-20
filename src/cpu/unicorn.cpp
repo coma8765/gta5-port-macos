@@ -3,6 +3,7 @@
 #include "aes_rounds.hpp"
 #include "forward_copy.hpp"
 #include "complement_copy.hpp"
+#include "native_blocks.hpp"
 #include "paeth.hpp"
 #include "vector.hpp"
 #include <unicorn/unicorn.h>
@@ -54,7 +55,9 @@ class CheckedMemory final : public GuestMemory {
     // so invalidating every slot never touches the 64 KiB of text.
     static constexpr size_t page_size = 4096, slots = 16;
     std::array<uint64_t, slots> text_bases;
-    std::array<std::array<uint8_t, page_size>, slots> text_pages;
+    using Pages = std::array<std::array<uint8_t, page_size>, slots>;
+    Pages text_pages;
+    std::unique_ptr<Pages> plain;
 
     CopyResult validate(uint64_t address, size_t size, unsigned permission) const {
         if (size > UINT64_MAX - address) return CopyResult::overflow;
@@ -103,6 +106,16 @@ public:
             ? text_pages[slot].data() + pc % page_size : nullptr;
     }
 
+    void enable_decision_cache() {
+        if (!plain) plain = std::make_unique<Pages>();
+    }
+
+    // Only valid alongside a successful cached_text lookup. Refilling a
+    // text slot clears its decisions, including after a host code rewrite.
+    uint8_t& decision(uint64_t pc) {
+        return (*plain)[(pc / page_size) % slots][pc % page_size];
+    }
+
     // Only whole executable pages without guest write permission qualify.
     const uint8_t* immutable_text(uc_engine* uc, uint64_t pc) {
         const auto base = pc & ~uint64_t{page_size - 1};
@@ -117,6 +130,7 @@ public:
             // Invalidate the victim first in case the backend reads only a prefix.
             tag = UINT64_MAX;
             if (uc_mem_read(uc, base, bytes.data(), bytes.size()) != UC_ERR_OK) return nullptr;
+            if (plain) (*plain)[slot].fill(0);
             tag = base;
         }
         return bytes.data() + (pc - base);
@@ -253,6 +267,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     bool resident_dispatch{};
     std::unique_ptr<rosetta::Worker> worker;
     bool batch_complement_copy{};
+    std::unique_ptr<native_blocks::Cache> blocks;
     Clock::time_point deadline;
     std::optional<uint64_t> fault_address;
     Reason reason{};
@@ -362,6 +377,13 @@ class Unicorn final : public Engine, private CheckedInstructionState {
 
     // Keep this paired with correction(). Use only decoded bytes inside
     // this instruction, conservatively declining any possible pattern.
+    static bool block_guard_eligible(const uint8_t* op, size_t size) {
+        if (size == 2 && ((op[0] == 0x75 && op[1] >= 222 && op[1] <= 249) ||
+                          (op[0] == 0xf3 && (op[1] == 0xa4 || op[1] == 0xaa))))
+            return false;
+        return native_guard_eligible(op, size);
+    }
+
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
         if (size < 3 || size > 9 || size == 7) return true;
         // Only decoded C5 forms that correct_vex always delegates. VMOVUPS
@@ -378,11 +400,12 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         }
         if ((op[0] & 0xfe) == 0xc4) return !vex_may_need_hook(op, size);
         if (size == 3)
-            return !((op[0] == 0x8b && op[1] == 0x45) ||
-                     (op[0] == 0x8a && op[1] == 0x4d));
+            return !((op[0] == 0x8b && op[1] == 0x45 && int8_t(op[2]) >= -88 && int8_t(op[2]) <= -64) ||
+                     (op[0] == 0x8a && op[1] == 0x4d && int8_t(op[2]) <= -33));
         if (size == 4)
             return !((op[0] == 0x83 && op[1] == 0x7d && op[3] == 10) ||
-                     (op[0] == 0x48 && op[1] == 0x8b && op[2] == 0x45));
+                     (op[0] == 0x48 && op[1] == 0x8b && op[2] == 0x45 &&
+                      int8_t(op[3]) >= -124 && int8_t(op[3]) <= -24));
         if (size == 5)
             return !complement_copy::bytes(op, {0x48,0x63,0x44,0x24});
         return true;
@@ -405,7 +428,8 @@ class Unicorn final : public Engine, private CheckedInstructionState {
                 return Correction::rounds;
 #endif
             if (op[0] == 0x48 && offset <= 4096 - forward_copy::width &&
-                op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width)
+                op[1] == 0x8b && op[2] == 0x45 && op[4] == 0x48 && op[5] == 0x89 &&
+                op[6] == 0xc1 && self.checkpoint - pc >= forward_copy::width)
                 return Correction::copy;
         } else if (size == 5 && self.batch_complement_copy &&
                    offset <= 4096 - complement_copy::update_width &&
@@ -489,8 +513,34 @@ class Unicorn final : public Engine, private CheckedInstructionState {
 
     static void execute_instruction(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
         self.started = true;
+        if (size == 2 && self.blocks && pc % 4096 <= 4094) {
+            const auto* code = self.checked.immutable_text(uc,pc);
+            if (!code) return;
+            if (code[0] == 0x75) {
+                if (!self.blocks->loop(uc,code,pc,self.remaining,self.checkpoint,self.service_stop))
+                    self.halt(Reason::fault, "native_block_commit_failed");
+            } else if (code[0] == 0xf3 && (code[1] == 0xa4 || code[1] == 0xaa)) {
+                if (!self.blocks->string_op(uc,self.checked,code[1] == 0xa4,self.remaining))
+                    self.halt(Reason::fault, "native_string_commit_failed");
+            }
+            return;
+        }
         if (size < 3 || size > 9 || size == 7) return;
         const auto* op = self.checked.cached_text(pc);
+        // Cache only a static rejection. Stops, cancellation and accounting
+        // have already run and a failed dynamic fast path is never cached.
+        if (self.blocks && op && !self.service_stop && !self.checkpoint) {
+            auto& decision = self.checked.decision(pc);
+            const auto key = uint8_t(size | (self.batch_complement_copy ? 16 : 0));
+            if (decision == key) {
+                ++self.blocks->plain_hits;
+                return;
+            }
+            const auto kind = correction(self, pc, size, op);
+            if (kind == Correction::none) decision = key;
+            else apply_correction(uc, self, pc, size, op, kind);
+            return;
+        }
         const auto kind = correction(self, pc, size, op);
         // Keep the common instruction callback a leaf. An unclassified page
         // or an instruction needing correction takes the outlined path.
@@ -914,10 +964,30 @@ public:
 
     void enable_loop_batching() { batch_complement_copy = true; }
 
+    void enable_native_blocks() {
+        if (blocks) return;
+        checked.enable_decision_cache();
+        blocks = std::make_unique<native_blocks::Cache>();
+#ifdef PS5_NATIVE_CHECKED_GUARD
+        if (eligible) {
+            check(uc_ctl_flush_tb(engine.get()));
+            eligible = block_guard_eligible;
+        }
+#endif
+    }
+    NativeBlockStats block_stats() const {
+        return blocks ? NativeBlockStats{blocks->iterations, blocks->bytes, blocks->plain_hits} : NativeBlockStats{};
+    }
+    ~Unicorn() override {
+        if (blocks)
+            std::fprintf(stderr, "native_block_iterations=%llu native_string_bytes=%llu plain_instruction_hits=%llu\n",
+                         blocks->iterations, blocks->bytes, blocks->plain_hits);
+    }
+
     void enable_native_instruction_guard() {
 #ifdef PS5_NATIVE_CHECKED_GUARD
         if (eligible) return;
-        eligible = native_guard_eligible;
+        eligible = blocks ? block_guard_eligible : native_guard_eligible;
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         // Stops are checked in the adapter. An empty Unicorn exit set avoids
         // invalidating and resolving a dummy exit address after every run.
@@ -944,6 +1014,14 @@ public:
 
 void enable_rosetta(Engine& engine) {
     dynamic_cast<Unicorn&>(engine).enable_batches(rosetta::Backend::rosetta);
+}
+
+NativeBlockStats native_block_stats(const Engine& engine) {
+    return dynamic_cast<const Unicorn&>(engine).block_stats();
+}
+
+void enable_native_blocks(Engine& engine) {
+    dynamic_cast<Unicorn&>(engine).enable_native_blocks();
 }
 
 void enable_arm64_batches(Engine& engine) {

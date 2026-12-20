@@ -230,14 +230,24 @@ static void post_join_timing() {
 void cpu_gpu_selection() {
     char bin[] = "ps5_live", image[] = "image", mode[] = "--execute-launch";
     char rosetta[] = "--experimental-rosetta", native[] = "--experimental-arm64-batching";
+    char off[] = "--unset-experimental-arm64-batching", blocks[] = "--experimental-native-blocks";
+    char prepare[] = "--prepare-launch";
+    for (char* action : {mode, prepare}) {
+        char* plain[]{bin, image, action, nullptr};
+        int argc = 3;
+        const auto launch = live_profile::select_launch(argc, plain, "/local/build");
+        if (launch.arm64_batches != (action == mode) || launch.rosetta || launch.native_blocks || argc != 3)
+            throw std::logic_error("incorrect CPU default");
+    }
     char legacy[] = "--legacy-gpu-support";
     char agc[] = "--dynamic-agc", library[] = "--shader-library", dir[] = "cache";
     auto check = [&](int count, char* first, char* second, bool realtime, bool old) {
-        for (char* cpu : {rosetta, native}) {
+        for (char* cpu : {rosetta, native, off, blocks}) {
             char* args[]{bin, image, mode, cpu, first, second, nullptr};
             auto argc = count;
             const auto launch = live_profile::select_launch(argc, args, "/local/build");
-            if (launch.rosetta != (cpu == rosetta) || launch.arm64_batches != (cpu == native) ||
+            if (launch.rosetta != (cpu == rosetta) || launch.arm64_batches != (cpu == native || cpu == blocks) ||
+                launch.native_blocks != (cpu == blocks) ||
                 launch.realtime != realtime || launch.legacy != old ||
                 argc != count - 1 || args[argc] || args[3] != first ||
                 (first == library && (launch.first_option != 5 || launch.library != dir)))

@@ -1,6 +1,9 @@
 # Native ARM64 batching and caching
 
-Place the CPU option immediately after `--execute-launch`. Unicorn remains the default.
+The live launcher enables native ARM64 loop batching by default. The existing
+`--experimental-arm64-batching` selector still explicitly enables it. Set at most
+one CPU selector immediately after `--execute-launch`. Preparation modes do not
+enable batching. The low-level engine API still requires explicit activation.
 
 ```sh
 BUILD/ps5_live "$IMAGE" --execute-launch --experimental-arm64-batching \
@@ -8,7 +11,7 @@ BUILD/ps5_live "$IMAGE" --execute-launch --experimental-arm64-batching \
   --realtime-frames 963 --realtime-samples "$NEW_DIRECTORY"
 ```
 
-Omit `--experimental-arm64-batching` for the control. The ARM64 option is mutually exclusive with `--experimental-rosetta`. Both use the same preflight, 4 KiB windows, engine-local 32-entry cache, operand equality checks, guest scheduling boundaries and commit rules. The ARM64 path computes the results from checked snapshots in the parent process. It creates no helper, socket or guest executable mapping. The Release object contains vectorized 16-byte complement and comparison instructions. Unicorn executes all other guest code. Metal stays on the host.
+Use `--unset-experimental-arm64-batching` for the original Unicorn control. The ARM64 option is mutually exclusive with `--experimental-rosetta`. Both use the same preflight, 4 KiB windows, engine-local 32-entry cache, operand equality checks, guest scheduling boundaries and commit rules. The ARM64 path computes the results from checked snapshots in the parent process. It creates no helper, socket or guest executable mapping. The Release object contains vectorized 16-byte complement and comparison instructions. Unicorn executes all other guest code. Metal stays on the host.
 
 ## Offscreen measurements
 
@@ -37,3 +40,46 @@ Run `ctest --test-dir BUILD -R 'cpu\.(arm64_batches|complement_copy|rosetta)$'` 
 |Copy|Changing|2241.51|61.97|94.88|33.22|
 |Conditional update|Stable|3027.11|395.44|31.31|23.65|
 |Conditional update|Changing|3136.48|326.01|132.28|31.08|
+
+## Experimental platform paths
+
+Select `--experimental-native-blocks` to keep the default batching and additionally
+try these operations on immutable guest code.
+
+* The engine profiles short backward JNZ edges. After eight visits it decodes
+  a register-only body of up to twelve 32-bit operations ending in SUB by one.
+  Supported operations are MOV, ADD, SUB, XOR, OR and AND on EAX through EBX.
+  The counter must be positive and the body may read it but cannot write it.
+  A 128-entry local cache checks the PC, length and exact bytes before reuse.
+  Every batch stays inside the instruction budget and deadline polling interval.
+  Interior checkpoints and service stops prevent batching.
+* REP MOVSB and REP STOSB can operate on checked forward data ranges. Unsafe
+  overlap, direction flag, protected memory and partial mappings take the ordinary
+  path. Unicorn executes the last byte and the zero-count termination.
+* The native instruction guard routes candidate instructions to the adapter.
+  Unsupported blocks stay on Unicorn. A static C++ executor consumes the decoded
+  operations. No writable executable memory is created by this adapter.
+
+The launcher prints `native_block_iterations` and `native_string_bytes` at teardown.
+A zero count means the corresponding path did no work for that workload.
+
+## Profile-guided compilation
+
+Use Apple Clang and a configured Release build. Keep the training directory
+private and fresh. The following trains on generated inputs. To include a
+representative workload, also run the instrumented launcher with the same
+`LLVM_PROFILE_FILE` environment variable before merging the profiles.
+
+```sh
+profiles=$(mktemp -d)
+cmake -S . -B BUILD -DPS5_CPU_PROFILE_GENERATE=ON -DPS5_CPU_PROFILE_USE=""
+cmake --build BUILD --target native_blocks_test ps5_live
+LLVM_PROFILE_FILE="$profiles/%m-%p.profraw" BUILD/native_blocks_test --benchmark
+xcrun llvm-profdata merge -o "$profiles/cpu.profdata" "$profiles"/*.profraw
+cmake -S . -B BUILD -DPS5_CPU_PROFILE_GENERATE=OFF -DPS5_CPU_PROFILE_USE="$profiles/cpu.profdata"
+cmake --build BUILD --target native_blocks_test ps5_live
+BUILD/native_blocks_test --benchmark
+```
+
+PGO specializes the host CPU adapter at build time. It does not compile guest
+binaries ahead of time. Clear both options to return to a standard build.
