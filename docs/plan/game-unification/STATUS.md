@@ -30,15 +30,30 @@ A successful inspection can report a blocked launch. Null decision counts mean p
 | U5 | Interactive input is neutral on cancellation. Only explicit `--realtime-gameplay` uses the Animal Well menu hashes and scripted Cross input. | Prove visible interactive restarts on the shared UI. |
 | U6–U7 | The previous compatibility path and its golden hashes remain available. | Remove the remaining title assumptions and run the full cold, warm and A → B → A checks. |
 
-## Second-title blocker
+## Second-title startup providers
 
-The Pathless entry has 708,204 ordinary RELA records plus 1,636 PLT records. Planning now stores 701,575 relative writes separately and retains 8,265 individual decisions. The executable planner still rejects those decisions at native import qualification (`invalid_native_tags`). It currently expects one module and one library per dependency and only supports uppercase single-letter IDs.
+Run the provider check separately from the baseline comparison.
 
-The static headless-audio profile finds 112 exact matches and 1,552 missing identifiers among 1,664 referenced undefined symbols across 51 dependencies and 54 libraries. These are unique symbol indices, so repeated uses count once. Animal Well provides a control with 138 exact and 270 missing across 408 referenced symbols. Its launch report still records 141 bound slots, 270 deferred calls and 2,812 relative writes.
+```sh
+build/ps5_inventory_probe --startup "$SOURCE"
+```
 
-The `eager` count includes any symbol used outside lazy PLT jump slots. A symbol used in both tables counts once as eager. The Pathless has 32 eager symbols, of which 30 lack an exact provider (`eager_unmatched`). All four eager Animal Well symbols match. The remaining missing symbols are PLT-only candidates and still require qualification before deferral.
+This static check selects the existing exact catalog for its original dependency set. The scoped catalog resolves each referenced module/library pair independently. A matching executable, metadata and a supported `sce_module/libc.prx` ELF are required for the extended libc data profile. All inputs stay local. A successful check can still report unresolved imports, deferred calls or unverified initialization.
 
-Next, identify the providers for the eager imports. Extend executable qualification only for unambiguous dependency and library pairs with exact providers. Keep conflicting guest modules, version mismatches and unavailable startup providers as blockers.
+| Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,522 | 33 |
+
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 114 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+
+### Adaptation and limits
+
+The [AnyPS5 guest module builder](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/relinker/relinker/src/guest/GuestModuleBuilder.cpp#L297-L359) uses references in both relocation tables and the declaring module to select providers. Here the loader also checks the local library ID, export kind, ABI and version. Nested native images supply metadata only. The loader does not execute their code.
+
+* The extended provider reconstructs 20 guest libc objects with checked stream buffers, RTTI, vtable offsets and stop sites. The kernel guard remains a separate provider. Initialization of C++ stream and locale state and execution of vtable callbacks remain open.
+* Three libc operations use session-owned read-only streams. Four [web API accessors](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceNpCppWebApi/Export.cpp#L7662-L7680) read existing guest models offline. The exception personality, pure virtual call, exception rethrow helper and longjmp have explicit stop policies.
+* The scoped provider check is independent of the live launcher. Next, qualify the 33 remaining dependencies, connect verified provider dispatch to shared entry and thread startup, and test the first call before attempting interactive play. Keep unsupported calls visible.
 
 Ordinary tables above 65,536 entries use sorted relative targets. Combined ordinary and PLT scans are limited to 1,048,576 records per image. The same limit applies to compact targets across all images. Individual metadata still has a 262,144-record budget. Generated startup checks target spans and conflicts, snapshots original compact bytes and restores committed compact batches if a compact store fails.
 

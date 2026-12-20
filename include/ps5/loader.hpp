@@ -59,6 +59,9 @@ struct LinkOptions {
     // Catalog mode selects only modules requested by this guest. The default
     // keeps the exact dependency contract for pinned launchers.
     bool select_requested_dependencies{};
+    // Opt in to independent native module and library IDs. Supply one
+    // NativeDependency per catalog pair. Only referenced pairs offer symbols.
+    bool scoped_native{};
 };
 
 enum class BindingDecision { relative, bound, weak_zero, deferred, rejected };

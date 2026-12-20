@@ -1,0 +1,210 @@
+#include "services/native_objects.hpp"
+
+#include <chrono>
+#include <iostream>
+
+using namespace ps5;
+using services::NativeObjects;
+
+namespace {
+constexpr uint64_t base = 0x40000000;
+void require(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+// Synthetic ELF. Addresses, data, RTTI strings and callback aliases are
+// artificial. Only the public symbol identities and ABI shapes are required.
+struct Fixture {
+    std::vector<uint8_t> file = std::vector<uint8_t>(0xb000);
+    size_t name = 1, symbols = 1, rela = 0x9000, dynamic = 0x8000;
+
+    template<class T>
+    void put(size_t offset, T value) {
+        require(offset + sizeof(T) <= file.size(), "fixture overflow");
+        std::memcpy(file.data() + offset, &value, sizeof(T));
+    }
+    size_t text(std::string_view value) {
+        const auto start = name;
+        std::memcpy(file.data() + 0x7000 + name, value.data(), value.size());
+        name += value.size() + 1;
+        return start;
+    }
+    void symbol(std::string nid, uint64_t address, uint64_t size) {
+        const auto at = 0x7400 + symbols++ * 24;
+        put(at, uint32_t(text(nid + "#D#A")));
+        file[at + 4] = 0x11;
+        file[at + 5] = 3;
+        file[at + 6] = 1;
+        put(at + 8, address);
+        put(at + 16, size);
+    }
+    void ptr(uint64_t at, uint64_t value) {
+        put(rela, at);
+        put(rela + 8, uint64_t{8});
+        put(rela + 16, value);
+        rela += 24;
+    }
+    void tag(uint64_t id, uint64_t value) {
+        put(dynamic, id);
+        put(dynamic + 8, value);
+        dynamic += 16;
+    }
+    Fixture() {
+        put(0, 0x464c457fu);
+        file[4] = 2;
+        file[5] = file[6] = 1;
+        put(7, uint16_t{0x209});
+        put(16, uint16_t{0xfe18});
+        file[18] = 62;
+        file[32] = file[52] = 64;
+        file[54] = 56;
+        auto segment = [&](uint32_t type, uint32_t flags, uint64_t addr, uint64_t size, uint64_t bss = 0) {
+            const auto ph = 64 + file[56]++ * 56;
+            put(ph, type);
+            put(ph + 4, flags);
+            put(ph + 8, addr);
+            put(ph + 16, addr);
+            put(ph + 32, size);
+            put(ph + 40, size + bss);
+        };
+        segment(1, 1, 0x1000, 4096);
+        segment(1, 4, 0x2000, 4096);
+        segment(1, 6, 0x3000, 8192, 8192);
+        segment(1, 0, 0x7000, 0x4000);
+        symbol("P330P3dFF68", 0x2000, 4);
+        symbol("FQ9NFbBHb5Y", 0x2010, 8);
+        put(0x2000, 0x12345678u);
+        put(0x2010, uint64_t{0xabcdef});
+        int index = 0;
+        for (auto nid : {"1TDo-ImqkJc", "2sWzhYqFH4E", "H8AprKeZtNg"}) {
+            auto addr = 0x3000 + index * 512;
+            auto buf = 0x5000 + index * 256;
+            symbol(nid, addr, 456);
+            file[addr] = ++index;
+            for (int i = 1; i <= 5; ++i) ptr(addr + 8 * i, buf + (i == 2 ? 256 : 0));
+            ptr(addr + 48, addr + 126);
+            ptr(addr + 56, addr + 68);
+        }
+        symbol("5PfqUBaQf4g", 0x5400, 96);
+        symbol("wiR+rIcbnlc", 0x5500, 24);
+        symbol("Qoo175Ig+-k", 0x5600, 8);
+        symbol("H4fcpQOpc08", 0x5700, 4);
+        symbol("Cv+zC4EjGMA", 0x5800, 8);
+        symbol("eVFYZnYNDo0", 0x5900, 8);
+        symbol("E14mW8pVpoE", 0x5a00, 8);
+
+        uint64_t table = 0x4000;
+        auto vtable = [&](const char* nid, int size) {
+            symbol(nid, table, size);
+            ptr(table + 8, 0x3800);
+            for (int i = 16; i < size; i += 8) ptr(table + i, 0x1000 + i);
+            table += 128;
+        };
+        for (auto nid : {"byV+FWlAnB4", "pZ9WXcClPO8", "9ByRMdo7ywg"}) vtable(nid, 80);
+        for (auto nid : {"apHKv46QaCw", "-L+-8F0+gBc", "yLE5H3058Ao"}) vtable(nid, 48);
+        vtable("aK1Ymf-NhAs", 104);
+        vtable("1kZFcktOm+s", 112);
+        ptr(0x3800, 0x4090);
+        ptr(0x3808, 0x2040);
+        ptr(0x3810, 0x3900);
+        ptr(0x3900, 0x4010);
+        ptr(0x3908, 0x2050);
+        file[0x2040] = 'X';
+        file[0x2050] = 'Y';
+
+        const auto libc = text("libc");
+        tag(0x61000043, (257ull << 32) + libc);
+        tag(0x61000047, (0x30001ull << 32) + libc);
+        tag(14, text("libc.prx"));
+        tag(5, 0x7000);
+        tag(10, name);
+        tag(6, 0x7400);
+        tag(11, 24);
+        tag(4, 0x7800);
+        put(0x7800, 1u);
+        put(0x7804, uint32_t(symbols));
+        tag(7, 0x9000);
+        tag(8, rela - 0x9000);
+        tag(9, 24);
+        tag(0, 0);
+        segment(2, 0, 0x8000, dynamic - 0x8000);
+    }
+};
+
+void reject(auto mutate, std::string_view expected, uint64_t address = base) {
+    Fixture fixture;
+    mutate(fixture);
+    try {
+        NativeObjects objects(fixture.file, address);
+    } catch (const std::runtime_error& e) {
+        if (e.what() == expected) return;
+        throw;
+    }
+    throw std::runtime_error("invalid native objects accepted");
+}
+
+void verify(uint64_t address) {
+    NativeObjects objects(Fixture{}.file, address);
+    require(objects.exports().size() == 20 && objects.addresses().size() == 20, "incomplete libc objects");
+    auto find = [&](std::string_view nid) {
+        for (const auto& e : objects.exports())
+            if (e.nid == nid && e.kind == loader::SymbolKind::data) return e.address;
+        throw std::runtime_error("missing export");
+    };
+    for (const auto& e : objects.exports())
+        require(std::ranges::count(objects.addresses(), e.address) == 1 && objects.contains(e.address, 0) &&
+                !objects.contains(e.address, -1) && !objects.contains(e.address + 1, 0), "invalid export range");
+    const auto vt = find("byV+FWlAnB4"), si = find("pZ9WXcClPO8"), out = find("2sWzhYqFH4E");
+    require(objects.contains(vt, 16) && objects.contains(vt, 79) && !objects.contains(vt, 80) &&
+            !objects.contains(vt, INT64_MAX) && !objects.contains(out, 456), "invalid object addend");
+
+    auto engine = cpu::unicorn();
+    objects.map(*engine);
+    auto word = [&](uint64_t addr) {
+        std::array<uint8_t, 8> value;
+        require(engine->memory().read(addr, value) == cpu::CopyResult::ok, "object unreadable");
+        return std::bit_cast<uint64_t>(value);
+    };
+    require(word(find("P330P3dFF68")) == 0x12345678 && word(find("FQ9NFbBHb5Y")) == 0xabcdef,
+            "wrong libc constants");
+    require(word(out) == 2 && word(out + 8) == word(find("1TDo-ImqkJc") + 16) &&
+            word(out + 16) == word(out + 8) + 256 && word(out + 48) == out + 126 &&
+            word(out + 56) == out + 68 && !word(word(out + 8)), "invalid stream backing");
+    const auto info = word(vt + 8);
+    require(!word(vt) && word(info) == si + 16 && word(word(info + 16)) == vt + 16 &&
+            word(word(info + 8)) == 'X', "incorrect guest RTTI");
+    const auto pc = word(vt + 16);
+    require(objects.traps().size() == 12 && objects.traps().at(pc).slot == 0 &&
+            objects.traps().at(pc).kind == loader::SymbolKind::function && word(si + 16) == pc,
+            "wrong callback stop identity");
+    const std::array<uint8_t, 1> byte{42};
+    auto& memory = engine->memory();
+    require(!word(find("5PfqUBaQf4g")) && memory.write(find("5PfqUBaQf4g"), byte) == cpu::CopyResult::ok &&
+            memory.write(vt, byte) == cpu::CopyResult::protected_access &&
+            memory.write(pc, byte) == cpu::CopyResult::protected_access &&
+            memory.write(address + NativeObjects::extent, byte) == cpu::CopyResult::unmapped, "object permissions");
+    auto thread = engine->create({pc});
+    auto exit = engine->run(thread, 8, std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    require(exit.reason == cpu::Reason::service && exit.trap_pc == pc && exit.detail == "int3", "missing stop");
+}
+}
+
+int main() try {
+    reject([](auto&) {}, "invalid_native_object_base", base + 1);
+    reject([](auto&) {}, "invalid_native_object_base", (1ull << 47) - 4096);
+    reject([](auto& f) { f.file[7] = 0; }, "unsupported_native_object_module");
+    reject([](auto& f) { f.file[0x801c] = 2; }, "invalid_native_object_library");
+    reject([](auto& f) { f.put(0x8010, uint64_t{5}); }, "duplicate_native_object_tag");
+    reject([](auto& f) { f.file[0x7400 + 24 + 16] = 5; }, "invalid_native_object_export");
+    reject([](auto& f) { f.put(0x9008, uint64_t{6}); }, "invalid_native_object_pointer");
+    reject([](auto& f) { f.put(0x9000, uint64_t{0x3007}); }, "unexpected_native_object_write");
+    reject([](auto& f) { f.put(0x9010, uint64_t{0x3000}); }, "invalid_native_object_segment");
+    reject([](auto& f) { f.put(0x9000 + 24 + 16, uint64_t{0x5200}); }, "invalid_native_stream_buffer");
+    reject([](auto& f) { f.put(0x9000 + 22 * 24 + 16, uint64_t{0x2000}); }, "invalid_native_object_segment");
+    reject([](auto& f) { f.put(f.rela - 3 * 24 + 16, uint64_t{0x3800}); }, "native_object_alias");
+    verify(base);
+    verify(base + 0x800000);
+} catch (const std::runtime_error& e) {
+    std::cerr << e.what() << '\n';
+    return std::string_view(e.what()) == "unicorn_host_cache_unavailable" ? 77 : 1;
+}
