@@ -12,6 +12,7 @@
 #include <cfenv>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <string_view>
@@ -390,6 +391,7 @@ struct FexExecutor::Impl {
         bool known{};
         Decline decline{Decline::unsupported};
         uint8_t short_runs{}, skip{};
+        uint32_t vex_key{};
     };
     std::array<Slot, 131072> slots{};
     uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
@@ -402,6 +404,25 @@ struct FexExecutor::Impl {
     struct Cost { uint64_t calls{}, instructions{}, ns{}; };
     std::array<std::array<Cost, size_t(Decline::count)>, size_t(Policy::count)> costs{};
     Cost* current{};
+    const bool profile_vex = [] {
+        const auto* option = std::getenv("PS5_FEX_VEX_PROFILE");
+        return option && std::string_view(option) == "1";
+    }();
+    uint32_t declined_vex{};
+    std::unordered_map<uint32_t, Cost> vex_costs;
+    Cost* current_vex{};
+
+    // Diagnostic only. Never inspect a ModRM across the validated source span.
+    static uint32_t vex_key(const uint8_t* src, unsigned span) {
+        const unsigned n = src[0] == 0xc4 ? 3 : 2;
+        if (span <= n) return 0;
+        const unsigned map = n == 3 ? src[1] & 31 : 1;
+        const unsigned ctrl = src[n - 1];
+        const unsigned w = n == 3 && (ctrl & 128);
+        const unsigned form = map == 1 && src[n] == 0x77 ? 3 :
+                              span == n + 1 ? 0 : src[n + 1] >= 0xc0 ? 1 : 2;
+        return (1u << 19) | (map << 14) | (src[n] << 6) | ((ctrl & 7) << 3) | (w << 2) | form;
+    }
 
     void report(const std::string& label) const {
         static constexpr const char* policies[]{"normal", "repeat_pc", "exit_limit"};
@@ -428,6 +449,24 @@ struct FexExecutor::Impl {
             }
         }
         std::fprintf(stderr, "FEX_FALLBACK %s {%s}\n", label.c_str(), row.c_str());
+        if (!profile_vex) return;
+        row.clear();
+        static constexpr const char* forms[]{"partial", "reg", "mem", "none"};
+        for (const auto& [key, cost] : vex_costs) {
+            char encoding[64] = "partial";
+            if (key & (1u << 19))
+                std::snprintf(encoding, sizeof(encoding), "m%u.op%02x.pp%u.w%u.l%u.%s",
+                    (key >> 14) & 31, (key >> 6) & 255, (key >> 3) & 3,
+                    (key >> 2) & 1, (key >> 5) & 1, forms[key & 3]);
+            if (!row.empty()) row += ',';
+            row += '"';
+            row += policies[key >> 20];
+            row += '.';
+            row += encoding;
+            row += "\":[" + std::to_string(cost.calls) + "," + std::to_string(cost.instructions) +
+                   "," + std::to_string(cost.ns) + "]";
+        }
+        std::fprintf(stderr, "FEX_VEX %s {%s}\n", label.c_str(), row.c_str());
     }
 
     // Diagnostic encoding families only. Never use this to admit an instruction.
@@ -449,7 +488,7 @@ struct FexExecutor::Impl {
         return Decline::unsupported_vex;
     }
 
-    Fragment* plan(uint64_t pc, Decline& decline) {
+    Fragment* plan(uint64_t pc, Decline& decline, uint32_t* key_out = nullptr) {
         Fragment* block{};
         Fragment b{};
         const unsigned span = std::min<uint64_t>(64, 4096 - (pc & 4095));
@@ -461,7 +500,11 @@ struct FexExecutor::Impl {
         if (!translate(b, src, span, aot)) {
             // Classify the leading encoding only, without extra guest fetches.
             switch (*src) {
-            case 0xc4: case 0xc5: decline = vex_reason(src, span); break;
+            case 0xc4: case 0xc5:
+                decline = vex_reason(src, span);
+                if (profile_vex && key_out && decline == Decline::unsupported_vex)
+                    *key_out = vex_key(src, span);
+                break;
             case 0x0f: decline = Decline::unsupported_0f; break;
             case 0xf0: decline = Decline::unsupported_lock; break;
             default: decline = Decline::unsupported; break;
@@ -487,7 +530,7 @@ struct FexExecutor::Impl {
         auto& slot = indexed(pc);
         if (!slot.known || slot.pc != pc) {
             slot = {pc};
-            slot.block = plan(pc, slot.decline);
+            slot.block = plan(pc, slot.decline, &slot.vex_key);
             slot.known = true;
         }
         return slot;
@@ -666,11 +709,15 @@ void FexExecutor::observe_reentry(uint64_t pc, uint64_t instructions) {
 
 void FexExecutor::select_fallback(Decline why, Policy policy) {
     impl->current = &impl->costs[size_t(policy)][size_t(why)];
+    if (impl->profile_vex)
+        impl->current_vex = why == Decline::unsupported_vex
+            ? &impl->vex_costs[impl->declined_vex | (uint32_t(policy) << 20)] : nullptr;
 }
 
 void FexExecutor::charge_invalid() {
     // An invalid instruction can bypass UC_HOOK_CODE and be charged after resume.
     ++impl->current->instructions;
+    if (impl->current_vex) ++impl->current_vex->instructions;
 }
 
 void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
@@ -678,6 +725,11 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
     ++c.calls;
     c.instructions += instructions;
     c.ns += ns;
+    if (auto* v = impl->current_vex) {
+        ++v->calls;
+        v->instructions += instructions;
+        v->ns += ns;
+    }
     impl->fallback_ns += ns;
     ++impl->fallback_calls;
 }
@@ -744,6 +796,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         auto* block = slot->block;
         if (!block) {
             ++x.rejected;
+            x.declined_vex = slot->vex_key;
             return decline(slot->decline);
         }
         auto& b = *block;
