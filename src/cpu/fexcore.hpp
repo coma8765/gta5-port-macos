@@ -29,6 +29,7 @@ public:
     };
     Boundary dispatch(uc_engine*, Run&);
     bool entry(uint64_t pc);
+    void observe_reentry(uint64_t pc, uint64_t instructions);
     void select_fallback(Decline, Policy);
     void record_fallback(uint64_t instructions, uint64_t ns);
     void charge_invalid();

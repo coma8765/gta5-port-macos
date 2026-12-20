@@ -389,6 +389,7 @@ struct FexExecutor::Impl {
         Pair* pair{};
         bool known{};
         Decline decline{Decline::unsupported};
+        uint8_t short_runs{}, skip{};
     };
     std::array<Slot, 131072> slots{};
     uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
@@ -479,8 +480,11 @@ struct FexExecutor::Impl {
         }
         return block;
     }
+    Slot& indexed(uint64_t pc) {
+        return slots[(pc ^ (pc >> 16)) % slots.size()];
+    }
     Slot& lookup(uint64_t pc) {
-        auto& slot = slots[(pc ^ (pc >> 16)) % slots.size()];
+        auto& slot = indexed(pc);
         if (!slot.known || slot.pc != pc) {
             slot = {pc};
             slot.block = plan(pc, slot.decline);
@@ -641,7 +645,23 @@ bool FexExecutor::entry(uint64_t pc) {
     auto* code = x.memory.lookup(pc, 1, 1);
     // Unicorn already has a checked service exit. Avoid paying for an
     // engine switch simply to recognize the same single-byte trap.
-    return code && *code != 0xcc && x.lookup(pc).block;
+    if (!code || *code == 0xcc) return false;
+    auto& slot = x.lookup(pc);
+    if (!slot.block) return false;
+    if (!slot.skip) return true;
+    --slot.skip;
+    return false;
+}
+
+void FexExecutor::observe_reentry(uint64_t pc, uint64_t instructions) {
+    // Keep the first dispatch of every quantum independent of this hint.
+    // Sample the whole native span, including linked blocks. After two
+    // short spans, periodically retry in case the path or inputs changed.
+    auto& slot = impl->indexed(pc);
+    if (!slot.known || slot.pc != pc) return; // evicted during the span
+    if (instructions >= 8) slot.short_runs = 0;
+    else if (slot.short_runs) slot.skip = 15;
+    else ++slot.short_runs;
 }
 
 void FexExecutor::select_fallback(Decline why, Policy policy) {

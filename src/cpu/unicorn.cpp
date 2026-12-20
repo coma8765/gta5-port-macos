@@ -264,7 +264,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 protected:
     FexExecutor* executor{};
     bool reenter{}, mixed_loop{};
-    uint64_t fallback_start{};
+    uint64_t fallback_start{}, reentry_pc{};
     std::array<uint64_t, 16> recent_exits{};
     unsigned exits_seen{};
     uint64_t unspent() const { return remaining; }
@@ -613,6 +613,7 @@ private:
             // GPR assignments live. Finish that poll in the owning engine.
             if (!self.mixed_loop && self.remaining != self.fallback_start &&
                 ((self.remaining - 1) & 1023) && self.executor->entry(pc)) {
+                self.reentry_pc = pc;
                 self.reenter = true;
                 return self.halt(Reason::stopped);
             }
@@ -1133,6 +1134,8 @@ public:
             } else if constexpr (PrimaryFex) {
                 FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline, bool(retire)};
                 auto boundary = executor->dispatch(engine.get(), run);
+                if (exits_seen && reenter && boundary == FexExecutor::Boundary::fallback)
+                    executor->observe_reentry(reentry_pc, remaining - run.remaining);
                 if (remaining != run.remaining) mark_started();
                 remaining = run.remaining;
                 using B = FexExecutor::Boundary;
