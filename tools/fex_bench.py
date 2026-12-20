@@ -38,11 +38,63 @@ def frames(log):
         return [json.loads(line[9:]) for line in stream if line.startswith("RT_FRAME ")]
 
 
+def fallback_rows(lines):
+    """Sparse cumulative [calls, charged guest instructions, resume ns] by policy.reason."""
+    rows = {}
+    for line in lines:
+        if not line.startswith("FEX_FALLBACK "):
+            continue
+        _, label, data = line.split(maxsplit=2)
+        seq = label if label == "total" else int(label)
+        require(seq not in rows, f"duplicate fallback sample {seq}")
+        row = json.loads(data)
+        require(isinstance(row, dict), "invalid fallback sample")
+        for key, values in row.items():
+            policy, _, reason = key.partition(".")
+            require(policy in ("normal", "repeat_pc", "exit_limit") and reason and
+                    isinstance(values, list) and len(values) == 3 and
+                    all(type(v) is int and v >= 0 for v in values),
+                    f"invalid fallback bucket {key} at {seq}")
+        rows[seq] = row
+    previous = {}
+    for seq in sorted(rows.keys() - {"total"}) + (["total"] if "total" in rows else []):
+        row = rows[seq]
+        for key, old in previous.items():
+            require(all(a <= b for a, b in zip(old, row.get(key, (0, 0, 0)))),
+                    f"decreasing fallback bucket {key} at {seq}")
+        previous = row
+    return rows
+
+
+def fallback_totals(record):
+    return record["fallback_calls"], record["fallback_instructions"], record["fallback_ns"]
+
+
+def validate_fallback(row, record, seq):
+    actual = tuple(sum(v[i] for v in row.values()) for i in range(3))
+    require(actual == fallback_totals(record), f"fallback totals disagree at {seq}")
+
+
+def fallback_report(start, end, record, frames=None):
+    # Subtract before normalizing so even large nanosecond counters reconcile exactly.
+    report = {}
+    for key, values in end.items():
+        calls, insns, ns = (b - a for a, b in zip(start.get(key, (0, 0, 0)), values))
+        if calls or insns or ns:
+            report[key] = dict(calls=calls / frames if frames else calls,
+                               instructions=insns / frames if frames else insns,
+                               ns=ns / frames if frames else ns,
+                               instruction_fraction=insns / record["fallback_instructions"] if insns else 0,
+                               time_fraction=ns / record["fallback_ns"] if ns else 0)
+    return report
+
+
 def check_backend(lines, backend):
     selected = [line for line in lines if line.startswith("CPU_BACKEND ")]
     records = [json.loads(line[10:]) for line in lines if line.startswith("FEX_STATS ")]
+    reasons = fallback_rows(lines)
     if backend == "unicorn":
-        require(not records and all(x == "CPU_BACKEND unicorn" for x in selected),
+        require(not reasons and not records and all(x == "CPU_BACKEND unicorn" for x in selected),
                 "unexpected backend in control")
         return
     require(selected == ["CPU_BACKEND " + backend] and len(records) == 1,
@@ -51,6 +103,10 @@ def check_backend(lines, backend):
     for key in ("native_instructions", "fallback_instructions", "fallback_calls", "fallback_ns", "dispatches"):
         require(type(record.get(key)) is int and record[key] >= 0, "invalid FEX counter " + key)
     require(record["native_instructions"] and record["dispatches"], "no native FEX execution")
+    if reasons:
+        require("total" in reasons, "missing launch fallback totals")
+        validate_fallback(reasons["total"], record, "launch")
+        record["fallback_reasons"] = fallback_report({}, reasons["total"], record)
     return record
 
 
@@ -64,16 +120,25 @@ def steady(lines, first, last):
     for line in lines:
         if line.startswith("FEX_FRAME "):
             seq, *values = map(int, line.split()[1:])
-            rows[seq] = dict(zip(keys, values, strict=True))
+            require(seq not in rows, f"duplicate CPU frame {seq}")
+            row = dict(zip(keys, values, strict=True))
+            row["fallback_instructions"] = (row["charged"] - row["native"] - row["fp_helpers"]
+                                            - row["services"] - row["direct_jumps"])
+            rows[seq] = row
     require(all(i in rows for i in range(first, last + 1)), "missing CPU frame counters")
-    delta = {k: rows[last][k] - rows[first][k] for k in keys}
+    require(last > first, "empty CPU sample")
+    delta = {k: rows[last][k] - rows[first][k] for k in rows[first]}
     require(delta["native"] > 0 and delta["charged"] >= delta["native"],
             "no native gameplay or invalid accounting")
     result = {k: v / (last - first) for k, v in delta.items()}
     result["fex_time_fraction"] = delta["fex_ns"] / delta["engine_ns"]
     result["fallback_time_fraction"] = delta["fallback_ns"] / delta["engine_ns"]
-    result["fallback_instructions"] = (result["charged"] - result["native"] -
-        result["fp_helpers"] - result["services"] - result["direct_jumps"])
+    reasons = fallback_rows(lines)
+    if reasons:
+        require(reasons.keys() - {"total"} == rows.keys(), "fallback frame set differs")
+        for seq, row in rows.items():
+            validate_fallback(reasons[seq], row, seq)
+        result["fallback_reasons"] = fallback_report(reasons[first], reasons[last], delta, last - first)
     require(result["fallback_instructions"] >= 0 and
             delta["fex_ns"] + delta["fallback_ns"] <= delta["engine_ns"],
             "overlapping or inconsistent FEX counters")

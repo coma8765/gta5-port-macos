@@ -1,0 +1,61 @@
+"""Run with python3 -B tests/cpu/test_fex_bench.py. No guest image needed."""
+
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import fex_bench as bench
+
+
+def frame(seq):
+    values = [15, 6, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+              10, 20, 2, 40, 1, 1, 1, 0, 0, 0, 0, 0]
+    return f"FEX_FRAME {seq} " + " ".join(str(seq * x) for x in values)
+
+
+def sample(seq, a, b=None):
+    buckets = {"normal.unsupported_vex": a}
+    if b is not None:
+        buckets["repeat_pc.memory_gpu"] = b
+    return f"FEX_FALLBACK {seq} " + json.dumps(buckets)
+
+
+class FallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.legacy = ["CPU_BACKEND fexcore", frame(1), frame(2), frame(3),
+                       "FEX_STATS " + json.dumps(dict(native_instructions=18, dispatches=3,
+                            fallback_calls=6, fallback_instructions=18, fallback_ns=60))]
+        self.samples = [sample(1, [2, 6, 20]), sample(2, [3, 8, 22], [1, 4, 18]),
+                        sample(3, [4, 9, 40], [2, 9, 20]),
+                        sample("total", [4, 9, 40], [2, 9, 20])]
+
+    def test_shares(self):
+        lines = self.legacy + self.samples
+        totals = bench.check_backend(lines, "fexcore")["fallback_reasons"]
+        self.assertEqual(totals["normal.unsupported_vex"]["instructions"], 9)
+        stats = bench.steady(lines, 1, 3)
+        self.assertEqual(stats["fallback_instructions"], 6)
+        self.assertEqual(stats["fallback_reasons"]["repeat_pc.memory_gpu"],
+                         dict(calls=1, instructions=4.5, ns=10, instruction_fraction=.75,
+                              time_fraction=.5))
+
+    def test_legacy(self):
+        self.assertNotIn("fallback_reasons", bench.check_backend(self.legacy, "fexcore"))
+        self.assertNotIn("fallback_reasons", bench.steady(self.legacy, 1, 3))
+
+    def test_bad_frame(self):
+        for bad in ([], [self.samples[1]] * 2, [sample(2, [3, 5, 22], [1, 7, 18])],
+                    [sample(2, [3, 8, 21], [1, 4, 18])], [sample(2, [True, 8, 22])]):
+            with self.assertRaises(ValueError):
+                bench.steady(self.legacy + self.samples[:1] + bad + self.samples[2:], 1, 3)
+
+    def test_bad_launch(self):
+        for extra in ([], [sample("total", [4, 10, 40], [2, 9, 20])]):
+            with self.assertRaises(ValueError):
+                bench.check_backend(self.legacy + self.samples[:-1] + extra, "fexcore")
+
+
+if __name__ == "__main__":
+    unittest.main()
