@@ -556,12 +556,13 @@ void arithmetic(std::initializer_list<uint8_t> instruction, Words expected, cons
 }
 
 void scalar_add() {
-    auto trial = [](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status, bool dst_lhs = false) {
+    auto trial = [](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status, bool dst_lhs = false,
+                    bool same_source = false) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
             0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
             0x0f, 0xae, 0x57, 0x40,       // ldmxcsr 64(%rdi)
-            0xc5, 0xfa, 0x58, uint8_t(dst_lhs ? 0xc1 : 0xc9), // vaddss %xmm1,%xmm0,dst
+            0xc5, 0xfa, 0x58, uint8_t((dst_lhs ? 0xc0 : 0xc8) | !same_source), // vaddss
             0xc5, 0xfe, 0x7f, 0x07,       // vmovdqu %ymm0,(%rdi)
             0xc5, 0xfe, 0x7f, 0x4f, 0x20, // vmovdqu %ymm1,32(%rdi)
             0x0f, 0xae, 0x5f, 0x40, 0xcc, // stmxcsr 64(%rdi) then service
@@ -586,6 +587,8 @@ void scalar_add() {
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81, true); // dirty YMM0, dst == lhs
     trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1); // 1 + 2^-100 rounds to 1
     trial(0x3f800000, 0xbf800000, 0, 0x1f81); // exact cancellation
+    trial(0x3f800000, 0x7fc00000, 0x40000000, 0x1f81, false, true); // xmm1 = xmm0 + xmm0
+    trial(0x80000000, 0x3f800000, 0x80000000, 0x1f81, true, true); // all alias, negative zero
 }
 
 void scalar_multiply_rhs_alias() {
@@ -843,6 +846,8 @@ void packed_xor() {
     const Words wide{UINT32_MAX, 0x8000001e, 0, 42, 4, 4, 4, 12};
     arithmetic({0xc5, 0xf9, 0xef, 0xd1}, narrow, "VPXOR XMM upper clearing");
     arithmetic({0xc5, 0xf5, 0xef, 0xd0}, wide, "VPXOR YMM register");
+    arithmetic({0xc5, 0xf8, 0x57, 0xd0}, {}, "VXORPS identical sources, dirty destination");
+    arithmetic({0xc5, 0xf5, 0x57, 0xd1}, {}, "VXORPD identical sources, dirty destination");
     arithmetic({0xc5, 0xed, 0xef, 0xd2}, {}, "VPXOR YMM self");
     arithmetic({0xc5, 0xf9, 0xef, 0x15, 0x0a, 0x10, 0, 0}, narrow, "VPXOR relative");
     arithmetic({0xc4, 0xe1, 0x7d, 0xef, 0x52, 0x20}, wide, "VPXOR base and displacement");

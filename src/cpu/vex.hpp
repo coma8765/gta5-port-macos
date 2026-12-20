@@ -12,9 +12,9 @@ namespace ps5::cpu {
 // VEX.vvvv. Correct the register form at the instruction boundary. Guest
 // memory operands and other instruction lengths remain with the backend.
 inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t, 4>& op) {
-    const unsigned dst = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
-    const unsigned lhs = (~op[1] & 120) >> 3;
-    const unsigned rhs = op[3] & 7;
+    const int dst = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
+    const int lhs = (~op[1] & 120) >> 3;
+    const int rhs = op[3] & 7;
     // VADDSS must clear YMMH even when the two-operand arithmetic happens
     // to agree with SSE. Keep the original VDIVSS delegation unchanged.
     if (op[2] == 0x5e && dst == lhs) return true;
@@ -22,14 +22,15 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     // Only masked, nearest-even arithmetic on normal inputs or zeros
     // is qualified. Preserve source lanes 1..3 and clear YMMH.
     uint32_t mxcsr{};
-    std::array<float, 8> result{};
-    std::array<float, 4> second{};
-    if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK ||
+    alignas(uint64_t) std::array<float, 8> result{};
+    alignas(uint64_t) std::array<float, 4> second{};
+    const int inputs[]{UC_X86_REG_MXCSR, UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rhs};
+    void* sources[]{&mxcsr, result.data(), second.data()};
+    if (uc_reg_read_batch(uc, inputs, sources, lhs == rhs ? 2 : 3) != UC_ERR_OK ||
         (mxcsr & ~63u) != 0x1f80 || std::fegetround() != FE_TONEAREST ||
-        uc_reg_read(uc, UC_X86_REG_XMM0 + lhs, result.data()) != UC_ERR_OK ||
-        uc_reg_read(uc, UC_X86_REG_XMM0 + rhs, second.data()) != UC_ERR_OK ||
         (!std::isnormal(result[0]) && result[0] != 0)) return false;
-    const float a = result[0], b = second[0];
+    const auto original = mxcsr;
+    const float a = result[0], b = lhs == rhs ? a : second[0];
     if (op[2] == 0x58) {
         if (!std::isnormal(b) && b != 0) return false;
         result[0] = a + b;
@@ -45,10 +46,29 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
         if (double(result[0]) * b != a) mxcsr |= 0x20;
     }
     auto next = pc + op.size();
-    return uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr) == UC_ERR_OK &&
+    // Precision is sticky. Omit the MXCSR write if no flag changed.
+    // Keep RIP separate so Unicorn exits the current translation block.
+    return (mxcsr == original || uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr) == UC_ERR_OK) &&
            uc_reg_write(uc, UC_X86_REG_YMM0 + dst, result.data()) == UC_ERR_OK &&
            uc_reg_write(uc, UC_X86_REG_RIP, &next) == UC_ERR_OK;
 }
+
+// Reuse only bytes checked during this hook. Longer operands still require
+// a full checked fetch, including any page crossing.
+template<class Memory>
+struct VexMemory {
+    Memory& memory;
+    uint64_t pc;
+    std::array<uint8_t, 4> prefix;
+
+    CopyResult fetch(uint64_t address, std::span<uint8_t> bytes) {
+        if (address != pc || bytes.size() > prefix.size()) return memory.fetch(address, bytes);
+        std::copy_n(prefix.begin(), bytes.size(), bytes.begin());
+        return CopyResult::ok;
+    }
+    CopyResult read(uint64_t address, std::span<uint8_t> bytes) { return memory.read(address, bytes); }
+    CopyResult write(uint64_t address, std::span<const uint8_t> bytes) { return memory.write(address, bytes); }
+};
 
 // Unicorn may decode VEX instructions as legacy SSE and silently ignore
 // operands or upper-lane clearing. Intercept the same qualified encodings
@@ -65,6 +85,18 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
         return delegate;
     }
     if (op[0] == 0xc4 && op[3] == 0xf7) return bmi_step(uc, memory, pc, size);
-    return vector_step(uc, memory, pc, size, accelerated);
+    if (size < op.size()) return vector_step(uc, memory, pc, size, accelerated);
+    // Two-byte VEX register VXORPS, VXORPD and VPXOR with identical
+    // sources clear all 256 bits for either vector length.
+    if (size == 4 && op[0] == 0xc5 && op[3] >= 0xc0 &&
+        ((op[2] == 0x57 && (op[1] & 3) <= 1) || (op[2] == 0xef && (op[1] & 3) == 1)) &&
+        ((~op[1] & 120) >> 3) == (op[3] & 7)) {
+        const int dst = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
+        constexpr std::array<uint64_t, 4> zero{};
+        if (uc_reg_write(uc, UC_X86_REG_YMM0 + dst, zero.data()) != UC_ERR_OK) return {};
+        return {pc + 4};
+    }
+    VexMemory checked{memory, pc, op};
+    return vector_step(uc, checked, pc, size, accelerated);
 }
 }
