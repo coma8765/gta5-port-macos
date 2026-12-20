@@ -1,0 +1,145 @@
+#include "scoped_providers.hpp"
+#include "runtime/generated_startup.hpp"
+
+#include <bit>
+
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+constexpr uint64_t text = 0x400000, slots = 0x410000, output = slots + 0x200;
+constexpr uint64_t model = slots + 0x400, token = 0x100000100;
+
+void check(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+void stops(std::string_view reason, auto invoke) {
+    try {
+        invoke();
+    } catch (const std::runtime_error& error) {
+        if (reason == error.what()) return;
+        throw;
+    }
+    throw std::runtime_error("scoped call unexpectedly returned");
+}
+
+template<class T> T load(cpu::Engine& engine, uint64_t address) {
+    std::array<uint8_t, sizeof(T)> bytes{};
+    engine.read(address, bytes);
+    return std::bit_cast<T>(bytes);
+}
+
+loader::Plan make_plan() {
+    using namespace loader;
+    Plan plan;
+    auto& image = plan.modules.emplace_back();
+    image.name = "generated";
+    auto& m = image.module;
+    m.entry = text;
+    m.segments = {{0, text, 4096, 4096, 5}, {4096, slots, 0, 4096, 6}};
+    m.symbols.emplace_back();
+    for (const auto& call : scoped_calls) {
+        auto& b = plan.bindings.emplace_back();
+        b.module = image.name;
+        b.symbol = std::string(call.nid) + (call.dependency == "libc.prx" ? "#a#B" : "#+#-");
+        b.symbol_index = static_cast<uint32_t>(m.symbols.size());
+        b.type = b.symbol_index % 2 ? 1 : 6;
+        b.target = b.offset = slots + 8 * (b.symbol_index - 1);
+        b.required = {std::string(call.dependency), 0x209, "257/1", SymbolKind::function, b.symbol};
+        b.selected = Provider{b.required, ProviderSource::runtime, call.pc};
+        b.decision = BindingDecision::bound;
+        b.value = call.pc;
+        m.symbols.push_back({b.symbol, 0, 0, 0, 0x12, 0});
+        m.relocations.push_back({b.offset, 0, b.type, b.symbol_index, false});
+        ++m.relocation_counts[b.type];
+    }
+    return plan;
+}
+}
+
+int main() try {
+    auto engine = cpu::unicorn();
+    engine->map(text, 4096, 5);
+    engine->map(slots, 4096, 6);
+    const auto plan = make_plan();
+    runtime::PreparedStartup startup;
+    runtime::relocate(*engine, plan, startup);
+    for (const auto& b : plan.bindings) {
+        const auto pc = load<uint64_t>(*engine, b.target);
+        check(pc == b.value && startup.targets.at(pc) == &b, "wrong scoped trap identity");
+        check(load<uint8_t>(*engine, pc) == 0xcc, "missing scoped trap");
+        if (b.type == 6) check(startup.function_slots.at(b.target) == pc, "wrong GLOB_DAT slot");
+    }
+
+    services::NativeLibc libc;
+    libc.preopen(token, {1, 2, 3, 4});
+    auto binding = [&](std::string_view nid) -> const loader::Binding& {
+        for (const auto& b : plan.bindings)
+            if (b.symbol.starts_with(nid)) return *startup.targets.at(load<uint64_t>(*engine, b.target));
+        throw std::runtime_error("missing scoped binding");
+    };
+    auto call = [&](std::string_view nid, cpu::Registers regs) {
+        const auto& b = binding(nid);
+        return dispatch_scoped(*engine, libc, b, b.value, regs);
+    };
+    const cpu::Registers read{.rdi = output, .rsi = 2, .rdx = 2, .rcx = token};
+    auto tell = [&] { return call("Qazy8LmXTvw", {.rdi = token}); };
+    using Page = std::array<uint8_t, 4096>;
+    const auto before = load<Page>(*engine, slots);
+    auto unchanged = [&] {
+        check(tell() == 0 && load<Page>(*engine, slots) == before, "mutated rejected call");
+    };
+    auto terminal = [&](std::string_view nid, std::string_view reason) {
+        const auto& b = binding(nid);
+        check(std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == b.value && c.terminal; }),
+              "unmarked terminal");
+        stops(reason, [&] { call(nid, read); });
+        unchanged();
+    };
+    terminal("zr094EQ39Ww", "unsupported_libc_cxa_pure_virtual");
+    terminal("tyHd3P7oDrU", "unsupported_libc_exception_doraise");
+    terminal("XwLA5cTHjt4", "unsupported_libc_gxx_personality_v0");
+    terminal("lKEN2IebgJ0", "unsupported_libc_longjmp");
+
+    const auto& valid = binding("lbB+UlZqVG0");
+    auto reject = [&](auto change) {
+        auto b = valid;
+        auto pc = b.value;
+        change(b, pc);
+        stops("invalid_scoped_call", [&] { dispatch_scoped(*engine, libc, b, pc, read); });
+        unchanged();
+    };
+    reject([](auto&, auto& pc) { ++pc; });
+    reject([](auto& b, auto&) { ++b.value; });
+    reject([](auto& b, auto&) { b.type = 8; });
+    reject([](auto& b, auto&) { b.addend = 1; });
+    reject([](auto& b, auto&) { b.deferred = true; });
+    reject([](auto& b, auto&) { b.selected->source = loader::ProviderSource::guest; });
+    reject([](auto& b, auto&) { ++b.selected->address; });
+    reject([](auto& b, auto&) { b.selected->identity.module = "libkernel.prx"; });
+    reject([](auto& b, auto&) { b.selected->identity.kind = loader::SymbolKind::data; });
+    reject([](auto& b, auto&) { b.required.module = "libkernel.prx"; });
+    reject([](auto& b, auto&) { b.required.kind = loader::SymbolKind::data; });
+    reject([](auto& b, auto&) { b.required.version = "257/2"; });
+    reject([](auto& b, auto&) { b.required.abi = 0; });
+    reject([](auto& b, auto&) { b.required.identifier.back() = 'C'; });
+    for (auto pos : {12, 14}) {
+        reject([&](auto& b, auto&) {
+            b.symbol[pos] = '/';
+            b.required.identifier = b.selected->identity.identifier = b.symbol;
+        });
+    }
+
+    check(call("lbB+UlZqVG0", read) == 2 && tell() == 4, "scoped fread");
+    check(load<uint32_t>(*engine, output) == 0x04030201, "scoped read destination");
+    check(call("uodLYyUip20", {.rdi = token}) == 0, "scoped fclose");
+    check(call("449uAhTZ1oc", {.rdi = model}) == 0, "unexpected representative");
+    engine->write(model + 0xc8, std::array<uint8_t, 1>{1});
+    check(call("449uAhTZ1oc", {.rdi = model}) == 1, "missing representative");
+    check(!engine->began_execution(), "unexpected guest execution");
+    return 0;
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}
