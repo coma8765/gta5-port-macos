@@ -578,6 +578,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return args.rax;
             });
         }
+        case Service::float_math: {
+            const auto& import = services::float_math_imports.at(operation);
+            return run(import.matches, [&](const auto& args) {
+                const auto [value, second] = engine.scalar_args(event.thread);
+                if (import.operation == services::FloatMathOp::sincos) {
+                    services::guest_sincosf(engine.memory(), value, args.rdi, args.rsi);
+                    return args.rax;
+                }
+                const auto result = import.operation == services::FloatMathOp::frexp
+                    ? services::guest_frexpf(engine.memory(), value, args.rdi)
+                    : services::guest_float_math(import.operation, value, second, args.rdi);
+                engine.set_scalar_result(event.thread, result);
+                return args.rax;
+            });
+        }
         case Service::ldexp:
             return run(services::ldexp_binding, [&](const auto& args) {
                 engine.set_double_result(event.thread, services::guest_ldexp(engine.double_arg(event.thread), args.rdi));
@@ -599,11 +614,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             });
         }
         case Service::fmodf:
-            return run(services::fmodf_binding, [&](const auto& args) {
+        case Service::remainderf: {
+            const auto mod = service == Service::fmodf;
+            return run(mod ? services::fmodf_binding : services::remainderf_binding, [&](const auto& args) {
                 const auto [value, divisor] = engine.scalar_args(event.thread);
-                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
+                engine.set_scalar_result(event.thread, mod ? services::guest_fmodf(value, divisor)
+                                                           : services::guest_remainderf(value, divisor));
                 return args.rax;
             });
+        }
         default:
             return std::nullopt;
         }
@@ -723,6 +742,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             });
         case Service::fill:
             return run([&](const auto& args) {
+                if (on_dcb && returned_dcbs && returned_dcbs == suspended_dcbs &&
+                    event.thread == main_thread && !joining)
+                    return services::guest_owned_memset(engine.memory(), heap, args.rdi, args.rsi, args.rdx);
                 return services::guest_memset(engine.memory(), args.rdi, args.rsi, args.rdx);
             });
         case Service::scratch:
@@ -884,6 +906,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             std::pair{Service::voice_control, services::ngs2_voice_control_binding},
             std::pair{Service::voice_run, services::ngs2_voice_run_binding},
             std::pair{Service::port_info, services::ngs2_voice_get_port_info_binding},
+            std::pair{Service::voice_state_flags, services::ngs2_voice_get_state_flags_binding},
+            std::pair{Service::voice_query, services::headless_ngs2_binding<services::ngs2_voice_query_nid>},
+            std::pair{Service::pan_init, services::headless_ngs2_binding<services::ngs2_pan_init_nid>},
+            std::pair{Service::pan_matrix, services::headless_ngs2_binding<services::ngs2_pan_matrix_nid>},
+            std::pair{Service::audio_render, services::headless_ngs2_binding<services::ngs2_system_render_nid>},
             std::pair{Service::pad_light_bar, services::pad_set_light_bar_binding},
             std::pair{Service::pad_reset_light_bar, services::pad_reset_light_bar_binding},
             std::pair{Service::pad_vibration, services::pad_set_vibration_binding},
@@ -918,6 +945,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             case Service::voice_control: return ngs2.headless_voice_control(memory, args.rdi, args.rsi, direct_memory);
             case Service::voice_run: return ngs2.headless_voice_run(memory, args.rdi, args.rsi, args.rdx);
             case Service::port_info: return ngs2.voice_get_port_info(memory, args.rdi, args.rsi, args.rdx, args.rcx);
+            case Service::voice_state_flags: return ngs2.headless_voice_state_flags(memory, args.rdi, args.rsi);
+            case Service::voice_query: return ngs2.headless_voice_query(memory, args.rdi, args.rsi, args.rdx, args.rcx);
+            case Service::pan_init:
+                return ngs2.headless_pan_init(memory, args.rdi, args.rsi, engine.scalar_args(event.thread)[0], args.rdx);
+            case Service::pan_matrix: return ngs2.headless_pan_matrix(memory, args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
+            case Service::audio_render: return ngs2.headless_system_render(memory, args.rdi, args.rsi, args.rdx);
             case Service::pad_light_bar:
             case Service::pad_reset_light_bar:
             case Service::pad_vibration:
@@ -1374,10 +1407,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 // Only completed, verified work earns a fresh CPU slice.
                 // Keep the cumulative accounting, guest clock and context.
-                if (!frame_dispatches || elapsed > UINT_MAX - frame_dispatches)
+                const auto next = frame_cpu_slice({frame_dispatches, frame_timeout},
+                                                  extended_cpu_after_submission, returned_dcbs + 1);
+                if (!frame_dispatches || elapsed > UINT_MAX - next.dispatches)
                     throw std::runtime_error("live_frame_dispatch_overflow");
-                max_ticks = elapsed + frame_dispatches;
-                deadline = completed + frame_timeout;
+                max_ticks = elapsed + next.dispatches;
+                deadline = completed + next.timeout;
                 ++frame_budget_renewals;
                 engine.set_rax(event.thread, 0);
                 last_state.rax = 0;
@@ -3815,11 +3850,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::scalar_math:
+        case Service::float_math:
         case Service::ldexp:
         case Service::powf:
         case Service::sinf:
         case Service::cosf:
         case Service::fmodf:
+        case Service::remainderf:
             if (!run_scalar(call.service, call.output, run).value()) return event;
             break;
         case Service::language:

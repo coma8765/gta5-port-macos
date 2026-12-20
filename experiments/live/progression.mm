@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <iomanip>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <pthread/qos.h>
@@ -300,7 +301,7 @@ bool apply(NSDictionary* document, const Path& completed, const Result& result, 
 }
 }
 
-void LiveProgression::record(const Result& result) {
+std::string record_live_submission(const Path& directory, const Result& result) {
     const auto& capture = *result.submission_for_file();
     const auto frame = directory / std::to_string(capture.sequence);
     require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
@@ -311,7 +312,13 @@ void LiveProgression::record(const Result& result) {
         for (size_t i = 0; i < result.draw_inputs->sampled_backings.size(); ++i)
             save_capture((frame / sampled_filename(i)).c_str(), result.draw_inputs->sampled_backings[i].resource.bytes);
     }
-    save(frame / "registration.json", receipt + "\n");
+    const auto text = receipt + "\n";
+    save(frame / "registration.json", text);
+    return sha256({reinterpret_cast<const uint8_t*>(text.data()), text.size()});
+}
+
+void LiveProgression::record(const Result& result) {
+    record_live_submission(directory, result);
 }
 
 SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine& engine,
@@ -375,7 +382,28 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
                   << "}\n";
         save(frame / "flip-lifecycle.json", lifecycle.str());
         save(frame / "accepted", nonblack ? "nonblack\n" : "black\n");
-        return nonblack ? SubmissionDisposition::stop : SubmissionDisposition::resume;
+        if (!controlled) return nonblack ? SubmissionDisposition::stop : SubmissionDisposition::resume;
+        controlling = controlling || nonblack;
+        if (!controlling) return SubmissionDisposition::resume;
+
+        const auto command = frame / "step-control";
+        const auto control_deadline = std::chrono::steady_clock::now() + 10min;
+        while (!std::filesystem::exists(command)) {
+            require(!cancel.stop_requested(), "cancelled");
+            require(!std::filesystem::exists(frame / "renderer.failed"), "live_submission_renderer_failed");
+            require(std::chrono::steady_clock::now() < control_deadline, "live_step_control_timeout");
+            std::this_thread::sleep_for(50ms);
+        }
+        const auto control = read_file(command, 96);
+        const std::string text(control.begin(), control.end());
+        const auto action = step_control(text, receipt_digest);
+        if (action == StepControl::stop) return SubmissionDisposition::stop;
+        if (action == StepControl::cross) {
+            require(cross_frame.empty(), "live_cross_not_released");
+            cross_frame = frame;
+            cross_pulse = CrossPulse::press;
+        } else require(action == StepControl::advance, "invalid_live_step_control");
+        return SubmissionDisposition::resume;
     }
 }
 
@@ -554,7 +582,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& result, cpu::Eng
     require(!after_suspend || (capture.sequence > 1 && result.submission_suspend_after == capture.sequence - 1),
             "live_frame_initial_state_unverified");
     const RealtimeSubmission submission{capture, registered, frame, attachment,
-        result.draw_inputs->sampled_backings, after_suspend};
+        result.draw_inputs->sampled_backings, after_suspend, result};
 
     auto expected = effects(frame, capture);
     const auto final = expected.resources.find(attachment.surface.address);
@@ -598,11 +626,117 @@ SubmissionDisposition RealtimeProgression::submit(const Result& result, cpu::Eng
                    capture.sequence, ns(start), ns(retired), work.renderer_us, completed.gpu_us,
                    us(retired - writes_start), completed.plan_us, completed.encode_us,
                    completed.wait_us, completed.readback_us, completed.gpu_commit_ns,
-                   completed.gpu_complete_ns}, completed.rgba);
+                   completed.gpu_complete_ns, slot_ticket, wait_ticket}, completed.rgba);
     }
     return SubmissionDisposition::resume;
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);
 }
 
+RealtimeGameplay::RealtimeGameplay(Path path) : directory(std::move(path)) {
+    require(mkdir(directory.c_str(), 0700) == 0, "realtime_gameplay_directory_create_failed");
+}
+
+void RealtimeGameplay::failed(const Result& result, std::string_view reason) {
+    if (reason != "realtime_shader_cache_miss" ||
+        std::filesystem::exists(directory / std::to_string(result.submission_for_file()->sequence))) return;
+    record_live_submission(directory, result);
+    save(directory / std::to_string(result.submission_for_file()->sequence) / "failed", reason);
+}
+
+void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::stop_token cancel,
+                               const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba) {
+    nonblack_pixels = 0;
+    for (size_t i = 0; i < rgba.size(); i += 4)
+        nonblack_pixels += (rgba[i] | rgba[i + 1] | rgba[i + 2]) != 0;
+    if (!nonblack_pixels) {
+        require(timing.sequence != 963 || menu_seen, "realtime_expected_menu_black");
+        last_color.clear();
+        return;
+    }
+
+    const auto digest = sha256(rgba);
+    if (digest == last_color) return;
+    const auto frame = directory / std::to_string(timing.sequence);
+    const auto receipt_digest = record_live_submission(directory, result);
+    const auto& capture = *result.submission_for_file();
+    const auto decoded = decode_dynamic_frame_metadata(capture);
+    require(decoded.decoded && decoded.frame && result.submission_registration,
+            "realtime_gameplay_registration_missing");
+    const auto attachment = match_registered_attachment(*decoded.frame, *result.submission_registration);
+    const auto& surface = attachment.surface;
+    std::vector<uint8_t> tiled(surface.size);
+    require(engine.memory().read(surface.address, tiled) == cpu::CopyResult::ok,
+            "realtime_gameplay_guest_read_failed");
+    save_capture((frame / "selected-flip.rgba").c_str(), rgba);
+    save_capture((frame / "guest-completed.tiled").c_str(), tiled);
+
+    std::ostringstream lifecycle;
+    lifecycle << R"({"slot":)" << timing.slot << R"(,"ticket":)" << timing.display_ticket
+              << R"(,"readback_retired":true,"presented":false,"render_wait_ticket":)" << timing.render_wait_ticket
+              << R"(,"nonblack_pixels":)" << nonblack_pixels << R"(,"rgba_sha256":")" << digest
+              << R"(","registration_sha256":")" << receipt_digest
+              << R"(","guest_tiled_sha256":")" << sha256(tiled) << R"("})" << '\n';
+    save(frame / "flip-lifecycle.json", lifecycle.str());
+    save(frame / "accepted", "nonblack\n");
+    last_color = digest;
+
+    StepControl action{};
+    if (!menu_seen) {
+        require(timing.sequence == 963 && timing.queue == 1 && timing.slot == 0 && timing.display_ticket == 482 &&
+                nonblack_pixels == 58182 &&
+                digest == "76dc52105d9184cf92c5104bd6d1c78d53d4d7b14adcea0b530607d51d23f3ad",
+                "realtime_menu_did_not_match");
+        menu_seen = true;
+        save(frame / "step-control", "cross\n" + receipt_digest + "\n");
+        action = StepControl::cross;
+    } else {
+        const auto command = frame / "step-control";
+        std::clog << "RT_DECISION " << timing.sequence << '\n' << std::flush;
+        const auto deadline = Clock::now() + 10min;
+        while (!std::filesystem::exists(command)) {
+            require(!cancel.stop_requested(), "cancelled");
+            require(Clock::now() < deadline, "realtime_gameplay_control_timeout");
+            std::this_thread::sleep_for(50ms);
+        }
+        const auto control = read_file(command, 96);
+        action = step_control({reinterpret_cast<const char*>(control.data()), control.size()}, receipt_digest);
+    }
+    if (action == StepControl::cross) {
+        require(cross_frame.empty(), "live_cross_not_released");
+        cross_frame = frame;
+        cross_pulse = CrossPulse::press;
+    } else if (action == StepControl::stop) finish = true;
+    else require(action == StepControl::advance, "invalid_live_step_control");
+}
+
+services::Pad::Input RealtimeGameplay::sample_pad() {
+    switch (next_cross_sample(cross_pulse)) {
+    case CrossPulse::press:
+        save(cross_frame / "cross-pressed", "1\n");
+        return {.buttons = 0x4000};
+    case CrossPulse::release:
+        save(cross_frame / "cross-released", "1\n");
+        cross_frame.clear();
+        break;
+    case CrossPulse::idle:
+        break;
+    }
+    return {};
+}
+
+services::Pad::Input LiveProgression::sample_pad() {
+    switch (next_cross_sample(cross_pulse)) {
+    case CrossPulse::press:
+        save(cross_frame / "cross-pressed", "1\n");
+        return {.buttons = 0x4000};
+    case CrossPulse::release:
+        save(cross_frame / "cross-released", "1\n");
+        cross_frame.clear();
+        break;
+    case CrossPulse::idle:
+        break;
+    }
+    return {};
+}
 }

@@ -703,6 +703,74 @@ void create_checks() {
     check(!system.headless_voice_control(mem, 0x1000, add, direct));
     check(!headless_run() && system.voice_playing(0x1000) && mem.writes == writes);
 
+    constexpr auto flags = event + 32;
+    put(flags, 0xaa55aa5500000000ull);
+    check(!system.headless_voice_state_flags(mem, 0x1000, flags) && word(flags) == 0xaa55aa5500000003ull);
+    put(event + 8, 16);
+    check(!headless_run() && !system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 5);
+    put(event + 8, 2);
+    check(!headless_run() && !system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 9);
+    fails("invalid_ngs2_voice", [&] { system.headless_voice_state_flags(mem, 0x1100, flags); });
+    check(uint32_t(word(flags)) == 9);
+
+    check(!system.headless_voice_query(mem, 0x1000, 0x4001, flags, 8) && word(flags) == 1);
+    fails("unsupported_ngs2_voice_info", [&] { system.headless_voice_query(mem, 0x1000, 0x4001, flags, 4); });
+    check(word(flags) == 1);
+    const auto scratch = mem.bytes.size();
+    mem.bytes.resize(scratch + 4096, 0xcc);
+    check(!system.headless_pan_init(mem, scratch, 0, 360.0f, 2));
+    check(word(scratch + 32) == (uint64_t{2} << 32 | std::bit_cast<uint32_t>(360.0f)));
+    check(!system.headless_pan_matrix(mem, scratch, scratch + 64, 2, 2, scratch + 128));
+    check(word(scratch + 128) == 0 && word(scratch + 136) == 0 && mem.bytes[scratch + 144] == 0xcc);
+    put(scratch + 192, scratch + 256);
+    put(scratch + 200, 1024);
+    put(scratch + 208, uint64_t{2} << 32 | 0x12);
+    check(!system.headless_system_render(mem, 1, scratch + 192, 1));
+    check(std::ranges::all_of(std::span(mem.bytes).subspan(scratch + 256, 1024), [](auto byte) { return byte == 0; }));
+    check(mem.bytes[scratch + 1280] == 0xcc);
+    put(scratch + 200, 1023);
+    fails("invalid_ngs2_silent_output", [&] { system.headless_system_render(mem, 1, scratch + 192, 1); });
+
+    // A RESET block with no repeats expires on the second grain. Pausing
+    // and rejecting an output buffer leave the remaining time intact.
+    put(add + 8, data - 1024);
+    put(block + 8, 514 * 2);
+    put(block + 16, 0);
+    put(block + 24, 514);
+    check(!system.headless_voice_control(mem, 0x1000, add, direct));
+    put(event + 8, 1);
+    check(!headless_run());
+    auto render_silence = [&] { return system.headless_system_render(mem, 1, scratch + 192, 1); };
+    put(scratch + 200, 1024);
+    check(!render_silence() && system.voice_playing(0x1000));
+    put(event + 8, 16);
+    check(!headless_run() && !render_silence());
+    check(!system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 5);
+    put(event + 8, 32);
+    check(!headless_run() && system.voice_playing(0x1000));
+    put(scratch + 200, 1023);
+    fails("invalid_ngs2_silent_output", render_silence);
+    check(system.voice_playing(0x1000));
+    put(scratch + 200, 1024);
+    check(!render_silence() && !system.voice_playing(0x1000));
+    check(!system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 0);
+    check(system.voice_playing(0x10ff)); // Infinite-repeat stereo block.
+    put(event + 8, 1);
+    check(!headless_run() && !render_silence() && system.voice_playing(0x1000));
+
+    put(event, uint64_t{0x41100} << 32 | 5);
+    put(event + 8, scratch + 64);
+    const auto before_matrix = mem.writes;
+    check(!headless_run() && mem.writes == before_matrix);
+    put(event + 8, UINT64_MAX);
+    fails("ngs2_command_unreadable", [&] { headless_run(); });
+    check(mem.writes == before_matrix);
+    put(event, uint64_t{0x300} << 32 | 7);
+    put(event + 8, UINT32_MAX);
+    check(!headless_run());
+    check(!system.voice_get_port_info(mem, 0x1000, 0, scratch + 160, 24));
+    check(uint32_t(word(scratch + 160)) == UINT32_MAX);
+
     Ngs2 fresh;
     check(!fresh.mastering_gain(0));
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));

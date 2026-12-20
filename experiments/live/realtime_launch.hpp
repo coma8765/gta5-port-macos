@@ -8,7 +8,9 @@ namespace ps5::runtime::live_profile {
 struct RealtimeOptions {
     std::filesystem::path shader_library;
     std::filesystem::path sample_directory;
+    std::filesystem::path gameplay_directory;
     unsigned frames{1000};
+    std::optional<gpu::Word> extended_after;
     bool headless_audio{};
     bool pad_stdin{};
 };

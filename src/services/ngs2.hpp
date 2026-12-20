@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cmath>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -78,6 +79,21 @@ inline bool ngs2_voice_run_binding(const loader::Binding& binding, uint64_t trap
 }
 
 inline constexpr auto ngs2_voice_get_port_info_nid = "WCayTgob7-o";
+// shadPS4 547a7f54 ngs2.cpp and AnyPS5 Voice.cpp sceNgs2VoiceGetStateFlags.
+inline constexpr auto ngs2_voice_get_state_flags_nid = "rEh728kXk3w";
+inline constexpr char ngs2_voice_query_nid[] = "9eic4AmjGVI";
+inline constexpr char ngs2_pan_init_nid[] = "xa8oL9dmXkM";
+inline constexpr char ngs2_pan_matrix_nid[] = "gbMKV+8Enuo";
+inline constexpr char ngs2_system_render_nid[] = "i0VnXM-C9fc";
+
+template<const char* Nid> inline bool headless_ngs2_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && runtime_function_binding(binding, trap, "libSceNgs2.prx", Nid);
+}
+
+inline bool ngs2_voice_get_state_flags_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_get_state_flags_nid);
+}
 inline bool ngs2_voice_get_port_info_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
            runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_get_port_info_nid);
@@ -422,10 +438,11 @@ public:
                                  uint64_t output, uint64_t size) {
         std::array<uint8_t, 24> info{};
         if (port || size < info.size()) throw std::runtime_error("unsupported_ngs2_port_info");
-        checked_sample(memory, handle);
+        const auto& sample = checked_sample(memory, handle);
         const auto destination = voice_destination(handle);
         checked_submixer(memory, destination);
         const auto volume = gain(handle);
+        std::memcpy(info.data(), &sample.matrix, sizeof(sample.matrix));
         std::memcpy(info.data() + 4, &volume, sizeof(volume));
         std::memcpy(info.data() + 16, &destination, sizeof(destination));
         write_result(memory, output, info);
@@ -468,7 +485,9 @@ public:
             block.frames != block.size / stride || !direct.cpu_contains(p.data, block.size))
             throw std::runtime_error("invalid_ngs2_sampler_block");
         sample.queued = true;
-        sample.has_block = true;
+        sample.block_frames = block.frames;
+        sample.looping = block.repeats == UINT32_MAX;
+        sample.playhead_q14 = 0;
         return 0;
     }
 
@@ -537,7 +556,123 @@ public:
 
     bool any_voice_playing() const { return !playing_.empty(); }
 
+    uint32_t headless_voice_state_flags(cpu::GuestMemory& memory, uint64_t handle, uint64_t output) {
+        constexpr uint32_t in_use = 1, playing = 2, paused = 4, stopped = 8;
+        uint32_t flags{};
+        if (handle >= sampler_id && handle - sampler_id < sampler_voices) {
+            (void)checked_sampler(memory, handle);
+            const auto& sample = samples_[handle - sampler_id];
+            if (sample.paused) flags = in_use | paused;
+            if (sample.stopped) flags = in_use | stopped;
+        } else (void)checked_mixer(memory, handle);
+        if (voice_playing(handle)) flags = in_use | playing;
+        write_result(memory, output, std::bit_cast<std::array<uint8_t, 4>>(flags));
+        return 0;
+    }
+
+    uint32_t headless_voice_query(cpu::GuestMemory& memory, uint64_t handle, uint64_t id,
+                                  uint64_t output, uint64_t size) {
+        if (id != 0x4001 || size != 8) throw std::runtime_error("unsupported_ngs2_voice_info");
+        (void)checked_sampler(memory, handle);
+        const auto channels = samples_[handle - sampler_id].channels;
+        write_result(memory, output, std::bit_cast<std::array<uint8_t, 8>>(std::array{channels, 0u}));
+        return 0;
+    }
+
+    // The silent path preserves PanWork's typed geometry and publishes zero
+    // gains. No DSP or device is involved.
+    uint32_t headless_pan_init(cpu::GuestMemory& memory, uint64_t output, uint64_t angles,
+                               float unit, uint64_t count) {
+        constexpr float degrees = 360.0f, radians = 2 * std::numbers::pi_v<float>;
+        constexpr std::array defaults{
+            std::array{90.f,270.f,0.f,0.f,0.f,0.f,0.f}, std::array{40.f,110.f,250.f,320.f,0.f,0.f,0.f},
+            std::array{0.f,40.f,110.f,250.f,320.f,0.f,0.f}, std::array{0.f,40.f,110.f,150.f,210.f,250.f,320.f},
+        };
+        constexpr std::array orders{
+            std::array{1,0,0,0,0,0,0}, std::array{1,3,2,0,0,0,0},
+            std::array{2,1,4,3,0,0,0}, std::array{2,1,4,6,5,3,0},
+        };
+        if (!angles && !count) count = 7;
+        const auto layout = pan_layout(count);
+        if (angles && unit != degrees && unit != radians) throw std::runtime_error("invalid_ngs2_pan_angle");
+        PanWork work{};
+        work.unit = unit == radians ? radians : degrees;
+        work.speakers = uint32_t(count);
+        if (angles) {
+            std::array<float, 7> input{};
+            auto bytes = std::span(reinterpret_cast<uint8_t*>(input.data()), count * sizeof(float));
+            if (memory.read(angles, bytes) != cpu::CopyResult::ok) throw std::runtime_error("ngs2_pan_unreadable");
+            for (size_t i = 0; i < count; ++i) {
+                const auto angle = input[orders[layout][i]];
+                if (!std::isfinite(angle)) throw std::runtime_error("invalid_ngs2_pan_angle");
+                const auto wrapped = std::fmod(angle, work.unit);
+                work.angles[i] = wrapped < 0 ? wrapped + work.unit : wrapped;
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i) work.angles[i] = defaults[layout][i] * (work.unit / degrees);
+        }
+        work.angles[count] = work.angles[0] + work.unit;
+        write_result(memory, output, std::bit_cast<std::array<uint8_t, 40>>(work));
+        return 0;
+    }
+
+    uint32_t headless_pan_matrix(cpu::GuestMemory& memory, uint64_t work, uint64_t params,
+                                 uint64_t count, uint64_t format, uint64_t output) {
+        if (count > 8 || (format != 1 && format != 2 && format != 6 && format != 8) || !params || !output)
+            throw std::runtime_error("unsupported_ngs2_pan_matrix");
+        const auto layout = sampler_command<PanWork>(memory, work);
+        (void)pan_layout(layout.speakers);
+        if (layout.unit != 360.0f && layout.unit != 2 * std::numbers::pi_v<float>)
+            throw std::runtime_error("invalid_ngs2_pan_angle");
+        std::array<uint8_t, 128> input{};
+        if (memory.read(params, std::span(input).first(count * 16)) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_pan_unreadable");
+        const std::array<uint8_t, 256> gains{};
+        if (count) write_result(memory, output, std::span(gains).first(count * format * sizeof(float)));
+        return 0;
+    }
+
+    uint32_t headless_system_render(cpu::GuestMemory& memory, uint64_t handle, uint64_t buffers, uint64_t count) {
+        if (!lookup(handle) || count != 1) throw std::runtime_error("unsupported_ngs2_silent_render");
+        struct Output { uint64_t address, bytes; uint32_t format, channels; };
+        static_assert(sizeof(Output) == 24);
+        const auto output = sampler_command<Output>(memory, buffers);
+        const auto width = output.format == 0x12 || output.format == 0x13 ? 2u :
+                           output.format == 0x18 || output.format == 0x19 ? 4u : 0u;
+        constexpr uint32_t grain = 256;
+        const uint64_t size = uint64_t(output.channels) * width * grain;
+        if (!size || output.channels > 8 || size > output.bytes || overlap(buffers, sizeof(Output), output.address, size))
+            throw std::runtime_error("invalid_ngs2_silent_output");
+        const std::array<uint8_t, 8192> silence{};
+        write_result(memory, output.address, std::span(silence).first(size));
+        // Supported sampler and system rates are both 48 kHz. Match the
+        // reference's Q14 pitch step and four-frame lookahead without PCM.
+        // AnyPS5 at 7251c7a, src/Sampler.cpp:72-116 and src/Render.cpp:139-157.
+        const auto* rack = lookup_rack(sampler_handle);
+        for (size_t i = 0; rack && i < rack->voices; ++i) {
+            auto& sample = samples_[i];
+            sample.stopped = false;
+            const auto voice = rack->first_voice + i;
+            if (!sample.block_frames || sample.looping || !voice_playing(voice)) continue;
+            const auto step = std::min(uint32_t(sample.pitch * 16384.0f), 65535u);
+            sample.playhead_q14 += uint64_t(step) * grain;
+            if ((sample.playhead_q14 >> 14) + 4 > sample.block_frames) playing_.erase(voice);
+        }
+        return 0;
+    }
+
 private:
+    struct PanWork { std::array<float, 8> angles; float unit; uint32_t speakers; };
+    static_assert(sizeof(PanWork) == 40);
+    static size_t pan_layout(uint64_t speakers) {
+        switch (speakers) {
+        case 2: return 0;
+        case 4: return 1;
+        case 5: return 2;
+        case 7: return 3;
+        default: throw std::runtime_error("unsupported_ngs2_pan_speakers");
+        }
+    }
     uint32_t set_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, float maximum) {
         const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
         const float gain = std::bit_cast<float>(record[2]);
@@ -550,9 +685,13 @@ private:
     struct Sample {
         uint32_t channels{};
         float pitch{1.0f};
+        int32_t matrix{};
+        uint32_t block_frames{};
+        uint64_t playhead_q14{};
         bool queued{};
-        bool has_block{};
+        bool looping{};
         bool paused{};
+        bool stopped{};
     };
     std::array<Sample, sampler_voices> samples_{};
 
@@ -577,16 +716,30 @@ private:
 
     uint32_t headless_command(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
         const auto words = sampler_command<std::array<uint32_t, 4>>(memory, command);
+        if (words[0] == 5) { // Matrix zero. Rack defaults reserve one matrix.
+            if (handle >= sampler_id && handle - sampler_id < sampler_voices)
+                (void)checked_sampler(memory, handle);
+            else (void)checked_mixer(memory, handle);
+            constexpr size_t max_levels = 37 * 37;
+            const auto count = words[1] >> 16;
+            const auto address = uint64_t(words[2]) | (uint64_t(words[3]) << 32);
+            if ((words[1] & 0xffff) != 0x1100 || !count || count > max_levels || !address)
+                throw std::runtime_error("invalid_silent_ngs2_matrix");
+            std::array<uint8_t, max_levels * sizeof(float)> levels{};
+            if (memory.read(address, std::span(levels).first(count * sizeof(float))) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_command_unreadable");
+            return 0; // Validation only. Silent playback does not use matrix levels.
+        }
         if (handle < sampler_id || handle - sampler_id >= sampler_voices) {
             if (words[0] == 6) return mixer_gain(memory, handle, command, 1);
             return voice_run(memory, handle, command, 1);
         }
         if (!sampler_ready(handle)) return sampler_run(memory, handle, command, 1);
         if (words[0] == 6) return sampler_gain(memory, handle, command, 1);
-        // Port zero selects matrix zero in the supported silent routing.
-        if (words[0] == 7 && words[1] == 0x300 && !words[2]) {
-            (void)checked_sample(memory, handle);
+        if (words[0] == 7 && words[1] == 0x300 && (words[2] == 0 || words[2] == UINT32_MAX)) {
+            auto& sample = checked_sample(memory, handle);
             checked_submixer(memory, voice_destination(handle));
+            sample.matrix = std::bit_cast<int32_t>(words[2]);
             return 0;
         }
         auto& sample = checked_sample(memory, handle);
@@ -595,14 +748,19 @@ private:
             throw std::runtime_error("unsupported_ngs2_voice_event");
         switch (words[2]) {
         case 1: // PLAY
-            if (!sample.has_block) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+            if (!sample.block_frames) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+            sample.playhead_q14 = 0;
             sample.queued = sample.paused = false;
+            sample.stopped = false;
             playing_.insert(handle);
             break;
         case 2: // STOP
         case 4: // STOP_IMM
         case 8: // KILL
-            if (words[2] != 2) sample.has_block = sample.queued = false;
+            if (words[2] != 2) {
+                sample.block_frames = 0;
+                sample.queued = sample.stopped = false;
+            } else if (voice_playing(handle) || sample.paused) sample.stopped = true;
             sample.paused = false;
             playing_.erase(handle);
             break;

@@ -59,7 +59,8 @@ inline bool fused_scalar(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
 // operand order (VEX.vvvv, old destination, ModRM.rm). Classify through
 // bit patterns so host NaN handling cannot change the result or FP state.
 template<class Word>
-inline bool fma213_nonfinite(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
+inline bool fma213_nonfinite(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr,
+                             Word product_sign_flip, Word addend_sign_flip) {
     using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
     constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
     constexpr auto infinity = std::bit_cast<Word>(std::numeric_limits<Float>::infinity());
@@ -80,16 +81,17 @@ inline bool fma213_nonfinite(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
     const auto a = magnitude(dst), b = magnitude(lhs), c = magnitude(rhs);
     if (a < infinity && b < infinity && c < infinity) return false;
     const bool infinite_product = a == infinity || b == infinity;
-    const auto product_sign = (dst ^ lhs) & sign;
+    const auto product_sign = ((dst ^ lhs) & sign) ^ product_sign_flip;
+    const auto signed_addend = rhs ^ addend_sign_flip;
     if ((infinite_product && (!a || !b)) ||
-        (infinite_product && c == infinity && (rhs & sign) != product_sign)) {
+        (infinite_product && c == infinity && (signed_addend & sign) != product_sign)) {
         mxcsr |= 1;
         dst = sign | infinity | quiet;
         return true;
     }
     for (const auto operand : {a, b, c})
         if (operand && operand < minimum) mxcsr |= 2;
-    dst = infinite_product ? product_sign | infinity : rhs;
+    dst = infinite_product ? product_sign | infinity : signed_addend;
     return true;
 }
 
@@ -148,9 +150,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_MXCSR, mxcsr) || !write(UC_X86_REG_YMM0 + reg, dst)) return {};
         return {pc + 4};
     }
-    // VFMADD213SS/SD dst = (dst * VEX.vvvv) + ModRM.rm. Preserve the
-    // other XMM lanes of dst and zero the high half of YMM.
-    if (map == 2 && pp == 1 && !wide && direct && opcode == 0xa9) {
+    // Register scalar FMA213 add/subtract and their negated-product forms.
+    // Preserve the other XMM lanes of dst and zero the high half of YMM.
+    if (map == 2 && pp == 1 && !wide && direct && (opcode & 0xf9) == 0xa9) {
         if (decoded_size && decoded_size != 5) return delegate;
         auto apply = [&](auto word) -> const char* {
             using Word = decltype(word);
@@ -161,8 +163,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 !read(UC_X86_REG_XMM0 + rm, b) || !read(UC_X86_REG_MXCSR, mxcsr))
                 return "fma_state_unreadable";
             if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
-            if (!fma213_nonfinite(dst[0], a[0], b[0], mxcsr) &&
-                !fused_scalar(dst[0], a[0], b[0], mxcsr)) return "fma_host_environment_failed";
+            constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
+            const Word product_sign_flip = opcode & 4 ? sign : 0;
+            const Word addend_sign_flip = opcode & 2 ? sign : 0;
+            if (!fma213_nonfinite(dst[0], a[0], b[0], mxcsr, product_sign_flip, addend_sign_flip)) {
+                dst[0] ^= product_sign_flip;
+                if (!fused_scalar(dst[0], a[0], b[0] ^ addend_sign_flip, mxcsr))
+                    return "fma_host_environment_failed";
+            }
             if (!write(UC_X86_REG_MXCSR, mxcsr) || !write(UC_X86_REG_YMM0 + reg, dst))
                 return "fma_state_write_failed";
             return nullptr;

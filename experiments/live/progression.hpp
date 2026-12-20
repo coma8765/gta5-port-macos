@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/bounded.hpp"
+#include "progression_input.hpp"
 
 #include <filesystem>
 
@@ -15,10 +16,33 @@ class LiveProgression {
     };
     std::array<Slot, 2> slots{};
     gpu::Word last_sequence{};
+    bool controlled{};
+    bool controlling{};
+    std::filesystem::path cross_frame;
+    CrossPulse cross_pulse{};
 public:
-    explicit LiveProgression(std::filesystem::path run_directory) : directory(std::move(run_directory)) {}
+    explicit LiveProgression(std::filesystem::path run_directory, bool step_input = false)
+        : directory(std::move(run_directory)), controlled(step_input) {}
     void record(const Result&);
     SubmissionDisposition submit(const Result&, cpu::Engine&, std::stop_token);
+    services::Pad::Input sample_pad();
 };
+struct RealtimeFrameTiming;
+class RealtimeGameplay {
+    std::filesystem::path directory;
+    std::filesystem::path cross_frame;
+    CrossPulse cross_pulse{};
+    std::string last_color;
+    bool menu_seen{};
+public:
+    bool finish{};
+    size_t nonblack_pixels{};
+    explicit RealtimeGameplay(std::filesystem::path);
+    void retired(const Result&, cpu::Engine&, std::stop_token, const RealtimeFrameTiming&,
+                 std::span<const uint8_t>);
+    void failed(const Result&, std::string_view);
+    services::Pad::Input sample_pad();
+};
+std::string record_live_submission(const std::filesystem::path&, const Result&);
 std::string registration_receipt(const Result&, std::span<const uint8_t>);
 }
