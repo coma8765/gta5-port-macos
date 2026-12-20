@@ -129,6 +129,7 @@ void execute(bool tail) {
     const auto nested = run(second);
     check(nested.rsp == top - (tail ? 24 : 40) && nested.rax == 7, "bad nested call");
     check(callbacks.accepts_tail(nested, first + 10) == tail, "wrong tail classification");
+    check(callbacks.accepts_nested_call(nested) == !tail, "wrong nested service classification");
     if (tail) {
         auto wrong = nested;
         ++wrong.fs;
@@ -140,7 +141,7 @@ void execute(bool tail) {
         check(!callbacks.accepts_tail(wrong, first + 10), "copied return link accepted");
         reject("invalid_scoped_callback_nesting", [&] { callbacks.enter(second, wrong, first + 10); });
         put(*engine, nested.rsp, outer + 9);
-        check(!callbacks.accepts_tail(nested, first + 10), "changed link accepted");
+        check(!callbacks.accepts_tail(nested, first + 10) && !callbacks.accepts_nested_call(nested), "changed link accepted");
         reject("invalid_scoped_callback_nesting", [&] { callbacks.enter(second, nested, outer + 9); });
         put(*engine, nested.rsp, first + 10);
         put(*engine, start.rsp, entry);

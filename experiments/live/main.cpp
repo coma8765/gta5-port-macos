@@ -33,7 +33,8 @@ extern const char live_build_id[];
 
 extern char** environ;
 namespace {
-volatile std::sig_atomic_t interrupted;
+static_assert(std::atomic_bool::is_always_lock_free);
+std::atomic_bool interrupted{};
 void interrupt(int) { interrupted = 1; }
 
 // Keep qualification outside the guest deadline. Use this build's tests,

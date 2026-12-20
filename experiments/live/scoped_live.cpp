@@ -42,7 +42,7 @@ uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, Progress& progress,
-             const volatile std::sig_atomic_t& interrupted) {
+             const std::atomic_bool& interrupted) {
     using scoped_detail::check;
     services::ScopedVm vm;
     services::ScopedDirect direct;
@@ -102,16 +102,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         check(regs.rsp >= top - scoped_stack_size && regs.rsp <= top - 8 &&
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
         progress.caller = std::bit_cast<uint64_t>(bytes);
-        check(bridge.accepts_tail(regs, progress.caller) || std::ranges::any_of(image.module.segments, [&](const auto& s) {
+        check(bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
+              std::ranges::any_of(image.module.segments, [&](const auto& s) {
             return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
                    progress.caller - image.bias - s.vaddr < s.filesz;
-        }), "invalid_scoped_return");
+        })), "invalid_scoped_return");
         check(!b.deferred, "unresolved_call");
         // prepare_scoped_entry qualified the immutable catalog and binding.
         // Recheck mutable guest state before each provider has side effects.
-        check(b.selected && b.value == pc && b.selected->address == pc &&
-              engine.memory().read(b.target, bytes) == cpu::CopyResult::ok &&
-              std::bit_cast<uint64_t>(bytes) == pc, "invalid_scoped_call");
+        auto live_slot = [&](const loader::Binding& slot) {
+            return slot.value == pc && slot.selected && slot.selected->address == pc &&
+                   slot.symbol == b.symbol && slot.required.module == b.required.module &&
+                   engine.memory().read(slot.target, bytes) == cpu::CopyResult::ok &&
+                   std::bit_cast<uint64_t>(bytes) == pc;
+        };
+        // A PLT reference and an eager function pointer may share one trap.
+        check(live_slot(b) || std::ranges::any_of(plan.bindings, live_slot), "invalid_scoped_call");
         const auto& nid = progress.nid;
         if (!progress.calls)
             check(b.required.module == "libc.prx" && nid == "bzQExy189ZI" &&
@@ -136,7 +142,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 [&](auto start, auto size) { return vm.contains(start, size); },
                 [&](auto start, auto size) { return direct.contains(start, size); });
         else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
-            if (nid == services::scoped_direct_nids[2] && mappings.overlaps_physical(regs.rdi, regs.rsi))
+            if (nid == services::scoped_direct_nids[2] && direct.valid_span(regs.rdi, regs.rsi) &&
+                mappings.overlaps_physical(regs.rdi, regs.rsi))
                 value = 0x80020010u; // EBUSY, active mapping
             else value = direct.dispatch(nid, engine.memory(), regs);
         } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid))
@@ -163,7 +170,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 }
 
-int run_scoped_live(const char* source, const volatile std::sig_atomic_t& interrupted) {
+int run_scoped_live(const char* source, const std::atomic_bool& interrupted) {
     Progress progress;
     std::unique_ptr<cpu::Engine> engine;
     try {

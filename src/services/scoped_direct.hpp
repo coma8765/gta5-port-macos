@@ -28,6 +28,11 @@ public:
     static constexpr uint64_t capacity = 13824ull << 20;
     static constexpr size_t max_blocks = 4096;
 
+    static bool valid_span(uint64_t start, uint64_t length) {
+        return length && !(start % page) && !(length % page) &&
+               length <= capacity && start <= capacity - length;
+    }
+
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& regs) {
         if (nid == scoped_direct_nids[0]) return capacity;
         if (nid == scoped_direct_nids[1])
@@ -82,11 +87,6 @@ private:
     struct Mapping { uint64_t start, end; };
     std::vector<Mapping> mapped;
     bool installing{};
-
-    static bool valid_span(uint64_t start, uint64_t length) {
-        return length && !(start % page) && !(length % page) &&
-               length <= capacity && start <= capacity - length;
-    }
 
     const Block* allocation(uint64_t start, uint64_t end) const {
         const auto after = std::ranges::upper_bound(blocks, start, {}, &Block::start);

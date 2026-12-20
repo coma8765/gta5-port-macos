@@ -69,6 +69,10 @@ public:
         targets[(pc - base) / stride] = target;
     }
 
+    bool accepts_nested_call(const cpu::Registers& regs) const {
+        return !depth || (regs.fs == frames[depth - 1].fs && regs.rsp < frames[depth - 1].rsp - 16);
+    }
+
     // A tail JMP leaves the trampoline CALL's return address on top of
     // the stack. Only the innermost live frame can own this continuation.
     bool accepts_tail(const cpu::Registers& regs, uint64_t caller) const {
@@ -90,7 +94,7 @@ public:
         if (depth == frames.size()) throw std::runtime_error("scoped_callback_depth");
         const bool trampoline = caller >= base && caller < base + page;
         if (trampoline ? !accepts_tail(regs, caller)
-                       : depth && (regs.fs != frames[depth - 1].fs || regs.rsp >= frames[depth - 1].rsp - 16))
+                       : !accepts_nested_call(regs))
             throw std::runtime_error("invalid_scoped_callback_nesting");
         for (size_t i = 0; i < depth; ++i)
             if (targets[(frames[i].pc - base) / stride] == targets[(pc - base) / stride])
