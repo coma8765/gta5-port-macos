@@ -19,6 +19,7 @@
 #include "services/scoped_web.hpp"
 #include "services/scoped_offline.hpp"
 #include "services/scoped_np.hpp"
+#include "services/scoped_json.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
@@ -149,6 +150,11 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+        }
+        if (dep.dependency == "libSceJson2.prx" && dep.module == "libSceJson" &&
+            dep.library == "libSceJson2" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
+            dep.startup = NativeStartup::stateless;
+            install_group(services::scoped_json_nids, 0x540);
         }
         if (dep.dependency == "libSceNpCppWebApi.prx" && dep.library == "libSceNpCppWebApi")
             install_group(services::scoped_np_nids, 0x4c0);

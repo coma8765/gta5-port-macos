@@ -89,6 +89,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedWeb web;
     services::ScopedOffline offline;
     services::ScopedNp np;
+    services::ScopedJson json;
     ScopedUds uds;
     services::Agc agc;
     services::SystemStatus system;
@@ -112,6 +113,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     heap.enable_secondary_arena();
     services::NativeLibc libc;
     std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
+    allowed.push_back({json_pure_virtual, json_pure_virtual + 1});
     ScopedCallbacks initial;
     uint64_t init_trap{};
     for (const auto& [pc, binding] : startup.targets) {
@@ -165,6 +167,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             continue;
         }
         check(pc != callbacks && pc != callbacks + 1, "scoped_exit");
+        check(pc != json_pure_virtual, "json_allocator_pure_virtual");
         check(!objects.traps().contains(pc), "unsupported_virtual_call");
         if (bridge.finish(pc, regs, engine.memory())) {
             if (init_trap && pc == init_trap + 14)
@@ -233,7 +236,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))
+            if (b.required.module == "libSceJson2.prx") {
+                check(np.json_loaded(), "json_module_not_loaded");
+                value = json.dispatch(nid, engine.memory(), regs, json_allocator_vptr);
+            } else if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))
                 value = np.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
                 value = offline.share(nid);

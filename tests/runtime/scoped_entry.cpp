@@ -312,6 +312,11 @@ int main() try {
     check(read(app.plan.bindings[1].value, uint16_t{}) == 0xc3cc &&
           read(app.plan.bindings[2].value, uint16_t{}) == 0xc3cc &&
           read(callbacks, uint16_t{}) == 0xcccc, "wrong callable stubs");
+    check(read(json_pure_virtual, uint8_t{}) == 0xcc && !read(json_allocator_vptr - 16) &&
+          !read(json_allocator_vptr - 8) && mem.write(json_allocator_vptr, byte) == cpu::CopyResult::protected_access,
+          "unsafe JSON allocator table");
+    for (unsigned i = 0; i < 6; ++i)
+        check(read(json_allocator_vptr + 8 * i) == json_pure_virtual, "wrong JSON allocator target");
     for (auto pc : {read(bias + data + 32), app.plan.bindings.back().value})
         check(startup.targets.contains(pc) && read(pc, uint8_t{}) == 0xcc &&
               read(pc + 1, uint8_t{}) != 0xc3, "unsupported return enabled");

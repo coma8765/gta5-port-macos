@@ -13,6 +13,11 @@ namespace ps5::runtime::live_profile {
 inline constexpr uint64_t scoped_fs = 0x60000000;
 inline constexpr uint64_t scoped_stack_size = 8u << 20;
 
+// AnyPS5 7251c7a8 libSceJson2/Export.cpp JsonMemAllocatorVtable.
+// The first three callback bytes are reserved for startup and worker exit.
+inline constexpr uint64_t json_pure_virtual = callbacks + 3;
+inline constexpr uint64_t json_allocator_vptr = callbacks + 0x20;
+
 namespace scoped_detail {
 inline void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
@@ -234,6 +239,10 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     }
     engine.map(callbacks, page, 5);
     engine.write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
+    engine.write(json_pure_virtual, std::array<uint8_t, 1>{0xcc});
+    std::array<uint64_t, 8> table{};
+    std::fill(table.begin() + 2, table.end(), json_pure_virtual);
+    engine.write(json_allocator_vptr - 16, std::bit_cast<std::array<uint8_t, sizeof(table)>>(table));
     engine.map(scoped_fs - tls_pages, tls_pages + page, 6);
     if (m.tls && m.tls->filesz) {
         std::vector<uint8_t> data(m.tls->filesz);

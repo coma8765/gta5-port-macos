@@ -1,5 +1,6 @@
 #include "scoped_providers.hpp"
 #include "runtime/generated_startup.hpp"
+#include "services/scoped_json.hpp"
 
 #include <bit>
 
@@ -28,6 +29,60 @@ template<class T> T load(cpu::Engine& engine, uint64_t address) {
     std::array<uint8_t, sizeof(T)> bytes{};
     engine.read(address, bytes);
     return std::bit_cast<T>(bytes);
+}
+
+void json_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 9> expected{
+        "-hJRce8wn1U", "OcAgPxcq5Vk", "WSOuge5IsCg", "I2QC8PYhJWY", "Eu95jmqn5Rw",
+        "cK6bYHf-Q5E", "RujUxbr3haM", "IXW-z8pggfg", "PR5k1penBLM"};
+    check(services::scoped_json_nids == expected, "JSON export identity");
+    const auto& [alloc_ctor, alloc_dtor, params_ctor, set_alloc, set_size,
+                 ctor, dtor, init, term] = expected;
+    constexpr uint64_t allocator = slots + 0xb00, params = allocator + 16;
+    constexpr uint64_t self = params + 48, other = self + 1, vptr = slots + 0xc00;
+    constexpr uint64_t invalid = 0x80848120, already = 0x80848111, inactive = 0x80848110;
+    services::ScopedJson json;
+    auto call = [&](std::string_view id, uint64_t object, uint64_t a = 0, uint64_t b = 0) {
+        return json.dispatch(id, engine.memory(), {.rdi = object, .rsi = a, .rdx = b}, vptr);
+    };
+    using Page = std::array<uint8_t, 4096>;
+    const auto original = load<Page>(engine, slots);
+    std::array<uint8_t, 80> poison;
+    poison.fill(0xa5);
+    engine.write(allocator, poison);
+    check(!call(alloc_ctor, allocator) && load<uint64_t>(engine, allocator) == vptr &&
+          load<uint8_t>(engine, allocator + 8) == 0xa5, "JSON allocator guest vptr");
+    using Params = std::array<uint64_t, 5>;
+    check(!call(params_ctor, params) && load<Params>(engine, params) == Params{0,0,0,2,0} &&
+          load<uint8_t>(engine, params + 40) == 0xa5, "JSON parameter defaults");
+    check(!call(ctor, self) && !load<uint8_t>(engine, self) && load<uint8_t>(engine, other) == 0xa5 &&
+          !call(ctor, other) && call(term, self) == inactive, "JSON initializer byte");
+    check(call(init, self) == invalid && call(init, self, params) == invalid &&
+          !load<uint8_t>(engine, self), "JSON missing parameters or allocator");
+    engine.write(params + 24, std::array<uint8_t, 1>{3});
+    check(!call(set_alloc, params, allocator, token) && !call(set_size, params, token + 1) &&
+          load<Params>(engine, params) == Params{allocator,token,token+1,3,0} &&
+          call(init, self, params) == invalid, "JSON parameter setters and invalid format");
+    engine.write(params + 24, std::array<uint8_t, 1>{2});
+    engine.write(slots + 4096 - poison.size(), poison);
+    const auto before = load<Page>(engine, slots);
+    stops("invalid_json_memory", [&] { call(params_ctor, slots + 4096 - 32); });
+    stops("invalid_json_memory", [&] { call(init, text, params); });
+    stops("unsupported_json_call", [&] { call("qQZGdYkEytk", self); }); // D2 is outside this scope.
+    check(load<Page>(engine, slots) == before, "JSON rejected call mutated guest memory");
+    check(!call(init, self, params) && load<uint8_t>(engine, self) == 1 &&
+          call(init, self) == already && call(init, other, params) == already &&
+          !load<uint8_t>(engine, other) && call(term, other) == inactive,
+          "JSON duplicate initialization or wrong owner");
+    services::ScopedJson independent;
+    check(!independent.dispatch(init, engine.memory(), {.rdi = other, .rsi = params}, vptr) &&
+          !independent.dispatch(term, engine.memory(), {.rdi = other}, vptr) &&
+          !call(term, self) && !load<uint8_t>(engine, self) && call(term, self) == inactive,
+          "JSON session isolation and termination");
+    check(!call(init, other, params) && !call(dtor, other) && !load<uint8_t>(engine, other) &&
+          call(term, other) == inactive && !call(alloc_dtor, allocator) &&
+          load<uint64_t>(engine, allocator) == vptr, "JSON destructor cleanup");
+    engine.write(slots, original);
 }
 
 loader::Plan make_plan() {
@@ -140,6 +195,7 @@ int main() try {
     auto engine = cpu::unicorn();
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
+    json_lifecycle(*engine);
     {
         ScopedUds uds;
         auto call = [&](auto nid, uint64_t a, uint64_t b = 0) {
