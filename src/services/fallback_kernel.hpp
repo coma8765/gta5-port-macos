@@ -9,6 +9,9 @@
 namespace ps5::services {
 // libkernel.prx / libkernel only. NIDs from claimore22/ps5rs 6122a08e,
 // data/stubs/by_library/libkernel.txt. Reuse the existing counter identities.
+inline constexpr std::array<std::string_view, 3> scoped_aio_nids{
+    "nu4a0-arQis", "vYU8P9Td2Zo", "9WK-vhNXimw"
+};
 inline constexpr std::string_view scoped_tid_nid = "EI-5-jlq2dE";
 inline constexpr std::array<std::string_view, 8> fallback_kernel_nids{
     "4J2sUJmuHZQ", counter_nid, counter_frequency_nid, "g0VTBxfJyu0",
@@ -41,6 +44,31 @@ public:
         // Pthread/src/Thread.cpp scePthreadGetthreadid. Only the initial
         // thread exists in this session. This is distinct from its FS token.
         if (nid == scoped_tid_nid) return 100000;
+        // AnyPS5 7251c7a8 libkernel/Aio/src/Aio.cpp:353-375. Initialization
+        // consumes no state. Request submission has a separate ABI.
+        if (nid == scoped_aio_nids[1]) return 0;
+        if (nid == scoped_aio_nids[0] || nid == scoped_aio_nids[2]) {
+            if (!r.rdi) throw std::runtime_error("null_aio_param");
+            auto store = [&](const auto& words) {
+                auto bytes = std::bit_cast<std::array<uint8_t, sizeof(words)>>(words);
+                return r.rdi <= UINT64_MAX - (bytes.size() - 1) &&
+                       memory.write(r.rdi, bytes) == cpu::CopyResult::ok;
+            };
+            if (nid == scoped_aio_nids[0]) {
+                constexpr uint32_t split = 1u << 20;
+                constexpr std::array<uint32_t, 15> defaults{
+                    32, 32, 1, split, split, 32, 32, 1, split, split, 32, 32, 0, 0, 0};
+                if (!store(defaults)) throw std::runtime_error("aio_param_write_denied");
+                return 0;
+            }
+            const std::array words{uint32_t(r.rsi), uint32_t(r.rdx), uint32_t(r.rcx),
+                                   uint32_t(r.r8), uint32_t(r.r9)};
+            const auto& [window, delayed, enabled, size, chunk] = words;
+            if (window > 128 || delayed > 128 || enabled > 1 ||
+                (enabled && (!size || size > 0x1000000 || !chunk || chunk > 0x1000000)))
+                return 0x80020016;
+            return store(words) ? 0 : 0x8002000e;
+        }
         if (nid == counter_frequency_nid) return Counter::frequency();
         if (nid == counter_nid) return Counter(origin).read(sample());
         if (nid == "4J2sUJmuHZQ") {

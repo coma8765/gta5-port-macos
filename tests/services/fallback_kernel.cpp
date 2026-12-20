@@ -87,7 +87,33 @@ void thread_specific_data() {
 }
 }
 
+void aio_parameters() {
+    struct Params final : cpu::GuestMemory {
+        std::array<uint32_t, 15> words{};
+        unsigned writes{};
+        cpu::CopyResult read(uint64_t, std::span<uint8_t>) override { throw std::logic_error("read"); }
+        cpu::CopyResult write(uint64_t addr, std::span<const uint8_t> bytes) override {
+            if (addr != 42) return cpu::CopyResult::unmapped;
+            check(bytes.size() == 60 || bytes.size() == 20);
+            std::memcpy(words.data(), bytes.data(), bytes.size());
+            ++writes;
+            return cpu::CopyResult::ok;
+        }
+    } m;
+    services::FallbackKernel kernel;
+    check(kernel.dispatch("vYU8P9Td2Zo", m, {}) == 0 && !m.writes);
+    check(kernel.dispatch("nu4a0-arQis", m, {.rdi = 42}) == 0);
+    check(m.words == std::array<uint32_t,15>{32,32,1,1048576,1048576,32,32,1,1048576,1048576,32,32,0,0,0});
+    check(kernel.dispatch("9WK-vhNXimw", m, {.rdi = 42, .rsi = UINT32_MAX}) == 0x80020016);
+    check(kernel.dispatch("9WK-vhNXimw", m, {.rdi = 42, .rcx = 1}) == 0x80020016);
+    check(kernel.dispatch("9WK-vhNXimw", m, {.rdi = UINT64_MAX}) == 0x8002000e && m.writes == 1);
+    check(kernel.dispatch("9WK-vhNXimw", m, {.rdi = 42, .rsi = 128, .rdx = 3, .rcx = 1,
+                                           .r8 = 0x1000000, .r9 = 64}) == 0);
+    check(m.writes == 2 && m.words[0] == 128 && m.words[4] == 64 && m.words[5] == 32);
+}
+
 int main() {
+    aio_parameters();
     thread_specific_data();
     NoMemory memory;
     const cpu::Registers regs{.rdi = UINT64_MAX, .rsi = UINT64_MAX};
