@@ -14,6 +14,7 @@
 #include <iomanip>
 #include <map>
 #include <mutex>
+#include <pthread/qos.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
@@ -481,6 +482,8 @@ struct RealtimeProgression::State {
     }
 
     void run() {
+        // Match the guest launch thread's advisory QoS while running Metal work.
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         std::unique_lock lock(mutex);
         for (;;) {
             changed.wait(lock, [&] { return closing || active; });
