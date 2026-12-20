@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,416 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,405 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 220 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 231 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -66,6 +66,8 @@ build/ps5_live "$SOURCE" --execute-scoped
 This diagnostic starts a single guest thread, validates the entry-owned initializer and maps TLS. The [AnyPS5 application heap](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libc/src/ApplicationHeap.cpp#L182-L220) informs the process-parameter path. The launcher checks replacement tables against the relocated image and runs callbacks in the guest. It tracks virtual reservations and direct allocations separately. Checked fixed direct mappings share a cumulative 128 MiB limit across individual and batch requests. Full CPU and GPU read/write permissions allow shared access. The diagnostic records the first rejected direct mapping’s protection, size and status. POSIX and kernel mutex calls share session state. String length scans read up to 4,096 bytes or UTF-16 units. Character classification covers ASCII.
 
 The result reports service calls and the stop reason. A nonzero exit is expected at an unsupported operation. The scoped launcher offers a small set of AnyPS5-derived libc, kernel and real-time clock adapters after registering primary providers. Only missing functions with matching module, library and ABI identities qualify. A failure in a registered provider never triggers a retry through an adapter. The result counts completed fallback calls separately. Thread-specific keys and their values belong to the single scoped thread. A diagnostic stop does not run guest thread destructors. Unrecognized calls still stop at their first use.
+
+For PlayGo the scoped catalog uses module version 256 and library version 1. The local-install adapter follows [AnyPS5's no-metadata rules](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libScePlayGo/Export.cpp). It rejects package chunk metadata, treats chunk IDs 0 through 999 as local when metadata is absent, and never performs downloads. This compatibility behavior does not verify that every asset is present.
 
 The scoped AppContent provider supports the modern initialization contract and one empty guest-only temporary mount. Path metadata for its root is available after mounting. No host directory is created.
 

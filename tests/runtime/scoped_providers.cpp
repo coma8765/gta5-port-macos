@@ -46,7 +46,7 @@ loader::Plan make_plan() {
         b.symbol_index = static_cast<uint32_t>(m.symbols.size());
         b.type = b.symbol_index % 2 ? 1 : 6;
         b.target = b.offset = slots + 8 * (b.symbol_index - 1);
-        b.required = {std::string(call.dependency), 0x209, "257/1", SymbolKind::function, b.symbol};
+        b.required = {std::string(call.dependency), 0x209, call.dependency == "libScePlayGo.prx" ? "256/1" : "257/1", SymbolKind::function, b.symbol};
         b.selected = Provider{b.required, ProviderSource::runtime, call.pc};
         b.decision = BindingDecision::bound;
         b.value = call.pc;
@@ -199,6 +199,23 @@ int main() try {
             if (b.symbol.starts_with(nid)) return *startup.targets.at(load<uint64_t>(*engine, b.target));
         throw std::runtime_error("missing scoped binding");
     };
+    struct LocalTree : content::Tree {
+        std::vector<content::Entry> list(std::string_view) const override { return {}; }
+        std::optional<content::Entry> stat(std::string_view) const override { return {}; }
+        content::Bytes read(std::string_view, uint64_t, size_t) const override {
+            throw std::logic_error("unexpected PlayGo data");
+        }
+    } local;
+    services::ScopedPlayGo playgo(local);
+    check(!playgo.load(131), "PlayGo module load");
+    auto init_call = binding("ts6GlZOKRrE");
+    const auto initialize = [&] {
+        return dispatch_scoped(*engine, libc, init_call, init_call.value, {.rdi = slots+2304},
+                               &files, nullptr, &playgo);
+    };
+    check(!initialize(), "PlayGo initialize");
+    init_call.required.version = init_call.selected->identity.version = "257/1";
+    stops("invalid_scoped_call", initialize);
     services::ScopedAppContent app;
     auto content_call = [&](std::string_view nid, cpu::Registers regs) {
         const auto& b = binding(nid);

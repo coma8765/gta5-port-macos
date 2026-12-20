@@ -3,6 +3,7 @@
 #include "scoped_fallback.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_app_content.hpp"
+#include "services/scoped_playgo.hpp"
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
 #include "services/scoped_vm.hpp"
@@ -32,7 +33,7 @@ struct ScopedCall {
 inline constexpr auto scoped_calls = [] {
     using namespace services;
     std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
-                           native_web_nids.size() + scoped_app_content_nids.size()> calls{};
+                           native_web_nids.size() + scoped_app_content_nids.size() + scoped_playgo_nids.size()> calls{};
     size_t i = 0;
     auto add = [&](std::string_view dep, std::string_view nid, bool terminal) {
         calls[i] = {dep, nid, scoped_services + 2 * i, terminal};
@@ -42,6 +43,7 @@ inline constexpr auto scoped_calls = [] {
     for (auto trap : native_libc_terminals) add("libc.prx", trap.nid, true);
     for (auto nid : native_web_nids) add("libSceNpCppWebApi.prx", nid, false);
     for (auto nid : scoped_app_content_nids) add("libSceAppContent.prx", nid, false);
+    for (auto nid : scoped_playgo_nids) add("libScePlayGo.prx", nid, false);
     return calls;
 }();
 
@@ -51,6 +53,8 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     options.scoped_native = true;
     add_offline_dependencies(options);
     auto& catalog = options.native_dependencies;
+    catalog.push_back({"libScePlayGo.prx", "libScePlayGo", "libScePlayGo",
+                       0x100, 1, 0x209, NativeStartup::stateless, {}});
     catalog.push_back({"libSceAppContent.prx", "libSceAppContentUtil", "libSceAppContent",
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
     catalog.push_back({"libSceNpCppWebApi.prx", "libSceNpCppWebApi", "libSceNpCppWebApi",
@@ -145,7 +149,8 @@ inline bool scoped_value(const loader::Binding& b, const services::NativeObjects
 inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
                                 const loader::Binding& b, uint64_t pc, const cpu::Registers& regs,
                                 services::FallbackFiles* files = nullptr,
-                                services::ScopedAppContent* app = nullptr) {
+                                services::ScopedAppContent* app = nullptr,
+                                services::ScopedPlayGo* playgo = nullptr) {
     using namespace loader;
     constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
     if (b.decision != BindingDecision::bound || b.deferred || !b.selected ||
@@ -162,7 +167,7 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
         if (pc != call.pc || !b.symbol.starts_with(call.nid)) continue;
         const auto& id = b.selected->identity;
         if (id.identifier != b.symbol || id.module != call.dependency || id.abi != 0x209 ||
-            id.version != "257/1" || id.kind != SymbolKind::function ||
+            id.version != (call.dependency == "libScePlayGo.prx" ? "256/1" : "257/1") || id.kind != SymbolKind::function ||
             b.required.module != id.module || b.required.identifier != id.identifier ||
             b.required.abi != id.abi || b.required.version != id.version || b.required.kind != id.kind)
             break;
@@ -173,6 +178,10 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
                 files->owns_stream(call.nid == services::fread_nid ? regs.rcx : regs.rdi))
                 return files->dispatch(call.nid, engine.memory(), regs);
             return libc.dispatch(call.nid, engine.memory(), regs);
+        }
+        if (call.dependency == "libScePlayGo.prx") {
+            if (!playgo) throw std::runtime_error("missing_playgo");
+            return playgo->dispatch(call.nid, engine.memory(), regs);
         }
         if (call.dependency == "libSceAppContent.prx") {
             if (!app) throw std::runtime_error("missing_app_content");

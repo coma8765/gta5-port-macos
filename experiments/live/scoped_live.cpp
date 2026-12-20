@@ -77,6 +77,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPosix posix;
     services::ScopedThreadAttrs attrs;
     services::ScopedAppContent app;
+    services::ScopedPlayGo playgo(tree);
     services::Random random;
     services::Counter counter;
     services::FallbackKernel kernel;
@@ -236,9 +237,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
             value = regs.rax;
         else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid)
-            value = app.load(regs.rdi);
+            value = regs.rdi == services::ScopedPlayGo::module_id ? playgo.load(regs.rdi) : app.load(regs.rdi);
         else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
-            value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app);
+            value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo);
         else throw std::runtime_error("unsupported_scoped_service");
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
