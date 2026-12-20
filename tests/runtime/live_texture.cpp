@@ -94,6 +94,7 @@ inline void test_register_snapshots() {
 #include "agc_buffers.hpp"
 #include "stream_copy.hpp"
 #include "agc_copy_guard.hpp"
+#include "runtime/dynamic_import.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -812,7 +813,21 @@ void libc_calls() {
         b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, symbol};
         b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, pc};
         b.decision = loader::BindingDecision::bound;
-        return next_libc_call(ranges, heap, b, exit, 0x800123, updates);
+        const auto cached = dynamic_import(b, pc);
+        const auto call = next_libc_call(ranges, heap, b, exit, 0x800123, updates);
+        if (scalar_import(b, pc)) {
+            check(cached.binding == &b && cached.matches && cached.scalar && call &&
+                  cached.service == call->service && cached.operation == call->output,
+                  "cached scalar dispatch must match checked continuation");
+            check(!dynamic_import(b, pc + 1).matches, "reject wrong scalar trap");
+            b.selected->identity.module = "unrelated.prx";
+            check(!dynamic_import(b, pc).matches, "reject wrong scalar provider");
+            b.selected->identity = b.required;
+            b.required.module = "unrelated.prx";
+            check(!dynamic_import(b, pc).matches, "reject wrong scalar requirement");
+        }
+        if (deferred) check(!cached.matches && !cached.scalar, "deferred import must not enter scalar cache");
+        return call;
     };
     {
         auto engine = cpu::unicorn();

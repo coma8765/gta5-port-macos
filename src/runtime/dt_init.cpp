@@ -30,6 +30,7 @@
 #include "runtime/agc_update_guards.hpp"
 #include "runtime/agc_payload.hpp"
 #include "runtime/agc_interpolant.hpp"
+#include "runtime/dynamic_import.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/stream_copy.hpp"
@@ -253,14 +254,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
            service_target(engine, init, ret + displacement(call), slot, thunk, shader_guard, queue);
 }
 
-struct DynamicImport {
-    const loader::Binding* binding;
-    std::optional<Service> service;
-    uint64_t operation{};
-    bool matches{};
-    bool scalar{};
-    bool ordinary{};
-};
+} // namespace
 
 DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
     using Matcher = bool (*)(const loader::Binding&, uint64_t);
@@ -305,27 +299,22 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
     struct Import {
         Service service;
         Matcher match;
-        bool scalar{};
     };
     static constexpr Import libc_and_platform[] = {
-        {Service::ldexp, services::ldexp_binding, true},
-        {Service::powf, services::powf_binding, true},
-        {Service::sinf, services::sinf_binding, true},
-        {Service::cosf, services::cosf_binding, true},
-        {Service::fmodf, services::fmodf_binding, true},
         {Service::random, services::rand_binding},
         {Service::port_info, services::ngs2_voice_get_port_info_binding},
         {Service::sampler_gain, services::ngs2_voice_run_binding},
         {Service::fill, services::memset_binding},
         {Service::copy, services::memcpy_binding},
     };
-    for (const auto& [op, match] : math_bindings)
-        if (match(binding, pc)) return {&binding, Service::scalar_math, uint64_t(op), true, true};
+    if (const auto scalar = scalar_import(binding, pc))
+        return {&binding, scalar->service, scalar->operation, true, true};
     for (const auto& entry : libc_and_platform)
-        if (entry.match(binding, pc)) return {&binding, entry.service, 0, true, entry.scalar};
+        if (entry.match(binding, pc)) return {&binding, entry.service, 0, true, false};
     return {&binding, std::nullopt};
 }
 
+namespace {
 bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit, uint64_t ret) {
     // Keep the reserved callers and frame bounds from next_libc_call. The
     // immutable binding has already matched an exact scalar operation.
