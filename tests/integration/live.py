@@ -151,3 +151,19 @@ else:
             if subprocess.run([sys.argv[1], path, mode, "--runtime-stdin"],
                               stdin=subprocess.DEVNULL, timeout=5).returncode != 2:
                 raise ValueError("runtime channel accepted without a valid mapping")
+        for mode, flags in (
+            ("--prepare-launch", ["--experimental-realtime", scratch]),
+            ("--prepare-launch", ["--legacy-gpu-support"]),
+            ("--execute-launch", ["--legacy-gpu-support", "--experimental-realtime", scratch]),
+            ("--execute-launch", ["--experimental-realtime", scratch, "--legacy-gpu-support"]),
+            ("--execute-launch", ["--legacy-gpu-support", "--realtime-frames", "5"]),
+            ("--execute-launch", ["--legacy-gpu-support", "--legacy-gpu-support"]),
+            ("--execute-launch", ["--shader-library"]),
+            ("--execute-launch", ["--realtime-frames", "0"]),
+            ("--execute-launch", ["--experimental-realtime"]),
+            ("--execute-launch", ["--experimental-realtime", scratch, "--realtime-frames", "0"]),
+            ("--execute-launch", ["--experimental-realtime", scratch, "--realtime-frames", "4x"]),
+            ("--execute-launch", ["--experimental-realtime", scratch, "--continue-submissions", scratch]),
+        ):
+            if subprocess.run([sys.argv[1], path, mode, *flags], timeout=5).returncode != 2:
+                raise ValueError("invalid real-time invocation accepted")

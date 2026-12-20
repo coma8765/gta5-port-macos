@@ -2,6 +2,8 @@
 
 #include "gpu/submission.hpp"
 
+#include <map>
+
 namespace ps5::gpu {
 
 enum class CompiledStage : Word { vertex = 0, fragment = 4 };
@@ -61,6 +63,19 @@ struct CompiledDraw {
 inline constexpr std::size_t max_compiled_draw_bytes = 4 * 1024 * 1024;
 
 struct BoundCompiledDraw { CommandEvent draw; Word reset_state; };
+
+// Borrows one immutable submission. Each distinct stage binding is checked
+// against the complete capture once, and packet identity on every draw.
+class CompiledDrawBindings {
+    const SubmissionCapture& capture;
+    std::map<std::pair<Word, Word>, Address> vertex, fragment;
+
+    Address entry(const CommandEvent&, bool is_vertex);
+
+public:
+    explicit CompiledDrawBindings(const SubmissionCapture&);
+    void validate(const CompiledDraw&, const CommandEvent&);
+};
 
 void validate_compiled_draw(const CompiledDraw&, const SubmissionCapture&, const CommandEvent&);
 BoundCompiledDraw bind_compiled_draw(const CompiledDraw&, const SubmissionCapture&);

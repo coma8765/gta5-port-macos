@@ -1,5 +1,7 @@
 #include "live.hpp"
+#include "gpu_launch.hpp"
 #include "progression.hpp"
+#include "realtime_launch.hpp"
 #include "macos/runtime_worker.hpp"
 #include "runtime/submission_registration.hpp"
 #include <fcntl.h>
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <sstream>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <iomanip>
 #include <iostream>
@@ -49,6 +52,49 @@ bool qualify(bool pad) {
     while (waitpid(child, &status, 0) < 0)
         if (errno != EINTR) return false;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+ps5::runtime::live_profile::RealtimeOptions realtime_options(
+        int argc, char** argv, const ps5::runtime::live_profile::GpuLaunch& launch) {
+    ps5::runtime::live_profile::RealtimeOptions options;
+    options.shader_library = launch.library;
+    bool frame_limit_set = false;
+    for (int index = launch.first_option; index < argc; ++index) {
+        const std::string_view option{argv[index]};
+        if (option == "--headless-audio" && !options.headless_audio) {
+            options.headless_audio = true;
+        } else if (option == "--pad-stdin" && !options.pad_stdin) {
+            options.pad_stdin = true;
+        } else if (option == "--realtime-frames" && !frame_limit_set && index + 1 < argc) {
+            const std::string_view value{argv[++index]};
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, options.frames);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !options.frames)
+                throw std::invalid_argument("invalid_realtime_frame_limit");
+            frame_limit_set = true;
+        } else if (option == "--realtime-samples" && options.sample_directory.empty() &&
+                   index + 1 < argc && *argv[index + 1] &&
+                   !std::string_view(argv[index + 1]).starts_with("--")) {
+            options.sample_directory = argv[++index];
+        } else if (option == "--realtime-gameplay" && options.gameplay_directory.empty() &&
+                   index + 1 < argc && *argv[index + 1] &&
+                   !std::string_view(argv[index + 1]).starts_with("--")) {
+            options.gameplay_directory = argv[++index];
+        } else if (option == "--long-frame-after" && !options.extended_after && index + 1 < argc) {
+            const std::string_view value{argv[++index]};
+            ps5::gpu::Word sequence{};
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), sequence);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || !sequence)
+                throw std::invalid_argument("invalid_long_frame_sequence");
+            options.extended_after = sequence;
+        } else {
+            throw std::invalid_argument("invalid_realtime_option");
+        }
+    }
+    if ((!options.gameplay_directory.empty() && (!options.headless_audio || options.pad_stdin)) ||
+        (options.extended_after && options.gameplay_directory.empty()))
+        throw std::invalid_argument("invalid_realtime_gameplay_configuration");
+    return options;
 }
 
 }
@@ -295,29 +341,55 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    const bool rosetta = argc > 3 && std::string_view(argv[3]) == "--experimental-rosetta";
-    if (rosetta) {
-        if (std::string_view(argv[2]) != "--execute-launch") return 2;
+    ps5::runtime::live_profile::GpuLaunch launch;
+    ps5::runtime::live_profile::RealtimeOptions realtime_config;
+    try {
+        launch = ps5::runtime::live_profile::select_launch(argc, argv, LIVE_BUILD);
+        if (launch.realtime) realtime_config = realtime_options(argc, argv, launch);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "reason=" << error.what() << '\n';
+        return 2;
+    }
+    if (launch.legacy) {
+        // Remove only the selector, preserving the original positional parser and argv terminator.
         std::move(argv + 4, argv + argc + 1, argv + 3);
         --argc;
     }
-    const bool headless_audio = argc == 7 && std::string_view(argv[6]) == "--headless-audio";
-    const bool progression = (argc == 6 || headless_audio) && std::string_view(argv[3]) == "--dynamic-agc" &&
+    const bool realtime = launch.realtime;
+    std::optional<ps5::gpu::Word> extended_after;
+    if (!realtime && argc == 10 && std::string_view(argv[8]) == "--long-frame-after") {
+        const std::string_view sequence = argv[9];
+        ps5::gpu::Word value{};
+        const auto parsed = std::from_chars(sequence.data(), sequence.data() + sequence.size(), value);
+        if (parsed.ec != std::errc{} || parsed.ptr != sequence.data() + sequence.size() || !value) {
+            std::cerr << "reason=invalid_long_frame_sequence\n";
+            return 2;
+        }
+        extended_after = value;
+        argc -= 2;
+    }
+    const bool step_input = !realtime && argc == 8 && std::string_view(argv[7]) == "--step-input" &&
+                            std::string_view(argv[6]) == "--headless-audio";
+    const bool headless_audio = step_input || (!realtime && argc == 7 && std::string_view(argv[6]) == "--headless-audio");
+    const bool progression = !realtime && (argc == 6 || headless_audio) && std::string_view(argv[3]) == "--dynamic-agc" &&
                              std::string_view(argv[4]) == "--continue-submissions";
     const bool capture = (argc == 5 && std::string_view(argv[3]) == "--capture-submission") ||
                          (argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
                           std::string_view(argv[4]) == "--capture-submission");
-    const bool pad = argc == 4 && std::string_view(argv[3]) == "--pad-stdin";
+    const bool pad = realtime_config.pad_stdin || (argc == 4 && std::string_view(argv[3]) == "--pad-stdin");
     const bool runtime = argc == 4 && std::string_view(argv[3]) == "--runtime-stdin";
-    const bool dynamic_agc = progression || (argc == 4 && std::string_view(argv[3]) == "--dynamic-agc") ||
+    const bool dynamic_agc = realtime || progression || (argc == 4 && std::string_view(argv[3]) == "--dynamic-agc") ||
                              (argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
                               std::string_view(argv[4]) == "--capture-submission");
     const char* capture_file = argc == 6 ? argv[5] : argc == 5 ? argv[4] : nullptr;
     const std::string_view flag = (argc == 3 || capture || pad || runtime || dynamic_agc) ? argv[2] : "";
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
-    if (option == std::end(options)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+    if (option == std::end(options) || (extended_after && !step_input)) {
+        std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta] [--shader-library DIR | --experimental-realtime DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--headless-audio] [--pad-stdin]\n";
+        std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--long-frame-after SEQUENCE]\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta] --legacy-gpu-support [original launch options]\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -326,7 +398,7 @@ int main(int argc, char** argv) {
     if (capture && !execute) return 2;
     if (dynamic_agc && (mode != LiveMode::launch || !execute)) return 2;
     ps5::runtime::Limits limits;
-    limits.experimental_rosetta = rosetta;
+    limits.experimental_rosetta = launch.rosetta;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
     if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;
@@ -367,22 +439,40 @@ int main(int argc, char** argv) {
     limits.max_dispatches = budget;
     // The live continuation can decode and verify an 8 MiB atlas during
     // startup. Keep a bounded slice while allowing the longer genuine upload.
-    limits.timeout = progression ? 8s : 5s;
+    limits.timeout = realtime || progression ? 8s : 5s;
     limits.cancel = cancel.get_token();
-    limits.record_draw_inputs = capture || progression;
+    limits.record_draw_inputs = realtime || capture || progression;
     limits.dynamic_agc = dynamic_agc;
-    limits.headless_audio = headless_audio && progression;
+    limits.headless_audio = (headless_audio && progression) || realtime_config.headless_audio;
+    limits.extended_cpu_after_submission = realtime ? realtime_config.extended_after : extended_after;
     if (progression) {
         const std::filesystem::path directory(argv[5]);
         if (mkdir(directory.c_str(), 0700) != 0) {
             std::cerr << "reason=progression_directory_create_failed\n";
             return 1;
         }
-        auto progression_state = std::make_shared<ps5::runtime::live_profile::LiveProgression>(directory);
+        auto progression_state = std::make_shared<ps5::runtime::live_profile::LiveProgression>(directory, step_input);
+        if (step_input) limits.pad_input = [progression_state] { return progression_state->sample_pad(); };
         limits.record_submission_attempt = [progression_state](const auto& result) { progression_state->record(result); };
         limits.continue_submission = [progression_state](const auto& result, auto& engine, auto stop) {
             return progression_state->submit(result, engine, stop);
         };
+    }
+    if (realtime) {
+        try {
+            ps5::runtime::live_profile::bind_realtime(limits, realtime_config);
+        } catch (const ps5::gpu::Error& error) {
+            ps5::runtime::LiveReport blocked;
+            blocked.result.reason = error.reason;
+            blocked.result.graphics_error = error;
+            print(blocked);
+            return 1;
+        } catch (const std::exception& error) {
+            ps5::runtime::LiveReport blocked;
+            blocked.result.reason = error.what();
+            print(blocked);
+            return 1;
+        }
     }
     auto report = ps5::runtime::live(argv[1], mode, limits);
     const char* file_status = "none";
@@ -399,6 +489,10 @@ int main(int argc, char** argv) {
         }
     }
     print(report, file_status, user_initiated, receipt);
+    if (realtime)
+        return std::cout && report.unchanged == true && report.result.reason == "live_frame_limit" &&
+               (report.result.submissions_returned == realtime_config.frames ||
+                (!realtime_config.gameplay_directory.empty() && report.result.submissions_returned)) ? 0 : 1;
     if (progression)
         return std::cout && report.unchanged == true && report.result.reason == "live_submission_stopped" ? 0 : 1;
     return std::cout && report.unchanged == true &&

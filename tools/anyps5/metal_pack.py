@@ -228,7 +228,51 @@ def check_varyings(vertex, fragment, guest_parameters, lowering=None):
         require(lowering["location"] in inputs.keys() - guest_locations, "missing_generated_barycentric_input")
 
 
-def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None):
+def inline_precise_arithmetic(msl):
+    # SPIRV-Cross 95fe5ad uses this lowering before MSL 3.2. Preserve
+    # NoContraction on the arithmetic even when the helper is inlined.
+    helper = re.compile(
+        r"^\[\[clang::optnone\]\]( [^\n]*\bspvF"
+        r"(?:Add|Sub|Mul|MulVectorMatrix|MulMatrixVector|MulMatrixMatrix)"
+        r"\([^\n]+\)\n\{\n)", re.MULTILINE)
+    return helper.sub(
+        r"static inline __attribute__((always_inline))\1#pragma clang fp contract(off)\n", msl)
+
+
+def readonly_fragment_modules(manifest, snapshot):
+    """Require every use of a fragment module to have read-only storage."""
+    candidates, excluded = set(), set()
+    for draw in manifest["draws"]:
+        fragment = draw.get("fragment", {})
+        if "module_sha256" not in fragment or "reflection" not in fragment:
+            continue
+        reflection = json.loads((snapshot / fragment["reflection"]).read_bytes())
+        storage = [b for b in reflection["bindings"] if b["kind"] == METAL_KIND["storage_buffer"][1]]
+        readonly = storage and all(
+            binding["count"] > 0 and all(
+                binding.get(field) == [False] * binding["count"]
+                for field in ("buffer_written", "buffer_atomic"))
+            for binding in storage)
+        (candidates if readonly else excluded).add(fragment["module_sha256"])
+    return candidates - excluded
+
+
+def constant_storage_address_space(msl, abi):
+    # Match the synthetic structure types introduced by the pinned compiler
+    # at discrete storage-buffer slots. Rewrite their derived pointers and
+    # references as well. Metal rejects any attempted write to these buffers.
+    indices = set()
+    for resource in abi["resources"]:
+        if resource["type"] == "storage_buffer":
+            indices.update(range(resource["metal_index"], resource["metal_index"] + resource["count"]))
+    signature = re.compile(r"\bdevice (_\d+)[*&] \w+ \[\[buffer\((\d+)\)\]\]")
+    structures = {name for name, index in signature.findall(msl) if int(index) in indices}
+    return re.sub(r"\bdevice (?=(_\d+)[*&])",
+                  lambda match: "constant " if match.group(1) in structures else match.group(), msl)
+
+
+def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
+         inline_precise=False, constant_fragment_buffers=False):
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
     frame_data = json.loads(frame_bytes)
@@ -246,11 +290,16 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         toolchain["spirv_assembler_sha256"] = sha(assembler.read_bytes())
         toolchain["spirv_disassembler_sha256"] = sha(disassembler.read_bytes())
         toolchain["barycentric_lowering"] = "perspective_triangle_list_basis"
+    if inline_precise:
+        toolchain["precise_arithmetic"] = "inline_no_contraction_v1"
+    if constant_fragment_buffers:
+        toolchain["fragment_storage"] = "constant_readonly_v1"
     toolchain_sha = sha(json_bytes(toolchain))
     with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
         snapshot = Path(scratch)
         snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
         manifest = verify(capture_data, snapshot, validator)
+        constant_modules = readonly_fragment_modules(manifest, snapshot) if constant_fragment_buffers else set()
         _, commands = capture_draws(capture_data)
         output.mkdir()
         (output / "metal").mkdir()
@@ -274,7 +323,16 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                     state.update(translated_spirv_path=replacement[0], translated_spirv_sha256=effective)
                     source = output / replacement[0]
                 run(helper, source, stage, msl, abi)
-                remap = stage_abi(json.loads(abi.read_bytes()), msl.read_text())
+                source_text = msl.read_text()
+                bindings = json.loads(abi.read_bytes())
+                if inline_precise:
+                    source_text = inline_precise_arithmetic(source_text)
+                constant_storage = stage == "fragment" and digest in constant_modules
+                if constant_storage:
+                    source_text = constant_storage_address_space(source_text, bindings)
+                if inline_precise or constant_storage:
+                    msl.write_text(source_text)
+                remap = stage_abi(bindings, source_text)
                 save_json(abi, remap)
                 result_log = run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={cache}",
                                  "-c", msl, "-o", air)
@@ -411,6 +469,10 @@ def main():
     parser.add_argument("--metallib", type=Path)
     parser.add_argument("--spirv-as", type=Path, help="Enable verified triangle-list barycentric lowering")
     parser.add_argument("--spirv-dis", type=Path, help="Required alongside --spirv-as")
+    parser.add_argument("--inline-precise-metal-ops", action="store_true",
+                        help="Inline SPIRV-Cross arithmetic helpers while preserving NoContraction")
+    parser.add_argument("--constant-fragment-buffers", action="store_true",
+                        help="Use Apple GPU constant address space for proven-read-only fragment storage")
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -420,7 +482,9 @@ def main():
         return pack(args.capture, args.frame, args.output.resolve(), args.helper.resolve(),
                     args.validator.resolve(), metal.resolve(), metallib,
                     args.spirv_as.resolve() if args.spirv_as else None,
-                    args.spirv_dis.resolve() if args.spirv_dis else None)
+                    args.spirv_dis.resolve() if args.spirv_dis else None,
+                    inline_precise=args.inline_precise_metal_ops,
+                    constant_fragment_buffers=args.constant_fragment_buffers)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"metal_pack_error={error}", file=sys.stderr)
         return 1

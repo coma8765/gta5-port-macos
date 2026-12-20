@@ -42,9 +42,13 @@ public:
     void require_unchanged(Address address, size_t bytes, size_t before,
                            std::optional<size_t> producer = std::nullopt,
                            bool only_standalone = false) const {
-        for (const auto& write : writes) {
-            if (write.offset >= before || (producer && write.offset <= *producer) ||
-                (only_standalone && !write.standalone)) continue;
+        // Sync events arrive in packet order. Producers and checked input
+        // boundaries exclude all writes through their packet offset.
+        const auto first = producer ? std::ranges::upper_bound(writes, *producer, {}, &Write::offset)
+                                    : writes.begin();
+        for (auto it = first; it != writes.end() && it->offset < before; ++it) {
+            const auto& write = *it;
+            if (only_standalone && !write.standalone) continue;
             const auto overlaps = address <= write.address ? write.address - address < bytes :
                                                              address - write.address < write.bytes;
             if (write.unknown || overlaps)
@@ -53,12 +57,18 @@ public:
         }
     }
     void require_immutable_inputs(Address commands, size_t command_bytes,
-                                  std::span<const Snapshot> snapshots, size_t before) const {
+                                  std::span<const Snapshot> snapshots, size_t before,
+                                  std::optional<size_t> previously_checked = std::nullopt) const {
         // Scratch-sequence writes to the command buffer are already
         // validated by reduction. Standalone writes have no such proof.
-        require_unchanged(commands, command_bytes, before, std::nullopt, true);
+        const auto first = previously_checked ? std::ranges::upper_bound(writes, *previously_checked, {}, &Write::offset)
+                                              : writes.begin();
+        auto it = first;
+        while (it != writes.end() && it->offset < before && !it->standalone) ++it;
+        if (it == writes.end() || it->offset >= before) return;
+        require_unchanged(commands, command_bytes, before, previously_checked, true);
         for (const auto& input : snapshots)
-            require_unchanged(input.address, input.data.size(), before, std::nullopt, true);
+            require_unchanged(input.address, input.data.size(), before, previously_checked, true);
     }
 };
 

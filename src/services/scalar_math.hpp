@@ -1,6 +1,8 @@
 #pragma once
 
+#include "ps5/cpu.hpp"
 #include "services/libc_binding.hpp"
+#include <array>
 #include <bit>
 #include <cmath>
 #include <stdexcept>
@@ -42,6 +44,12 @@ inline float guest_cosf(float value) {
 inline constexpr auto fmodf_nid = "88Vv-AzHVj8";
 inline bool fmodf_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, fmodf_nid);
+}
+
+// https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libc.txt#L1952
+inline constexpr auto remainderf_nid = "eS+MVq+Lltw";
+inline bool remainderf_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, remainderf_nid);
 }
 
 inline constexpr auto ldexp_nid = "JrwFIMzKNr0";
@@ -100,5 +108,82 @@ inline float guest_fmodf(float value, float divisor) {
     if (!std::isfinite(value) || !std::isfinite(divisor) || !divisor)
         throw std::runtime_error("unsupported_fmodf_arguments");
     return std::fmod(value, divisor);
+}
+
+inline float guest_remainderf(float value, float divisor) {
+    if (!std::isfinite(value) || !std::isfinite(divisor) || !divisor)
+        throw std::runtime_error("unsupported_remainderf_arguments");
+    return std::remainder(value, divisor);
+}
+
+enum class FloatMathOp { log2, exp2, ldexp, atan2, asin, atan, frexp, sincos };
+
+struct FloatMathImport {
+    std::string_view nid;
+    FloatMathOp operation;
+    bool (*matches)(const loader::Binding&, uint64_t);
+};
+
+template <const char* Nid> inline bool float_math_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, Nid);
+}
+
+inline constexpr char log2f_nid[] = "hsi9drzHR2k", exp2f_nid[] = "wuAQt-j+p4o", ldexpf_nid[] = "kn0yiYeExgA";
+inline constexpr char atan2f_nid[] = "EH-x713A99c", asinf_nid[] = "GZWjF-YIFFk", atanf_nid[] = "weDug8QD-lE";
+inline constexpr char frexpf_nid[] = "aaDMGGkXFxo", sincosf_nid[] = "pztV4AF18iI";
+inline constexpr std::array float_math_imports{
+    FloatMathImport{log2f_nid, FloatMathOp::log2, float_math_binding<log2f_nid>},
+    FloatMathImport{exp2f_nid, FloatMathOp::exp2, float_math_binding<exp2f_nid>},
+    FloatMathImport{ldexpf_nid, FloatMathOp::ldexp, float_math_binding<ldexpf_nid>},
+    FloatMathImport{atan2f_nid, FloatMathOp::atan2, float_math_binding<atan2f_nid>},
+    FloatMathImport{asinf_nid, FloatMathOp::asin, float_math_binding<asinf_nid>},
+    FloatMathImport{atanf_nid, FloatMathOp::atan, float_math_binding<atanf_nid>},
+    FloatMathImport{frexpf_nid, FloatMathOp::frexp, float_math_binding<frexpf_nid>},
+    FloatMathImport{sincosf_nid, FloatMathOp::sincos, float_math_binding<sincosf_nid>},
+};
+
+inline float guest_float_math(FloatMathOp operation, float value, float second, uint64_t edi) {
+    if (!std::isfinite(value) || (operation == FloatMathOp::log2 && value <= 0) ||
+        (operation == FloatMathOp::asin && std::abs(value) > 1) ||
+        (operation == FloatMathOp::atan2 && !std::isfinite(second)))
+        throw std::runtime_error("unsupported_float_math_arguments");
+    float result{};
+    switch (operation) {
+    case FloatMathOp::log2: result = std::log2(value); break;
+    case FloatMathOp::exp2: result = std::exp2(value); break;
+    case FloatMathOp::ldexp: result = std::ldexp(value, std::bit_cast<int32_t>(uint32_t(edi))); break;
+    case FloatMathOp::atan2: result = std::atan2(value, second); break;
+    case FloatMathOp::asin: result = std::asin(value); break;
+    case FloatMathOp::atan: result = std::atan(value); break;
+    default: throw std::runtime_error("unsupported_float_math_operation");
+    }
+    if (!std::isfinite(result)) throw std::runtime_error("unsupported_float_math_result");
+    return result;
+}
+
+inline float guest_frexpf(cpu::GuestMemory& memory, float value, uint64_t exponent_out) {
+    if (!std::isfinite(value)) throw std::runtime_error("unsupported_frexpf_argument");
+    int exponent{};
+    const float fraction = std::frexp(value, &exponent);
+    const auto result = std::bit_cast<std::array<uint8_t, 4>>(static_cast<int32_t>(exponent));
+    if (!exponent_out || memory.write(exponent_out, result) != cpu::CopyResult::ok)
+        throw std::runtime_error("frexpf_write_denied");
+    return fraction;
+}
+
+inline void guest_sincosf(cpu::GuestMemory& memory, float value, uint64_t sin_out, uint64_t cos_out) {
+    if (!std::isfinite(value)) throw std::runtime_error("unsupported_sincosf_argument");
+    // The verified callers supply adjacent float locals. Publish the pair
+    // as one checked write so either inaccessible output leaves both intact.
+    const bool sine_first = sin_out < cos_out;
+    const auto first = sine_first ? sin_out : cos_out;
+    const auto second = sine_first ? cos_out : sin_out;
+    if (!first || second - first != sizeof(float))
+        throw std::runtime_error("unsupported_sincosf_outputs");
+    const float sine = std::sin(value), cosine = std::cos(value);
+    const auto result = std::bit_cast<std::array<uint8_t, 8>>(
+        sine_first ? std::array{sine, cosine} : std::array{cosine, sine});
+    if (memory.write(first, result) != cpu::CopyResult::ok)
+        throw std::runtime_error("sincosf_write_denied");
 }
 }

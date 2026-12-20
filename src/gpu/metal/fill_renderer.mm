@@ -2,6 +2,7 @@
 #include "gpu/shader/fragment_resource.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -68,7 +69,11 @@ int fail(const char* message, NSError* error = nil) {
 }
 }
 
-FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePolicy policy) {
+FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePolicy policy)
+    : FillBatch(capture, scope, policy, nullptr) {}
+
+FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePolicy policy,
+                     FrameCommands* ordered_frame) {
     validate_submission(capture);
     if (!capture.vertex.words.empty() || !capture.fragment.words.empty())
         throw Error{"unexpected_shader_fields", 0};
@@ -79,7 +84,7 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePol
     // Always reduce the complete frame. Original command offsets and draw
     // ordinals let the consumer place each overwrite at its actual boundary.
     std::size_t draws = 0;
-    const auto frame = CommandReducer{}.reduce_frame(input, capture.commands.address, policy);
+    auto frame = CommandReducer{}.reduce_frame(input, capture.commands.address, policy);
     for (const auto& event : frame.events) try {
         const auto* cmd = std::get_if<CommandEvent>(&event);
         if (!cmd) continue;
@@ -129,6 +134,7 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePol
         }
         throw;
     }
+    if (ordered_frame) *ordered_frame = std::move(frame);
 }
 
 struct FillRenderer::Resources {
@@ -169,6 +175,11 @@ int FillEncoder::encode(FillRenderer& renderer, id<MTLCommandBuffer> commands,
 }
 
 int FillEncoder::prepare(FillRenderer& renderer, id<MTLCommandBuffer> target, const FillBatch& batch) {
+    return prepare(renderer, target, batch, false);
+}
+
+int FillEncoder::prepare(FillRenderer& renderer, id<MTLCommandBuffer> target, const FillBatch& batch,
+                         bool recycle_outputs) {
     if (commands || !target || target.status >= MTLCommandBufferStatusCommitted)
         return fail("invalid_fill_commands");
     auto& r = *renderer.resources;
@@ -177,11 +188,18 @@ int FillEncoder::prepare(FillRenderer& renderer, id<MTLCommandBuffer> target, co
     r.device = target.device;
     // Retain only current outputs and programs. Prune before allocation so
     // a changing workload cannot grow the session past the per-batch caps.
-    std::erase_if(r.buffers, [&](const auto& item) {
-        return !std::ranges::any_of(batch.outputs, [&](const auto& output) {
-            return output.extent.address == item.first && output.extent.size == item.second.length;
-        });
-    });
+    std::multimap<size_t, id<MTLBuffer>> reusable;
+    for (auto it = r.buffers.begin(); it != r.buffers.end();) {
+        const auto length = it->second.length;
+        if (std::ranges::any_of(batch.outputs, [&](const auto& output) {
+                return output.extent.address == it->first && output.extent.size == length;
+            })) {
+            ++it;
+            continue;
+        }
+        if (recycle_outputs && it->second) reusable.emplace(length, it->second);
+        it = r.buffers.erase(it);
+    }
     std::erase_if(r.pipelines, [&](const auto& item) {
         return !std::ranges::any_of(batch.steps, [&](const auto& step) { return step.code == item.first; });
     });
@@ -208,9 +226,16 @@ int FillEncoder::prepare(FillRenderer& renderer, id<MTLCommandBuffer> target, co
         const auto& extent = output.extent;
         auto& buffer = r.buffers[extent.address];
         if (!buffer) {
-            buffer = [r.device newBufferWithLength:extent.size options:MTLResourceStorageModeShared];
-            if (!buffer) return fail("fill_buffer");
-            ++r.allocations;
+            const auto existing = reusable.find(extent.size);
+            if (existing != reusable.end()) {
+                buffer = existing->second;
+                reusable.erase(existing);
+                ++r.buffer_hits;
+            } else {
+                buffer = [r.device newBufferWithLength:extent.size options:MTLResourceStorageModeShared];
+                if (!buffer) return fail("fill_buffer");
+                ++r.allocations;
+            }
         }
         else ++r.buffer_hits;
         destinations.push_back({extent.address, buffer});
@@ -230,15 +255,26 @@ int FillEncoder::prepare(FillRenderer& renderer, id<MTLCommandBuffer> target, co
 }
 
 int FillEncoder::group(std::size_t first, std::size_t count) {
+    return group(first, count, false);
+}
+
+int FillEncoder::group(std::size_t first, std::size_t count, bool concurrent_if_disjoint) {
     if (!commands || commands.status >= MTLCommandBufferStatusCommitted ||
         first != next || !count || count > work.size() - next ||
         work[first].prior_draws != work[first + count - 1].prior_draws)
         return fail("invalid_fill_group");
-    // Serial dispatches preserve exact overwrite order. Each lane stores a
-    // full uint4, so never upload prior contents or launch padded threads.
-    auto encoder = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    const auto dispatches = std::span(work).subspan(first, count);
+    auto type = MTLDispatchTypeSerial;
+    if (concurrent_if_disjoint && count > 1) {
+        // The batch rejects overlapping allocations. Unique slots have
+        // disjoint stores and none of these dispatches reads a destination.
+        std::bitset<max_fill_steps> slots;
+        for (const auto& step : dispatches) slots.set(step.slot);
+        if (slots.count() == count) type = MTLDispatchTypeConcurrent;
+    }
+    auto encoder = [commands computeCommandEncoderWithDispatchType:type];
     if (!encoder) return fail("fill_encoder");
-    for (const auto& step : std::span(work).subspan(first, count)) {
+    for (const auto& step : dispatches) {
         const auto& dst = buffers[step.slot];
         [encoder setComputePipelineState:step.pipeline];
         [encoder setBytes:step.payload.data() length:sizeof(step.payload) atIndex:0];

@@ -7,6 +7,8 @@ cmake --build BUILD --target ps5_live complement_copy_test
 ctest --test-dir BUILD -R '^cpu\.(complement_copy|rosetta)$' --output-on-failure
 BUILD/complement_copy_test --benchmark
 BUILD/ps5_live "$IMAGE" --execute-launch --experimental-rosetta --dynamic-agc
+BUILD/ps5_live "$IMAGE" --execute-launch --experimental-rosetta --legacy-gpu-support
+BUILD/ps5_live "$IMAGE" --execute-launch --experimental-rosetta --shader-library CACHE --realtime-frames 1
 ```
 
 Place the flag immediately after the launch mode. Omit it to run the normal Unicorn path. Metal remains on the arm64 side. The helper checks that it is translated. A missing helper or failed handshake stops the requested experiment. Keep both binaries in a trusted directory. The helper is a trusted, hardened process, without a general OS sandbox.
@@ -28,7 +30,7 @@ Generated controls on Apple silicon measured median microseconds per 7,000-byte 
 | Changing copy | 1075.39 | 41.33 | 52.01 |
 | Changing conditional update | 1322.18 | 202.01 | 57.69 |
 
-A separate local realtime integration based on 703edec used this helper and cache with headless audio and offscreen Metal. That integration's realtime renderer and CLI are outside the scope of this CPU change. The two modes used the same binary and shader index. The hybrid ran first. Each completed 963 frames with matching dispatch counters and four identical sampled images, including the visible menu.
+A separate local realtime integration based on 703edec used this helper and cache with headless audio and offscreen Metal. Those measurements predate the integrated CLI. The two modes used the same binary and shader index. The hybrid ran first. Each completed 963 frames with matching dispatch counters and four identical sampled images, including the visible menu.
 
 | Measure | Default realtime Unicorn | Rosetta with cache |
 |---|---:|---:|

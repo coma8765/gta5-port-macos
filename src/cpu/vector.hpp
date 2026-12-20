@@ -21,7 +21,7 @@ struct VectorStep {
 // masked exceptions, nearest rounding and gradual underflow. Host exception
 // bits differ from MXCSR on Apple silicon.
 template<class Word>
-inline bool fused_scalar(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
+inline bool fused_scalar(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr, bool accelerated=false) {
 #pragma STDC FENV_ACCESS ON
     if ((mxcsr & ~63u) != 0x1f80) return false;
     using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
@@ -31,10 +31,45 @@ inline bool fused_scalar(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
         if (magnitude >= std::bit_cast<Word>(std::numeric_limits<Float>::infinity())) return false;
         if (magnitude && magnitude < std::bit_cast<Word>(minimum)) mxcsr |= 2; // denormal operand
     }
-    std::fenv_t saved;
-    if (std::fegetenv(&saved) || std::fesetenv(FE_DFL_ENV)) return false;
     const Float a = std::bit_cast<Float>(dst), b = std::bit_cast<Float>(lhs);
     const Float c = std::bit_cast<Float>(rhs);
+#if defined(__APPLE__) && defined(__aarch64__)
+    // FPCR zero selects masked exceptions, nearest-even rounding, and
+    // gradual underflow. Keep the host FPSR intact, including its QC bit.
+    uint64_t fpcr;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    if (accelerated && !fpcr) {
+        uint64_t saved_status, status;
+        Float rounded;
+        // Select the scalar register width through the asm operand modifier.
+#define PS5_FMADD(width) \
+        asm volatile("mrs %0, fpsr\n\t" \
+                     "msr fpsr, xzr\n\t" \
+                     "fmadd %" width "2, %" width "3, %" width "4, %" width "5\n\t" \
+                     "mrs %1, fpsr\n\t" \
+                     "msr fpsr, %0" \
+                     : "=&r"(saved_status), "=r"(status), "=w"(rounded) \
+                     : "w"(a), "w"(b), "w"(c) \
+                     : "memory")
+        if constexpr (sizeof(Word) == 8) PS5_FMADD("d");
+        else PS5_FMADD("s");
+#undef PS5_FMADD
+        constexpr uint64_t overflow = 1 << 2, inexact = 1 << 4;
+        const auto bits = std::bit_cast<Word>(rounded);
+        const auto magnitude = bits & (std::numeric_limits<Word>::max() >> 1);
+        constexpr auto least_normal = std::bit_cast<Word>(minimum);
+        // Only the inexact minimum-normal boundary needs the portable
+        // rescaling check below to distinguish x86 tininess from ARM tininess.
+        if (!(status & inexact) || magnitude != least_normal) {
+            if (status & overflow) mxcsr |= 8;
+            if (status & inexact) mxcsr |= magnitude < least_normal ? 48 : 32;
+            dst = bits;
+            return true;
+        }
+    }
+#endif
+    std::fenv_t saved;
+    if (std::fegetenv(&saved) || std::fesetenv(FE_DFL_ENV)) return false;
     const Float result = std::fma(a, b, c);
     const auto flags = std::fetestexcept(FE_OVERFLOW | FE_INEXACT);
     // x86 tests tininess after rounding with an unbounded exponent. At
@@ -59,7 +94,8 @@ inline bool fused_scalar(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
 // operand order (VEX.vvvv, old destination, ModRM.rm). Classify through
 // bit patterns so host NaN handling cannot change the result or FP state.
 template<class Word>
-inline bool fma213_nonfinite(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
+inline bool fma213_nonfinite(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr,
+                             Word product_sign_flip, Word addend_sign_flip) {
     using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
     constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
     constexpr auto infinity = std::bit_cast<Word>(std::numeric_limits<Float>::infinity());
@@ -80,20 +116,21 @@ inline bool fma213_nonfinite(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
     const auto a = magnitude(dst), b = magnitude(lhs), c = magnitude(rhs);
     if (a < infinity && b < infinity && c < infinity) return false;
     const bool infinite_product = a == infinity || b == infinity;
-    const auto product_sign = (dst ^ lhs) & sign;
+    const auto product_sign = ((dst ^ lhs) & sign) ^ product_sign_flip;
+    const auto signed_addend = rhs ^ addend_sign_flip;
     if ((infinite_product && (!a || !b)) ||
-        (infinite_product && c == infinity && (rhs & sign) != product_sign)) {
+        (infinite_product && c == infinity && (signed_addend & sign) != product_sign)) {
         mxcsr |= 1;
         dst = sign | infinity | quiet;
         return true;
     }
     for (const auto operand : {a, b, c})
         if (operand && operand < minimum) mxcsr |= 2;
-    dst = infinite_product ? product_sign | infinity : rhs;
+    dst = infinite_product ? product_sign | infinity : signed_addend;
     return true;
 }
 
-inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0) {
+inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0, bool accelerated=false) {
     using Vector = std::array<uint32_t, 8>;
     auto read = [&](int id, auto& value) { return uc_reg_read(uc, id, &value) == UC_ERR_OK; };
     auto write = [&](int id, const auto& value) { return uc_reg_write(uc, id, &value) == UC_ERR_OK; };
@@ -103,10 +140,31 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if (!fetch(3) || (op[0] != 0xc5 && op[0] != 0xc4)) return delegate;
     if (op[0] == 0xc5 && op[1] == 0xf8 && op[2] == 0x77) {
         if (decoded_size && decoded_size != 3) return {};
-        for (int i = 0; i < 16; ++i) {
-            Vector lanes{};
-            if (!read(UC_X86_REG_XMM0 + i, lanes) || !write(UC_X86_REG_YMM0 + i, lanes)) return {};
+        if (!accelerated) {
+            for (int i = 0; i < 16; ++i) {
+                Vector lanes{};
+                if (!read(UC_X86_REG_XMM0 + i, lanes) || !write(UC_X86_REG_YMM0 + i, lanes)) return {};
+            }
+            return {pc + 3};
         }
+        std::array<std::array<uint64_t, 4>, 16> lanes;
+        std::array<int, lanes.size()> regs;
+        std::array<void*, lanes.size()> values;
+        for (int i = 0; i < 16; ++i) {
+            regs[i] = UC_X86_REG_YMM0 + i;
+            values[i] = lanes[i].data();
+        }
+        if (uc_reg_read_batch(uc, regs.data(), values.data(), regs.size()) != UC_ERR_OK) return {};
+        // Compact the writes. A YMM write only replaces the register
+        // bits, so lanes already cleared by an earlier VEX op need no write.
+        int writes = 0;
+        for (int i = 0; i < 16; ++i) {
+            if ((lanes[i][2] | lanes[i][3]) == 0) continue;
+            lanes[i][2] = lanes[i][3] = 0;
+            regs[writes] = UC_X86_REG_YMM0 + i;
+            values[writes++] = lanes[i].data();
+        }
+        if (writes && uc_reg_write_batch(uc, regs.data(), values.data(), writes) != UC_ERR_OK) return {};
         return {pc + 3};
     }
 
@@ -136,35 +194,46 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
     if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
         if (decoded_size && decoded_size != 4) return delegate;
-        Vector dst{};
-        std::array<uint32_t, 4> rhs{};
+        alignas(uint64_t) Vector dst{};
+        alignas(uint64_t) std::array<uint32_t, 4> rhs{};
         uint32_t mxcsr{};
-        if (!read(UC_X86_REG_XMM0 + lhs, dst) || !read(UC_X86_REG_XMM0 + rm, rhs) ||
-            !read(UC_X86_REG_MXCSR, mxcsr)) return {};
+        const int inputs[]{UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
+        void* sources[]{dst.data(), rhs.data(), &mxcsr};
+        if (uc_reg_read_batch(uc, inputs, sources, 3) != UC_ERR_OK) return {};
         // Fusing a zero of the product's sign gives one rounded multiply,
         // including negative zero, with the same checked MXCSR handling.
         const auto zero = (dst[0] ^ rhs[0]) & 0x80000000u;
-        if (!fused_scalar(dst[0], rhs[0], zero, mxcsr)) return {0, {}, "unsupported_vmulss"};
-        if (!write(UC_X86_REG_MXCSR, mxcsr) || !write(UC_X86_REG_YMM0 + reg, dst)) return {};
+        if (!fused_scalar(dst[0], rhs[0], zero, mxcsr, accelerated)) return {0, {}, "unsupported_vmulss"};
+        const int outputs[]{UC_X86_REG_MXCSR, UC_X86_REG_YMM0 + reg};
+        void* values[]{&mxcsr, dst.data()};
+        if (uc_reg_write_batch(uc, outputs, values, 2) != UC_ERR_OK) return {};
         return {pc + 4};
     }
-    // VFMADD213SS/SD dst = (dst * VEX.vvvv) + ModRM.rm. Preserve the
-    // other XMM lanes of dst and zero the high half of YMM.
-    if (map == 2 && pp == 1 && !wide && direct && opcode == 0xa9) {
+    // Register scalar FMA213 add/subtract and their negated-product forms.
+    // Preserve the other XMM lanes of dst and zero the high half of YMM.
+    if (map == 2 && pp == 1 && !wide && direct && (opcode & 0xf9) == 0xa9) {
         if (decoded_size && decoded_size != 5) return delegate;
         auto apply = [&](auto word) -> const char* {
             using Word = decltype(word);
-            std::array<Word, 32 / sizeof(Word)> dst{};
-            std::array<Word, 16 / sizeof(Word)> a{}, b{};
+            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> dst{};
+            alignas(uint64_t) std::array<Word, 16 / sizeof(Word)> a{}, b{};
             uint32_t mxcsr{};
-            if (!read(UC_X86_REG_XMM0 + reg, dst) || !read(UC_X86_REG_XMM0 + lhs, a) ||
-                !read(UC_X86_REG_XMM0 + rm, b) || !read(UC_X86_REG_MXCSR, mxcsr))
-                return "fma_state_unreadable";
+            const int inputs[]{UC_X86_REG_XMM0 + reg, UC_X86_REG_XMM0 + lhs,
+                               UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
+            void* sources[]{dst.data(), a.data(), b.data(), &mxcsr};
+            if (uc_reg_read_batch(uc, inputs, sources, 4) != UC_ERR_OK) return "fma_state_unreadable";
             if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
-            if (!fma213_nonfinite(dst[0], a[0], b[0], mxcsr) &&
-                !fused_scalar(dst[0], a[0], b[0], mxcsr)) return "fma_host_environment_failed";
-            if (!write(UC_X86_REG_MXCSR, mxcsr) || !write(UC_X86_REG_YMM0 + reg, dst))
-                return "fma_state_write_failed";
+            constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
+            const Word product_sign_flip = opcode & 4 ? sign : 0;
+            const Word addend_sign_flip = opcode & 2 ? sign : 0;
+            if (!fma213_nonfinite(dst[0], a[0], b[0], mxcsr, product_sign_flip, addend_sign_flip)) {
+                dst[0] ^= product_sign_flip;
+                if (!fused_scalar(dst[0], a[0], b[0] ^ addend_sign_flip, mxcsr, accelerated))
+                    return "fma_host_environment_failed";
+            }
+            const int outputs[]{UC_X86_REG_MXCSR, UC_X86_REG_YMM0 + reg};
+            void* values[]{&mxcsr, dst.data()};
+            if (uc_reg_write_batch(uc, outputs, values, 2) != UC_ERR_OK) return "fma_state_write_failed";
             return nullptr;
         };
         if (const auto* reason = w ? apply(uint64_t{}) : apply(uint32_t{})) return {0, {}, reason};

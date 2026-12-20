@@ -9,6 +9,10 @@
 
 enum class FillScope { initial, all, ordered_frame };
 
+namespace ps5::gpu::metal {
+struct OrderedFrameReplay;
+}
+
 // The default probe stops at the first draw. Ordered consumers explicitly
 // select all dispatches and supply intervening graphics and synchronization.
 class FillBatch {
@@ -29,6 +33,9 @@ class FillBatch {
     std::size_t total{};
     friend class FillRenderer;
     friend struct FillEncoder;
+    friend struct ps5::gpu::metal::OrderedFrameReplay;
+    FillBatch(const ps5::gpu::SubmissionCapture&, FillScope, ps5::gpu::FramePolicy,
+              ps5::gpu::FrameCommands*);
 public:
     struct StepInfo {
         ps5::gpu::BufferExtent extent;
@@ -76,7 +83,9 @@ struct FillEncoder {
     FillEncoder(const FillEncoder&) = delete;
     FillEncoder& operator=(const FillEncoder&) = delete;
     int prepare(FillRenderer&, id<MTLCommandBuffer>, const FillBatch&);
+    int prepare(FillRenderer&, id<MTLCommandBuffer>, const FillBatch&, bool recycle_outputs);
     int group(std::size_t first, std::size_t count);
+    int group(std::size_t first, std::size_t count, bool concurrent_if_disjoint);
     const std::vector<Destination>& destinations() const { return buffers; }
 
     // Compatibility path for a prefix without intervening graphics.

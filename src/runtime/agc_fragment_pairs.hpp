@@ -1,0 +1,97 @@
+#pragma once
+
+#include "gpu/metal/replay_writes.hpp"
+#include "runtime/agc_first_draw_inputs.hpp"
+
+namespace ps5::runtime {
+namespace fragment_pair_capture_detail {
+// The prefetch and M0 move precede a fixed-offset, two-DWORD S_BUFFER_LOAD
+// from the unchanged SGPR 16:19 descriptor. Subsequent code is irrelevant to
+// this particular read. The compiled replay independently validates all ABI
+// bindings, including any additional reads made by the rest of the program.
+inline std::optional<gpu::BufferRange> parameter_pair(
+        const gpu::fragment_resource::RegisteredEntry& program, const gpu::CommandEvent& draw) {
+    const auto start = program.binding.entry() - program.resource.address;
+    if (program.resource.bytes.size() - start < 4 * sizeof(gpu::Word)) return {};
+    const auto prefetch = program.word(0);
+    if (prefetch < 0xbfa00001 || prefetch > 0xbfa00003 ||
+        program.word(1) != 0xbefc0314 || !gpu::ProceduralProgram::pair_load(program.word(2)) ||
+        program.word(3) != 0xfa000000)
+        return {};
+    const auto pgm = draw.require(0x2c0b);
+    const auto user_count = ((pgm >> 1) & 31) | ((pgm >> 27) & 1) << 5;
+    if (user_count < 20) throw gpu::Error{"fragment_pair_user_count", draw.offset};
+    return gpu::BufferRange{gpu::parameter_buffer(draw).load_address<2>(0), 2 * sizeof(gpu::Word)};
+}
+
+inline gpu::DrawRequirements missing_pairs(const gpu::SubmissionCapture& capture,
+                                            const gpu::FrameCommands& frame,
+                                            std::span<const gpu::Snapshot> snapshots) {
+    gpu::DrawRequirements plan;
+    for (const auto& event : frame.events) {
+        const auto* draw = std::get_if<gpu::CommandEvent>(&event);
+        if (!draw || draw->kind != gpu::CommandKind::draw) continue;
+        const auto program = gpu::fragment_resource::bound_entry(capture, *draw, false);
+        const auto range = parameter_pair(program, *draw);
+        if (!range) continue;
+        try {
+            gpu::resource_range(range->address, range->bytes, snapshots);
+            continue;
+        } catch (const gpu::Error& error) {
+            if (std::string_view(error.reason) != "missing_range") throw;
+        }
+        if (std::ranges::find(plan.ranges, range->address, &gpu::DrawRange::address) == plan.ranges.end())
+            plan.ranges.push_back({range->address, range->bytes, false});
+    }
+    return plan;
+}
+}
+
+inline std::optional<gpu::SubmissionCapture> capture_fragment_parameter_pairs(
+        cpu::Engine& engine, const services::DirectMemory& direct, const gpu::SubmissionCapture& capture,
+        const DynamicAgcState& state, const DynamicVertexAuthority& authority) {
+    using namespace gpu;
+    first_draw_capture_detail::validate_authority(engine, direct, capture, state, authority);
+    std::vector<Snapshot> snapshots;
+    snapshots.reserve(capture.resources.size());
+    for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
+    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
+                                                      capture.commands.address, FramePolicy::generic);
+    const auto plan = fragment_pair_capture_detail::missing_pairs(capture, frame, snapshots);
+    if (plan.ranges.empty()) return {};
+
+    gpu::metal::ReplayWrites writes;
+    std::vector<TiledSurface> targets;
+    for (const auto& event : frame.events) {
+        if (const auto* sync = std::get_if<SyncEvent>(&event)) writes.observe(*sync);
+        else if (const auto& draw = std::get<CommandEvent>(event); draw.kind == CommandKind::draw)
+            targets.push_back(tiled_target(draw, TiledFormatPolicy::compiled));
+    }
+    for (const auto& range : plan.ranges) {
+        const auto address = range.address;
+        const auto bytes = range.size;
+        if (first_draw_capture_detail::overlaps(address, bytes, authority.bottom, authority.top - authority.bottom) ||
+            std::ranges::any_of(targets, [&](const TiledSurface& target) {
+                return first_draw_capture_detail::overlaps(address, bytes, target.address, target.size);
+            }))
+            throw Error{"fragment_pair_write_alias", 0, address, bytes, "resource"};
+        writes.require_unchanged(address, bytes, capture.commands.words.size());
+        if (!direct.gpu_contains(address, bytes) || !engine.gpu_readable(address, bytes))
+            throw Error{"unowned_fragment_pair", 0, address, bytes, "resource"};
+    }
+    if (plan.ranges.size() > max_submission_resources - capture.resources.size())
+        throw Error{"fragment_pair_resource_limit", 0};
+    const auto fill_writes = draw_detail::collect_geometry_fill_writes(capture, true);
+    auto staged = draw_detail::stage_draw_inputs(capture, plan, fill_writes,
+        [&](Address address, std::size_t bytes) {
+            Resource resource{address, std::vector<uint8_t>(bytes)};
+            if (engine.memory().read(address, resource.bytes) != cpu::CopyResult::ok)
+                throw Error{"unreadable_fragment_pair", 0, address, bytes, "resource"};
+            return resource;
+        }, [&](const BufferExtent& output, std::size_t offset) {
+            validate_dynamic_fill_output(direct, engine, authority.bottom, authority.top, output, offset);
+        });
+    validate_submission(staged, runtime_layout(staged.origin));
+    return staged;
+}
+}

@@ -60,9 +60,19 @@ class DynamicAgcState {
 
     static uint64_t table_capacity(cpu::Engine& engine, uint64_t table) {
         if (!table || table % 8) return 0;
-        uint64_t capacity = 0;
-        while (capacity < 512 && engine.gpu_readable(table, (capacity + 1) * 8)) ++capacity;
-        return capacity;
+        constexpr uint64_t max_entries = 512;
+        if (engine.gpu_readable(table, max_entries * 8)) return max_entries;
+
+        // Whole-range readability is monotone for prefixes of this table.
+        // Search between the empty prefix and the failed full-length probe.
+        uint64_t readable = 0;
+        uint64_t unreadable = max_entries;
+        while (unreadable - readable > 1) {
+            const auto entries = readable + (unreadable - readable) / 2;
+            if (engine.gpu_readable(table, entries * 8)) readable = entries;
+            else unreadable = entries;
+        }
+        return readable;
     }
 
     DynamicAgcList* find(uint64_t packet, uint32_t header) {
@@ -126,10 +136,9 @@ public:
         if (!list) throw std::runtime_error("dynamic_agc_unknown_packet");
         if (list->pending || list->drawn) throw std::runtime_error("dynamic_agc_list_busy");
         const auto words = indirect::checked_packet(engine, args.rdi, header);
-        if (!args.rsi || args.rsi % 8 || words[4] > table_capacity(engine, args.rsi))
-            throw std::runtime_error("dynamic_agc_invalid_table");
         const auto capacity = table_capacity(engine, args.rsi);
-        if (words[4] > capacity) throw std::runtime_error("dynamic_agc_invalid_count");
+        if (!args.rsi || args.rsi % 8 || words[4] > capacity)
+            throw std::runtime_error("dynamic_agc_invalid_table");
         // Validate all guest ranges before the packet's pointer field is changed.
         switch (header) {
         case indirect::cx: agc_cx_address(engine, args); break;

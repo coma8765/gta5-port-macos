@@ -20,7 +20,7 @@ using namespace ps5::cpu;
 using Clock = std::chrono::steady_clock;
 
 namespace {
-bool translated{};
+bool translated{}, guarded{};
 uint64_t elapsed{};
 constexpr uint64_t code = 0x100000, stack = 0x200000, data = 0x300000, direct = data + 0x3000;
 constexpr uint64_t sp = stack + 0x800;
@@ -83,6 +83,7 @@ Observation run(bool batched, uint64_t quantum, uint64_t checkpoint,
     auto cpu = unicorn();
     if (batched && translated) enable_rosetta(*cpu);
     else if (batched) enable_loop_batching(*cpu);
+    if (batched && guarded) enable_native_instruction_guard(*cpu);
     cpu->map(code, 0x1000, 1);
     cpu->map(data, 0x5000, 6);
     cpu->map(stack, 0x1000, 6);
@@ -193,7 +194,8 @@ int main(int argc, char** argv) try {
         }
         return 0;
     }
-    translated = argc == 2 && std::string_view(argv[1]) == "--rosetta";
+    guarded = argc == 2 && std::string_view(argv[1]) == "--rosetta-guard";
+    translated = guarded || (argc == 2 && std::string_view(argv[1]) == "--rosetta");
     if (translated) {
         auto initial = run<true>(false, 0, 0);
         for (unsigned corruption : {1, 2}) {

@@ -18,7 +18,7 @@ namespace ps5::runtime {
 inline bool capture_dynamic_submission(cpu::Engine& engine, const services::DirectMemory& direct,
                                        const services::Shader& shaders, gpu::SubmissionCapture& capture,
                                        const DynamicAgcState& state,
-                                       DynamicVertexAuthority* authority = nullptr) try {
+                                       DynamicVertexAuthority* authority = nullptr, bool reuse_shader_proof = false) try {
     if (capture.origin != gpu::Origin::live || !capture.commands.address || capture.commands.words.empty()) return false;
     const auto& baseline = state.baseline();
     const auto& draw = state.last_draw();
@@ -134,6 +134,21 @@ inline bool capture_dynamic_submission(cpu::Engine& engine, const services::Dire
     }
     std::vector<gpu::BufferRange> shader_ranges;
     size_t proven_programs = 0;
+    std::vector<services::Shader::ProgramPair> checked_programs;
+    auto prove_program = [&](const services::Shader::ProgramPair& pair) {
+        if (reuse_shader_proof && std::ranges::find(checked_programs, pair) != checked_programs.end())
+            return true;
+        const auto program = shaders.verified_program(engine.memory(), pair);
+        if (!program || !program->record.header || !program->record.code ||
+            !engine.gpu_readable(program->record.header, program->sizes.header) ||
+            !engine.gpu_readable(program->record.code, program->sizes.code))
+            return false;
+        ++proven_programs;
+        shader_ranges.push_back({program->record.header, program->sizes.header});
+        shader_ranges.push_back({program->record.code, program->sizes.code});
+        if (reuse_shader_proof) checked_programs.push_back(pair);
+        return true;
+    };
     for (const auto& item : inventory) {
         if (item.header != indirect::sh) continue;
         std::vector<uint8_t> table(item.bytes);
@@ -152,14 +167,7 @@ inline bool capture_dynamic_submission(cpu::Engine& engine, const services::Dire
             }
             if (i + 3 >= words.size() || words[i + 2] != reg + 1) return false;
             const services::Shader::ProgramPair pair{reg, words[i + 1], words[i + 2], words[i + 3]};
-            const auto program = shaders.verified_program(engine.memory(), pair);
-            if (!program) return false;
-            ++proven_programs;
-            if (!program->record.header || !program->record.code ||
-                !engine.gpu_readable(program->record.header, program->sizes.header) ||
-                !engine.gpu_readable(program->record.code, program->sizes.code)) return false;
-            shader_ranges.push_back({program->record.header, program->sizes.header});
-            shader_ranges.push_back({program->record.code, program->sizes.code});
+            if (!prove_program(pair)) return false;
             i += 4;
         }
     }
@@ -196,13 +204,7 @@ inline bool capture_dynamic_submission(cpu::Engine& engine, const services::Dire
             const services::Shader::ProgramPair pair{
                 lo, capture.commands.words[i + 2 + lo - first],
                 hi, capture.commands.words[i + 2 + hi - first]};
-            const auto program = shaders.verified_program(engine.memory(), pair);
-            if (!program || !program->record.header || !program->record.code ||
-                !engine.gpu_readable(program->record.header, program->sizes.header) ||
-                !engine.gpu_readable(program->record.code, program->sizes.code)) return false;
-            ++proven_programs;
-            shader_ranges.push_back({program->record.header, program->sizes.header});
-            shader_ranges.push_back({program->record.code, program->sizes.code});
+            if (!prove_program(pair)) return false;
         }
         i += length;
     }

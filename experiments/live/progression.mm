@@ -1,7 +1,9 @@
+#include "rgb_count.hpp"
 #import <Foundation/Foundation.h>
 #include <CommonCrypto/CommonDigest.h>
 
 #include "progression.hpp"
+#include "realtime.hpp"
 #include "gpu/fill_dispatch.hpp"
 #include "macos/guest_tiles.hpp"
 #include "runtime/submission_registration.hpp"
@@ -9,8 +11,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <iomanip>
+#include <iostream>
 #include <map>
+#include <mutex>
+#include <pthread/qos.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
@@ -123,14 +129,9 @@ struct ExpectedResource {
     std::optional<TiledSurface> surface;
     bool last_draw{};
 };
-struct Label {
-    Address address{};
-    size_t offset{}, bytes{};
-    uint64_t value{};
-};
 struct ExpectedEffects {
     std::map<Address, ExpectedResource> resources;
-    std::vector<Label> labels;
+    std::vector<RealtimeLabel> labels;
 };
 
 ExpectedEffects effects(const FrameCommands& frame, const SubmissionCapture& capture) {
@@ -159,7 +160,7 @@ ExpectedEffects effects(const FrameCommands& frame, const SubmissionCapture& cap
         if (sync.kind == SyncOp::write_data || sync.kind == SyncOp::release_mem) {
             const auto base = capture.commands.address;
             const auto size = capture.commands.words.size() * sizeof(Word);
-            require(sync.address >= base && sync.address - base <= size - 4 && sync.bytes == 4,
+            require(size >= 4 && sync.address >= base && sync.address - base <= size - 4 && sync.bytes == 4,
                     "completion_scratch_label_outside_dcb");
             result.labels.push_back({sync.address, sync.offset, 4, sync.value});
         } else if (sync.kind == SyncOp::standalone_release) {
@@ -301,7 +302,7 @@ bool apply(NSDictionary* document, const Path& completed, const Result& result, 
 }
 }
 
-void LiveProgression::record(const Result& result) {
+std::string record_live_submission(const Path& directory, const Result& result) {
     const auto& capture = *result.submission_for_file();
     const auto frame = directory / std::to_string(capture.sequence);
     require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
@@ -312,7 +313,13 @@ void LiveProgression::record(const Result& result) {
         for (size_t i = 0; i < result.draw_inputs->sampled_backings.size(); ++i)
             save_capture((frame / sampled_filename(i)).c_str(), result.draw_inputs->sampled_backings[i].resource.bytes);
     }
-    save(frame / "registration.json", receipt + "\n");
+    const auto text = receipt + "\n";
+    save(frame / "registration.json", text);
+    return sha256({reinterpret_cast<const uint8_t*>(text.data()), text.size()});
+}
+
+void LiveProgression::record(const Result& result) {
+    record_live_submission(directory, result);
 }
 
 SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine& engine,
@@ -376,7 +383,359 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
                   << "}\n";
         save(frame / "flip-lifecycle.json", lifecycle.str());
         save(frame / "accepted", nonblack ? "nonblack\n" : "black\n");
-        return nonblack ? SubmissionDisposition::stop : SubmissionDisposition::resume;
+        if (!controlled) return nonblack ? SubmissionDisposition::stop : SubmissionDisposition::resume;
+        controlling = controlling || nonblack;
+        if (!controlling) return SubmissionDisposition::resume;
+
+        const auto command = frame / "step-control";
+        const auto control_deadline = std::chrono::steady_clock::now() + 10min;
+        while (!std::filesystem::exists(command)) {
+            require(!cancel.stop_requested(), "cancelled");
+            require(!std::filesystem::exists(frame / "renderer.failed"), "live_submission_renderer_failed");
+            require(std::chrono::steady_clock::now() < control_deadline, "live_step_control_timeout");
+            std::this_thread::sleep_for(50ms);
+        }
+        const auto control = read_file(command, 96);
+        const std::string text(control.begin(), control.end());
+        const auto action = step_control(text, receipt_digest);
+        if (action == StepControl::stop) return SubmissionDisposition::stop;
+        if (action == StepControl::cross) {
+            require(cross_frame.empty(), "live_cross_not_released");
+            cross_frame = frame;
+            cross_pulse = CrossPulse::press;
+        } else require(action == StepControl::advance, "invalid_live_step_control");
+        return SubmissionDisposition::resume;
     }
+}
+
+namespace {
+using Clock = std::chrono::steady_clock;
+
+uint64_t ns(Clock::time_point time) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+}
+
+uint64_t us(Clock::duration elapsed) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+}
+
+void validate_destinations(const ExpectedEffects& expected, const RealtimeSubmission& submission,
+                           const cpu::Engine& engine) {
+    const auto& capture = submission.capture;
+    constexpr size_t budget = 64u * 1024 * 1024;
+    size_t remaining = budget;
+    Address previous_end = 0;
+    for (const auto& [address, effect] : expected.resources) {
+        require(effect.bytes <= remaining && address >= previous_end &&
+                engine.gpu_writable(address, effect.bytes), "realtime_resource_extent");
+        previous_end = address + effect.bytes;
+        remaining -= effect.bytes;
+        const auto aliases = [&](Address base, size_t bytes) {
+            return bytes && overlaps(address, effect.bytes, base, bytes);
+        };
+        for (const auto* buffer : {&capture.commands, &capture.vertex, &capture.fragment})
+            require(!aliases(buffer->address, buffer->words.size() * sizeof(Word)), "realtime_resource_alias");
+        for (const auto& resource : capture.resources)
+            require(!aliases(resource.address, resource.bytes.size()), "realtime_resource_alias");
+        for (const auto& backing : submission.sampled_backings)
+            require(!aliases(backing.resource.address, backing.resource.bytes.size()), "realtime_resource_alias");
+    }
+    for (const auto& label : expected.labels) {
+        check_resource_range(label.address, label.bytes);
+        require(label.address % label.bytes == 0 && engine.gpu_writable(label.address, label.bytes),
+                "realtime_label_extent");
+        for (const auto& [address, effect] : expected.resources)
+            require(!overlaps(label.address, label.bytes, address, effect.bytes), "realtime_label_alias");
+    }
+}
+
+void validate_completion(const RealtimeCompletion& completed, const RealtimeSubmission& submission,
+                         ExpectedEffects& expected) {
+    const auto& capture = submission.capture;
+    const auto& frame = submission.frame;
+    const auto& attachment = submission.attachment;
+    const auto& surface = attachment.surface;
+    require(completed.queue == capture.queue_id && completed.sequence == capture.sequence &&
+            completed.flip_handle == frame.flip.handle && completed.flip_slot == frame.flip.buffer &&
+            completed.flip_offset == frame.flip.offset && completed.attachment_writer_offset == attachment.draw_offset &&
+            completed.surface == surface && completed.byte_storage && completed.rgba.size() == size_t(surface.row_bytes()) * surface.height,
+            "realtime_completion_identity");
+    require(completed.labels == expected.labels && completed.resources.size() == expected.resources.size(),
+            "realtime_completion_effects");
+    for (const auto& output : completed.resources) {
+        const auto entry = expected.resources.find(output.address);
+        require(entry != expected.resources.end(), "realtime_completion_resource");
+        const auto& effect = entry->second;
+        require(output.bytes.size() == effect.bytes && output.writer_offset == effect.offset &&
+                output.version == effect.version && output.last_draw == effect.last_draw,
+                "realtime_completion_writer");
+        expected.resources.erase(entry);
+    }
+}
+}
+
+struct RealtimeProgression::State {
+    struct Slot {
+        uint64_t issued{}, retired{};
+    };
+    struct Work {
+        const RealtimeSubmission& submission;
+        std::stop_token cancel;
+        RealtimeCompletion completion;
+        std::exception_ptr error;
+        uint64_t renderer_us{};
+        bool done{};
+    };
+
+    RealtimeRender render;
+    RealtimeFrameObserver observe;
+    std::optional<services::VideoBuffers::Registration> registration;
+    std::array<Slot, 2> slots{};
+    Word queue{}, last_sequence{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    Work* active{};
+    bool closing{};
+    std::thread worker;
+
+    State(RealtimeRender renderer, RealtimeFrameObserver observer)
+        : render(std::move(renderer)), observe(std::move(observer)), worker([this] { run(); }) {}
+
+    ~State() {
+        {
+            std::lock_guard lock(mutex);
+            closing = true;
+        }
+        changed.notify_one();
+        worker.join();
+    }
+
+    void run() {
+        // Match the guest launch thread's advisory QoS while running Metal work.
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        std::unique_lock lock(mutex);
+        for (;;) {
+            changed.wait(lock, [&] { return closing || active; });
+            if (closing) return;
+            auto& work = *active;
+            lock.unlock();
+            @autoreleasepool {
+                const auto start = Clock::now();
+                try {
+                    require(!work.cancel.stop_requested(), "cancelled");
+                    work.completion = render(work.submission, work.cancel);
+                } catch (...) {
+                    work.error = std::current_exception();
+                }
+                work.renderer_us = us(Clock::now() - start);
+            }
+            lock.lock();
+            work.done = true;
+            active = nullptr;
+            changed.notify_one();
+        }
+    }
+
+    void exchange(Work& work) {
+        std::unique_lock lock(mutex);
+        require(!active && !closing, "realtime_submission_queue_busy");
+        active = &work;
+        changed.notify_one();
+        // The request borrows paused guest snapshots. Cancellation cannot
+        // release those snapshots until the renderer has stopped using them.
+        changed.wait(lock, [&] { return work.done; });
+        if (work.error) std::rethrow_exception(work.error);
+    }
+};
+
+RealtimeProgression::RealtimeProgression(RealtimeRender render, RealtimeFrameObserver observer) {
+    require(bool(render), "realtime_renderer_missing");
+    state = std::make_unique<State>(std::move(render), std::move(observer));
+}
+
+RealtimeProgression::~RealtimeProgression() = default;
+
+SubmissionDisposition RealtimeProgression::submit(const Result& result, cpu::Engine& engine,
+                                                  std::stop_token cancel) try {
+    const auto start = Clock::now();
+    require(!cancel.stop_requested(), "cancelled");
+    require(result.submission_for_file() && result.submission_registration && result.draw_inputs,
+            "realtime_unverified_draw_inputs");
+    // Generic compiled replay can consume the verified register capture
+    // when the optional profile-specific enrichment has no matching profile.
+    const auto& capture = *result.submission_for_file();
+    const auto& registered = *result.submission_registration;
+    auto& s = *state;
+    require(capture.origin == Origin::live && capture.sequence == s.last_sequence + 1 &&
+            capture.sequence > s.last_sequence && (!s.last_sequence || s.queue == capture.queue_id),
+            "realtime_submission_out_of_order");
+    if (!s.registration) s.registration = registered;
+    require(s.registration->handle == registered.handle && s.registration->addresses == registered.addresses &&
+            s.registration->attribute == registered.attribute, "realtime_registration_changed");
+
+    const auto decoded = decode_dynamic_frame_metadata(capture);
+    require(decoded.decoded && decoded.frame, "realtime_submission_decode");
+    const auto& frame = *decoded.frame;
+    const auto attachment = match_registered_attachment(frame, registered);
+    const auto& wait = frame.rendering_wait;
+    require(!wait || wait->index < s.slots.size(), "invalid_live_rendering_wait");
+    const bool after_suspend = frame.reset_state == no_frame_reset_packet;
+    require(!after_suspend || (capture.sequence > 1 && result.submission_suspend_after == capture.sequence - 1),
+            "live_frame_initial_state_unverified");
+    const RealtimeSubmission submission{capture, registered, frame, attachment,
+        result.draw_inputs->sampled_backings, after_suspend, result};
+
+    auto expected = effects(frame, capture);
+    const auto final = expected.resources.find(attachment.surface.address);
+    require(final != expected.resources.end() && final->second.last_draw &&
+            final->second.surface == attachment.surface && final->second.offset == attachment.draw_offset,
+            "realtime_flip_writer");
+    validate_destinations(expected, submission, engine);
+
+    auto& slot = s.slots.at(frame.flip.buffer);
+    require(slot.issued == slot.retired, "live_flip_slot_still_reserved");
+    const auto slot_ticket = ++slot.issued;
+    const auto wait_ticket = wait ? s.slots.at(wait->index).issued : 0;
+    require(!wait || wait->index == frame.flip.buffer || s.slots.at(wait->index).retired >= wait_ticket,
+            "live_rendering_wait_pending");
+
+    State::Work work{submission, cancel, {}, {}};
+    s.exchange(work);
+    require(!cancel.stop_requested(), "cancelled");
+    validate_completion(work.completion, submission, expected);
+    require(!cancel.stop_requested(), "cancelled");
+
+    const auto writes_start = Clock::now();
+    const auto write = [&](Address address, std::span<const uint8_t> bytes) {
+        require(engine.memory().write(address, bytes) == cpu::CopyResult::ok, "completion_guest_write_failed");
+    };
+    for (const auto& output : work.completion.resources)
+        write(output.address, output.bytes);
+    // Release labels publish the writes to the guest. The guest is still
+    // paused, so a failure at either stage prevents it from using the frame.
+    for (const auto& label : work.completion.labels) {
+        const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(uint64_t)>>(label.value);
+        write(label.address, std::span(bytes).first(label.bytes));
+    }
+    slot.retired = slot_ticket;
+    s.last_sequence = capture.sequence;
+    s.queue = capture.queue_id;
+    const auto retired = Clock::now();
+    if (s.observe) {
+        const auto& completed = work.completion;
+        s.observe({capture.queue_id, capture.sequence, frame.flip.buffer, frame.flip.offset,
+                   capture.sequence, ns(start), ns(retired), work.renderer_us, completed.gpu_us,
+                   us(retired - writes_start), completed.plan_us, completed.encode_us,
+                   completed.wait_us, completed.readback_us, completed.gpu_commit_ns,
+                   completed.gpu_complete_ns, slot_ticket, wait_ticket}, completed.rgba);
+    }
+    return SubmissionDisposition::resume;
+} catch (const gpu::Error& e) {
+    throw std::runtime_error(e.reason);
+}
+
+RealtimeGameplay::RealtimeGameplay(Path path) : directory(std::move(path)) {
+    require(mkdir(directory.c_str(), 0700) == 0, "realtime_gameplay_directory_create_failed");
+}
+
+void RealtimeGameplay::failed(const Result& result, std::string_view reason) {
+    if (reason != "realtime_shader_cache_miss" ||
+        std::filesystem::exists(directory / std::to_string(result.submission_for_file()->sequence))) return;
+    record_live_submission(directory, result);
+    save(directory / std::to_string(result.submission_for_file()->sequence) / "failed", reason);
+}
+
+void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::stop_token cancel,
+                               const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba) {
+    nonblack_pixels = count_rgb(rgba);
+    if (!nonblack_pixels) {
+        require(timing.sequence != 963 || menu_seen, "realtime_expected_menu_black");
+        last_color.clear();
+        return;
+    }
+
+    const auto digest = sha256(rgba);
+    if (digest == last_color) return;
+    const auto frame = directory / std::to_string(timing.sequence);
+    const auto receipt_digest = record_live_submission(directory, result);
+    const auto& capture = *result.submission_for_file();
+    const auto decoded = decode_dynamic_frame_metadata(capture);
+    require(decoded.decoded && decoded.frame && result.submission_registration,
+            "realtime_gameplay_registration_missing");
+    const auto attachment = match_registered_attachment(*decoded.frame, *result.submission_registration);
+    const auto& surface = attachment.surface;
+    std::vector<uint8_t> tiled(surface.size);
+    require(engine.memory().read(surface.address, tiled) == cpu::CopyResult::ok,
+            "realtime_gameplay_guest_read_failed");
+    save_capture((frame / "selected-flip.rgba").c_str(), rgba);
+    save_capture((frame / "guest-completed.tiled").c_str(), tiled);
+
+    std::ostringstream lifecycle;
+    lifecycle << R"({"slot":)" << timing.slot << R"(,"ticket":)" << timing.display_ticket
+              << R"(,"readback_retired":true,"presented":false,"render_wait_ticket":)" << timing.render_wait_ticket
+              << R"(,"nonblack_pixels":)" << nonblack_pixels << R"(,"rgba_sha256":")" << digest
+              << R"(","registration_sha256":")" << receipt_digest
+              << R"(","guest_tiled_sha256":")" << sha256(tiled) << R"("})" << '\n';
+    save(frame / "flip-lifecycle.json", lifecycle.str());
+    save(frame / "accepted", "nonblack\n");
+    last_color = digest;
+
+    StepControl action{};
+    if (!menu_seen) {
+        require(timing.sequence == 963 && timing.queue == 1 && timing.slot == 0 && timing.display_ticket == 482 &&
+                nonblack_pixels == 58182 &&
+                digest == "76dc52105d9184cf92c5104bd6d1c78d53d4d7b14adcea0b530607d51d23f3ad",
+                "realtime_menu_did_not_match");
+        menu_seen = true;
+        save(frame / "step-control", "cross\n" + receipt_digest + "\n");
+        action = StepControl::cross;
+    } else {
+        const auto command = frame / "step-control";
+        std::clog << "RT_DECISION " << timing.sequence << '\n' << std::flush;
+        const auto deadline = Clock::now() + 10min;
+        while (!std::filesystem::exists(command)) {
+            require(!cancel.stop_requested(), "cancelled");
+            require(Clock::now() < deadline, "realtime_gameplay_control_timeout");
+            std::this_thread::sleep_for(50ms);
+        }
+        const auto control = read_file(command, 96);
+        action = step_control({reinterpret_cast<const char*>(control.data()), control.size()}, receipt_digest);
+    }
+    if (action == StepControl::cross) {
+        require(cross_frame.empty(), "live_cross_not_released");
+        cross_frame = frame;
+        cross_pulse = CrossPulse::press;
+    } else if (action == StepControl::stop) finish = true;
+    else require(action == StepControl::advance, "invalid_live_step_control");
+}
+
+services::Pad::Input RealtimeGameplay::sample_pad() {
+    switch (next_cross_sample(cross_pulse)) {
+    case CrossPulse::press:
+        save(cross_frame / "cross-pressed", "1\n");
+        return {.buttons = 0x4000};
+    case CrossPulse::release:
+        save(cross_frame / "cross-released", "1\n");
+        cross_frame.clear();
+        break;
+    case CrossPulse::idle:
+        break;
+    }
+    return {};
+}
+
+services::Pad::Input LiveProgression::sample_pad() {
+    switch (next_cross_sample(cross_pulse)) {
+    case CrossPulse::press:
+        save(cross_frame / "cross-pressed", "1\n");
+        return {.buttons = 0x4000};
+    case CrossPulse::release:
+        save(cross_frame / "cross-released", "1\n");
+        cross_frame.clear();
+        break;
+    case CrossPulse::idle:
+        break;
+    }
+    return {};
 }
 }

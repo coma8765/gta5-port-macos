@@ -6,11 +6,14 @@ namespace ps5::gpu::metal {
 
 OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
                                        const SampleResolver& sampled_at, size_t diagnostic_prefix)
-    : fills(capture, FillScope::ordered_frame, FramePolicy::generic) {
+    : OrderedFrameReplay(capture, registration, sampled_at, diagnostic_prefix, {}) {}
+
+OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
+                                       const SampleResolver& sampled_at, size_t diagnostic_prefix,
+                                       FrameCommands frame)
+    : fills(capture, FillScope::ordered_frame, FramePolicy::generic, &frame) {
     std::vector<Snapshot> memory;
     for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
-    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
-                                                      capture.commands.address, FramePolicy::generic);
     reset_state = frame.reset_state;
     flip = frame.flip;
     if (registration.handle != flip.handle || registration.slot != flip.buffer ||
@@ -22,6 +25,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
 
     SurfaceHistory history;
     size_t next_fill = 0;
+    std::optional<size_t> checked_input_offset;
     bool acquired = false;
     std::optional<TiledSurface> preceding_attachment;
     size_t first_unreleased_draw = 0;
@@ -46,7 +50,8 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
         }
         const auto& packet = std::get<CommandEvent>(event);
         writes.require_immutable_inputs(capture.commands.address,
-                                        capture.commands.words.size() * sizeof(Word), memory, packet.offset);
+                                        capture.commands.words.size() * sizeof(Word), memory, packet.offset, checked_input_offset);
+        checked_input_offset = packet.offset;
         if (packet.kind == CommandKind::dispatch) {
             preceding_attachment.reset();
             if (next_fill >= fills.dispatches()) throw Error{"ordered_fill_mismatch", packet.offset};
