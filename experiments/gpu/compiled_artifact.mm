@@ -230,7 +230,8 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
 struct StageResources {
     std::array<uint8_t,128> push{};
     std::array<Word,3> sizes{};
-    std::vector<std::span<const uint8_t>> buffers;
+    std::array<std::span<const uint8_t>, 2> buffers;
+    size_t buffer_count{};
     std::span<const Word> shader_data;
     Word storage_base = 1;
 };
@@ -252,8 +253,8 @@ StageResources stage_resources(const CompiledModule& module, const CompiledBindi
 
     StageResources result{};
     std::ranges::copy(module.push_constants, result.push.begin());
-    result.buffers.resize(storage.count);
-    for (size_t i = 0; i < result.buffers.size(); ++i) {
+    result.buffer_count = storage.count;
+    for (size_t i = 0; i < result.buffer_count; ++i) {
         const auto* d = storage.guest_descriptor.data() + 4 * i;
         const Address address = d[0] | (Address(d[1] & 0xffff) << 32);
         if (d[1] >> 16 != 16 || d[3] != 0 || d[2] != guest_buffers[i].records() ||
@@ -355,7 +356,7 @@ void bind_stage(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
         [encoder setFragmentBuffer:data.buffer offset:data.offset atIndex:1];
     }
     bytes(resources.sizes, 25);
-    for (size_t i = 0; i < resources.buffers.size(); ++i) {
+    for (size_t i = 0; i < resources.buffer_count; ++i) {
         const auto payload = resources.buffers[i];
         const auto [buffer, buffer_offset] = upload(payload);
         const auto index = resources.storage_base + i;
@@ -758,6 +759,7 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
         storage.buffer_extent.size() != count || storage.buffer_read_bound.size() != count ||
         !checked_reads(storage.buffer_written) || !checked_reads(storage.buffer_atomic))
         throw Error{"unsupported_metal_compiled_storage", draw.offset, 0, 0, "renderer"};
+    result.buffer_count = count;
     for (size_t element = 0; element < count; ++element) {
         std::array<Word,4> descriptor{};
         std::copy_n(storage.guest_descriptor.begin() + element * 4, 4, descriptor.begin());
@@ -782,7 +784,7 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
         writes.require_unchanged(guest.address(), size, draw.offset);
         result.sizes[result.storage_base + element] = static_cast<Word>(size);
         try {
-            result.buffers.push_back(resource_range(guest.address(), size, snapshots));
+            result.buffers[element] = resource_range(guest.address(), size, snapshots);
         } catch (Error& error) {
             error.offset = draw.offset;
             if (std::string_view(error.reason) == "missing_range") error.reason = "missing_compiled_storage_range";
@@ -807,7 +809,7 @@ id<MTLRenderCommandEncoder> begin_compiled_render(id<MTLCommandBuffer> commands,
 void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const CommandEvent& draw,
                  const PreparedPipeline& prepared, const StageResources& vertex_resources,
                  const StageResources& fragment_resources, id<MTLTexture> target_texture,
-                 NSArray<id<MTLTexture>>* sampled_textures, CompiledSampler sampling,
+                 std::span<const id<MTLTexture>> sampled_textures, CompiledSampler sampling,
                  id<MTLBuffer> visibility = nil, ReplayCache* cache = nullptr,
                  id<MTLRenderCommandEncoder> open_pass = nil) {
     const auto reject = [&](const char* reason) {
@@ -828,7 +830,7 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
     [encoder setVertexBuffer:vertex_data offset:vertex_offset atIndex:3];
     bind_stage(device, encoder, vertex_resources, true, draw.offset, uploads);
     bind_stage(device, encoder, fragment_resources, false, draw.offset, uploads);
-    for (NSUInteger slot = 0; slot < sampled_textures.count; ++slot)
+    for (NSUInteger slot = 0; slot < sampled_textures.size(); ++slot)
         [encoder setFragmentTexture:sampled_textures[slot] atIndex:slot];
     [encoder setFragmentSamplerState:sampler atIndex:0];
     [encoder setViewport:MTLViewport{raster.x,raster.y,raster.width,raster.height,0,1}];
@@ -989,7 +991,7 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
         if (!visibility) throw reject("compiled_metal_visibility_allocation");
         *static_cast<uint64_t*>(visibility.contents) = 0;
         encode_draw(device, commands, draw, prepared, vertex_resources, fragment_resources,
-                    target_texture, @[sampled_texture], sampling.sampler, visibility);
+                    target_texture, std::span{&sampled_texture, 1}, sampling.sampler, visibility);
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) throw reject("compiled_metal_execution_failed");
@@ -1635,11 +1637,11 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         const auto& ready = prepared[i];
         const auto& image = binding(artifacts[i].draw.fragment, CompiledBindingKind::sampled_image,
                                     CompiledBindingRole::guest_images, 68, draw.packet.offset);
-        auto samples = [NSMutableArray<id<MTLTexture>> arrayWithCapacity:image.count];
+        std::array<id<MTLTexture>, metal::ordered_image_slots> samples;
         for (size_t slot = 0; slot < image.count; ++slot) {
             const auto& sample = draw.sampled[slot];
             const auto address = sample ? sample->address : artifacts[i].linear[slot];
-            [samples addObject:address ? textures.at(address) : cache.zero_texture];
+            samples[slot] = address ? textures.at(address) : cache.zero_texture;
         }
         const auto target = textures.at(draw.target.address);
         // Consecutive draws to the same attachment cannot sample it: the
@@ -1650,7 +1652,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             open_target = draw.target.address;
         }
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
-                    target, samples, artifacts[i].sampler, nil, &cache, open_pass);
+                    target, std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache, open_pass);
     }
     close_pass();
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
@@ -1680,6 +1682,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         auto& payloads = cache.completion_bytes->resources;
         payloads.resize(encoder.destinations().size());
         completion->resources.reserve(payloads.size());
+        std::vector<RealtimeSurfaceWrite> tiled_writes;
+        tiled_writes.reserve(payloads.size());
         for (size_t i = 0; i < encoder.destinations().size(); ++i) {
             const auto& destination = encoder.destinations()[i];
             const auto extent = plan.fills.extent(i);
@@ -1691,12 +1695,13 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             if (payload.size() != extent.size) payload = std::vector<uint8_t>(extent.size);
             if (writer.writer == SurfaceWriter::draw) {
                 const auto& surface = plan.textures.at(extent.address);
-                write_realtime_guest_surface(surface, readback.pixels(surface), payload, {bytes, extent.size});
+                tiled_writes.push_back({surface, readback.pixels(surface), payload, {bytes, extent.size}});
             } else {
                 std::memcpy(payload.data(), bytes, extent.size);
             }
             completion->resources.push_back({extent.address, payload, writer});
         }
+        write_realtime_guest_surfaces(tiled_writes);
         completion->byte_storage = cache.completion_bytes;
         completion->labels = std::move(labels);
         completion->readback_us = elapsed_us(readback_start);

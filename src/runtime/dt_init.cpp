@@ -259,6 +259,7 @@ struct DynamicImport {
     uint64_t operation{};
     bool matches{};
     bool scalar{};
+    bool ordinary{};
 };
 
 DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
@@ -403,6 +404,20 @@ std::optional<T> take_pending(std::optional<T>& pending) {
     auto state = std::move(*pending);
     pending.reset();
     return state;
+}
+
+// Pass an already dispatched boundary to the full checkpoint if the live
+// service handler declines it. A serviced trap has completed its own RET.
+bool drain_dynamic_services(Event& event, bool& pending_boundary, auto&& dispatch, auto&& service) {
+    for (;;) {
+        event = dispatch();
+        const auto handled = service();
+        if (!handled) {
+            pending_boundary = true;
+            return true;
+        }
+        if (!*handled) return false;
+    }
 }
 }
 
@@ -604,8 +619,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::unordered_map<uint64_t, DynamicImport> dynamic_imports;
     if (dynamic_agc) {
         dynamic_imports.reserve(startup.targets.size());
-        for (const auto& [pc, binding] : startup.targets)
-            if (binding) dynamic_imports.emplace(pc, dynamic_import(*binding, pc));
+        for (const auto& [pc, binding] : startup.targets) {
+            if (!binding) continue;
+            auto import = dynamic_import(*binding, pc);
+            // Dedicated frame, save, and audio handlers get the first look.
+            import.ordinary = import.matches &&
+                (!startup.graphics || pc != startup.graphics->trap_pc) &&
+                (!startup.agc_suspend_point || pc != startup.agc_suspend_point->trap_pc) &&
+                (!main.continuing_save_mount || pc != main.continuing_save_mount->trap_pc) &&
+                binding->required.module != "libSceNgs2.prx" &&
+                binding->required.module != "libScePad.prx" &&
+                !services::save_unmount_binding(*binding, pc) &&
+                std::ranges::none_of(main.update_upload, [pc](const auto& call) { return call.trap_pc == pc; });
+            dynamic_imports.emplace(pc, import);
+        }
     }
     std::vector<Trap> ordered_traps;
     if (dynamic_agc && fast_service_ret) {
@@ -1158,12 +1185,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
     bool copied_pad_history = false;
+    bool uc_checkpoint_begun = false;
     for (;;) {
         if (cancel.stop_requested() && post_sampler_tail)
             post_sampler_tail.reset();
         // Consume before any early exit or continuation, even for non-graphics services.
         const auto previous_stream = stream_history.consume(cancel);
-        uc_pair.begin(cancel);
+        if (!std::exchange(uc_checkpoint_begun, false)) uc_pair.begin(cancel);
         auto successor = take_pending(stream_successor);
         // Move retained command snapshots only when a predecessor was armed.
         auto sync_predecessor = take_pending(post_pixel_sync);
@@ -1693,8 +1721,30 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (import != dynamic_imports.end()) {
                 if (const auto handled = dynamic_agc_call(import->second); handled) {
-                    if (*handled) continue;
-                    return event;
+                    if (!*handled) return event;
+                    if (fast_service_ret && runnable.size() == 1 && suspended_dcbs && returned_dcbs == suspended_dcbs &&
+                        !joining && !waiting_parent && !pending_save_lookup &&
+                        !completed_post_pixel_sync && !post_surface_sampler_done && !post_sampler_tail) {
+                        // This iteration already consumed the legacy predecessor
+                        // snapshots. Dynamic services do not publish new ones.
+                        const auto advance = [&] {
+                            uc_pair.begin(cancel);
+                            if (cancel.stop_requested()) engine.cancel();
+                            return dispatch(traps, main.return_pc);
+                        };
+                        const auto ordinary = [&]() -> std::optional<bool> {
+                            if (event.exit.reason != cpu::Reason::service || event.thread != main_thread ||
+                                event.exit.state.fs != active_fs || event.exit.state.rsp >= regs.rsp)
+                                return std::nullopt;
+                            const auto next_import = dynamic_imports.find(event.exit.trap_pc);
+                            if (next_import == dynamic_imports.end() || !next_import->second.ordinary)
+                                return std::nullopt;
+                            return dynamic_agc_call(next_import->second);
+                        };
+                        if (!drain_dynamic_services(event, pending_boundary, advance, ordinary)) return event;
+                        uc_checkpoint_begun = true;
+                    }
+                    continue;
                 }
             }
             const bool agc_import = binding.required.module && *binding.required.module == "libSceAgc.prx" &&
