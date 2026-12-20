@@ -11,6 +11,11 @@
 #define PS5_NATIVE_CHECKED_GUARD 1
 #endif
 
+#if __has_include(<unicorn/x86-checked-ret.h>)
+#include <unicorn/x86-checked-ret.h>
+#define PS5_NATIVE_CHECKED_RET 1
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -77,6 +82,14 @@ public:
                it->second.start <= address && size <= it->first - address &&
                (it->second.flags == 6 || (!writable && it->second.flags == 4));
     }
+
+#ifdef PS5_NATIVE_CHECKED_RET
+    bool immutable_exec_range(uint64_t pc, uint64_t bytes) const {
+        const auto it = mappings.upper_bound(pc);
+        return it != mappings.end() && it->second.start <= pc &&
+               bytes <= it->first - pc && (it->second.flags & 3) == 1;
+    }
+#endif
 
     const uint8_t* cached_text(uint64_t pc) const {
         const auto slot = (pc / page_size) % slots;
@@ -602,6 +615,54 @@ public:
     void set_r11(unsigned thread, uint64_t value) override {
         check(uc_context_reg_write(threads.at(thread).saved.get(), UC_X86_REG_R11, &value));
     }
+
+#ifdef PS5_NATIVE_CHECKED_RET
+    std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
+                                                uint64_t stop, const Exit& trap) override {
+        const auto& t = threads.at(thread);
+        const auto pc = trap.state.rip;
+        const auto rsp = trap.state.rsp;
+        constexpr auto low_canonical_end = uint64_t{1} << 47;
+        if (trap.reason != Reason::service || trap.detail != "int3" ||
+            !pc || trap.trap_pc != pc - 1 || pc >= low_canonical_end ||
+            !stop || stop == pc || stop == trap.trap_pc || stop >= low_canonical_end - 4111 ||
+            !rsp || (rsp & 7) || rsp >= low_canonical_end - 8 ||
+            !budget || t.service_stop || t.at_service ||
+            std::atomic_ref(cancelled).load(std::memory_order_relaxed))
+            return std::nullopt;
+        if (tail_end && rsp >= (tail_end > saved.size() ? tail_end - saved.size() : 0) &&
+            rsp <= (tail_end & ~uint64_t{4095}) + 4095)
+            return std::nullopt;
+        if (!checked.ordinary_data(rsp, 8, false) ||
+            // Unicorn's next TB may translate ahead of its first stop hook.
+            !checked.immutable_exec_range(stop, 4096 + 15))
+            return std::nullopt;
+        const auto* opcode = checked.immutable_text(engine.get(), pc);
+        if (!opcode || *opcode != 0xc3) return std::nullopt;
+        uint64_t word{};
+        if (uc_mem_read(engine.get(), rsp, &word, sizeof(word)) != UC_ERR_OK || word != stop ||
+            std::atomic_ref(cancelled).load(std::memory_order_relaxed) || Clock::now() >= limit)
+            return std::nullopt;
+
+        // Match the one-instruction guard and its polling/accounting cadence.
+        deadline = limit;
+        if (((budget - 1) & 1023) == 0 && deadline_expired()) return std::nullopt;
+        std::array<uint64_t, 12> result{};
+        if (!uc_x86_commit_checked_ret(engine.get(), t.saved.get(), pc, rsp, stop, result.data()))
+            return std::nullopt;
+        remaining = budget - 1;
+        checkpoint = instruction_pc = stop;
+        service_stop = 0;
+        saved_start = UINT64_MAX;
+        started = true;
+        fault_address.reset();
+        rejected_tail_write = false;
+        reason = Reason::stopped;
+        detail = "";
+        return Exit{Reason::stopped, {result[0], result[1], result[2], result[3],
+            result[4], result[5], result[6], result[7], result[8], result[9], result[10], result[11]}, {}};
+    }
+#endif
 
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
         auto& t = threads.at(thread);

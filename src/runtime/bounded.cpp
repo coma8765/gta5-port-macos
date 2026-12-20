@@ -431,7 +431,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         Clock::duration engine_time{};
         std::optional<Clock::time_point> prior_completion;
         unsigned prior_ticks{};
+        unsigned prior_fast_service_returns{};
         if (live_progression) {
+            if (limits.fast_live_service_ret) session.enable_fast_service_ret();
             if (limits.profile_live_cpu) session.measure_engine_time(engine_time);
             session.set_frame_budget(limits.max_dispatches, limits.timeout);
             if (limits.headless_audio) session.enable_headless_audio();
@@ -442,6 +444,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                     if (prior_completion) timing.guest_and_services_us = elapsed_microseconds(Clock::now() - *prior_completion);
                     timing.unicorn_us = elapsed_microseconds(engine_time);
                     timing.dispatches = session.ticks() - prior_ticks;
+                    timing.fast_service_returns = session.fast_service_ret_count() - prior_fast_service_returns;
                 }
                 result.exit = event.exit;
                 result.return_pc.reset();
@@ -467,6 +470,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 if (limits.profile_live_cpu) {
                     prior_completion = Clock::now();
                     prior_ticks = session.ticks();
+                    prior_fast_service_returns = session.fast_service_ret_count();
                     engine_time = {};
                 }
                 if (limits.optimize_guest_cpu && sequence == 1) {

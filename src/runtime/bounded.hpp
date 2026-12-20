@@ -42,6 +42,7 @@ struct Limits {
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
     bool optimize_guest_cpu{}; // Enable guarded loop batching after the first live submission.
+    bool fast_live_service_ret{}; // Opt in only with the experimental realtime launch.
     bool optimize_live_capture{}; // Reuse checks within one paused dynamic submission.
     bool profile_live_cpu{}; // Collect phase timings in the synchronous submission callback.
 };
@@ -98,6 +99,7 @@ struct LiveCpuTiming {
     std::optional<uint64_t> guest_and_services_us;
     uint64_t unicorn_us{};
     unsigned dispatches{};
+    unsigned fast_service_returns{};
     uint64_t capture_us{}, snapshot_us{}, provenance_us{}, geometry_us{}, first_draw_us{};
     uint64_t descriptor_us{}, sampled_backings_us{}, draw_inputs_us{}, metadata_us{};
 };

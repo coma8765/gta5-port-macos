@@ -98,6 +98,8 @@ class Session {
     cpu::Registers last_state{};
     unsigned changes{};
     unsigned elapsed{};
+    bool fast_service_ret{};
+    unsigned fast_service_returns{};
     std::vector<Trap> read_traps;
     services::Files files;
     gpu::FrameQueue draw_queue;
@@ -194,7 +196,9 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
-    Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
+    Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0,
+                   const Event* checked_return = nullptr);
+    void enable_fast_service_ret() { fast_service_ret = true; }
     void measure_engine_time(std::chrono::steady_clock::duration& elapsed) { measured_engine_time = &elapsed; }
     // Opt in before first dispatch. Only successfully retired draws are visible.
     void start_capture(gpu::Word queue_id);
@@ -298,6 +302,7 @@ public:
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
+    unsigned fast_service_ret_count() const { return fast_service_returns; }
     void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout,
                               bool preserve_join_time, bool live_progression) {
         if (elapsed) throw std::logic_error("session_already_running");

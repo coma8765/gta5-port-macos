@@ -384,7 +384,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (joining && joining->thread == event.thread) return true;
         engine.set_rax(event.thread, status);
         last_state.rax = status;
-        event = dispatch({}, site.return_pc);
+        // Only a verified ordinary service may request this shortcut. The
+        // separate submission path continues to execute its guest RET.
+        event = dispatch({}, site.return_pc, returned_dcbs ? &event : nullptr);
         if (event.exit.reason != cpu::Reason::stopped) return false;
         const auto& after = event.exit.state;
         if (after.rip != site.return_pc || after.rsp != before.rsp + 8 ||

@@ -101,6 +101,7 @@ struct RunTiming {
             << R"(,"encode_us":)" << t.encode_us << R"(,"wait_us":)" << t.wait_us
             << R"(,"readback_us":)" << t.readback_us
             << R"(,"unicorn_us":)" << c.unicorn_us << R"(,"dispatches":)" << c.dispatches
+            << R"(,"fast_service_returns":)" << c.fast_service_returns
             << R"(,"capture_us":)" << c.capture_us << R"(,"snapshot_us":)" << c.snapshot_us
             << R"(,"provenance_us":)" << c.provenance_us << R"(,"geometry_us":)" << c.geometry_us
             << R"(,"first_draw_us":)" << c.first_draw_us << R"(,"descriptor_us":)" << c.descriptor_us
@@ -132,6 +133,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         [renderer](const RealtimeSubmission& input, auto stop) { return renderer->render(input, stop); },
         [timing](const auto& frame, auto rgba) { timing->retired(frame, rgba); });
     limits.optimize_guest_cpu = true;
+    limits.fast_live_service_ret = true;
     limits.optimize_live_capture = true;
     limits.profile_live_cpu = true;
     limits.continue_submission = [consumer, timing](const Result& result, auto& engine, auto stop) {

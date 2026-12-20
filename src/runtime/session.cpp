@@ -184,7 +184,7 @@ void Session::retire(unsigned thread) {
     if (next == runnable.size()) next = 0;
 }
 
-Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop) {
+Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return) {
     using cpu::Reason;
     if (runnable.empty()) throw std::logic_error("no_runnable_threads");
     for (;;) {
@@ -201,9 +201,15 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop) {
         previous = thread;
         next = (next + 1) % runnable.size();
         const auto started = measured_engine_time ? Clock::now() : Clock::time_point{};
-        auto exit = engine.run(thread, quantum, deadline, stop);
+        std::optional<cpu::Exit> fast;
+        if (checked_return && fast_service_ret && runnable.size() == 1 &&
+            checked_return->thread == thread)
+            fast = engine.try_checked_service_ret(thread, quantum, deadline, stop, checked_return->exit);
+        checked_return = nullptr;
+        auto exit = fast ? std::move(*fast) : engine.run(thread, quantum, deadline, stop);
         if (measured_engine_time) *measured_engine_time += Clock::now() - started;
         last_state = exit.state;
+        if (fast) ++fast_service_returns;
         if (exit.reason == Reason::budget) continue;
         if (exit.reason == Reason::service) {
             auto trap = std::find_if(allowed.begin(), allowed.end(),
