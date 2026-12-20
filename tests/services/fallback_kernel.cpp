@@ -1,5 +1,7 @@
 #include "services/fallback_kernel.hpp"
 
+#include <cstring>
+
 using namespace ps5;
 using namespace std::chrono_literals;
 
@@ -19,16 +21,82 @@ struct NoMemory final : cpu::GuestMemory {
 void check(bool ok) {
     if (!ok) throw std::runtime_error("fallback_kernel_test_failed");
 }
+
+constexpr std::string_view create_key = "geDaqgH9lTg", delete_key = "PrdHuuDekhY",
+                           get_specific = "eoht7mQOCmo", set_specific = "+BzXYkqYeLE";
+
+struct KeyMemory final : cpu::GuestMemory {
+    static constexpr uint64_t slot = 0x100001000;
+    uint32_t key = UINT32_MAX;
+    bool writable = true;
+
+    cpu::CopyResult read(uint64_t, std::span<uint8_t>) override {
+        throw std::runtime_error("unexpected_tsd_read");
+    }
+    cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
+        check(address == slot && bytes.size() == sizeof(key));
+        if (!writable) return cpu::CopyResult::protected_access;
+        std::memcpy(&key, bytes.data(), sizeof(key));
+        return cpu::CopyResult::ok;
+    }
+};
+
+void thread_specific_data() {
+    // AnyPS5 7251c7a8 Pthread/src/Tsd.cpp uses 512 one-based int keys.
+    constexpr uint64_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x80020023;
+    constexpr uint64_t pointer = 0x123456789abc;
+    KeyMemory memory;
+    services::FallbackKernel first(sample), second(sample);
+    auto call = [&](std::string_view nid, uint64_t key, uint64_t value = 0) {
+        return first.dispatch(nid, memory, {.rdi = key, .rsi = value});
+    };
+    for (auto key : {0u, 1u, 513u, UINT32_MAX}) {
+        check(call(get_specific, key) == 0);
+        check(call(set_specific, key, pointer) == invalid);
+        check(call(delete_key, key) == invalid);
+    }
+    check(call(create_key, memory.slot) == 0 && memory.key == 1);
+    check(call(get_specific, 1) == 0 && call(set_specific, 1, pointer) == 0);
+    check(call(get_specific, 1) == pointer);
+
+    // A denied key store must leave both the output and allocator unchanged.
+    memory.writable = false;
+    check(call(create_key, memory.slot) == fault && memory.key == 1);
+    check(call(set_specific, 2, pointer) == invalid && call(get_specific, 1) == pointer);
+    memory.writable = true;
+    check(call(create_key, memory.slot) == 0 && memory.key == 2);
+    check(call(set_specific, 2, pointer + 8) == 0);
+
+    check(second.dispatch(create_key, memory, {.rdi = memory.slot}) == 0 && memory.key == 1);
+    check(second.dispatch(get_specific, memory, {.rdi = 1}) == 0);
+    check(second.dispatch(set_specific, memory, {.rdi = 1, .rsi = pointer + 16}) == 0);
+    check(call(get_specific, 1) == pointer);
+    check(call(delete_key, 1) == 0 && call(delete_key, 1) == invalid);
+    check(call(get_specific, 1) == 0 && call(set_specific, 1, pointer) == invalid);
+    check(call(create_key, memory.slot) == 0 && memory.key == 1);
+    check(call(get_specific, 1) == 0 && call(get_specific, 2) == pointer + 8);
+    check(second.dispatch(get_specific, memory, {.rdi = 1}) == pointer + 16);
+    check(call(set_specific, 2, 0) == 0 && call(get_specific, 2) == 0);
+
+    for (uint32_t key = 3; key <= 512; ++key)
+        check(call(create_key, memory.slot) == 0 && memory.key == key);
+    memory.key = UINT32_MAX;
+    check(call(create_key, memory.slot) == exhausted && memory.key == UINT32_MAX);
+    check(call(delete_key, 512) == 0);
+    check(call(create_key, memory.slot) == 0 && memory.key == 512);
+}
 }
 
 int main() {
+    thread_specific_data();
     NoMemory memory;
     const cpu::Registers regs{.rdi = UINT64_MAX, .rsi = UINT64_MAX};
     services::FallbackKernel kernel(sample);
     auto query = [&](std::string_view nid) { return kernel.dispatch(nid, memory, regs); };
     constexpr auto process = "4J2sUJmuHZQ", ticks = "fgxnMeTNUtY";
     constexpr auto frequency = "BNowx2l588E", cpu_id = "g0VTBxfJyu0";
-    constexpr std::array<std::string_view, 4> imports{process, ticks, frequency, cpu_id};
+    constexpr std::array<std::string_view, 8> imports{
+        process, ticks, frequency, cpu_id, create_key, delete_key, get_specific, set_specific};
     static_assert(services::fallback_kernel_nids == imports);
     check(!query(process) && !query(ticks) && !query(cpu_id));
     check(query(frequency) == services::Counter::frequency());
