@@ -1,0 +1,79 @@
+--- a/qemu/tcg/aarch64/tcg-target.inc.c
++++ b/qemu/tcg/aarch64/tcg-target.inc.c
+@@ -1752,15 +1752,24 @@
+     tcg_out_insn(s, 3502, ADD, 1, TCG_REG_X1, TCG_REG_X1, TCG_REG_X0);
+
+     /* Load the tlb comparator into X0, and the fast path addend into X1.  */
+-    tcg_out_ld(s, TCG_TYPE_TL, TCG_REG_X0, TCG_REG_X1, is_read
+ #if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_X86_64)
+-               ? offsetof(CPUTLBEntry, checked_load)
+-#else
+-               ? offsetof(CPUTLBEntry, addr_read)
++    /* The validated read comparator immediately follows the addend.
++       LDP takes its address from X1 without writeback. The low word
++       replaces X1 with the addend, and X0 receives the comparator. */
++    QEMU_BUILD_BUG_ON(offsetof(CPUTLBEntry, checked_load) !=
++                      offsetof(CPUTLBEntry, addend) + 8);
++    if (is_read) {
++        tcg_out_insn(s, 3314, LDP, TCG_REG_X1, TCG_REG_X0, TCG_REG_X1,
++                     offsetof(CPUTLBEntry, addend), 1, 0);
++    } else
+ #endif
+-               : offsetof(CPUTLBEntry, addr_write));
+-    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_X1, TCG_REG_X1,
+-               offsetof(CPUTLBEntry, addend));
++    {
++        tcg_out_ld(s, TCG_TYPE_TL, TCG_REG_X0, TCG_REG_X1, is_read
++                   ? offsetof(CPUTLBEntry, addr_read)
++                   : offsetof(CPUTLBEntry, addr_write));
++        tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_X1, TCG_REG_X1,
++                   offsetof(CPUTLBEntry, addend));
++    }
+
+     /* For aligned accesses, we check the first byte and include the alignment
+        bits within the address.  For unaligned access, we check that we don't
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -1624,6 +1624,20 @@
+         tlb_addr &= ~TLB_INVALID_MASK;
+     }
+
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_X86_64) && defined(__aarch64__)
++    /* A refill or victim swap may now satisfy the generated fast path.
++       Inspect the unmasked entry, never the helper's local tlb_addr whose
++       INVALID bit was cleared. Hooked pages, watchpoints, MMIO and special
++       accesses retain comparator flags and must continue through Unicorn. */
++    if (!code_read && uc->x86_checked_guard && !uc->snapshot_level &&
++        !uc->size_recur_mem && uc->invalid_error == UC_ERR_OK &&
++        (addr & ~TARGET_PAGE_MASK) + size <= TARGET_PAGE_SIZE &&
++        entry->checked_load == (addr & TARGET_PAGE_MASK)) {
++        haddr = (void *)((uintptr_t)addr + entry->addend);
++        return load_memop(haddr, op);
++    }
++#endif
++
+     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+     mr = uc->memory_mapping(uc, paddr);
+
+@@ -2262,6 +2276,21 @@
+         tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
+     }
+
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_X86_64) && defined(__aarch64__)
++    /* A refill or victim swap may now satisfy the generated fast path.
++       Inspect the unmasked entry, never the helper's local tlb_addr whose
++       INVALID bit was cleared. Hooked pages, watchpoints, MMIO and special
++       accesses retain comparator flags and must continue through Unicorn. */
++    if (uc->x86_checked_guard && !uc->snapshot_level &&
++        !uc->size_recur_mem && uc->invalid_error == UC_ERR_OK &&
++        (addr & ~TARGET_PAGE_MASK) + size <= TARGET_PAGE_SIZE &&
++        tlb_addr_write(entry) == (addr & TARGET_PAGE_MASK)) {
++        haddr = (void *)((uintptr_t)addr + entry->addend);
++        store_memop(haddr, val, op);
++        return;
++    }
++#endif
++
+     // Load the latest memory mapping.
+     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+     mr = uc->memory_mapping(uc, paddr);

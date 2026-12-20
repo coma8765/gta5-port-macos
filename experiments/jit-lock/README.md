@@ -69,6 +69,13 @@ permission tags. Snapshot, hooked and special pages keep the slow path.
 Run `cpu.protect` to check repeated loads, protection transitions, denied
 stores and a fault crossing into an unmapped page.
 
+With `PS5_CPU_RO_TLB=ON`, opt into `-DPS5_CPU_PAIRED_TLB=ON` to emit a
+single ARM64 LDP for the read comparator and host addend. Data helpers
+also reuse exact, unmasked page matches after a TLB refill or victim
+swap. Crossings, snapshots, hook pages, MMIO and flagged entries use
+the ordinary helper. Run `cpu.protect` to verify hook changes, aliasing,
+permission revocation and mapping replacement.
+
 ## Register reuse
 
 By default, the checked ARM64 translator retains TCG globals across code hooks on a
