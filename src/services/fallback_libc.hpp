@@ -15,7 +15,7 @@ namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt.
 // AnyPS5 7251c7a8 core/libs/prx/libc/src/Strings.cpp:30-32,70-95,
 // 692-698,748-782,1121-1205 and StringExtensions.cpp:230-235.
-inline constexpr std::array<std::string_view, 17> fallback_libc_nids{
+inline constexpr std::array<std::string_view, 18> fallback_libc_nids{
     "DfivPArhucg", "8u8lPzUEq+U", // memcmp, memchr
     "Ovb2dSJOAuE", "aesyjrHVWy4", // strcmp, strncmp
     "ob5xAW4ln-0", "9yDWMxEFdJU", // strchr, strrchr
@@ -23,7 +23,8 @@ inline constexpr std::array<std::string_view, 17> fallback_libc_nids{
     "pNtJdE3x49E", "E8wCoUEbfzk", // wcscmp, wcsncmp
     "u0XOsuOmOzc", // vswprintf
     "FM5NPnLqBc8", "0nV21JjYCH8", "KZm8HUIX2Rw", // wcscpy, wcsncpy, wcscat
-    "Ezzq78ZgHPs", "g3ShSirD50I", "WDpobjImAb4" // wcschr, wcsrchr, wcsstr
+    "Ezzq78ZgHPs", "g3ShSirD50I", "WDpobjImAb4", // wcschr, wcsrchr, wcsstr
+    "YQ0navp+YIc" // puts
 };
 
 // Scoped primary memcmp and any missing-import adapter use the same binary
@@ -50,7 +51,7 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
     constexpr uint64_t string_limit = 4096, binary_limit = 1u << 20;
     const auto& [compare_bytes, find_byte, compare, compare_n, find_first, find_last,
                  length_n, copy_n, compare_wide, compare_wide_n, format,
-                 wide_copy, wide_copy_n, wide_cat, wide_first, wide_last, wide_sub] = fallback_libc_nids;
+                 wide_copy, wide_copy_n, wide_cat, wide_first, wide_last, wide_sub, put_line] = fallback_libc_nids;
     if (nid == format) return scoped_vswprintf(memory, r);
     auto unit = [&](uint64_t base, uint64_t i, uint64_t width = 1) -> int {
         std::array<uint8_t, 2> bytes{};
@@ -60,6 +61,13 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
         return bytes[0] | (int(bytes[1]) << 8);
     };
 
+    // Match Formatting.cpp:1264 success after consuming the full string.
+    // Scoped stdout discards text like scoped_printf, including the newline.
+    if (nid == put_line) {
+        for (uint64_t i = 0; i < string_limit; ++i)
+            if (!unit(r.rdi, i)) return 0;
+        throw std::runtime_error("fallback_libc_limit");
+    }
     if (nid == wide_copy || nid == wide_copy_n || nid == wide_cat) {
         const bool bounded = nid == wide_copy_n;
         if (bounded && !r.rdx) return r.rdi;

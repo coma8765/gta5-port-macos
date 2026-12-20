@@ -61,6 +61,11 @@ int main() {
     check(call("6sJWiWSRuqk", a, 0, 0) == a && !memory.writes);
 
     auto& bytes = memory.bytes;
+    bytes[8190] = '%';
+    check(call("YQ0navp+YIc", last - 1, 0) == 0 && !memory.writes);
+    bytes.back() = 1;
+    rejects("fallback_libc_read_denied", [&] { call("YQ0navp+YIc", last, 0); });
+    bytes.fill(0);
     bytes[0] = bytes[16] = 0xff;
     bytes[2] = 3;
     bytes[18] = 255;
