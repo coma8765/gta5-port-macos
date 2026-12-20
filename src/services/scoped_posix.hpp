@@ -11,18 +11,37 @@ namespace ps5::services {
 // claimore22/ps5rs 6122a08e, data/stubs/by_library/libScePosix.txt.
 // libkernel.prx / libkernel / libScePosix, not the scePthread exports.
 namespace scoped_posix {
+inline constexpr std::string_view thread_self = "EotR8a3ASf4";
 inline constexpr std::string_view attr_init = "dQHWEsJtoE4", attr_type = "mDmgMOGVUqg",
     attr_protocol = "5txKfcMUAok", attr_destroy = "HF7lK46xzjY",
     mutex_init = "ttHNfU+qDBU", mutex_lock = "7H0iTOciTLo", mutex_try = "K-jXhbt2gn4",
     mutex_unlock = "2Z+PpY6CaJg", mutex_destroy = "ltCfaGr2JGE",
     rw_init = "ytQULN-nhL4", rw_read = "iGjsr1WAtI0", rw_write = "sIlRvQqsN2Y",
     rw_unlock = "EgmLo6EWgso", rw_destroy = "1471ajPzxh0";
+
+// Same revision, data/stubs/by_library/libkernel.txt. These are separate
+// library exports even when the underlying operation is shared.
+struct Alias { std::string_view kernel, posix; };
+inline constexpr std::array aliases{
+    Alias{"F8bUHwAG284", attr_init}, Alias{"iMp8QpE+XO4", attr_type},
+    Alias{"1FGvU0i9saQ", attr_protocol}, Alias{"smWEktiyyG0", attr_destroy},
+    Alias{"cmo1RIYva9o", mutex_init}, Alias{"9UK1vLZQft4", mutex_lock},
+    Alias{"upoVrzMHFeE", mutex_try}, Alias{"tn3VlD0hG60", mutex_unlock},
+    Alias{"2Of0f+3mhhE", mutex_destroy}, Alias{"aI+OeCz8xrQ", thread_self}
+};
 }
 
 inline constexpr auto scoped_posix_nids = [] {
     using namespace scoped_posix;
     return std::array{attr_init, attr_type, attr_protocol, attr_destroy, mutex_init, mutex_lock,
-                      mutex_try, mutex_unlock, mutex_destroy, rw_init, rw_read, rw_write, rw_unlock, rw_destroy};
+                      mutex_try, mutex_unlock, mutex_destroy, rw_init, rw_read, rw_write, rw_unlock, rw_destroy,
+                      thread_self};
+}();
+
+inline constexpr auto scoped_pthread_nids = [] {
+    std::array<std::string_view, scoped_posix::aliases.size()> nids{};
+    for (size_t i = 0; i < nids.size(); ++i) nids[i] = scoped_posix::aliases[i].kernel;
+    return nids;
 }();
 
 // AnyPS5 7251c7a8, core/libs/prx/libkernel/Pthread/{Posix,src}/{Mutex,Rwlock}.cpp.
@@ -73,13 +92,16 @@ class ScopedPosix {
         return 0;
     }
 
-public:
-    // Caller qualifies the full binding. pthread functions return positive
-    // guest errors directly. Only the low 32 bits of int arguments are live.
-    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+    // AnyPS5 Pthread/Posix/Thread.cpp forwards pthread_self to scePthreadSelf.
+    // The caller supplies a mapped guest identity, never a host thread ID.
+    static uint64_t identity(cpu::GuestMemory& memory, uint64_t self) {
+        uint64_t ignored{};
+        if (!read(memory, self, ignored)) throw std::runtime_error("invalid_scoped_pthread_self");
+        return self;
+    }
+
+    uint32_t operate(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r, bool kernel) {
         using namespace scoped_posix;
-        if (std::find(scoped_posix_nids.begin(), scoped_posix_nids.end(), nid) == scoped_posix_nids.end())
-            throw std::runtime_error("unsupported_scoped_posix");
         const auto slot = r.rdi;
         uint64_t token{};
         if (!read(memory, slot, token)) return fault;
@@ -108,6 +130,10 @@ public:
         if (it == entries.end()) {
             // Static initializers are zero or, for adaptive mutexes, one.
             if (attribute || token > (rw ? 0u : 1u)) return invalid;
+            // Unlike the POSIX wrappers, SCE unlock never creates a mutex,
+            // and SCE destroy marks even an unused static slot destroyed.
+            if (kernel && nid == mutex_unlock) return permission;
+            if (kernel && nid == mutex_destroy) return write(memory, slot, 2) ? 0 : fault;
             if (nid == mutex_destroy || nid == rw_destroy) {
                 if (token && !write(memory, slot, 0)) return fault;
                 return 0;
@@ -147,6 +173,28 @@ public:
             ++state.depth;
         }
         return 0;
+    }
+
+public:
+    // The caller qualifies the full binding before dispatch. pthread calls
+    // report positive errors, while scePthread calls return kernel error bits.
+    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
+                      uint64_t self = 0) {
+        if (nid == scoped_posix::thread_self) return identity(memory, self);
+        if (std::find(scoped_posix_nids.begin(), scoped_posix_nids.end(), nid) == scoped_posix_nids.end())
+            throw std::runtime_error("unsupported_scoped_posix");
+        return operate(nid, memory, r, false);
+    }
+
+    uint64_t dispatch_kernel(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
+                             uint64_t self) {
+        for (const auto& alias : scoped_posix::aliases) {
+            if (nid != alias.kernel) continue;
+            if (alias.posix == scoped_posix::thread_self) return identity(memory, self);
+            const auto error = operate(alias.posix, memory, r, true);
+            return error ? 0x80020000u | error : 0;
+        }
+        throw std::runtime_error("unsupported_scoped_pthread");
     }
 };
 }

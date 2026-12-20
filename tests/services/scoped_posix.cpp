@@ -102,4 +102,44 @@ int main() {
     } catch (const std::runtime_error& e) {
         require(std::string_view(e.what()) == "unsupported_scoped_posix", "wrong unsupported error");
     }
+
+    for (auto nid : scoped_pthread_nids)
+        require(nid.size() == 11 && nids.insert(nid).second, "duplicate pthread NID");
+    constexpr uint64_t self = 104;
+    auto kernel = [&](std::string_view nid, uint64_t slot, uint64_t arg = 0) {
+        return session.dispatch_kernel(nid, memory, {.rdi = slot, .rsi = arg}, self);
+    };
+    auto before = memory.bytes;
+    require(session.dispatch("EotR8a3ASf4", memory, {}, self) == self &&
+            kernel("aI+OeCz8xrQ", UINT64_MAX) == self && before == memory.bytes,
+            "guest thread identity mismatch");
+    for (auto address : {uint64_t{0}, uint64_t{128}}) {
+        try {
+            session.dispatch_kernel("aI+OeCz8xrQ", memory, {}, address);
+            throw std::logic_error("unmapped identity returned");
+        } catch (const std::runtime_error& e) {
+            require(std::string_view(e.what()) == "invalid_scoped_pthread_self", "identity failure");
+        }
+    }
+    require(!kernel("F8bUHwAG284", attr) && !kernel("iMp8QpE+XO4", attr, 2) &&
+            !kernel("1FGvU0i9saQ", attr, 1) && !kernel("cmo1RIYva9o", mutex, attr) &&
+            !kernel("smWEktiyyG0", attr), "SCE constructor");
+    require(!call(mutex_lock, mutex) && !kernel("upoVrzMHFeE", mutex) &&
+            kernel("2Of0f+3mhhE", mutex) == 0x80020010 && !call(mutex_unlock, mutex) &&
+            !kernel("tn3VlD0hG60", mutex) && !kernel("2Of0f+3mhhE", mutex),
+            "mixed POSIX and SCE recursion");
+    require(!call(mutex_init, mutex) && !kernel("9UK1vLZQft4", mutex) &&
+            kernel("9UK1vLZQft4", mutex) == 0x8002000b && call(mutex_try, mutex) == 16 &&
+            !call(mutex_unlock, mutex) && !call(mutex_destroy, mutex), "SCE on POSIX mutex");
+    memory.put(other, 0);
+    require(kernel("tn3VlD0hG60", other) == 0x80020001 && !memory.word(other) &&
+            !kernel("2Of0f+3mhhE", other) && memory.word(other) == 2 &&
+            kernel("9UK1vLZQft4", other) == 0x80020016 &&
+            kernel("F8bUHwAG284", 128) == 0x8002000e, "SCE static or error convention");
+    try {
+        kernel(mutex_lock, other);
+        throw std::logic_error("POSIX NID accepted as SCE");
+    } catch (const std::runtime_error& e) {
+        require(std::string_view(e.what()) == "unsupported_scoped_pthread", "wrong kernel rejection");
+    }
 }
