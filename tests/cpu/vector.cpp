@@ -771,6 +771,25 @@ void integer_lanes() {
 }
 
 void avx2_integer_moves() {
+    auto route = program({
+        0xc5, 0xfe, 0x6f, 0x07, // vmovdqu (%rdi), %ymm0
+        0xc4, 0xe3, 0x7d, 0x05, 0xc8, 0x09, // vpermilpd $9, %ymm0, %ymm1
+        0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+        0xc4, 0xe3, 0x71, 0x21, 0xc8, 0xe1, // vinsertps $225, %xmm0, %xmm1, %xmm1
+        0xc5, 0xfe, 0x7f, 0x4f, 0x40,
+        0xc4, 0xe3, 0x7d, 0x18, 0xc1, 0x01, // vinsertf128 $1, %xmm1, %ymm0, %ymm0
+        0xc5, 0xfe, 0x16, 0xd0, // vmovshdup %ymm0, %ymm2
+        0xc5, 0xfc, 0xc6, 0xc2, 0x44, // vshufps $68, %ymm2, %ymm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    route->write(data, std::bit_cast<Ymm>(Words{1,2,3,4,5,6,7,8}));
+    auto rt = route->create({.rip = code, .rdi = data});
+    check(run(*route, rt, 10).reason == Reason::service &&
+          read(*route, data + 32) == std::bit_cast<Ymm>(Words{3,4,1,2,5,6,7,8}) &&
+          read(*route, data + 64) == std::bit_cast<Ymm>(Words{0,4,4,2}) &&
+          read(*route, data) == std::bit_cast<Ymm>(Words{1,2,2,2,0,4,4,4}),
+          "VPERMILPD, VINSERTPS, VINSERTF128, VMOVSHDUP and VSHUFPS lane routing");
+
     auto indexed = program({
         0xc4, 0xe3, 0x79, 0x04, 0x5c, 0x4f, 0x10, 0xe0, // vpermilps $224, 16(%rdi,%rcx,2), %xmm3
         0xc4, 0xe3, 0x61, 0x0c, 0x1f, 0x05, // vblendps $5, (%rdi), %xmm3, %xmm3
