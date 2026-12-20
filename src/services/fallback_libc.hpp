@@ -21,6 +21,22 @@ inline constexpr std::array<std::string_view, 10> fallback_libc_nids{
     "pNtJdE3x49E", "E8wCoUEbfzk"  // wcscmp, wcsncmp
 };
 
+// Scoped primary memcmp and any missing-import adapter use the same binary
+// comparison. The original launcher's six-byte record service stays strict.
+inline uint32_t scoped_memcmp(cpu::GuestMemory& memory, uint64_t a, uint64_t b, uint64_t size) {
+    if (size > (1u << 20)) throw std::runtime_error("fallback_libc_limit");
+    if (size && (!a || !b || size - 1 > UINT64_MAX - a || size - 1 > UINT64_MAX - b))
+        throw std::runtime_error("fallback_libc_read_denied");
+    for (uint64_t i = 0; i < size; ++i) {
+        uint8_t left{}, right{};
+        if (memory.read(a + i, {&left, 1}) != cpu::CopyResult::ok ||
+            memory.read(b + i, {&right, 1}) != cpu::CopyResult::ok)
+            throw std::runtime_error("fallback_libc_read_denied");
+        if (left != right) return uint32_t(left - right);
+    }
+    return 0;
+}
+
 // The caller qualifies the bare libc NID. Comparisons return guest EAX;
 // search results are guest addresses. Read strings only through the first
 // decisive unit, including a terminator at the end of a readable mapping.
@@ -37,21 +53,13 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
         return bytes[0] | (int(bytes[1]) << 8);
     };
 
-    if (nid == compare_bytes || nid == find_byte) {
+    if (nid == compare_bytes) return scoped_memcmp(memory, r.rdi, r.rsi, r.rdx);
+    if (nid == find_byte) {
         if (r.rdx > binary_limit) throw std::runtime_error("fallback_libc_limit");
-        const bool search = nid == find_byte;
-        if (r.rdx && (r.rdx - 1 > UINT64_MAX - r.rdi ||
-                      (!search && r.rdx - 1 > UINT64_MAX - r.rsi)))
+        if (r.rdx && r.rdx - 1 > UINT64_MAX - r.rdi)
             throw std::runtime_error("fallback_libc_read_denied");
-        for (uint64_t i = 0; i < r.rdx; ++i) {
-            const auto byte = unit(r.rdi, i);
-            if (search) {
-                if (byte == uint8_t(r.rsi)) return r.rdi + i;
-            } else {
-                const auto other = unit(r.rsi, i);
-                if (byte != other) return uint32_t(byte - other);
-            }
-        }
+        for (uint64_t i = 0; i < r.rdx; ++i)
+            if (unit(r.rdi, i) == uint8_t(r.rsi)) return r.rdi + i;
         return 0;
     }
 

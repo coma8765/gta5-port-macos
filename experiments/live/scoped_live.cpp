@@ -1,4 +1,6 @@
 #include "scoped_live.hpp"
+#include "scoped_submit.hpp"
+#include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
 #include "scoped_callback.hpp"
@@ -16,6 +18,10 @@ struct Progress {
     uint64_t fallback_calls{}, calls{}, pc{}, trap{}, caller{}, fault{};
     uint64_t map_prot{}, map_bytes{}, map_result{};
     uint64_t fill_bytes{}, batches{}, batch_result{};
+    const char* capture_path{};
+    const char* submission = "not_reached";
+    bool saved{};
+    uint64_t command_words{};
     std::string nid;
     bool executed{};
     void print(std::string_view reason) const {
@@ -31,7 +37,8 @@ struct Progress {
                   << ",\"guest_pc\":" << pc << ",\"trap_pc\":" << trap << ",\"return_pc\":" << caller
                   << ",\"fault_address\":" << fault << ",\"nid\":\""
                   << (nid.find_first_not_of(safe) == nid.npos ? nid : "") << "\""
-                  << ",\"graphics_submission\":\"not_reached\",\"frames\":0}\n";
+                  << ",\"graphics_submission\":\"" << submission << "\",\"command_words\":" << command_words
+                  << ",\"capture_file\":\"" << (saved ? "saved" : "none") << "\",\"frames\":0}\n";
     }
 };
 
@@ -154,6 +161,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             continue;
         }
         uint64_t value;
+        if (b.required.module == "libSceAgcDriver.prx" && nid == submit_dcb_nid) {
+            progress.submission = "rejected";
+            const auto capture = scoped_submit(engine, mappings, b, pc, progress.caller, regs);
+            progress.submission = "captured";
+            progress.command_words = capture.commands.words.size();
+            if (progress.capture_path) {
+                gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
+                progress.saved = true;
+            }
+            throw std::runtime_error("scoped_submission_pending_execution");
+        }
         if (pc >= fallback_base && pc < fallback_end) {
             value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files);
             ++progress.fallback_calls;
@@ -190,7 +208,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
             value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
         else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
-            value = services::guest_memcmp(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
+            value = services::scoped_memcmp(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
         else if (b.required.module == "libkernel.prx" && nid == services::counter_frequency_nid)
             value = counter.frequency();
         else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
@@ -213,8 +231,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 }
 
-int run_scoped_live(const char* source, const std::atomic_bool& interrupted) {
+int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const char* capture_path) {
     Progress progress;
+    progress.capture_path = capture_path;
     std::unique_ptr<cpu::Engine> engine;
     try {
         auto tree = content::open_tree(source);
@@ -241,6 +260,9 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted) {
         auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted);
+    } catch (const gpu::Error& error) {
+        progress.executed = engine && engine->began_execution();
+        progress.print(error.reason);
     } catch (const std::exception& error) {
         progress.executed = engine && engine->began_execution();
         progress.print(error.what());
