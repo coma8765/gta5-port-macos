@@ -616,6 +616,41 @@ void linked_moves(Pair& p) {
           std::bit_cast<uint64_t>(saved) == 12, "linked tail load lost prefix");
 }
 
+void linked_stack_miss(Pair& p) {
+    constexpr auto entry = code + 2816, top = data + extent;
+    constexpr uint8_t program[]{
+        0x52,0x57,0x58,        // push rdx ; push rdi ; pop rax
+        0x49,0x89,0xc0,        // mov r8,rax (tail prefix)
+        0x4d,0x8b,0x08,        // mov r9,[r8] (dependent checked MOV)
+        0x4c,0x01,0xc9,0xcc,   // add rcx,r9 ; int3
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, program);
+    constexpr Registers hot{.rip = entry, .rsp = top, .rdi = top - 8, .rdx = 23, .rcx = 5, .r9 = 99};
+    // The eighth visit links the stack head to the tail. Subsequent
+    // executions have room for both regions and the head preflight warms
+    // the checked TLB entry for the just-pushed value.
+    for (unsigned i = 0; i < 12; ++i) {
+        p.start(hot);
+        const auto out = p.step(7, Reason::service);
+        check(out.state.rsp == top - 8 && out.state.r9 == hot.rdx &&
+              out.state.rcx == hot.rcx + hot.rdx, "linked stack load");
+    }
+    // Retain the link. Change only guest inputs so the marker misses
+    // after the pushes, pop and tail prefix have already executed.
+    auto cold = hot;
+    cold.rdi = top;
+    cold.rdx = 41;
+    p.start(cold);
+    const auto fault = p.step(7, Reason::fault);
+    check(fault.fault_address == top && fault.state.rip == entry + 6 &&
+          fault.state.rsp == top - 8 && fault.state.rax == top && fault.state.r8 == top &&
+          fault.state.r9 == cold.r9 && fault.state.rcx == cold.rcx, "linked stack tail miss");
+    std::array<uint8_t, 16> slots{};
+    p.trial->read(top - 16, slots);
+    check(std::bit_cast<std::array<uint64_t, 2>>(slots) == std::array<uint64_t, 2>{top, cold.rdx},
+          "linked stack stores lost on tail miss");
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
@@ -627,6 +662,7 @@ void regions(bool aot) {
     dynamic_moves(p);
     chained_moves(p);
     linked_moves(p);
+    linked_stack_miss(p);
     insert_ps(p);
     accumulator_immediates(p);
     unaligned_read_only(p);
