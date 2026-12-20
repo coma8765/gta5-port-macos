@@ -223,6 +223,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     constexpr std::array optional_progression_imports{
         std::pair{pad_reset_light_bar_trap, services::pad_reset_light_bar_binding},
         std::pair{ngs2_voice_state_flags_trap, services::ngs2_voice_get_state_flags_binding},
+        std::pair{headless_audio_imports[0].second, services::headless_ngs2_binding<services::ngs2_voice_query_nid>},
+        std::pair{headless_audio_imports[1].second, services::headless_ngs2_binding<services::ngs2_pan_init_nid>},
+        std::pair{headless_audio_imports[2].second, services::headless_ngs2_binding<services::ngs2_pan_matrix_nid>},
+        std::pair{headless_audio_imports[3].second, services::headless_ngs2_binding<services::ngs2_system_render_nid>},
     };
     unsigned optional_progression_bindings{};
     result.stage = "static_check";

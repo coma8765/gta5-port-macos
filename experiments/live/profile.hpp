@@ -63,6 +63,12 @@ inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 inline constexpr uint64_t pad_reset_light_bar_trap = user_trap + 228;
 inline constexpr uint64_t ngs2_voice_state_flags_trap = user_trap + 230;
+inline constexpr std::array headless_audio_imports{
+    std::pair{services::ngs2_voice_query_nid, user_trap + 232},
+    std::pair{services::ngs2_pan_init_nid, user_trap + 234},
+    std::pair{services::ngs2_pan_matrix_nid, user_trap + 236},
+    std::pair{services::ngs2_system_render_nid, user_trap + 238},
+};
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -294,8 +300,11 @@ inline loader::LinkOptions profile(Through through = Through::first_call, bool d
             exports.push_back({agc_suspend_point_nid, SymbolKind::function, user_trap + 226});
         if (progression && through == Through::launch && name == "libScePad")
             exports.push_back({services::pad_reset_light_bar_nid, SymbolKind::function, pad_reset_light_bar_trap});
-        if (progression && headless_audio && through == Through::launch && name == "libSceNgs2")
+        if (progression && headless_audio && through == Through::launch && name == "libSceNgs2") {
             exports.push_back({services::ngs2_voice_get_state_flags_nid, SymbolKind::function, ngs2_voice_state_flags_trap});
+            for (const auto& [nid, trap] : headless_audio_imports)
+                exports.push_back({nid, SymbolKind::function, trap});
+        }
         options.native_dependencies.push_back({name + ".prx", module, library,
             0x101, 1, 0x209, NativeStartup::stateless, std::move(exports)});
     };

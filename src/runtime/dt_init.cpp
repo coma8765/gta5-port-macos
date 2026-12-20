@@ -782,6 +782,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             std::pair{Service::voice_run, services::ngs2_voice_run_binding},
             std::pair{Service::port_info, services::ngs2_voice_get_port_info_binding},
             std::pair{Service::voice_state_flags, services::ngs2_voice_get_state_flags_binding},
+            std::pair{Service::voice_query, services::headless_ngs2_binding<services::ngs2_voice_query_nid>},
+            std::pair{Service::pan_init, services::headless_ngs2_binding<services::ngs2_pan_init_nid>},
+            std::pair{Service::pan_matrix, services::headless_ngs2_binding<services::ngs2_pan_matrix_nid>},
+            std::pair{Service::audio_render, services::headless_ngs2_binding<services::ngs2_system_render_nid>},
             std::pair{Service::pad_light_bar, services::pad_set_light_bar_binding},
             std::pair{Service::pad_reset_light_bar, services::pad_reset_light_bar_binding},
             std::pair{Service::pad_vibration, services::pad_set_vibration_binding},
@@ -817,6 +821,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             case Service::voice_run: return ngs2.headless_voice_run(memory, args.rdi, args.rsi, args.rdx);
             case Service::port_info: return ngs2.voice_get_port_info(memory, args.rdi, args.rsi, args.rdx, args.rcx);
             case Service::voice_state_flags: return ngs2.headless_voice_state_flags(memory, args.rdi, args.rsi);
+            case Service::voice_query: return ngs2.headless_voice_query(memory, args.rdi, args.rsi, args.rdx, args.rcx);
+            case Service::pan_init:
+                return ngs2.headless_pan_init(memory, args.rdi, args.rsi, engine.scalar_args(event.thread)[0], args.rdx);
+            case Service::pan_matrix: return ngs2.headless_pan_matrix(memory, args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
+            case Service::audio_render: return ngs2.headless_system_render(memory, args.rdi, args.rsi, args.rdx);
             case Service::pad_light_bar:
             case Service::pad_reset_light_bar:
             case Service::pad_vibration:

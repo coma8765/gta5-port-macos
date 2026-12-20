@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cmath>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -80,6 +81,14 @@ inline bool ngs2_voice_run_binding(const loader::Binding& binding, uint64_t trap
 inline constexpr auto ngs2_voice_get_port_info_nid = "WCayTgob7-o";
 // shadPS4 547a7f54 ngs2.cpp and AnyPS5 Voice.cpp sceNgs2VoiceGetStateFlags.
 inline constexpr auto ngs2_voice_get_state_flags_nid = "rEh728kXk3w";
+inline constexpr char ngs2_voice_query_nid[] = "9eic4AmjGVI";
+inline constexpr char ngs2_pan_init_nid[] = "xa8oL9dmXkM";
+inline constexpr char ngs2_pan_matrix_nid[] = "gbMKV+8Enuo";
+inline constexpr char ngs2_system_render_nid[] = "i0VnXM-C9fc";
+
+template<const char* Nid> inline bool headless_ngs2_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && runtime_function_binding(binding, trap, "libSceNgs2.prx", Nid);
+}
 
 inline bool ngs2_voice_get_state_flags_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
@@ -558,7 +567,95 @@ public:
         return 0;
     }
 
+    uint32_t headless_voice_query(cpu::GuestMemory& memory, uint64_t handle, uint64_t id,
+                                  uint64_t output, uint64_t size) {
+        if (id != 0x4001 || size != 8) throw std::runtime_error("unsupported_ngs2_voice_info");
+        (void)checked_sampler(memory, handle);
+        const auto channels = samples_[handle - sampler_id].channels;
+        write_result(memory, output, std::bit_cast<std::array<uint8_t, 8>>(std::array{channels, 0u}));
+        return 0;
+    }
+
+    // The silent path preserves PanWork's typed geometry and publishes zero
+    // gains. No DSP or device is involved.
+    uint32_t headless_pan_init(cpu::GuestMemory& memory, uint64_t output, uint64_t angles,
+                               float unit, uint64_t count) {
+        constexpr float degrees = 360.0f, radians = 2 * std::numbers::pi_v<float>;
+        constexpr std::array defaults{
+            std::array{90.f,270.f,0.f,0.f,0.f,0.f,0.f}, std::array{40.f,110.f,250.f,320.f,0.f,0.f,0.f},
+            std::array{0.f,40.f,110.f,250.f,320.f,0.f,0.f}, std::array{0.f,40.f,110.f,150.f,210.f,250.f,320.f},
+        };
+        constexpr std::array orders{
+            std::array{1,0,0,0,0,0,0}, std::array{1,3,2,0,0,0,0},
+            std::array{2,1,4,3,0,0,0}, std::array{2,1,4,6,5,3,0},
+        };
+        if (!angles && !count) count = 7;
+        const auto layout = pan_layout(count);
+        if (angles && unit != degrees && unit != radians) throw std::runtime_error("invalid_ngs2_pan_angle");
+        PanWork work{};
+        work.unit = unit == radians ? radians : degrees;
+        work.speakers = uint32_t(count);
+        if (angles) {
+            std::array<float, 7> input{};
+            auto bytes = std::span(reinterpret_cast<uint8_t*>(input.data()), count * sizeof(float));
+            if (memory.read(angles, bytes) != cpu::CopyResult::ok) throw std::runtime_error("ngs2_pan_unreadable");
+            for (size_t i = 0; i < count; ++i) {
+                const auto angle = input[orders[layout][i]];
+                if (!std::isfinite(angle)) throw std::runtime_error("invalid_ngs2_pan_angle");
+                const auto wrapped = std::fmod(angle, work.unit);
+                work.angles[i] = wrapped < 0 ? wrapped + work.unit : wrapped;
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i) work.angles[i] = defaults[layout][i] * (work.unit / degrees);
+        }
+        work.angles[count] = work.angles[0] + work.unit;
+        write_result(memory, output, std::bit_cast<std::array<uint8_t, 40>>(work));
+        return 0;
+    }
+
+    uint32_t headless_pan_matrix(cpu::GuestMemory& memory, uint64_t work, uint64_t params,
+                                 uint64_t count, uint64_t format, uint64_t output) {
+        if (count > 8 || (format != 1 && format != 2 && format != 6 && format != 8) || !params || !output)
+            throw std::runtime_error("unsupported_ngs2_pan_matrix");
+        const auto layout = sampler_command<PanWork>(memory, work);
+        (void)pan_layout(layout.speakers);
+        if (layout.unit != 360.0f && layout.unit != 2 * std::numbers::pi_v<float>)
+            throw std::runtime_error("invalid_ngs2_pan_angle");
+        std::array<uint8_t, 128> input{};
+        if (memory.read(params, std::span(input).first(count * 16)) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_pan_unreadable");
+        const std::array<uint8_t, 256> gains{};
+        if (count) write_result(memory, output, std::span(gains).first(count * format * sizeof(float)));
+        return 0;
+    }
+
+    uint32_t headless_system_render(cpu::GuestMemory& memory, uint64_t handle, uint64_t buffers, uint64_t count) {
+        if (!lookup(handle) || count != 1) throw std::runtime_error("unsupported_ngs2_silent_render");
+        struct Output { uint64_t address, bytes; uint32_t format, channels; };
+        static_assert(sizeof(Output) == 24);
+        const auto output = sampler_command<Output>(memory, buffers);
+        const auto width = output.format == 0x12 || output.format == 0x13 ? 2u :
+                           output.format == 0x18 || output.format == 0x19 ? 4u : 0u;
+        const uint64_t size = uint64_t(output.channels) * width * 256;
+        if (!size || output.channels > 8 || size > output.bytes || overlap(buffers, sizeof(Output), output.address, size))
+            throw std::runtime_error("invalid_ngs2_silent_output");
+        const std::array<uint8_t, 8192> silence{};
+        write_result(memory, output.address, std::span(silence).first(size));
+        return 0;
+    }
+
 private:
+    struct PanWork { std::array<float, 8> angles; float unit; uint32_t speakers; };
+    static_assert(sizeof(PanWork) == 40);
+    static size_t pan_layout(uint64_t speakers) {
+        switch (speakers) {
+        case 2: return 0;
+        case 4: return 1;
+        case 5: return 2;
+        case 7: return 3;
+        default: throw std::runtime_error("unsupported_ngs2_pan_speakers");
+        }
+    }
     uint32_t set_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, float maximum) {
         const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
         const float gain = std::bit_cast<float>(record[2]);

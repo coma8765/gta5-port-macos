@@ -713,6 +713,24 @@ void create_checks() {
     fails("invalid_ngs2_voice", [&] { system.headless_voice_state_flags(mem, 0x1100, flags); });
     check(uint32_t(word(flags)) == 9);
 
+    check(!system.headless_voice_query(mem, 0x1000, 0x4001, flags, 8) && word(flags) == 1);
+    fails("unsupported_ngs2_voice_info", [&] { system.headless_voice_query(mem, 0x1000, 0x4001, flags, 4); });
+    check(word(flags) == 1);
+    const auto scratch = mem.bytes.size();
+    mem.bytes.resize(scratch + 4096, 0xcc);
+    check(!system.headless_pan_init(mem, scratch, 0, 360.0f, 2));
+    check(word(scratch + 32) == (uint64_t{2} << 32 | std::bit_cast<uint32_t>(360.0f)));
+    check(!system.headless_pan_matrix(mem, scratch, scratch + 64, 2, 2, scratch + 128));
+    check(word(scratch + 128) == 0 && word(scratch + 136) == 0 && mem.bytes[scratch + 144] == 0xcc);
+    put(scratch + 192, scratch + 256);
+    put(scratch + 200, 1024);
+    put(scratch + 208, uint64_t{2} << 32 | 0x12);
+    check(!system.headless_system_render(mem, 1, scratch + 192, 1));
+    check(std::ranges::all_of(std::span(mem.bytes).subspan(scratch + 256, 1024), [](auto byte) { return byte == 0; }));
+    check(mem.bytes[scratch + 1280] == 0xcc);
+    put(scratch + 200, 1023);
+    fails("invalid_ngs2_silent_output", [&] { system.headless_system_render(mem, 1, scratch + 192, 1); });
+
     Ngs2 fresh;
     check(!fresh.mastering_gain(0));
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));
