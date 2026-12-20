@@ -58,7 +58,7 @@ void limits() {
     reject("scoped_callback_depth", [&] { enter(16, 16); });
 }
 
-void execute() {
+void execute(bool tail) {
     auto engine = cpu::unicorn();
     auto& memory = engine->memory();
     engine->map(entry, 4096, 5);
@@ -84,17 +84,23 @@ void execute() {
 
     // Real guest calls exercise both signs of rel32. The inner callback
     // returns a marker in RAX. The outer guest consumes it before returning.
-    auto call = [&](uint64_t pc, uint64_t target) {
-        engine->write(pc, std::array<uint8_t, 1>{0xe8});
+    auto branch = [&](uint64_t pc, uint64_t target, uint8_t op) {
+        engine->write(pc, std::array<uint8_t, 1>{op});
         const auto delta = int32_t(int64_t(target) - int64_t(pc + 5));
         engine->write(pc + 1, std::bit_cast<std::array<uint8_t, 4>>(delta));
     };
-    call(entry, first);
+    branch(entry, first, 0xe8);
     engine->write(entry + 5, std::array<uint8_t, 1>{0xcc});
-    engine->write(outer, std::array<uint8_t, 4>{0x48, 0x83, 0xec, 8});
-    call(outer + 4, second);
-    engine->write(outer + 9, std::array<uint8_t, 8>{0x48, 0x83, 0xc4, 8, 0xff, 0xc0, 0x90, 0xc3});
-    engine->write(inner, std::array<uint8_t, 6>{0xb8, 41, 0, 0, 0, 0xc3});
+    constexpr auto service = second + 16;
+    if (tail) {
+        branch(outer, second, 0xe9); // callback -> callback
+        branch(inner, service, 0xe9); // callback -> ordinary service
+    } else {
+        engine->write(outer, std::array<uint8_t, 4>{0x48, 0x83, 0xec, 8});
+        branch(outer + 4, second, 0xe8);
+        engine->write(outer + 9, std::array<uint8_t, 7>{0x48, 0x83, 0xc4, 8, 0xff, 0xc0, 0xc3});
+        engine->write(inner, std::array<uint8_t, 6>{0xb8, 41, 0, 0, 0, 0xc3});
+    }
     callbacks.install(*engine, first, outer);
     callbacks.install(*engine, second, inner);
     check(callbacks.installed(first) && callbacks.installed(second) && !callbacks.installed(first + 14),
@@ -107,7 +113,8 @@ void execute() {
     runtime::Session session(*engine, std::array{thread}, 4, 64,
                              std::chrono::steady_clock::now() + std::chrono::seconds(2));
     const runtime::Trap traps[]{{first, first + 1}, {first + 14, first + 15},
-                                {second, second + 1}, {second + 14, second + 15}, {entry + 5, entry + 6}};
+                                {second, second + 1}, {second + 14, second + 15},
+                                {service, service + 1}, {entry + 5, entry + 6}};
     auto run = [&](uint64_t expected) {
         const auto event = session.dispatch(traps);
         check(event.thread == thread && event.exit.reason == cpu::Reason::service &&
@@ -120,10 +127,37 @@ void execute() {
     reject("invalid_scoped_callback_entry", [&] { callbacks.enter(first, start, entry + 6); });
     callbacks.enter(first, start, entry + 5);
     const auto nested = run(second);
-    check(nested.rsp == top - 40 && nested.rax == 7, "bad nested call");
-    callbacks.enter(second, nested, outer + 9);
+    check(nested.rsp == top - (tail ? 24 : 40) && nested.rax == 7, "bad nested call");
+    check(callbacks.accepts_tail(nested, first + 10) == tail, "wrong tail classification");
+    if (tail) {
+        auto wrong = nested;
+        ++wrong.fs;
+        check(!callbacks.accepts_tail(wrong, first + 10), "foreign FS accepted");
+        reject("invalid_scoped_callback_nesting", [&] { callbacks.enter(second, wrong, first + 10); });
+        wrong = nested;
+        wrong.rsp -= 16;
+        put(*engine, wrong.rsp, first + 10);
+        check(!callbacks.accepts_tail(wrong, first + 10), "copied return link accepted");
+        reject("invalid_scoped_callback_nesting", [&] { callbacks.enter(second, wrong, first + 10); });
+        put(*engine, nested.rsp, outer + 9);
+        check(!callbacks.accepts_tail(nested, first + 10), "changed link accepted");
+        reject("invalid_scoped_callback_nesting", [&] { callbacks.enter(second, nested, outer + 9); });
+        put(*engine, nested.rsp, first + 10);
+        put(*engine, start.rsp, entry);
+        check(!callbacks.accepts_tail(nested, first + 10), "changed caller accepted");
+        put(*engine, start.rsp, entry + 5);
+    }
+    const auto caller = tail ? first + 10 : outer + 9;
+    callbacks.enter(second, nested, caller);
+    if (tail) {
+        const auto ordinary = run(service);
+        check(callbacks.accepts_tail(ordinary, second + 10) &&
+              !callbacks.accepts_tail(ordinary, first + 10) && !callbacks.accepts_tail(nested, first + 10),
+              "tail continuation was not exclusive to innermost frame");
+        engine->set_rax(thread, 42);
+    }
     const auto reply = run(second + 14);
-    check(reply.rax == 41, "nested result lost");
+    check(reply.rax == (tail ? 42 : 41), "nested result lost");
     auto bad = reply;
     auto invalid = [&] {
         reject("invalid_scoped_callback_return", [&] { callbacks.finish(second + 14, bad, memory); });
@@ -142,7 +176,7 @@ void execute() {
     reject("unsolicited_scoped_callback_return", [&] { callbacks.finish(second + 14, reply, other->memory()); });
     put(*engine, reply.rsp, entry);
     invalid();
-    put(*engine, reply.rsp, outer + 9);
+    put(*engine, reply.rsp, caller);
     put(*engine, reply.rsp - 16, first + 10);
     invalid();
     put(*engine, reply.rsp - 16, second + 10);
@@ -150,6 +184,7 @@ void execute() {
     const auto done = run(first + 14);
     check(done.rax == 42 && callbacks.finish(first + 14, done, memory), "missed outer callback");
     reject("unsolicited_scoped_callback_return", [&] { callbacks.finish(first + 14, done, memory); });
+    check(!callbacks.accepts_tail(nested, first + 10), "retired tail accepted");
     const auto after = run(entry + 5);
     check(after.rsp == top && after.rax == 42 && after.fs == stack, "caller state lost");
 }
@@ -157,7 +192,8 @@ void execute() {
 
 int main() try {
     limits();
-    execute();
+    execute(false);
+    execute(true);
 } catch (const std::runtime_error& e) {
     std::cerr << e.what() << '\n';
     return std::string_view(e.what()) == "unicorn_host_cache_unavailable" ? 77 : 1;

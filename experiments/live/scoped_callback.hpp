@@ -69,12 +69,28 @@ public:
         targets[(pc - base) / stride] = target;
     }
 
+    // A tail JMP leaves the trampoline CALL's return address on top of
+    // the stack. Only the innermost live frame can own this continuation.
+    bool accepts_tail(const cpu::Registers& regs, uint64_t caller) const {
+        if (!depth) return false;
+        const auto& frame = frames[depth - 1];
+        if (regs.fs != frame.fs || regs.rsp != frame.rsp - 16 || caller != frame.pc + 10)
+            return false;
+        std::array<uint8_t, 8> bytes;
+        return owner->read(regs.rsp, bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<uint64_t>(bytes) == caller &&
+               owner->read(frame.rsp, bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<uint64_t>(bytes) == frame.caller;
+    }
+
     void enter(uint64_t pc, const cpu::Registers& regs, uint64_t caller) {
         if (!installed(pc) || regs.rip != pc + 1 || regs.rsp < 16 || regs.rsp > limit - 8 ||
             regs.rsp % 16 != 8 || !caller || caller >= limit || word(*owner, regs.rsp) != caller)
             throw std::runtime_error("invalid_scoped_callback_entry");
         if (depth == frames.size()) throw std::runtime_error("scoped_callback_depth");
-        if (depth && (regs.fs != frames[depth - 1].fs || regs.rsp >= frames[depth - 1].rsp - 16))
+        const bool trampoline = caller >= base && caller < base + page;
+        if (trampoline ? !accepts_tail(regs, caller)
+                       : depth && (regs.fs != frames[depth - 1].fs || regs.rsp >= frames[depth - 1].rsp - 16))
             throw std::runtime_error("invalid_scoped_callback_nesting");
         for (size_t i = 0; i < depth; ++i)
             if (targets[(frames[i].pc - base) / stride] == targets[(pc - base) / stride])
