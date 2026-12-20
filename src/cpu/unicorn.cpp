@@ -375,24 +375,24 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             case 0x58: case 0x59: case 0x5e:
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
             case 0x10: case 0x11: case 0x13: case 0x28: case 0x29:
-            case 0x57: case 0x62: case 0x6e: case 0x6f: case 0x70:
-            case 0x76: case 0x77:
+            case 0x57: case 0x62: case 0x63: case 0x6b: case 0x6e: case 0x6f: case 0x70:
+            case 0x71: case 0x76: case 0x77:
             case 0x7e: case 0x7f: case 0xd6: case 0xdb: case 0xdf:
-            case 0xef: case 0xfa: case 0xfe:
+            case 0xef: case 0xfa: case 0xfc: case 0xfe:
                 return true;
             default:
                 return false;
             }
         case 2:
             switch (opcode) {
-            case 0x18: case 0x31: case 0x3f: case 0x45: case 0x47: case 0x58:
+            case 0x18: case 0x21: case 0x31: case 0x3b: case 0x3f: case 0x45: case 0x47: case 0x58:
             case 0xa9: case 0xab: case 0xad: case 0xaf:
                 return true;
             default:
                 return false;
             }
         case 3:
-            return opcode == 0x16 || opcode == 0x22 || opcode == 0x4a;
+            return opcode == 0x00 || opcode == 0x16 || opcode == 0x22 || opcode == 0x4a;
         default:
             return false;
         }
