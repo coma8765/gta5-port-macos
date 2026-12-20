@@ -216,6 +216,9 @@ void mapping(Json& j, const loader::Mapping& image, const loader::Plan& plan) {
         j << R"({"name":)"; j.quote(symbol.first);
         j << R"(,"address":)" << symbol.second << "}";
     });
+    // Compact entries contribute to type 8 totals but have no binding indices.
+    if (m.compact_relative)
+        j << R"(,"compact_relative_count":)" << m.relative.size();
     j << R"(,"relocation_counts":{)";
     bool first = true;
     for (auto [type, count] : m.relocation_counts) {

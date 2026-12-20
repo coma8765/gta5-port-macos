@@ -124,7 +124,11 @@ with tempfile.TemporaryDirectory() as scratch:
 
     # Compact reports share diagnostics. Count slots, including repeated decisions.
     pinned["diagnostics"] = [{"decision": "deferred"}]
-    pinned["bindings"] = [{"diagnostic": 0}, {"diagnostic": 0}]
+    assert "compact_relative_count" not in pinned["modules"][0]
+    assert summarize(pinned)["compact_relative_count"] == 0
+    for binding in pinned["bindings"]:
+        del binding["decision"]
+        binding["diagnostic"] = 0
     assert summarize(pinned)["counts"]["deferred"] == 2
     pinned["bindings"].pop()
     assert summarize(pinned)["counts"] is None
@@ -138,16 +142,21 @@ with tempfile.TemporaryDirectory() as scratch:
     jump = start + ordinary * 24
     end = jump + slots * 24
     image = bytearray(end)
-    struct.pack_into("<16sHHIQQQIHHHHHH", image, 0, b"\x7fELF\x02\x01\x01", 2, 62, 1,
+    struct.pack_into("<16sHHIQQQIHHHHHH", image, 0, b"\x7fELF\x02\x01\x01", 0xfe10, 62, 1,
                      base + 512, 64, 0, 0, 64, 56, 3, 0, 0, 0)
     image[512] = 0xc3
-    # A single undefined function shared by all JUMP_SLOT entries.
-    image[640:646] = b"\0work\0"
+    struct.pack_into("<H", image, 7, 0x209)
+    # The catalog can bind this one native dependency without the full profile.
+    strings = b"\0rEh728kXk3w#A#A\0libSceNgs2.prx\0libSceNgs2\0"
+    image[640:640 + len(strings)] = strings
+    module = strings.index(b"libSceNgs2\0")
     struct.pack_into("<IBBHQQ", image, 704 + 24, 1, 0x12, 0, 0, 0, 0)
     struct.pack_into("<5I", image, 768, 1, 2, 1, 0, 0)
     tags = [(7, base + start), (8, ordinary * 24), (9, 24),
             (23, base + jump), (2, slots * 24), (20, 7),
-            (5, base + 640), (10, 6), (6, base + 704), (11, 24), (4, base + 768), (0, 0)]
+            (5, base + 640), (10, len(strings)), (6, base + 704), (11, 24), (4, base + 768),
+            (1, strings.index(b"libSceNgs2.prx")), (0x61000045, 0x101 << 32 | module),
+            (0x61000049, 1 << 32 | module), (0, 0)]
     dynamic = 256
     for i, pair in enumerate(tags):
         struct.pack_into("<QQ", image, dynamic + 16 * i, *pair)
@@ -164,23 +173,46 @@ with tempfile.TemporaryDirectory() as scratch:
     large = compare(source)
     assert large["entry_relocations"] == {"rela": {"8": ordinary}, "plt": {"7": slots},
                                           "total": ordinary + slots}, large
-    for mode in ("bare", "launch"):
-        assert large[mode]["reason"] == "eboot.bin:invalid_rela"
-        assert large[mode]["counts"] is None and large[mode]["status"] == "blocked"
-    pinned = json.loads(subprocess.check_output([probe, source]))
-    assert pinned["reason"] == "eboot.bin:invalid_rela" and not pinned["bindings"]
+    for mode in ("bare", "launch", "catalog"):
+        summary = large[mode]
+        assert summary["status"] == "blocked" and "backend_unqualified" in summary["blockers"]
+        assert summary["compact_relative_count"] == ordinary, summary["reason"]
+        assert summary["counts"]["relative"] == 0 and sum(summary["counts"].values()) == slots
+    assert large["bare"]["counts"]["deferred"] == slots
+    assert large["catalog"]["blockers"] == ["backend_unqualified"]
+    assert large["catalog"]["counts"]["bound"] == slots
+    assert large["launch"]["counts"]["rejected"] == slots
+    raw = json.loads(subprocess.check_output([probe, "--compare", source]))["catalog"]
+    main = raw["modules"][0]
+    assert main["relocation_counts"] == {"8": ordinary, "7": slots}
+    assert main["compact_relative_count"] == ordinary
+    assert len(raw["bindings"]) == slots and raw["startup_writes"] == list(range(slots))
+    assert not raw["deferred_calls"]
+    main["compact_relative_count"] -= 1
+    assert summarize(raw)["counts"] is None
+    main["compact_relative_count"] += 1
+    raw["bindings"][0]["type"] = 8
+    assert summarize(raw)["counts"] is None
 
-    def corrupt(offset, value, reason):
+    def corrupt(offset, value, reason, scan_fails=True):
         with entry.open("r+b") as stream:
             stream.seek(offset)
             stream.write(struct.pack("<Q", value))
         result = compare(source)
-        assert result["entry_relocations"] == {"reason": reason}, result
+        if scan_fails:
+            assert result["entry_relocations"] == {"reason": reason}, result
+        else:
+            assert result["entry_relocations"]["total"] == ordinary + slots
+        for mode in ("bare", "launch", "catalog"):
+            assert result[mode]["reason"] == "eboot.bin:" + reason, result[mode]["reason"]
+            assert result[mode]["counts"] is None and result[mode]["compact_relative_count"] is None
         with entry.open("r+b") as stream:
             stream.seek(offset)
             stream.write(image[offset:offset + 8])
 
     corrupt(jump - 24, base, "invalid_relative")
+    corrupt(jump - 24, writable, "overlapping_relocations", scan_fails=False)
+    corrupt(jump + 8, 8, "unsupported_plt_relative", scan_fails=False)
     corrupt(dynamic + 24, ordinary * 24 - 1, "invalid_rela")
     corrupt(dynamic + 56, base + jump + 1, "unbacked_address")
     corrupt(dynamic + 56, base + jump - 24, "overlapping_relocation_tables")
