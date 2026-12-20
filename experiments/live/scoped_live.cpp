@@ -75,6 +75,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     services::SystemStatus system;
+    services::ScopedDialogs dialogs;
     services::ScopedPosix posix;
     services::ScopedThreadAttrs attrs;
     services::ScopedAppContent app;
@@ -251,10 +252,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             // The modern PS5 contract rejects the PS4-only button setting.
             if (!regs.rsi || id == 1000) value = 0x80a10003;
             else value = system.language(engine.memory(), id == 400 ? 1 : id, regs.rsi);
-        } else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid)
-            value = regs.rdi == services::ScopedPlayGo::module_id ? playgo.load(regs.rdi) : app.load(regs.rdi);
-        else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
-            value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo);
+        } else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
+            value = dialogs.dispatch(nid);
+        else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
+            switch (regs.rdi) {
+            case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
+            case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;
+            case services::ScopedDialogs::module_id: value = dialogs.load(); break;
+            default: throw std::runtime_error("unsupported_sysmodule_id");
+            }
+        } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
+            value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
         else throw std::runtime_error("unsupported_scoped_service");
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");

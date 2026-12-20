@@ -26,7 +26,6 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
     add("libSceAjm.native", "libSceAjm", "libSceAjm");
     add("libSceAvPlayer.native", "libSceAvPlayer", "libSceAvPlayer", 0x100);
     add("libSceJson2", "libSceJson", "libSceJson2");
-    add("libSceMsgDialog.native", "libSceMsgDialog", "libSceMsgDialog.native");
     add("libSceSsl", "libSceSsl", "libSceSsl", 0x201);
     for (auto name : {"libSceIme", "libSceRandom", "libSceContentExport"})
         add(name, name, name, 0x101, NativeStartup::offline_unused);

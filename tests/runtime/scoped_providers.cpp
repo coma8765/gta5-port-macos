@@ -246,6 +246,19 @@ int main() try {
     check(!initialize(), "PlayGo initialize");
     init_call.required.version = init_call.selected->identity.version = "257/1";
     stops("invalid_scoped_call", initialize);
+    services::ScopedDialogs dialogs;
+    auto dialog = [&](std::string_view nid) {
+        const auto& b = binding(nid);
+        return dispatch_scoped(*engine, libc, b, b.value, {}, &files, nullptr, nullptr, &dialogs);
+    };
+    const auto [start_msg, status_msg, stop_msg] = services::scoped_msg_nids;
+    stops("message_dialog_not_loaded", [&] { dialog(start_msg); });
+    check(!dialogs.dispatch(services::common_dialog_initialize_nid) &&
+          dialogs.dispatch(services::common_dialog_initialize_nid) == 0x80b80002 &&
+          !dialog(services::common_used_nid), "offline common dialog");
+    check(!dialogs.load() && !dialog(status_msg) && !dialog(start_msg) && dialog(status_msg) == 1 &&
+          dialog(start_msg) == 0x80b80004 && !dialog(stop_msg) && dialog(stop_msg) == 0x80b80003,
+          "native message dialog lifecycle");
     services::ScopedAppContent app;
     auto content_call = [&](std::string_view nid, cpu::Registers regs) {
         const auto& b = binding(nid);
