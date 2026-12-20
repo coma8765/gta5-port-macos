@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,437 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,420 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 199 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 216 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -68,6 +68,8 @@ This diagnostic starts a single guest thread, validates the entry-owned initiali
 The result reports service calls and the stop reason. A nonzero exit is expected at an unsupported operation. The scoped launcher offers a small set of AnyPS5-derived libc, kernel and real-time clock adapters after registering primary providers. Only missing functions with matching module, library and ABI identities qualify. A failure in a registered provider never triggers a retry through an adapter. The result counts completed fallback calls separately. Thread-specific keys and their values belong to the single scoped thread. A diagnostic stop does not run guest thread destructors. Unrecognized calls still stop at their first use.
 
 Scoped file adapters accept regular files under `/app0/` for reading only. The libc stream adapter accepts `r` and `rb` and limits individual transfers to 1 MiB. The primary `fread`, `ftell` and `fclose` handlers select the stream owner before I/O. The guest receives an opaque token and no host file pointer. Writes and guest errno propagation are outside this subset.
+
+The scoped thread attribute services retain validated requests within a session. Attribute setup alone does not create a worker. Console output is discarded after checking the supported format and computing its length.
 
 Use `--execute-scoped --capture-submission NEW_FILE` to save the first verified SubmitDcb snapshot. The launcher checks the command range against GPU-readable mappings and stops before execution. A saved snapshot does not establish GPU completion or presentation. The existing launch and real-time paths keep their own service policies.
 
