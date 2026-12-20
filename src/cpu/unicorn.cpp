@@ -467,7 +467,8 @@ class Unicorn final : public Engine, private CheckedInstructionState {
                                                self.worker.get(), poll, cancelled) ||
                 !complement_copy::batch<true>(uc, self.checked, op, pc, self.checkpoint, self.remaining,
                                               self.worker.get(), poll, cancelled))
-                self.halt(Reason::fault, self.worker ? "rosetta_batch_failed" : "complement_copy_commit_failed");
+                self.halt(Reason::fault, self.worker && !self.worker->native()
+                    ? "rosetta_batch_failed" : "complement_copy_commit_failed");
 #ifdef PS5_TEST_DEADLINE_POLLS
             if (self.remaining < before) ++complement_batches;
 #endif
@@ -904,8 +905,10 @@ public:
                 reason == Reason::service || reason == Reason::fault ? instruction_pc : 0, fault_address};
     }
 
-    void enable_rosetta() {
-        if (!worker) worker = std::make_unique<rosetta::Worker>();
+    void enable_batches(rosetta::Backend backend) {
+        if (worker && worker->native() != (backend == rosetta::Backend::arm64))
+            throw std::logic_error("conflicting_batch_backends");
+        if (!worker) worker = std::make_unique<rosetta::Worker>(backend);
         enable_loop_batching();
     }
 
@@ -940,7 +943,11 @@ public:
 }
 
 void enable_rosetta(Engine& engine) {
-    dynamic_cast<Unicorn&>(engine).enable_rosetta();
+    dynamic_cast<Unicorn&>(engine).enable_batches(rosetta::Backend::rosetta);
+}
+
+void enable_arm64_batches(Engine& engine) {
+    dynamic_cast<Unicorn&>(engine).enable_batches(rosetta::Backend::arm64);
 }
 
 void enable_loop_batching(Engine& engine) {

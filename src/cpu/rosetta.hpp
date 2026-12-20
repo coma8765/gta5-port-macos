@@ -3,7 +3,9 @@
 #include <span>
 
 namespace ps5::cpu::rosetta {
+enum class Backend { arm64, rosetta };
 class Worker {
+    const Backend backend;
     int fd{-1};
     pid_t pid{-1};
     Header request{version, 0, 0, 0};
@@ -23,7 +25,8 @@ class Worker {
     void close_worker();
 public:
     Bytes input, output;
-    Worker();
+    explicit Worker(Backend selected);
+    bool native() const { return backend == Backend::arm64; }
     Worker(const Worker&) = delete;
     ~Worker();
     bool cached(bool update, uint32_t index, std::span<const uint8_t> input,

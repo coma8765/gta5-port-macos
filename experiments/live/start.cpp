@@ -243,6 +243,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     auto engine = cpu::unicorn();
     if (prep.limits.experimental_rosetta) cpu::enable_rosetta(*engine);
+    if (prep.limits.experimental_arm64_batches) cpu::enable_arm64_batches(*engine);
     result.stage = "mapping";
     map_main(*engine, plan.modules.front(), file, prep);
     prep.check();

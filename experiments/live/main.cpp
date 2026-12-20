@@ -394,10 +394,10 @@ int main(int argc, char** argv) {
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
-        std::cerr << "  --execute-launch [--experimental-rosetta] [--shader-library DIR | --experimental-realtime DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--headless-audio] [--pad-stdin]\n";
+        std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta | --experimental-arm64-batching] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching] [--shader-library DIR | --experimental-realtime DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--long-frame-after SEQUENCE]\n";
-        std::cerr << "  --execute-launch [--experimental-rosetta] --legacy-gpu-support [original launch options]\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching] --legacy-gpu-support [original launch options]\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -407,6 +407,7 @@ int main(int argc, char** argv) {
     if (dynamic_agc && (mode != LiveMode::launch || !execute)) return 2;
     ps5::runtime::Limits limits;
     limits.experimental_rosetta = launch.rosetta;
+    limits.experimental_arm64_batches = launch.arm64_batches;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
     if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;

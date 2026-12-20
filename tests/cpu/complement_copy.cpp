@@ -20,7 +20,7 @@ using namespace ps5::cpu;
 using Clock = std::chrono::steady_clock;
 
 namespace {
-bool translated{}, guarded{};
+bool translated{}, guarded{}, native_batches{};
 uint64_t elapsed{};
 constexpr uint64_t code = 0x100000, stack = 0x200000, data = 0x300000, direct = data + 0x3000;
 constexpr uint64_t sp = stack + 0x800;
@@ -81,7 +81,8 @@ Observation run(bool batched, uint64_t quantum, uint64_t checkpoint,
                                   bool full = false, uint64_t service_stop = 0, unsigned repeats = 1,
                                   PatternMode pattern = PatternMode::stable) {
     auto cpu = unicorn();
-    if (batched && translated) enable_rosetta(*cpu);
+    if (batched && native_batches) enable_arm64_batches(*cpu);
+    else if (batched && translated) enable_rosetta(*cpu);
     else if (batched) enable_loop_batching(*cpu);
     if (batched && guarded) enable_native_instruction_guard(*cpu);
     cpu->map(code, 0x1000, 1);
@@ -160,7 +161,7 @@ void controls() {
     const auto batch = run<update>(true, 16384, 0, data, false, true);
     if (!complement_batches || scalar != batch || batch.reason != Reason::service)
         throw std::runtime_error("completed byte loop differs");
-    if (!translated) return;
+    if (!translated && !native_batches) return;
     for (auto pattern : {PatternMode::stable, PatternMode::varying, PatternMode::alternate,
                          PatternMode::edit_source, PatternMode::edit_old}) {
         if (!update && pattern == PatternMode::edit_old) continue;
@@ -177,12 +178,13 @@ void controls() {
 
 template<bool update>
 void benchmark(PatternMode pattern) {
-    for (unsigned mode = 0; mode < 3; ++mode) {
+    for (unsigned mode = 0; mode < 4; ++mode) {
         translated = mode == 2;
+        native_batches = mode == 3;
         elapsed = 0;
         run<update>(mode != 0, 16384, 0, data, false, true, 0, 100, pattern);
         std::printf("update=%d varying=%d mode=%s ns_per_loop=%llu\n", update, pattern == PatternMode::varying,
-                    mode == 0 ? "scalar" : translated ? "rosetta" : "batched", elapsed / 100);
+                    mode == 0 ? "scalar" : translated ? "rosetta" : native_batches ? "arm64" : "batched", elapsed / 100);
     }
 }
 
@@ -194,8 +196,23 @@ int main(int argc, char** argv) try {
         }
         return 0;
     }
-    guarded = argc == 2 && std::string_view(argv[1]) == "--rosetta-guard";
-    translated = guarded || (argc == 2 && std::string_view(argv[1]) == "--rosetta");
+    const std::string_view option = argc == 2 ? argv[1] : "";
+    native_batches = option == "--arm64" || option == "--arm64-guard";
+    guarded = option == "--rosetta-guard" || option == "--arm64-guard";
+    translated = option == "--rosetta" || option == "--rosetta-guard";
+    if (native_batches || translated) {
+        auto cpu = unicorn();
+        const auto select = native_batches ? enable_arm64_batches : enable_rosetta;
+        const auto other = native_batches ? enable_rosetta : enable_arm64_batches;
+        select(*cpu);
+        select(*cpu);
+        try {
+            other(*cpu);
+            throw std::runtime_error("conflicting CPU backends accepted");
+        } catch (const std::logic_error& error) {
+            if (std::string_view(error.what()) != "conflicting_batch_backends") throw;
+        }
+    }
     if (translated) {
         auto initial = run<true>(false, 0, 0);
         for (unsigned corruption : {1, 2}) {
