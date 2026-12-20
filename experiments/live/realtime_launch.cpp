@@ -103,6 +103,9 @@ public:
         result.readback_us = frame.readback_us;
         result.gpu_us = frame.gpu_us;
         result.split = frame.split;
+        result.terminal_draws = frame.terminal_draws;
+        result.inline_draws = frame.inline_draws;
+        result.zero_draws = frame.zero_draws;
         result.prefix_encode_us = frame.prefix_encode_us;
         result.gpu_overlap_us = frame.gpu_overlap_us;
         result.gpu_commit_ns = frame.gpu_commit_ns;
@@ -164,6 +167,9 @@ struct RunTiming {
             << R"(,"renderer_us":)" << t.renderer_us << R"(,"gpu_us":)" << t.gpu_us
             << R"(,"guest_writes_us":)" << t.guest_writes_us << R"(,"plan_us":)" << t.plan_us
             << R"(,"encode_us":)" << t.encode_us << R"(,"wait_us":)" << t.wait_us
+            << R"(,"terminal_draws":)" << t.terminal_draws
+            << R"(,"inline_draws":)" << t.inline_draws
+            << R"(,"zero_draws":)" << t.zero_draws
             << R"(,"gpu_split":)" << (t.split ? "true" : "false")
             << R"(,"prefix_encode_us":)" << t.prefix_encode_us
             << R"(,"gpu_overlap_us":)" << t.gpu_overlap_us

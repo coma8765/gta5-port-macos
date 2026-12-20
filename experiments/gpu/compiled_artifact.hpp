@@ -80,6 +80,7 @@ struct OrderedReplayCompletion {
     uint64_t gpu_commit_ns{}, gpu_complete_ns{};
     uint64_t prefix_encode_us{}, gpu_overlap_us{};
     bool split{};
+    uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
 };
 
 // Serial, synchronous replay. Each call verifies and executes the current
