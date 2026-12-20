@@ -20,6 +20,7 @@
 #include "services/scoped_web.hpp"
 #include "services/scoped_offline.hpp"
 #include "services/scoped_np.hpp"
+#include "services/scoped_pad.hpp"
 #include "services/scoped_json.hpp"
 #include "services/scoped_np_manager.hpp"
 #include "services/scoped_game_update.hpp"
@@ -182,6 +183,9 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
         }
+        if (dep.dependency == "libScePad.prx" && dep.module == "libScePad" &&
+            dep.library == "libScePad")
+            install_group(services::scoped_pad_nids, 0x620);
         if (dep.dependency == "libSceVideoOut.prx" && dep.module == "libSceVideoOut" &&
             dep.library == "libSceVideoOut")
             install_group(scoped_video_nids, 0x600);

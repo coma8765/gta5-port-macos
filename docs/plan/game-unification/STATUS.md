@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,193 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,188 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 443 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 448 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -88,6 +88,8 @@ C++ mutex and condition handles have a separate session-local registry. A blocke
 Timed microsecond sleeps park only the caller. The scheduler waits for the earliest timer when no other guest can run and checks cancellation during idle waits. Named and unnamed POSIX workers run cooperatively with separate stacks, TLS, errno slots and callback state. The session supports up to 64 creations because CPU contexts cannot be reclaimed. Joins and contended locks park at the service trap until another thread progresses. An all-waiting session stops with `scoped_workers_blocked`. Live thread-key destructors and explicit worker affinity attributes remain unsupported.
 
 The offline system-service subset releases the splash, reports foreground status and a full safe area, and acknowledges player dialogs without showing host UI. The native message dialog tracks initialization, completion and termination. Only single-button OK notices can complete without a UI. Choice and progress dialogs stop execution. Console output is discarded after checking the supported format and computing its length.
+
+The scoped controller starts at rest. The virtual user maps to one standard port, with session-local light, vibration and trigger state. The launcher maps read-only AGC default register tables only for verified imports. Requests require initialized AGC and version 13.
 
 The scoped console uses an offline Player account with a single pending login event on initialization. It reports US English and UTC with no daylight saving adjustment. Its integer conversions and string searches use bounded guest reads. Four 32-bit atomic operations rely on the serialized guest scheduler. The scoped VideoOut status describes a virtual 2160p SDR display at 59.94 Hz. Before submission its flip count stays at zero and no buffer is current. Closing a registered port reports busy. The scoped graphics adapter accepts the existing AGC initialization contract and checks guest mapping ownership and GPU visibility before registering display buffers. These checks do not execute draw commands.
 

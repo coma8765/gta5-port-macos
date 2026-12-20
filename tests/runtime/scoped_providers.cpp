@@ -236,6 +236,75 @@ void trophy_lifecycle(cpu::Engine& engine) {
     engine.write(out, original);
 }
 
+void pad_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 5> expected{
+        "6ncge5+l5Qs", "YndgXqQVV7c", "rIZnR6eSpvk", "2JgFB2n9oUM", "W2G-yoyMF5U"};
+    check(services::scoped_pad_nids == expected, "Pad export identity");
+    const auto& [close_pad, state, orient, trigger, mode] = expected;
+    constexpr uint32_t invalid = 0x80920001, bad_handle = 0x80920003, inactive = 0x80920005;
+    constexpr uint64_t user = 0x10000000, out = slots + 4096 - 120;
+    services::ScopedPad controller;
+    auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+        return controller.dispatch(nid, engine.memory(), {.rdi = a, .rsi = b, .rdx = c});
+    };
+    using Sample = std::array<uint8_t, 120>;
+    const auto original = load<Sample>(engine, out);
+    Sample neutral{};
+    std::fill_n(neutral.begin() + 4, 4, 128);
+    neutral[26] = neutral[34] = 0x80;
+    neutral[27] = neutral[35] = 0x3f; // orientation W and acceleration Y are 1.0f
+    check(call(state, 1, out) == inactive && load<Sample>(engine, out) == neutral &&
+          call(mode, 1, 1) == inactive, "Pad inactive state");
+    stops("pad_not_initialized", [&] { call(services::pad_open_nid, user); });
+    check(!call(services::pad_init_nid) && call(close_pad, 1) == bad_handle, "Pad initial handle");
+    stops("pad_already_initialized", [&] { call(services::pad_init_nid); });
+    stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, 1); });
+    check(call(services::pad_open_nid, user) == 1, "Pad virtual user");
+    stops("pad_already_open", [&] { call(services::pad_open_nid, user); });
+    check(call(state, 2, out) == bad_handle && load<Sample>(engine, out) == neutral &&
+          call(state, 1, out + 1) == invalid && call(state, 1, text) == invalid &&
+          load<Sample>(engine, out) == neutral, "Pad default state and checked copy");
+    neutral[76] = neutral[104] = 1;
+    check(!call(state, 1, out) && load<Sample>(engine, out) == neutral, "Pad connected state");
+    // Primary operations retain the existing offline Pad ABI, including the record count.
+    services::Pad reference;
+    reference.initialize();
+    reference.open(1, 0, 0, 0);
+    reference.read(engine.memory(), 1, out, 1);
+    const auto sample = load<Sample>(engine, out);
+    engine.write(out, Sample{});
+    check(call(services::pad_read_nid, 1, out, 64) == 1 && load<Sample>(engine, out) == sample,
+          "Pad read sample");
+    stops("unsupported_pad_count", [&] { call(services::pad_read_nid, 1, out, 65); });
+    reference.controller_information(engine.memory(), 1, out);
+    const auto info = load<std::array<uint8_t, 28>>(engine, out);
+    engine.write(out, Sample{});
+    check(!call(services::pad_controller_information_nid, 1, out) &&
+          load<std::array<uint8_t, 28>>(engine, out) == info, "Pad controller information");
+    check(!call(services::pad_set_light_bar_nid, 1, out + 117) &&
+          !call(services::pad_reset_light_bar_nid, 1) &&
+          !call(services::pad_set_vibration_nid, 1, out + 118), "Pad virtual outputs");
+    stops("pad_parameter_unreadable", [&] { call(services::pad_set_vibration_nid, 1, out + 119); });
+    auto effect = [&](uint32_t mask, uint32_t left, uint32_t right) {
+        std::array<uint32_t, 30> words{mask};
+        words[2] = left;
+        words[16] = right;
+        engine.write(out, std::bit_cast<Sample>(words));
+        return call(trigger, 1, out);
+    };
+    check(call(trigger, 2) == bad_handle && call(trigger, 1, out + 1) == invalid &&
+          !effect(3, 6, 6) && !effect(1, 1, 7) && !effect(2, 7, 1) &&
+          effect(3, 7, 0) == invalid && effect(3, 0, 256) == invalid && effect(4, 0, 0) == invalid,
+          "Pad trigger mask and mode widths");
+    check(call(mode, 2, 0) == invalid && call(mode, 2, 6) == bad_handle &&
+          !call(mode, 1, 1) && !call(mode, 1, 5) && call(mode, 1, 6) == invalid &&
+          call(orient, 2) == bad_handle && !call(orient, 1), "Pad vibration and orientation");
+    check(!call(close_pad, 1) && !call(close_pad, 1) && !call(orient, 1) &&
+          call(services::pad_open_nid, user) == 1, "Pad known handle and reopen");
+    stops("unsupported_pad_call", [&] { call("306mCg0ibh8"); });
+    engine.write(out, original);
+}
+
 void scoped_module_counts() {
     using Modules = services::ScopedModules;
     constexpr std::array<uint64_t, 17> ids{
@@ -462,6 +531,7 @@ int main() try {
     }
     game_update_lifecycle(*engine);
     trophy_lifecycle(*engine);
+    pad_lifecycle(*engine);
     {
         ScopedUds uds;
         auto call = [&](auto nid, uint64_t a, uint64_t b = 0) {
