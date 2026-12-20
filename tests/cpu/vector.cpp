@@ -1068,22 +1068,24 @@ void packed_xor() {
 }
 
 void broadcast_indirect() {
-    auto cpu = program({
-        0xc4, 0xe2, 0x79, 0x58, 0x07, // vpbroadcastd (%rdi), %xmm0
-        0xc5, 0xfc, 0x11, 0x02,       // vmovups %ymm0, (%rdx)
-        0xcc,
-    });
-    constexpr uint32_t sample = 0x87654321;
-    const auto source = data + page - 4;
-    cpu->write(source, std::bit_cast<std::array<uint8_t, 4>>(sample));
-    auto id = cpu->create({.rip = code, .rdi = source, .rdx = data});
-    check(run(*cpu, id, 3).reason == Reason::service &&
-          read(*cpu, data) == std::bit_cast<Ymm>(Words{sample, sample, sample, sample}),
-          "indirect broadcast width");
-    id = cpu->create({.rip = code, .rdi = source + 1, .rdx = data});
-    const auto fault = run(*cpu, id);
-    check(fault.reason == Reason::fault && fault.fault_address == source + 1 &&
-          fault.detail == "read_unmapped", "indirect broadcast overrun");
+    for (uint8_t opcode : {0x18, 0x58}) {
+        auto cpu = program({
+            0xc4, 0xe2, 0x79, opcode, 0x07, // broadcast m32 into xmm0
+            0xc5, 0xfc, 0x11, 0x02,       // vmovups %ymm0, (%rdx)
+            0xcc,
+        });
+        constexpr uint32_t sample = 0x87654321;
+        const auto source = data + page - 4;
+        cpu->write(source, std::bit_cast<std::array<uint8_t, 4>>(sample));
+        auto id = cpu->create({.rip = code, .rdi = source, .rdx = data});
+        check(run(*cpu, id, 3).reason == Reason::service &&
+              read(*cpu, data) == std::bit_cast<Ymm>(Words{sample, sample, sample, sample}),
+              "indirect broadcast width");
+        id = cpu->create({.rip = code, .rdi = source + 1, .rdx = data});
+        const auto fault = run(*cpu, id);
+        check(fault.reason == Reason::fault && fault.fault_address == source + 1 &&
+              fault.detail == "read_unmapped", "indirect broadcast overrun");
+    }
 }
 
 void dword_loads() {

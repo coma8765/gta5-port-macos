@@ -203,6 +203,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && opcode == 0x39;
     const bool signed_bytes = map == 2 && pp == 1 && wide && opcode == 0x21;
+    const bool broadcast_d = map == 2 && pp == 1 && !w && (opcode == 0x18 || opcode == 0x58);
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && opcode == 0x59;
     const bool unpack_q = map == 1 && pp == 1 && opcode == 0x6c;
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
@@ -215,7 +216,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !checked_move && !signed_bytes && !wide_and && !permute64 &&
         !pack_unsigned && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
-        !shuffle_pd && !insert_ps && !insert_f128 && !mix_ps && !dup_high && !broadcast_q && !unpack_q) return delegate;
+        !shuffle_pd && !insert_ps && !insert_f128 && !mix_ps && !dup_high && !broadcast_q && !broadcast_d && !unpack_q) return delegate;
     // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
     // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
     if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
@@ -320,10 +321,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (broadcast_ps) {
         kind = Kind::broadcast_lane; // VBROADCASTF128 ymm, m128
         length = 16;
-    } else if (map == 2 && pp == 1 && !w &&
-               ((opcode == 0x58 && (!wide || relative)) || (opcode == 0x18 && relative))) {
+    } else if (broadcast_d) {
         if (lhs) return {};
-        kind = Kind::broadcast; // VPBROADCASTD or RIP-relative VBROADCASTSS
+        kind = Kind::broadcast; // VPBROADCASTD or VBROADCASTSS, XMM or m32 source
         length = 4;
     } else if (map == 2 && pp == 1 && !wide && opcode == 0x31 && !direct) {
         if (lhs) return {};
@@ -339,7 +339,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (broadcast_q) {
         kind = Kind::broadcast_qword;
         length = 8;
-    } else if (unpack_q) {
+    } else if (unpack_q || (map == 1 && !pp && opcode == 0x16 && direct && !wide)) {
+        // VMOVLHPS has the same low-qword interleave on XMM registers.
         kind = Kind::unpack_low_qword;
     } else if (shuffle_pd) {
         kind = Kind::shuffle_pairs;
