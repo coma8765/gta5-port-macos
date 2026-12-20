@@ -191,7 +191,7 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
         }
         if (call.dependency == "libSceMsgDialog.native.prx" || call.dependency == "libSceCommonDialog.prx") {
             if (!dialogs) throw std::runtime_error("missing_dialogs");
-            return dialogs->dispatch(call.nid);
+            return dialogs->dispatch(call.nid, engine.memory(), regs.rdi);
         }
         if (call.dependency == "libScePlayGo.prx") {
             if (!playgo) throw std::runtime_error("missing_playgo");

@@ -253,7 +253,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (!regs.rsi || id == 1000) value = 0x80a10003;
             else value = system.language(engine.memory(), id == 400 ? 1 : id, regs.rsi);
         } else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
-            value = dialogs.dispatch(nid);
+            value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
         else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
             switch (regs.rdi) {
             case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;

@@ -247,18 +247,35 @@ int main() try {
     init_call.required.version = init_call.selected->identity.version = "257/1";
     stops("invalid_scoped_call", initialize);
     services::ScopedDialogs dialogs;
-    auto dialog = [&](std::string_view nid) {
+    auto dialog = [&](std::string_view nid, uint64_t param = 0) {
         const auto& b = binding(nid);
-        return dispatch_scoped(*engine, libc, b, b.value, {}, &files, nullptr, nullptr, &dialogs);
+        return dispatch_scoped(*engine, libc, b, b.value, {.rdi = param}, &files, nullptr, nullptr, &dialogs);
     };
-    const auto [start_msg, status_msg, stop_msg] = services::scoped_msg_nids;
+    const auto [start_msg, status_msg, stop_msg, open_msg, result_msg] = services::scoped_msg_nids;
     stops("message_dialog_not_loaded", [&] { dialog(start_msg); });
-    check(!dialogs.dispatch(services::common_dialog_initialize_nid) &&
-          dialogs.dispatch(services::common_dialog_initialize_nid) == 0x80b80002 &&
+    check(!dialogs.dispatch(services::common_dialog_initialize_nid, engine->memory(), 0) &&
+          dialogs.dispatch(services::common_dialog_initialize_nid, engine->memory(), 0) == 0x80b80002 &&
           !dialog(services::common_used_nid), "offline common dialog");
     check(!dialogs.load() && !dialog(status_msg) && !dialog(start_msg) && dialog(status_msg) == 1 &&
           dialog(start_msg) == 0x80b80004 && !dialog(stop_msg) && dialog(stop_msg) == 0x80b80003,
           "native message dialog lifecycle");
+    constexpr uint64_t args = slots+2500, msg = args+96, chars = msg+16, result = chars+32;
+    engine->write(args+56, std::array<uint8_t,4>{1});
+    engine->write(args+64, std::bit_cast<std::array<uint8_t,8>>(msg));
+    engine->write(msg+8, std::bit_cast<std::array<uint8_t,8>>(chars));
+    engine->write(chars, std::array<uint8_t,3>{'o','k',0});
+    check(!dialog(start_msg) && dialog(result_msg, result) == 0x80b80005, "premature result");
+    for (uint8_t button : {1,3,4}) {
+        engine->write(msg, std::array<uint8_t,4>{button});
+        stops("message_dialog_requires_choice", [&] { dialog(open_msg, args); });
+        check(dialog(status_msg) == 1, "choice consumed");
+    }
+    engine->write(msg, std::array<uint8_t,4>{});
+    stops("message_dialog_read_denied", [&] { dialog(open_msg, UINT64_MAX); });
+    check(!dialog(open_msg, args) && dialog(status_msg) == 3 &&
+          dialog(result_msg, UINT64_MAX) == 0x80b8000d && !dialog(result_msg, result) &&
+          load<uint32_t>(*engine, result+8) == 1 && !dialog(stop_msg) && !dialog(status_msg),
+          "single-button notice");
     services::ScopedAppContent app;
     auto content_call = [&](std::string_view nid, cpu::Registers regs) {
         const auto& b = binding(nid);
