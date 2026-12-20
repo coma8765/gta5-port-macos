@@ -163,6 +163,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
               (next == ranges.begin() || std::prev(next)->second <= start), "scoped_mapping_overlap");
         ranges.emplace_hint(next, start, end);
     };
+    reserve(services::ScopedVm::base, services::ScopedVm::end);
     reserve(scoped_fs - tls_pages, scoped_fs + page);
     reserve(guard, guard + page);
     reserve(object_base, object_base + services::NativeObjects::extent);

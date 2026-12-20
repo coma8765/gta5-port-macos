@@ -1,6 +1,10 @@
 #pragma once
 
 #include "profile.hpp"
+#include "offline_dependencies.hpp"
+#include "services/scoped_cxx.hpp"
+#include "services/scoped_memory.hpp"
+#include "services/scoped_vm.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
 #include "services/native_web.hpp"
@@ -36,6 +40,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     using namespace loader;
     auto options = profile(Through::launch, true, true, true);
     options.scoped_native = true;
+    add_offline_dependencies(options);
     auto& catalog = options.native_dependencies;
     catalog.push_back({"libSceNpCppWebApi.prx", "libSceNpCppWebApi", "libSceNpCppWebApi",
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
@@ -43,6 +48,24 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
         if (objects && dep.dependency == "libc.prx") {
             std::erase_if(dep.exports, [](const auto& e) { return e.kind == SymbolKind::data; });
             dep.exports.insert(dep.exports.end(), objects->exports().begin(), objects->exports().end());
+        }
+        if (dep.dependency == "libc.prx") {
+            // The original malloc/free traps are adjacent. Each scoped service
+            // needs a distinct INT3 + RET pair for guest continuation.
+            uint64_t next = traps + 3 * page;
+            auto install = [&](std::string_view nid) {
+                std::erase_if(dep.exports, [&](const auto& e) { return e.nid == nid; });
+                dep.exports.push_back({std::string(nid), SymbolKind::function, next});
+                next += 16;
+            };
+            for (auto nid : services::scoped_memory_nids) install(nid);
+            for (auto nid : services::scoped_cxx_nids) install(nid);
+        }
+        if (dep.dependency == "libkernel.prx") {
+            dep.exports.push_back({std::string(services::reserve_virtual_range_nid),
+                                   SymbolKind::function, scoped_services + 0x100});
+            dep.exports.push_back({std::string(services::munmap_nid),
+                                   SymbolKind::function, scoped_services + 0x102});
         }
         for (auto call : scoped_calls)
             if (dep.dependency == call.dependency)
