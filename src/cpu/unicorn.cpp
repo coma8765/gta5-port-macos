@@ -401,7 +401,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     // Keep this paired with correction(). Use only decoded bytes inside
     // this instruction, conservatively declining any possible pattern.
     static bool block_guard_eligible(const uint8_t* op, size_t size) {
-        if (size == 2 && ((op[0] == 0x75 && op[1] >= 222 && op[1] <= 249) ||
+        if (size == 2 && ((op[0] == 0x75 && op[1] >= 222 && op[1] <= 250) ||
                           (op[0] == 0xf3 && (op[1] == 0xa4 || op[1] == 0xaa))))
             return false;
         return native_guard_eligible(op, size);

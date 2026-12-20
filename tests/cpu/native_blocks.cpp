@@ -246,6 +246,8 @@ void controls(bool guard) {
     // EAX and EBX counters. Copy the final EBX into visible EDI.
     check(Path::loop,{0x89,0xc8,0x01,0xc2,0x83,0xe8,1,0x75,0xf9,0xcc},321,data);
     check(Path::loop,{0x89,0xcb,0x31,0xd8,0x83,0xeb,1,0x75,0xf9,0x89,0xdf,0xcc},321,data);
+    // Two-byte register operation and DEC ecx have a four-byte body.
+    check(Path::loop,{0x01,0xd0,0xff,0xc9,0x75,0xfa,0x9c,0x5f,0xcc},321,data);
     check(Path::loop,decrement,4096,data);
     check(Path::loop,mixed,4096,data);
     // R9D counter read in the body, DEC after MOV preserving STC.

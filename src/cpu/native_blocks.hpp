@@ -85,7 +85,7 @@ public:
     bool loop(uc_engine* uc, const uint8_t* op, uint64_t pc, uint64_t& left,
               uint64_t stop, uint64_t service) {
         const unsigned length = 254u - op[1];
-        if (length < 5 || length > 32 || length > pc % 4096 ||
+        if (length < 4 || length > 32 || length > pc % 4096 ||
             (stop && stop >= pc-length && stop < pc) ||
             (service && service >= pc-length && service < pc)) return true;
         const auto* hit = profile.lookup(pc, {op-length, length});
