@@ -783,6 +783,20 @@ void avx2_integer_moves() {
           "VMOVDQA aligned RIP-relative YMM load");
 
 
+    auto permute = program({
+        0xc4, 0xe3, 0xfd, 0x01, 0x04, 0x4f, 0x4e, // vpermpd $78, (%rdi,%rcx,2), %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    const auto input = data + page - 32;
+    permute->write(input, bits);
+    auto rotated = bits;
+    std::rotate(rotated.begin(), rotated.begin() + 16, rotated.end());
+    const auto p = permute->create({.rip = code, .rdi = data, .rcx = (page - 32) / 2});
+    check(run(*permute, p, 3).trap_pc == code + 11 && read(*permute, data) == rotated,
+          "VPERMPD memory bit permutation");
+    const auto short_load = permute->create({.rip = code, .rdi = input + 1});
+    check(run(*permute, short_load).fault_address == input + 1, "short VPERMPD operand");
+
     auto ss = program({
         0xc4, 0xe2, 0x7d, 0x18, 0x05, 0xf3, 0x1f, 0, 0, // vbroadcastss 8179(%rip), %ymm0
         0xc5, 0xfe, 0x7f, 0x07, 0xcc,

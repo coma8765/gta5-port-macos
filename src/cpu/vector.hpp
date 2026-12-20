@@ -196,12 +196,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (((pp == 0 || (wide && pp == 1)) && (opcode == 0x10 || opcode == 0x11)) ||
          (pp == 2 && (opcode == 0x6f || opcode == 0x7f))));
     const bool checked_move = move && (wide || (sib && pp == 2));
+    // Immediate VPERMQ and VPERMPD rearrange identical 64-bit lanes.
+    const bool permute64 = map == 3 && pp == 1 && w && wide && (opcode == 0 || opcode == 1);
     const bool wide_and = map == 1 && pp == 1 && wide && opcode == 0xdb;
     const bool pack_unsigned = map == 1 && pp == 1 && opcode == 0x67;
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && opcode == 0x39;
     const bool signed_bytes = map == 2 && pp == 1 && wide && opcode == 0x21;
-    if ((sib || extended_index) && !checked_move && !signed_bytes && !wide_and &&
+    if ((sib || extended_index) && !checked_move && !signed_bytes && !wide_and && !permute64 &&
         !pack_unsigned && !extract_lane) return delegate;
     // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
     // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
@@ -293,7 +295,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         kind = Kind::sign_extend; // VPMOVSXBD ymm, xmm/m64
         length = 8;
-    } else if (map == 3 && pp == 1 && w && wide && direct && opcode == 0x00) {
+    } else if (permute64) {
         if (lhs) return {};
         kind = Kind::permute_qwords;
     } else if (map == 2 && pp == 1 && wide && direct && opcode == 0x3b) {
