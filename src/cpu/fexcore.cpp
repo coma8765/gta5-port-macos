@@ -945,7 +945,12 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             throw std::runtime_error("fex_export");
         const auto elapsed = now() - start;
         x.native_ns += elapsed;
-        if (x.profit && result == Boundary::fallback) {
+        // Short budgets, debugger stops, transient memory conditions and
+        // FP inputs are not evidence of a persistently expensive region.
+        const bool unsupported = r.decline == Decline::unsupported ||
+            r.decline == Decline::unsupported_vex || r.decline == Decline::unsupported_0f ||
+            r.decline == Decline::unsupported_lock || r.decline == Decline::vex_move;
+        if (x.profit && result == Boundary::fallback && unsupported) {
             // Compare the measured span with an estimated checked TCG
             // cost, in ns. Weight wide moves and scalar helpers as likely
             // correction callbacks. Bound the per-call cost from below
