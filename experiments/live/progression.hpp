@@ -53,7 +53,7 @@ public:
     // Legacy --realtime-gameplay benchmark entry point.
     explicit RealtimeGameplay(std::filesystem::path, bool compact_readbacks, bool advance, bool record);
     bool can_defer(gpu::Word sequence) const {
-        return !benchmark || benchmark->can_defer(sequence);
+        return !benchmark || benchmark->can_defer(sequence, compact);
     }
     // True only when the benchmark needs further processing of this frame.
     bool observe(const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba, auto digest) {
