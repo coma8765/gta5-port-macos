@@ -1128,9 +1128,7 @@ public:
                 executor->record_fallback(before - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now() - start).count());
             } else if constexpr (PrimaryFex) {
-                uint64_t pc{};
-                check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
-                FexExecutor::Run run{pc, remaining, checkpoint, service_stop, cancelled, deadline, bool(retire)};
+                FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline, bool(retire)};
                 auto boundary = executor->dispatch(engine.get(), run);
                 if (remaining != run.remaining) mark_started();
                 remaining = run.remaining;

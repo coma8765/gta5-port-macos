@@ -667,17 +667,21 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     uint32_t flags{}, mxcsr{};
     FexRegs live{}, dirty{};
     bool have_mxcsr = false, changed_fp = false;
-    if (uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK)
-        throw std::runtime_error("fex_flags");
+    constexpr int ids[]{UC_X86_REG_RIP, UC_X86_REG_EFLAGS};
+    void* inputs[]{&r.pc, &flags};
+    if (uc_reg_read_batch(uc, ids, inputs, 2) != UC_ERR_OK)
+        throw std::runtime_error("fex_entry");
+    const auto entry_budget = r.remaining;
     if (flags & 0x100) { r.decline = Decline::single_step; return Boundary::fallback; }
     const auto start = now();
     fenv_t env;
     fegetenv(&env);
     auto finish = [&](Boundary result) {
         fesetenv(&env);
-        if (!transfer(uc, *x.ctx, x.thread, dirty, false) ||
-            (changed_fp && uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK) ||
-            uc_reg_write(uc, UC_X86_REG_RIP, &r.pc) != UC_ERR_OK)
+        // A declined first instruction has left Unicorn untouched. Rewriting
+        // even an unchanged RIP would request a translation-loop break.
+        FexExit out{r.pc, flags, changed_fp ? &mxcsr : nullptr};
+        if (r.remaining != entry_budget && !transfer(uc, *x.ctx, x.thread, dirty, &out))
             throw std::runtime_error("fex_export");
         x.native_ns += now() - start;
         return result;
@@ -750,7 +754,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 need.vread |= tail.regs.vread & ~(live.vread | b.regs.vwrite);
             }
         }
-        if ((need.read || need.vread) && !transfer(uc, *x.ctx, x.thread, need, true))
+        if ((need.read || need.vread) && !transfer(uc, *x.ctx, x.thread, need, nullptr))
             throw std::runtime_error("fex_import");
         live.read |= need.read;
         live.vread |= need.vread;

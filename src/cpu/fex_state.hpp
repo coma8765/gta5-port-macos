@@ -15,8 +15,16 @@ struct FexRegs {
     bool flags{}, logical{};
 };
 
+// Non-null on export. No Unicorn code executes inside a FEX dispatch,
+// so the entry EFLAGS still supplies the non-arithmetic bits.
+struct FexExit {
+    uint64_t pc;
+    uint32_t flags;
+    uint32_t* mxcsr;
+};
+
 // A failed export is fatal to the current run. Never replay after a
 // potentially partial write to the authoritative Unicorn context.
 bool transfer(uc_engine*, FEXCore::Context::Context&, FEXCore::Core::InternalThreadState*,
-              FexRegs, bool to_fex);
+              FexRegs, FexExit*);
 }
