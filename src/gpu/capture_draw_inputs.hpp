@@ -104,7 +104,8 @@ SubmissionCapture stage_draw_inputs(const SubmissionCapture& capture, const Draw
 
 inline DrawRequirements plan_geometry_capture(const SubmissionCapture& capture,
                                               std::vector<FillWrite>& writes,
-                                              bool reuse_shader_proof) {
+                                              bool reuse_shader_proof,
+                                              std::optional<FrameCommands>* paused_frame = nullptr) {
     return collect_geometry(capture, [&](const CommandEvent& cmd) {
         if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
         const auto footprint = decode_fill_footprint(cmd);
@@ -116,13 +117,14 @@ inline DrawRequirements plan_geometry_capture(const SubmissionCapture& capture,
                 throw Error{"partial_fill_alias", cmd.offset};
         }
         writes.push_back({dst, cmd.offset});
-    }, FramePolicy::generic, reuse_shader_proof);
+    }, FramePolicy::generic, reuse_shader_proof, paused_frame);
 }
 
 inline std::vector<FillWrite> collect_geometry_fill_writes(const SubmissionCapture& capture,
-                                                         bool reuse_shader_proof = false) {
+                                                         bool reuse_shader_proof = false,
+                                                         std::optional<FrameCommands>* paused_frame = nullptr) {
     std::vector<FillWrite> writes;
-    (void)plan_geometry_capture(capture, writes, reuse_shader_proof);
+    (void)plan_geometry_capture(capture, writes, reuse_shader_proof, paused_frame);
     return writes;
 }
 }
@@ -134,7 +136,8 @@ inline std::vector<FillWrite> collect_geometry_fill_writes(const SubmissionCaptu
 // Never satisfy requests from a later observation or synthesize CX state.
 template<class Provider>
 SubmissionCapture capture_draw_inputs(const SubmissionCapture& capture, Provider&& provider,
-                                      FramePolicy policy = FramePolicy::profiled) {
+                                      FramePolicy policy = FramePolicy::profiled,
+                                    const FrameCommands* paused_frame = nullptr) {
     std::vector<draw_detail::FillWrite> writes;
     const auto plan = draw_detail::collect(capture, [&](const CommandEvent& cmd) {
         if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
@@ -151,7 +154,7 @@ SubmissionCapture capture_draw_inputs(const SubmissionCapture& capture, Provider
                 throw Error{"partial_fill_alias", cmd.offset};
         }
         writes.push_back({dst, cmd.offset});
-    }, policy);
+    }, policy, paused_frame);
 
     return draw_detail::stage_draw_inputs(capture, plan, writes, std::forward<Provider>(provider));
 }

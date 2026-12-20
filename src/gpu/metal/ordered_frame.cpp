@@ -6,11 +6,14 @@ namespace ps5::gpu::metal {
 
 OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
                                        const SampleResolver& sampled_at, size_t diagnostic_prefix)
-    : fills(capture, FillScope::ordered_frame, FramePolicy::generic) {
+    : OrderedFrameReplay(capture, registration, sampled_at, diagnostic_prefix, {}) {}
+
+OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
+                                       const SampleResolver& sampled_at, size_t diagnostic_prefix,
+                                       FrameCommands frame)
+    : fills(capture, FillScope::ordered_frame, FramePolicy::generic, &frame) {
     std::vector<Snapshot> memory;
     for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
-    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
-                                                      capture.commands.address, FramePolicy::generic);
     reset_state = frame.reset_state;
     flip = frame.flip;
     if (registration.handle != flip.handle || registration.slot != flip.buffer ||

@@ -7,12 +7,21 @@ import subprocess
 import unittest
 
 from frame_manifest import sha
-from metal_pack import check_varyings, json_bytes, push_dwords
+from metal_pack import check_varyings, inline_precise_arithmetic, json_bytes, push_dwords
 
 
 class AbiTests(unittest.TestCase):
     fields = {"variable": "pc", "member": "words", "struct_type": "Push", "dwords": 32}
     support = "struct Push { uint words[32]; };"
+
+    def test_inline_precise_helper_keeps_contraction_disabled(self):
+        source = ("template<typename T>\n"
+                  "[[clang::optnone]] T spvFMul(T l, T r)\n{\n    return l * r;\n}\n"
+                  "[[clang::optnone]] float unrelated(float x)\n{\n    return x;\n}\n")
+        self.assertEqual(inline_precise_arithmetic(source),
+                         source.replace("[[clang::optnone]] T spvFMul(T l, T r)\n{\n",
+                                        "static inline __attribute__((always_inline)) T spvFMul(T l, T r)\n"
+                                        "{\n#pragma clang fp contract(off)\n"))
 
     def test_constant_push_read(self):
         source = self.support + "void f(constant Push& pc) { uint x = pc.words[20u]; }"

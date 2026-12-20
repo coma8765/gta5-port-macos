@@ -37,16 +37,12 @@ public:
         if (elapsed) *elapsed = elapsed_microseconds(Clock::now() - started);
     }
 };
-}
-DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture& capture) {
+
+DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture& capture,
+                                                  const gpu::FrameCommands* paused_frame) {
     DynamicFrameMetadata result{.queue_id = capture.queue_id, .sequence = capture.sequence};
     gpu::validate_submission(capture, gpu::runtime_layout(capture.origin));
-    std::vector<gpu::Snapshot> memory;
-    memory.reserve(capture.resources.size());
-    for (const auto& resource : capture.resources)
-        memory.push_back({resource.address, resource.bytes});
-    auto frame = gpu::CommandReducer{}.reduce_frame(
-        {capture.commands.words, memory}, capture.commands.address, gpu::FramePolicy::generic);
+    auto frame = paused_frame ? *paused_frame : gpu::draw_detail::reduce_draw_frame(capture);
     for (const auto& event : frame.events) {
         if (const auto* command = std::get_if<gpu::CommandEvent>(&event)) {
             if (command->kind == gpu::CommandKind::draw) ++result.draws;
@@ -65,16 +61,30 @@ DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture&
 DynamicFrameMetadata route_dynamic_frame_metadata(const gpu::SubmissionCapture& capture,
                                                   bool verified,
                                                   const char* authority_reason,
-                                                  const char* geometry_reason) {
+                                                  const char* geometry_reason,
+                                                  const gpu::FrameCommands* paused_frame) {
     DynamicFrameMetadata result{.queue_id = capture.queue_id, .sequence = capture.sequence};
     result.geometry_reason = geometry_reason;
     if (!verified) {
         result.reason = authority_reason;
         return result;
     }
-    result = decode_dynamic_frame_metadata(capture);
+    result = decode_dynamic_frame_metadata(capture, paused_frame);
     result.geometry_reason = geometry_reason;
     return result;
+}
+
+}
+
+DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture& capture) {
+    return decode_dynamic_frame_metadata(capture, nullptr);
+}
+
+DynamicFrameMetadata route_dynamic_frame_metadata(const gpu::SubmissionCapture& capture,
+                                                  bool verified,
+                                                  const char* authority_reason,
+                                                  const char* geometry_reason) {
+    return route_dynamic_frame_metadata(capture, verified, authority_reason, geometry_reason, nullptr);
 }
 
 void Result::notify_submission(const Limits& limits, std::array<uint64_t, 2> addresses) const noexcept {
@@ -88,12 +98,13 @@ void Result::notify_submission(const Limits& limits, std::array<uint64_t, 2> add
 
 void publish_dynamic_frame_metadata(Result& result, const gpu::SubmissionCapture& capture,
                                     bool verified, const char* authority_reason,
-                                    const char* geometry_reason) {
+                                    const char* geometry_reason,
+                                    const gpu::FrameCommands* paused_frame) {
     result.dynamic_frame.reset();
     result.graphics_error.reset();
     try {
         result.dynamic_frame = route_dynamic_frame_metadata(
-            capture, verified, authority_reason, geometry_reason);
+            capture, verified, authority_reason, geometry_reason, paused_frame);
     } catch (const gpu::Error& error) {
         result.graphics_error = error;
         DynamicFrameMetadata failed{.queue_id = capture.queue_id,
@@ -138,6 +149,11 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         DrawInputRecording* recording, bool after_suspend,
         std::optional<LinearTextureUpload> linear_upload, LiveCpuTiming* timing, bool optimize_capture) {
     DynamicCaptureStatus status{};
+    // Reduction owns immutable register values from the captured DCB and
+    // indirect tables. Later stages validate disjoint additions to that
+    // snapshot. The phase-prefix substitution also excludes all DCB bytes.
+    // Use this proof only during this paused submission.
+    auto* paused_frame = optimize_capture ? &status.paused_frame : nullptr;
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
     const bool full_frame_capture = recording != nullptr;
 #else
@@ -148,7 +164,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     const bool has_provenance = [&] {
         CaptureTimer timer(timing, &LiveCpuTiming::provenance_us);
         return capture_dynamic_submission(engine, direct_memory, shaders, capture,
-                                          dynamic_agc_state, &authority);
+                                          dynamic_agc_state, &authority, optimize_capture);
     }();
     if (!has_provenance) {
         if (recording) recording->reason = "unverified_dynamic_provenance";
@@ -161,7 +177,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         auto geometry = [&] {
             CaptureTimer timer(timing, &LiveCpuTiming::geometry_us);
             return capture_agc_geometry_inputs(engine, direct_memory, capture,
-                                               authority.top, authority, optimize_capture);
+                                               authority.top, authority, optimize_capture, paused_frame);
         }();
         capture = std::move(geometry.capture);
         // Scalar enrichment is independent of primitive arithmetic. Preserve
@@ -172,7 +188,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             return capture_agc_first_draw_inputs(
                 engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture,
                 after_suspend ? gpu::WindowOffset::verified_reset_zero : gpu::WindowOffset::unknown,
-                optimize_capture);
+                optimize_capture, paused_frame);
         }();
         if (!first.failure) capture = std::move(first.capture);
         else status.first_draw_scalar_reason = first.failure->reason;
@@ -203,8 +219,10 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     if (recording) {
         CaptureTimer timer(timing, &LiveCpuTiming::descriptor_us);
         try {
-            auto collected = anyps5::smem::stage_live_smem(
-                engine, direct_memory, capture, dynamic_agc_state, authority);
+            auto collected = paused_frame
+                ? anyps5::smem::stage_live_smem_with_frame(
+                    engine, direct_memory, capture, dynamic_agc_state, authority, &**paused_frame)
+                : anyps5::smem::stage_live_smem(engine, direct_memory, capture, dynamic_agc_state, authority);
             gpu::validate_submission(collected.capture, gpu::runtime_layout(collected.capture.origin));
             status.frame_descriptor_ranges = collected.ranges.ranges.size();
             capture = std::move(collected.capture);
@@ -237,7 +255,8 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     if (recording && (linear_upload || after_suspend)) {
         CaptureTimer timer(timing, &LiveCpuTiming::sampled_backings_us);
         try {
-            const auto frame = decode_dynamic_frame_metadata(capture);
+            const auto frame = decode_dynamic_frame_metadata(
+                capture, paused_frame ? &**paused_frame : nullptr);
             if (!frame.frame) throw gpu::Error{"missing_linear_upload_frame", 0};
             if (after_suspend) {
                 recording->sampled_backings = capture_linear_sampled_backings(
@@ -257,7 +276,8 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         CaptureTimer timer(timing, &LiveCpuTiming::draw_inputs_us);
         try {
             recording->enriched = capture_agc_draw_inputs(
-                engine, direct_memory, capture, authority.top, gpu::FramePolicy::generic, &authority);
+                engine, direct_memory, capture, authority.top, gpu::FramePolicy::generic, &authority,
+                paused_frame);
             recording->reason = nullptr;
         } catch (const gpu::Error& error) {
             recording->reason = error.reason;
@@ -388,7 +408,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 CaptureTimer timer(timing, &LiveCpuTiming::metadata_us);
                 publish_dynamic_frame_metadata(
                     result, *result.submission, dynamic_status.verified,
-                    dynamic_status.authority_reason, dynamic_status.geometry_reason);
+                    dynamic_status.authority_reason, dynamic_status.geometry_reason,
+                    dynamic_status.paused_frame ? &*dynamic_status.paused_frame : nullptr);
                 if (result.dynamic_frame) {
                     result.dynamic_frame->first_draw_scalar_reason = dynamic_status.first_draw_scalar_reason;
                     result.dynamic_frame->fragment_phase_prefix_reason = dynamic_status.fragment_phase_prefix_reason;

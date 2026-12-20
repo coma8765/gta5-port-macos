@@ -228,7 +228,19 @@ def check_varyings(vertex, fragment, guest_parameters, lowering=None):
         require(lowering["location"] in inputs.keys() - guest_locations, "missing_generated_barycentric_input")
 
 
-def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None):
+def inline_precise_arithmetic(msl):
+    # SPIRV-Cross 95fe5ad uses this lowering before MSL 3.2. Preserve
+    # NoContraction on the arithmetic even when the helper is inlined.
+    helper = re.compile(
+        r"^\[\[clang::optnone\]\]( [^\n]*\bspvF"
+        r"(?:Add|Sub|Mul|MulVectorMatrix|MulMatrixVector|MulMatrixMatrix)"
+        r"\([^\n]+\)\n\{\n)", re.MULTILINE)
+    return helper.sub(
+        r"static inline __attribute__((always_inline))\1#pragma clang fp contract(off)\n", msl)
+
+
+def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
+         inline_precise=False):
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
     frame_data = json.loads(frame_bytes)
@@ -246,6 +258,8 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         toolchain["spirv_assembler_sha256"] = sha(assembler.read_bytes())
         toolchain["spirv_disassembler_sha256"] = sha(disassembler.read_bytes())
         toolchain["barycentric_lowering"] = "perspective_triangle_list_basis"
+    if inline_precise:
+        toolchain["precise_arithmetic"] = "inline_no_contraction_v1"
     toolchain_sha = sha(json_bytes(toolchain))
     with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
         snapshot = Path(scratch)
@@ -274,7 +288,11 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                     state.update(translated_spirv_path=replacement[0], translated_spirv_sha256=effective)
                     source = output / replacement[0]
                 run(helper, source, stage, msl, abi)
-                remap = stage_abi(json.loads(abi.read_bytes()), msl.read_text())
+                source_text = msl.read_text()
+                if inline_precise:
+                    source_text = inline_precise_arithmetic(source_text)
+                    msl.write_text(source_text)
+                remap = stage_abi(json.loads(abi.read_bytes()), source_text)
                 save_json(abi, remap)
                 result_log = run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={cache}",
                                  "-c", msl, "-o", air)
@@ -411,6 +429,8 @@ def main():
     parser.add_argument("--metallib", type=Path)
     parser.add_argument("--spirv-as", type=Path, help="Enable verified triangle-list barycentric lowering")
     parser.add_argument("--spirv-dis", type=Path, help="Required alongside --spirv-as")
+    parser.add_argument("--inline-precise-metal-ops", action="store_true",
+                        help="Inline SPIRV-Cross arithmetic helpers while preserving NoContraction")
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -420,7 +440,8 @@ def main():
         return pack(args.capture, args.frame, args.output.resolve(), args.helper.resolve(),
                     args.validator.resolve(), metal.resolve(), metallib,
                     args.spirv_as.resolve() if args.spirv_as else None,
-                    args.spirv_dis.resolve() if args.spirv_dis else None)
+                    args.spirv_dis.resolve() if args.spirv_dis else None,
+                    inline_precise=args.inline_precise_metal_ops)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"metal_pack_error={error}", file=sys.stderr)
         return 1

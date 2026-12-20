@@ -191,7 +191,8 @@ struct Result {
 
 void publish_dynamic_frame_metadata(Result&, const gpu::SubmissionCapture&, bool verified,
                                     const char* authority_reason,
-                                    const char* geometry_reason);
+                                    const char* geometry_reason,
+                                    const gpu::FrameCommands* paused_frame = nullptr);
 
 struct PreparedStartup;
 // Constructors and entry share one budget. Automatic launch can start a new

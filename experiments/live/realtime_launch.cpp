@@ -34,9 +34,10 @@ public:
         backings.reserve(input.sampled_backings.size());
         for (const auto& backing : input.sampled_backings)
             backings.push_back({backing.descriptor, backing.resource.bytes});
+        gpu::RealtimeShaderCache::Frame shader_frame(shaders, input.capture);
         auto frame = replay.run(input.capture,
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings},
-            [&](const gpu::CommandEvent& draw, size_t) { return shaders.bind(input.capture, draw); });
+            [&](const gpu::CommandEvent& draw, size_t) { return shader_frame.bind(draw); });
         RealtimeCompletion result;
         result.queue = frame.queue;
         result.sequence = frame.sequence;

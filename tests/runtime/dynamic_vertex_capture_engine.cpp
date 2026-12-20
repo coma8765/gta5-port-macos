@@ -905,6 +905,77 @@ void test_enabled_collector_captures_paused_descriptor() {
 }
 #endif
 
+void append_draw(Fixture& f, std::span<const gpu::Word> writes = {}) {
+    const auto cursor = f.capture.commands.address + f.capture.commands.words.size() * sizeof(gpu::Word);
+    if (!writes.empty()) {
+        put_bytes(f.engine, cursor, {reinterpret_cast<const uint8_t*>(writes.data()), writes.size_bytes()});
+        put(f.engine, dcb + 16, cursor + writes.size_bytes());
+        f.capture.commands.words.insert(f.capture.commands.words.end(), writes.begin(), writes.end());
+    }
+    const auto draw = f.state.draw(f.engine, {.rdi = dcb, .rsi = 6, .rdx = 0x40000000});
+    f.state.commit_draw(f.engine, dcb, draw, 6);
+    f.capture.commands.words.insert(f.capture.commands.words.end(), {0xc0012d00, 6, 2});
+}
+
+void test_paused_frame_reuse() {
+    Fixture f(true);
+    for (unsigned i = 0; i < 7; ++i) append_draw(f);
+    auto checked = f.capture;
+    auto reused = f.capture;
+    DrawInputRecording checked_recording, reused_recording;
+    const auto run = [&](auto& capture, auto& recording, bool optimize) {
+        return capture_dynamic_draw_resources(f.engine, f.direct, f.shaders, capture,
+            f.state, &recording, false, {}, nullptr, optimize);
+    };
+    const auto a = run(checked, checked_recording, false);
+    const auto b = run(reused, reused_recording, true);
+    require(a.verified && b.verified && b.paused_frame, "optimized capture failed to establish authority");
+    require(checked == reused && checked_recording.enriched && !checked_recording.reason &&
+            !reused_recording.reason && checked_recording.enriched == reused_recording.enriched,
+            "optimized capture changed submission or enrichment");
+    Result result;
+    publish_dynamic_frame_metadata(result, reused, true, nullptr, nullptr, &*b.paused_frame);
+    require(result.dynamic_frame && result.dynamic_frame->draws == 8,
+            "optimized metadata missed repeated draw events");
+
+    // A reused shader profile still validates the current draw input control.
+    append_draw(f, std::array<gpu::Word, 5>{0xc0039f00, gpu::Word(cx_table + 0x200),
+                gpu::Word((cx_table + 0x200) >> 32), 0x80000000, 1});
+    const auto draw_word = f.capture.commands.words.size() - 3;
+    const auto tail_packet = f.base + (draw_word - 5) * sizeof(gpu::Word);
+    // Register the added list as part of the paused dynamic state.
+    f.state.adopt(indirect::cx, tail_packet, dcb, cx_table + 0x200, 1, 1);
+    f.state.commit_draw(f.engine, dcb, f.base + draw_word * sizeof(gpu::Word), 6);
+    put(f.engine, cx_table + 0x200, std::array<gpu::Word, 2>{0x191, 0});
+    checked = reused = f.capture;
+    checked_recording = reused_recording = {};
+    const auto invalid_a = run(checked, checked_recording, false);
+    const auto invalid_b = run(reused, reused_recording, true);
+    require(invalid_a.verified && invalid_b.verified && checked == reused &&
+            checked_recording.reason && reused_recording.reason &&
+            std::string_view(checked_recording.reason) == "unsupported_input_control" &&
+            std::string_view(reused_recording.reason) == checked_recording.reason,
+            "optimized shader proof accepted different draw input control");
+}
+
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+void test_cached_collector_uses_current_draw_words() {
+    Fixture f(true, true, 0x6010, true);
+    const auto second = f.base + 0x10200;
+    put(f.engine, second, std::array<gpu::Word, 4>{5, 6, 7, 8});
+    append_draw(f, std::array<gpu::Word, 4>{0xc0027600, 0x20, gpu::Word(second), gpu::Word(second >> 32)});
+    auto checked = f.capture;
+    auto reused = f.capture;
+    DrawInputRecording checked_recording, reused_recording;
+    const auto a = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders, checked,
+        f.state, &checked_recording);
+    const auto b = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders, reused,
+        f.state, &reused_recording, false, {}, nullptr, true);
+    require(a.verified && b.verified && a.frame_descriptor_ranges == 2 && b.frame_descriptor_ranges == 2 &&
+            checked == reused, "collector reuse changed per-draw descriptor capture");
+}
+#endif
+
 void test_first_draw_scalar_zero_dimensions_and_transactional_guards() {
     Fixture f(true);
     put(f.engine, f.dimensions, std::array<gpu::Word, 2>{0, 1080});
@@ -1003,7 +1074,9 @@ int main() {
         test_legacy_enrichment_survives_phase_prefix_alias();
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
         test_enabled_collector_captures_paused_descriptor();
+        test_cached_collector_uses_current_draw_words();
 #endif
+        test_paused_frame_reuse();
         test_first_draw_scalar_zero_dimensions_and_transactional_guards();
         test_first_draw_scalar_existing_ownership_guard();
         test_first_draw_scalar_resource_budget_guard();

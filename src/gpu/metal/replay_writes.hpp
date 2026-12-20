@@ -61,6 +61,11 @@ public:
                                   std::optional<size_t> previously_checked = std::nullopt) const {
         // Scratch-sequence writes to the command buffer are already
         // validated by reduction. Standalone writes have no such proof.
+        const auto first = previously_checked ? std::ranges::upper_bound(writes, *previously_checked, {}, &Write::offset)
+                                              : writes.begin();
+        auto it = first;
+        while (it != writes.end() && it->offset < before && !it->standalone) ++it;
+        if (it == writes.end() || it->offset >= before) return;
         require_unchanged(commands, command_bytes, before, previously_checked, true);
         for (const auto& input : snapshots)
             require_unchanged(input.address, input.data.size(), before, previously_checked, true);

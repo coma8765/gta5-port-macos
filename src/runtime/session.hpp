@@ -39,6 +39,7 @@
 
 namespace ps5::runtime {
 struct DynamicCaptureStatus {
+    std::optional<gpu::FrameCommands> paused_frame;
     bool attempted{};
     bool verified{}; // Command/resource provenance for legacy enrichment and frame metadata.
     const char* authority_reason{};
