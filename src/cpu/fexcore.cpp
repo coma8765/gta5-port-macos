@@ -1,7 +1,7 @@
 #include "fexcore.hpp"
 #include "fex_profile.hpp"
 #include "fex_state.hpp"
-#include "fex_operand.hpp"
+#include "fex_address.hpp"
 #include "fex_fp.hpp"
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
@@ -51,7 +51,7 @@ struct Fragment {
     FexRegs regs{};
     uint8_t source[64]{};
     unsigned size{}, emitted{}, count{};
-    struct Access { FexOperand op; unsigned offset{}, scratch{}; };
+    struct Access { FexOperand op; unsigned offset{}, scratch{}; bool forwarded{}; };
     std::array<Access, 4> accesses{};
     unsigned nmem{}, terminal{};
     int32_t displacement{};
@@ -279,10 +279,13 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             b.regs = regs;
             b.zero_high = zero_high;
         } else if (auto m = decode_operand({p, left}); m.length) {
-            // An address produced here must be checked after its producer
-            // executes, never against stale inputs.
-            const unsigned addresses = (1u << m.base) | (1u << m.index);
-            if ((addresses & b.regs.write) || b.nmem == b.accesses.size()) break;
+            if (b.nmem == b.accesses.size()) break;
+            const unsigned dependencies = ((1u << m.base) | (1u << m.index)) & b.regs.write;
+            if (dependencies) {
+                if (!b.nmem) break;
+                const auto& prior = b.accesses[b.nmem - 1];
+                if (!FexAddress::can_forward(prior.op, prior.offset, b.size, dependencies)) break;
+            }
             const unsigned bit = 1u << m.reg;
             const unsigned occupied = m.inputs | (m.vex ? 0 : bit);
             const bool guard = m.vex && !m.store && m.width < 32;
@@ -293,7 +296,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             if (!free) break;
             const unsigned scratch = std::bit_width(free) - 1;
             reserved |= 1u << scratch;
-            b.accesses[b.nmem++] = {m, b.size, scratch};
+            b.accesses[b.nmem++] = {m, b.size, scratch, dependencies != 0};
             b.regs.read |= m.inputs & ~b.regs.write;
             if (m.vex) {
                 if (guard) {
@@ -760,7 +763,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         uint64_t values[4], saved[4];
         for (unsigned i = 0; i < b.nmem; ++i) {
             auto& a = b.accesses[i];
-            auto address = a.op.address(s.gregs, r.pc + a.offset);
+            const auto address = a.forwarded
+                ? FexAddress::forwarded(a.op, b.accesses[i - 1].op, values[i - 1], s.gregs)
+                : a.op.address(s.gregs, r.pc + a.offset);
             values[i] = address;
             if (!a.op.lea) {
                 auto* host = x.memory.lookup(address, a.op.width, a.op.store ? 2 : 4);

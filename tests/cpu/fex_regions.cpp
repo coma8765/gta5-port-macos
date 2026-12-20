@@ -164,11 +164,33 @@ void linked_branches(Pair& p) {
     p.start(hot);
     check(p.step(10, Reason::service).state.rax == 10, "stale native successor");
 }
+void dependent_lea(Pair& p) {
+    constexpr auto entry = code + 512;
+    constexpr uint8_t program[]{
+        0x8d,0x47,0x08,                // lea eax,[rdi+8] (truncate to 32 bits)
+        0x4c,0x8d,0x04,0x80,           // lea r8,[rax+rax*4]
+        0x4a,0x89,0x14,0x41,           // mov [rcx+r8*2],rdx
+        0x4c,0x8b,0x49,0x50,0xcc,      // mov r9,[rcx+80] ; int3
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, program);
+    for (unsigned split = 0; split < 5; ++split) {
+        p.start({.rip = entry, .rdi = 1ULL << 32, .rdx = 71 + split, .rcx = data});
+        if (split) p.step(split, Reason::budget);
+        auto out = p.step(5 - split, Reason::service);
+        check(out.state.rax == 8 && out.state.r8 == 40 && out.state.r9 == 71 + split,
+              "dependent LEA truncation or scaled address");
+    }
+    p.start({.rip = entry, .rdi = 1ULL << 32, .rdx = 87, .rcx = data + extent - 80});
+    auto bad = p.step(5, Reason::fault);
+    check(bad.fault_address == data + extent && bad.state.r8 == 40 && bad.state.rip == entry + 7,
+          "dependent LEA fault prefix");
+}
 
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
     linked_branches(p);
+    dependent_lea(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {
         for (auto* e : {p.control.get(), p.trial.get()})
