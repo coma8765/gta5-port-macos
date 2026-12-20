@@ -1,0 +1,106 @@
+#include "ps5/cpu.hpp"
+
+#include <array>
+#include <bit>
+#include <chrono>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+using namespace ps5::cpu;
+using namespace std::chrono_literals;
+
+namespace {
+constexpr uint64_t code = 0x100000, page = 4096, data = code + page;
+using Vector = std::array<uint64_t, 4>;
+using State = std::array<Vector, 4>; // YMM0..2 and saved MXCSR
+using Bytes = std::array<uint8_t, sizeof(State)>;
+
+void check(bool ok, const char* what) {
+    if (!ok) throw std::runtime_error(what);
+}
+
+void differential(bool aot) {
+    auto ref = unicorn();
+    auto fex = fexcore(aot);
+    for (auto* cpu : {ref.get(), fex.get()}) {
+        cpu->map(code, page, 5);
+        cpu->map(data, page, 6);
+    }
+
+    uint64_t pc = code;
+    auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
+                     uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,
+                     bool fp64 = false, bool div_alias = false) {
+        std::vector<uint8_t> program{
+            0xc5,0xfe,0x6f,0x07,        // vmovdqu ymm0,[rdi]
+            0xc5,0xfe,0x6f,0x4f,0x20,   // vmovdqu ymm1,[rdi+32]
+            0xc5,0xfe,0x6f,0x57,0x40,   // vmovdqu ymm2,[rdi+64]
+            0x0f,0xae,0x57,0x60,        // ldmxcsr [rdi+96]
+        };
+        const uint64_t entry = pc + program.size();
+        program.insert(program.end(), op);
+        program.insert(program.end(), {
+            0xc5,0xfe,0x7f,0x07,        // store all three YMMs including high lanes
+            0xc5,0xfe,0x7f,0x4f,0x20,
+            0xc5,0xfe,0x7f,0x57,0x40,
+            0x0f,0xae,0x5f,0x60,0xcc,   // stmxcsr [rdi+96], int3
+        });
+        State initial{{{dst, 11, 12, 13}, {lhs, 21, 22, 23}, {rhs, 31, 32, 33}, {0x1f84}}};
+        if (!fp64)
+            for (uint64_t i = 0; i < 3; ++i) initial[i][0] |= (100 + i) << 32;
+        State expected = initial;
+        if (!fp64) value |= initial[merge][0] & 0xffffffff00000000ULL;
+        expected[0] = {value, initial[merge][1], 0, 0};
+        expected[3][0] |= sticky;
+        State reference{};
+        for (auto* cpu : {ref.get(), fex.get()}) {
+            cpu->write(pc, program);
+            cpu->write(data, std::bit_cast<Bytes>(initial));
+            auto id = cpu->create({.rip = pc, .rdi = data});
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            auto before = cpu->run(id, 4, deadline);
+            check(before.reason == Reason::budget && before.state.rip == entry, "before scalar");
+            auto after = cpu->run(id, 1, deadline);
+            check(after.reason == Reason::budget && after.state.rip == entry + op.size(), "after scalar");
+            auto end = cpu->run(id, 5, deadline);
+            check(end.reason == Reason::service && end.state.rip == pc + program.size(), "scalar return");
+            Bytes saved;
+            cpu->read(data, saved);
+            auto result = std::bit_cast<State>(saved);
+            // The legacy destructive SSE divide may retain both high words
+            // in the reference. Require an exact compatibility match.
+            if (cpu == ref.get()) reference = result;
+            else check(reference == result, name);
+            if (cpu == ref.get() && div_alias && result[0][2] == 12 && result[0][3] == 13) {
+                expected[0][2] = 12;
+                expected[0][3] = 13;
+            }
+            check(result == expected, name);
+        }
+        pc += program.size();
+    };
+    trial("VADDSS alias rhs", {0xc5,0xf2,0x58,0xc0}, 0x3f800000, 0x40400000, 0, 0x40800000, 0, 1);
+    trial("VADDSS sNaN", {0xc5,0xf2,0x58,0xc2}, 0, 0xff812345, 0x7fc54321, 0xffc12345, 1, 1);
+    trial("VADDSS denormal", {0xc5,0xf2,0x58,0xc2}, 0, 1, 2, 3, 2, 1);
+    trial("VMULSS alias lhs", {0xc5,0xfa,0x59,0xc2}, 0, 0, 0xc0000000, 0x80000000, 0);
+    trial("VMULSS overflow", {0xc5,0xf2,0x59,0xc2}, 0, 0x7f7fffff, 0x40000000, 0x7f800000, 0x28, 1);
+    trial("VMULSS underflow", {0xc5,0xf2,0x59,0xc2}, 0, 0x00800001, 0x3f000000, 0x00400000, 0x30, 1);
+    trial("VDIVSS alias lhs", {0xc5,0xfa,0x5e,0xc2}, 0x40c00000, 0, 0x40400000, 0x40000000, 0, 0, false, true);
+    trial("VDIVSS alias rhs", {0xc5,0xf2,0x5e,0xc0}, 0x40400000, 0x3f800000, 0, 0x3eaaaaab, 0x20, 1);
+    trial("FMA213SS fused", {0xc4,0xe2,0x71,0xa9,0xc2}, 0x3f800001, 0x3f7ffffe, 0xbf800000, 0xa8800000, 0);
+    trial("FMA213SS alias rhs", {0xc4,0xe2,0x71,0xa9,0xc0}, 0x40000000, 0x40400000, 0, 0x41000000, 0);
+    trial("FMA213SD all alias", {0xc4,0xe2,0xf9,0xa9,0xc0},
+          0x4000000000000000, 0, 0, 0x4018000000000000, 0, 0, true);
+    trial("FMA213SD invalid", {0xc4,0xe2,0xf1,0xa9,0xc2},
+          0, 0x7ff0000000000000, 0, 0xfff8000000000000, 1, 0, true);
+}
+}
+
+int main() try {
+    differential(false);
+    differential(true);
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

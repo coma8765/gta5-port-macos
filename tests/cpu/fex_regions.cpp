@@ -1,0 +1,210 @@
+#include "ps5/cpu.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <stdexcept>
+#include <string_view>
+#include <tuple>
+
+using namespace ps5::cpu;
+using namespace std::chrono_literals;
+
+namespace {
+constexpr uint64_t code = 0x100000, data = 0x100008000, extent = 16384;
+constexpr auto loop = code, handoff = code + 64, load = code + 128, store = code + 144;
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+auto registers(const Registers& r) {
+    return std::tie(r.rip, r.rsp, r.fs, r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp);
+}
+
+struct Pair {
+    std::unique_ptr<Engine> control = unicorn(), trial;
+    unsigned a{}, b{};
+
+    explicit Pair(bool aot) : trial(fexcore(aot)) {
+        constexpr uint8_t counter[]{
+            0x48,0x8b,0x07,       // mov rax,[rdi]
+            0x48,0x01,0xd0,       // add rax,rdx
+            0x48,0x89,0x07,       // mov [rdi],rax
+            0x48,0x29,0xd1,       // sub rcx,rdx
+            0x48,0x39,0xf1,       // cmp rcx,rsi
+            0x75,0xef,            // jne loop
+            0xeb,0x01,0xcc,       // jmp past first int3
+            0x49,0x89,0xc0,0xcc,  // mov r8,rax ; int3
+            0x4c,0x01,0xc0,0xcc,  // add rax,r8 ; int3
+        };
+        constexpr uint8_t mixed[]{
+            0x4c,0x8d,0x4c,0xcf,0xf8, // lea r9,[rdi+rcx*8-8]
+            0x49,0x89,0x01,           // mov [r9],rax
+            0x48,0x0f,0xc8,           // bswap rax (unsupported)
+            0x49,0x8b,0x11,           // mov rdx,[r9]
+            0x48,0x01,0xd0,0xcc,      // add rax,rdx ; int3
+        };
+        for (auto* e : {control.get(), trial.get()}) {
+            e->map(code, 4096, 5);
+            e->map(data, extent, 6);
+            e->protect_data(data, extent, 6);
+            e->write(loop, counter);
+            e->write(handoff, mixed);
+            e->write(load, std::array<uint8_t, 4>{0x48,0x8b,0x07,0xcc});
+            e->write(store, std::array<uint8_t, 4>{0x48,0x89,0x07,0xcc});
+        }
+    }
+
+    void start(Registers state) {
+        a = control->create(state);
+        b = trial->create(state);
+    }
+
+    Exit step(uint64_t budget, Reason why, uint64_t stop = 0) {
+        const auto limit = std::chrono::steady_clock::now() + 5s;
+        auto x = control->run(a, budget, limit, stop);
+        auto y = trial->run(b, budget, limit, stop);
+        if (x.reason != why || y.reason != why || x.detail != y.detail ||
+            x.fault_address != y.fault_address || x.trap_pc != y.trap_pc ||
+            registers(x.state) != registers(y.state)) {
+            std::fprintf(stderr, "budget=%llu rip=%llx/%llx details=%s/%s\\n",
+                         budget, x.state.rip, y.state.rip, x.detail.c_str(), y.detail.c_str());
+            throw std::runtime_error("region exit mismatch");
+        }
+        std::array<uint8_t, extent> left{}, right{};
+        control->read(data, left);
+        trial->read(data, right);
+        check(left == right, "guest write mismatch");
+        return y;
+    }
+};
+
+void stack_and_services(Pair& p) {
+    constexpr auto entry = code + 384, callee = entry + 13, top = data + extent;
+    constexpr uint8_t program[]{
+        0x41,0x50,             // push r8
+        0xe8,6,0,0,0,          // call callee
+        0x41,0x59,             // pop r9
+        0x4c,0x01,0xc8,0xcc,   // add rax,r9 ; int3
+        0x52,0x58,0xc3,        // callee: push rdx ; pop rax ; ret
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, program);
+    constexpr Registers start{.rip = entry, .rsp = top, .rdx = 23, .r8 = 0x100000002};
+    for (unsigned split = 0; split < 8; ++split) {
+        p.start(start);
+        if (split) p.step(split, Reason::budget);
+        auto out = p.step(8 - split, Reason::service);
+        check(out.state.rsp == top && out.state.rax == start.r8 + start.rdx &&
+              out.state.r9 == start.r8 && out.trap_pc == entry + 12, "call stack or return value");
+    }
+
+    // A previously linked call must stop before the first callee instruction.
+    p.start(start);
+    p.control->set_service_stop(p.a, callee);
+    p.trial->set_service_stop(p.b, callee);
+    auto service = p.step(2, Reason::stopped);
+    check(service.state.rip == callee && service.state.rsp == top - 16, "service stop");
+    p.control->service_ret(p.a, callee, top - 16, callee + 2, 31);
+    p.trial->service_ret(p.b, callee, top - 16, callee + 2, 31);
+    p.step(1, Reason::stopped, entry + 7);
+    check(p.step(3, Reason::service).state.rax == start.r8 + 31, "service return");
+
+    constexpr auto jump = entry + 32;
+    for (auto* e : {p.control.get(), p.trial.get()})
+        e->write(jump, std::array<uint8_t, 8>{0xe9,1,0,0,0,0xcc,0xcc,0xcc});
+    p.start({.rip = jump});
+    check(p.step(2, Reason::service).trap_pc == jump + 6, "rel32 jump");
+    for (auto* e : {p.control.get(), p.trial.get()})
+        e->write(jump + 1, std::array<uint8_t, 1>{2});
+    p.start({.rip = jump});
+    p.step(1, Reason::stopped, jump + 7);
+    check(p.step(1, Reason::service).trap_pc == jump + 7, "stale direct link");
+
+    // Reuse the warmed code with inaccessible stack slots. No speculative
+    // stack adjustment or branch may survive a fault.
+    for (auto pc : {entry, entry + 2, entry + 7, callee + 2}) {
+        const bool pushes = pc < entry + 7;
+        const auto sp = pushes ? data : top;
+        p.start({.rip = pc, .rsp = sp});
+        auto fault = p.step(8, Reason::fault);
+        check(fault.fault_address == (pushes ? sp - 8 : sp) && fault.state.rip == pc &&
+              fault.state.rsp == sp, "stack fault");
+    }
+}
+
+void regions(bool aot) {
+    Pair p(aot);
+    stack_and_services(p);
+    // Exercise hot backedges, then split on every instruction of the same loop.
+    for (unsigned split = 0; split <= 20; ++split) {
+        for (auto* e : {p.control.get(), p.trial.get()})
+            e->write(data, std::array<uint8_t, 8>{7});
+        p.start({.rip = loop, .rdi = data, .rdx = 1, .rcx = 3});
+        if (split) p.step(split, Reason::budget);
+        auto service = p.step(21 - split, Reason::service);
+        check(service.trap_pc == loop + 23 && service.state.rip == loop + 24 &&
+              service.state.r8 == 10, "incorrect native branch or service");
+        p.control->set_rax(p.a, 11);
+        p.trial->set_rax(p.b, 11);
+        check(p.step(2, Reason::service).state.rax == 21, "service result lost");
+    }
+    p.start({.rip = loop, .rdi = data, .rdx = 1, .rcx = 300});
+    p.step(1803, Reason::stopped, loop + 15);
+    p.step(1798, Reason::service);
+
+    p.start({.rip = handoff, .rax = 0x0102030405060708, .rdi = data, .rcx = 2});
+    auto mixed = p.step(6, Reason::service);
+    check(mixed.state.r9 == data + 8 && mixed.state.rax == 0x0909090909090909, "fallback handoff");
+
+    constexpr auto arithmetic = code + 256;
+    for (auto* e : {p.control.get(), p.trial.get()}) {
+        constexpr uint8_t ops[]{
+            0x48,0x0f,0xbe,0x07,       // movsx rax, byte [rdi]
+            0x44,0x0f,0xb7,0x4f,0x02,  // movzx r9d, word [rdi+2]
+            0x48,0x63,0x57,0x04,       // movsxd rdx, dword [rdi+4]
+            0x48,0x03,0x07,            // add rax, [rdi]
+            0x48,0x3b,0x07,0x74,0x03,  // cmp rax,[rdi] ; je
+            0x49,0x89,0xc0,0xcc,       // mov r8,rax ; int3
+        };
+        e->write(arithmetic, ops);
+        e->write(data, std::array<uint8_t, 8>{0x80,1,2,3,4,5,6,0x80});
+        e->write(code + 4094, std::array<uint8_t, 2>{0xeb,0x00});
+    }
+    p.start({.rip = arithmetic, .rdi = data});
+    auto sum = p.step(8, Reason::service);
+    check(sum.state.r9 == 0x302 && sum.state.rdx == 0xffffffff80060504 &&
+          sum.state.r8 == 0x8006050403020100, "extended load or memory arithmetic");
+    p.start({.rip = code + 4094});
+    p.step(1, Reason::fault);
+    p.start({.rip = code + 4094});
+    p.step(2, Reason::fault, code + 4096);
+
+    for (auto* e : {p.control.get(), p.trial.get()}) e->protect_data(data, extent, 4);
+    p.start({.rip = store, .rax = 42, .rdi = data});
+    auto denied = p.step(2, Reason::fault);
+    check(denied.detail == "write_protected" && denied.fault_address == data, "store protection");
+    for (auto* e : {p.control.get(), p.trial.get()}) e->protect_data(data, extent, 6);
+    p.step(2, Reason::service);
+    p.start({.rip = load, .rdi = data + extent});
+    check(p.step(2, Reason::fault).fault_address == data + extent, "unmapped address lost");
+    p.start({.rip = load, .rdi = data + 4093});
+    p.step(2, Reason::service);
+
+    for (auto* e : {p.control.get(), p.trial.get()}) {
+        std::array<GpuWriteRange, 1> fence{{{data, 8}}};
+        check(e->defer_gpu_writes(fence, [e] { e->write(data, std::array<uint8_t, 8>{99}); }),
+              "GPU fence rejected");
+    }
+    p.start({.rip = load, .rdi = data});
+    check(p.step(2, Reason::service).state.rax == 99, "guest read preceded GPU retirement");
+}
+}
+
+int main() try {
+    regions(false);
+    regions(true);
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

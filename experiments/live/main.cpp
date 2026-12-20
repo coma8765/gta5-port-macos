@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "ps5/cpu.hpp"
 #include "scoped_live.hpp"
 #include "gpu_launch.hpp"
 #include "progression.hpp"
@@ -396,6 +397,8 @@ int main(int argc, char** argv) {
     ps5::runtime::live_profile::RealtimeOptions realtime_config;
     try {
         launch = ps5::runtime::live_profile::select_launch(argc, argv, LIVE_BUILD);
+        if (launch.fexcore && !ps5::cpu::fexcore_available())
+            throw std::invalid_argument("fexcore_unavailable");
         if (launch.realtime) realtime_config = realtime_options(argc, argv, launch);
     } catch (const std::invalid_argument& error) {
         std::cerr << "reason=" << error.what() << '\n';
@@ -437,10 +440,10 @@ int main(int argc, char** argv) {
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
-        std::cerr << "usage: ps5_live IMAGE --execute-scoped [--capture-submission NEW_FILE]\n       ps5_live IMAGE MODE [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
-        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--headless-audio] [--pad-stdin]\n";
+        std::cerr << "usage: ps5_live IMAGE --execute-scoped [--capture-submission NEW_FILE]\n       ps5_live IMAGE MODE [--experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "  --execute-launch [--experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";
-        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] --legacy-gpu-support [original launch options]\n";
+        std::cerr << "  --execute-launch [--experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] --legacy-gpu-support [original launch options]\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -449,6 +452,8 @@ int main(int argc, char** argv) {
     if (capture && !execute) return 2;
     if (dynamic_agc && (mode != LiveMode::launch || !execute)) return 2;
     ps5::runtime::Limits limits;
+    limits.experimental_fexcore = launch.fexcore;
+    limits.experimental_fexcore_aot = launch.fexcore_aot;
     limits.experimental_rosetta = launch.rosetta;
     limits.experimental_arm64_batches = launch.arm64_batches;
     limits.experimental_native_blocks = launch.native_blocks;

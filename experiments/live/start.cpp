@@ -16,6 +16,7 @@
 #include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
 #include "ps5/content.hpp"
+#include "ps5/cpu.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
@@ -243,7 +244,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     require(plan.modules.size() == 1 && plan.initialization == std::vector{result.module},
             "unexpected_initializer");
     prep.check();
-    auto engine = cpu::unicorn();
+    auto engine = prep.limits.experimental_fexcore
+        ? cpu::fexcore(prep.limits.experimental_fexcore_aot) : cpu::unicorn();
     if (prep.limits.experimental_rosetta) cpu::enable_rosetta(*engine);
     if (prep.limits.experimental_arm64_batches) cpu::enable_arm64_batches(*engine);
     if (prep.limits.experimental_native_blocks) cpu::enable_native_blocks(*engine);

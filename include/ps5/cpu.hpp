@@ -81,9 +81,12 @@ struct Engine {
             uint64_t, const Exit&) { return std::nullopt; }
     // True once an instruction passed the dispatch guards, even if it faulted.
     virtual bool began_execution() const = 0;
+    virtual void profile_frame(uint64_t) {}
     virtual void cancel() = 0;
 };
 std::unique_ptr<Engine> unicorn();
+std::unique_ptr<Engine> fexcore(bool aot = false);
+bool fexcore_available();
 void enable_rosetta(Engine&);
 void enable_arm64_batches(Engine&);
 struct NativeBlockStats { uint64_t iterations{}, bytes{}, plain_hits{}; };

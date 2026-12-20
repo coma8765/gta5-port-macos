@@ -1,0 +1,340 @@
+"""Run a local lag-zero gameplay benchmark. Use a new private directory per run.
+
+Pass the same --marker, --skip, --frames and --dispatches as tools/cpu_bench.py.
+--frames counts steady frames. --load is the first frame of the marker.
+Use --backend unicorn first, then --backend fexcore --reference BASE_RUN.
+The existing RT_FRAME unicorn_us field measures the entire CPU engine interval.
+"""
+
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import resource
+import statistics
+import subprocess
+import time
+
+import cpu_bench
+import ssh_bench as bench
+from ssh_bench import require
+
+FRAME_KEYS = ("sequence", "ticket", "slot", "display_ticket", "render_wait_ticket",
+              "dispatches", "fast_service_returns", "nonblack_pixels")
+
+
+def stable_guest(value):
+    if isinstance(value, dict):
+        return {k: stable_guest(v) for k, v in value.items()
+                if k not in {"elapsed_us", "gpu_backend_us", "frame_counter_delta", "us", "since_last_us"}}
+    if isinstance(value, list):
+        return [stable_guest(v) for v in value]
+    return value
+
+
+def frames(log):
+    with log.open() as stream:
+        return [json.loads(line[9:]) for line in stream if line.startswith("RT_FRAME ")]
+
+
+def fallback_rows(lines):
+    """Sparse cumulative [calls, charged guest instructions, resume ns] by policy.reason."""
+    rows = {}
+    for line in lines:
+        if not line.startswith("FEX_FALLBACK "):
+            continue
+        _, label, data = line.split(maxsplit=2)
+        seq = label if label == "total" else int(label)
+        require(seq not in rows, f"duplicate fallback sample {seq}")
+        row = json.loads(data)
+        require(isinstance(row, dict), "invalid fallback sample")
+        for key, values in row.items():
+            policy, _, reason = key.partition(".")
+            require(policy in ("normal", "repeat_pc", "exit_limit") and reason and
+                    isinstance(values, list) and len(values) == 3 and
+                    all(type(v) is int and v >= 0 for v in values),
+                    f"invalid fallback bucket {key} at {seq}")
+        rows[seq] = row
+    previous = {}
+    for seq in sorted(rows.keys() - {"total"}) + (["total"] if "total" in rows else []):
+        row = rows[seq]
+        for key, old in previous.items():
+            require(all(a <= b for a, b in zip(old, row.get(key, (0, 0, 0)))),
+                    f"decreasing fallback bucket {key} at {seq}")
+        previous = row
+    return rows
+
+
+def fallback_totals(record):
+    return record["fallback_calls"], record["fallback_instructions"], record["fallback_ns"]
+
+
+def validate_fallback(row, record, seq):
+    actual = tuple(sum(v[i] for v in row.values()) for i in range(3))
+    require(actual == fallback_totals(record), f"fallback totals disagree at {seq}")
+
+
+def fallback_report(start, end, record, frames=None):
+    # Subtract before normalizing so even large nanosecond counters reconcile exactly.
+    report = {}
+    for key, values in end.items():
+        calls, insns, ns = (b - a for a, b in zip(start.get(key, (0, 0, 0)), values))
+        if calls or insns or ns:
+            report[key] = dict(calls=calls / frames if frames else calls,
+                               instructions=insns / frames if frames else insns,
+                               ns=ns / frames if frames else ns,
+                               instruction_fraction=insns / record["fallback_instructions"] if insns else 0,
+                               time_fraction=ns / record["fallback_ns"] if ns else 0)
+    return report
+
+
+def check_backend(lines, backend):
+    selected = [line for line in lines if line.startswith("CPU_BACKEND ")]
+    records = [json.loads(line[10:]) for line in lines if line.startswith("FEX_STATS ")]
+    reasons = fallback_rows(lines)
+    if backend == "unicorn":
+        require(not reasons and not records and all(x == "CPU_BACKEND unicorn" for x in selected),
+                "unexpected backend in control")
+        return
+    require(selected == ["CPU_BACKEND " + backend] and len(records) == 1,
+            "missing or ambiguous FEXCore selection")
+    record = records[0]
+    for key in ("native_instructions", "fallback_instructions", "fallback_calls", "fallback_ns", "dispatches"):
+        require(type(record.get(key)) is int and record[key] >= 0, "invalid FEX counter " + key)
+    require(record["native_instructions"] and record["dispatches"], "no native FEX execution")
+    if reasons:
+        require("total" in reasons, "missing launch fallback totals")
+        validate_fallback(reasons["total"], record, "launch")
+        record["fallback_reasons"] = fallback_report({}, reasons["total"], record)
+    return record
+
+
+def steady(lines, first, last):
+    keys = ("charged", "native", "calls", "primary_dispatch_ns", "mixed_or_fallback_runs",
+            "outside_primary_ns", "runs", "budget", "callbacks", "fragments", "hits",
+            "first_use_ns", "rejected", "boundary", "thread_ns", "precompiled",
+            "fex_ns", "fallback_ns", "fallback_calls", "engine_ns", "fp_helpers",
+            "services", "direct_jumps", "loads", "stores", "branches", "link_hits", "memory_declines")
+    rows = {}
+    for line in lines:
+        if line.startswith("FEX_FRAME "):
+            seq, *values = map(int, line.split()[1:])
+            require(seq not in rows, f"duplicate CPU frame {seq}")
+            row = dict(zip(keys, values, strict=True))
+            row["fallback_instructions"] = (row["charged"] - row["native"] - row["fp_helpers"]
+                                            - row["services"] - row["direct_jumps"])
+            rows[seq] = row
+    require(all(i in rows for i in range(first, last + 1)), "missing CPU frame counters")
+    require(last > first, "empty CPU sample")
+    delta = {k: rows[last][k] - rows[first][k] for k in rows[first]}
+    require(delta["native"] > 0 and delta["charged"] >= delta["native"],
+            "no native gameplay or invalid accounting")
+    result = {k: v / (last - first) for k, v in delta.items()}
+    result["fex_time_fraction"] = delta["fex_ns"] / delta["engine_ns"]
+    result["fallback_time_fraction"] = delta["fallback_ns"] / delta["engine_ns"]
+    reasons = fallback_rows(lines)
+    if reasons:
+        require(reasons.keys() - {"total"} == rows.keys(), "fallback frame set differs")
+        for seq, row in rows.items():
+            validate_fallback(reasons[seq], row, seq)
+        result["fallback_reasons"] = fallback_report(reasons[first], reasons[last], delta, last - first)
+    require(result["fallback_instructions"] >= 0 and
+            delta["fex_ns"] + delta["fallback_ns"] <= delta["engine_ns"],
+            "overlapping or inconsistent FEX counters")
+    result["native_fraction"] = delta["native"] / delta["charged"]
+    result["precompiled_fraction"] = delta["precompiled"] / delta["charged"]
+    result["reuse_fraction"] = delta["hits"] / delta["calls"]
+    return result
+
+
+def write_fallback_csv(path, steady):
+    buckets = steady["fallback_reasons"]
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("policy", "reason", "calls_per_frame", "instructions_per_frame",
+                         "ms_per_frame", "fallback_instruction_pct", "fallback_time_pct",
+                         "guest_instruction_pct", "engine_time_pct"))
+        for key, row in sorted(buckets.items(), key=lambda item: -item[1]["ns"]):
+            writer.writerow((*key.split(".", 1), row["calls"], row["instructions"],
+                             row["ns"] / 1e6, 100 * row["instruction_fraction"],
+                             100 * row["time_fraction"], 100 * row["instructions"] / steady["charged"],
+                             100 * row["ns"] / steady["engine_ns"]))
+
+
+def score(args, peers, rss):
+    run = args.output
+    log = run / "stderr.log"
+    lines = log.read_text().splitlines()
+    records = frames(log)
+    require(len(records) == args.frames, "incomplete frames")
+    # Reject any peer activity or CPU contention from loading through gameplay.
+    require(peers < records[args.load - 1]["resume_ns"],
+            "contention at load or during gameplay")
+    require(not any(x.startswith("RT_SHADER_REQUEST") for x in lines), "cold shader request")
+    counters = check_backend(lines, args.backend)
+    result = bench.score(run, "native", args, peak_peers=None)
+    if args.backend == "unicorn":
+        require(result["blocks"] and result["batches"], "missing optimized Unicorn counters")
+    window_args = (args.marker, args.skip, args.count, *args.dispatches)
+    sample = cpu_bench.window(log, *window_args)
+    require(sample[0]["frame"] == args.load, "load transition moved")
+    require(all(f["nonblack_pixels"] > 0 for f in records[args.warmup:]), "black gameplay frame")
+    times = sorted(r["unicorn_us"] for r in sample[args.skip:])
+    warm = result["windows"]["warm"]
+    report = dict(backend=args.backend, first=warm["first"], last=warm["last"],
+                  cpu_median_ms=statistics.median(times) / 1000,
+                  cpu_p95_ms=times[math.ceil(.95 * len(times)) - 1] / 1000,
+                  cpu_p99_ms=times[math.ceil(.99 * len(times)) - 1] / 1000,
+                  gpu=warm["phases"]["gpu"], fps=warm["fps"], frame_ms=warm["mean_ms"],
+                  children_peak_rss_bytes=rss, launch_fex_counters=counters)
+    with (run / "load.jsonl").open() as monitor:
+        report["first_retire_from_first_poll_s"] = (records[0]["retire_ns"] -
+            json.loads(next(monitor))["monotonic_ns"]) / 1e9
+    if counters:
+        report["steady"] = steady(lines, args.warmup, args.frames)
+        if args.backend == "fexcore-aot":
+            info = next(line for line in lines if line.startswith("FEX_PRECOMPILE "))
+            report["precompile"] = {k: int(v) for k, v in
+                                    (p.split("=") for p in info.split()[1:])}
+            report["plan_bytes"] = args.plan.stat().st_size
+    if args.reference:
+        ref = args.reference
+        require(json.loads((ref / "gameplay.json").read_text())["backend"] == "unicorn",
+                "reference must be a scored Unicorn run")
+        require((ref / "inputs.json").read_bytes() == (run / "inputs.json").read_bytes(), "inputs changed")
+        base = ref / "stderr.log"
+        cpu_bench.compare(base, log, *window_args)
+        expected = frames(base)
+        require(len(expected) == len(records), "frame count changed")
+        for a, b in zip(expected, records):
+            for key in FRAME_KEYS:
+                require(a[key] == b[key], f"{key} diverged at frame {a['sequence']}")
+        for seq, digest in result["samples"].items():
+            require(bench.digest(ref / "samples" / f"{seq}.rgba") == digest, f"sample {seq} changed")
+        def guest(folder):
+            return stable_guest(json.loads((folder / "stdout.log").read_text()))
+        require(guest(ref) == guest(run), "guest summary changed")
+    if "fallback_reasons" in report.get("steady", {}):
+        write_fallback_csv(run / "fallback.csv", report["steady"])
+    bench.save(run / "gameplay.json", report)
+    print(json.dumps(report, indent=2))
+
+
+def runners():
+    for row in bench.output("ps", "-A", "-o", "pid=,pcpu=,comm=").splitlines():
+        pid, cpu, *cmd = row.split(None, 2)
+        if cmd and Path(cmd[0]).name == "ps5_live":
+            # An idle scoped (non-rendering) process is distinct from
+            # a live benchmark. Keep monitoring it on subsequent polls.
+            if float(cpu) == 0:
+                check = subprocess.run(["ps", "-p", pid, "-o", "state=,command="],
+                                       capture_output=True, text=True)
+                words = check.stdout.split()
+                if words and words[0].startswith("S") and "--execute-scoped" in words:
+                    continue
+            yield int(pid), float(cpu)
+
+
+def interactive_peer():
+    # A live UI can spend hours at RT_DECISION. Admit at most one sleeping
+    # interactive process. Any progress during measurement invalidates the run.
+    peers = list(runners())
+    if not peers:
+        return None
+    require(len(peers) == 1 and peers[0][1] < 5, "another live runner is busy")
+    pid = peers[0][0]
+    files = bench.output("lsof", "-a", "-p", str(pid), "-d", "2", "-Fn").splitlines()
+    log = Path(next(x[1:] for x in files if x.startswith("n/")))
+    before = log.stat()
+    require(log.is_file() and time.time() - before.st_mtime > 5, "interactive runner recently active")
+    with log.open("rb") as stream:
+        stream.seek(max(0, before.st_size - 256))
+        require(stream.read().splitlines()[-1].startswith(b"RT_DECISION "), "peer not at input gate")
+    return [pid, log, before]
+
+
+def contention(pid, idle):
+    peers = [(p, c) for p, c in runners() if p != pid]
+    if idle:
+        other, log, before = idle
+        after = log.stat()
+        if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+            idle[2] = after
+            return True
+        return any(p != other or c >= 5 for p, c in peers)
+    return bool(peers)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("build", "image", "shaders", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--backend", choices=("unicorn", "fexcore", "fexcore-aot"), required=True)
+    parser.add_argument("--load", type=int, required=True)
+    parser.add_argument("--marker", type=lambda s: list(map(int, s.split(","))), required=True)
+    parser.add_argument("--skip", type=int, required=True)
+    parser.add_argument("--frames", dest="count", type=int, default=120)
+    parser.add_argument("--dispatches", type=int, nargs=2, required=True)
+    args = parser.parse_args()
+    if (args.backend == "fexcore-aot") != bool(args.plan):
+        parser.error("provide --plan only for fexcore-aot")
+    if args.backend != "unicorn" and not args.reference:
+        parser.error("FEXCore requires a scored --reference")
+    if args.load < 2 or args.count < 120 or args.skip < len(args.marker):
+        parser.error("require a load marker after frame one and at least 120 steady frames")
+    args.warmup = args.load + args.skip - 1
+    args.frames = args.warmup + args.count
+    args.within_ms = 32
+    args.capture_unique = False
+    args.custom_args = ["--benchmark-advance", "--long-frame-after", str(args.load - 1),
+                        "--experimental-frame-lag=0"]
+    os.umask(0o077)
+    require(bench.output("uname", "-m") == "arm64", "requires Apple silicon")
+    power_source = bench.output("pmset", "-g", "batt").splitlines()[0]
+    require("lowpowermode 1" not in " ".join(bench.output("pmset", "-g").split()), "low power mode")
+    idle = interactive_peer()
+    run = args.output.resolve()
+    binary = args.build.resolve() / "ps5_live"
+    require("CMAKE_BUILD_TYPE:STRING=Release" in (args.build / "CMakeCache.txt").read_text(),
+            "need a Release build")
+    run.mkdir(parents=True)
+    cmd = [binary, args.image.resolve(), "--execute-launch"]
+    if args.backend != "unicorn":
+        cmd.append("--experimental-" + args.backend)
+    if args.plan:
+        os.environ["PS5_FEX_AOT_CACHE"] = str(args.plan.absolute())
+    cmd += ["--experimental-realtime", args.shaders.resolve(), "--headless-audio",
+            "--realtime-gameplay", run / "observations", "--realtime-frames", str(args.frames),
+            "--realtime-samples", run / "samples", *args.custom_args]
+    bench.save(run / "inputs.json", dict(image=bench.digest(args.image),
+               shaders=bench.digest(args.shaders / "index.json"), load=args.load,
+               frames=args.count, marker=args.marker, skip=args.skip, dispatches=args.dispatches))
+    bench.save(run / "context.json", dict(binary=bench.digest(binary), command=list(map(str, cmd)),
+               power_source=power_source, interactive_peer=bool(idle), model=bench.output("sysctl", "-n", "machdep.cpu.brand_string"), power=bench.output("pmset", "-g")))
+    peers = 0
+    with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
+            (run / "load.jsonl").open("w") as load:
+        with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err) as proc:
+            while proc.poll() is None:
+                sample = bench.sample_load(proc.pid)
+                sample["monotonic_ns"] = time.monotonic_ns()
+                sample["contended"] = contention(proc.pid, idle) or sample["other_cpu"] > 400
+                print(json.dumps(sample), file=load, flush=True)
+                if sample["contended"]:
+                    peers = time.monotonic_ns()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+    (run / "exit.txt").write_text(str(proc.returncode))
+    require(proc.returncode == 0, f"ps5_live exited {proc.returncode}, see {run}")
+    require(not contention(proc.pid, idle), "concurrent runner at exit")
+    score(args, peers, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+
+
+if __name__ == "__main__":
+    main()

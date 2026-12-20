@@ -232,22 +232,25 @@ void cpu_gpu_selection() {
     char bin[] = "ps5_live", image[] = "image", mode[] = "--execute-launch";
     char rosetta[] = "--experimental-rosetta", native[] = "--experimental-arm64-batching";
     char off[] = "--unset-experimental-arm64-batching", blocks[] = "--experimental-native-blocks";
-    char prepare[] = "--prepare-launch";
+    char prepare[] = "--prepare-launch", fex[] = "--experimental-fexcore", aot[] = "--experimental-fexcore-aot";
     for (char* action : {mode, prepare}) {
         char* plain[]{bin, image, action, nullptr};
         int argc = 3;
         const auto launch = live_profile::select_launch(argc, plain, "/local/build");
-        if (launch.arm64_batches != (action == mode) || launch.rosetta || launch.native_blocks != (action == mode) || argc != 3)
+        if (launch.fexcore || launch.fexcore_aot || launch.arm64_batches != (action == mode) || launch.rosetta ||
+            launch.native_blocks != (action == mode) || argc != 3)
             throw std::logic_error("incorrect CPU default");
     }
     char legacy[] = "--legacy-gpu-support";
     char agc[] = "--dynamic-agc", library[] = "--shader-library", dir[] = "cache";
     auto check = [&](int count, char* first, char* second, bool realtime, bool old) {
-        for (char* cpu : {rosetta, native, off, blocks}) {
+        for (char* cpu : {rosetta, native, off, blocks, fex, aot}) {
             char* args[]{bin, image, mode, cpu, first, second, nullptr};
             auto argc = count;
             const auto launch = live_profile::select_launch(argc, args, "/local/build");
-            if (launch.rosetta != (cpu == rosetta) || launch.arm64_batches != (cpu == native || cpu == blocks) ||
+            if (launch.fexcore != (cpu == fex || cpu == aot) || launch.fexcore_aot != (cpu == aot) ||
+                launch.rosetta != (cpu == rosetta) ||
+                launch.arm64_batches != (cpu == native || cpu == blocks) ||
                 launch.native_blocks != (cpu == blocks) ||
                 launch.realtime != realtime || launch.legacy != old ||
                 argc != count - 1 || args[argc] || args[3] != first ||
@@ -259,6 +262,24 @@ void cpu_gpu_selection() {
     check(5, legacy, nullptr, false, true);
     check(5, agc, nullptr, false, false);
     check(6, library, dir, true, false);
+    auto reject = [&](char* action, char* first, char* second, std::string_view reason) {
+        char* args[]{bin, image, action, first, second, nullptr};
+        int argc = second ? 5 : 4;
+        try {
+            live_profile::select_launch(argc, args, "/local/build");
+        } catch (const std::invalid_argument& error) {
+            if (reason == error.what()) return;
+            throw;
+        }
+        throw std::logic_error("accepted invalid FEXCore selector");
+    };
+    for (char* backend : {fex, aot}) {
+        reject(prepare, backend, nullptr, "fexcore_requires_execute_launch");
+        for (char* cpu : {rosetta, native, off, blocks, fex, aot}) {
+            reject(mode, backend, cpu, "multiple_cpu_selectors");
+            reject(mode, cpu, backend, "multiple_cpu_selectors");
+        }
+    }
 }
 
 void gpu_selection() {
