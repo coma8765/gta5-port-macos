@@ -332,6 +332,11 @@ class ScopedPosix {
     }
 
 public:
+    bool condition_signalled(uint64_t self) const {
+        const auto it = std::ranges::find(waits, self, &Waiter::self);
+        return it != waits.end() && it->signalled;
+    }
+
     // The caller qualifies the full binding before dispatch. pthread calls
     // report positive errors, while scePthread calls return kernel error bits.
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,

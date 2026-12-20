@@ -167,6 +167,25 @@ int main() try {
     check(schedule.join(memory, parent_fs, fourth.fs, text) == 14 &&
           schedule.join(memory, parent_fs, fourth.fs, result) == 3 &&
           read(result) == child_arg, "failed copyout allowed another join");
+    services::ScopedPosix conditions;
+    constexpr auto lock_slot = data + 416, cond_slot = data + 424;
+    auto sync = [&](std::string_view nid) {
+        const bool lock = nid == services::scoped_posix::mutex_lock;
+        return conditions.dispatch(nid, memory, {.rdi = lock ? lock_slot : cond_slot, .rsi = lock_slot}, parent_fs);
+    };
+    using namespace services::scoped_posix;
+    check(!sync(mutex_lock), "lock before wait");
+    expect([&] { sync(cond_wait); }, "scoped_cond_release");
+    schedule.sleep_on_condition(resumed, 43);
+    schedule.notify_conditions(conditions);
+    schedule.wake();
+    expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
+    check(!conditions.dispatch(cond_signal, memory, {.rdi = cond_slot}, third.fs), "signal parked worker");
+    schedule.notify_conditions(conditions);
+    schedule.wake();
+    const auto notified = schedule.next(traps);
+    schedule.validate(43);
+    check(notified.thread == parent && !sync(cond_wait), "notified worker did not reacquire");
     schedule.park(resumed, 43);
     expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
     for (unsigned i = 4; i < ScopedWorkers::max_workers; ++i)

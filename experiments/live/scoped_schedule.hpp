@@ -22,7 +22,7 @@ class ScopedSchedule {
     Session& session;
     services::FallbackKernel& kernel;
     std::map<unsigned, Context> contexts;
-    std::deque<Pending> waiting;
+    std::deque<Pending> waiting, sleeping;
     size_t retries{};
     std::optional<uint64_t> saved_caller;
 public:
@@ -66,6 +66,23 @@ public:
     void park(const Event& e, uint64_t caller) {
         session.retire(e.thread);
         waiting.push_back({e, caller});
+    }
+    // An unsignalled condition cannot progress on an unrelated service.
+    // After notification, normal retries still revalidate the saved return,
+    // guest tokens and mutex ownership before resuming the thread.
+    void sleep_on_condition(const Event& e, uint64_t caller) {
+        session.retire(e.thread);
+        sleeping.push_back({e, caller});
+    }
+    void notify_conditions(const services::ScopedPosix& posix) {
+        for (auto it = sleeping.begin(); it != sleeping.end();) {
+            if (!posix.condition_signalled(it->event.exit.state.fs)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(*it));
+            it = sleeping.erase(it);
+        }
     }
     void wake() { retries = waiting.size(); }
     void finish(unsigned thread, uint64_t value) {

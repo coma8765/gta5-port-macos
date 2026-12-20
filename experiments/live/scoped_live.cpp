@@ -287,9 +287,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     mappings.overlaps_physical(regs.rdi, regs.rsi))
                     value = 0x80020010u; // EBUSY, active mapping
                 else value = direct.dispatch(nid, engine.memory(), regs);
-            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid))
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid)) {
                 value = posix.dispatch(nid, engine.memory(), regs, regs.fs);
-            else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
+                if (!value && (nid == services::scoped_posix::cond_signal ||
+                               nid == services::scoped_posix::cond_broadcast))
+                    schedule.notify_conditions(posix);
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
                 value = posix.dispatch_kernel(nid, engine.memory(), regs, regs.fs);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
                 value = cxx.dispatch(nid, engine.memory(), regs);
@@ -344,7 +347,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (reason == "scoped_cond_release") schedule.wake();
             else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
                 reason != "equeue_would_block") throw;
-            schedule.park(event, progress.caller);
+            if (reason == "scoped_cond_release" && nid == services::scoped_posix::cond_wait)
+                schedule.sleep_on_condition(event, progress.caller);
+            else schedule.park(event, progress.caller);
             continue;
         }
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
