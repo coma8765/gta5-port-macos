@@ -1,5 +1,6 @@
 #pragma once
 #include "profile.hpp"
+#include "services/fallback_rtc.hpp"
 #include "services/fallback_math.hpp"
 #include "services/fallback_kernel.hpp"
 #include "services/fallback_files.hpp"
@@ -15,12 +16,13 @@ struct FallbackOffer {
 };
 inline constexpr auto fallback_offers = [] {
     using namespace services;
-    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size()> out{};
+    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size()> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
     for (auto nid : fallback_file_nids) out[i++] = {"libkernel.prx", "libkernel", nid, true};
     for (auto nid : fallback_math_nids) out[i++] = {"libc.prx", "libc", nid, false, true};
+    for (auto nid : fallback_rtc_nids) out[i++] = {"libSceRtc.prx", "libSceRtc", nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -66,6 +68,7 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     if (provider.identifier != id.identifier || provider.module != id.module ||
         provider.kind != id.kind || provider.version != id.version || provider.abi != id.abi)
         throw std::runtime_error("invalid_fallback_binding");
+    if (f.library == "libSceRtc") return services::fallback_rtc(f.nid, memory, regs);
     if (f.scalar) {
         if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
         const auto [x, y] = engine->scalar_args(thread);

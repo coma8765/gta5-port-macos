@@ -100,6 +100,17 @@ int main() try {
     auto engine = cpu::unicorn();
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
+    const auto rtc = [&](int i, uint64_t out, uint64_t in = 0) {
+        return services::fallback_rtc(services::fallback_rtc_nids[i], engine->memory(),
+                                      {.rdi = out, .rsi = in}, std::chrono::system_clock::time_point{});
+    };
+    check(!rtc(1, output) && load<uint64_t>(*engine, output) == 62135596800000000ull, "RTC epoch");
+    check(!rtc(2, output, output) &&
+          load<std::array<uint16_t, 8>>(*engine, output) == std::array<uint16_t, 8>{1970,1,1},
+          "RTC tick conversion");
+    check(!rtc(0, output) && rtc(0, 0) == 0x80b50002 && rtc(2, output, 0) == 0x80b50002 &&
+          rtc(1, slots + 4090) == 0x80b50002, "RTC local time and range checks");
+    engine->write(output, std::array<uint8_t, 16>{});
     const auto plan = make_plan();
     runtime::PreparedStartup startup;
     runtime::relocate(*engine, plan, startup);
