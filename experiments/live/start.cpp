@@ -1,3 +1,4 @@
+#include "runtime/module_read.hpp"
 #include "live.hpp"
 #include "post_pixel.hpp"
 #include "rebind.hpp"
@@ -165,7 +166,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     result.module = content::describe(tree).entry;
     require(result.module == "eboot.bin", "unexpected_entry");
     prep.check();
-    auto file = tree.read(result.module, 0, tree.stat(result.module).value().size);
+    auto file = read_module(tree, result.module, tree.stat(result.module).value().size);
     auto reader = [&](std::string_view name) -> std::optional<content::Bytes> {
         prep.check();
         if (name == result.module) return file;

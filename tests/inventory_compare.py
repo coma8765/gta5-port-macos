@@ -91,6 +91,13 @@ with tempfile.TemporaryDirectory() as scratch:
     generate(1)
     partial = compare(source)["launch"]
     assert partial["reason"] == "unknown_native_dependency" and partial["counts"]["rejected"] == 2
+    # Trailing padding crosses the per-read boundary without changing the ELF.
+    with entry.open("r+b") as stream:
+        stream.truncate((64 << 20) + 1)
+    assert compare(source)["launch"] == partial
+    with entry.open("r+b") as stream:
+        stream.truncate((256 << 20) + 1)
+    assert compare(source)["launch"]["reason"] == "eboot.bin:module_read_limit"
     data = generate(len(names))
     doc = compare(source)
     assert doc["bare"]["counts"]["bound"] == 0 and doc["bare"]["counts"]["deferred"] == 2, doc
