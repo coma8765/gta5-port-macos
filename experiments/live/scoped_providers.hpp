@@ -98,6 +98,32 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     return options;
 }
 
+// The startup catalog and live slot checks have already qualified the
+// importer. Keep primary XMM services on their original trap addresses.
+inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
+                           const cpu::Registers& regs) {
+    using namespace services;
+    auto adapter = std::ranges::find(adapters, pc, &Adapter::trap);
+    if (adapter == adapters.end() || adapter->module != "libc" || adapter->nid != nid) return false;
+    auto op = std::ranges::find(float_math_imports, nid, &FloatMathImport::nid);
+    if (op == float_math_imports.end() && nid != sinf_nid && nid != cosf_nid &&
+        nid != fmodf_nid && nid != remainderf_nid) return false;
+    const auto [x, y] = engine.scalar_args(thread);
+    if (nid == sincosf_nid) {
+        guest_sincosf(engine.memory(), x, regs.rdi, regs.rsi);
+        return true;
+    }
+    float result;
+    if (nid == sinf_nid) result = guest_sinf(x);
+    else if (nid == cosf_nid) result = guest_cosf(x);
+    else if (nid == fmodf_nid) result = guest_fmodf(x, y);
+    else if (nid == remainderf_nid) result = guest_remainderf(x, y);
+    else if (nid == frexpf_nid) result = guest_frexpf(engine.memory(), x, regs.rdi);
+    else result = guest_float_math(op->operation, x, y, regs.rdi);
+    engine.set_scalar_result(thread, result);
+    return true;
+}
+
 // An absolute relocation may select an interior vtable address. The guest
 // object extent, not just the address of its page, must cover that addend.
 inline bool scoped_value(const loader::Binding& b, const services::NativeObjects* objects) {

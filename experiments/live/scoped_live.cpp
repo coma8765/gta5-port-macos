@@ -219,7 +219,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             const auto [base, exponent] = engine.scalar_args(thread);
             engine.set_scalar_result(thread, services::guest_powf(base, exponent));
             value = regs.rax;
-        } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
+        } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
+            value = regs.rax;
+        else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
             value = dispatch_scoped(engine, libc, b, pc, regs);
         else throw std::runtime_error("unsupported_scoped_service");
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&

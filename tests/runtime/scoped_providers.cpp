@@ -87,10 +87,10 @@ int main() try {
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
-        check(std::isfinite(services::fallback_math(nid, 1.f, 2.f)), "scalar offer");
-    check(services::fallback_math("RQXLbdT2lc4", 1.f, 0.f) == 0.f &&
-          services::fallback_math("Q+xU11-h0xQ", 9.f, 0.f) == 3.f, "scalar result");
-    stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f, 0.f); });
+        check(std::isfinite(services::fallback_math(nid, 1.f)), "scalar offer");
+    check(services::fallback_math("RQXLbdT2lc4", 1.f) == 0.f &&
+          services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
+    stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
     const auto actual = scoped_profile(nullptr);
     for (const auto& d : actual.native_dependencies)
         for (const auto& e : d.exports)
@@ -100,6 +100,28 @@ int main() try {
     auto engine = cpu::unicorn();
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
+    const auto math_thread = engine->create({.rip = text});
+    unsigned primary_count = 0;
+    for (const auto& d : actual.native_dependencies) {
+        if (d.dependency != "libc.prx") continue;
+        for (const auto& e : d.exports) {
+            using namespace services;
+            constexpr std::array<std::string_view, 8> ids{
+                sinf_nid, cosf_nid, fmodf_nid, log2f_nid, exp2f_nid, atan2f_nid, asinf_nid, atanf_nid};
+            if (!std::ranges::count(ids, e.nid)) continue;
+            check(e.address < fallback_base || e.address >= fallback_end, "primary math shadowed");
+            engine->set_scalar_result(math_thread, 1.f);
+            check(!primary_scalar(*engine, math_thread, e.address + 1, e.nid, {}), "wrong primary trap");
+            if (e.nid == fmodf_nid) {
+                stops("unsupported_fmodf_arguments", [&] { primary_scalar(*engine, math_thread, e.address, e.nid, {}); });
+            } else {
+                check(primary_scalar(*engine, math_thread, e.address, e.nid, {}), "primary math missing");
+                if (e.nid == log2f_nid) check(engine->scalar_args(math_thread)[0] == 0.f, "primary log2");
+            }
+            ++primary_count;
+        }
+    }
+    check(primary_count == 8, "primary math coverage");
     const auto rtc = [&](int i, uint64_t out, uint64_t in = 0) {
         return services::fallback_rtc(services::fallback_rtc_nids[i], engine->memory(),
                                       {.rdi = out, .rsi = in}, std::chrono::system_clock::time_point{});

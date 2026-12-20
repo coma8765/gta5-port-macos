@@ -71,8 +71,7 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     if (f.library == "libSceRtc") return services::fallback_rtc(f.nid, memory, regs);
     if (f.scalar) {
         if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
-        const auto [x, y] = engine->scalar_args(thread);
-        engine->set_scalar_result(thread, services::fallback_math(f.nid, x, y));
+        engine->set_scalar_result(thread, services::fallback_math(f.nid, engine->scalar_args(thread)[0]));
         return regs.rax;
     }
     if (f.library == "libc") return services::fallback_libc(f.nid, memory, regs);
