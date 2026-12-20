@@ -4,10 +4,12 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 from frame_manifest import sha
-from metal_pack import check_varyings, inline_precise_arithmetic, json_bytes, push_dwords
+from metal_pack import (check_varyings, constant_storage_address_space, inline_precise_arithmetic,
+                        json_bytes, push_dwords, readonly_fragment_modules)
 
 
 class AbiTests(unittest.TestCase):
@@ -22,6 +24,28 @@ class AbiTests(unittest.TestCase):
                          source.replace("[[clang::optnone]] T spvFMul(T l, T r)\n{\n",
                                         "static inline __attribute__((always_inline)) T spvFMul(T l, T r)\n"
                                         "{\n#pragma clang fp contract(off)\n"))
+
+    def test_constant_storage_only_rewrites_bound_storage_structs(self):
+        msl = ("fragment float f(device _12* a [[buffer(1)]], device _13& b [[buffer(2)]]) {\n"
+               "    device _12* buffers[] = {a};\n"
+               "    return buffers[0]->v + b.v;\n}\n")
+        abi = {"resources": [{"type": "storage_buffer", "metal_index": 1, "count": 1}]}
+        self.assertEqual(constant_storage_address_space(msl, abi),
+                         msl.replace("device _12*", "constant _12*"))
+
+    def test_constant_storage_requires_read_only_metadata_at_every_use(self):
+        draws = [
+            {"fragment": {"module_sha256": "read_only", "reflection": "read.json"}},
+            {"fragment": {"module_sha256": "mixed", "reflection": "read.json"}},
+            {"fragment": {"module_sha256": "mixed", "reflection": "write.json"}},
+        ]
+        storage = {"kind": 1, "count": 1, "buffer_written": [False], "buffer_atomic": [False]}
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "read.json").write_text(json.dumps({"bindings": [storage]}))
+            (folder / "write.json").write_text(
+                json.dumps({"bindings": [dict(storage, buffer_written=[True])]}))
+            self.assertEqual(readonly_fragment_modules({"draws": draws}, folder), {"read_only"})
 
     def test_constant_push_read(self):
         source = self.support + "void f(constant Push& pc) { uint x = pc.words[20u]; }"

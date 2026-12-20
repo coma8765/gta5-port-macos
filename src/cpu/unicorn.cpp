@@ -848,6 +848,9 @@ public:
         check(uc_ctl_flush_tb(engine.get()));
         check(uc_x86_set_checked_guard(engine.get(), this));
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
+#ifdef UC_X86_OWNED_CODE_RAM
+        uc_x86_enable_owned_code_ram(engine.get());
+#endif
         resident_dispatch = true;
 #endif
 #endif
