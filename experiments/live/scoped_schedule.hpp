@@ -100,11 +100,21 @@ public:
     // An unsignalled condition cannot progress on an unrelated service.
     // After notification, normal retries still revalidate the saved return,
     // guest tokens and mutex ownership before resuming the thread.
-    void sleep_on_condition(const Event& e, uint64_t caller) {
+    void sleep_on_condition(const Event& e, uint64_t caller,
+                            std::optional<Clock::time_point> deadline = {}) {
         session.retire(e.thread);
-        sleeping.push_back({e, caller});
+        if (deadline) timers.emplace(*deadline, Pending{e, caller});
+        else sleeping.push_back({e, caller});
     }
     void notify_conditions(const services::ScopedPosix& posix) {
+        for (auto it = timers.begin(); it != timers.end();) {
+            if (!posix.condition_signalled(it->second.event.exit.state.fs)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(it->second));
+            it = timers.erase(it);
+        }
         for (auto it = sleeping.begin(); it != sleeping.end();) {
             if (!posix.condition_signalled(it->event.exit.state.fs)) {
                 ++it;

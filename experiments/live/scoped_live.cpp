@@ -361,8 +361,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (reason == "scoped_cond_release") schedule.wake();
             else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
                 reason != "equeue_would_block") throw;
-            if (reason == "scoped_cond_release" && nid == services::scoped_posix::cond_wait)
-                schedule.sleep_on_condition(event, progress.caller);
+            if (reason == "scoped_cond_release" &&
+                (nid == services::scoped_posix::cond_wait || nid == services::scoped_posix::cond_timedwait))
+                schedule.sleep_on_condition(event, progress.caller, posix.condition_deadline(regs.fs));
             else if (reason == "equeue_would_block" && !regs.r8)
                 schedule.sleep_on_queue(event, progress.caller);
             else schedule.park(event, progress.caller);

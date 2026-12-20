@@ -83,6 +83,33 @@ int main() {
         require(!op(cond_broadcast, 3) && !op(cond_wait, 2) && !op(mutex_unlock, 2) &&
                 !op(cond_destroy, 3) && !op(mutex_destroy, 3), "broadcast");
     }
+    {
+        Memory m;
+        ScopedPosix p;
+        auto op = [&](auto nid, uint64_t id) {
+            return p.dispatch(nid, m, {.rdi = nid == mutex_lock || nid == mutex_unlock ? 8ull : 16ull,
+                                       .rsi = 8, .rdx = 40}, id);
+        };
+        auto block = [&](std::string_view reason) {
+            try { op(cond_timedwait, 1); }
+            catch (const std::runtime_error& e) { if (e.what() == reason) return; throw; }
+            throw std::logic_error("timed wait continued");
+        };
+        require(!op(mutex_lock, 1), "lock");
+        m.put(48, 1000000000);
+        require(op(cond_timedwait, 1) == 22 && !p.condition_deadline(1), "invalid nanoseconds");
+        m.put(48, 0);
+        block("scoped_cond_release");
+        require(p.condition_deadline(1).has_value() && !op(mutex_lock, 2), "timed unlock");
+        require(!op(cond_signal, 2) && !p.condition_signalled(1), "late signal");
+        block("scoped_lock_wait");
+        require(!op(mutex_unlock, 2) && op(cond_timedwait, 1) == 60, "timeout");
+        m.put(40, INT64_MAX);
+        block("scoped_cond_release");
+        m.put(48, UINT64_MAX);
+        require(!op(cond_broadcast, 2) && p.condition_signalled(1) && !op(cond_timedwait, 1) &&
+                !op(mutex_unlock, 1) && !p.condition_deadline(1), "timed signal");
+    }
     std::set<std::string_view> nids;
     for (auto nid : scoped_posix_nids)
         require(nid.size() == 11 && nids.insert(nid).second, "invalid POSIX catalog");
@@ -151,7 +178,7 @@ int main() {
     }
 
     constexpr uint64_t cond = 120;
-    require(scoped_posix_nids[14] == thread_self && scoped_posix_nids.size() == 20 && scoped_posix_nids[19] == "Op8TBGY5KHg" &&
+    require(scoped_posix_nids[14] == thread_self && scoped_posix_nids.size() == 21 && scoped_posix_nids[19] == "Op8TBGY5KHg" &&
             scoped_posix_nids[15] == "0TyVk4MSLt0" && scoped_posix_nids[16] == "RXXqi4CtF8w" &&
             scoped_posix_nids[17] == "2MOy+rUfuhQ" && scoped_posix_nids[18] == "mkx2fVhNMsg",
             "condition NIDs must append to existing catalog");
