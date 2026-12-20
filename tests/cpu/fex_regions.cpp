@@ -484,6 +484,52 @@ void unaligned_read_only(Pair& p) {
     }
 }
 
+void accumulator_immediates(Pair& p) {
+    constexpr auto entry = code + 2304;
+    constexpr uint64_t value = 0x8877665580000081ULL;
+    for (unsigned family : {0x04u, 0x0cu, 0x24u, 0x2cu, 0x34u, 0x3cu, 0xa8u}) {
+        for (unsigned width : {1u, 2u, 4u, 8u}) {
+            std::array<uint8_t, 9> ops{};
+            unsigned n = 0;
+            if (width == 2) ops[n++] = 0x66;
+            if (width == 8) ops[n++] = 0x48;
+            ops[n++] = uint8_t(family | (width != 1));
+            const unsigned bytes = width == 8 ? 4 : width;
+            ops[n] = 1;
+            n += bytes;
+            ops[n - 1] |= 0x80;
+            ops[n] = 0x9c; // pushfq after native exit
+            ops[n + 1] = 0x59; // pop rcx
+            ops[n + 2] = 0xcc;
+            for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, ops);
+            p.start({.rip = entry, .rsp = data + extent, .rax = value});
+            const auto out = p.step(4, Reason::service);
+            check(out.trap_pc == entry + n + 2, "accumulator immediate length");
+            if (family == 0x3c || family == 0xa8)
+                check(out.state.rax == value, "CMP or TEST wrote RAX");
+        }
+    }
+    constexpr uint8_t branch[]{
+        0x35,0x81,0,0,0x80,         // xor eax,0x80000081
+        0x3d,0,0,0,0,               // cmp eax,0
+        0x74,0x03,                  // je service
+        0x49,0x89,0xc0,0xcc,        // mov r8,rax ; int3
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, branch);
+    for (unsigned split = 0; split < 4; ++split) {
+        p.start({.rip = entry, .rax = value, .r8 = 123});
+        if (split) p.step(split, Reason::budget);
+        auto out = p.step(4 - split, Reason::service);
+        check(!out.state.rax && out.state.r8 == 123, "XOR zero extension or CMP flags");
+    }
+    constexpr auto truncated = code + 4091;
+    for (auto* e : {p.control.get(), p.trial.get()})
+        e->write(truncated, std::array<uint8_t, 5>{0x48,0x35,1,2,3});
+    p.start({.rip = truncated, .rax = value});
+    auto fault = p.step(2, Reason::fault);
+    check(fault.state.rip == truncated && fault.state.rax == value, "truncated accumulator immediate");
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
@@ -495,6 +541,7 @@ void regions(bool aot) {
     dynamic_moves(p);
     chained_moves(p);
     insert_ps(p);
+    accumulator_immediates(p);
     unaligned_read_only(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {

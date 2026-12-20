@@ -109,6 +109,8 @@ struct Fragment {
 // trailing bytes to FEX, including at the end of a guest page.
 unsigned decode(const uint8_t* p, FexRegs& r, uint16_t* zero_high = nullptr) {
     unsigned i = 0;
+    const bool word = p[0] == 0x66;
+    if (word) ++i;
     const bool vex = p[0] == 0xc4 || p[0] == 0xc5;
     unsigned ext = 0, control = 0;
     if (vex) {
@@ -133,8 +135,27 @@ unsigned decode(const uint8_t* p, FexRegs& r, uint16_t* zero_high = nullptr) {
             control = p[1];
             i = 2;
         }
-    } else if ((p[0] & 0xf0) == 0x40) ext = p[i++];
+    } else if ((p[i] & 0xf0) == 0x40) ext = p[i++];
     const auto op = p[i++];
+    if (!vex) {
+        // Accumulator forms have no ModRM. AL/AX preserve the upper
+        // bits through the full RAX input. REX.W uses sign-extended imm32.
+        // ADC/SBB consume CF and cannot enter this flag-independent path.
+        const unsigned family = op & 0xfe;
+        switch (family) {
+        case 0x04: case 0x0c: case 0x24: case 0x2c: // ADD, OR, AND, SUB
+        case 0x34: case 0x3c: case 0xa8:           // XOR, CMP, TEST
+            // Keep redundant and mixed prefixes on the reference decoder.
+            if ((ext && (word || ext != 0x48)) || (!(op & 1) && (word || ext))) return 0;
+            r.read |= 1u & ~r.write;
+            if (family != 0x3c && family != 0xa8) r.write |= 1u;
+            r.flags = true;
+            r.logical = family == 0x0c || family == 0x24 || family == 0x34 || family == 0xa8;
+            return i + (!(op & 1) ? 1 : word ? 2 : 4);
+        default:
+            if (word) return 0; // No other operand-size overrides admitted.
+        }
+    }
     if (!vex && op >= 0xb8 && op <= 0xbf) {
         r.write |= 1u << ((op & 7) | ((ext & 1) << 3));
         return i + (ext & 8 ? 8 : 4);
