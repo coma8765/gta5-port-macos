@@ -7,6 +7,8 @@
 #include "runtime/module_read.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
+#include "services/save_stat.hpp"
+#include "services/scoped_stat.hpp"
 #include "services/scalar_math.hpp"
 
 #include <iostream>
@@ -77,6 +79,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::Counter counter;
     services::FallbackKernel kernel;
     services::FallbackFiles files(tree);
+    services::ScopedStat file_stat(tree);
     services::Heap heap;
     engine.map(heap.base, heap.capacity, 6);
     engine.map(heap.secondary_base, heap.secondary_capacity, 6);
@@ -176,7 +179,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (pc >= fallback_base && pc < fallback_end) {
             value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random);
             ++progress.fallback_calls;
-        } else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
+        } else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
+            value = file_stat.stat(engine.memory(), regs.rdi, regs.rsi);
+        else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
         else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
             value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
