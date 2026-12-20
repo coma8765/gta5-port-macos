@@ -88,6 +88,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedUser users;
     services::ScopedWeb web;
     services::ScopedOffline offline;
+    services::ScopedNp np;
     services::Agc agc;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
@@ -231,7 +232,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
+            if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))
+                value = np.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
                 value = offline.share(nid);
             else if (b.required.module == "libSceSaveData.native.prx" && std::ranges::count(services::scoped_save_nids, nid))
                 value = offline.save(nid);
@@ -351,7 +354,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
                 case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;
                 case services::ScopedDialogs::module_id: value = dialogs.load(); break;
-                default: throw std::runtime_error("unsupported_sysmodule_id");
+                default: value = np.load(regs.rdi); break;
                 }
             } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);

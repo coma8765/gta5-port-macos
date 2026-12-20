@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,259 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,254 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 377 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 382 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -55,7 +55,7 @@ The [AnyPS5 guest module builder](https://github.com/boykopovar/AnyPS5/blob/7251
 * Three libc operations use session-owned read-only streams. Four [web API accessors](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceNpCppWebApi/Export.cpp#L7662-L7680) read existing guest models offline. The exception personality, pure virtual call, exception rethrow helper and longjmp have explicit stop policies.
 * The loader qualified 22 dependencies with only lazy function references and three unused declarations. These 25 policies offer no exports. An eager use, a mismatched version or a reference to an unused module fails preflight. A first call to an unresolved lazy import stops execution.
 
-The scoped catalog additionally supplies eight lifecycle calls across Net, SSL and HTTP. These offline stubs keep per-session handles for pools, contexts and templates. They never open sockets or send data. They provide no transport, TLS or remote response handling. Share initialization and feature toggles are offline no-ops after module load. SaveData initialization and transaction handles are session-local. Mounts and persistent storage are unsupported here.
+The scoped catalog additionally supplies eight lifecycle calls across Net, SSL and HTTP. CppWebApi initialization uses an opaque guest token and supplies no host arena or callbacks. These offline stubs keep per-session handles for pools, contexts and templates. They never open sockets or send data. They provide no transport, TLS or remote response handling. Share initialization and feature toggles are offline no-ops after module load. SaveData initialization and transaction handles are session-local. Mounts and persistent storage are unsupported here.
 
 ### Bounded scoped startup
 

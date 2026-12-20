@@ -140,6 +140,26 @@ int main() try {
     auto engine = cpu::unicorn();
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
+    {
+        services::ScopedNp np;
+        const auto& [params, destroy, context, init, term] = services::scoped_np_nids;
+        auto call = [&](auto id, uint64_t a, uint64_t b = 0) {
+            return np.dispatch(id, engine->memory(), {.rdi = a, .rsi = b});
+        };
+        stops("np_web_not_loaded", [&] { call(params, output); });
+        stops("unsupported_sysmodule_id", [&] { np.load(0x10115); });
+        for (auto module : services::scoped_np_modules) check(!np.load(module), "offline module");
+        constexpr auto ctx = output + 48;
+        engine->write(output + 20, std::array<uint8_t,4>{7});
+        check(!call(params, output) && load<uint32_t>(*engine, output+16) == 700 &&
+              load<uint32_t>(*engine, output+20) == 7 && load<uint64_t>(*engine, output+24) == 32768 &&
+              load<uint32_t>(*engine, output+32) == 524288, "NP params layout");
+        check(!call(context, ctx) && !load<uint64_t>(*engine, ctx) &&
+              call(init, output, text) == 0x80553503 && !call(init, output, ctx) &&
+              load<uint64_t>(*engine, ctx) && call(init, output, ctx) == 0x80553511 &&
+              !call(destroy, output) && !call(term, ctx) && !load<uint64_t>(*engine, ctx) &&
+              call(term, ctx) == 0x80553502, "offline NP context");
+    }
     const auto math_thread = engine->create({.rip = text});
     unsigned primary_count = 0;
     for (const auto& d : actual.native_dependencies) {
