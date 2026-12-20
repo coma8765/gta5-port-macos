@@ -771,6 +771,20 @@ void integer_lanes() {
 }
 
 void avx2_integer_moves() {
+    auto pairs = program({
+        0xc5, 0xfe, 0x6f, 0x07, // vmovdqu (%rdi), %ymm0
+        0xc4, 0xe2, 0x7d, 0x59, 0xc0, // vpbroadcastq %xmm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x20,
+        0xc5, 0xfd, 0x6c, 0x07, // vpunpcklqdq (%rdi), %ymm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    pairs->write(data, std::bit_cast<Ymm>(Words{1,2,3,4,5,6,7,8}));
+    auto pt = pairs->create({.rip = code, .rdi = data});
+    check(run(*pairs, pt, 6).reason == Reason::service &&
+          read(*pairs, data + 32) == std::bit_cast<Ymm>(Words{1,2,1,2,1,2,1,2}) &&
+          read(*pairs, data) == std::bit_cast<Ymm>(Words{1,2,1,2,1,2,5,6}),
+          "VPBROADCASTQ aliased source and VPUNPCKLQDQ independent lanes");
+
     auto route = program({
         0xc5, 0xfe, 0x6f, 0x07, // vmovdqu (%rdi), %ymm0
         0xc4, 0xe3, 0x7d, 0x05, 0xc8, 0x09, // vpermilpd $9, %ymm0, %ymm1
