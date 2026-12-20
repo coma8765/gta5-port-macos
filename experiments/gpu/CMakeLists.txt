@@ -341,6 +341,12 @@ if(APPLE)
         target_link_libraries(gpu_observed_test PRIVATE gpu_batch_renderer)
         add_test(NAME gpu.observed.batch COMMAND gpu_observed_test)
 
+        add_executable(gpu_realtime_light_mask_test ../../tests/gpu/realtime_light_mask.mm)
+        target_compile_options(gpu_realtime_light_mask_test PRIVATE -fobjc-arc)
+        target_link_libraries(gpu_realtime_light_mask_test PRIVATE gpu_compiled_artifact)
+        add_test(NAME gpu.realtime.light_mask COMMAND gpu_realtime_light_mask_test)
+        set_tests_properties(gpu.realtime.light_mask PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
         add_executable(gpu_compiled_scissor_test ../../tests/gpu/compiled_scissor.mm)
         target_compile_options(gpu_compiled_scissor_test PRIVATE -fobjc-arc)
         target_link_libraries(gpu_compiled_scissor_test PRIVATE gpu_batch_renderer)
