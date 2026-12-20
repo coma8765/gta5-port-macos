@@ -194,6 +194,25 @@ class Session {
     services::Counter counter;
     services::SystemStatus system_status;
     services::ThreadPad thread_pad;
+    struct WaitingParent {
+        unsigned thread;
+        cpu::Registers state;
+        uint64_t return_pc;
+    };
+    std::optional<WaitingParent> waiting_parent;
+    struct Worker {
+        unsigned thread;
+        cpu::Registers state;
+        uint64_t sentinel;
+        uint64_t payload{};
+    };
+    // Bounded cooperative pool. A slot is never recycled within a launch.
+    std::array<Worker, 16> parked{};
+    static constexpr uint64_t worker_stack_offset = 0x2000;
+    static constexpr uint64_t worker_stack_top = worker_stack_offset + 0x40000;
+    size_t parked_count{};
+    std::optional<WaitingParent> joining;
+    Worker* joined_worker{};
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
     bool returned_intent{};
@@ -320,6 +339,15 @@ public:
     bool init_env_returned() const { return returned; }
     void preopen(uint64_t handle, std::vector<uint8_t> data);
     Event run_services(uint64_t stop = 0);
+    // Cooperative _Pad operations after the caller validates the import,
+    // executable entry and guest layout. Mapping failures abort the session.
+    void construct_pad(uint64_t pad) { thread_pad.construct(engine.memory(), pad); }
+    void destroy_pad(uint64_t pad) { thread_pad.destroy(engine.memory(), pad); }
+    void launch_worker(const Event&, uint64_t entry, uint64_t tls, uint64_t sentinel);
+    void signal_worker(const Event&);
+    Event resume_launch(const Event&, uint64_t pad, uint64_t payload = 0);
+    void join_worker(const Event&);
+    Event resume_join(const Event&);
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
