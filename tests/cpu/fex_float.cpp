@@ -29,7 +29,7 @@ void differential(bool aot) {
     }
 
     uint64_t pc = code;
-    auto packed = [&](const char* name, std::initializer_list<uint8_t> op, Vector dst,
+    auto memory_op = [&](const char* name, std::initializer_list<uint8_t> op, Vector dst,
                       Vector src, uint32_t mode, Vector expected = {}, unsigned offset = 0) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
@@ -51,11 +51,11 @@ void differential(bool aot) {
             auto id = cpu->create({.rip = pc, .rdi = data + offset});
             const auto deadline = std::chrono::steady_clock::now() + 3s;
             auto before = cpu->run(id, 3, deadline);
-            check(before.reason == Reason::budget && before.state.rip == entry, "before packed");
+            check(before.reason == Reason::budget && before.state.rip == entry, "before arithmetic");
             auto after = cpu->run(id, 1, deadline);
             check(after.reason == Reason::budget && after.state.rip == entry + op.size(), name);
             auto end = cpu->run(id, 4, deadline);
-            check(end.reason == Reason::service && end.state.rip == pc + program.size(), "packed return");
+            check(end.reason == Reason::service && end.state.rip == pc + program.size(), "arithmetic return");
             Bytes saved;
             cpu->read(data + offset, saved);
             auto result = std::bit_cast<State>(saved);
@@ -73,21 +73,44 @@ void differential(bool aot) {
     const std::initializer_list<uint8_t> mul{0xc5,0xf8,0x59,0x47,0x40};
     const Vector a{0xbf80000040000000, 0x8000000000000000}; // 2, -1, +0, -0
     const Vector b{0x3f800000c0000000, 0x80000000bf800000}; // -2, 1, -1, -0
-    packed("VADDPS exact", add, a, b, 0x1f84, {0, 0x80000000bf800000});
-    packed("VADDPS unaligned", add, a, b, 0x1f84, {0, 0x80000000bf800000}, 1);
-    packed("VMULPS exact", mul, a, b, 0x1f84, {0xbf800000c0800000, 0x80000000});
-    packed("VADDPS C4", {0xc4,0xe1,0x78,0x58,0x47,0x40}, a, b, 0x1f84, {0, 0x80000000bf800000});
-    packed("VMULPS different lhs", {0xc5,0xf0,0x59,0x47,0x40}, a, b, 0x1f80);
-    packed("VADDPS dirty high", add, {1ULL << 30, 0, 1, 2}, b, 0x1f80);
-    packed("VADDPS rounding", add, a, {0x33000000}, 0x5f80);
-    packed("VADDPS inexact", add, a, {0x33000000}, 0x1f80);
-    packed("VADDPS sticky precision", add, a, {0x33000000}, 0x1fa0);
-    packed("VADDPS last lane sNaN", add, a, {0, 0x7f81234500000000}, 0x1f80);
-    packed("VMULPS infinity by zero", mul, a, {0, 0x7f800000}, 0x1f80);
-    packed("VMULPS denormal", mul, a, {1}, 0x1f80);
-    packed("VMULPS overflow", mul, a, {0x7f7fffff}, 0x1fa0);
-    packed("VMULPS exact tiny", mul, {0x00800000}, {0x3f000000}, 0x1fa0);
-    packed("VMULPS rounded tiny", mul, {0x00800001}, {0x3f000000}, 0x1fa0);
+    memory_op("VADDPS exact", add, a, b, 0x1f84, {0, 0x80000000bf800000});
+    memory_op("VADDPS unaligned", add, a, b, 0x1f84, {0, 0x80000000bf800000}, 1);
+    memory_op("VMULPS exact", mul, a, b, 0x1f84, {0xbf800000c0800000, 0x80000000});
+    memory_op("VADDPS C4", {0xc4,0xe1,0x78,0x58,0x47,0x40}, a, b, 0x1f84, {0, 0x80000000bf800000});
+    memory_op("VMULPS different lhs", {0xc5,0xf0,0x59,0x47,0x40}, a, b, 0x1f80);
+    memory_op("VADDPS dirty high", add, {1ULL << 30, 0, 1, 2}, b, 0x1f80);
+    memory_op("VADDPS rounding", add, a, {0x33000000}, 0x5f80);
+    memory_op("VADDPS inexact", add, a, {0x33000000}, 0x1f80);
+    memory_op("VADDPS sticky precision", add, a, {0x33000000}, 0x1fa0);
+    memory_op("VADDPS last lane sNaN", add, a, {0, 0x7f81234500000000}, 0x1f80);
+    memory_op("VMULPS infinity by zero", mul, a, {0, 0x7f800000}, 0x1f80);
+    memory_op("VMULPS denormal", mul, a, {1}, 0x1f80);
+    memory_op("VMULPS overflow", mul, a, {0x7f7fffff}, 0x1fa0);
+    memory_op("VMULPS exact tiny", mul, {0x00800000}, {0x3f000000}, 0x1fa0);
+    memory_op("VMULPS rounded tiny", mul, {0x00800001}, {0x3f000000}, 0x1fa0);
+
+    // Unicorn delegates these VEX memory operands to SSE_HELPER_S. Pin the
+    // destructive result, all preserved lanes and visible MXCSR, including
+    // inexact arithmetic with a clear precision flag and a distinct vvvv.
+    const Vector dirty{0xbeefbeef3f800001, 0x42, 0x43, 0x44};
+    memory_op("VMULSS destructive inexact", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1f80,
+              {0xbeefbeef3f800002, 0x42, 0x43, 0x44});
+    memory_op("VMULSS destructive sticky C4", {0xc4,0xe1,0x72,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1fa4,
+              {0xbeefbeef3f800002, 0x42, 0x43, 0x44});
+    memory_op("VADDSS destructive", {0xc5,0xf2,0x58,0x47,0x40}, dirty, {0xbf800000}, 0x1f80,
+              {0xbeefbeef34000000, 0x42, 0x43, 0x44});
+    memory_op("VSUBSS destructive", {0xc5,0xf2,0x5c,0x47,0x40}, dirty, {0x3f800000}, 0x1f84,
+              {0xbeefbeef34000000, 0x42, 0x43, 0x44});
+    memory_op("VDIVSS destructive", {0xc5,0xf2,0x5e,0x47,0x40}, dirty, {0x40000000}, 0x1f84,
+              {0xbeefbeef3f000001, 0x42, 0x43, 0x44});
+    memory_op("VMULSS dirty high sNaN", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x7f812345}, 0x1f80);
+    memory_op("VMULSS dirty high rounding", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x5f80);
+    memory_op("VMULPS destructive inexact", {0xc5,0xf0,0x59,0x47,0x40},
+              {0xbf8000003f800001, 0x8000000000000000, 12, 13},
+              {0x3f8000003f800001, 0x80000000bf800000}, 0x1f80,
+              {0xbf8000003f800002, 0x80000000, 12, 13});
+    memory_op("VADDPS destructive high", {0xc5,0xf0,0x58,0x47,0x40},
+              {a[0], a[1], 12, 13}, b, 0x1f80, {0, 0x80000000bf800000, 12, 13});
 
     auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
                      uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,

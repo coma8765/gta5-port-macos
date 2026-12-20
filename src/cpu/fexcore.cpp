@@ -483,10 +483,9 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                 if (!b.fp.length) {
                     FexOperand access;
                     b.fp = decode_legacy_float({p, left}, access);
-                    if (!b.fp.length) b.fp = decode_scalar_access({p, left}, access);
                     if (b.fp.length) {
                         b.regs.read = access.inputs;
-                        b.zero_high = 1u << b.fp.dest;
+                        if (!b.fp.legacy_arithmetic) b.zero_high = 1u << b.fp.dest;
                         if (access.length) b.accesses[b.nmem++].op = access;
                     }
                 }
@@ -1373,14 +1372,14 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if ((mxcsr & ~63u) != 0x1f80) return decline(Decline::fp_mode);
             if (b.fp.packed) {
                 const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
-                if (!b.fp.packed_memory(s.xmm.sse.data, host, mxcsr)) return decline(Decline::fp_input);
+                if (!b.fp.packed_memory(s.xmm.sse.data, host)) return decline(Decline::fp_input);
                 ++x.packed_ops;
                 ++x.loads;
-            } else if (b.fp.opcode == 0x5c) {
+            } else if (b.fp.legacy_arithmetic) {
                 const uint32_t word = b.nmem
                     ? FexAddress::capture(reinterpret_cast<const uint8_t*>(values[0]), false)
                     : s.xmm.sse.data[b.fp.rhs][0];
-                if (!b.fp.subtract(s.xmm.sse.data, word, mxcsr)) return decline(Decline::fp_input);
+                if (!b.fp.legacy_scalar(s.xmm.sse.data, word)) return decline(Decline::fp_input);
                 x.loads += b.nmem;
             } else if (b.fp.opcode == 0x2a) {
                 const uint32_t word = b.nmem
@@ -1389,28 +1388,27 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 if (!b.fp.convert_i32(s.xmm.sse.data, word)) return decline(Decline::fp_input);
                 x.loads += b.nmem;
             } else if (b.nmem) {
-                // Only one preflighted, naturally aligned scalar input.
+                // A register operation folded with a preceding VMOVSS/SD.
                 const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
                 const auto loaded = FexAddress::capture(host, b.accesses[0].op.width == 8);
-                if (!checked_scalar(b.fp, s.xmm.sse.data, mxcsr, loaded, b.count == 2)) {
-                    if (b.count == 2) {
-                        // The preceding VMOV already read its source. Commit its
-                        // payload once, then hand off at the scalar instruction.
-                        auto& lane = s.xmm.sse.data[b.fp.rhs];
-                        lane[0] = loaded;
-                        lane[1] = 0;
-                        dirty.vwrite |= 1u << b.fp.rhs;
-                        ++x.loads;
-                        ++x.fp_insns;
-                        --r.remaining;
-                        r.pc += b.accesses[0].op.length;
-                    }
+                const bool completed = b.fp.execute(s.xmm.sse.data, mxcsr, &loaded);
+                auto& lane = s.xmm.sse.data[b.fp.rhs];
+                lane[0] = loaded;
+                lane[1] = 0;
+                ++x.loads;
+                if (!completed) {
+                    // Commit the captured move once and resume at arithmetic.
+                    dirty.vwrite |= 1u << b.fp.rhs;
+                    ++x.fp_insns;
+                    --r.remaining;
+                    r.pc += b.accesses[0].op.length;
                     return decline(Decline::fp_input);
                 }
-                ++x.loads;
             } else if (!b.fp.execute(s.xmm.sse.data, mxcsr)) return decline(Decline::fp_input);
-            std::memset(s.avx_high[b.fp.dest], 0, 16);
-            changed_fp = true;
+            if (!b.fp.legacy_arithmetic) {
+                std::memset(s.avx_high[b.fp.dest], 0, 16);
+                changed_fp = true;
+            }
             x.fp_insns += b.count;
         } else {
             const bool conditional = b.conditional || (pair && pair->tail->conditional);

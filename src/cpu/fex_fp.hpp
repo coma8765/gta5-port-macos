@@ -8,20 +8,22 @@
 #endif
 
 namespace ps5::cpu {
-// Floating-point operations run on the resident split-AVX frame. The caller clears
-// YMMH only on success. A decline leaves both the frame and MXCSR untouched.
+// Floating-point operations run on the resident split-AVX frame. Only corrected
+// VEX operations clear YMMH. A decline leaves both the frame and MXCSR untouched.
 struct FexFloat {
     unsigned length{}, dest{};
     uint16_t inputs{};
     unsigned lhs{}, rhs{}, opcode{};
-    bool fp64{}, packed{};
+    bool fp64{}, packed{}, legacy_arithmetic{};
 
-    // Like VSUBSS, the reference can use destructive SSE semantics. Only
-    // commit if every lane agrees and the guest exception flags cannot change.
-    bool packed_memory(uint64_t (*xmm)[2], const uint8_t* host, uint32_t mxcsr) const {
+    // The pinned Unicorn SSE_HELPER_S writes d = op(d,s), leaving all other
+    // lanes (including YMMH) untouched. SoftFloat records exceptions in
+    // sse_status, not the mxcsr field read by STMXCSR and uc_reg_read.
+    // Keep that compatibility behavior even for inexact results. These
+    // helpers never handle corrected VEX register or VMOV+arithmetic pairs.
+    bool packed_memory(uint64_t (*xmm)[2], const uint8_t* host) const {
 #if defined(__APPLE__) && defined(__aarch64__)
         auto& dst = xmm[dest];
-        if (lhs != dest && (dst[0] != xmm[lhs][0] || dst[1] != xmm[lhs][1])) return false;
         auto unusual = [](uint32x4_t bits) {
             auto mag = vandq_u32(bits, vdupq_n_u32(0x7fffffff));
             // Subtracting one wraps both signed zeros out of the subnormal range.
@@ -33,26 +35,17 @@ struct FexFloat {
         // Preserve guest load ordering, including unaligned m128 operands.
         asm volatile("ldr %q0, [%1]\n\tdmb ishld" : "=w"(b) : "r"(host) : "memory");
         if (vmaxvq_u32(vorrq_u32(unusual(a), unusual(b)))) return false;
-        uint64_t control, saved, flags;
+        uint64_t control, saved;
         asm volatile("mrs %0, fpcr" : "=r"(control));
         if (control) return false;
         if (opcode == 0x58) {
-            asm volatile("mrs %0, fpsr\n\tmsr fpsr, xzr\n\t"
-                         "fadd %2.4s, %3.4s, %4.4s\n\t"
-                         "mrs %1, fpsr\n\tmsr fpsr, %0"
-                         : "=&r"(saved), "=r"(flags), "=w"(result)
-                         : "w"(a), "w"(b) : "memory");
+            asm volatile("mrs %0, fpsr\n\tfadd %1.4s, %2.4s, %3.4s\n\tmsr fpsr, %0"
+                         : "=&r"(saved), "=w"(result) : "w"(a), "w"(b) : "memory");
         } else {
-            asm volatile("mrs %0, fpsr\n\tmsr fpsr, xzr\n\t"
-                         "fmul %2.4s, %3.4s, %4.4s\n\t"
-                         "mrs %1, fpsr\n\tmsr fpsr, %0"
-                         : "=&r"(saved), "=r"(flags), "=w"(result)
-                         : "w"(a), "w"(b) : "memory");
+            asm volatile("mrs %0, fpsr\n\tfmul %1.4s, %2.4s, %3.4s\n\tmsr fpsr, %0"
+                         : "=&r"(saved), "=w"(result) : "w"(a), "w"(b) : "memory");
         }
-        // Only IXC is safe when guest PE is already sticky. Exact
-        // subnormal results need a separate check even with a clear FPSR.
-        if ((flags & ~16ULL) || ((flags & 16) && !(mxcsr & 32)) ||
-            vmaxvq_u32(unusual(result))) return false;
+        if (vmaxvq_u32(unusual(result))) return false;
         std::memcpy(dst, &result, sizeof(result));
         return true;
 #else
@@ -76,34 +69,42 @@ struct FexFloat {
         return true;
     }
 
-    // The reference handles VSUBSS as SSE SUBSS. Its first operand and
-    // merge lanes come from the destination and its high YMM half survives.
-    // The dispatcher checks zero YMMH and default masked MXCSR before entry.
-    // Admit only equivalent operands and effects, including sticky precision.
-    bool subtract(uint64_t (*xmm)[2], uint32_t word, uint32_t mxcsr) const {
+    bool legacy_scalar(uint64_t (*xmm)[2], uint32_t word) const {
 #if defined(__APPLE__) && defined(__aarch64__)
         auto& dst = xmm[dest];
-        if (lhs != dest && (dst[0] != xmm[lhs][0] || dst[1] != xmm[lhs][1])) return false;
         auto ordinary = [](uint32_t bits) {
             const unsigned exponent = (bits >> 23) & 255;
             return !(bits << 1) || (exponent && exponent != 255);
         };
         const uint32_t left = dst[0];
-        if (!ordinary(left) || !ordinary(word)) return false;
-        uint64_t control, saved, flags;
+        if (!ordinary(left) || !ordinary(word) || (opcode == 0x5e && !(word << 1))) return false;
+        uint64_t control, saved;
         asm volatile("mrs %0, fpcr" : "=r"(control));
         if (control) return false;
+        const auto a = std::bit_cast<float>(left), b = std::bit_cast<float>(word);
         float result;
-        asm volatile("mrs %0, fpsr\n\t"
-                     "msr fpsr, xzr\n\t"
-                     "fsub %s2, %s3, %s4\n\t"
-                     "mrs %1, fpsr\n\t"
-                     "msr fpsr, %0"
-                     : "=&r"(saved), "=r"(flags), "=w"(result)
-                     : "w"(std::bit_cast<float>(left)), "w"(std::bit_cast<float>(word))
-                     : "memory");
+        switch (opcode) {
+        case 0x59:
+            asm volatile("mrs %0, fpsr\n\tfmul %s1, %s2, %s3\n\tmsr fpsr, %0"
+                         : "=&r"(saved), "=w"(result) : "w"(a), "w"(b) : "memory");
+            break;
+        case 0x58:
+            asm volatile("mrs %0, fpsr\n\tfadd %s1, %s2, %s3\n\tmsr fpsr, %0"
+                         : "=&r"(saved), "=w"(result) : "w"(a), "w"(b) : "memory");
+            break;
+        case 0x5c:
+            asm volatile("mrs %0, fpsr\n\tfsub %s1, %s2, %s3\n\tmsr fpsr, %0"
+                         : "=&r"(saved), "=w"(result) : "w"(a), "w"(b) : "memory");
+            break;
+        case 0x5e:
+            asm volatile("mrs %0, fpsr\n\tfdiv %s1, %s2, %s3\n\tmsr fpsr, %0"
+                         : "=&r"(saved), "=w"(result) : "w"(a), "w"(b) : "memory");
+            break;
+        default:
+            return false;
+        }
         const auto bits = std::bit_cast<uint32_t>(result);
-        if (!ordinary(bits) || ((flags & 16) && !(mxcsr & 32))) return false;
+        if (!ordinary(bits)) return false;
         dst[0] = (dst[0] & 0xffffffff00000000ULL) | bits;
         return true;
 #else
@@ -215,12 +216,17 @@ inline FexFloat decode_legacy_float(std::span<const uint8_t> bytes, FexOperand& 
            : bytes[0] != 0xc5) return {};
     const auto op = bytes[i - 1];
     const bool packed = (op == 0x58 || op == 0x59) && (bytes[i - 2] & 7) == 0 && bytes[i] < 0xc0;
-    if (!packed && ((op != 0x5c && op != 0x2a) || (bytes[i - 2] & 7) != 2)) return {};
+    const bool scalar_memory = bytes[i] < 0xc0 && (op == 0x58 || op == 0x59 || op == 0x5e);
+    if (!packed && ((!scalar_memory && op != 0x5c && op != 0x2a) || (bytes[i - 2] & 7) != 2))
+        return {};
     const unsigned rex = (~bytes[1] >> 5) & (c4 ? 7 : 4);
     const unsigned dst = ((bytes[i] >> 3) & 7) | ((rex & 4) << 1);
     const unsigned lhs = (~bytes[i - 2] & 120) >> 3;
     const unsigned rhs = (bytes[i] & 7) | ((rex & 1) << 3);
-    unsigned inputs = (1u << dst) | (1u << lhs);
+    // Only conversion checks the VEX merge source. Destructive arithmetic
+    // reads the old destination including all retained lanes.
+    unsigned inputs = 1u << dst;
+    if (op == 0x2a) inputs |= 1u << lhs;
     unsigned length = i + 1;
     if (bytes[i] < 0xc0) {
         access = decode_address(bytes, i, rex, {.width = packed ? 16u : 4u, .unaligned = packed});
@@ -231,44 +237,7 @@ inline FexFloat decode_legacy_float(std::span<const uint8_t> bytes, FexOperand& 
     } else {
         inputs |= 1u << rhs; // VSUBSS reads an XMM register
     }
-    return {length, dst, uint16_t(inputs), lhs, rhs, op, false, packed};
-}
-
-// Memory scalar arithmetic is delegated to legacy SSE in the reference.
-// Require the same destructive operand and a zero high half. Restrict the
-// direct form to ordinary finite arithmetic with no observable MXCSR change.
-inline FexFloat decode_scalar_access(std::span<const uint8_t> bytes, FexOperand& access) {
-    if (bytes.size() < 4 || bytes[0] != 0xc5 || (bytes[1] & 7) != 2) return {};
-    const unsigned opcode = bytes[2], lhs = (~bytes[1] & 120) >> 3;
-    if (opcode != 0x58 && opcode != 0x59 && opcode != 0x5e) return {};
-    access = decode_address(bytes, 3, (~bytes[1] >> 5) & 4, {.width = 4});
-    if (!access.length || lhs != access.reg) return {};
-    return {access.length, lhs, uint16_t(1u << lhs), lhs, 0, opcode, false};
-}
-
-inline bool checked_scalar(const FexFloat& fp, uint64_t (*xmm)[2], uint32_t& mxcsr,
-                           const uint64_t loaded, bool pair) {
-    if (pair) {
-        // A register FMA or arithmetic consuming a preceding VMOVSS/SD.
-        // Commit both destinations together only after the helper succeeds.
-        if (!fp.execute(xmm, mxcsr, &loaded)) return false;
-        xmm[fp.rhs][0] = loaded;
-        xmm[fp.rhs][1] = 0;
-        return true;
-    }
-    auto ordinary = [](uint32_t word) {
-        const auto e = word >> 23 & 255;
-        return !(word << 1) || (e && e != 255);
-    };
-    uint64_t* dst = xmm[fp.dest];
-    if (!ordinary(dst[0]) || !ordinary(loaded)) return false;
-    const uint64_t saved = dst[0];
-    uint32_t status = mxcsr;
-    if (!fp.execute(xmm, status, &loaded)) return false;
-    if (status == mxcsr && ordinary(dst[0])) return true;
-    // Merge source aliases dest, so the remaining lanes are unchanged.
-    dst[0] = saved;
-    return false;
+    return {length, dst, uint16_t(inputs), lhs, rhs, op, false, packed, op != 0x2a};
 }
 
 }
