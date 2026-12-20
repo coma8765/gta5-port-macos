@@ -59,16 +59,23 @@ try these operations on immutable guest code.
 * The native instruction guard routes candidate instructions to the adapter.
   Unsupported blocks stay on Unicorn. A static C++ executor consumes the decoded
   operations. No writable executable memory is created by this adapter.
+* For immutable instructions that need no correction, the adapter remembers
+  the instruction length and batching mode in the text cache. It bypasses the
+  lookup for a service stop or a checkpoint inside the longest copy or fill pattern. Replacing code invalidates
+  the text slot and its decisions. Failed runtime attempts are never cached.
 
-The launcher prints `native_block_iterations` and `native_string_bytes` at teardown.
+The launcher prints `native_block_iterations`, `native_string_bytes` and
+`plain_instruction_hits` at teardown.
 A zero count means the corresponding path did no work for that workload.
 
 ## Profile-guided compilation
 
 Use Apple Clang and a configured Release build. Keep the training directory
 private and fresh. The following trains on generated inputs. To include a
-representative workload, also run the instrumented launcher with the same
-`LLVM_PROFILE_FILE` environment variable before merging the profiles.
+representative workload, also run the instrumented launcher with a separate
+profile path using `%p` for the process ID. Merge only the launcher profile
+and the generated workload below. CPU qualification runs child processes
+whose profiles can otherwise dominate the training data.
 
 ```sh
 profiles=$(mktemp -d)

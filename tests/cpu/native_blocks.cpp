@@ -66,6 +66,12 @@ void decision_cache() {
     run(next(),1,2);
     run(next(),1,2);
     run(next(),1,3);
+    if (m.step(next(),10,code+100).reason!=Reason::service ||
+        native_block_stats(*m.cpu).plain_hits!=4)
+        throw std::runtime_error("distant checkpoint prevented cache reuse");
+    if (m.step(next(),10,code+3).reason!=Reason::stopped ||
+        native_block_stats(*m.cpu).plain_hits!=4)
+        throw std::runtime_error("near checkpoint was cached");
 }
 
 void controls(bool guard) {

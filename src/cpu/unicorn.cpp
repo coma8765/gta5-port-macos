@@ -529,7 +529,10 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         const auto* op = self.checked.cached_text(pc);
         // Cache only a static rejection. Stops, cancellation and accounting
         // have already run and a failed dynamic fast path is never cached.
-        if (self.blocks && op && !self.service_stop && !self.checkpoint) {
+        // Only the copy/fill classifiers depend on the distance to a
+        // checkpoint. Keep all decisions within either span uncached.
+        constexpr auto span = std::max(forward_copy::width, forward_copy::fill_width);
+        if (self.blocks && op && !self.service_stop && self.checkpoint - pc >= span) {
             auto& decision = self.checked.decision(pc);
             const auto key = uint8_t(size | (self.batch_complement_copy ? 16 : 0));
             if (decision == key) {
