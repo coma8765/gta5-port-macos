@@ -55,7 +55,8 @@ inline Float4Buffer phase_buffer(const CommandEvent& draw) {
 namespace draw_detail {
 template<class OnDispatch>
 DrawRequirements collect_geometry(const SubmissionCapture& capture, OnDispatch on_dispatch,
-                                   FramePolicy policy = FramePolicy::generic) {
+                                   FramePolicy policy = FramePolicy::generic,
+                                   bool reuse_shader_proof = false) {
     if (policy != FramePolicy::generic) throw Error{"invalid_geometry_policy", 0};
     fragment_resource::validate_capture(capture);
     std::vector<Snapshot> memory;
@@ -75,6 +76,17 @@ DrawRequirements collect_geometry(const SubmissionCapture& capture, OnDispatch o
         result.ranges.push_back({address, size, captured});
         return result.ranges.size() - 1;
     };
+    std::vector<std::pair<Word, Word>> vertex_programs, fragment_programs;
+    auto validate_program = [&](const CommandEvent& draw, bool vertex) {
+        using namespace fragment_resource;
+        const auto binding = reduced_draw_binding(capture, draw, vertex);
+        auto& checked = vertex ? vertex_programs : fragment_programs;
+        const auto key = std::pair{binding.lo, binding.hi};
+        if (std::ranges::find(checked, key) != checked.end()) return;
+        const auto entry = lookup(capture, binding, vertex);
+        if (vertex) (void)extract_program(entry, Profile::primitive);
+        checked.push_back(key);
+    };
     for (const auto& event : frame.events) {
         const auto* cmd = std::get_if<CommandEvent>(&event);
         if (!cmd) continue;
@@ -88,8 +100,16 @@ DrawRequirements collect_geometry(const SubmissionCapture& capture, OnDispatch o
         // The primitive decoder proves the known layout before the generic
         // path interprets the V# descriptor pointer. Fragment profile/code
         // identification is intentionally deferred to scalar enrichment.
-        resolve_primitive_vertex(capture, *cmd);
-        fragment_resource::bound_entry(capture, *cmd, false);
+        if (reuse_shader_proof) {
+            // A successful registration and primitive code check depends only
+            // on the exact binding and this unchanged capture. Every draw
+            // still checks its own packet boundary and input registers.
+            validate_program(*cmd, true);
+            validate_program(*cmd, false);
+        } else {
+            resolve_primitive_vertex(capture, *cmd);
+            fragment_resource::bound_entry(capture, *cmd, false);
+        }
         const PrimitiveViews views(*cmd, memory, FramePolicy::generic);
         DrawInputs draw{};
         draw.offset = cmd->offset;

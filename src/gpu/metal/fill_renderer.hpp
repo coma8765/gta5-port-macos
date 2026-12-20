@@ -76,7 +76,9 @@ struct FillEncoder {
     FillEncoder(const FillEncoder&) = delete;
     FillEncoder& operator=(const FillEncoder&) = delete;
     int prepare(FillRenderer&, id<MTLCommandBuffer>, const FillBatch&);
+    int prepare(FillRenderer&, id<MTLCommandBuffer>, const FillBatch&, bool recycle_outputs);
     int group(std::size_t first, std::size_t count);
+    int group(std::size_t first, std::size_t count, bool concurrent_if_disjoint);
     const std::vector<Destination>& destinations() const { return buffers; }
 
     // Compatibility path for a prefix without intervening graphics.

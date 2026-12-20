@@ -18,6 +18,26 @@
 #endif
 
 namespace ps5::runtime {
+namespace {
+using Clock = std::chrono::steady_clock;
+
+uint64_t elapsed_microseconds(Clock::duration duration) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+}
+
+class CaptureTimer {
+    uint64_t* elapsed;
+    Clock::time_point started;
+
+public:
+    CaptureTimer(LiveCpuTiming* timing, uint64_t LiveCpuTiming::*field)
+        : elapsed(timing ? &(timing->*field) : nullptr),
+          started(elapsed ? Clock::now() : Clock::time_point{}) {}
+    ~CaptureTimer() {
+        if (elapsed) *elapsed = elapsed_microseconds(Clock::now() - started);
+    }
+};
+}
 DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture& capture) {
     DynamicFrameMetadata result{.queue_id = capture.queue_id, .sequence = capture.sequence};
     gpu::validate_submission(capture, gpu::runtime_layout(capture.origin));
@@ -116,7 +136,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         const services::DirectMemory& direct_memory, const services::Shader& shaders,
         gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
         DrawInputRecording* recording, bool after_suspend,
-        std::optional<LinearTextureUpload> linear_upload) {
+        std::optional<LinearTextureUpload> linear_upload, LiveCpuTiming* timing, bool optimize_capture) {
     DynamicCaptureStatus status{};
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
     const bool full_frame_capture = recording != nullptr;
@@ -125,8 +145,12 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
 #endif
     status.attempted = true;
     DynamicVertexAuthority authority{};
-    if (!capture_dynamic_submission(engine, direct_memory, shaders, capture, dynamic_agc_state,
-                                    &authority)) {
+    const bool has_provenance = [&] {
+        CaptureTimer timer(timing, &LiveCpuTiming::provenance_us);
+        return capture_dynamic_submission(engine, direct_memory, shaders, capture,
+                                          dynamic_agc_state, &authority);
+    }();
+    if (!has_provenance) {
         if (recording) recording->reason = "unverified_dynamic_provenance";
         status.authority_reason = "unverified_dynamic_provenance";
         return status;
@@ -134,16 +158,23 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     bool geometry_arithmetic_unavailable = false;
     const char* geometry_reason = nullptr;
     try {
-        const auto geometry = capture_agc_geometry_inputs(engine, direct_memory, capture,
-                                                          authority.top, authority);
-        capture = geometry.capture;
+        auto geometry = [&] {
+            CaptureTimer timer(timing, &LiveCpuTiming::geometry_us);
+            return capture_agc_geometry_inputs(engine, direct_memory, capture,
+                                               authority.top, authority, optimize_capture);
+        }();
+        capture = std::move(geometry.capture);
         // Scalar enrichment is independent of primitive arithmetic. Preserve
         // any successful scalar snapshot even when dimensions/viewport are
         // not renderable, but never run the full capture in that case.
-        const auto first = capture_agc_first_draw_inputs(
-            engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture,
-            after_suspend ? gpu::WindowOffset::verified_reset_zero : gpu::WindowOffset::unknown);
-        if (!first.failure) capture = first.capture;
+        auto first = [&] {
+            CaptureTimer timer(timing, &LiveCpuTiming::first_draw_us);
+            return capture_agc_first_draw_inputs(
+                engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture,
+                after_suspend ? gpu::WindowOffset::verified_reset_zero : gpu::WindowOffset::unknown,
+                optimize_capture);
+        }();
+        if (!first.failure) capture = std::move(first.capture);
         else status.first_draw_scalar_reason = first.failure->reason;
         if (first.prefix_failure)
             status.fragment_phase_prefix_reason = first.prefix_failure->reason;
@@ -170,6 +201,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     status.verified = true;
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
     if (recording) {
+        CaptureTimer timer(timing, &LiveCpuTiming::descriptor_us);
         try {
             auto collected = anyps5::smem::stage_live_smem(
                 engine, direct_memory, capture, dynamic_agc_state, authority);
@@ -203,6 +235,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     }
 #endif
     if (recording && (linear_upload || after_suspend)) {
+        CaptureTimer timer(timing, &LiveCpuTiming::sampled_backings_us);
         try {
             const auto frame = decode_dynamic_frame_metadata(capture);
             if (!frame.frame) throw gpu::Error{"missing_linear_upload_frame", 0};
@@ -221,6 +254,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         }
     }
     if (recording && !geometry_arithmetic_unavailable) {
+        CaptureTimer timer(timing, &LiveCpuTiming::draw_inputs_us);
         try {
             recording->enriched = capture_agc_draw_inputs(
                 engine, direct_memory, capture, authority.top, gpu::FramePolicy::generic, &authority);
@@ -235,12 +269,13 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
 }
 
 DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture& capture,
-                                                         DrawInputRecording* recording) {
+                                                         DrawInputRecording* recording,
+                                                         LiveCpuTiming* timing, bool optimize_capture) {
     if (dynamic_agc && dynamic_agc_state.capture_active())
         return capture_dynamic_draw_resources(engine, direct_memory, shaders, capture,
                                               dynamic_agc_state, recording,
                                               capture.sequence > 1 && prior_suspend() == capture.sequence - 1,
-                                              linear_upload);
+                                              linear_upload, timing, optimize_capture);
     PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
     return {};
@@ -271,8 +306,6 @@ void PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRec
 }
 
 namespace {
-using Clock = std::chrono::steady_clock;
-
 void boundary(cpu::Engine& engine, const PreparedStartup& startup, Result& result) {
     // Session checked both the single-byte INT3 and the saved resume PC.
     // Capture the guest CALL return PC and first caller word without resuming.
@@ -338,15 +371,21 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.reason = limits.cancel.stop_requested() ? "cancelled" : "deadline";
             return;
         }
+        auto* timing = result.live_cpu_timing ? &*result.live_cpu_timing : nullptr;
+        CaptureTimer capture_timer(timing, &LiveCpuTiming::capture_us);
         try {
-            result.snapshot_attempt(engine.memory(), startup.origin,
-                site->trap_pc, sequence, site->ranges(result.exit.state));
+            {
+                CaptureTimer timer(timing, &LiveCpuTiming::snapshot_us);
+                result.snapshot_attempt(engine.memory(), startup.origin,
+                    site->trap_pc, sequence, site->ranges(result.exit.state));
+            }
             DrawInputRecording* recording = nullptr;
             if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
                 recording = &result.draw_inputs.emplace();
-            const auto dynamic_status =
-                session.capture_register_resources(*result.submission, recording);
+            const auto dynamic_status = session.capture_register_resources(
+                *result.submission, recording, timing, limits.optimize_live_capture);
             if (dynamic_status.attempted) {
+                CaptureTimer timer(timing, &LiveCpuTiming::metadata_us);
                 publish_dynamic_frame_metadata(
                     result, *result.submission, dynamic_status.verified,
                     dynamic_status.authority_reason, dynamic_status.geometry_reason);
@@ -389,10 +428,21 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         }
         bool stopped_at_submission = false;
         std::string capture_reason;
+        Clock::duration engine_time{};
+        std::optional<Clock::time_point> prior_completion;
+        unsigned prior_ticks{};
         if (live_progression) {
+            if (limits.profile_live_cpu) session.measure_engine_time(engine_time);
             session.set_frame_budget(limits.max_dispatches, limits.timeout);
             if (limits.headless_audio) session.enable_headless_audio();
+            session.stop_after_dcb_return = limits.stop_after_submission_return;
             session.on_dcb = [&](const Event& event, gpu::Word sequence) {
+                if (limits.profile_live_cpu) {
+                    auto& timing = result.live_cpu_timing.emplace();
+                    if (prior_completion) timing.guest_and_services_us = elapsed_microseconds(Clock::now() - *prior_completion);
+                    timing.unicorn_us = elapsed_microseconds(engine_time);
+                    timing.dispatches = session.ticks() - prior_ticks;
+                }
                 result.exit = event.exit;
                 result.return_pc.reset();
                 result.caller_word.reset();
@@ -413,6 +463,11 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 if (limits.continue_submission(result, engine, limits.cancel) == SubmissionDisposition::stop) {
                     capture_reason = "live_submission_stopped";
                     return false;
+                }
+                if (limits.profile_live_cpu) {
+                    prior_completion = Clock::now();
+                    prior_ticks = session.ticks();
+                    engine_time = {};
                 }
                 // The consumer has taken ownership of the accepted capture.
                 // No later fault may be published with those earlier bytes.

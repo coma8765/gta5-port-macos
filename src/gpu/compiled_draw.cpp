@@ -3,13 +3,41 @@
 #include "gpu/shader/fragment_resource.hpp"
 
 namespace ps5::gpu {
-void validate_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& capture,
-                            const CommandEvent& draw) {
+CompiledDrawBindings::CompiledDrawBindings(const SubmissionCapture& capture) : capture(capture) {
+    fragment_resource::validate_capture(capture);
+}
+
+Address CompiledDrawBindings::entry(const CommandEvent& draw, bool is_vertex) {
+    const auto binding = fragment_resource::reduced_draw_binding(capture, draw, is_vertex);
+    auto& stage = is_vertex ? vertex : fragment;
+    const auto key = std::pair{binding.lo, binding.hi};
+    const auto found = stage.find(key);
+    if (found != stage.end()) return found->second;
+    const auto address = fragment_resource::lookup(capture, binding, is_vertex).binding.entry();
+    stage.emplace(key, address);
+    return address;
+}
+
+namespace {
+void validate_identity(const CompiledDraw& compiled, const SubmissionCapture& capture, const CommandEvent& draw) {
     if (compiled.queue != capture.queue_id || compiled.sequence != capture.sequence)
         throw Error{"compiled_draw_capture_mismatch", 0, 0, 0, "artifact"};
     if (compiled.packet_word_offset != draw.offset || compiled.first_vertex != draw.first_vertex() ||
         compiled.vertex_count != draw.count)
         throw Error{"compiled_draw_packet_mismatch", draw.offset, 0, 0, "packet"};
+}
+}
+
+void CompiledDrawBindings::validate(const CompiledDraw& compiled, const CommandEvent& draw) {
+    validate_identity(compiled, capture, draw);
+    if (compiled.vertex.guest_entry != entry(draw, true) ||
+        compiled.fragment.guest_entry != entry(draw, false))
+        throw Error{"compiled_draw_shader_mismatch", draw.offset, 0, 0, "packet"};
+}
+
+void validate_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& capture,
+                            const CommandEvent& draw) {
+    validate_identity(compiled, capture, draw);
     if (compiled.vertex.guest_entry != fragment_resource::bound_entry(capture, draw, true).binding.entry() ||
         compiled.fragment.guest_entry != fragment_resource::bound_entry(capture, draw, false).binding.entry())
         throw Error{"compiled_draw_shader_mismatch", draw.offset, 0, 0, "packet"};

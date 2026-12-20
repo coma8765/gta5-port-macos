@@ -2,6 +2,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "progression.hpp"
+#include "realtime.hpp"
 #include "gpu/fill_dispatch.hpp"
 #include "macos/guest_tiles.hpp"
 #include "runtime/submission_registration.hpp"
@@ -9,8 +10,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
@@ -123,14 +126,9 @@ struct ExpectedResource {
     std::optional<TiledSurface> surface;
     bool last_draw{};
 };
-struct Label {
-    Address address{};
-    size_t offset{}, bytes{};
-    uint64_t value{};
-};
 struct ExpectedEffects {
     std::map<Address, ExpectedResource> resources;
-    std::vector<Label> labels;
+    std::vector<RealtimeLabel> labels;
 };
 
 ExpectedEffects effects(const FrameCommands& frame, const SubmissionCapture& capture) {
@@ -159,7 +157,7 @@ ExpectedEffects effects(const FrameCommands& frame, const SubmissionCapture& cap
         if (sync.kind == SyncOp::write_data || sync.kind == SyncOp::release_mem) {
             const auto base = capture.commands.address;
             const auto size = capture.commands.words.size() * sizeof(Word);
-            require(sync.address >= base && sync.address - base <= size - 4 && sync.bytes == 4,
+            require(size >= 4 && sync.address >= base && sync.address - base <= size - 4 && sync.bytes == 4,
                     "completion_scratch_label_outside_dcb");
             result.labels.push_back({sync.address, sync.offset, 4, sync.value});
         } else if (sync.kind == SyncOp::standalone_release) {
@@ -379,4 +377,229 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
         return nonblack ? SubmissionDisposition::stop : SubmissionDisposition::resume;
     }
 }
+
+namespace {
+using Clock = std::chrono::steady_clock;
+
+uint64_t ns(Clock::time_point time) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+}
+
+uint64_t us(Clock::duration elapsed) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+}
+
+void validate_destinations(const ExpectedEffects& expected, const RealtimeSubmission& submission,
+                           const cpu::Engine& engine) {
+    const auto& capture = submission.capture;
+    constexpr size_t budget = 64u * 1024 * 1024;
+    size_t remaining = budget;
+    Address previous_end = 0;
+    for (const auto& [address, effect] : expected.resources) {
+        require(effect.bytes <= remaining && address >= previous_end &&
+                engine.gpu_writable(address, effect.bytes), "realtime_resource_extent");
+        previous_end = address + effect.bytes;
+        remaining -= effect.bytes;
+        const auto aliases = [&](Address base, size_t bytes) {
+            return bytes && overlaps(address, effect.bytes, base, bytes);
+        };
+        for (const auto* buffer : {&capture.commands, &capture.vertex, &capture.fragment})
+            require(!aliases(buffer->address, buffer->words.size() * sizeof(Word)), "realtime_resource_alias");
+        for (const auto& resource : capture.resources)
+            require(!aliases(resource.address, resource.bytes.size()), "realtime_resource_alias");
+        for (const auto& backing : submission.sampled_backings)
+            require(!aliases(backing.resource.address, backing.resource.bytes.size()), "realtime_resource_alias");
+    }
+    for (const auto& label : expected.labels) {
+        check_resource_range(label.address, label.bytes);
+        require(label.address % label.bytes == 0 && engine.gpu_writable(label.address, label.bytes),
+                "realtime_label_extent");
+        for (const auto& [address, effect] : expected.resources)
+            require(!overlaps(label.address, label.bytes, address, effect.bytes), "realtime_label_alias");
+    }
+}
+
+void validate_completion(const RealtimeCompletion& completed, const RealtimeSubmission& submission,
+                         ExpectedEffects& expected) {
+    const auto& capture = submission.capture;
+    const auto& frame = submission.frame;
+    const auto& attachment = submission.attachment;
+    const auto& surface = attachment.surface;
+    require(completed.queue == capture.queue_id && completed.sequence == capture.sequence &&
+            completed.flip_handle == frame.flip.handle && completed.flip_slot == frame.flip.buffer &&
+            completed.flip_offset == frame.flip.offset && completed.attachment_writer_offset == attachment.draw_offset &&
+            completed.surface == surface && completed.rgba.size() == size_t(surface.row_bytes()) * surface.height,
+            "realtime_completion_identity");
+    require(completed.labels == expected.labels && completed.resources.size() == expected.resources.size(),
+            "realtime_completion_effects");
+    for (const auto& output : completed.resources) {
+        const auto entry = expected.resources.find(output.resource.address);
+        require(entry != expected.resources.end(), "realtime_completion_resource");
+        const auto& effect = entry->second;
+        require(output.resource.bytes.size() == effect.bytes && output.writer_offset == effect.offset &&
+                output.version == effect.version && output.last_draw == effect.last_draw,
+                "realtime_completion_writer");
+        expected.resources.erase(entry);
+    }
+}
+}
+
+struct RealtimeProgression::State {
+    struct Slot {
+        uint64_t issued{}, retired{};
+    };
+    struct Work {
+        const RealtimeSubmission& submission;
+        std::stop_token cancel;
+        RealtimeCompletion completion;
+        std::exception_ptr error;
+        uint64_t renderer_us{};
+        bool done{};
+    };
+
+    RealtimeRender render;
+    RealtimeFrameObserver observe;
+    std::optional<services::VideoBuffers::Registration> registration;
+    std::array<Slot, 2> slots{};
+    Word queue{}, last_sequence{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    Work* active{};
+    bool closing{};
+    std::thread worker;
+
+    State(RealtimeRender renderer, RealtimeFrameObserver observer)
+        : render(std::move(renderer)), observe(std::move(observer)), worker([this] { run(); }) {}
+
+    ~State() {
+        {
+            std::lock_guard lock(mutex);
+            closing = true;
+        }
+        changed.notify_one();
+        worker.join();
+    }
+
+    void run() {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            changed.wait(lock, [&] { return closing || active; });
+            if (closing) return;
+            auto& work = *active;
+            lock.unlock();
+            @autoreleasepool {
+                const auto start = Clock::now();
+                try {
+                    require(!work.cancel.stop_requested(), "cancelled");
+                    work.completion = render(work.submission, work.cancel);
+                } catch (...) {
+                    work.error = std::current_exception();
+                }
+                work.renderer_us = us(Clock::now() - start);
+            }
+            lock.lock();
+            work.done = true;
+            active = nullptr;
+            changed.notify_one();
+        }
+    }
+
+    void exchange(Work& work) {
+        std::unique_lock lock(mutex);
+        require(!active && !closing, "realtime_submission_queue_busy");
+        active = &work;
+        changed.notify_one();
+        // The request borrows paused guest snapshots. Cancellation cannot
+        // release those snapshots until the renderer has stopped using them.
+        changed.wait(lock, [&] { return work.done; });
+        if (work.error) std::rethrow_exception(work.error);
+    }
+};
+
+RealtimeProgression::RealtimeProgression(RealtimeRender render, RealtimeFrameObserver observer) {
+    require(bool(render), "realtime_renderer_missing");
+    state = std::make_unique<State>(std::move(render), std::move(observer));
+}
+
+RealtimeProgression::~RealtimeProgression() = default;
+
+SubmissionDisposition RealtimeProgression::submit(const Result& result, cpu::Engine& engine,
+                                                  std::stop_token cancel) try {
+    const auto start = Clock::now();
+    require(!cancel.stop_requested(), "cancelled");
+    require(result.submission_for_file() && result.submission_registration && result.draw_inputs,
+            "realtime_unverified_draw_inputs");
+    // Generic compiled replay can consume the verified register capture
+    // when the optional profile-specific enrichment has no matching profile.
+    const auto& capture = *result.submission_for_file();
+    const auto& registered = *result.submission_registration;
+    auto& s = *state;
+    require(capture.origin == Origin::live && capture.sequence == s.last_sequence + 1 &&
+            capture.sequence > s.last_sequence && (!s.last_sequence || s.queue == capture.queue_id),
+            "realtime_submission_out_of_order");
+    if (!s.registration) s.registration = registered;
+    require(s.registration->handle == registered.handle && s.registration->addresses == registered.addresses &&
+            s.registration->attribute == registered.attribute, "realtime_registration_changed");
+
+    const auto decoded = decode_dynamic_frame_metadata(capture);
+    require(decoded.decoded && decoded.frame, "realtime_submission_decode");
+    const auto& frame = *decoded.frame;
+    const auto attachment = match_registered_attachment(frame, registered);
+    const auto& wait = frame.rendering_wait;
+    require(!wait || wait->index < s.slots.size(), "invalid_live_rendering_wait");
+    const bool after_suspend = frame.reset_state == no_frame_reset_packet;
+    require(!after_suspend || (capture.sequence > 1 && result.submission_suspend_after == capture.sequence - 1),
+            "live_frame_initial_state_unverified");
+    const RealtimeSubmission submission{capture, registered, frame, attachment,
+        result.draw_inputs->sampled_backings, after_suspend};
+
+    auto expected = effects(frame, capture);
+    const auto final = expected.resources.find(attachment.surface.address);
+    require(final != expected.resources.end() && final->second.last_draw &&
+            final->second.surface == attachment.surface && final->second.offset == attachment.draw_offset,
+            "realtime_flip_writer");
+    validate_destinations(expected, submission, engine);
+
+    auto& slot = s.slots.at(frame.flip.buffer);
+    require(slot.issued == slot.retired, "live_flip_slot_still_reserved");
+    const auto slot_ticket = ++slot.issued;
+    const auto wait_ticket = wait ? s.slots.at(wait->index).issued : 0;
+    require(!wait || wait->index == frame.flip.buffer || s.slots.at(wait->index).retired >= wait_ticket,
+            "live_rendering_wait_pending");
+
+    State::Work work{submission, cancel, {}, {}};
+    s.exchange(work);
+    require(!cancel.stop_requested(), "cancelled");
+    validate_completion(work.completion, submission, expected);
+    require(!cancel.stop_requested(), "cancelled");
+
+    const auto writes_start = Clock::now();
+    const auto write = [&](Address address, std::span<const uint8_t> bytes) {
+        require(engine.memory().write(address, bytes) == cpu::CopyResult::ok, "completion_guest_write_failed");
+    };
+    for (const auto& output : work.completion.resources)
+        write(output.resource.address, output.resource.bytes);
+    // Release labels publish the writes to the guest. The guest is still
+    // paused, so a failure at either stage prevents it from using the frame.
+    for (const auto& label : work.completion.labels) {
+        const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(uint64_t)>>(label.value);
+        write(label.address, std::span(bytes).first(label.bytes));
+    }
+    slot.retired = slot_ticket;
+    s.last_sequence = capture.sequence;
+    s.queue = capture.queue_id;
+    const auto retired = Clock::now();
+    if (s.observe) {
+        const auto& completed = work.completion;
+        s.observe({capture.queue_id, capture.sequence, frame.flip.buffer, frame.flip.offset,
+                   capture.sequence, ns(start), ns(retired), work.renderer_us, completed.gpu_us,
+                   us(retired - writes_start), completed.plan_us, completed.encode_us,
+                   completed.wait_us, completed.readback_us, completed.gpu_commit_ns,
+                   completed.gpu_complete_ns}, completed.rgba);
+    }
+    return SubmissionDisposition::resume;
+} catch (const gpu::Error& e) {
+    throw std::runtime_error(e.reason);
+}
+
 }

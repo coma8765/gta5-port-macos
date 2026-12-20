@@ -22,6 +22,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
 
     SurfaceHistory history;
     size_t next_fill = 0;
+    std::optional<size_t> checked_input_offset;
     bool acquired = false;
     std::optional<TiledSurface> preceding_attachment;
     size_t first_unreleased_draw = 0;
@@ -46,7 +47,8 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
         }
         const auto& packet = std::get<CommandEvent>(event);
         writes.require_immutable_inputs(capture.commands.address,
-                                        capture.commands.words.size() * sizeof(Word), memory, packet.offset);
+                                        capture.commands.words.size() * sizeof(Word), memory, packet.offset, checked_input_offset);
+        checked_input_offset = packet.offset;
         if (packet.kind == CommandKind::dispatch) {
             preceding_attachment.reset();
             if (next_fill >= fills.dispatches()) throw Error{"ordered_fill_mismatch", packet.offset};

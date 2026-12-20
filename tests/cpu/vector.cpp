@@ -713,6 +713,9 @@ void rewritten_prefix(bool guest_write) {
     // The first non-VEX instruction primes the immutable page, including
     // the as-yet untranslated NOP. The next thread must see its replacement.
     check(run(*cpu, writer, 2).reason == Reason::service, "prefix priming");
+    std::array<uint8_t, 4> text{};
+    cpu->read(patch, text);
+    check(text == std::array<uint8_t, 4>{0x0f, 0x1f, 0x40, 0x00}, "primed text read");
     if (guest_write) {
         check(run(*cpu, writer, 8).reason == Reason::service, "guest code rewrite");
     } else {
@@ -722,6 +725,8 @@ void rewritten_prefix(bool guest_write) {
               cpu->memory().write(patch, divide) == CopyResult::protected_access,
               "execute-only guest permissions changed");
     }
+    cpu->read(patch, text);
+    check(text == divide, "privileged text read after rewrite");
     const auto result = run(*cpu, reader, 2);
     check(result.reason == Reason::budget && result.state.rip == patch + 4,
           "rewritten VEX instruction budget");

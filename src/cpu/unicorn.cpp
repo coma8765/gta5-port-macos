@@ -72,6 +72,12 @@ public:
                (it->second.flags == 6 || (!writable && it->second.flags == 4));
     }
 
+    const uint8_t* cached_text(uint64_t pc) const {
+        const auto slot = (pc / page_size) % slots;
+        return text_bases[slot] == (pc & ~uint64_t{page_size - 1})
+            ? text_pages[slot].data() + pc % page_size : nullptr;
+    }
+
     // Only whole executable pages without guest write permission qualify.
     const uint8_t* immutable_text(uc_engine* uc, uint64_t pc) {
         const auto base = pc & ~uint64_t{page_size - 1};
@@ -154,17 +160,20 @@ public:
         mappings.merge(replacement);
     }
 
+    // The tag certifies a whole nonwritable text page. Crossing its end
+    // always falls back to the ordinary access path.
+    bool read_cached_text(uint64_t address, std::span<uint8_t> bytes) const {
+        const auto offset = address % page_size;
+        const auto slot = (address / page_size) % slots;
+        if (bytes.size() > page_size - offset || text_bases[slot] != address - offset) return false;
+        std::copy_n(text_pages[slot].data() + offset, bytes.size(), bytes.data());
+        return true;
+    }
+
     // Fetch instruction bytes from executable mappings, including execute-only
     // guest text. Data operands still go through read() and write().
     CopyResult fetch(uint64_t address, std::span<uint8_t> bytes) {
-        // The tag certifies execute permission for the entire page. Keep
-        // cross-page instructions on the checked path for both mappings.
-        const auto offset = address % page_size;
-        const auto slot = (address / page_size) % slots;
-        if (bytes.size() <= page_size - offset && text_bases[slot] == address - offset) {
-            std::copy_n(text_pages[slot].data() + offset, bytes.size(), bytes.data());
-            return CopyResult::ok;
-        }
+        if (read_cached_text(address, bytes)) return CopyResult::ok;
         auto result = validate(address, bytes.size(), 1);
         if (result == CopyResult::ok) engine.read(address, bytes);
         return result;
@@ -202,6 +211,7 @@ class Unicorn final : public Engine {
     Reason reason{};
     const char* detail = "";
 
+
     Context snapshot() {
         uc_context* raw{};
         check(uc_context_alloc(engine.get(), &raw));
@@ -229,60 +239,73 @@ class Unicorn final : public Engine {
     bool at_stop(uint64_t pc) const {
         return pc && (pc == checkpoint || pc == service_stop);
     }
-    static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
-        auto& self = *static_cast<Unicorn*>(arg);
-        self.instruction_pc = pc;
-        self.saved_start.reset();
-        if (self.at_stop(pc)) self.halt(Reason::stopped);
-        else if (!self.remaining) self.halt(Reason::budget);
-        else if (self.cancelled.load(std::memory_order_relaxed))
-            self.halt(Reason::cancelled, "cancelled");
-        else if ((--self.remaining & 1023) == 0 && self.deadline_expired())
-            self.halt(Reason::cancelled, "deadline");
-        else {
-            self.started = true;
-            if (size < 3 || size > 9 || size == 7) return;
-            if (const auto* op = self.checked.immutable_text(uc, pc)) {
+    enum class Correction { none, vex, rounds, paeth, fill, copy };
+
+    static Correction correction(const Unicorn& self, uint64_t pc, uint32_t size, const uint8_t* op) {
+        if (!op || (op[0] & 0xfe) == 0xc4) return Correction::vex;
+        if (self.service_stop) return Correction::none;
+        const auto offset = pc % 4096;
+        if (size == 3) {
+            if (op[0] == 0x8b && offset <= 4096 - 123 && op[1] == 0x45 && op[3] == 0x3b && op[4] == 0x45)
+                return Correction::paeth;
+            if (op[0] == 0x8a && offset <= 4096 - forward_copy::fill_width &&
+                op[1] == 0x4d && self.checkpoint - pc >= forward_copy::fill_width)
+                return Correction::fill;
+        } else if (size == 4) {
 #ifdef __ARM_FEATURE_AES
-                if (!self.service_stop && size == 4 && op[0] == 0x83 && pc % 4096 <= 4096 - aes_rounds::width &&
-                    op[1] == 0x7d && op[3] == 10) {
+            if (op[0] == 0x83 && offset <= 4096 - aes_rounds::width && op[1] == 0x7d && op[3] == 10)
+                return Correction::rounds;
+#endif
+            if (op[0] == 0x48 && offset <= 4096 - forward_copy::width &&
+                op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width)
+                return Correction::copy;
+        }
+        return Correction::none;
+    }
+
+    [[gnu::noinline]] static void apply_correction(
+            uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size, const uint8_t* op, Correction kind) {
+        if (!op) {
+            op = self.checked.immutable_text(uc, pc);
+            kind = correction(self, pc, size, op);
+        }
+        switch (kind) {
+        case Correction::none: return;
+#ifdef __ARM_FEATURE_AES
+        case Correction::rounds: {
 #ifdef PS5_TEST_DEADLINE_POLLS
-                    const auto before = self.remaining;
+            const auto before = self.remaining;
 #endif
-                    if (!aes_rounds::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
-                        self.halt(Reason::fault, "aes_round_commit_failed");
+            if (!aes_rounds::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
+                self.halt(Reason::fault, "aes_round_commit_failed");
 #ifdef PS5_TEST_DEADLINE_POLLS
-                    if (self.remaining < before) ++round_batches;
+            if (self.remaining < before) ++round_batches;
 #endif
-                    return;
-                }
+            return;
+        }
+#else
+        case Correction::rounds: return;
 #endif
-                if (!self.service_stop && size == 3 && op[0] == 0x8b && pc % 4096 <= 4096 - 123 &&
-                    op[1] == 0x45 && op[3] == 0x3b && op[4] == 0x45) {
-                    if (!paeth::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
-                        self.halt(Reason::fault, "paeth_commit_failed");
-                    return;
-                }
-                if (!self.service_stop && size == 3 && op[0] == 0x8a && pc % 4096 <= 4096 - forward_copy::fill_width &&
-                    op[1] == 0x4d && self.checkpoint - pc >= forward_copy::fill_width) {
+        case Correction::paeth:
+            if (!paeth::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
+                self.halt(Reason::fault, "paeth_commit_failed");
+            return;
+        case Correction::fill: {
 #ifdef PS5_TEST_DEADLINE_POLLS
-                    const auto before = self.remaining;
+            const auto before = self.remaining;
 #endif
-                    if (!forward_copy::batch<true>(uc, self.checked, op, self.remaining))
-                        self.halt(Reason::fault, "fill_commit_failed");
+            if (!forward_copy::batch<true>(uc, self.checked, op, self.remaining))
+                self.halt(Reason::fault, "fill_commit_failed");
 #ifdef PS5_TEST_DEADLINE_POLLS
-                    if (self.remaining < before) ++fill_batches;
+            if (self.remaining < before) ++fill_batches;
 #endif
-                    return;
-                }
-                if (!self.service_stop && size == 4 && op[0] == 0x48 && pc % 4096 <= 4096 - forward_copy::width &&
-                    op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width) {
-                    if (!forward_copy::batch(uc, self.checked, op, self.remaining))
-                        self.halt(Reason::fault, "copy_commit_failed");
-                    return;
-                }
-                if ((op[0] & 0xfe) != 0xc4) return;
-            }
+            return;
+        }
+        case Correction::copy:
+            if (!forward_copy::batch(uc, self.checked, op, self.remaining))
+                self.halt(Reason::fault, "copy_commit_failed");
+            return;
+        case Correction::vex:
             const auto step = correct_vex(uc, self.checked, pc, size);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
@@ -291,7 +314,34 @@ class Unicorn final : public Engine {
                 self.fault_address = step.fault;
                 self.halt(Reason::fault, step.detail);
             }
+            return;
         }
+    }
+
+    static void execute_instruction(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
+        self.started = true;
+        if (size < 3 || size > 9 || size == 7) return;
+        const auto* op = self.checked.cached_text(pc);
+        const auto kind = correction(self, pc, size, op);
+        // Keep the common instruction callback a leaf. An unclassified page
+        // or an instruction needing correction takes the outlined path.
+        if (kind != Correction::none) apply_correction(uc, self, pc, size, op, kind);
+    }
+
+    [[gnu::noinline]] static void poll_and_execute(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
+        if (self.deadline_expired()) return self.halt(Reason::cancelled, "deadline");
+        execute_instruction(uc, self, pc, size);
+    }
+
+    static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
+        auto& self = *static_cast<Unicorn*>(arg);
+        self.instruction_pc = pc;
+        self.saved_start.reset();
+        if (self.at_stop(pc)) return self.halt(Reason::stopped);
+        if (!self.remaining) return self.halt(Reason::budget);
+        if (self.cancelled.load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
+        if ((--self.remaining & 1023) == 0) return poll_and_execute(uc, self, pc, size);
+        execute_instruction(uc, self, pc, size);
     }
 
     static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
@@ -314,15 +364,18 @@ class Unicorn final : public Engine {
     }
 
     Registers state() const {
-        auto read = [&](int id) {
-            uint64_t value{};
-            check(uc_reg_read(engine.get(), id, &value));
-            return value;
+        static constexpr std::array<int, 12> registers{
+            UC_X86_REG_RIP, UC_X86_REG_RSP, UC_X86_REG_FS_BASE, UC_X86_REG_RAX,
+            UC_X86_REG_RDI, UC_X86_REG_R11, UC_X86_REG_RSI, UC_X86_REG_RDX,
+            UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RBP,
         };
-        return {read(UC_X86_REG_RIP), read(UC_X86_REG_RSP), read(UC_X86_REG_FS_BASE),
-                read(UC_X86_REG_RAX), read(UC_X86_REG_RDI), read(UC_X86_REG_R11), read(UC_X86_REG_RSI),
-                read(UC_X86_REG_RDX), read(UC_X86_REG_RCX), read(UC_X86_REG_R8), read(UC_X86_REG_R9),
-                read(UC_X86_REG_RBP)};
+        Registers state{};
+        std::array<void*, registers.size()> values{
+            &state.rip, &state.rsp, &state.fs, &state.rax, &state.rdi, &state.r11,
+            &state.rsi, &state.rdx, &state.rcx, &state.r8, &state.r9, &state.rbp,
+        };
+        check(uc_reg_read_batch(engine.get(), registers.data(), values.data(), values.size()));
+        return state;
     }
 
 public:
@@ -417,7 +470,8 @@ public:
     }
 
     void read(uint64_t address, std::span<uint8_t> bytes) override {
-        if (!bytes.empty()) check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
+        if (!bytes.empty() && !checked.read_cached_text(address, bytes))
+            check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
     }
 
     unsigned create(Registers regs) override {
@@ -508,10 +562,9 @@ public:
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
         check(uc_context_restore(engine.get(), context));
-        auto regs = state();
-        if (cancelled.load()) return {Reason::cancelled, regs, "cancelled"};
-        if (Clock::now() >= limit) return {Reason::cancelled, regs, "deadline"};
-        if (!budget) return {Reason::budget, regs, {}};
+        if (cancelled.load()) return {Reason::cancelled, state(), "cancelled"};
+        if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
+        if (!budget) return {Reason::budget, state(), {}};
         deadline = limit;
         remaining = budget;
         checkpoint = stop;
@@ -523,7 +576,8 @@ public:
         rejected_tail_write = false;
         detail = "";
         uc_err result;
-        auto resume = regs.rip;
+        uint64_t resume{};
+        check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &resume));
         for (;;) {
             instruction_pc = UINT64_MAX;
             result = uc_emu_start(engine.get(), resume, UINT64_MAX, 0, 0);
@@ -565,7 +619,7 @@ public:
                             result == UC_ERR_WRITE_PROT))
             write(*saved_start, std::span(saved).first(tail_end - *saved_start));
         check(uc_context_save(engine.get(), context));
-        regs = state();
+        const auto regs = state();
         switch (result) {
         case UC_ERR_OK: break;
         case UC_ERR_READ_UNMAPPED: return {Reason::fault, regs, "read_unmapped", 0, fault_address};

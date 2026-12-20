@@ -35,10 +35,14 @@ struct Limits {
     // Synchronous, borrowed snapshot. Observers must not block guest execution.
     std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
     ContinueSubmission continue_submission{};
+    // Invoked after the guest SubmitDcb RET is checked. Request a clean stop by returning true.
+    std::function<bool(gpu::Word)> stop_after_submission_return{};
     std::function<void(const Result&)> record_submission_attempt{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
+    bool optimize_live_capture{}; // Reuse checks within one paused dynamic submission.
+    bool profile_live_cpu{}; // Collect phase timings in the synchronous submission callback.
 };
 
 // A best-effort diagnostic. The engine and allocations must still belong
@@ -87,6 +91,15 @@ DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture&
 DynamicFrameMetadata route_dynamic_frame_metadata(const gpu::SubmissionCapture&, bool verified,
                                                   const char* authority_reason,
                                                   const char* geometry_reason);
+
+struct LiveCpuTiming {
+    // Present from the second submission onward. Excludes consumer work.
+    std::optional<uint64_t> guest_and_services_us;
+    uint64_t unicorn_us{};
+    unsigned dispatches{};
+    uint64_t capture_us{}, snapshot_us{}, provenance_us{}, geometry_us{}, first_draw_us{};
+    uint64_t descriptor_us{}, sampled_backings_us{}, draw_inputs_us{}, metadata_us{};
+};
 
 struct Result {
     bool executed{};
@@ -140,6 +153,7 @@ struct Result {
     std::optional<std::array<uint32_t, 2>> continuing_save_mount_result;
     std::optional<gpu::SubmissionCapture> submission;
     std::optional<DynamicFrameMetadata> dynamic_frame;
+    std::optional<LiveCpuTiming> live_cpu_timing;
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
     std::optional<services::VideoBuffers::Registration> submission_registration;

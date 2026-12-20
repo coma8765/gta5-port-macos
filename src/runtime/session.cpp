@@ -200,7 +200,9 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop) {
         if (previous && *previous != thread) ++changes;
         previous = thread;
         next = (next + 1) % runnable.size();
+        const auto started = measured_engine_time ? Clock::now() : Clock::time_point{};
         auto exit = engine.run(thread, quantum, deadline, stop);
+        if (measured_engine_time) *measured_engine_time += Clock::now() - started;
         last_state = exit.state;
         if (exit.reason == Reason::budget) continue;
         if (exit.reason == Reason::service) {

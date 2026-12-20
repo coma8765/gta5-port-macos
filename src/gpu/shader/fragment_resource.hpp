@@ -348,15 +348,21 @@ inline WordBuffer resolve(const SubmissionCapture& capture, std::size_t draw_ind
 // The caller supplies the event from reduction of this same capture. Its
 // immutable register file includes previous draws' writes and frame reset.
 // Check the draw boundary and use its active pair without rescanning PM4.
-inline RegisteredEntry bound_entry(const SubmissionCapture& capture, const CommandEvent& draw, bool vertex) {
-    validate_capture(capture);
+// Only callers that already validated this unchanged capture may use this.
+inline Binding reduced_draw_binding(const SubmissionCapture& capture, const CommandEvent& draw,
+                                    bool vertex) {
     const auto& words = capture.commands.words;
     const auto at = draw.offset;
     if (!draw.is_reduced_draw() || at > words.size() || words.size() - at < 3 ||
         words[at] != 0xc0012d00 || words[at+1] != draw.count || words[at+2] != 2)
         throw Error{"unsupported_draw", at};
     const Word low = vertex ? 0x2cc8 : 0x2c08;
-    return lookup(capture, {draw.require(low), draw.require(low+1), at}, vertex);
+    return {draw.require(low), draw.require(low+1), at};
+}
+
+inline RegisteredEntry bound_entry(const SubmissionCapture& capture, const CommandEvent& draw, bool vertex) {
+    validate_capture(capture);
+    return lookup(capture, reduced_draw_binding(capture, draw, vertex), vertex);
 }
 
 inline WordBuffer bound(const SubmissionCapture& capture, const CommandEvent& draw, Profile profile) {

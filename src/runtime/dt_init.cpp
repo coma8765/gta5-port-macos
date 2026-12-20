@@ -1280,6 +1280,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     after.fs != before.fs || after.rax)
                     throw std::runtime_error("invalid_live_submit_return");
                 ++returned_dcbs;
+                if (stop_after_dcb_return && stop_after_dcb_return(returned_dcbs)) {
+                    event.exit.detail = "live_frame_limit";
+                    return event;
+                }
                 continue;
             }
             if (startup.agc_suspend_point && event.exit.trap_pc == startup.agc_suspend_point->trap_pc) {
