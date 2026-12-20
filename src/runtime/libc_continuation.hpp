@@ -102,6 +102,8 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         return PlatformCall{Service::cosf, pc, ret, r.rsp, 0};
     if (services::fmodf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
         return PlatformCall{Service::fmodf, pc, ret, r.rsp, 0};
+    if (services::remainderf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::remainderf, pc, ret, r.rsp, 0};
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};
     if (services::realloc_binding(binding, pc) && r.rsi && r.rsi <= services::Heap::capacity) {

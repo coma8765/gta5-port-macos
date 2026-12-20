@@ -44,6 +44,12 @@ inline bool fmodf_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, fmodf_nid);
 }
 
+// https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libc.txt#L1952
+inline constexpr auto remainderf_nid = "eS+MVq+Lltw";
+inline bool remainderf_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, remainderf_nid);
+}
+
 inline constexpr auto ldexp_nid = "JrwFIMzKNr0";
 inline bool ldexp_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, ldexp_nid);
@@ -100,5 +106,11 @@ inline float guest_fmodf(float value, float divisor) {
     if (!std::isfinite(value) || !std::isfinite(divisor) || !divisor)
         throw std::runtime_error("unsupported_fmodf_arguments");
     return std::fmod(value, divisor);
+}
+
+inline float guest_remainderf(float value, float divisor) {
+    if (!std::isfinite(value) || !std::isfinite(divisor) || !divisor)
+        throw std::runtime_error("unsupported_remainderf_arguments");
+    return std::remainder(value, divisor);
 }
 }

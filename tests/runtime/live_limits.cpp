@@ -347,6 +347,12 @@ int main() {
     for (float bad : {0.0f, -0.0f, INFINITY, NAN}) {
         try { guest_fmodf(1, bad); return 1; } catch (const std::runtime_error&) {}
     }
+    using ps5::services::guest_remainderf;
+    if (guest_remainderf(5, 2) != 1 || guest_remainderf(7, 2) != -1 ||
+        guest_remainderf(-7, -2) != 1 || !std::signbit(guest_remainderf(-4, 2))) return 1;
+    for (float bad : {0.0f, -0.0f, INFINITY, NAN}) {
+        try { guest_remainderf(1, bad); return 1; } catch (const std::runtime_error&) {}
+    }
     using namespace live_profile;
     // Launch shares one mode across imports. The activation key is
     // (mode, NID), so distinct modules cannot make it ambiguous.

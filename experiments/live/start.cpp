@@ -1180,6 +1180,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22526a8, "DfivPArhucg#D#E");
                                 activate(Through::launch, 0x2253278, "np6xXcXEnXE#D#E");
                                 activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E");
+                                activate(Through::launch, 0x22532f0, "eS+MVq+Lltw#D#E");
                                 startup.main_call->gain = PlatformCall{Service::sampler_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 200,
                                     inner_frame - 168, image.bias + 0x1794a, 1};

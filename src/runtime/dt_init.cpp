@@ -424,11 +424,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             });
         }
         case Service::fmodf:
-            return run(services::fmodf_binding, [&](const auto& args) {
+        case Service::remainderf: {
+            const auto mod = service == Service::fmodf;
+            return run(mod ? services::fmodf_binding : services::remainderf_binding, [&](const auto& args) {
                 const auto [value, divisor] = engine.scalar_args(event.thread);
-                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
+                engine.set_scalar_result(event.thread, mod ? services::guest_fmodf(value, divisor)
+                                                           : services::guest_remainderf(value, divisor));
                 return args.rax;
             });
+        }
         default:
             return std::nullopt;
         }
@@ -3699,6 +3703,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::sinf:
         case Service::cosf:
         case Service::fmodf:
+        case Service::remainderf:
             if (!run_scalar(call.service, call.output, run).value()) return event;
             break;
         case Service::language:

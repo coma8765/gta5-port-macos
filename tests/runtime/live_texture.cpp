@@ -847,6 +847,8 @@ void libc_calls() {
     check(resolve("-P6FNMzk2Kc#D#E").value().service == Service::cosf, "scalar cosine");
     check(resolve("88Vv-AzHVj8#D#E").value().service == Service::fmodf, "scalar remainder");
     check(!resolve("88Vv-AzHVj8#D#E", true), "deferred scalar remainder");
+    check(resolve("eS+MVq+Lltw#D#E").value().service == Service::remainderf, "nearest-even scalar remainder");
+    check(!resolve("eS+MVq+Lltw#D#E", true), "deferred nearest-even scalar remainder");
     r.rdi = 32;
     check(resolve("gQX+4GDQjpM#D#E").value().service == Service::allocate, "malloc");
     check(!resolve("gQX+4GDQjpM#D#E", true), "deferred malloc");
