@@ -978,6 +978,33 @@ void avx2_integer_moves() {
           fault.fault_address == end - 7 && fault.state.rip == code + 13, "VPMOVSXBD short operand");
 }
 
+void blend_variable_pd() {
+    using Lanes = std::array<uint64_t, 4>;
+    const Lanes left{0x7ff8000000001234, 0x8000000000000000, 3, 4};
+    const Lanes right{0x0123456789abcdef, 0xfff8000000005678, 5, 6};
+    auto trial = [&](uint8_t mask_register, Lanes mask, Lanes expected) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,              // ymm0 = initial destination
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20,        // ymm1 = right
+            0xc5, 0xfe, 0x6f, 0x57, 0x40,        // ymm2 = left
+            0xc5, 0xfe, 0x6f, 0x5f, 0x60,        // ymm3 = separate mask
+            0xc4, 0xe3, 0x69, 0x4b, 0xc1, mask_register,
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        cpu->write(data, mask_register ? pattern(23) : std::bit_cast<Ymm>(mask));
+        cpu->write(data + 32, std::bit_cast<Ymm>(right));
+        cpu->write(data + 64, std::bit_cast<Ymm>(left));
+        cpu->write(data + 96, mask_register ? std::bit_cast<Ymm>(mask) : pattern(17));
+        auto id = cpu->create({.rip = code, .rdi = data});
+        check(run(*cpu, id).reason == Reason::service && read(*cpu, data) == std::bit_cast<Ymm>(expected),
+              "VBLENDVPD qword signs, mask alias and upper clearing");
+    };
+    // Only bit 63 of each mask qword selects the right operand.
+    trial(0x00, {0x8000000000000000, 0x7fffffffffffffff, 1, 2}, {right[0], left[1]});
+    trial(0x00, {0x0000000080000000, UINT64_MAX, 1, 2}, {left[0], right[1]});
+    trial(0x30, {0x7fffffffffffffff, 0x8000000000000000, 1, 2}, {left[0], right[1]});
+}
+
 void avx2_integer_registers() {
     // Binary operations overwrite their second source (ymm1). Verify the
     // other input too, especially for VPSLLW where vvvv encodes the result.
@@ -1888,6 +1915,7 @@ int main(int argc, char** argv) try {
     }
     integer_lanes();
     avx2_integer_moves();
+    blend_variable_pd();
     avx2_integer_registers();
     avx2_utf16_ascii_lowercase();
     avx2_indexed_memory();

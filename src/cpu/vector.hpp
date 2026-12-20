@@ -368,7 +368,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         kind = Kind::expand_bytes; // VPMOVZXBD xmm, m32
         length = 4;
-    } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4a) {
+    } else if (map == 3 && pp == 1 && !w && !wide && direct && (opcode == 0x4a || opcode == 0x4b)) {
         kind = Kind::blend;
     } else if (map == 3 && pp == 1 && !w && !wide && direct && (opcode == 0x22 || opcode == 0x16)) {
         if (opcode == 0x16 && lhs) return {};
@@ -620,13 +620,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (kind == Kind::expand_bytes) {
         for (unsigned i = 0; i < 4; ++i) value[i] = (rhs[0] >> (8 * i)) & 255;
     } else if (kind == Kind::blend) {
-        // VBLENDVPS: imm8[7:4] names the mask, bit 31 selects each word.
-        // Snapshot both inputs before committing a potentially aliased destination.
-        Vector mask{};
+        // imm8[7:4] names the mask, which may alias the destination.
+        // VBLENDVPS selects dwords by bit 31, VBLENDVPD qwords by bit 63.
+        alignas(uint64_t) Vector mask{};
         if (!read(UC_X86_REG_XMM0 + (selector >> 4), mask) ||
             !read(UC_X86_REG_XMM0 + lhs, value)) return {};
-        for (unsigned i = 0; i < 4; ++i)
-            if (mask[i] >> 31) value[i] = rhs[i];
+        const unsigned words = opcode == 0x4b ? 2 : 1;
+        for (unsigned i = 0; i < 4; i += words)
+            if (mask[i + words - 1] >> 31) std::copy_n(rhs.begin() + i, words, value.begin() + i);
     } else if (kind == Kind::shuffle_bytes) {
         alignas(uint64_t) std::array<uint8_t, 32> source{}, shuffled{};
         if (!read(UC_X86_REG_YMM0 + lhs, source)) return {};
