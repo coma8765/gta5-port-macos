@@ -1,5 +1,6 @@
 #include "scoped_live.hpp"
 #include "scoped_submit.hpp"
+#include "scoped_video.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
@@ -78,6 +79,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         return result;
     };
+    ScopedVideo video;
+    services::Agc agc;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
     services::ScopedPosix posix;
@@ -206,7 +209,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
+            if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid)
+                value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
+            else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
+                value = agc.trinity(engine.memory(), regs.rdi);
+            else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
+                value = video.dispatch(engine.memory(), mappings, nid, regs);
+            else if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
                 if (nid == scoped_worker_nids[3]) {
                     check(thread != main_thread, "scoped_main_exit");
                     schedule.finish(thread, regs.rdi);
@@ -293,10 +302,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_status_nid)
                 value = system.get(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
-                const auto id = uint32_t(regs.rdi);
-                // The modern PS5 contract rejects the PS4-only button setting.
-                if (!regs.rsi || id == 1000) value = 0x80a10003;
-                else value = system.language(engine.memory(), id == 400 ? 1 : id, regs.rsi);
+                value = scoped_system_param(engine.memory(), uint32_t(regs.rdi), regs.rsi);
             } else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {

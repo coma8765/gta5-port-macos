@@ -19,6 +19,7 @@
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
 #include "services/native_web.hpp"
+#include "services/scalar_math.hpp"
 
 namespace ps5::runtime::live_profile {
 // An independent catalog for applications with scoped module/library IDs.
@@ -134,6 +135,21 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
     using namespace services;
     auto adapter = std::ranges::find(adapters, pc, &Adapter::trap);
     if (adapter == adapters.end() || adapter->module != "libc" || adapter->nid != nid) return false;
+    if (nid == ldexp_nid) {
+        engine.set_double_result(thread, guest_ldexp(engine.double_arg(thread), regs.rdi));
+        return true;
+    }
+    constexpr std::array doubles{
+        std::pair{log_nid, MathOp::log}, std::pair{exp_nid, MathOp::exp},
+        std::pair{pow_nid, MathOp::pow}, std::pair{cos_nid, MathOp::cos},
+        std::pair{sin_nid, MathOp::sin}
+    };
+    for (auto [id, operation] : doubles) {
+        if (nid != id) continue;
+        const auto exponent = operation == MathOp::pow ? engine.double_arg(thread, 1) : 0.;
+        engine.set_double_result(thread, guest_math(operation, engine.double_arg(thread), exponent));
+        return true;
+    }
     auto op = std::ranges::find(float_math_imports, nid, &FloatMathImport::nid);
     if (op == float_math_imports.end() && nid != sinf_nid && nid != cosf_nid &&
         nid != fmodf_nid && nid != remainderf_nid) return false;

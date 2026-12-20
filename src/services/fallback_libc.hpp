@@ -16,7 +16,7 @@ namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt.
 // AnyPS5 7251c7a8 core/libs/prx/libc/src/Strings.cpp:30-32,70-95,
 // 692-698,748-782,1121-1205 and StringExtensions.cpp:230-235.
-inline constexpr std::array<std::string_view, 20> fallback_libc_nids{
+inline constexpr std::array<std::string_view, 24> fallback_libc_nids{
     "DfivPArhucg", "8u8lPzUEq+U", // memcmp, memchr
     "Ovb2dSJOAuE", "aesyjrHVWy4", // strcmp, strncmp
     "ob5xAW4ln-0", "9yDWMxEFdJU", // strchr, strrchr
@@ -26,7 +26,8 @@ inline constexpr std::array<std::string_view, 20> fallback_libc_nids{
     "FM5NPnLqBc8", "0nV21JjYCH8", "KZm8HUIX2Rw", // wcscpy, wcsncpy, wcscat
     "Ezzq78ZgHPs", "g3ShSirD50I", "WDpobjImAb4", // wcschr, wcsrchr, wcsstr
     "YQ0navp+YIc", // puts
-    "kiZSXIWd9vg", "Ls4tzzhimqQ" // strcpy, strcat
+    "kiZSXIWd9vg", "Ls4tzzhimqQ", // strcpy, strcat
+    "viiwFMaNamA", "AV6ipCNa4Rw", "pXvbDfchu6k", "kHg45qPC6f0" // strstr, strcasecmp, strncasecmp, strncat
 };
 
 // Scoped primary memcmp and any missing-import adapter use the same binary
@@ -54,7 +55,7 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
     const auto& [compare_bytes, find_byte, compare, compare_n, find_first, find_last,
                  length_n, copy_n, compare_wide, compare_wide_n, format,
                  wide_copy, wide_copy_n, wide_cat, wide_first, wide_last, wide_sub, put_line,
-                 copy, cat] = fallback_libc_nids;
+                 copy, cat, sub, icmp, icmp_n, cat_n] = fallback_libc_nids;
     if (nid == format) return scoped_vswprintf(memory, r);
     auto unit = [&](uint64_t base, uint64_t i, uint64_t width = 1) -> int {
         std::array<uint8_t, 2> bytes{};
@@ -71,15 +72,15 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
             if (!unit(r.rdi, i)) return 0;
         throw std::runtime_error("fallback_libc_limit");
     }
-    if (nid == copy || nid == cat || nid == wide_copy || nid == wide_copy_n || nid == wide_cat) {
-        const uint64_t width = nid == copy || nid == cat ? 1 : 2;
+    if (nid == copy || nid == cat || nid == cat_n || nid == wide_copy || nid == wide_copy_n || nid == wide_cat) {
+        const uint64_t width = nid == copy || nid == cat || nid == cat_n ? 1 : 2;
         const bool bounded = nid == wide_copy_n;
-        if (bounded && !r.rdx) return r.rdi;
+        if ((bounded || nid == cat_n) && !r.rdx) return r.rdi;
         // wcsncpy takes an explicit output capacity in UTF-16 units. Bound
         // the entire padded write before converting to bytes or allocating.
         if (bounded && r.rdx > binary_limit / 2) throw std::runtime_error("fallback_libc_limit");
         uint64_t prefix = 0;
-        if (nid == cat || nid == wide_cat) {
+        if (nid == cat || nid == wide_cat || nid == cat_n) {
             while (prefix < string_limit && unit(r.rdi, prefix, width)) ++prefix;
             if (prefix == string_limit) throw std::runtime_error("fallback_libc_limit");
         }
@@ -87,7 +88,10 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
         const auto limit = bounded ? r.rdx : string_limit - prefix;
         std::vector<uint8_t> data(width * limit);
         uint64_t read = 0;
+        bool append_nul = false;
         for (; read < limit;) {
+            // strncat appends a NUL even when the source ends at the count.
+            if (nid == cat_n && read == r.rdx) { append_nul = true; break; }
             const int value = unit(r.rsi, read, width);
             data[width * read] = uint8_t(value);
             if (width == 2) data[width * read + 1] = uint8_t(value >> 8);
@@ -95,7 +99,7 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
             if (!value) break;
             if (!bounded && read == limit) throw std::runtime_error("fallback_libc_limit");
         }
-        const auto size = width * (bounded ? limit : read);
+        const auto size = width * (bounded ? limit : read + append_nul);
         if (!dest || dest > UINT64_MAX - (size - 1))
             throw std::runtime_error("fallback_libc_write_denied");
         if (r.rdi >= r.rsi ? r.rdi - r.rsi < width * read : r.rsi - r.rdi < width * prefix + size)
@@ -104,12 +108,13 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
             throw std::runtime_error("fallback_libc_write_denied");
         return r.rdi;
     }
-    if (nid == wide_first || nid == wide_last || nid == wide_sub) {
+    if (nid == wide_first || nid == wide_last || nid == wide_sub || nid == sub) {
+        const uint64_t width = nid == sub ? 1 : 2;
         uint64_t found = 0;
         std::u16string needle, haystack;
-        if (nid == wide_sub) {
+        if (nid == wide_sub || nid == sub) {
             for (uint64_t i = 0; i < string_limit; ++i) {
-                const auto value = unit(r.rsi, i, 2);
+                const auto value = unit(r.rsi, i, width);
                 if (!value) break;
                 needle.push_back(char16_t(value));
             }
@@ -117,11 +122,11 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
             if (needle.size() == string_limit) throw std::runtime_error("fallback_libc_limit");
         }
         for (uint64_t i = 0; i < string_limit; ++i) {
-            const auto value = unit(r.rdi, i, 2);
-            if (nid == wide_sub) {
+            const auto value = unit(r.rdi, i, width);
+            if (nid == wide_sub || nid == sub) {
                 if (!value) return 0;
                 haystack.push_back(char16_t(value));
-                if (haystack.ends_with(needle)) return r.rdi + 2 * (i + 1 - needle.size());
+                if (haystack.ends_with(needle)) return r.rdi + width * (i + 1 - needle.size());
             } else if (value == uint16_t(r.rsi)) {
                 found = r.rdi + 2 * i;
                 if (nid == wide_first) return found;
@@ -141,14 +146,16 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
         return 0;
     }
 
-    if (nid == compare || nid == compare_n || nid == compare_wide || nid == compare_wide_n) {
+    const bool insensitive = nid == icmp || nid == icmp_n;
+    if (insensitive || nid == compare || nid == compare_n || nid == compare_wide || nid == compare_wide_n) {
         const bool wide = nid == compare_wide || nid == compare_wide_n;
-        const auto count = nid == compare_n || nid == compare_wide_n ? r.rdx : UINT64_MAX;
+        const auto count = nid == compare_n || nid == compare_wide_n || nid == icmp_n ? r.rdx : UINT64_MAX;
+        auto fold = [&](int c) { return insensitive && c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
         for (uint64_t i = 0; i < std::min(count, string_limit); ++i) {
-            const auto left = unit(r.rdi, i, wide ? 2 : 1);
-            const auto right = unit(r.rsi, i, wide ? 2 : 1);
+            const auto left = fold(unit(r.rdi, i, wide ? 2 : 1));
+            const auto right = fold(unit(r.rsi, i, wide ? 2 : 1));
             if (left != right)
-                return uint32_t(wide ? (left < right ? -1 : 1) : left - right);
+                return uint32_t(wide || insensitive ? (left < right ? -1 : 1) : left - right);
             if (!left) return 0;
         }
         if (count <= string_limit) return 0;

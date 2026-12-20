@@ -84,7 +84,9 @@ int main() try {
     offer_missing_calls(options);
     offer_missing_calls(options);
     check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + services::scoped_position_nids.size() +
-              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() + 4 &&
+              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() +
+              services::scoped_math_nids.size() + services::scoped_atomic_nids.size() +
+              services::scoped_time_nids.size() + services::scoped_integer_nids.size() + scoped_double_nids.size() + 4 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -129,6 +131,49 @@ int main() try {
         }
     }
     check(primary_count == 8, "primary math coverage");
+    // Only this isolated engine runs instructions to seed XMM1.
+    auto math_cpu = cpu::unicorn();
+    math_cpu->map(text, 4096, 5);
+    math_cpu->map(slots, 4096, 6);
+    {
+        using namespace services;
+        // Seed a nonzero exponent in XMM1 independently of XMM0 and EDI.
+        math_cpu->write(text, std::array<uint8_t, 5>{0xf2, 0x0f, 0x10, 0x0f, 0xcc}); // movsd xmm1,[rdi]
+        math_cpu->write(slots + 3968, std::bit_cast<std::array<uint8_t, 8>>(3.0));
+        const auto thread = math_cpu->create({.rip = text, .rdi = slots + 3968});
+        check(math_cpu->run(thread, 4, std::chrono::steady_clock::now() + std::chrono::seconds(1), 0).reason ==
+              cpu::Reason::service && math_cpu->double_arg(thread, 1) == 3., "primary exponent seed");
+        struct Case { std::string_view nid; double input, expected; };
+        constexpr std::array cases{
+            Case{ldexp_nid, 0x1.0000000000001p0, 0x1.0000000000001p-2},
+            Case{log_nid, 1., 0.}, Case{exp_nid, 0., 1.}, Case{pow_nid, 2., 8.},
+            Case{cos_nid, 0., 1.}, Case{sin_nid, -0., -0.}
+        };
+        const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
+        check(libc_dep != actual.native_dependencies.end(), "missing primary libc");
+        for (auto [nid, input, expected] : cases) {
+            const auto e = std::ranges::find_if(libc_dep->exports, [&](const auto& entry) { return entry.nid == nid; });
+            check(e != libc_dep->exports.end() && (e->address < fallback_base || e->address >= fallback_end),
+                  "primary double shadowed");
+            math_cpu->set_double_result(thread, input);
+            check(!primary_scalar(*math_cpu, thread, e->address + 1, nid, {}) &&
+                  !primary_scalar(*math_cpu, thread, e->address, sinf_nid, {}) &&
+                  math_cpu->double_arg(thread) == input, "wrong primary double identity");
+            check(primary_scalar(*math_cpu, thread, e->address, nid, {.rdi = 0x12345678fffffffeull}) &&
+                  std::bit_cast<uint64_t>(math_cpu->double_arg(thread)) == std::bit_cast<uint64_t>(expected) &&
+                  math_cpu->double_arg(thread, 1) == 3., "primary double ABI");
+            if (nid == log_nid) {
+                math_cpu->set_double_result(thread, -1.);
+                stops("unsupported_math_argument", [&] { primary_scalar(*math_cpu, thread, e->address, nid, {}); });
+                check(math_cpu->double_arg(thread) == -1., "primary double error clobber");
+            }
+        }
+    }
+    check(!scoped_system_param(engine->memory(), 400, output) && load<uint32_t>(*engine, output) == 1, "locale");
+    check(scoped_system_param(engine->memory(), 1000, output) == 0x80a10003 &&
+          load<uint32_t>(*engine, output) == 1, "PS4 setting mutated output");
+    check(!scoped_system_param(engine->memory(), 4, output) && !load<uint32_t>(*engine, output), "UTC");
+    check(scoped_system_param(engine->memory(), 5, text) == 0x80a10003, "readonly parameter");
     const auto& [area, receive, init_dialog, launch] = scoped_system_nids;
     check(scoped_system(area, engine->memory(), {.rdi = slots+4096-132}) == 0 &&
           load<float>(*engine, slots+4096-132) == 1.f && !load<uint32_t>(*engine, slots+4092), "safe area");
@@ -187,6 +232,31 @@ int main() try {
               {.rax = 19, .rdi = integral}, nullptr, engine.get(), math_thread) == 19, "modf ABI");
         check(i ? engine->scalar_args(math_thread)[0] == -0.25f && load<float>(*engine, integral) == -5.f :
                   engine->double_arg(math_thread) == -0.25 && load<double>(*engine, integral) == -5., "modf XMM0");
+    }
+    for (auto nid : scoped_double_nids) {
+        auto b = seed;
+        const auto offer = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offer != libc_dep->exports.end(), "double export");
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offer->address;
+        const auto thread = math_cpu->create({.rip = text});
+        math_cpu->set_double_result(thread, -2.5);
+        auto invoke = [&] { return fallback_dispatch(kernel, math_cpu->memory(), b.value, b,
+                                    {.rax = 7}, nullptr, math_cpu.get(), thread); };
+        if (nid == scoped_double_nids[0]) {
+            stops("unsupported_double_arguments", invoke);
+            math_cpu->write(slots + 3968, std::bit_cast<std::array<uint8_t, 8>>(2.0));
+            const auto seeded = math_cpu->create({.rip = text, .rdi = slots + 3968});
+            check(math_cpu->run(seeded, 4, std::chrono::steady_clock::now() + std::chrono::seconds(1), 0).reason ==
+                  cpu::Reason::service, "fmod denominator");
+            math_cpu->set_double_result(seeded, -2.5);
+            check(fallback_dispatch(kernel, math_cpu->memory(), b.value, b, {}, nullptr,
+                                    math_cpu.get(), seeded) == 0 && math_cpu->double_arg(seeded) == -0.5,
+                  "fmod ABI");
+        }
+        else check(invoke() == 7 && math_cpu->double_arg(thread) ==
+                   (nid == scoped_double_nids[1] ? std::atan2(-2.5, 0.) : -3.), "double ABI");
     }
     map_locale_tables(*engine);
     {

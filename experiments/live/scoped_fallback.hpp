@@ -2,6 +2,10 @@
 #include "profile.hpp"
 #include "services/scoped_console.hpp"
 #include "services/scoped_numbers.hpp"
+#include "services/scoped_math.hpp"
+#include "services/scoped_atomic.hpp"
+#include "services/scoped_time.hpp"
+#include "services/scoped_integer.hpp"
 #include "services/scoped_split_math.hpp"
 #include <bit>
 #include "services/fallback_rtc.hpp"
@@ -68,6 +72,22 @@ inline void map_locale_tables(cpu::Engine& engine) {
 inline constexpr std::array<std::string_view, 4> scoped_system_nids{
     "1n37q1Bvc5Y", "656LMQSrg6U", "m5CYKX20wfg", "uaieF+glFPs"
 };
+// AnyPS5 7251c7a8 libSceSystemService/Export.cpp, ParamGetInt.
+// This offline console uses English, UTC without DST and format defaults.
+inline uint32_t scoped_system_param(cpu::GuestMemory& memory, uint32_t id, uint64_t output) {
+    constexpr uint32_t invalid = 0x80a10003;
+    constexpr std::array<uint32_t,12> settings{0,1,2,100,0x20202,0,0,100,0,100,0x20202,0};
+    uint32_t value = 0;
+    if (id == 1 || id == 400 || id == 209) value = 1;
+    else if (id == 210) value = 71;
+    else if (id >= 100 && id < 112) value = settings[id - 100];
+    else if (!(id >= 2 && id <= 5) && !(id >= 200 && id <= 213) && id != 300)
+        return invalid;
+    if (!output || memory.write(output, std::bit_cast<std::array<uint8_t,4>>(value)) != cpu::CopyResult::ok)
+        return invalid;
+    return 0;
+}
+
 inline uint64_t scoped_system(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
     constexpr uint32_t parameter = 0x80a10003, no_event = 0x80a10004;
     const auto& [area, receive, init, launch] = scoped_system_nids;
@@ -94,10 +114,14 @@ struct FallbackOffer {
     std::string_view dependency, library, nid;
     bool file{}, scalar{};
 };
+// ps5rs 6122a08e libc.txt, double precision libc entry points.
+inline constexpr std::array<std::string_view, 3> scoped_double_nids{
+    "pKwslsMUmSk", "HUbZmOnT-Dg", "nlaojL9hDtA" // fmod, atan2, round
+};
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + 8> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + 8> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -124,6 +148,11 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : {wcstod_nid, wcstof_nid}) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_split_nids) out[i++] = {"libc.prx", "libc", nid};
     out[i++] = {"libc.prx", "libc", scoped_setlocale_nid};
+    for (auto nid : scoped_math_nids) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_atomic_nids) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_time_nids) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_integer_nids) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_double_nids) out[i++] = {"libc.prx", "libc", nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -200,6 +229,27 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         return locale_base + size_t(it - locale_nids.begin()) * locale_stride + 2;
     if (std::ranges::count(services::scoped_console_nids, f.nid))
         return services::scoped_console(f.nid, memory, regs, stdout_address);
+    if (std::ranges::count(services::scoped_atomic_nids, f.nid))
+        return services::scoped_atomic(f.nid, memory, regs);
+    if (std::ranges::count(services::scoped_math_nids, f.nid)) {
+        if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
+        return services::scoped_math(f.nid, *engine, thread, regs);
+    }
+    if (std::ranges::count(services::scoped_time_nids, f.nid))
+        return services::scoped_time(f.nid, memory, regs, errno_address);
+    if (std::ranges::count(services::scoped_integer_nids, f.nid))
+        return services::scoped_integer(f.nid, memory, regs, errno_address);
+    if (std::ranges::count(scoped_double_nids, f.nid)) {
+        if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
+        const auto [mod, angle, nearest] = scoped_double_nids;
+        const auto x = engine->double_arg(thread);
+        const auto y = f.nid == nearest ? 0.0 : engine->double_arg(thread, 1);
+        if (!std::isfinite(x) || !std::isfinite(y) || (f.nid == mod && y == 0))
+            throw std::runtime_error("unsupported_double_arguments");
+        engine->set_double_result(thread, f.nid == mod ? std::fmod(x, y) :
+            f.nid == angle ? std::atan2(x, y) : std::round(x));
+        return regs.rax;
+    }
     const auto& split = services::scoped_split_nids;
     if (auto it = std::ranges::find(split, f.nid); it != split.end()) {
         if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
