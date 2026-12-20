@@ -63,10 +63,16 @@ struct RealtimeShaderCache::State {
     RealtimeShaderCacheEntries entries;
 };
 
-RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory)
+RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory, Bootstrap bootstrap)
     : state(std::make_unique<State>()) {
     @autoreleasepool {
-        const auto index = read_file(directory / "index.json", 4u * 1024 * 1024);
+        const auto index_path = directory / "index.json";
+        if (realtime_shader_index_missing(directory)) {
+            if (bootstrap != Bootstrap::on_demand) fail("realtime_shader_compiler_unavailable");
+            return;
+        }
+        if (!std::filesystem::is_regular_file(index_path)) fail("realtime_shader_file_unavailable");
+        const auto index = read_file(index_path, 4u * 1024 * 1024);
         const auto document = object([NSJSONSerialization JSONObjectWithData:
             [NSData dataWithBytes:index.data() length:index.size()] options:0 error:nil]);
         if (![@2 isEqual:document[@"version"]]) fail("unsupported_realtime_shader_index");

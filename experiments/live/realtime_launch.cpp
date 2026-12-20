@@ -3,13 +3,13 @@
 #include "realtime.hpp"
 #include "progression.hpp"
 #include "../gpu/realtime_shader_cache.hpp"
+#include "../gpu/realtime_shader_request.hpp"
 #include "../gpu/save.hpp"
 
 #include <chrono>
 #include <iostream>
 #include <sstream>
 #include <sys/stat.h>
-#include <thread>
 
 namespace ps5::runtime::live_profile {
 namespace {
@@ -30,13 +30,7 @@ class Renderer {
         const std::array<uint8_t, 2> ready{'1', '\n'};
         gpu::save_capture((path / "ready").c_str(), ready);
         std::clog << "RT_SHADER_REQUEST " << input.capture.sequence << '\n' << std::flush;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(9);
-        while (!std::filesystem::exists(path / "export.ready")) {
-            if (stop.stop_requested()) throw std::runtime_error("cancelled");
-            if (std::filesystem::exists(path / "export.failed")) throw std::runtime_error("realtime_export_failed");
-            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("realtime_export_timeout");
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        gpu::wait_for_shader_export(path, stop, std::chrono::steady_clock::now() + std::chrono::minutes(9));
         const auto bytes = gpu::encode_submission(input.capture);
         const auto proof = path / "draw70-storage-proof.json";
         auto artifacts = gpu::import_realtime_shader_artifacts(input.capture, bytes,
@@ -47,9 +41,10 @@ class Renderer {
     }
 
 public:
-    explicit Renderer(const RealtimeOptions& options) : shaders(options.shader_library), async_gpu(options.async_gpu) {
-        if (!options.gameplay_directory.empty()) shader_requests = options.gameplay_directory / "shader-requests";
-    }
+    Renderer(const RealtimeOptions& options, const std::filesystem::path& requests)
+        : shaders(options.shader_library, requests.empty() ? gpu::RealtimeShaderCache::Bootstrap::require_index
+                                                          : gpu::RealtimeShaderCache::Bootstrap::on_demand),
+          async_gpu(options.async_gpu), shader_requests(requests) {}
 
     RealtimeCompletion render(const RealtimeSubmission& input, std::stop_token stop) {
         if (stop.stop_requested()) throw std::runtime_error("cancelled");
@@ -73,8 +68,8 @@ public:
                 try {
                     return shader_frame.bind(draw);
                 } catch (const gpu::Error& error) {
-                    if (shader_requests.empty() || std::string_view(error.reason) != "realtime_shader_cache_miss")
-                        throw;
+                    if (std::string_view(error.reason) != "realtime_shader_cache_miss") throw;
+                    if (shader_requests.empty()) throw std::runtime_error("realtime_shader_compiler_unavailable");
                 }
                 if (fresh.empty()) fresh = request_shaders(input, stop);
                 const auto& artifact = fresh.at(ordinal);
@@ -182,7 +177,10 @@ struct RunTiming {
 }
 
 void bind_realtime(Limits& limits, const RealtimeOptions& options) {
-    auto renderer = std::make_shared<Renderer>(options);
+    auto requests = options.shader_requests;
+    if (requests.empty() && !options.gameplay_directory.empty())
+        requests = options.gameplay_directory / "shader-requests";
+    auto renderer = std::make_shared<Renderer>(options, requests);
     if (!options.sample_directory.empty() && mkdir(options.sample_directory.c_str(), 0700) != 0)
         throw std::runtime_error("realtime_sample_directory_create_failed");
 
@@ -191,8 +189,6 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     if (!options.gameplay_directory.empty()) {
         timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks,
                                                             options.benchmark_advance, options.benchmark_record);
-        if (mkdir((options.gameplay_directory / "shader-requests").c_str(), 0700) != 0)
-            throw std::runtime_error("realtime_shader_request_directory_create_failed");
         limits.pad_input = [timing] { return timing->gameplay->sample_pad(); };
         limits.record_submission_attempt = [directory = options.gameplay_directory](const Result& result) {
             const auto& frame = result.dynamic_frame;
@@ -205,6 +201,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
             }
         };
     }
+    if (!requests.empty()) gpu::create_shader_requests(requests);
     auto consumer = std::make_shared<RealtimeProgression>(
         [renderer](const RealtimeSubmission& input, auto stop) { return renderer->render(input, stop); },
         [timing](const auto& frame, auto rgba) { timing->retired(frame, rgba); });
