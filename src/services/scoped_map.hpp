@@ -1,0 +1,74 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <string_view>
+#include <vector>
+
+namespace ps5::services {
+inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
+
+// One paused engine per session. Callers retain ownership of reservations
+// and physical allocations and must reject release while either overlaps.
+// No aliases, backing replacement, GPU registration, or executable pages.
+class ScopedMap {
+    static constexpr uint64_t page = 0x4000, limit = 1ull << 47;
+    static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x8002000c;
+    struct Mapping { uint64_t address, physical, size; };
+    std::vector<Mapping> mappings;
+    uint64_t used{};
+
+    static bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
+        return n && m && (a <= b ? b - a < n : a - b < m);
+    }
+
+public:
+    static constexpr uint64_t budget = 128ull << 20;
+
+    bool overlaps_physical(uint64_t start, uint64_t size) const {
+        return std::ranges::any_of(mappings, [&](auto m) { return overlaps(start, size, m.physical, m.size); });
+    }
+    bool overlaps_virtual(uint64_t start, uint64_t size) const {
+        return std::ranges::any_of(mappings, [&](auto m) { return overlaps(start, size, m.address, m.size); });
+    }
+
+    // AnyPS5 7251c7a8 core/libs/prx/libkernel/DirectMemory/Export.cpp:416
+    // sceKernelMapDirectMemory(void**, size_t, int, int, int64_t, size_t).
+    // DirectMemory.cpp:290-295,359-386,1437-1441,1554-1584. Bit 1 implies
+    // CPU read/write. 0xc2 has neither CPU execute (4) nor GPU bits (0x30).
+    uint32_t map(cpu::Engine& engine, const cpu::Registers& r,
+                 auto&& reservation_contains, auto&& physical_contains) {
+        static_assert(std::endian::native == std::endian::little);
+        const auto slot = r.rdi, length = r.rsi, physical = r.r8, alignment = r.r9 ? r.r9 : page;
+        const auto prot = uint32_t(r.rdx), flags = uint32_t(r.rcx);
+        constexpr uint32_t fixed = 0x10, no_coalesce = 0x400000;
+        if ((flags != fixed && flags != (fixed | no_coalesce)) ||
+            (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2) ||
+            !length || length % page || physical % page || physical > INT64_MAX ||
+            length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
+            return invalid;
+        if (length > budget - used) return exhausted;
+        std::array<uint8_t, 8> bytes{};
+        auto& memory = engine.memory();
+        if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
+            return fault;
+        const auto address = std::bit_cast<uint64_t>(bytes);
+        if (!address || address % alignment || address >= limit || length > limit - address) return invalid;
+        if (overlaps(slot, bytes.size(), address, length)) return fault;
+        if (!reservation_contains(address, length) || !physical_contains(physical, length) ||
+            overlaps_virtual(address, length) || overlaps_physical(physical, length)) return exhausted;
+
+        // The fixed result is the input pointer. Validate the complete output
+        // with an identical write before map(), which has no rollback API.
+        if (memory.write(slot, bytes) != cpu::CopyResult::ok) return fault;
+        if (mappings.empty()) mappings.reserve(budget / page);
+        // Propagate engine failures so the owner discards a failed session.
+        engine.map(address, length, (prot & 2) ? 6 : 4);
+        mappings.push_back({address, physical, length});
+        used += length;
+        return 0;
+    }
+};
+}
