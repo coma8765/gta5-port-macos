@@ -112,3 +112,5 @@ Use one UI host with fresh workers. Run cold A → B → A with independent empt
 Keep changes independently reviewable. Run focused generated tests per change and the serialized release suite before integration. Check skipped targets. Keep authorized game content, raw captures, shader binaries and private logs outside Git under the [project guidance](../../SECURITY.md).
 
 For each milestone report **pass**, **blocked** with the first concrete missing capability, or **untested** for each guest. Track the number of production decisions still based on title identity, fixed call traces, reference screenshots and shader-specific exceptions. The end target for all four counts is zero. Report frame time and throughput separately from correctness.
+
+[Implementation status and static comparison](STATUS.md)
