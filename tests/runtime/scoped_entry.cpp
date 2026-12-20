@@ -168,8 +168,13 @@ struct Application {
         };
         const auto vt = std::ranges::find(objects.exports(), "byV+FWlAnB4", &NativeExport::nid);
         bind(vt->nid, vt->address, SymbolKind::data, 16);
-        bind("bzQExy189ZI", first, SymbolKind::function);
-        bind("AAAAAAAAAAA", hle, SymbolKind::function);
+        const auto catalog = scoped_profile(&objects);
+        const auto libc = std::ranges::find(catalog.native_dependencies, "libc.prx", &NativeDependency::dependency);
+        for (auto nid : {"bzQExy189ZI", "Qazy8LmXTvw"}) {
+            const auto offer = std::ranges::find(libc->exports, nid, &NativeExport::nid);
+            check(offer != libc->exports.end(), "missing fixture provider");
+            bind(nid, offer->address, SymbolKind::function);
+        }
         bind("BBBBBBBBBBB", 0, SymbolKind::function);
         const auto stop = std::ranges::find(scoped_calls, true, &ScopedCall::terminal);
         bind(std::string(stop->nid), stop->pc, SymbolKind::function);
@@ -204,7 +209,11 @@ int main() try {
     for (auto address : {services::Heap::base, services::Heap::secondary_base, object_base, guard})
         reject([&](auto& a) { a.plan.modules[0].module.segments.push_back({0, address - bias, 0, page, 6}); },
                "scoped_mapping_overlap");
-    reject([](auto& a) { a.plan.stateless_dependencies.clear(); }, "invalid_scoped_provider");
+    // Even a qualified dependency cannot move a function to another HLE slot.
+    reject([](auto& a) {
+        auto& b = a.plan.bindings[2];
+        b.selected->address = b.value = b.value == hle ? hle + 2 : hle;
+    }, "invalid_scoped_provider");
     reject([](auto& a) { a.plan.bindings[1].selected->identity.version = "257/2"; }, "invalid_scoped_provider");
     reject([](auto& a) { a.plan.bindings[2].selected->address = ++a.plan.bindings[2].value; },
            "invalid_scoped_provider");
@@ -241,7 +250,8 @@ int main() try {
     check(mem.read(bias + 0x5080, byte) != cpu::CopyResult::ok &&
           mem.write(guard, byte) == cpu::CopyResult::protected_access &&
           mem.read(top - scoped_stack_size - 1, byte) == cpu::CopyResult::unmapped, "unsafe permissions");
-    check(read(first, uint16_t{}) == 0xc3cc && read(hle, uint16_t{}) == 0xc3cc &&
+    check(read(app.plan.bindings[1].value, uint16_t{}) == 0xc3cc &&
+          read(app.plan.bindings[2].value, uint16_t{}) == 0xc3cc &&
           read(callbacks, uint16_t{}) == 0xcccc, "wrong callable stubs");
     for (auto pc : {read(bias + data + 32), app.plan.bindings.back().value})
         check(startup.targets.contains(pc) && read(pc, uint8_t{}) == 0xcc &&

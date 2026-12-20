@@ -91,22 +91,18 @@ inline std::set<uint64_t> callable(const loader::Plan& plan, const services::Nat
         check(b.decision == BindingDecision::bound && scoped_value(b, &objects), "invalid_scoped_value");
         const auto& provider = *b.selected;
         const auto& id = provider.identity;
-        // The caller can extend the catalog on the dedicated two-byte HLE
-        // page. Dispatch still owns the typed operation and must reject unknowns.
-        const bool extension = id.kind == SymbolKind::function && id.module &&
-            plan.stateless_dependencies.contains(*id.module) &&
-            !(provider.address & 1) && provider.address >= traps + 3 * page && provider.address < traps + 4 * page;
         check(id.identifier == b.symbol && b.symbol.size() == 15 && b.symbol[11] == '#' && b.symbol[13] == '#' &&
               id.abi == m.abi && id.version && !id.version->empty() && id.module == b.required.module &&
               id.abi == b.required.abi && id.identifier == b.required.identifier &&
               id.kind == b.required.kind && id.version == b.required.version &&
-              (extension || std::ranges::any_of(catalog.native_dependencies, [&](const auto& dep) {
+              std::ranges::any_of(catalog.native_dependencies, [&](const auto& dep) {
                   return dep.dependency == id.module && dep.abi == id.abi &&
                       id.version == std::to_string(dep.module_bits) + "/" + std::to_string(dep.library_bits) &&
                       std::ranges::any_of(dep.exports, [&](const auto& e) {
-                          return e.address == provider.address && e.kind == id.kind && b.symbol.starts_with(e.nid);
+                          return e.address == provider.address && e.kind == id.kind &&
+                                 std::string_view(b.symbol).substr(0, 11) == e.nid;
                       });
-              })), "invalid_scoped_provider");
+              }), "invalid_scoped_provider");
         if (id.kind == SymbolKind::data) {
             check(!r.plt, "invalid_scoped_data");
             continue;
