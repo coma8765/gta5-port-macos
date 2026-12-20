@@ -240,6 +240,11 @@ void differential(bool aot) {
     start.rax = 0x200000;
     for (unsigned i = 0; i < 8; ++i) compare(*reference, *candidate, start, 16, Reason::fault);
     vector_boundaries(*reference, *candidate);
+    // The replacement tests invalidate every PC slot. Revisit unchanged
+    // launch code so the persisted entry plan has a reusable seed.
+    start.rip = code;
+    start.rax = 0x7fffffffffffffff;
+    compare(*reference, *candidate, start, 32, Reason::service);
 }
 }
 
