@@ -74,6 +74,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         return result;
     };
+    services::SystemStatus system;
     services::ScopedPosix posix;
     services::ScopedThreadAttrs attrs;
     services::ScopedAppContent app;
@@ -241,7 +242,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             value = regs.rax;
         } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
             value = regs.rax;
-        else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid)
+        else if (b.required.module == "libSceSystemService.prx" && nid == services::hide_splash_nid)
+            value = system.hide_splash();
+        else if (b.required.module == "libSceSystemService.prx" && nid == services::system_status_nid)
+            value = system.get(engine.memory(), regs.rdi);
+        else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
+            const auto id = uint32_t(regs.rdi);
+            // The modern PS5 contract rejects the PS4-only button setting.
+            if (!regs.rsi || id == 1000) value = 0x80a10003;
+            else value = system.language(engine.memory(), id == 400 ? 1 : id, regs.rsi);
+        } else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid)
             value = regs.rdi == services::ScopedPlayGo::module_id ? playgo.load(regs.rdi) : app.load(regs.rdi);
         else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
             value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo);

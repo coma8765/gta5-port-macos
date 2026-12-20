@@ -129,6 +129,17 @@ int main() try {
         }
     }
     check(primary_count == 8, "primary math coverage");
+    const auto& [area, receive, init_dialog, launch] = scoped_system_nids;
+    check(scoped_system(area, engine->memory(), {.rdi = slots+4096-132}) == 0 &&
+          load<float>(*engine, slots+4096-132) == 1.f && !load<uint32_t>(*engine, slots+4092), "safe area");
+    check(scoped_system(area, engine->memory(), {.rdi = slots+4096-131}) == 0x80a10003 &&
+          scoped_system(receive, engine->memory(), {}) == 0x80a10004, "offline event status");
+    check(scoped_system(init_dialog, engine->memory(), {.rax = 7, .rdi = slots+4032}) == 7 &&
+          load<uint64_t>(*engine, slots+4032) == 64 && load<int32_t>(*engine, slots+4044) == -1,
+          "dialog ABI");
+    stops("invalid_player_dialog_param", [&] { scoped_system(init_dialog, engine->memory(), {}); });
+    check(scoped_system(launch, engine->memory(), {}) == 0x80a10003 &&
+          scoped_system(launch, engine->memory(), {.rdi = slots+4032}) == 0, "offline dialog");
     services::Random random, independent;
     services::FallbackKernel kernel;
     const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);

@@ -45,6 +45,34 @@ inline void map_locale_tables(cpu::Engine& engine) {
     engine.write(locale_base, std::bit_cast<std::array<uint8_t, sizeof(tables)>>(tables));
 }
 
+// ps5rs 6122a08e libSceSystemService.txt. AnyPS5 7251c7a8,
+// libSceSystemService/Export.cpp and SceTypes.hpp. Offline display and
+// dialog stubs have no host UI, presentation or event side effects.
+inline constexpr std::array<std::string_view, 4> scoped_system_nids{
+    "1n37q1Bvc5Y", "656LMQSrg6U", "m5CYKX20wfg", "uaieF+glFPs"
+};
+inline uint64_t scoped_system(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+    constexpr uint32_t parameter = 0x80a10003, no_event = 0x80a10004;
+    const auto& [area, receive, init, launch] = scoped_system_nids;
+    if (nid == receive) return no_event;
+    if (nid == launch) return r.rdi ? 0 : parameter;
+    auto copy = [&](const auto& bytes) {
+        return r.rdi && r.rdi <= UINT64_MAX - (bytes.size() - 1) &&
+               memory.write(r.rdi, bytes) == cpu::CopyResult::ok;
+    };
+    if (nid == area) {
+        const std::array<uint32_t, 33> value{std::bit_cast<uint32_t>(1.f)};
+        return copy(std::bit_cast<std::array<uint8_t, 132>>(value)) ? 0 : parameter;
+    }
+    if (nid == init) {
+        const std::array<uint32_t, 16> value{64, 0, 0, UINT32_MAX};
+        if (!copy(std::bit_cast<std::array<uint8_t, 64>>(value)))
+            throw std::runtime_error("invalid_player_dialog_param");
+        return r.rax;
+    }
+    throw std::runtime_error("unsupported_system_call");
+}
+
 struct FallbackOffer {
     std::string_view dependency, library, nid;
     bool file{}, scalar{};
@@ -52,7 +80,7 @@ struct FallbackOffer {
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + 5> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_system_nids.size() + 5> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -73,6 +101,7 @@ inline constexpr auto fallback_offers = [] {
     out[i++] = {"libkernel.prx", "libkernel", scoped_errno_nid};
     for (auto nid : {scoped_set_affinity, scoped_get_affinity})
         out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : scoped_system_nids) out[i++] = {"libSceSystemService.prx", "libSceSystemService", nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -123,6 +152,7 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     if (provider.identifier != id.identifier || provider.module != id.module ||
         provider.kind != id.kind || provider.version != id.version || provider.abi != id.abi)
         throw std::runtime_error("invalid_fallback_binding");
+    if (f.library == "libSceSystemService") return scoped_system(f.nid, memory, regs);
     if (f.nid == scoped_errno_nid) return scoped_errno_address;
     if (std::ranges::count(services::scoped_apr_nids, f.nid)) {
         if (!apr) throw std::runtime_error("missing_fallback_context");
