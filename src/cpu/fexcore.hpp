@@ -17,14 +17,14 @@ public:
         unsupported, unsupported_vex, unsupported_0f, unsupported_lock, code_fetch,
         mutable_code, changed_code, cache_full, single_step, checkpoint, budget, poll,
         memory_read, memory_write, memory_gpu, memory_alignment, fp_mode, fp_input,
-        vex_addss, vex_mulss, vex_divss, vex_fma213, vex_move, vex_xorps, count
+        vex_addss, vex_mulss, vex_divss, vex_fma213, vex_move, vex_xorps, profit, count
     };
     enum class Policy : uint8_t { normal, repeat_pc, exit_limit, count };
     struct Run {
         uint64_t pc, remaining, stop, service;
         uint8_t& cancelled;
         std::chrono::steady_clock::time_point deadline;
-        bool gpu_pending;
+        bool gpu_pending, primary;
         Decline decline{Decline::unsupported};
     };
     Boundary dispatch(uc_engine*, Run&);

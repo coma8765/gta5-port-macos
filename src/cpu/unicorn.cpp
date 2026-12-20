@@ -1132,7 +1132,8 @@ public:
                 executor->record_fallback(before - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now() - start).count());
             } else if constexpr (PrimaryFex) {
-                FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline, bool(retire)};
+                FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline,
+                                     bool(retire), exits_seen == 0};
                 auto boundary = executor->dispatch(engine.get(), run);
                 if (exits_seen && reenter && boundary == FexExecutor::Boundary::fallback)
                     executor->observe_reentry(reentry_pc, remaining - run.remaining);
@@ -1160,7 +1161,7 @@ public:
                 using Policy = FexExecutor::Policy;
                 const auto policy = mixed_loop ? Policy::repeat_pc :
                     exits_seen == recent_exits.size() ? Policy::exit_limit : Policy::normal;
-                mixed_loop = policy != Policy::normal;
+                mixed_loop = policy != Policy::normal || run.decline == FexExecutor::Decline::profit;
                 executor->select_fallback(run.decline, policy);
                 fallback_start = remaining;
                 reenter = false;

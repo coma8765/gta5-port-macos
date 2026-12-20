@@ -10,6 +10,7 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <chrono>
+#include <algorithm>
 #include <atomic>
 #include <cfenv>
 #include <bit>
@@ -66,6 +67,7 @@ struct Fragment {
     FexRegs regs{};
     uint8_t source[64]{};
     unsigned size{}, emitted{}, count{};
+    unsigned wide_moves{};
     struct Access { FexOperand op; unsigned offset{}, scratch{}; bool forwarded{}; unsigned output{}; };
     std::array<Access, 4> accesses{};
     unsigned nmem{}, terminal{};
@@ -378,6 +380,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             b.accesses[b.nmem++] = {m, b.size, scratch, dependencies != 0, b.emitted};
             b.regs.read |= m.inputs & ~b.regs.write;
             if (m.vex) {
+                b.wide_moves += m.width == 32;
                 if (guard) {
                     b.zero_high |= bit;
                     b.regs.vread |= bit;
@@ -480,6 +483,7 @@ struct FexExecutor::Impl {
         uint64_t pc{};
         Fragment* block{};
         unsigned visits{};
+        uint8_t primary_skip{}, hook_skip{};
         Slot* edges[2]{};
         Pair* pair{};
         bool known{};
@@ -498,6 +502,11 @@ struct FexExecutor::Impl {
     struct Cost { uint64_t calls{}, instructions{}, ns{}; };
     std::array<std::array<Cost, size_t(Decline::count)>, size_t(Policy::count)> costs{};
     Cost* current{};
+    const bool profit = [] {
+        const auto* option = std::getenv("PS5_FEX_PROFIT");
+        return option && std::string_view(option) == "1";
+    }();
+    uint64_t skipped_primary{}, skipped_hook{}, samples{};
     const bool profile_vex = [] {
         const auto* option = std::getenv("PS5_FEX_VEX_PROFILE");
         return option && std::string_view(option) == "1";
@@ -524,7 +533,7 @@ struct FexExecutor::Impl {
             "unsupported", "unsupported_vex", "unsupported_0f", "unsupported_lock", "code_fetch",
             "mutable_code", "changed_code", "cache_full", "single_step", "checkpoint", "budget", "poll",
             "memory_read", "memory_write", "memory_gpu", "memory_alignment", "fp_mode", "fp_input",
-            "vex_addss", "vex_mulss", "vex_divss", "vex_fma213", "vex_move", "vex_xorps"};
+            "vex_addss", "vex_mulss", "vex_divss", "vex_fma213", "vex_move", "vex_xorps", "profit"};
         static_assert(std::size(policies) == size_t(Policy::count));
         static_assert(std::size(reasons) == size_t(Decline::count));
         std::string row;
@@ -785,6 +794,9 @@ struct FexExecutor::Impl {
 #ifdef PS5_FEX_CHECKED_IR
         std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu\n", ir_hits, ir_misses);
 #endif
+        if (profit)
+            std::fprintf(stderr, "FEX_PROFIT samples=%llu primary_skips=%llu hook_skips=%llu\n",
+                         samples, skipped_primary, skipped_hook);
         report("total");
         std::fprintf(stderr, "FEX_STATS {\"native_instructions\":%llu,\"fallback_instructions\":%llu,"
             "\"fallback_calls\":%llu,\"fallback_ns\":%llu,\"dispatches\":%llu,\"native_calls\":%llu,"
@@ -842,6 +854,12 @@ bool FexExecutor::entry(uint64_t pc) {
     if (!code || *code == 0xcc) return false;
     auto& slot = x.lookup(pc);
     if (!slot.block) return false;
+    if (x.profit) {
+        if (!slot.hook_skip) return true;
+        --slot.hook_skip;
+        ++x.skipped_hook;
+        return false;
+    }
     if (!slot.skip) return true;
     --slot.skip;
     return false;
@@ -851,6 +869,7 @@ void FexExecutor::observe_reentry(uint64_t pc, uint64_t instructions) {
     // Keep the first dispatch of every quantum independent of this hint.
     // Sample the whole native span, including linked blocks. After two
     // short spans, periodically retry in case the path or inputs changed.
+    if (impl->profit) return;
     auto& slot = impl->indexed(pc);
     if (!slot.known || slot.pc != pc) return; // evicted during the span
     if (instructions >= 8) slot.short_runs = 0;
@@ -898,6 +917,22 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         throw std::runtime_error("fex_entry");
     const auto entry_budget = r.remaining;
     if (flags & 0x100) { r.decline = Decline::single_step; return Boundary::fallback; }
+    const auto entry_pc = r.pc;
+    const auto entry_calls = x.calls;
+    const auto entry_fp = x.fp_insns;
+    uint64_t wide_moves = 0;
+    // A hint may route a whole mixed quantum to the checked reference.
+    // Nothing has been charged or imported, so Unicorn checks the first
+    // fetch, stop, deadline and cancellation itself from the original RIP.
+    if (x.profit && r.primary) {
+        auto& hint = x.indexed(entry_pc);
+        if (hint.known && hint.pc == entry_pc && hint.primary_skip) {
+            --hint.primary_skip;
+            ++x.skipped_primary;
+            r.decline = Decline::profit;
+            return Boundary::fallback;
+        }
+    }
     const auto start = now();
     fenv_t env;
     fegetenv(&env);
@@ -908,7 +943,26 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         FexExit out{r.pc, flags, changed_fp ? &mxcsr : nullptr};
         if (r.remaining != entry_budget && !transfer(uc, *x.ctx, x.thread, dirty, &out))
             throw std::runtime_error("fex_export");
-        x.native_ns += now() - start;
+        const auto elapsed = now() - start;
+        x.native_ns += elapsed;
+        if (x.profit && result == Boundary::fallback) {
+            // Compare the measured span with an estimated checked TCG
+            // cost, in ns. Weight wide moves and scalar helpers as likely
+            // correction callbacks. Bound the per-call cost from below
+            // for short timer samples, and charge an extra reentry crossing
+            // when leaving a running translation to probe this span.
+            auto& hint = x.indexed(entry_pc);
+            if (hint.known && hint.pc == entry_pc) {
+                ++x.samples;
+                const auto work = 4 * (entry_budget - r.remaining) +
+                                  64 * (wide_moves + x.fp_insns - entry_fp);
+                const auto cost = std::max(elapsed, 40 * (x.calls - entry_calls)) +
+                                  (r.primary ? 0 : 200);
+                auto& skip = r.primary ? hint.primary_skip : hint.hook_skip;
+                // Revisit even expensive entries as input and path change.
+                skip = work > cost ? 0 : 127;
+            }
+        }
         return result;
     };
     auto decline = [&](Decline why) {
@@ -1194,6 +1248,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const unsigned jump = b.terminal && !b.conditional && !b.call && !b.ret;
             x.jumps += jump;
             x.native += b.count * runs - jump;
+            if (x.profit) wide_moves += b.wide_moves * runs;
             ++x.calls;
             auto& entered = pair ? pair->entered : chain ? b.loop_entered : b.entered;
             if (entered) ++x.hits;
@@ -1211,6 +1266,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 const unsigned tail_jump = tail.terminal && !tail.conditional;
                 x.jumps += tail_jump;
                 x.native += tail.count - tail_jump;
+                if (x.profit) wide_moves += tail.wide_moves;
                 r.remaining -= b.count + tail.count;
                 r.pc = pair->pc + tail.size;
                 if (tail.terminal && full) r.pc += tail.displacement;
