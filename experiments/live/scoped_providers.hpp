@@ -40,6 +40,8 @@ inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
     "Jmi+9w9u0E4", "OxhIB8LB-PQ", "h9CcP3J0oVM", "FJrT5LuUBAU"
 };
 
+inline constexpr std::string_view scoped_usleep_nid = "1jfXLRVzisc";
+
 inline constexpr auto scoped_calls = [] {
     using namespace services;
     std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
@@ -146,6 +148,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
         }
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);
+            install_group(std::array{scoped_usleep_nid}, 0x320);
             install_group(services::scoped_direct_nids, 0x400);
             install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid}, 0x410);
             dep.exports.push_back({std::string(services::reserve_virtual_range_nid),

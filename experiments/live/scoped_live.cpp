@@ -142,7 +142,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     std::unordered_map<uint64_t, unsigned> recent;
     unsigned window = 0;
     while (!interrupted) {
-        const auto event = schedule.next(allowed);
+        const auto event = schedule.next(allowed, &interrupted);
         const auto thread = event.thread;
         const auto& exit = event.exit;
         const auto& regs = exit.state;
@@ -240,7 +240,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = agc.trinity(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
                 value = video.dispatch(engine, mappings, nid, regs);
-            else if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
+            else if (b.required.module == "libkernel.prx" && nid == scoped_usleep_nid) {
+                if (schedule.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
+                value = 0;
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
                 if (nid == scoped_worker_nids[3]) {
                     check(thread != main_thread, "scoped_main_exit");
                     schedule.finish(thread, regs.rdi);

@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,267 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,266 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 369 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 370 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -79,7 +79,7 @@ The scoped thread attribute services retain validated requests within a session.
 
 C++ mutex and condition handles have a separate session-local registry. A blocked worker keeps its call pending until it can reclaim the mutex. A recursive C++ wait at depth greater than one leaves the lock untouched, following [AnyPS5 Threads.cpp](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libc/src/Threads.cpp#L442-L463).
 
-Named and unnamed POSIX workers run cooperatively with separate stacks, TLS, errno slots and callback state. The session supports up to 64 creations because CPU contexts cannot be reclaimed. Joins and contended locks park at the service trap until another thread progresses. An all-waiting session stops with `scoped_workers_blocked`. Live thread-key destructors and explicit worker affinity attributes remain unsupported.
+Timed microsecond sleeps park only the caller. The scheduler waits for the earliest timer when no other guest can run and checks cancellation during idle waits. Named and unnamed POSIX workers run cooperatively with separate stacks, TLS, errno slots and callback state. The session supports up to 64 creations because CPU contexts cannot be reclaimed. Joins and contended locks park at the service trap until another thread progresses. An all-waiting session stops with `scoped_workers_blocked`. Live thread-key destructors and explicit worker affinity attributes remain unsupported.
 
 The offline system-service subset releases the splash, reports foreground status and a full safe area, and acknowledges player dialogs without showing host UI. The native message dialog tracks initialization, completion and termination. Only single-button OK notices can complete without a UI. Choice and progress dialogs stop execution. Console output is discarded after checking the supported format and computing its length.
 

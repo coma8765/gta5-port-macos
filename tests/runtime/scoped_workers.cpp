@@ -117,6 +117,19 @@ int main() try {
     const auto pending = schedule.next(traps);
     check(pending.thread == parent && pending.exit.trap_pc == parent_pc, "parent did not enter");
     schedule.select(pending);
+    check(!schedule.delay(pending, 33, 0), "zero sleep parked");
+    const auto before_sleep = std::chrono::steady_clock::now();
+    check(schedule.delay(pending, 33, 1000) && !session.has_runnable(), "timer did not park");
+    std::atomic_bool stop{true};
+    bool cancelled = false;
+    try { schedule.next(traps, &stop); }
+    catch (const std::runtime_error& e) { cancelled = std::string_view(e.what()) == "cancelled"; }
+    check(cancelled, "sleep ignored cancellation");
+    const auto timer = schedule.next(traps);
+    check(timer.thread == parent && timer.exit.trap_pc == parent_pc &&
+          std::chrono::steady_clock::now() - before_sleep >= std::chrono::microseconds(1000) &&
+          !schedule.delay(timer, 33, 1000), "timer resume");
+    schedule.validate(33);
     ScopedWorkers::Worker third{};
     r.rsi = 0;
     r.rcx = data + 384;

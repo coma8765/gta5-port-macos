@@ -4,6 +4,9 @@
 #include "runtime/session.hpp"
 #include "services/fallback_kernel.hpp"
 #include "services/scoped_equeue.hpp"
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <deque>
 #include <map>
 
@@ -24,6 +27,8 @@ class ScopedSchedule {
     services::FallbackKernel& kernel;
     std::map<unsigned, Context> contexts;
     std::deque<Pending> waiting, sleeping, queue_waits;
+    using Clock = std::chrono::steady_clock;
+    std::multimap<Clock::time_point, Pending> timers;
     size_t retries{};
     std::optional<uint64_t> saved_caller;
 public:
@@ -48,8 +53,32 @@ public:
         kernel.select_thread(c.worker.fs);
         return c;
     }
-    Event next(std::span<const Trap> traps) {
+    // AnyPS5 7251c7a8 libkernel/Time/Time.cpp:534. Resume the saved
+    // service after the interval so the live binding and return are rechecked.
+    bool delay(const Event& event, uint64_t caller, uint32_t micros) {
+        if (!micros || saved_caller) return false;
+        session.retire(event.thread);
+        timers.emplace(Clock::now() + std::chrono::microseconds(micros), Pending{event, caller});
+        return true;
+    }
+    Event next(std::span<const Trap> traps, const std::atomic_bool* interrupted = nullptr) {
         saved_caller.reset();
+        while (!timers.empty()) {
+            if (interrupted && *interrupted) throw std::runtime_error("cancelled");
+            const auto now = Clock::now();
+            if (now >= session.current_deadline()) throw std::runtime_error("deadline");
+            const auto first = timers.begin();
+            if (first->first <= now) {
+                auto pending = std::move(first->second);
+                timers.erase(first);
+                session.enqueue(pending.event.thread);
+                saved_caller = pending.caller;
+                return std::move(pending.event);
+            }
+            if (retries || session.has_runnable()) break;
+            std::this_thread::sleep_until(std::min({first->first, session.current_deadline(),
+                                                    now + std::chrono::milliseconds(10)}));
+        }
         if (!retries) {
             if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
             return session.dispatch(traps);
