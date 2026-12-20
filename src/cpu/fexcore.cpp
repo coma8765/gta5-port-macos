@@ -495,9 +495,14 @@ struct FexExecutor::Impl {
         unsigned from_head{};
         uint64_t pc{};
         bool taken{}, entered{};
+        const Fragment* third{};
+        const uint8_t* third_text{};
+        uint64_t third_pc{};
+        unsigned emitted{};
+        bool tail_taken{};
     };
     std::vector<std::unique_ptr<Pair>> pairs;
-    uint64_t fused{}, side_exits{}, memory_links{}, fallthrough_links{};
+    uint64_t fused{}, triples{}, side_exits{}, memory_links{}, fallthrough_links{};
 #ifdef PS5_FEX_CHECKED_IR
     uint64_t ir_hits{}, ir_misses{}, ir_continued{}, ir_late_miss{};
 #endif
@@ -747,18 +752,49 @@ struct FexExecutor::Impl {
         // Reallocate them as one set, excluding both fragments' guest GPRs.
         unsigned free = 0xcfcf & ~(head.regs.read | head.regs.write | tail.regs.read | tail.regs.write);
         if (unsigned(std::popcount(free)) < head.nmem + tail.nmem) return;
+        // A slot edge is only a hint: collisions may already have changed
+        // its tag. Require one observed edge and rederive its exact PC.
+        const bool onward = next.edges[1] != nullptr;
+        const Slot* third = next.edges[onward];
+        const uint64_t expected = next.pc + tail.size + (onward ? tail.displacement : 0);
+        if (third && !next.edges[!onward] && third->known && third->pc == expected &&
+            third->block && third->visits >= 2 && (tail.conditional || onward == bool(tail.terminal))) {
+            const auto& f = *third->block;
+            unsigned spare = free & ~(f.regs.read | f.regs.write);
+            // No speculative data reads, additional address guards or
+            // internal exits in the final register-only successor.
+            if (f.emitted && !f.nmem && !f.fp.length && !f.terminal && !f.zero_high &&
+#ifdef PS5_FEX_CHECKED_IR
+                f.ir.empty() &&
+#endif
+                unsigned(std::popcount(spare)) >= head.nmem + tail.nmem) free = spare;
+            else third = nullptr;
+        } else third = nullptr;
         auto& pair = *pairs.emplace_back(std::make_unique<Pair>());
         pair.from_head = from_head;
         pair.pc = next.pc;
         pair.tail = next.block;
         pair.tail_text = next.text;
         pair.taken = taken;
-        pair.bytes = code.allocate(head.emitted + tail.emitted + 1);
+        pair.emitted = head.emitted + tail.emitted;
+        if (third) {
+            pair.third = third->block;
+            pair.third_pc = third->pc;
+            pair.third_text = third->text;
+            pair.tail_taken = onward;
+            pair.emitted += pair.third->emitted;
+        }
+        pair.bytes = code.allocate(pair.emitted + 1);
         std::memcpy(pair.bytes, head.bytes, head.emitted);
         // Jcc +1 skips the private side exit. Invert Jcc when the observed
         // hot successor was fall-through. The opposite arm still traps.
         if (head.conditional && !taken) pair.bytes[head.emitted - 3] ^= 1;
         std::memcpy(pair.bytes + head.emitted, tail.bytes, tail.emitted + 1);
+        if (third) {
+            auto* suffix = pair.bytes + head.emitted + tail.emitted;
+            if (tail.conditional && !onward) suffix[-3] ^= 1;
+            std::memcpy(suffix, pair.third->bytes, pair.third->emitted + 1);
+        }
         // Only patch compiler-generated REX.B / inverted VEX.B and ModRM.rm.
         // No register encoding selected here can introduce SIB or disp32.
         auto relocate = [&](const Fragment& f, uint8_t* bytes, unsigned base) {
@@ -856,9 +892,9 @@ struct FexExecutor::Impl {
         }
         ctx->DestroyThread(thread);
         std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
-            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu memory_links=%llu fallthrough_links=%llu\n",
+            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu memory_links=%llu fallthrough_links=%llu triples=%llu\n",
             loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained, fused, side_exits,
-            memory_links, fallthrough_links);
+            memory_links, fallthrough_links, triples);
         std::fprintf(stderr, "FEX_CODE pages=%zu\n", code.pages());
 #ifdef PS5_FEX_CHECKED_IR
         std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu continued=%llu late_misses=%llu\n",
@@ -1117,11 +1153,20 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const auto pc = pair->pc;
             if (b.count + tail.count > until_poll ||
                 (r.stop && r.stop - pc < tail.size) || (r.service && r.service - pc < tail.size) ||
-                std::memcmp(pair->tail_text, tail.source, tail.size)) {
+                std::memcmp(pair->tail_text, tail.source, tail.size) ||
+                (pair->third && (b.count + tail.count + pair->third->count > until_poll ||
+                    (r.stop && r.stop - pair->third_pc < pair->third->size) ||
+                    (r.service && r.service - pair->third_pc < pair->third->size) ||
+                    std::memcmp(pair->third_text, pair->third->source, pair->third->size)))) {
                 pair = nullptr;
             } else {
                 need.read |= tail.regs.read & ~(live.read | b.regs.write);
                 need.vread |= tail.regs.vread & ~(live.vread | b.regs.vwrite);
+                if (pair->third) {
+                    const auto& regs = pair->third->regs;
+                    need.read |= regs.read & ~(live.read | b.regs.write | tail.regs.write);
+                    need.vread |= regs.vread & ~(live.vread | b.regs.vwrite | tail.regs.vwrite);
+                }
             }
         }
         if ((need.read || need.vread) && !transfer(uc, *x.ctx, x.thread, need, nullptr))
@@ -1312,7 +1357,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if (b.call) s.gregs[14] = r.pc + b.size;
             const bool chain = !b.loop.empty() && until_poll >= 8 * b.count;
             x.hooks.base = s.rip = reinterpret_cast<uint64_t>(pair ? pair->bytes : chain ? b.loop.data() : b.bytes);
-            x.hooks.length = (chain ? 8 : 1) * b.emitted + (pair ? pair->tail->emitted : 0) + 1;
+            x.hooks.length = (pair ? pair->emitted : (chain ? 8 : 1) * b.emitted) + 1;
             frame.SynchronousFaultData = {};
             const auto t = mach_absolute_time();
             x.ctx->ExecuteThread(x.thread);
@@ -1325,7 +1370,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const bool full = offset == x.hooks.length;
             const bool head_exit = b.conditional && offset && offset < x.hooks.length &&
                                    (chain ? offset % b.emitted == 0 : offset == b.emitted);
-            const bool tail_exit = pair && pair->tail->conditional && offset + 1 == x.hooks.length;
+            const bool tail_exit = pair && pair->tail->conditional && offset == b.emitted + pair->tail->emitted;
 #ifdef PS5_FEX_CHECKED_IR
             if (!b.ir.empty()) {
                 const bool miss = frame.SynchronousFaultData.TrapNo == 14;
@@ -1401,7 +1446,21 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 if (x.profit) wide_moves += tail.wide_moves;
                 r.remaining -= b.count + tail.count;
                 r.pc = pair->pc + tail.size;
-                if (tail.terminal && full) r.pc += tail.displacement;
+                if (pair->third && full) {
+                    const auto& third = *pair->third;
+                    commit(third.regs);
+                    have_flags |= third.regs.flags;
+                    x.native += third.count;
+                    if (x.profit) wide_moves += third.wide_moves;
+                    r.remaining -= third.count;
+                    r.pc = pair->third_pc + third.size;
+                    ++x.block_exits;
+                    ++x.chained;
+                    ++x.triples;
+                } else if (tail.terminal && (pair->third ? !pair->tail_taken : full)) {
+                    r.pc += tail.displacement;
+                }
+                if (pair->third && tail_exit) ++x.side_exits;
                 for (unsigned i = 0; i < tail.nmem; ++i) {
                     const auto& op = tail.accesses[i].op;
                     if (!op.lea) ++(op.store ? x.stores : x.loads);

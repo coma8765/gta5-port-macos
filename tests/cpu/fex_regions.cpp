@@ -165,6 +165,62 @@ void linked_branches(Pair& p) {
     p.start(hot);
     check(p.step(10, Reason::service).state.rax == 10, "stale native successor");
 }
+void linked_third(Pair& p) {
+    // Exercise both polarities of the second conditional. The first
+    // two fragments load and update RAX. The third consumes RAX and a
+    // fresh input (R9), writes R8, and produces new arithmetic flags.
+    constexpr auto entry = code + 2304;
+    for (bool taken : {false, true}) {
+        std::array<uint8_t, 23> op{
+            0x48,0x8b,0x07,  // mov rax,[rdi]
+            0x48,0x85,0xc9,  // test rcx,rcx
+            0x74,0x0e,       // jz service at +22
+            0x48,0x29,0xd0,  // sub rax,rdx
+            0x75,0x01,       // jnz third (or jz service at +22)
+            0xcc,            // side exit or NOP
+            0x4c,0x01,0xc8,  // add rax,r9
+            0x49,0x31,0xc0,  // xor r8,rax
+            0x90,0x90,0xcc,
+        };
+        if (!taken) {
+            op[11] = 0x74;
+            op[12] = 9;
+            op[13] = 0x90;
+        }
+        for (auto* e : {p.control.get(), p.trial.get()}) {
+            e->write(entry, op);
+            e->write(data, std::array<uint8_t, 8>{14});
+        }
+        const Registers hot{.rip = entry, .rdi = data, .rdx = 2, .rcx = 1, .r8 = 7, .r9 = 10};
+        const unsigned count = taken ? 10 : 11;
+        for (int i = 0; i < 12; ++i) {
+            p.start(hot);
+            auto out = p.step(count + 3, Reason::service);
+            check(out.state.rax == 22 && out.state.r8 == 17, "third successor state");
+        }
+        auto cold = hot;
+        cold.rcx = 0;
+        p.start(cold);
+        check(p.step(20, Reason::service).state.rax == 14, "third head side exit");
+        cold = hot;
+        cold.rdx = 14;
+        p.start(cold);
+        check(p.step(20, Reason::service).state.r8 == 7, "third tail side exit");
+        for (unsigned split = 1; split < count; ++split) {
+            p.start(hot);
+            p.step(split, Reason::budget);
+            p.step(count - split, Reason::service);
+        }
+        p.start(hot);
+        p.step(20, Reason::stopped, entry + 17);
+        p.step(4, Reason::service);
+        for (auto* e : {p.control.get(), p.trial.get()})
+            e->write(entry + 15, std::array<uint8_t, 1>{0x29}); // add -> sub
+        p.start(hot);
+        check(p.step(20, Reason::service).state.rax == 2, "stale third successor");
+    }
+}
+
 void dependent_lea(Pair& p) {
     constexpr auto entry = code + 512;
     constexpr uint8_t program[]{
@@ -432,6 +488,7 @@ void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
     linked_branches(p);
+    linked_third(p);
     memory_traces(p);
     dependent_lea(p);
     dependent_load(p);
