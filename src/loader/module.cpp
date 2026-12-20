@@ -180,7 +180,8 @@ NativeImports native_imports(const Module& m, Bytes dynamic, Bytes strings, cons
         // JUMP_SLOT supplies function evidence for STT_NOTYPE, but an
         // explicit STT_OBJECT in a call slot cannot match either kind.
         if (refs.called[i]) type = type == 1 ? 0 : 2;
-        out.symbols.push_back({name.substr(0, 11), uint8_t(lib), uint8_t(mod), type, refs.eager[i]});
+        out.symbols.push_back({name.substr(0, 11), uint8_t(lib), uint8_t(mod), type,
+                               refs.eager[i], uint32_t(i)});
     }
     out.valid = true;
     return out;
@@ -199,6 +200,9 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
         if (i == dynamic.size()) throw std::runtime_error("unterminated_dynamic");
         auto tag = get(dynamic, i), value = get(dynamic, i + 8);
         if (!tag) break;
+        // As in AnyPS5 7251c7a8 GuestImageReader, never mix legacy and
+        // current needed-module IDs when authorizing native imports.
+        if (imports && !counts && tag == 0x6100000f) refs->invalid = true;
         if (tag == 0x61000045 || tag == 0x61000049) ++m.import_tag_count;
         if (tag == 1) needed.push_back(i);
         else {
@@ -208,8 +212,11 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
                 (tag == 2 || tag == 7 || tag == 8 || tag == 9 || tag == 20 || tag == 23))
                 duplicate_relocation_tag = true;
             if (!counts && tag == 8 && value > 24 * table_limit) m.compact_relative = true;
-            if ((counts || m.compact_relative) && duplicate_relocation_tag)
+            if ((counts || imports || m.compact_relative) && duplicate_relocation_tag)
                 throw std::runtime_error("duplicate_relocation_tag");
+            if (imports && !counts && tags.contains(tag) &&
+                (tag == 24 || tag == 30 || tag == 0x6ffffffb))
+                refs->invalid = true;
             if (refs && tags.contains(tag) &&
                 (tag == 4 || tag == 5 || tag == 6 || tag == 10 || tag == 11 || tag == 0x6ffffef5))
                 refs->invalid = true;
@@ -276,7 +283,7 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
     auto rela = [&](Bytes entries, bool plt) {
         if (entries.size() % 24 || (!counts && plt && entries.size() / 24 > table_limit))
             throw std::runtime_error("invalid_rela");
-        if (counts || m.compact_relative) {
+        if (counts || imports || m.compact_relative) {
             if (entries.size() / 24 > remaining) throw std::runtime_error("relocation_scan_limit");
             remaining -= entries.size() / 24;
             if (!plt) ordinary = entries;
@@ -288,18 +295,18 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
         for (size_t i = 0; i < entries.size(); i += 24) {
             auto target = get(entries, i);
             auto type = get<uint32_t>(entries, i+8);
-            if (counts) {
-                if (refs) {
-                    const auto index = get<uint32_t>(entries, i + 12);
-                    if (index >= refs->used.size() || (!index && (type == 6 || type == 7)))
-                        refs->invalid = true;
-                    else if (index) {
-                        refs->used.set(index);
-                        if (type == 7) refs->called.set(index);
-                        // A single non-lazy use requires this symbol at startup.
-                        if (!plt || type != 7 || m.bind_now) refs->eager.set(index);
-                    }
+            if (refs) {
+                const auto index = get<uint32_t>(entries, i + 12);
+                if (index >= refs->used.size() || (!index && (type == 6 || type == 7)))
+                    refs->invalid = true;
+                else if (index) {
+                    refs->used.set(index);
+                    if (type == 7) refs->called.set(index);
+                    // A single non-lazy use requires this symbol at startup.
+                    if (!plt || type != 7 || m.bind_now) refs->eager.set(index);
                 }
+            }
+            if (counts) {
                 auto& types = plt ? counts->plt : counts->rela;
                 ++types[type];
                 if (types.size() > 256) throw std::runtime_error("relocation_type_limit");
@@ -439,6 +446,11 @@ Module parse(Bytes file, bool main_program, RelocationInventory* counts, NativeI
 
 Module inspect(Bytes file, bool main_program) {
     return parse(file, main_program, nullptr);
+}
+
+Module inspect_scoped(Bytes file, NativeImports& imports) {
+    imports = {};
+    return parse(file, true, nullptr, &imports);
 }
 
 RelocationInventory count_relocations(Bytes file, NativeImports& imports) {

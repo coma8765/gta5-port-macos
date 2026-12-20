@@ -261,9 +261,19 @@ with tempfile.TemporaryDirectory() as scratch:
     assert compare(source)["native_imports"] == dict(referenced=1, dependencies=1, libraries=1,
                                                      exact=1, missing=0, incompatible=0,
                                                      eager=1, eager_unmatched=0)
+    def startup():
+        result = json.loads(subprocess.check_output([probe, "--startup", source]))
+        assert not result["executed"] and result["profile"] == "scoped"
+        return result
+
+    ready = startup()
+    assert ready["eager"] == ready["eager_slots"] == ready["functions"] == 1
+    assert ready["unresolved"] == ready["rejected_slots"] == ready["startup_issues"] == 0
     entry.write_bytes(native.replace(b"rEh728kXk3w", b"XXXXXXXXXXX"))
     unresolved = compare(source)["native_imports"]
     assert unresolved["eager"] == unresolved["eager_unmatched"] == 1
+    gap = startup()
+    assert gap["unresolved"] == gap["rejected_slots"] == 1 and gap["deferred_slots"] == slots
     entry.write_bytes(image)
 
     def corrupt(offset, value, reason, scan_fails=True):

@@ -1,4 +1,4 @@
-#include "profile.hpp"
+#include "startup_inventory.hpp"
 #include "loader/relocation_inventory.hpp"
 #include "loader/native_imports.hpp"
 #include "runtime/module_read.hpp"
@@ -59,6 +59,14 @@ void entry_relocations(const char* source, std::span<const ps5::loader::NativeDe
 
 int main(int argc, char** argv) {
     using namespace ps5::runtime;
+    if (argc == 3 && std::string_view(argv[1]) == "--startup") {
+        try {
+            return live_profile::startup_inventory(argv[2]);
+        } catch (const std::exception&) {
+            std::cout << R"({"executed":false,"reason":"startup_inventory_unavailable"})" << '\n';
+            return 1;
+        }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--compare") {
         auto bare = preflight(argv[2], Request::check);
         // bind_realtime sets continue_submission, enabling progression in start.cpp.

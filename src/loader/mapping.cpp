@@ -71,6 +71,7 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 auto module = inspect(*data, false);
                 c.soname = module.soname;
                 c.abi = module.abi;
+                c.elf_type = module.elf_type;
                 c.dependencies = module.dependencies;
                 auto bias = 0x50000000ull + (plan.modules.size()-1) * 0x10000000ull;
                 Mapping image{path, std::move(module), bias, {}, {}};
@@ -211,10 +212,11 @@ std::vector<Provider> guest_exports(const Mapping& image) {
 static Plan build_plan(std::string entry, const Reader& read, const LinkOptions& options,
                        const LegacyServices& services) {
     Plan result;
+    NativeImports scoped;
     try {
         auto data = read(entry);
         if (!data) throw std::runtime_error("missing_entry");
-        auto module = inspect(*data);
+        auto module = options.scoped_native ? inspect_scoped(*data, scoped) : inspect(*data);
         uint64_t bias = module.elf_type == 2 ? 0 : 0x800000;
         result.modules.push_back({entry, std::move(module), bias, {}, {}});
     } catch (const std::runtime_error& error) {
@@ -277,7 +279,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
             candidates.insert(candidates.end(), found.begin(), found.end());
         }
     }
-    link(result, options, services);
+    link(result, options, services, scoped);
     initialize(result);
     return result;
 }

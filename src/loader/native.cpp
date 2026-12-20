@@ -12,6 +12,27 @@ bool valid_nid(std::string_view name) {
 std::string version(uint16_t module, uint16_t library) {
     return std::to_string(module) + "/" + std::to_string(library);
 }
+
+std::string offer_pair(const Mapping& image, const NativeDependency& dep, const std::string& suffix,
+                       std::set<uint64_t>& addresses, LinkOptions& out) {
+    std::set<std::string> nids;
+    for (const auto& exp : dep.exports) {
+        if (!valid_nid(exp.nid)) return "invalid_native_identifier";
+        if (!nids.insert(exp.nid).second) return "ambiguous_provider";
+        if (exp.kind != SymbolKind::function && exp.kind != SymbolKind::data)
+            return "unknown_provider_kind";
+        if (!exp.address || exp.address >= (1ull << 47) || !addresses.insert(exp.address).second)
+            return "invalid_provider_address";
+        for (const auto& s : image.module.segments)
+            if (exp.address >= image.bias + s.vaddr && exp.address - image.bias - s.vaddr < s.memsz)
+                return "invalid_provider_address";
+        SymbolIdentity id{dep.dependency, dep.abi,
+                          version(dep.module_bits, dep.library_bits),
+                          exp.kind, exp.nid + suffix};
+        out.providers.push_back({std::move(id), ProviderSource::runtime, exp.address});
+    }
+    return {};
+}
 }
 
 // Only support one module/library pair per DT_NEEDED and the single-letter
@@ -50,22 +71,8 @@ std::string qualify_native(const Plan& plan, const std::vector<NativeDependency>
         if (dep.abi != m.abi) return "abi_mismatch";
         if (dep.startup != NativeStartup::stateless) return "unsupported_native_startup";
         suffixes.emplace(tags.suffix, &dep);
-        std::set<std::string> nids;
-        for (const auto& exp : dep.exports) {
-            if (!valid_nid(exp.nid)) return "invalid_native_identifier";
-            if (!nids.insert(exp.nid).second) return "ambiguous_provider";
-            if (exp.kind != SymbolKind::function && exp.kind != SymbolKind::data)
-                return "unknown_provider_kind";
-            if (!exp.address || exp.address >= (1ull << 47) || !addresses.insert(exp.address).second)
-                return "invalid_provider_address";
-            for (const auto& s : m.segments)
-                if (exp.address >= image.bias + s.vaddr && exp.address - image.bias - s.vaddr < s.memsz)
-                    return "invalid_provider_address";
-            SymbolIdentity id{dep.dependency, dep.abi,
-                              version(dep.module_bits, dep.library_bits),
-                              exp.kind, exp.nid + tags.suffix};
-            out.providers.push_back({std::move(id), ProviderSource::runtime, exp.address});
-        }
+        if (auto error = offer_pair(image, dep, tags.suffix, addresses, out); !error.empty())
+            return error;
     }
     if (names.size() != m.dependencies.size()) return "missing_native_dependency";
 
@@ -84,6 +91,75 @@ std::string qualify_native(const Plan& plan, const std::vector<NativeDependency>
             it->second->dependency, m.abi,
             version(hint.module_bits, hint.library_bits),
             SymbolKind::unknown, sym.name};
+    }
+    return {};
+}
+
+// Module and library IDs are separate namespaces. The undefined symbol
+// selects a pair; descriptor order does not associate a library with a module.
+std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
+                           const std::vector<NativeDependency>& catalog, LinkOptions& out,
+                           std::set<std::string>& stateless) {
+    if (plan.modules.size() != 1) return "ambiguous_dependency";
+    const auto& image = plan.modules.front();
+    const auto& m = image.module;
+    if (!imports.valid || m.elf_type != 0xfe10 || imports.abi != m.abi ||
+        imports.modules.size() != m.dependencies.size()) return "invalid_native_tags";
+    // A nested native image is inventory only. It cannot contribute
+    // exports or satisfy the dependency without a matching catalog pair.
+    std::set<std::string_view> observed;
+    for (const auto& c : m.candidates) {
+        if (c.reason == "module_read_limit") return c.reason;
+        if (c.reason == "missing_dependency") continue;
+        if (c.reason != "unsupported_library_type" || c.elf_type != 0xfe18 ||
+            c.path != "sce_module/" + c.dependency || !observed.insert(c.dependency).second)
+            return "ambiguous_dependency";
+        if (c.abi != m.abi) return "abi_mismatch";
+    }
+    for (const auto& r : m.relocations)
+        if ((r.plt && r.type != 7) || (r.type == 7 && (!r.plt || r.addend)))
+            return "invalid_native_plt";
+
+    std::set<std::string_view> modules, libraries;
+    for (const auto& [id, tag] : imports.modules)
+        if (!modules.insert(tag.name).second) return "ambiguous_native_tags";
+    for (const auto& [id, tag] : imports.libraries)
+        if (!libraries.insert(tag.name).second) return "ambiguous_native_tags";
+
+    using Pair = std::pair<std::string_view, std::string_view>;
+    std::map<Pair, const NativeImports::Reference*> requested;
+    std::map<std::string_view, uint8_t> kinds;
+    for (const auto& ref : imports.symbols) {
+        const auto& mod = imports.modules.at(ref.module);
+        const auto& lib = imports.libraries.at(ref.library);
+        const auto& name = m.symbols.at(ref.symbol_index).name;
+        if (image.exports.contains(name)) return "ambiguous_provider";
+        auto& kind = kinds[name];
+        if (kind && ref.type && kind != ref.type) return "conflicting_import_kind";
+        if (ref.type) kind = ref.type;
+        requested.emplace(Pair{mod.dependency, lib.name}, &ref);
+        out.imports[{image.name, ref.symbol_index}] = {
+            mod.dependency, m.abi, version(mod.version, lib.version), SymbolKind::unknown, name};
+    }
+
+    std::set<Pair> selected;
+    std::set<uint64_t> addresses;
+    for (const auto& dep : catalog) {
+        const Pair pair{dep.dependency, dep.library};
+        auto it = requested.find(pair);
+        if (it == requested.end()) continue;
+        if (!selected.insert(pair).second) return "ambiguous_dependency";
+        const auto& ref = *it->second;
+        const auto& mod = imports.modules.at(ref.module);
+        const auto& lib = imports.libraries.at(ref.library);
+        if (mod.name != dep.module) return "module_mismatch";
+        if (mod.version != dep.module_bits || lib.version != dep.library_bits) return "version_mismatch";
+        if (dep.abi != m.abi) return "abi_mismatch";
+        if (dep.startup != NativeStartup::stateless) return "unsupported_native_startup";
+        const auto suffix = m.symbols.at(ref.symbol_index).name.substr(11);
+        if (auto error = offer_pair(image, dep, suffix, addresses, out); !error.empty())
+            return error;
+        stateless.insert(dep.dependency);
     }
     return {};
 }
