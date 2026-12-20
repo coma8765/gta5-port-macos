@@ -68,9 +68,16 @@ inline constexpr auto scoped_calls = [] {
 inline constexpr std::array<std::string_view, services::scoped_web_nids.size()> web_modules{
     "libSceNet.prx", "libSceNet.prx", "libSceSsl.prx", "libSceSsl.prx",
     "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx",
-    "libSceHttp2.prx", "libSceHttp2.prx"
+    "libSceHttp2.prx", "libSceHttp2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx"
 };
-inline constexpr uint64_t web_first = scoped_services + 0x480;
+inline constexpr uint64_t web_first = scoped_services + 0x500;
 inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_view nid) {
     if (pc < web_first || (pc - web_first) % 2) return false;
     const auto index = (pc - web_first) / 2;

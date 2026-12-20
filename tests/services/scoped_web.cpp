@@ -24,11 +24,17 @@ struct Memory final : cpu::GuestMemory {
 }
 
 int main() {
-    constexpr std::array<std::string_view, 10> imports{
+    constexpr std::array<std::string_view, 24> imports{
         "dgJBaeJnGpo", "K7RlrTkI-mw", "hdpVEUDFW3s", "0K1yQ6Lv-Yc",
-        "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8", "3JCe3lCbQ8A", "YiBUtz-pGkc"};
+        "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8", "3JCe3lCbQ8A", "YiBUtz-pGkc",
+        "+o9816YQhqQ", "bEvXpcEk200", "sk54bi6FtYM", "9X9+cneTGUU",
+        "WV1GwM32NgY", "fIATVMo4Y1w", "MsaFhR+lPE4", "KJdPcOGmK58", "NNVf18SlbT8",
+        "fY3QqeNkF8k", "hOnIlcGrO6g", "lxtHJMwBsaU", "PmyrbbJSFz0", "AAj9X+4aGYA"};
     static_assert(imports == services::scoped_web_nids);
-    const auto& [create, destroy, ssl_init, ssl_term, init, term, add, remove, init2, term2] = imports;
+    const auto& [create, destroy, ssl_init, ssl_term, init, term, add, remove, init2, term2,
+                 np_init, np_term, np_create, np_delete,
+                     handle, drop_handle, filter, drop_filter, push, subscribe,
+                     unsubscribe, subscribe_push, unsubscribe_push, start_push] = imports;
     constexpr uint32_t bad_id = 0x80431100, before = 0x80431001, bad_string = 0x804311fe;
     services::ScopedWeb web, other;
     Memory memory;
@@ -54,6 +60,24 @@ int main() {
     const auto h2 = web.dispatch(init2, memory, {.rdi = pool, .rsi = ssl, .rcx = 4});
     check(h2 == 1 && other.dispatch(term2, memory, {.rdi = h2}) == 0x817b1100);
     check(call(term2, h2) == 0 && call(term2, h2) == 0x817b1100);
+    const auto lib = call(np_init, h2, 4096);
+    check(lib == 1 && call(np_create, 0, 1) == 0x80553403);
+    check(call(np_create, lib, UINT32_MAX) == 0x80553402);
+    const auto user = call(np_create, lib, 42);
+    check(user == 0x10001 && call(np_create, lib, 42) == 0x8055340a);
+    const auto h = call(handle, lib);
+    check(h == 1 && call(handle, 0) == 0x80553404);
+    check(call(drop_handle, lib, 2) == 0x8055340d && call(drop_handle, lib, h) == 0);
+    check(call(filter, lib, h) == 2 && call(drop_filter, lib, 2) == 0);
+    check(call(push, user, 0) == 0x80553402 && call(push, user, 32) == 0x80553406);
+    check(call(subscribe, user, 2) == 0x80553402 && call(subscribe, user, 2, 128) == 3);
+    check(call(subscribe_push, user, 2, 128) == 4 && call(unsubscribe_push, user, 4) == 0);
+    check(call(unsubscribe, user, 3) == 0 && call(start_push, user, 8192 - 37) == 0);
+    check(call(start_push, user, 8192 - 36) == 0x80553402);
+    check(other.dispatch(np_delete, memory, {.rdi = user}) == 0x80553404);
+    check(call(np_delete, user) == 0 && call(np_delete, user) == 0x80553405);
+    check(call(np_create, lib, 42) == 0x10002 && call(np_term, lib) == 0);
+    check(call(np_delete, 0x10002) == 0x80553404 && call(np_term, lib) == 0x80553404);
     const auto context = call(init, pool | (1ULL << 32), ssl, 4096);
     check(context == 1 && call(add, 2, 64) == bad_id);
     check(call(add, context, UINT64_MAX) == bad_string && call(add, context, 256) == bad_string);

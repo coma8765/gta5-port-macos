@@ -98,7 +98,7 @@ int main() try {
     for (size_t i = 0; i < web_modules.size(); ++i) {
         const auto d = std::ranges::find(actual.native_dependencies, web_modules[i], &NativeDependency::dependency);
         check(d != actual.native_dependencies.end() && d->startup == NativeStartup::stateless &&
-              d->exports.size() == (i >= 4 && i < 8 ? 4 : 2), "offline web dependency");
+              d->exports.size() == std::ranges::count(web_modules, web_modules[i]), "offline web dependency");
         const auto nid = services::scoped_web_nids[i];
         const auto it = std::ranges::find_if(d->exports, [&](const auto& e) { return e.nid == nid; });
         check(it != d->exports.end() && scoped_web_call(it->address, d->dependency, nid) &&

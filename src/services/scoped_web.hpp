@@ -12,9 +12,12 @@
 namespace ps5::services {
 // libSceNet.txt PoolCreate/PoolDestroy, libSceSsl.txt Init/Term,
 // libSceHttp.txt Init/Term/CreateTemplate/DeleteTemplate.
-inline constexpr std::array<std::string_view, 10> scoped_web_nids{
+inline constexpr std::array<std::string_view, 24> scoped_web_nids{
     "dgJBaeJnGpo", "K7RlrTkI-mw", "hdpVEUDFW3s", "0K1yQ6Lv-Yc",
-    "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8", "3JCe3lCbQ8A", "YiBUtz-pGkc"
+    "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8", "3JCe3lCbQ8A", "YiBUtz-pGkc",
+    "+o9816YQhqQ", "bEvXpcEk200", "sk54bi6FtYM", "9X9+cneTGUU",
+    "WV1GwM32NgY", "fIATVMo4Y1w", "MsaFhR+lPE4", "KJdPcOGmK58", "NNVf18SlbT8",
+    "fY3QqeNkF8k", "hOnIlcGrO6g", "lxtHJMwBsaU", "PmyrbbJSFz0", "AAj9X+4aGYA"
 };
 
 // AnyPS5 7251c7a8 core/libs/prx/ Export.cpp references:
@@ -22,6 +25,13 @@ inline constexpr std::array<std::string_view, 10> scoped_web_nids{
 // Offline lifetime tracking only. No pool storage, transport or callbacks.
 class ScopedWeb {
     struct Parents { uint32_t pool, ssl; };
+    struct Library {
+        uint32_t next_user = 1;
+        std::set<uint32_t> handles;
+        std::map<uint32_t, uint32_t> users;
+    };
+    std::map<uint32_t, Library> libraries;
+    uint32_t next_library = 1, next_push = 1;
     std::set<uint32_t> pools, ssl, http2;
     std::map<uint32_t, Parents> contexts;
     std::map<uint32_t, uint32_t> templates;
@@ -48,7 +58,10 @@ public:
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory,
                       const cpu::Registers& r, uint64_t errno_address = 0) {
         static_assert(std::endian::native == std::endian::little);
-        const auto& [create, destroy, ssl_init, ssl_term, init, term, add, remove, init2, term2] = scoped_web_nids;
+        const auto& [create, destroy, ssl_init, ssl_term, init, term, add, remove, init2, term2,
+                     np_init, np_term, np_create, np_delete,
+                 handle, drop_handle, filter, drop_filter, push, subscribe,
+                 unsubscribe, subscribe_push, unsubscribe_push, start_push] = scoped_web_nids;
         const auto id = uint32_t(r.rdi);
         auto net_error = [&](uint32_t code) {
             if (errno_address && (errno_address > UINT64_MAX - 3 ||
@@ -82,6 +95,64 @@ public:
             return next_http2++;
         }
         if (nid == term2) return http2.erase(id) ? 0 : 0x817b1100;
+        // AnyPS5 7251c7a8 libSceNpWebApi2/Export.cpp. Library and user
+        // slots start at one. Only user handles carry a parent in bits 16..30.
+        constexpr uint32_t invalid_context = 0x80553404;
+        if (nid == np_init) {
+            if (libraries.size() >= context_limit) return invalid_context;
+            for (;;) {
+                const auto slot = next_library;
+                next_library = slot == 0x7fff ? 1 : slot + 1;
+                if (libraries.try_emplace(slot).second) return slot;
+            }
+        }
+        if (nid == np_term) return libraries.erase(id) ? 0 : invalid_context;
+        if (nid == np_create) {
+            if (!id || id >= 0x8000) return 0x80553403;
+            const auto user = uint32_t(r.rsi);
+            if (user == UINT32_MAX) return 0x80553402;
+            auto it = libraries.find(id);
+            if (it == libraries.end()) return invalid_context;
+            auto& lib = it->second;
+            for (const auto& entry : lib.users)
+                if (entry.second == user) return 0x8055340a;
+            if (lib.users.size() >= context_limit) return 0x80553402;
+            for (;;) {
+                const auto slot = lib.next_user;
+                lib.next_user = slot == 0xffff ? 1 : slot + 1;
+                const auto handle = (id << 16) | slot;
+                if (lib.users.emplace(handle, user).second) return handle;
+            }
+        }
+        if (nid == np_delete) {
+            auto it = libraries.find(id >> 16);
+            if (it == libraries.end()) return invalid_context;
+            return it->second.users.erase(id) ? 0 : 0x80553405;
+        }
+        // Offline push subscriptions allocate IDs only. Guest callbacks and
+        // filter pointers are never retained or invoked.
+        if (nid == handle || nid == drop_handle) {
+            auto it = libraries.find(id);
+            if (it == libraries.end()) return invalid_context;
+            auto& handles = it->second.handles;
+            if (nid == drop_handle) return handles.erase(uint32_t(r.rsi)) ? 0 : 0x8055340d;
+            if (handles.size() >= context_limit || next_push > INT32_MAX) return invalid_context;
+            handles.insert(next_push);
+            return next_push++;
+        }
+        if (nid == filter || nid == subscribe || nid == subscribe_push) {
+            if (nid != filter && !r.rdx) return 0x80553402;
+            if (next_push > INT32_MAX) return invalid_context;
+            return next_push++;
+        }
+        if (nid == drop_filter || nid == unsubscribe || nid == unsubscribe_push) return 0;
+        if (nid == push) return r.rsi ? 0x80553406 : 0x80553402;
+        if (nid == start_push) {
+            std::array<uint8_t, 37> context{};
+            if (!r.rsi || r.rsi > UINT64_MAX - 36 ||
+                memory.read(r.rsi, context) != cpu::CopyResult::ok) return 0x80553402;
+            return 0;
+        }
         if (nid == init) {
             // The scoped subset requires live parent IDs. Sizes are metadata
             // only, so a guest-supplied size can never drive host allocation.
