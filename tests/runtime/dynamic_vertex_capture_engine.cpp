@@ -1003,6 +1003,22 @@ void test_frame_cache_uses_fresh_authority_and_resources() {
     require(new_command.events.size() == first.events.size() + 1 &&
             last_draw(new_command).get(0x2c24) == 42, "cache reused changed command words");
 
+    // Vertex descriptors are live even with identical reduction inputs.
+    std::array<uint8_t, 32> descriptor_bytes{};
+    require(f.engine.memory().read(f.descriptor, descriptor_bytes) == cpu::CopyResult::ok,
+            "fixture vertex descriptor unreadable");
+    put(f.engine, f.descriptor, std::array<gpu::Word, 8>{
+        gpu::Word(f.sample), gpu::Word(f.sample >> 32) | 0x00200000, 32, 0x0004dfac,
+        gpu::Word(f.sample + 16), gpu::Word((f.sample + 16) >> 32) | 0x00200000, 32, 0x00038fac});
+    auto aliased = f.capture;
+    DrawInputRecording alias_recording;
+    const auto alias = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders,
+        aliased, f.state, &alias_recording, false, {}, nullptr, true, &cache);
+    require(!alias.verified && !alias_recording.enriched && alias.authority_reason &&
+            std::string_view(alias.authority_reason) == "fill_resource_alias",
+            "cache bypassed current fill and vertex alias checks");
+    put_bytes(f.engine, f.descriptor, descriptor_bytes);
+
     // An identical key must not bypass current input validation.
     put(f.engine, f.selectors, std::array<gpu::Word, 2>{0, 0});
     auto invalid = f.capture;
