@@ -24,6 +24,64 @@ void store(cpu::Engine& engine, uint64_t address, uint64_t value) {
             "startup_write_denied");
 }
 
+// Visit only adjacent words together. Never copy through gaps or rewrite
+// unrelated bytes. Replaying the same walk avoids an undo address per word.
+constexpr size_t batch_words = page / sizeof(Word);
+template<class Visit>
+void compact_batches(const loader::Plan& plan, Visit visit) {
+    for (const auto& image : plan.modules) {
+        if (!image.module.compact_relative) continue;
+        auto rest = std::span(image.module.relative);
+        while (!rest.empty()) {
+            size_t n = 1;
+            while (n < rest.size() && n < batch_words && rest[n].vaddr == rest[0].vaddr + n * 8)
+                ++n;
+            if (!visit(image.bias + rest.front().vaddr, image.bias, rest.first(n))) return;
+            rest = rest.subspan(n);
+        }
+    }
+}
+
+void relocate_compact(cpu::GuestMemory& memory, const loader::Plan& plan) {
+    // Readability does not prove writability. Snapshot all compact targets
+    // before the first store. GuestMemory rejects a failed copy in full.
+    std::vector<uint8_t> undo;
+    for (const auto& image : plan.modules)
+        if (image.module.compact_relative)
+            undo.resize(undo.size() + image.module.relative.size() * sizeof(Word));
+    size_t offset = 0;
+    compact_batches(plan, [&](uint64_t target, uint64_t, auto batch) {
+        auto bytes = std::span(undo).subspan(offset, batch.size() * sizeof(Word));
+        require(memory.read(target, bytes) == cpu::CopyResult::ok, "startup_read_denied");
+        offset += bytes.size();
+        return true;
+    });
+
+    size_t committed = 0;
+    std::array<uint64_t, batch_words> values;
+    try {
+        compact_batches(plan, [&](uint64_t target, uint64_t bias, auto batch) {
+            // Match the linker's modulo-2^64 B + A semantics.
+            for (size_t i = 0; i < batch.size(); ++i) values[i] = bias + uint64_t(batch[i].addend);
+            const auto bytes = batch.size() * sizeof(Word);
+            require(memory.write(target, {reinterpret_cast<const uint8_t*>(values.data()), bytes}) ==
+                    cpu::CopyResult::ok, "startup_write_denied");
+            committed += bytes;
+            return true;
+        });
+    } catch (...) {
+        offset = 0;
+        compact_batches(plan, [&](uint64_t target, uint64_t, auto batch) {
+            if (offset == committed) return false;
+            auto bytes = std::span(undo).subspan(offset, batch.size() * sizeof(Word));
+            require(memory.write(target, bytes) == cpu::CopyResult::ok, "startup_rollback_failed");
+            offset += bytes.size();
+            return true;
+        });
+        throw;
+    }
+}
+
 // The engine rejects overlapping mappings. Keep the same page-rounded
 // intervals for first-fit placement of the synthetic process's own pages.
 struct Layout {
@@ -104,6 +162,16 @@ std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& p
             require(engine.memory().read(slot, bytes) == cpu::CopyResult::ok,
                     "initializer_read_denied");
             const auto address = std::bit_cast<uint64_t>(bytes);
+            if (m.compact_relative) {
+                // Preflight excluded partial overlaps and competing bindings.
+                const auto it = std::ranges::lower_bound(m.relative, slot - image.bias, {},
+                                                         &loader::Relative::vaddr);
+                if (it != m.relative.end() && it->vaddr == slot - image.bias) {
+                    require(address == image.bias + uint64_t(it->addend), "invalid_initializer");
+                    append(image, address);
+                    continue;
+                }
+            }
             // Partial writes must not turn a symbol relocation into an
             // apparently unrelocated pointer. Each binding writes 8 bytes.
             auto it = writes.lower_bound(slot >= 7 ? slot - 7 : 0);
@@ -135,7 +203,18 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
               std::span<const uint64_t> verified_data) {
     if (auto blockers = startup_blockers(plan); !blockers.empty())
         throw std::runtime_error(blockers.front());
-    auto& targets = startup.targets;
+    // Compact validation and rollback must also leave service metadata intact.
+    const bool compact = std::ranges::any_of(plan.modules, [](const auto& image) {
+        return image.module.compact_relative;
+    });
+    decltype(startup.targets) staged_targets;
+    decltype(startup.function_slots) staged_slots;
+    if (compact) {
+        staged_targets = startup.targets;
+        staged_slots = startup.function_slots;
+    }
+    auto& targets = compact ? staged_targets : startup.targets;
+    auto& slots = compact ? staged_slots : startup.function_slots;
     // Reserve all typed targets first so lazy placement is independent of
     // relocation order. A trap must identify one service and importer.
     for (const auto& b : plan.bindings) {
@@ -148,7 +227,7 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
         require(id.kind == loader::SymbolKind::function && b.value == provider.address,
                 "unsupported_runtime_binding");
         if (b.type == 6 && !b.addend && !b.deferred && b.decision == loader::BindingDecision::bound)
-            startup.function_slots.emplace(b.target, provider.address);
+            slots.emplace(b.target, provider.address);
         auto [it, added] = targets.emplace(provider.address, &b);
         if (!added) {
             const auto& prior = it->second->selected->identity;
@@ -175,6 +254,7 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
         const auto base = address & ~(page - 1);
         occupied.emplace(base + page, base);
     }
+    if (compact) relocate_compact(engine.memory(), plan);
     uint64_t next = 0x71000000;
     for (const auto& b : plan.bindings) {
         auto value = b.value;
@@ -200,6 +280,10 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
             mapped = base;
         }
         engine.write(pc, std::array<uint8_t, 1>{0xcc});
+    }
+    if (compact) {
+        startup.targets.swap(staged_targets);
+        startup.function_slots.swap(staged_slots);
     }
 }
 
