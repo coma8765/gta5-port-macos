@@ -15,9 +15,13 @@ struct Segment {
     uint64_t align{};
 };
 
+inline constexpr size_t relocation_scan_limit = 1u << 20;
+
 struct Relative {
     uint64_t vaddr;
     int64_t addend;
+    // ELF R_X86_64_RELATIVE stores B + A modulo 2^64.
+    uint64_t value(uint64_t bias) const { return bias + uint64_t(addend); }
 };
 
 struct Relocation {
@@ -79,6 +83,9 @@ struct Module {
     std::vector<Relocation> relocations;
     std::vector<Candidate> candidates; // paths considered for each DT_NEEDED
     std::string symbol_error;
+    // Large ordinary RELA tables keep type 8 only in relative (sorted by
+    // unbiased target). All other records still have one Binding apiece.
+    bool compact_relative{};
 };
 
 // Minimal synthetic process stack. argc, argv terminator, envp terminator,

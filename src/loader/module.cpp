@@ -130,6 +130,8 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
         throw std::runtime_error("invalid_dynamic");
     std::map<uint64_t, uint64_t> tags;
     std::vector<size_t> needed;
+    constexpr size_t table_limit = 65536;
+    bool duplicate_relocation_tag = false;
     for (size_t i = 0; ; i += 16) {
         if (i == dynamic.size()) throw std::runtime_error("unterminated_dynamic");
         auto tag = get(dynamic, i), value = get(dynamic, i + 8);
@@ -139,8 +141,11 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
         else {
             if ((tag == 12 || tag == 25 || tag == 27 || tag == 32 || tag == 33) && tags.contains(tag))
                 throw std::runtime_error("duplicate_initializer_tag");
-            if (counts && tags.contains(tag) &&
+            if (tags.contains(tag) &&
                 (tag == 2 || tag == 7 || tag == 8 || tag == 9 || tag == 20 || tag == 23))
+                duplicate_relocation_tag = true;
+            if (!counts && tag == 8 && value > 24 * table_limit) m.compact_relative = true;
+            if ((counts || m.compact_relative) && duplicate_relocation_tag)
                 throw std::runtime_error("duplicate_relocation_tag");
             tags[tag] = value;
         }
@@ -200,12 +205,12 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
             }
         }
     }
-    size_t remaining = 1u << 20; // Aggregate scan only, both tables together.
+    size_t remaining = relocation_scan_limit; // Both tables together.
     Bytes ordinary;
     auto rela = [&](Bytes entries, bool plt) {
-        if (entries.size() % 24 || (!counts && entries.size() > 24 * 65536))
+        if (entries.size() % 24 || (!counts && plt && entries.size() / 24 > table_limit))
             throw std::runtime_error("invalid_rela");
-        if (counts) {
+        if (counts || m.compact_relative) {
             if (entries.size() / 24 > remaining) throw std::runtime_error("relocation_scan_limit");
             remaining -= entries.size() / 24;
             if (!plt) ordinary = entries;
@@ -223,8 +228,14 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
                 if (types.size() > 256) throw std::runtime_error("relocation_type_limit");
             } else {
                 ++m.relocation_counts[type];
-                m.relocations.push_back({target, get<int64_t>(entries, i+16), type,
-                                         get<uint32_t>(entries, i+12), plt});
+                if (m.compact_relative && type == 8) {
+                    if (plt) throw std::runtime_error("unsupported_plt_relative");
+                } else {
+                    if (!plt && m.relocations.size() >= table_limit)
+                        throw std::runtime_error("invalid_rela");
+                    m.relocations.push_back({target, get<int64_t>(entries, i+16), type,
+                                             get<uint32_t>(entries, i+12), plt});
+                }
             }
             if (type != 8) continue;
             if (get<uint32_t>(entries, i + 12) ||
@@ -248,6 +259,12 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
         throw std::runtime_error("unsupported_relocation_table");
 
     if (counts) return;
+    if (m.compact_relative) {
+        std::ranges::sort(m.relative, {}, &Relative::vaddr);
+        for (size_t i = 1; i < m.relative.size(); ++i)
+            if (m.relative[i].vaddr - m.relative[i - 1].vaddr < 8)
+                throw std::runtime_error("overlapping_relocations");
+    }
 
     // Retain the relocation inventory even if symbols cannot be interpreted.
     // The mapping planner treats symbol_error as a startup blocker.
