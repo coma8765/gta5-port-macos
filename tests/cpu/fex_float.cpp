@@ -31,7 +31,7 @@ void differential(bool aot) {
     uint64_t pc = code;
     auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
                      uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,
-                     bool fp64 = false, bool div_alias = false, bool memory = false, bool pair = false) {
+                     bool fp64 = false, bool legacy_alias = false, bool memory = false, bool pair = false) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,        // vmovdqu ymm0,[rdi]
             0xc5,0xfe,0x6f,0x4f,0x20,   // vmovdqu ymm1,[rdi+32]
@@ -59,7 +59,7 @@ void differential(bool aot) {
         for (auto* cpu : {ref.get(), fex.get()}) {
             cpu->write(pc, program);
             cpu->write(data, std::bit_cast<Bytes>(initial));
-            auto id = cpu->create({.rip = pc, .rdi = data});
+            auto id = cpu->create({.rip = pc, .rax = rhs, .rdi = data, .r9 = rhs});
             const auto deadline = std::chrono::steady_clock::now() + 3s;
             auto before = cpu->run(id, 4, deadline);
             check(before.reason == Reason::budget && before.state.rip == entry, "before scalar");
@@ -70,11 +70,11 @@ void differential(bool aot) {
             Bytes saved;
             cpu->read(data, saved);
             auto result = std::bit_cast<State>(saved);
-            // The legacy destructive SSE divide may retain both high words
+            // Legacy SSE conversions and divides may retain both high words
             // in the reference. Require an exact compatibility match.
             if (cpu == ref.get()) reference = result;
             else check(reference == result, name);
-            if (cpu == ref.get() && div_alias && result[0][2] == 12 && result[0][3] == 13) {
+            if (cpu == ref.get() && legacy_alias && result[0][2] == 12 && result[0][3] == 13) {
                 expected[0][2] = 12;
                 expected[0][3] = 13;
             }
@@ -82,6 +82,16 @@ void differential(bool aot) {
         }
         pc += program.size();
     };
+    trial("VCVTSI2SS negative dword", {0xc5,0xfa,0x2a,0x47,0x40}, 0, 0, 0xfffffffd,
+          0xc0400000, 0, 0, false, false, true);
+    trial("VCVTSI2SS signed minimum", {0xc5,0xfa,0x2a,0xc0}, 0, 0, 0x80000000,
+          0xcf000000, 0, 0, false, false, true);
+    trial("VCVTSI2SS R9D", {0xc4,0xc1,0x7a,0x2a,0xc1}, 0, 0, 0x01000002,
+          0x4b800001, 0, 0, false, false, true);
+    trial("VCVTSI2SS inexact fallback", {0xc5,0xfa,0x2a,0xc0}, 0, 0, 0x01000001,
+          0x4b800000, 0, 0, false, false, true);
+    trial("VCVTSI2SS merge fallback", {0xc5,0xf2,0x2a,0xc0}, 0, 1, 1,
+          0x3f800000, 0, 0, false, true);
     trial("VADDSS memory", {0xc5,0xfa,0x58,0x47,0x40}, 0x3f800000, 0, 0x40400000,
           0x40800000, 0, 0, false, false, true);
     trial("VMULSS memory", {0xc5,0xfa,0x59,0x47,0x40}, 0x40000000, 0, 0x40400000,

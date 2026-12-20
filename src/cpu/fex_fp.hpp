@@ -1,6 +1,7 @@
 #pragma once
 #include "vector.hpp"
 #include "fex_operand.hpp"
+#include <bit>
 
 namespace ps5::cpu {
 // Scalar operations run on the resident split-AVX frame. The caller clears
@@ -10,6 +11,22 @@ struct FexFloat {
     uint16_t inputs{};
     unsigned lhs{}, rhs{}, opcode{};
     bool fp64{};
+
+    // VCVTSI2SS is decoded as destructive SSE in the reference. Only
+    // convert when the VEX merge lanes agree and no precision flag can
+    // change. The caller independently checks YMMH and MXCSR.
+    bool convert_i32(uint64_t (*xmm)[2], uint32_t word) const {
+        auto& dst = xmm[dest];
+        if (lhs != dest && (((dst[0] ^ xmm[lhs][0]) >> 32) || dst[1] != xmm[lhs][1]))
+            return false;
+        const auto value = std::bit_cast<int32_t>(word);
+        const uint32_t magnitude = value < 0 ? 0u - word : word;
+        if (magnitude > (1u << 24) &&
+            std::bit_width(magnitude) > 24 + std::countr_zero(magnitude)) return false;
+        const auto bits = std::bit_cast<uint32_t>(static_cast<float>(value));
+        dst[0] = (dst[0] & 0xffffffff00000000ULL) | bits;
+        return true;
+    }
 
     bool execute(uint64_t (*xmm)[2], uint32_t& mxcsr, const uint64_t* loaded = nullptr) const {
         if (!length || (mxcsr & ~63u) != 0x1f80) return false;
@@ -104,6 +121,30 @@ inline FexFloat decode_float(std::span<const uint8_t> bytes) {
     if (!fma && bytes[2] == 0x5e && dest == lhs) return {};
     const auto inputs = (1u << lhs) | (1u << rhs) | (fma ? 1u << dest : 0u);
     return {n, dest, uint16_t(inputs), lhs, rhs, bytes[n - 2], fma && (bytes[2] & 128)};
+}
+
+// Decode separately from decode_float: the ModRM source is a GPR or
+// signed dword, never the XMM operand of a folded VMOV + arithmetic pair.
+inline FexFloat decode_convert_i32(std::span<const uint8_t> bytes, FexOperand& access) {
+    if (bytes.size() < 4) return {};
+    const bool c4 = bytes[0] == 0xc4;
+    const unsigned i = c4 ? 4 : 3;
+    if (c4 ? (bytes.size() <= i || (bytes[1] & 31) != 1 || (bytes[2] & 128))
+           : bytes[0] != 0xc5) return {};
+    if (bytes[i - 1] != 0x2a || (bytes[i - 2] & 7) != 2) return {};
+    const unsigned rex = (~bytes[1] >> 5) & (c4 ? 7 : 4);
+    const unsigned dst = ((bytes[i] >> 3) & 7) | ((rex & 4) << 1);
+    const unsigned merge = (~bytes[i - 2] & 120) >> 3;
+    const unsigned id = (bytes[i] & 7) | ((rex & 1) << 3);
+    unsigned length = i + 1;
+    if (bytes[i] < 0xc0) {
+        access = decode_address(bytes, i, rex, {.width = 4});
+        if (!access.length) return {};
+        length = access.length;
+    } else {
+        access.inputs = 1u << id;
+    }
+    return {length, dst, uint16_t((1u << dst) | (1u << merge)), merge, id, 0x2a, false};
 }
 
 // Memory scalar arithmetic is delegated to legacy SSE in the reference.
