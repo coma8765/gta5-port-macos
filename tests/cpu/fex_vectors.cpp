@@ -92,6 +92,28 @@ void differential(bool aot) {
         0x48,0x39,0xc8, 0x48,0x85,0xd2, // only the last flags survive
         0xc5,0xf8,0x57,0xc0, 0x9c,0x59,0xcc,
     });
+    const auto moves = code + program.size();
+    program.insert(program.end(), {
+        0xc5,0xfe,0x6f,0x07,            // vmovdqu ymm0,[rdi]
+        0xc5,0xfc,0x29,0xc2,            // vmovaps ymm2,ymm0
+        0xc5,0xfc,0x11,0x57,0x41,       // vmovups [rdi+65],ymm2
+        0xc5,0xf0,0x57,0xc9,            // vxorps xmm1,xmm1,xmm1
+        0xc5,0xf8,0x10,0x4f,0x20,       // vmovups xmm1,[rdi+32]
+        0xc5,0xf2,0x10,0xca,            // vmovss xmm1,xmm1,xmm2
+        0xc5,0xfe,0x7f,0x4f,0x60,       // inspect merge and cleared YMMH
+        0xc5,0xfb,0x10,0x4f,0x10,       // vmovsd xmm1,[rdi+16]
+        0xc5,0xfe,0x7f,0x8f,0x80,0,0,0,
+        0xc5,0xfa,0x11,0x87,0xa0,0,0,0, // vmovss [rdi+160],xmm0
+        0xc5,0xfa,0x10,0x07,            // narrow load with nonzero prior YMMH
+        0xc5,0xfe,0x7f,0x87,0xc0,0,0,0,
+        0xcc,
+    });
+    const auto indexed = code + program.size();
+    program.insert(program.end(), {
+        0xc4,0x21,0x7c,0x10,0x04,0x0f, // vmovups ymm8,[rdi+r9]
+        0xc5,0x7c,0x11,0x87,0x00,1,0,0, // vmovups [rdi+256],ymm8
+        0xcc,
+    });
     std::array<uint8_t, 64> seed{};
     for (unsigned i = 0; i < seed.size(); ++i) seed[i] = 3 + 7 * i;
     for (auto* engine : {reference.get(), candidate.get()}) {
@@ -121,6 +143,14 @@ void differential(bool aot) {
     for (auto* engine : {reference.get(), candidate.get()})
         engine->write(overwrite + 5, Bytes{0xd0});
     compare(*reference, *candidate, start, 32, Reason::service);
+    start.rip = moves;
+    compare(*reference, *candidate, start, 32, Reason::service);
+    for (unsigned n = 1; n <= 12; ++n) compare(*reference, *candidate, start, n, Reason::budget);
+    start.rip = indexed;
+    start.r9 = 13;
+    compare(*reference, *candidate, start, 32, Reason::service);
+    start.r9 = page - 16;
+    compare(*reference, *candidate, start, 32, Reason::fault);
     start.rip = fault;
     start.rax = 0x200000;
     for (unsigned i = 0; i < 8; ++i) compare(*reference, *candidate, start, 16, Reason::fault);
