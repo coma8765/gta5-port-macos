@@ -139,6 +139,10 @@ else:
         prepare(path, False, "--prepare-launch")
         if subprocess.run([sys.argv[1], path], timeout=5).returncode != 2:
             raise ValueError("missing mode accepted")
+        for args in (["--prepare-launch", "--experimental-rosetta"],
+                     ["--execute-launch", "--experimental-rosetta", "--experimental-rosetta"]):
+            if subprocess.run([sys.argv[1], path, *args], timeout=5).returncode != 2:
+                raise ValueError("invalid Rosetta option accepted")
         capture = path.with_suffix(".ps5s")
         if subprocess.run([sys.argv[1], path, "--prepare", "--capture-submission", capture],
                           timeout=5).returncode != 2 or capture.exists():

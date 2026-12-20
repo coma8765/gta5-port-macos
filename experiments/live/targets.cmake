@@ -90,7 +90,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     foreach(control IN LISTS controls ITEMS ps5_live)
         target_link_libraries(${control} PRIVATE live_build_id)
     endforeach()
-    add_dependencies(ps5_live ${controls})
+    add_dependencies(ps5_live ps5_rosetta_helper ${controls})
     # This regression builds two complete configurations in a temporary tree.
     add_custom_target(live_rebuild_check
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/integration/live_rebuild.py"
