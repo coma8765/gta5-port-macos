@@ -779,6 +779,28 @@ void integer_lanes() {
 }
 
 void avx2_integer_moves() {
+    auto shuffle = program({
+        0xc5, 0xfe, 0x6f, 0x07,
+        0xc4, 0xe2, 0x7d, 0x00, 0x47, 0x20, // vpshufb 32(%rdi), %ymm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x40,
+        0xc4, 0xe2, 0x7d, 0x33, 0xc0, // vpmovzxwd %xmm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    auto source = pattern(130);
+    Ymm selectors{}, expected_bytes{};
+    for (unsigned i = 0; i < 32; ++i) {
+        selectors[i] = i % 3 == 0 ? 0x80 : 0x7f - i % 16;
+        expected_bytes[i] = i % 3 == 0 ? 0 : source[i < 16 ? 15 - i : 47 - i];
+    }
+    shuffle->write(data, source);
+    shuffle->write(data + 32, selectors);
+    auto st = shuffle->create({.rip = code, .rdi = data});
+    Words expected_words{};
+    for (unsigned i = 0; i < 8; ++i)
+        expected_words[i] = expected_bytes[2*i] | (uint32_t(expected_bytes[2*i+1]) << 8);
+    check(run(*shuffle, st, 6).reason == Reason::service && read(*shuffle, data + 64) == expected_bytes &&
+          read(*shuffle, data) == std::bit_cast<Ymm>(expected_words), "VPSHUFB masking and VPMOVZXWD alias");
+
     auto cmp = program({
         0xc4, 0xe2, 0x7d, 0x19, 0x02, // vbroadcastsd (%rdx), %ymm0
         0xc4, 0xe2, 0x7d, 0x35, 0x0f, // vpmovzxdq (%rdi), %ymm1

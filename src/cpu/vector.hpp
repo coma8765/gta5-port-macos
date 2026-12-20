@@ -206,6 +206,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool broadcast_d = map == 2 && pp == 1 && !w && (opcode == 0x18 || opcode == 0x58);
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && !direct && opcode == 0x19));
     const bool unpack_q = map == 1 && pp == 1 && opcode == 0x6c;
+    const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
+    const bool widen_words = map == 2 && pp == 1 && !lhs && opcode == 0x33;
     const bool widen_dwords = map == 2 && pp == 1 && !lhs && opcode == 0x35;
     const bool logic = map == 1 && pp == 1 && (opcode == 0xeb || opcode == 0x66);
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
@@ -218,7 +220,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !checked_move && !signed_bytes && !wide_and && !permute64 &&
         !pack_unsigned && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
-        !shuffle_pd && !insert_ps && !insert_f128 && !mix_ps && !dup_high && !broadcast_q && !broadcast_d && !unpack_q && !widen_dwords && !logic) return delegate;
+        !shuffle_pd && !insert_ps && !insert_f128 && !mix_ps && !dup_high && !broadcast_q && !broadcast_d && !unpack_q && !widen_dwords && !logic &&
+        !shuffle_bytes && !widen_words) return delegate;
     // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
     // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
     if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
@@ -345,8 +348,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = opcode == 0x22 ? Kind::insert : Kind::extract;
     } else if (map == 1 && pp <= 1 && opcode == 0x50 && direct && !lhs) {
         kind = Kind::mask_to_gpr; // VMOVMSKPS / VMOVMSKPD
-    } else if (widen_dwords) {
-        kind = Kind::widen_dwords;
+    } else if (shuffle_bytes) {
+        kind = Kind::shuffle_bytes;
+    } else if (widen_dwords || widen_words) {
+        kind = widen_words ? Kind::widen_words : Kind::widen_dwords;
         length /= 2;
     } else if (logic) {
         kind = opcode == 0xeb ? Kind::bit_or : Kind::greater_signed;
@@ -372,7 +377,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::blend_immediate;
     } else if (shuffle_ps) {
         kind = Kind::shuffle; // VPERMILPS immediate, independent 128-bit lanes
-    } else if (map == 1 && pp == 1 && opcode == 0x70 && !wide && direct) {
+    } else if (map == 1 && pp == 1 && opcode == 0x70 && direct) {
         if (lhs) return {};
         kind = Kind::shuffle;
     } else if (wide_and || (map == 1 && pp == 1 && opcode == 0xdb && (direct || relative))) {
@@ -554,6 +559,16 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             !read(UC_X86_REG_XMM0 + lhs, value)) return {};
         for (unsigned i = 0; i < 4; ++i)
             if (mask[i] >> 31) value[i] = rhs[i];
+    } else if (kind == Kind::shuffle_bytes) {
+        alignas(uint64_t) std::array<uint8_t, 32> source{}, shuffled{};
+        if (!read(UC_X86_REG_YMM0 + lhs, source)) return {};
+        auto indices = std::bit_cast<std::array<uint8_t, 32>>(rhs);
+        for (unsigned i = 0; i < length; ++i)
+            if (!(indices[i] & 0x80)) shuffled[i] = source[(i & 16) | (indices[i] & 15)];
+        value = std::bit_cast<Vector>(shuffled);
+    } else if (kind == Kind::widen_words) {
+        auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);
+        for (unsigned i = 0; i < length / 2; ++i) value[i] = words[i];
     } else if (kind == Kind::widen_dwords) {
         for (unsigned i = 0; i < length / 4; ++i) value[i * 2] = rhs[i];
     } else if (kind == Kind::broadcast_qword) {
