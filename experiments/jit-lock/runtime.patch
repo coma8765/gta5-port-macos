@@ -28,7 +28,7 @@
   This is done in two cases:
 --- /dev/null
 +++ b/include/unicorn/x86-checked-guard.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,38 @@
 +#ifndef UC_X86_CHECKED_GUARD_H
 +#define UC_X86_CHECKED_GUARD_H
 +#include "unicorn.h"
@@ -39,6 +39,7 @@
 +#define UC_X86_CHECKED_INT3_EXIT 1
 +#define UC_X86_PAIRED_STORES 1
 +#define UC_X86_CHECKED_REGISTER_REUSE 1
++#define UC_X86_CHECKED_SPANS 1
 +
 +/* Private experimental ABI. State must remain valid for the engine lifetime.
 + * Set before guest code is translated. One regular code hook owns this state. */
@@ -48,7 +49,8 @@
 +    /* Opt in before translating. The owner handles a marked bare INT3
 +     * after uc_emu_start returns, in place of its sole interrupt hook.
 +     * Clear int3_exit before each run. */
-+    uint8_t direct_int3, int3_exit, paired_stores;
++    uint8_t direct_int3, int3_exit, paired_stores, register_spans;
++    uint16_t span_edges; /* Saturating translation diagnostic. */
 +    /* Translation-time decision for decoded bytes in one guest page.
 +     * Return false for any encoding the regular hook may substitute. */
 +    bool (*eligible)(const uint8_t *bytes, size_t length);
@@ -257,7 +259,7 @@
  /* work queue */
 --- a/qemu/include/tcg/tcg.h
 +++ b/qemu/include/tcg/tcg.h
-@@ -552,6 +552,13 @@
+@@ -552,6 +552,14 @@
      /* Lifetime data of the operands.  */
      unsigned life   : 16;       /* 32 */
 
@@ -266,12 +268,13 @@
 +    bool checked_code_hook;
 +#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
 +    bool checked_code_hook_sync_pc;
++    bool checked_reg_only, checked_span_exit, checked_span_in;
 +#endif
 +
      /* Next and previous opcodes.  */
      QTAILQ_ENTRY(TCGOp) link;
 
-@@ -628,6 +635,11 @@
+@@ -628,6 +636,11 @@
      uintptr_t *tb_jmp_target_addr; /* tb->jmp_target_arg if !direct_jump */
 
      TCGRegSet reserved_regs;
@@ -460,7 +463,7 @@
          gen_interrupt(s, EXCP03_INT3, pc_start - s->cs_base, s->pc - s->cs_base);
          break;
      case 0xcd: /* int N */
-@@ -9181,6 +9301,36 @@
+@@ -9181,6 +9301,37 @@
              tcg_op = QTAILQ_FIRST(&tcg_ctx->ops);
          }
          tcg_op->args[1] = s->pc - pc_start;
@@ -483,6 +486,7 @@
 +                           to memory before any possible callback or exit. */
 +                        unsigned n = TCGOP_CALLI(guard_select) + TCGOP_CALLO(guard_select);
 +                        guard_select->args[n + 1] |= TCG_CALL_NO_WRITE_GLOBALS;
++                        guard_select->checked_reg_only = g->register_spans != 0;
 +                    }
 +                    if (guard_sync_pc) {
 +                        /* Use the same exact PC for the guard and CPU state. */
@@ -758,7 +762,7 @@
      sizemask = info->sizemask;
 
  #if defined(__sparc__) && !defined(__arch64__)
-@@ -3556,6 +3564,160 @@
+@@ -3556,6 +3564,225 @@
  #define STACK_DIR(x) (x)
  #endif
 
@@ -782,6 +786,7 @@
 +    size_t reject_count;
 +    tcg_insn_unit *range_check;
 +    tcg_insn_unit *range_resume;
++    bool defer_pc, span_in;
 +    tcg_target_long args[4];
 +} TCGCheckedHookSlow;
 +
@@ -818,6 +823,9 @@
 +            if (!reloc_pc19(slow->range_check, s->code_ptr)) {
 +                return -2;
 +            }
++            if (slow->defer_pc) {
++                tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X1, slow->args[1]);
++            }
 +            tcg_out_checked_comparisons(s, slow);
 +            tcg_out_goto(s, slow->range_resume);
 +        }
@@ -830,6 +838,13 @@
 +        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X1, slow->args[1]);
 +        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X2, slow->args[2]);
 +        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_X3, slow->args[3]);
++        if (slow->span_in) {
++            tcg_out_st(s, TCG_TYPE_I64, TCG_REG_CHECKED_REMAINING,
++                       TCG_REG_CHECKED_GUARD, offsetof(uc_x86_checked_guard, remaining));
++        }
++        if (slow->defer_pc) {
++            tcg_out_st(s, TCG_TYPE_I64, TCG_REG_X1, TCG_AREG0, offsetof(CPUX86State, eip));
++        }
 +        tcg_out_call(s, slow->callback);
 +        tcg_out_reload_checked_guard(s);
 +        tcg_out_goto(s, slow->resume);
@@ -838,6 +853,39 @@
 +        }
 +    }
 +    return 0;
++}
++
++/* The wrapper admits immutable register-only encodings. Also verify
++   adjacency in the final IR: one exit probe, one instruction boundary,
++   then the next checked hook. No labels, guest memory or other calls. */
++static bool tcg_checked_span(TCGContext *s, TCGOp *op)
++{
++    TCGOp *probe = NULL;
++    bool boundary = false;
++    for (op = QTAILQ_NEXT(op, link); op; op = QTAILQ_NEXT(op, link)) {
++        if (op->opc == INDEX_op_call) {
++            if (boundary && probe && op->checked_code_hook &&
++                op->checked_code_hook_sync_pc) {
++                if (s->uc->x86_checked_guard->span_edges != UINT16_MAX)
++                    ++s->uc->x86_checked_guard->span_edges;
++                probe->checked_span_exit = true;
++                op->checked_span_in = true;
++                return true;
++            }
++            if (boundary || probe || TCGOP_CALLO(op) || TCGOP_CALLI(op) != 2 ||
++                (void *)(intptr_t)op->args[2] != (void *)HELPER(check_exit_request)) {
++                return false;
++            }
++            probe = op;
++        } else if (op->opc == INDEX_op_insn_start) {
++            if (!probe || boundary) return false;
++            boundary = true;
++        } else if (s->tcg_op_defs[op->opc].flags &
++                   (TCG_OPF_BB_END | TCG_OPF_BB_EXIT | TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS)) {
++            return false;
++        }
++    }
++    return false;
 +}
 +
 +static void tcg_out_checked_code_hook(TCGContext *s, TCGOp *op,
@@ -856,9 +904,16 @@
 +    }
 +    s->checked_hook_slow = slow;
 +
-+    tcg_out_movi(s, TCG_TYPE_I64, pc, slow->args[1]);
-+    if (op->checked_code_hook_sync_pc) {
-+        tcg_out_st(s, TCG_TYPE_I64, pc, TCG_AREG0, offsetof(CPUX86State, eip));
++    const TranslationBlock *tb = s->checked_guard_range;
++    const bool ranged = tb && (target_ulong)slow->args[1] - tb->pc < tb->size;
++    slow->span_in = op->checked_span_in;
++    slow->defer_pc = ranged && op->checked_reg_only && op->checked_code_hook_sync_pc &&
++                     s->uc->x86_checked_guard->paired_stores && tcg_checked_span(s, op);
++    if (!slow->defer_pc) {
++        tcg_out_movi(s, TCG_TYPE_I64, pc, slow->args[1]);
++        if (op->checked_code_hook_sync_pc) {
++            tcg_out_st(s, TCG_TYPE_I64, pc, TCG_AREG0, offsetof(CPUX86State, eip));
++        }
 +    }
 +
 +    /* Cancellation is checked for every instruction, independently of
@@ -868,8 +923,7 @@
 +    slow->reject[slow->reject_count++] = s->code_ptr;
 +    tcg_out_insn(s, 3201, CBNZ, TCG_TYPE_I32, tmp, 0);
 +
-+    const TranslationBlock *tb = s->checked_guard_range;
-+    if (tb && (target_ulong)slow->args[1] - tb->pc < tb->size) {
++    if (ranged) {
 +        slow->range_check = s->code_ptr;
 +        tcg_out_insn(s, 3201, CBNZ, TCG_TYPE_I32, TCG_REG_CHECKED_NEEDS_CHECK, 0);
 +        slow->range_resume = s->code_ptr;
@@ -880,9 +934,13 @@
 +    tcg_out_insn(s, 3401, SUBI, TCG_TYPE_I64, left, left, 1);
 +    QEMU_BUILD_BUG_ON(offsetof(uc_x86_checked_guard, instruction_pc) !=
 +                      offsetof(uc_x86_checked_guard, remaining) + 8);
-+    tcg_out_insn(s, 3314, STP, left, pc, guard,
-+                 offsetof(uc_x86_checked_guard, remaining), 1, 0);
-+    if (s->uc->x86_checked_guard->paired_stores) {
++    if (!slow->defer_pc) {
++        tcg_out_insn(s, 3314, STP, left, pc, guard,
++                     offsetof(uc_x86_checked_guard, remaining), 1, 0);
++    }
++    if (slow->span_in) {
++        /* The preceding register instruction already cleared the tail. */
++    } else if (s->uc->x86_checked_guard->paired_stores) {
 +        QEMU_BUILD_BUG_ON(offsetof(uc_x86_checked_guard, pending) !=
 +                          offsetof(uc_x86_checked_guard, saved_bytes) + 8);
 +        tcg_out_insn(s, 3314, STP, TCG_REG_XZR, TCG_REG_XZR, guard,
@@ -899,6 +957,16 @@
 +    slow->resume = s->code_ptr;
 +}
 +
++/* Also publish on a pre-instruction Unicorn exit request. A slow
++   hook has reloaded the exact remaining count whether it ran or stopped. */
++static void tcg_out_publish_span(TCGContext *s)
++{
++    tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_TMP, s->checked_hook_slow->args[1]);
++    tcg_out_st(s, TCG_TYPE_I64, TCG_REG_TMP, TCG_AREG0, offsetof(CPUX86State, eip));
++    tcg_out_insn(s, 3314, STP, TCG_REG_CHECKED_REMAINING, TCG_REG_TMP,
++                 TCG_REG_CHECKED_GUARD, offsetof(uc_x86_checked_guard, remaining), 1, 0);
++}
++
 +static void tcg_out_checked_exit_request(TCGContext *s, TCGOp *op,
 +                                         tcg_insn_unit *func_addr)
 +{
@@ -907,6 +975,7 @@
 +    tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_TMP, TCG_AREG0, offset);
 +    tcg_insn_unit *skip = s->code_ptr;
 +    tcg_out32(s, 0);
++    if (op->checked_span_exit) tcg_out_publish_span(s);
 +    tcg_out_constant_call_args(s, op, 2);
 +    tcg_out_call(s, func_addr);
 +    const uint32_t distance = s->code_ptr - skip;
@@ -919,7 +988,7 @@
  static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
  {
      const int nb_oargs = TCGOP_CALLO(op);
-@@ -3587,8 +3742,25 @@
+@@ -3587,8 +3814,25 @@
          nb_regs = nb_iargs;
      }
 
@@ -946,7 +1015,7 @@
      call_stack_size = (call_stack_size + TCG_TARGET_STACK_ALIGN - 1) &
          ~(TCG_TARGET_STACK_ALIGN - 1);
      allocate_args = (call_stack_size > TCG_STATIC_CALL_ARGS_SIZE);
-@@ -3599,7 +3771,7 @@
+@@ -3599,7 +3843,7 @@
      }
 
      stack_offset = TCG_TARGET_CALL_STACK_OFFSET;
@@ -955,7 +1024,7 @@
          arg = op->args[nb_oargs + i];
  #ifdef TCG_TARGET_STACK_GROWSUP
          stack_offset -= sizeof(tcg_target_long);
-@@ -3672,7 +3844,22 @@
+@@ -3672,7 +3916,27 @@
          save_globals(s, allocated_regs);
      }
 
@@ -965,6 +1034,11 @@
 +    } else if (defer_args && checked_exit) {
 +        tcg_out_checked_exit_request(s, op, func_addr);
 +    } else {
++        if (op->checked_span_exit) tcg_out_publish_span(s);
++        if (op->checked_span_in) {
++            tcg_out_st(s, TCG_TYPE_I64, TCG_REG_CHECKED_REMAINING,
++                       TCG_REG_CHECKED_GUARD, offsetof(uc_x86_checked_guard, remaining));
++        }
 +        if (op->checked_code_hook_sync_pc) {
 +            tcg_out_st(s, TCG_TYPE_I64, TCG_REG_X1, TCG_AREG0,
 +                       offsetof(CPUX86State, eip));
@@ -978,7 +1052,7 @@
 
      /* assign output registers and emit moves if needed */
      for(i = 0; i < nb_oargs; i++) {
-@@ -3758,6 +3945,37 @@
+@@ -3758,6 +4022,37 @@
  #endif
  #ifdef TCG_TARGET_NEED_POOL_LABELS
      s->pool_labels = NULL;
@@ -1016,7 +1090,7 @@
  #endif
 
  #ifndef NDEBUG
-@@ -3842,6 +4060,12 @@
+@@ -3842,6 +4137,12 @@
      /* Generate TB finalization at the end of block */
  #ifdef TCG_TARGET_NEED_LDST_LABELS
      i = tcg_out_ldst_finalize(s);

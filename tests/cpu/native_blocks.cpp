@@ -153,7 +153,34 @@ void decision_cache() {
         throw std::runtime_error("near checkpoint was cached");
 }
 
+void register_span_service() {
+    // Exercise a long register span ending in a service with a stop at
+    // every boundary, then resume from the same materialized state.
+    Bytes program;
+    for (unsigned i = 0; i < 32; ++i)
+        program.insert(program.end(), {0x01,0xd0,0x31,0xc2});
+    program.push_back(0xcc);
+    Machine ref(false,false), checked(true,true);
+    ref.cpu->write(code,program);
+    checked.cpu->write(code,program);
+    for (unsigned i = 0; i <= 64; ++i) {
+        auto a = ref.prepare({},1,data), b = checked.prepare({},1,data);
+        ref.cpu->set_service_stop(a,code + 2*i);
+        checked.cpu->set_service_stop(b,code + 2*i);
+        auto x = ref.step(a,1025+i), y = checked.step(b,1025+i);
+        if (x != y || x.reason != Reason::stopped)
+            throw std::runtime_error("register span stop diverged");
+        ref.cpu->set_service_stop(a,0);
+        checked.cpu->set_service_stop(b,0);
+        x = ref.step(a,65-i);
+        y = checked.step(b,65-i);
+        if (x != y || x.reason != Reason::service)
+            throw std::runtime_error("register span service diverged");
+    }
+}
+
 void register_boundaries() {
+    register_span_service();
     // Chain dependent register operations, observe flags and fault after
     // materializing the result. Force a deadline poll on each successive op.
     const Bytes program{0x01,0xd0, 0x48,0x89,0xc1, 0x31,0xca, 0x48,0x29,0xd1,

@@ -1267,6 +1267,10 @@ public:
         return blocks ? NativeBlockStats{blocks->iterations, blocks->bytes, blocks->plain_hits} : NativeBlockStats{};
     }
     ~CheckedEngine() override {
+#ifdef UC_X86_CHECKED_SPANS
+        if (register_spans)
+            std::fprintf(stderr, "TCG_SPANS edges=%u\n", unsigned(span_edges));
+#endif
         if (blocks)
             std::fprintf(stderr, "native_block_iterations=%llu native_string_bytes=%llu plain_instruction_hits=%llu\n",
                          blocks->iterations, blocks->bytes, blocks->plain_hits);
@@ -1279,6 +1283,10 @@ public:
         const char* classic = std::getenv("PS5_CLASSIC_GUARD_STORES");
         pending = !started;
         paired_stores = !classic || std::string_view(classic) != "1";
+#ifdef UC_X86_CHECKED_SPANS
+        const char* spans = std::getenv("PS5_FEX_TCG_SPANS");
+        register_spans = paired_stores && spans && std::string_view(spans) == "1";
+#endif
 #endif
         eligible = blocks ? block_guard_eligible : native_guard_eligible;
         // Guard slow paths only stop or poll. FEX re-entry occurs on
