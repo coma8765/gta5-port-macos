@@ -39,11 +39,12 @@ struct ConfigLifetime {
 
 struct Hooks final : HLE::SyscallHandler {
 #ifdef PS5_FEX_CHECKED_IR
-#ifndef FEXCORE_CHECKED_MOVE_V1
+#if !defined(FEXCORE_INLINE_MOVE_V2) || FEXCORE_INLINE_MOVE_V2 != 1
 #error PS5_FEX_CHECKED_IR requires the FEX build with experiments/fex/runtime.patch
 #endif
     // Compile-time only. A private RIP always names one immutable recipe.
     std::unordered_map<uint64_t, HLE::CheckedMove> moves;
+    bool UsesInlineCheckedMoves() const override { return true; }
     const HLE::CheckedMove* QueryCheckedMove(uint64_t pc) override {
         auto it = moves.find(pc);
         return it == moves.end() ? nullptr : &it->second;
@@ -76,11 +77,13 @@ struct Fragment {
     FexFloat fp{};
     uint16_t zero_high{};
 #ifdef PS5_FEX_CHECKED_IR
-    struct Tail {
-        HLE::CheckedMove move{};
-        uint16_t prefix_writes{};
-        unsigned length{};
-    } ir;
+    // A miss commits exactly the prefix preceding this private marker.
+    struct Marker {
+        HLE::CheckedMove move;
+        FexRegs prefix;
+        unsigned offset, guest_bytes, count, accesses, wide;
+    };
+    std::vector<Marker> ir;
 #endif
     // Optional private chain of eight copies with a precise exit per copy.
     std::vector<uint8_t> loop;
@@ -336,23 +339,21 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             if (b.nmem == b.accesses.size()) break;
             const unsigned dependencies = ((1u << m.base) | (1u << m.index)) & b.regs.write;
 #ifdef PS5_FEX_CHECKED_IR
-            // Close a straight-line region with a dependent MOV. Only
-            // checked IR may dereference this operand. Never copy its bytes.
+            // Only checked IR may dereference these dependent operands.
+            // Emit private FWAIT markers, never the guest memory op itself.
             if (dependencies && !m.vex && (m.opcode == 0x89 || m.opcode == 0x8b) &&
                 !m.relative && !((m.inputs | (1u << m.reg)) & reserved) &&
-                (m.width == 4 || m.width == 8) && b.emitted + 2 <= 128) {
-                b.ir.move = {0, m.displacement, m.base, m.index, m.shift,
-                             uint8_t(m.reg), uint8_t(m.width), m.store};
-                b.ir.prefix_writes = b.regs.write;
-                b.ir.length = m.length;
+                (m.width == 4 || m.width == 8) && !b.prefix[0]) {
+                if (b.ir.size() == 4) break;
+                b.ir.push_back({{0, m.displacement, m.base, m.index, m.shift,
+                                 uint8_t(m.reg), uint8_t(m.width), m.store},
+                                b.regs, b.emitted, b.size, b.count, b.nmem, b.wide_moves});
                 b.regs.read |= m.inputs & ~b.regs.write;
                 if (!m.store) b.regs.write |= 1u << m.reg;
-                b.bytes[b.emitted++] = 0x0f; // private UD2, never a raw access
-                b.bytes[b.emitted] = 0x0b;
+                b.bytes[b.emitted++] = 0x9b;
                 b.size += m.length;
                 ++b.count;
-                std::memcpy(b.source, src, b.size);
-                return true;
+                continue;
             }
 #endif
             if (dependencies) {
@@ -435,6 +436,14 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
     }
     if (!b.count) return false;
     std::memcpy(b.source, src, b.size);
+#ifdef PS5_FEX_CHECKED_IR
+    // Marker RIP and prefix metadata must stay one-to-one. Neither
+    // replicate the stream nor eliminate writes observable on a miss.
+    if (!b.ir.empty()) {
+        b.bytes[b.emitted] = 0xcc;
+        return true;
+    }
+#endif
     if (aot && !b.zero_high && !b.nmem && !b.terminal && !b.fp.length) optimize(b);
     b.bytes[b.emitted] = 0xcc;
     bool stable = !b.zero_high && b.conditional && b.displacement == -int(b.size) && b.count > 1;
@@ -477,7 +486,7 @@ struct FexExecutor::Impl {
     std::vector<std::unique_ptr<Pair>> pairs;
     uint64_t fused{}, side_exits{}, memory_links{}, fallthrough_links{};
 #ifdef PS5_FEX_CHECKED_IR
-    uint64_t ir_hits{}, ir_misses{};
+    uint64_t ir_hits{}, ir_misses{}, ir_continued{}, ir_late_miss{};
 #endif
     struct Slot {
         uint64_t pc{};
@@ -626,10 +635,10 @@ struct FexExecutor::Impl {
             std::memcpy(b.bytes, emitted, b.emitted + 1);
             block = pool.emplace_back(std::make_unique<Fragment>(std::move(b))).get();
 #ifdef PS5_FEX_CHECKED_IR
-            if (block->ir.length) {
-                auto recipe = block->ir.move;
+            for (const auto& op : block->ir) {
+                auto recipe = op.move;
                 recipe.Table = memory.checked_table();
-                const auto marker = reinterpret_cast<uint64_t>(block->bytes + block->emitted - 1);
+                const auto marker = reinterpret_cast<uint64_t>(block->bytes + op.offset);
                 if (!hooks.moves.emplace(marker, recipe).second)
                     throw std::logic_error("fex_ir_marker_alias");
             }
@@ -656,7 +665,7 @@ struct FexExecutor::Impl {
         const auto& head = *slot.block;
         const auto& tail = *next.block;
 #ifdef PS5_FEX_CHECKED_IR
-        if (head.ir.length || tail.ir.length) return;
+        if (!head.ir.empty() || !tail.ir.empty()) return;
 #endif
         // A tail can use ordinary checked pointers, but cannot capture a
         // speculative MOV or depend on a register whose value isn't known.
@@ -792,7 +801,8 @@ struct FexExecutor::Impl {
             memory_links, fallthrough_links);
         std::fprintf(stderr, "FEX_CODE pages=%zu\n", code.pages());
 #ifdef PS5_FEX_CHECKED_IR
-        std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu\n", ir_hits, ir_misses);
+        std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu continued=%llu late_misses=%llu\n",
+                     ir_hits, ir_misses, ir_continued, ir_late_miss);
 #endif
         if (profit)
             std::fprintf(stderr, "FEX_PROFIT samples=%llu primary_skips=%llu hook_skips=%llu\n",
@@ -1022,7 +1032,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                            b.count > r.remaining ? Decline::budget : Decline::poll);
         }
 #ifdef PS5_FEX_CHECKED_IR
-        if (b.ir.length && r.gpu_pending) return decline(Decline::memory_gpu);
+        if (!b.ir.empty() && r.gpu_pending) return decline(Decline::memory_gpu);
 #endif
         FexRegs need;
         need.read = b.regs.read & ~live.read;
@@ -1191,6 +1201,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const bool conditional = b.conditional || (pair && pair->tail->conditional);
             if (conditional && !have_flags && !b.regs.flags)
                 x.ctx->SetFlagsFromCompactedEFLAGS(x.thread, flags);
+#ifdef PS5_FEX_CHECKED_IR
+            const bool previous_flags = have_flags;
+#endif
             have_flags |= conditional || b.regs.flags;
             const unsigned nmem = b.nmem + (pair ? pair->tail->nmem : 0);
             auto scratch = [&](unsigned i) { return pair ? pair->scratch[i] : b.accesses[i].scratch; };
@@ -1217,32 +1230,43 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                                    (chain ? offset % b.emitted == 0 : offset == b.emitted);
             const bool tail_exit = pair && pair->tail->conditional && offset + 1 == x.hooks.length;
 #ifdef PS5_FEX_CHECKED_IR
-            if (b.ir.length && frame.SynchronousFaultData.TrapNo == 14 && offset + 2 == x.hooks.length) {
-                // All prefix side effects are committed. Retry exactly the
-                // consumer through ordinary checked translation or fallback.
-                ++x.ir_misses;
-                ++x.calls;
-                if (b.entered) ++x.hits;
-                else { b.entered = true; x.cold_ns += ns; }
-                for (unsigned i = 0; i < b.nmem; ++i) {
-                    const auto& op = b.accesses[i].op;
-                    if (!op.lea) ++(op.store ? x.stores : x.loads);
+            if (!b.ir.empty()) {
+                const bool miss = frame.SynchronousFaultData.TrapNo == 14;
+                const Fragment::Marker* fault{};
+                for (const auto& op : b.ir) {
+                    if (miss && op.offset == offset) {
+                        fault = &op;
+                        break;
+                    }
+                    ++x.ir_hits;
+                    ++(op.move.Store ? x.stores : x.loads);
+                    x.ir_continued += op.count + 1 < b.count;
                 }
-                auto prefix = b.regs;
-                prefix.write = b.ir.prefix_writes;
-                commit(prefix);
-                r.remaining -= b.count - 1;
-                x.native += b.count - 1;
-                if (b.precompiled) x.precompiled_insns += b.count - 1;
-                r.pc += b.size - b.ir.length;
-                ++x.block_exits;
-                ++slot->visits;
-                slot = nullptr;
-                continue;
-            }
-            if (b.ir.length && full) {
-                ++x.ir_hits;
-                ++(b.ir.move.Store ? x.stores : x.loads);
+                if (miss) {
+                    if (!fault) throw std::runtime_error("fex_ir_unknown_exit");
+                    // The miss has no effects. Retain only the prefix,
+                    // then retry the exact MOV via the checked slow path.
+                    ++x.ir_misses;
+                    x.ir_late_miss += fault != &b.ir.front();
+                    ++x.calls;
+                    if (b.entered) ++x.hits;
+                    else { b.entered = true; x.cold_ns += ns; }
+                    for (unsigned i = 0; i < fault->accesses; ++i) {
+                        const auto& op = b.accesses[i].op;
+                        if (!op.lea) ++(op.store ? x.stores : x.loads);
+                    }
+                    commit(fault->prefix);
+                    have_flags = previous_flags || fault->prefix.flags;
+                    r.remaining -= fault->count;
+                    x.native += fault->count;
+                    if (x.profit) wide_moves += fault->wide;
+                    if (b.precompiled) x.precompiled_insns += fault->count;
+                    r.pc += fault->guest_bytes;
+                    ++x.block_exits;
+                    ++slot->visits;
+                    slot = nullptr;
+                    continue;
+                }
             }
 #endif
             if (frame.SynchronousFaultData.TrapNo != 3 || !(full || head_exit || tail_exit))

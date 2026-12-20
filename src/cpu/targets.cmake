@@ -127,7 +127,7 @@ if(BUILD_TESTING)
 endif()
 
 option(PS5_FEXCORE "Build the experimental Apple Silicon FEXCore adapter" OFF)
-option(PS5_FEX_CHECKED_IR "Lower dependent MOV tails via the patched FEX TLB" OFF)
+option(PS5_FEX_CHECKED_IR "Lower dependent MOVs inline via the patched FEX TLB" OFF)
 if(PS5_FEX_CHECKED_IR AND NOT PS5_FEXCORE)
     message(FATAL_ERROR "PS5_FEX_CHECKED_IR requires PS5_FEXCORE")
 endif()
