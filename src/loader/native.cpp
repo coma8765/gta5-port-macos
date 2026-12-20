@@ -25,8 +25,11 @@ std::string qualify_native(const Plan& plan, const std::vector<NativeDependency>
     if (m.elf_type != 0xfe10 || m.import_hints.size() != m.dependencies.size() ||
         m.import_tag_count != 2 * m.dependencies.size())
         return "invalid_native_tags";
-    for (const auto& candidate : m.candidates)
+    for (const auto& candidate : m.candidates) {
         if (candidate.reason == "ambiguous_dependency") return "ambiguous_dependency";
+        // A resource limit cannot establish absence of a competing guest module.
+        if (candidate.reason == "module_read_limit") return "module_read_limit";
+    }
 
     std::set<std::string> names;
     std::set<char> modules, libraries;

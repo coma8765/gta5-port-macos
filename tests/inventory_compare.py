@@ -109,6 +109,15 @@ with tempfile.TemporaryDirectory() as scratch:
     assert doc["launch"]["blockers"] == ["backend_unqualified"], doc
     assert doc["launch"]["status"] == "blocked"
     assert doc["catalog"] == doc["launch"]
+    # A candidate larger than the remaining aggregate budget cannot be
+    # treated as absent when qualifying a stateless replacement.
+    candidate = source / "libSceNgs2.prx"
+    with candidate.open("xb") as stream:
+        stream.truncate(256 << 20)
+    exhausted = compare(source)
+    for key in ("launch", "catalog"):
+        assert exhausted[key]["reason"] == "module_read_limit", exhausted
+    candidate.unlink()
     pinned = json.loads(subprocess.check_output([probe, source]))
     assert pinned["track"] == "check" and len(pinned["deferred_calls"]) == 2
     assert entry.read_bytes() == data

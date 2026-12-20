@@ -166,13 +166,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     result.module = content::describe(tree).entry;
     require(result.module == "eboot.bin", "unexpected_entry");
     prep.check();
-    auto file = read_module(tree, result.module, tree.stat(result.module).value().size);
+    uint64_t remaining_bytes = module_read_budget;
+    auto main_file = read_planned_module(tree, result.module, remaining_bytes);
+    require(main_file.has_value(), "missing_entry");
+    const auto& file = *main_file;
     auto reader = [&](std::string_view name) -> std::optional<content::Bytes> {
         prep.check();
         if (name == result.module) return file;
-        auto item = tree.stat(name);
-        if (!item || item->directory) return std::nullopt;
-        return tree.read(name, 0, item->size);
+        return read_planned_module(tree, name, remaining_bytes);
     };
     prep.check();
     const auto through = live_option(mode).through;
