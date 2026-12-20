@@ -4,6 +4,7 @@
 #include "runtime/agc_buffers.hpp"
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
+#include "runtime/agc_fragment_pairs.hpp"
 #include "runtime/startup.hpp"
 #include "runtime/agc_linear_upload_capture.hpp"
 #include "services/mount.hpp"
@@ -264,6 +265,17 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         } catch (...) {
             recording->reason = "draw_input_capture_failed";
         }
+        if (!recording->enriched && full_frame_capture) {
+            try {
+                recording->enriched = capture_fragment_parameter_pairs(
+                    engine, direct_memory, capture, dynamic_agc_state, authority);
+                if (recording->enriched) recording->reason = nullptr;
+            } catch (const gpu::Error& error) {
+                recording->reason = error.reason;
+            } catch (...) {
+                recording->reason = "fragment_pair_capture_failed";
+            }
+        }
     }
     return status;
 }
@@ -435,7 +447,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         if (live_progression) {
             if (limits.fast_live_service_ret) session.enable_fast_service_ret();
             if (limits.profile_live_cpu) session.measure_engine_time(engine_time);
-            session.set_frame_budget(limits.max_dispatches, limits.timeout);
+            session.set_frame_budget(limits.max_dispatches, limits.timeout, limits.extended_cpu_after_submission);
             if (limits.headless_audio) session.enable_headless_audio();
             session.stop_after_dcb_return = limits.stop_after_submission_return;
             session.on_dcb = [&](const Event& event, gpu::Word sequence) {

@@ -108,6 +108,7 @@ class Session {
     std::optional<std::array<uint32_t, 2>> last_continuing_save_mount;
     std::chrono::milliseconds frame_timeout{};
     std::chrono::steady_clock::duration* measured_engine_time{};
+    std::optional<gpu::Word> extended_cpu_after_submission;
     uint64_t submitted_counter{}, next_frame_counter_delta{}, submission_backend_us{};
     std::optional<gpu::Capture> recording;
     std::optional<gpu::SubmissionCapture> latest_submission;
@@ -214,11 +215,13 @@ public:
     // SubmitDcb trap. It retains the Engine and Session for the real RET.
     std::function<bool(const Event&, gpu::Word)> on_dcb;
     std::function<bool(gpu::Word)> stop_after_dcb_return;
-    void set_frame_budget(unsigned dispatches, std::chrono::milliseconds timeout) {
-        if (elapsed || !dispatches || timeout <= std::chrono::milliseconds::zero())
+    void set_frame_budget(unsigned dispatches, std::chrono::milliseconds timeout,
+                          std::optional<gpu::Word> extended_after = {}) {
+        if (elapsed || !dispatches || timeout <= std::chrono::milliseconds::zero() || extended_after == 0u)
             throw std::invalid_argument("invalid_live_frame_budget");
         frame_dispatches = dispatches;
         frame_timeout = timeout;
+        extended_cpu_after_submission = extended_after;
     }
     void enable_headless_audio() { headless_audio = true; }
     unsigned headless_audio_returns() const { return headless_audio_calls; }

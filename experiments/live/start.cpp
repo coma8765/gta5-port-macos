@@ -218,10 +218,17 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
-    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression));
-    const auto pad_resets = std::ranges::count_if(plan.bindings, [](const auto& binding) {
-        return services::pad_reset_light_bar_binding(binding, pad_reset_light_bar_trap);
-    });
+    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression,
+                                                         prep.limits.headless_audio));
+    constexpr std::array optional_progression_imports{
+        std::pair{pad_reset_light_bar_trap, services::pad_reset_light_bar_binding},
+        std::pair{ngs2_voice_state_flags_trap, services::ngs2_voice_get_state_flags_binding},
+        std::pair{headless_audio_imports[0].second, services::headless_ngs2_binding<services::ngs2_voice_query_nid>},
+        std::pair{headless_audio_imports[1].second, services::headless_ngs2_binding<services::ngs2_pan_init_nid>},
+        std::pair{headless_audio_imports[2].second, services::headless_ngs2_binding<services::ngs2_pan_matrix_nid>},
+        std::pair{headless_audio_imports[3].second, services::headless_ngs2_binding<services::ngs2_system_render_nid>},
+    };
+    unsigned optional_progression_bindings{};
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -284,12 +291,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 "unexpected_agc_suspend_import");
         engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
         startup.agc_suspend_point = {pc, bias + 0x1d285, bias + 0x228e0};
-        if (pad_resets) {
-            const auto reset = startup.targets.find(pad_reset_light_bar_trap);
-            require(reset != startup.targets.end() && !startup.targets.contains(pad_reset_light_bar_trap + 1) &&
-                        services::pad_reset_light_bar_binding(*reset->second, pad_reset_light_bar_trap),
-                    "unexpected_pad_reset_import");
-            engine->write(pad_reset_light_bar_trap + 1, std::array<uint8_t, 1>{0xc3});
+        for (const auto& [trap, matches] : optional_progression_imports) {
+            const auto entry = startup.targets.find(trap);
+            if (entry == startup.targets.end()) continue;
+            require(!startup.targets.contains(trap + 1) && matches(*entry->second, trap),
+                    "unexpected_optional_progression_import");
+            engine->write(trap + 1, std::array<uint8_t, 1>{0xc3});
+            optional_progression_bindings += std::ranges::count_if(plan.bindings, [&](const auto& binding) {
+                return matches(binding, trap);
+            });
         }
     }
     for (const auto& b : plan.bindings) {
@@ -310,7 +320,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             ++report.eager;
         }
     }
-    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra - pad_resets;
+    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra -
+                                       optional_progression_bindings;
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
             report.deferred == expected_deferred &&
             startup.targets.at(first)->target == prefix.slot,
@@ -1169,6 +1180,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22526a8, "DfivPArhucg#D#E");
                                 activate(Through::launch, 0x2253278, "np6xXcXEnXE#D#E");
                                 activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E");
+                                activate(Through::launch, 0x22532f0, "eS+MVq+Lltw#D#E");
+                                constexpr std::array<uint64_t, services::float_math_imports.size()> float_slots{
+                                    0x22531b8, 0x22531c0, 0x22531c8, 0x2253220, 0x2253258, 0x22532e8, 0x2253308,
+                                    0x2253218
+                                };
+                                for (size_t i = 0; i < float_slots.size(); ++i)
+                                    activate(Through::launch, float_slots[i],
+                                             std::string(services::float_math_imports[i].nid) + "#D#E");
                                 startup.main_call->gain = PlatformCall{Service::sampler_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 200,
                                     inner_frame - 168, image.bias + 0x1794a, 1};

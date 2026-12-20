@@ -124,6 +124,13 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory)
 
 RealtimeShaderCache::~RealtimeShaderCache() = default;
 
+void RealtimeShaderCache::remember(const SubmissionCapture& capture, const CommandEvent& event,
+                                   const OrderedReplayArtifact& artifact) {
+    if (state->entries.size() >= 1024) return;
+    const auto snapshots = resources(capture);
+    state->entries.try_emplace(realtime_shader_key(capture, event, snapshots), artifact);
+}
+
 OrderedReplayArtifact RealtimeShaderCache::bind(const SubmissionCapture& capture,
                                                  const CommandEvent& event) {
     const auto snapshots = resources(capture);

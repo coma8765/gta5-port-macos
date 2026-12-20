@@ -15,6 +15,7 @@ class RealtimeShaderCache {
 public:
     explicit RealtimeShaderCache(const std::filesystem::path& directory);
     ~RealtimeShaderCache();
+    void remember(const SubmissionCapture&, const CommandEvent&, const OrderedReplayArtifact&);
     OrderedReplayArtifact bind(const SubmissionCapture&, const CommandEvent&);
 };
 

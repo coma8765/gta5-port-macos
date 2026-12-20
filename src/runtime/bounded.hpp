@@ -11,6 +11,7 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <stop_token>
 
 namespace ps5::services { class DirectMemory; }
@@ -24,6 +25,17 @@ struct SubmissionRanges;
 enum class SubmissionDisposition { stop, resume };
 using ContinueSubmission = std::function<SubmissionDisposition(
     const Result&, cpu::Engine&, std::stop_token)>;
+
+struct FrameCpuSlice {
+    unsigned dispatches;
+    std::chrono::milliseconds timeout;
+};
+
+inline FrameCpuSlice frame_cpu_slice(FrameCpuSlice regular, std::optional<gpu::Word> extended_after,
+                                     gpu::Word completed_sequence) {
+    if (extended_after == completed_sequence) return {2'000'000, std::chrono::seconds(120)};
+    return regular;
+}
 
 struct Limits {
     unsigned max_dispatches{10000};
@@ -45,6 +57,7 @@ struct Limits {
     bool fast_live_service_ret{}; // Opt in only with the experimental realtime launch.
     bool optimize_live_capture{}; // Reuse checks within one paused dynamic submission.
     bool profile_live_cpu{}; // Collect phase timings in the synchronous submission callback.
+    std::optional<gpu::Word> extended_cpu_after_submission; // One verified stepped continuation.
 };
 
 // A best-effort diagnostic. The engine and allocations must still belong

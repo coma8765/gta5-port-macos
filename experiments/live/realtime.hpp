@@ -14,6 +14,7 @@ struct RealtimeSubmission {
     const RegisteredAttachment& attachment;
     std::span<const LinearSampledBacking> sampled_backings;
     bool after_suspend;
+    const Result& result;
 };
 
 struct RealtimeResource {
@@ -55,6 +56,7 @@ struct RealtimeFrameTiming {
     uint64_t renderer_us, gpu_us, guest_writes_us;
     uint64_t plan_us, encode_us, wait_us, readback_us;
     uint64_t gpu_commit_ns, gpu_complete_ns;
+    uint64_t display_ticket, render_wait_ticket;
 };
 using RealtimeFrameObserver = std::function<void(const RealtimeFrameTiming&, std::span<const uint8_t>)>;
 
