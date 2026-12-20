@@ -131,6 +131,78 @@ void refill_transitions() {
     check(uc_close(uc) == UC_ERR_OK, "close refill engine");
 }
 
+// Put a host-only guard page between contiguous guest pages. A mistaken
+// direct crossing now produces observable wrong bytes instead of depending
+// on whether two host allocations happened to be adjacent.
+void unaligned_refills(bool checked) {
+    constexpr uint64_t data = base + 4096, edge = data + 4096;
+    alignas(4096) std::array<uint8_t, 3 * 4096> backing{};
+    uc_x86_checked_guard guard{};
+    guard.eligible = [](const uint8_t*, size_t) { return false; };
+    uc_engine* uc{};
+    check(uc_open(UC_ARCH_X86, UC_MODE_64, &uc) == UC_ERR_OK, "open unaligned engine");
+    if (checked)
+        check(uc_x86_set_checked_guard_v3(uc, &guard) == UC_ERR_OK, "unaligned guard");
+    constexpr unsigned rw = UC_PROT_READ | UC_PROT_WRITE;
+    constexpr uint8_t ops[]{0x8b, 0x07, 0x90, 0x90, 0x89, 0x07}; // mov eax,[rdi] ; pad ; mov [rdi],eax
+    check(uc_mem_map(uc, code, 4096, UC_PROT_READ | UC_PROT_EXEC) == UC_ERR_OK &&
+          uc_mem_write(uc, code, ops, sizeof(ops)) == UC_ERR_OK &&
+          uc_mem_map_ptr(uc, data, 4096, rw, backing.data()) == UC_ERR_OK &&
+          uc_mem_map_ptr(uc, edge, 4096, rw, backing.data() + 8192) == UC_ERR_OK,
+          "unaligned mappings");
+
+    struct Trace {
+        uint64_t address{};
+        unsigned count{};
+        bool wrong{};
+    } trace;
+    // Use the public Unicorn memory access hooks to watch the range.
+    const auto observe = +[](uc_engine*, uc_mem_type type, uint64_t address, int size,
+                             int64_t value, void* user) {
+        auto& t = *static_cast<Trace*>(user);
+        constexpr std::array types{UC_MEM_READ, UC_MEM_READ_AFTER, UC_MEM_WRITE};
+        if (address != t.address || size != 4 || t.count >= types.size() ||
+            type != types[t.count] || (type == UC_MEM_READ_AFTER && value != 0x44332211) ||
+            (type == UC_MEM_WRITE && value != 0x78654321)) t.wrong = true;
+        ++t.count;
+    };
+    uc_hook hook{};
+    for (bool hooked : {false, true}) {
+        if (hooked)
+            check(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE,
+                              reinterpret_cast<void*>(observe), &trace, edge - 8, edge - 1) == UC_ERR_OK,
+                  "unaligned hooks");
+        // The first dword ends one byte before the page boundary. The
+        // remaining three dwords straddle it at every possible split.
+        for (unsigned before : {5u, 3u, 2u, 1u}) {
+            trace = {edge - before};
+            backing.fill(0xa5);
+            auto expected = backing;
+            for (unsigned i = 0; i < 4; ++i) {
+                auto index = (i < before ? 4096 : 8192) + i - before;
+                backing[index] = uint8_t(0x44332211u >> (8 * i));
+                expected[index] = uint8_t(0x78654321u >> (8 * i));
+            }
+            auto original = backing;
+            uint64_t rax = UINT64_MAX;
+            check(uc_reg_write(uc, UC_X86_REG_RDI, &trace.address) == UC_ERR_OK &&
+                  uc_reg_write(uc, UC_X86_REG_RAX, &rax) == UC_ERR_OK &&
+                  uc_ctl_flush_tlb(uc) == UC_ERR_OK &&
+                  uc_emu_start(uc, code, code + 2, 0, 0) == UC_ERR_OK &&
+                  uc_reg_read(uc, UC_X86_REG_RAX, &rax) == UC_ERR_OK &&
+                  rax == 0x44332211 && backing == original, "unaligned refill read");
+            rax = 0x78654321;
+            check(uc_reg_write(uc, UC_X86_REG_RAX, &rax) == UC_ERR_OK &&
+                  uc_ctl_flush_tlb(uc) == UC_ERR_OK &&
+                  uc_emu_start(uc, code + 4, code + 6, 0, 0) == UC_ERR_OK &&
+                  backing == expected, "unaligned refill write");
+            check(!trace.wrong && trace.count == (hooked ? 3u : 0u), "unaligned hook trace");
+        }
+    }
+    check(uc_hook_del(uc, hook) == UC_ERR_OK && uc_close(uc) == UC_ERR_OK,
+          "close unaligned engine");
+}
+
 // The adapter only exposes R/RW transitions. Exercise read revocation
 // directly on the same checked engine and translated load.
 void revoke_read(unsigned perms) {
@@ -374,6 +446,8 @@ int main() try {
     checked_read_only();
 #ifdef PS5_TEST_RO_TLB
     refill_transitions();
+    unaligned_refills(false);
+    unaligned_refills(true);
     revoke_read(UC_PROT_READ);
     revoke_read(UC_PROT_READ | UC_PROT_EXEC);
 #endif
