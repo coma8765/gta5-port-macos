@@ -1,3 +1,4 @@
+#include "rgb_count.hpp"
 #import <Foundation/Foundation.h>
 #include <CommonCrypto/CommonDigest.h>
 
@@ -646,9 +647,7 @@ void RealtimeGameplay::failed(const Result& result, std::string_view reason) {
 
 void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::stop_token cancel,
                                const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba) {
-    nonblack_pixels = 0;
-    for (size_t i = 0; i < rgba.size(); i += 4)
-        nonblack_pixels += (rgba[i] | rgba[i + 1] | rgba[i + 2]) != 0;
+    nonblack_pixels = count_rgb(rgba);
     if (!nonblack_pixels) {
         require(timing.sequence != 963 || menu_seen, "realtime_expected_menu_black");
         last_color.clear();
