@@ -1085,6 +1085,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const auto& high = s.avx_high[std::countr_zero(bits)];
             if (high[0] || high[1]) return decline(Decline::vex_move);
         }
+        uint64_t staged_read;
         auto checked_pointer = [&](const FexOperand& op, uint64_t address,
                                    bool ordinary, Decline& failure) -> const uint8_t* {
             const auto* host = ordinary && !op.store
@@ -1094,9 +1095,30 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             // natural alignment. Packed unaligned moves use SIMD loads/stores.
             if (!host) failure = op.store ? Decline::memory_write : Decline::memory_read;
             else if (r.gpu_pending) failure = Decline::memory_gpu;
-            else if ((address & (op.width - 1)) && !(op.unaligned && op.width >= 16))
+            else if ((address & (op.width - 1)) && !(op.unaligned && op.width >= 16)) {
+                // Only stage a single leading, unconditional guest read.
+                // No speculative successor, later preflight failure, loop
+                // replay or scalar correction can repeat the original read.
+                if (!op.store && (op.width == 4 || op.width == 8) && op.length &&
+                    (op.vex ? op.unaligned : op.opcode == 0x8b) &&
+                    !pair && b.nmem == 1 && !b.accesses[0].offset &&
+                    !b.fp.length && b.loop.empty() &&
+#ifdef PS5_FEX_CHECKED_IR
+                    b.ir.empty() &&
+#endif
+                    x.memory.read_only_data(address, op.width)) {
+                    // Preserve acquire ordering without issuing a misaligned
+                    // LDAR. The private FEX load sees aligned local storage.
+                    if (op.width == 4)
+                        asm volatile("ldr %w0, [%1]\n\tdmb ishld"
+                                     : "=r"(staged_read) : "r"(host) : "memory");
+                    else
+                        asm volatile("ldr %0, [%1]\n\tdmb ishld"
+                                     : "=r"(staged_read) : "r"(host) : "memory");
+                    return reinterpret_cast<const uint8_t*>(&staged_read);
+                }
                 failure = Decline::memory_alignment;
-            else return host;
+            } else return host;
             return nullptr;
         };
         uint64_t values[8], saved[8];

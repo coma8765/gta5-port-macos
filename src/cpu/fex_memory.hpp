@@ -73,6 +73,12 @@ public:
     [[nodiscard]] const uint8_t* ordinary_read(uint64_t address, uint64_t size) const {
         return resolve(address, size, 4, 1);
     }
+    // A guest read-only page cannot be updated by a guest store or
+    // submitted GPU write. Host publication occurs on the engine owner
+    // outside this dispatch. Never retain the value across executions.
+    [[nodiscard]] bool read_only_data(uint64_t address, uint64_t size) const {
+        return size <= page - address % page && resolve(address, size, 4, 3);
+    }
     [[nodiscard]] bool immutable(uint64_t address, uint64_t size) const {
         return resolve(address, size, 1, 2) != nullptr;
     }

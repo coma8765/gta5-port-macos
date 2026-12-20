@@ -41,11 +41,15 @@ void translations() {
           !m.lookup(base, 1, 0) && !m.lookup(base, 1, page), "invalid cached request");
 
     m.protect(base + page, page, 4);
+    check(!m.read_only_data(base + 3, 8) && m.read_only_data(base + page + 3, 8),
+          "staged read eligibility");
     check(m.lookup(base + page - 8, 16, 4) == bytes + page - 8, "cross-page read");
     check(!m.lookup(base + page - 8, 16, 2), "cross-page write used first tag");
     m.protect(base, page, 4);
     check(!m.lookup(base + 9, 1, 2), "cached write after downgrade");
+    check(!m.read_only_data(base + page - 1, 8), "staged page crossing");
     m.protect(base, 2 * page, 6);
+    check(!m.read_only_data(base + page + 3, 8), "staged read after write grant");
     check(m.lookup(base, 1, 2) == bytes, "write after upgrade");
 
     constexpr auto alias = base + 256 * page;
@@ -59,6 +63,7 @@ void translations() {
     m.discard_unpublished(base, 2 * page);
     check(!m.lookup(base, 1, 4), "discarded backing cached");
     auto* replacement = m.map(base, page, 5);
+    check(!m.read_only_data(base + 1, 8), "staged executable read");
     check(m.lookup(base, 1, 4) == replacement && m.immutable(base, 1) &&
           !m.lookup(base, 1, 2) && !m.lookup(base + page, 1, 4), "stale remapping");
 }

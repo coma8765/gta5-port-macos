@@ -395,6 +395,39 @@ void chained_moves(Pair& p) {
     p.step(4, Reason::service);
 }
 
+void unaligned_read_only(Pair& p) {
+    constexpr auto entry = code + 2048;
+    constexpr uint8_t ops[]{
+        0x8b,0x07,0xcc,                      // mov eax,[rdi] ; int3
+        0xc5,0xfa,0x10,0x07,                 // vmovss xmm0,[rdi]
+        0xc5,0xf9,0x7e,0xc0,0xcc,            // vmovd eax,xmm0 ; int3
+        0xc5,0xfb,0x10,0x07,                 // vmovsd xmm0,[rdi]
+        0xc4,0xe1,0xf9,0x7e,0xc0,0xcc,       // vmovq rax,xmm0 ; int3
+    };
+    constexpr auto at = data + 61; // crosses a cache line within one page
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, ops);
+    for (auto value : {0x1020304050607080ULL, 0x90807060f0403021ULL}) {
+        for (auto* e : {p.control.get(), p.trial.get()}) {
+            e->write(at, std::bit_cast<std::array<uint8_t, 8>>(value));
+            e->protect_data(data, extent, 4);
+        }
+        auto read = [&](uint64_t pc, unsigned budget, uint64_t expected) {
+            p.start({.rip = pc, .rax = UINT64_MAX, .rdi = at});
+            check(p.step(budget, Reason::service).state.rax == expected, "stale or wide unaligned read");
+        };
+        read(entry, 2, uint32_t(value));
+        read(load, 2, value);
+        read(entry + 3, 3, uint32_t(value));
+        read(entry + 12, 3, value);
+        p.start({.rip = store, .rax = 1, .rdi = at});
+        auto denied = p.step(2, Reason::fault);
+        check(denied.detail == "write_protected" && denied.fault_address == at,
+              "unaligned read-only store");
+        for (auto* e : {p.control.get(), p.trial.get()}) e->protect_data(data, extent, 6);
+        read(load, 2, value);
+    }
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
@@ -405,6 +438,7 @@ void regions(bool aot) {
     dynamic_moves(p);
     chained_moves(p);
     insert_ps(p);
+    unaligned_read_only(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {
         for (auto* e : {p.control.get(), p.trial.get()})
