@@ -31,7 +31,7 @@ void differential(bool aot) {
     uint64_t pc = code;
     auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
                      uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,
-                     bool fp64 = false, bool div_alias = false) {
+                     bool fp64 = false, bool div_alias = false, bool memory = false, bool pair = false) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,        // vmovdqu ymm0,[rdi]
             0xc5,0xfe,0x6f,0x4f,0x20,   // vmovdqu ymm1,[rdi+32]
@@ -49,7 +49,9 @@ void differential(bool aot) {
         State initial{{{dst, 11, 12, 13}, {lhs, 21, 22, 23}, {rhs, 31, 32, 33}, {0x1f84}}};
         if (!fp64)
             for (uint64_t i = 0; i < 3; ++i) initial[i][0] |= (100 + i) << 32;
+        if (memory) initial[pair ? 2 : 0][2] = initial[pair ? 2 : 0][3] = 0;
         State expected = initial;
+        if (pair) expected[2] = {rhs, 0, 0, 0};
         if (!fp64) value |= initial[merge][0] & 0xffffffff00000000ULL;
         expected[0] = {value, initial[merge][1], 0, 0};
         expected[3][0] |= sticky;
@@ -61,7 +63,7 @@ void differential(bool aot) {
             const auto deadline = std::chrono::steady_clock::now() + 3s;
             auto before = cpu->run(id, 4, deadline);
             check(before.reason == Reason::budget && before.state.rip == entry, "before scalar");
-            auto after = cpu->run(id, 1, deadline);
+            auto after = cpu->run(id, pair ? 2 : 1, deadline);
             check(after.reason == Reason::budget && after.state.rip == entry + op.size(), "after scalar");
             auto end = cpu->run(id, 5, deadline);
             check(end.reason == Reason::service && end.state.rip == pc + program.size(), "scalar return");
@@ -80,6 +82,17 @@ void differential(bool aot) {
         }
         pc += program.size();
     };
+    trial("VADDSS memory", {0xc5,0xfa,0x58,0x47,0x40}, 0x3f800000, 0, 0x40400000,
+          0x40800000, 0, 0, false, false, true);
+    trial("VMULSS memory", {0xc5,0xfa,0x59,0x47,0x40}, 0x40000000, 0, 0x40400000,
+          0x40c00000, 0, 0, false, false, true);
+    trial("VDIVSS memory", {0xc5,0xfa,0x5e,0x47,0x40}, 0x40c00000, 0, 0x40400000,
+          0x40000000, 0, 0, false, false, true);
+    trial("VMOVSS + fused FMA213SS", {0xc5,0xfa,0x10,0x57,0x40, 0xc4,0xe2,0x71,0xa9,0xc2},
+          0x3f800001, 0x3f7ffffe, 0xbf800000, 0xa8800000, 0, 0, false, false, true, true);
+    trial("VMOVSD + fused FMA213SD", {0xc5,0xfb,0x10,0x57,0x40, 0xc4,0xe2,0xf1,0xa9,0xc2},
+          0x4000000000000000, 0x4000000000000000, 0x4000000000000000,
+          0x4018000000000000, 0, 0, true, false, true, true);
     trial("VADDSS alias rhs", {0xc5,0xf2,0x58,0xc0}, 0x3f800000, 0x40400000, 0, 0x40800000, 0, 1);
     trial("VADDSS sNaN", {0xc5,0xf2,0x58,0xc2}, 0, 0xff812345, 0x7fc54321, 0xffc12345, 1, 1);
     trial("VADDSS denormal", {0xc5,0xf2,0x58,0xc2}, 0, 1, 2, 3, 2, 1);

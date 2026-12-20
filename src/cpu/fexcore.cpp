@@ -10,6 +10,7 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <chrono>
+#include <atomic>
 #include <cfenv>
 #include <bit>
 #include <cstdio>
@@ -284,6 +285,23 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             b.regs = regs;
             b.zero_high = zero_high;
         } else if (auto m = decode_operand({p, left}); m.length) {
+            if (!b.count && m.vex && !m.store && m.opcode == 0x10 && m.width <= 8) {
+                // Reference memory FMA is unsupported. Combine an explicit
+                // scalar load and its register consumer, never a guest mFMA.
+                const auto fp = decode_float({p + m.length, left - m.length});
+                if (fp.length && fp.rhs == m.reg && fp.dest != m.reg && fp.lhs != m.reg &&
+                    m.width == (fp.fp64 ? 8u : 4u)) {
+                    b.fp = fp;
+                    b.size = m.length + fp.length;
+                    b.count = 2;
+                    b.regs.read = m.inputs;
+                    b.regs.vread = fp.inputs;
+                    b.regs.vwrite = (1u << fp.dest) | (1u << m.reg);
+                    b.zero_high = 1u << m.reg;
+                    b.accesses[b.nmem++].op = m;
+                    break;
+                }
+            }
             if (b.nmem == b.accesses.size()) break;
             const unsigned dependencies = ((1u << m.base) | (1u << m.index)) & b.regs.write;
             if (dependencies) {
@@ -341,6 +359,15 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
         } else {
             if (!b.count) {
                 b.fp = decode_float({p, left});
+                if (!b.fp.length) {
+                    FexOperand access;
+                    b.fp = decode_scalar_access({p, left}, access);
+                    if (b.fp.length) {
+                        b.regs.read = access.inputs;
+                        b.zero_high = 1u << b.fp.dest;
+                        b.accesses[b.nmem++].op = access;
+                    }
+                }
                 if (b.fp.length) {
                     b.size = b.fp.length;
                     b.regs.vread = b.fp.inputs;
@@ -993,11 +1020,19 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if (!have_mxcsr && uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
                 throw std::runtime_error("fex_mxcsr");
             have_mxcsr = true;
-            if (!b.fp.execute(s.xmm.sse.data, mxcsr))
-                return decline((mxcsr & ~63u) != 0x1f80 ? Decline::fp_mode : Decline::fp_input);
+            if ((mxcsr & ~63u) != 0x1f80) return decline(Decline::fp_mode);
+            if (b.nmem) {
+                // Only one preflighted, naturally aligned scalar input.
+                uint64_t loaded{};
+                std::memcpy(&loaded, reinterpret_cast<const void*>(values[0]), b.accesses[0].op.width);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (!checked_scalar(b.fp, s.xmm.sse.data, mxcsr, loaded, b.count == 2))
+                    return decline(Decline::fp_input);
+                ++x.loads;
+            } else if (!b.fp.execute(s.xmm.sse.data, mxcsr)) return decline(Decline::fp_input);
             std::memset(s.avx_high[b.fp.dest], 0, 16);
             changed_fp = true;
-            ++x.fp_insns;
+            x.fp_insns += b.count;
         } else {
             const bool conditional = b.conditional || (pair && pair->tail->conditional);
             if (conditional && !have_flags && !b.regs.flags)

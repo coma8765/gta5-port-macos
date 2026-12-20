@@ -29,6 +29,49 @@ struct FexOperand {
     }
 };
 
+inline FexOperand decode_address(std::span<const uint8_t> bytes, unsigned i, unsigned rex, FexOperand op) {
+    if (i >= bytes.size()) return {};
+    const unsigned modrm = bytes[i++];
+    const unsigned mod = modrm >> 6;
+    if (mod == 3) return {};
+
+    op.reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+    if (op.arithmetic || (op.store && !op.vex)) op.inputs |= 1u << op.reg;
+
+    unsigned base = modrm & 7;
+    const bool sib = base == 4;
+    if (sib) {
+        if (i == bytes.size()) return {};
+        const unsigned value = bytes[i++];
+        base = value & 7;
+        const unsigned index = ((value >> 3) & 7) | ((rex & 2) << 2);
+        if (index != 4) { // REX.X makes index 12 a real register.
+            op.index = index;
+            op.shift = value >> 6;
+            op.inputs |= 1u << index;
+        }
+    }
+    // The mod=00 base=101 escape ignores REX.B in both forms. SIB
+    // selects no base, while plain ModRM selects the following RIP.
+    const bool escape = mod == 0 && base == 5;
+    if (escape) op.relative = !sib;
+    else {
+        op.base = base | ((rex & 1) << 3);
+        op.inputs |= 1u << op.base;
+    }
+    if (mod == 1) {
+        if (i == bytes.size()) return {};
+        op.displacement = static_cast<int8_t>(bytes[i++]);
+    } else if (mod == 2 || escape) {
+        if (bytes.size() < i + 4) return {};
+        uint32_t disp = 0;
+        for (unsigned j = 0; j < 4; ++j) disp |= uint32_t(bytes[i++]) << (8 * j);
+        op.displacement = static_cast<int32_t>(disp);
+    }
+    op.length = i;
+    return op;
+}
+
 // Reject unsupported prefixes, register-only forms and truncated operands
 // with length zero. The caller supplies only validated executable bytes.
 inline FexOperand decode_operand(std::span<const uint8_t> bytes) {
@@ -77,44 +120,6 @@ inline FexOperand decode_operand(std::span<const uint8_t> bytes) {
         break;
     default: return {};
     }
-    const unsigned modrm = bytes[i++];
-    const unsigned mod = modrm >> 6;
-    if (mod == 3) return {};
-
-    op.reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
-    if (!vex && (op.store || op.arithmetic)) op.inputs |= 1u << op.reg;
-
-    unsigned base = modrm & 7;
-    const bool sib = base == 4;
-    if (sib) {
-        if (i == bytes.size()) return {};
-        const unsigned value = bytes[i++];
-        base = value & 7;
-        const unsigned index = ((value >> 3) & 7) | ((rex & 2) << 2);
-        if (index != 4) { // REX.X makes index 12 a real register.
-            op.index = index;
-            op.shift = value >> 6;
-            op.inputs |= 1u << index;
-        }
-    }
-    // The mod=00 base=101 escape ignores REX.B in both forms. SIB
-    // selects no base, while plain ModRM selects the following RIP.
-    const bool escape = mod == 0 && base == 5;
-    if (escape) op.relative = !sib;
-    else {
-        op.base = base | ((rex & 1) << 3);
-        op.inputs |= 1u << op.base;
-    }
-    if (mod == 1) {
-        if (i == bytes.size()) return {};
-        op.displacement = static_cast<int8_t>(bytes[i++]);
-    } else if (mod == 2 || escape) {
-        if (bytes.size() < i + 4) return {};
-        uint32_t disp = 0;
-        for (unsigned j = 0; j < 4; ++j) disp |= uint32_t(bytes[i++]) << (8 * j);
-        op.displacement = static_cast<int32_t>(disp);
-    }
-    op.length = i;
-    return op;
+    return decode_address(bytes, i, rex, op);
 }
 }

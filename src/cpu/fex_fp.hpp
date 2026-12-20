@@ -1,5 +1,6 @@
 #pragma once
 #include "vector.hpp"
+#include "fex_operand.hpp"
 
 namespace ps5::cpu {
 // Scalar operations run on the resident split-AVX frame. The caller clears
@@ -10,13 +11,13 @@ struct FexFloat {
     unsigned lhs{}, rhs{}, opcode{};
     bool fp64{};
 
-    bool execute(uint64_t (*xmm)[2], uint32_t& mxcsr) const {
+    bool execute(uint64_t (*xmm)[2], uint32_t& mxcsr, const uint64_t* loaded = nullptr) const {
         if (!length || (mxcsr & ~63u) != 0x1f80) return false;
         uint32_t status = mxcsr;
         const unsigned merge = opcode >= 0xa9 ? dest : lhs;
         auto apply = [&](auto low) {
             using Word = decltype(low);
-            const Word a = xmm[lhs][0], b = xmm[rhs][0];
+            const Word a = xmm[lhs][0], b = loaded ? *loaded : xmm[rhs][0];
             constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
             Word flip_product = 0, flip_sum = 0;
             Word addend = b;
@@ -104,4 +105,42 @@ inline FexFloat decode_float(std::span<const uint8_t> bytes) {
     const auto inputs = (1u << lhs) | (1u << rhs) | (fma ? 1u << dest : 0u);
     return {n, dest, uint16_t(inputs), lhs, rhs, bytes[n - 2], fma && (bytes[2] & 128)};
 }
+
+// Memory scalar arithmetic is delegated to legacy SSE in the reference.
+// Require the same destructive operand and a zero high half. Restrict the
+// direct form to ordinary finite arithmetic with no observable MXCSR change.
+inline FexFloat decode_scalar_access(std::span<const uint8_t> bytes, FexOperand& access) {
+    if (bytes.size() < 4 || bytes[0] != 0xc5 || (bytes[1] & 7) != 2) return {};
+    const unsigned opcode = bytes[2], lhs = (~bytes[1] & 120) >> 3;
+    if (opcode != 0x58 && opcode != 0x59 && opcode != 0x5e) return {};
+    access = decode_address(bytes, 3, (~bytes[1] >> 5) & 4, {.width = 4});
+    if (!access.length || lhs != access.reg) return {};
+    return {access.length, lhs, uint16_t(1u << lhs), lhs, 0, opcode, false};
+}
+
+inline bool checked_scalar(const FexFloat& fp, uint64_t (*xmm)[2], uint32_t& mxcsr,
+                           const uint64_t loaded, bool pair) {
+    if (pair) {
+        // A register FMA or arithmetic consuming a preceding VMOVSS/SD.
+        // Commit both destinations together only after the helper succeeds.
+        if (!fp.execute(xmm, mxcsr, &loaded)) return false;
+        xmm[fp.rhs][0] = loaded;
+        xmm[fp.rhs][1] = 0;
+        return true;
+    }
+    auto ordinary = [](uint32_t word) {
+        const auto e = word >> 23 & 255;
+        return !(word << 1) || (e && e != 255);
+    };
+    uint64_t* dst = xmm[fp.dest];
+    if (!ordinary(dst[0]) || !ordinary(loaded)) return false;
+    const uint64_t saved = dst[0];
+    uint32_t status = mxcsr;
+    if (!fp.execute(xmm, status, &loaded)) return false;
+    if (status == mxcsr && ordinary(dst[0])) return true;
+    // Merge source aliases dest, so the remaining lanes are unchanged.
+    dst[0] = saved;
+    return false;
+}
+
 }
