@@ -32,6 +32,11 @@ struct ScopedCall {
     bool terminal;
 };
 
+// ps5rs 6122a08e libScePosix.txt. AnyPS5 7251c7a8 Pthread/Posix/Thread.cpp.
+inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
+    "Jmi+9w9u0E4", "OxhIB8LB-PQ", "h9CcP3J0oVM", "FJrT5LuUBAU"
+};
+
 inline constexpr auto scoped_calls = [] {
     using namespace services;
     std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
@@ -101,6 +106,9 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             install_group(services::scoped_posix_nids, 0x200);
             install_group(services::scoped_posix_attr_nids, 0x240);
             install_group(services::scoped_posix_key_nids, 0x280);
+            install_group(scoped_worker_nids, 0x2a0);
+            install_group(services::scoped_posix_sched_nids, 0x2b0);
+            install_group(services::scoped_scheduler_nids, 0x2c0);
         }
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);

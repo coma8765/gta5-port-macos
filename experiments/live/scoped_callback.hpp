@@ -8,7 +8,7 @@
 #include <stdexcept>
 
 namespace ps5::runtime::live_profile {
-// One instance per session. The launcher verifies immutable main text and
+// One instance per thread. The launcher verifies immutable main text and
 // reserves RX slots before creating a thread. Engine has no public query for
 // executable ranges. Only the guest executes CALL, the callback and both RETs.
 // AnyPS5 7251c7a8 core/libs/prx/libc/src/ApplicationHeap.cpp:28,203-204
@@ -40,6 +40,13 @@ public:
     ScopedCallbacks() = default;
     ScopedCallbacks(const ScopedCallbacks&) = delete;
     ScopedCallbacks& operator=(const ScopedCallbacks&) = delete;
+
+    void inherit_slots(const ScopedCallbacks& initial) {
+        if (owner || depth) throw std::runtime_error("callback_slots_already_set");
+        owner = initial.owner;
+        targets = initial.targets;
+    }
+    bool active() const { return depth != 0; }
 
     bool installed(uint64_t pc) const {
         return slot(pc) && targets[(pc - base) / stride] != 0;

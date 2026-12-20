@@ -124,6 +124,30 @@ int main() {
     check(call("6sJWiWSRuqk", b, last, 4) == b && memory.writes == 2);
     check(!bytes[16] && !bytes[17] && !bytes[18] && !bytes[19] && bytes[20] == 0xa5);
 
+    constexpr auto copy = "kiZSXIWd9vg", cat = "Ls4tzzhimqQ";
+    bytes.fill(0xa5);
+    rejects("fallback_libc_limit", [&] { call(copy, b, a); });
+    rejects("fallback_libc_limit", [&] { call(cat, a, b); });
+    bytes[0] = 'A'; bytes[1] = 0xff; bytes[2] = 0;
+    check(call(copy, b, a) == b && bytes[16] == 'A' && bytes[17] == 0xff && !bytes[18]);
+    check(call(cat, b, a) == b && bytes[17] == 0xff && bytes[18] == 'A' &&
+          bytes[19] == 0xff && !bytes[20] && bytes[21] == 0xa5);
+    for (auto nid : {copy, cat}) {
+        rejects("fallback_libc_overlap", [&] { call(nid, a, a + 1); });
+        rejects("fallback_libc_overlap", [&] { call(nid, a + 1, a); });
+        rejects("fallback_libc_read_denied", [&] { call(nid, b, last); });
+        memory.writable = false;
+        rejects("fallback_libc_write_denied", [&] { call(nid, b, a); });
+        memory.writable = true;
+    }
+    bytes.back() = 0;
+    check(call(copy, last, a + 2) == last && !bytes.back());
+    rejects("fallback_libc_write_denied", [&] { call(cat, last, a); });
+    bytes.fill('x');
+    bytes[4095] = bytes.back() = 0;
+    check(call(copy, a + 4096, a) == a + 4096 && !bytes.back());
+    rejects("fallback_libc_limit", [&] { call(cat, a, a + 4096); });
+
     // AnyPS5 7251c7a8 FormattingWide.cpp:440-460 uses UTF-16 code units.
     constexpr std::string_view vsw = "u0XOsuOmOzc";
     check(names.contains(vsw));

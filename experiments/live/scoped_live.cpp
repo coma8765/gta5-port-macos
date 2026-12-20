@@ -3,7 +3,7 @@
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
-#include "scoped_callback.hpp"
+#include "scoped_schedule.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
@@ -17,6 +17,7 @@
 namespace ps5::runtime::live_profile {
 namespace {
 struct Progress {
+    uint64_t workers_started{}, worker_create_errors{}, workers_exited{}, worker_calls{};
     uint64_t fallback_calls{}, calls{}, pc{}, trap{}, caller{}, fault{};
     uint64_t map_prot{}, map_bytes{}, map_result{};
     uint64_t fill_bytes{}, batches{}, batch_result{};
@@ -33,6 +34,9 @@ struct Progress {
         std::cout << std::boolalpha << "{\"executed\":" << executed
                   << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
                   << ",\"fallback_calls\":" << fallback_calls
+                  << ",\"workers_started\":" << workers_started
+                  << ",\"worker_create_errors\":" << worker_create_errors << ",\"workers_exited\":" << workers_exited
+                  << ",\"worker_calls\":" << worker_calls
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"fill_bytes\":" << fill_bytes
@@ -95,21 +99,23 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     heap.enable_secondary_arena();
     services::NativeLibc libc;
     std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
-    ScopedCallbacks bridge;
+    ScopedCallbacks initial;
     uint64_t init_trap{};
     for (const auto& [pc, binding] : startup.targets) {
         allowed.push_back({pc, pc + 1});
         if (binding->deferred || binding->required.module != "libc.prx") continue;
         const auto nid = std::string_view(binding->symbol).substr(0, 11);
         if (const auto target = replacement(process, nid)) {
-            bridge.install(engine, pc, target);
+            initial.install(engine, pc, target);
             allowed.push_back({pc + 14, pc + 15});
             if (nid == "bzQExy189ZI") init_trap = pc;
         }
     }
     for (const auto& [pc, object] : objects.traps()) allowed.push_back({pc, pc + 1});
-    const auto thread = engine.create(startup.entry);
-    const std::array threads{thread};
+    ScopedWorkers workers(engine, plan.modules.front());
+    allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
+    const auto main_thread = engine.create(startup.entry);
+    const std::array threads{main_thread};
     Session session(engine, threads, 100000, 1000000,
                     std::chrono::steady_clock::now() + std::chrono::seconds(60));
     // Session::dispatch can execute many budget slices between services.
@@ -119,8 +125,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (interrupted) engine.cancel();
     });
     const auto& image = plan.modules.front();
+    ScopedSchedule schedule(session, kernel, {main_thread, scoped_fs, top - scoped_stack_size, top, false},
+                            initial, scoped_errno_address);
     while (!interrupted) {
-        const auto event = session.dispatch(allowed);
+        const auto event = schedule.next(allowed);
+        const auto thread = event.thread;
         const auto& exit = event.exit;
         const auto& regs = exit.state;
         const auto pc = exit.trap_pc;
@@ -130,6 +139,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         progress.nid.clear();
         progress.fault = exit.fault_address.value_or(0);
         if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
+        auto& context = schedule.select(event);
+        auto& bridge = context.bridge;
+        if (pc == ScopedWorkers::return_trap) {
+            check(thread != main_thread && regs.rsp == context.worker.top, "invalid_worker_return");
+            schedule.finish(thread, regs.rax);
+            ++progress.workers_exited;
+            continue;
+        }
         check(pc != callbacks && pc != callbacks + 1, "scoped_exit");
         check(!objects.traps().contains(pc), "unsupported_virtual_call");
         if (bridge.finish(pc, regs, engine.memory())) {
@@ -140,10 +157,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto& b = *startup.targets.at(pc);
         progress.nid = b.symbol.substr(0, 11);
         std::array<uint8_t, 8> bytes{};
-        check(regs.rsp >= top - scoped_stack_size && regs.rsp <= top - 8 &&
+        check(regs.rsp >= context.worker.bottom && regs.rsp <= context.worker.top - 8 &&
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
         progress.caller = std::bit_cast<uint64_t>(bytes);
-        check(bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
+        schedule.validate(progress.caller);
+        const bool worker_tail = thread != main_thread && !bridge.active() &&
+            regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
+        check(worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
             return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
                    progress.caller - image.bias - s.vaddr < s.filesz;
@@ -185,89 +205,123 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             }
             throw std::runtime_error("scoped_submission_pending_execution");
         }
-        if (pc >= fallback_base && pc < fallback_end) {
-            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues);
-            ++progress.fallback_calls;
-        } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
-            value = attrs.dispatch_kernel(nid, engine.memory(), regs);
-        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_attr_nids, nid))
-            value = attrs.dispatch(nid, engine.memory(), regs);
-        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_key_nids, nid))
-            value = kernel.posix_key(nid, engine.memory(), regs);
-        else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
-            value = file_stat.stat(engine.memory(), regs.rdi, regs.rsi, app.path());
-        else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
-            value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
-        else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
-            value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
-        else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid)
-            value = map_direct(regs);
-        else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
-            ++progress.batches;
-            value = progress.batch_result = services::scoped_batch(engine, regs, map_direct);
-        } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
-            if (nid == services::scoped_direct_nids[2] && direct.valid_span(regs.rdi, regs.rsi) &&
-                mappings.overlaps_physical(regs.rdi, regs.rsi))
-                value = 0x80020010u; // EBUSY, active mapping
-            else value = direct.dispatch(nid, engine.memory(), regs);
-        } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid))
-            value = posix.dispatch(nid, engine.memory(), regs, scoped_fs);
-        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
-            value = posix.dispatch_kernel(nid, engine.memory(), regs, scoped_fs);
-        else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
-            value = cxx.dispatch(nid, engine.memory(), regs);
-        else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
-                 regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx)) {
-            progress.fill_bytes = regs.rdx;
-            check(vm.contains(regs.rdi, regs.rdx), "cross_reservation_fill");
-            value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
-            progress.fill_bytes = 0;
-        } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
-            value = services::scoped_memory(nid, heap, engine.memory(), regs);
-        else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
-            value = services::scoped_wide(nid, engine.memory(), regs);
-        else if (b.required.module == "libc.prx" && nid == services::rand_nid)
-            value = random.next();
-        else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
-            value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
-        else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
-            value = services::scoped_memcmp(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
-        else if (b.required.module == "libkernel.prx" && nid == services::counter_frequency_nid)
-            value = counter.frequency();
-        else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
-            value = counter.read();
-        else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
-            value = services::scoped_printf(engine.memory(), regs);
-        else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {
-            const auto [base, exponent] = engine.scalar_args(thread);
-            engine.set_scalar_result(thread, services::guest_powf(base, exponent));
-            value = regs.rax;
-        } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
-            value = regs.rax;
-        else if (b.required.module == "libSceSystemService.prx" && nid == services::hide_splash_nid)
-            value = system.hide_splash();
-        else if (b.required.module == "libSceSystemService.prx" && nid == services::system_status_nid)
-            value = system.get(engine.memory(), regs.rdi);
-        else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
-            const auto id = uint32_t(regs.rdi);
-            // The modern PS5 contract rejects the PS4-only button setting.
-            if (!regs.rsi || id == 1000) value = 0x80a10003;
-            else value = system.language(engine.memory(), id == 400 ? 1 : id, regs.rsi);
-        } else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
-            value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
-        else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
-            switch (regs.rdi) {
-            case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
-            case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;
-            case services::ScopedDialogs::module_id: value = dialogs.load(); break;
-            default: throw std::runtime_error("unsupported_sysmodule_id");
-            }
-        } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
-            value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
-        else throw std::runtime_error("unsupported_scoped_service");
+        try {
+            if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
+                if (nid == scoped_worker_nids[3]) {
+                    check(thread != main_thread, "scoped_main_exit");
+                    schedule.finish(thread, regs.rdi);
+                    ++progress.workers_exited;
+                    ++progress.calls;
+                    ++progress.worker_calls;
+                    continue;
+                }
+                if (nid == scoped_worker_nids[2])
+                    value = schedule.join(engine.memory(), regs.fs, regs.rdi, regs.rsi);
+                else {
+                    ScopedWorkers::Worker child{};
+                    value = workers.create(attrs, regs, nid == scoped_worker_nids[0], child);
+                    if (!value) {
+                        schedule.start(child, initial, scoped_errno_address);
+                        ++progress.workers_started;
+                    } else ++progress.worker_create_errors;
+                }
+            } else if (pc >= fallback_base && pc < fallback_end) {
+                value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
+                ++progress.fallback_calls;
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
+                value = attrs.dispatch_kernel(nid, engine.memory(), regs);
+            else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_attr_nids, nid))
+                value = attrs.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_key_nids, nid))
+                value = kernel.posix_key(nid, engine.memory(), regs);
+            else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_sched_nids, nid))
+                value = kernel.posix_sched(nid, engine.memory(), regs);
+            else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_scheduler_nids, nid))
+                value = services::scoped_scheduler(nid, engine.memory(), uint32_t(regs.rdi), context.error_slot);
+            else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
+                value = file_stat.stat(engine.memory(), regs.rdi, regs.rsi, app.path());
+            else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
+                value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
+            else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
+                value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
+            else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid)
+                value = map_direct(regs);
+            else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
+                ++progress.batches;
+                value = progress.batch_result = services::scoped_batch(engine, regs, map_direct);
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
+                if (nid == services::scoped_direct_nids[2] && direct.valid_span(regs.rdi, regs.rsi) &&
+                    mappings.overlaps_physical(regs.rdi, regs.rsi))
+                    value = 0x80020010u; // EBUSY, active mapping
+                else value = direct.dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid))
+                value = posix.dispatch(nid, engine.memory(), regs, regs.fs);
+            else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
+                value = posix.dispatch_kernel(nid, engine.memory(), regs, regs.fs);
+            else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
+                value = cxx.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
+                     regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx)) {
+                progress.fill_bytes = regs.rdx;
+                check(vm.contains(regs.rdi, regs.rdx), "cross_reservation_fill");
+                value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
+                progress.fill_bytes = 0;
+            } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
+                value = services::scoped_memory(nid, heap, engine.memory(), regs);
+            else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
+                value = services::scoped_wide(nid, engine.memory(), regs);
+            else if (b.required.module == "libc.prx" && nid == services::rand_nid)
+                value = random.next();
+            else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
+                value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
+            else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
+                value = services::scoped_memcmp(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
+            else if (b.required.module == "libkernel.prx" && nid == services::counter_frequency_nid)
+                value = counter.frequency();
+            else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
+                value = counter.read();
+            else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
+                value = services::scoped_printf(engine.memory(), regs);
+            else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {
+                const auto [base, exponent] = engine.scalar_args(thread);
+                engine.set_scalar_result(thread, services::guest_powf(base, exponent));
+                value = regs.rax;
+            } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
+                value = regs.rax;
+            else if (b.required.module == "libSceSystemService.prx" && nid == services::hide_splash_nid)
+                value = system.hide_splash();
+            else if (b.required.module == "libSceSystemService.prx" && nid == services::system_status_nid)
+                value = system.get(engine.memory(), regs.rdi);
+            else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
+                const auto id = uint32_t(regs.rdi);
+                // The modern PS5 contract rejects the PS4-only button setting.
+                if (!regs.rsi || id == 1000) value = 0x80a10003;
+                else value = system.language(engine.memory(), id == 400 ? 1 : id, regs.rsi);
+            } else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
+                value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
+            else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
+                switch (regs.rdi) {
+                case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
+                case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;
+                case services::ScopedDialogs::module_id: value = dialogs.load(); break;
+                default: throw std::runtime_error("unsupported_sysmodule_id");
+                }
+            } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
+                value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
+            else throw std::runtime_error("unsupported_scoped_service");
+        } catch (const std::runtime_error& error) {
+            const std::string_view reason(error.what());
+            if (reason == "scoped_cond_release") schedule.wake();
+            else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
+                reason != "equeue_would_block") throw;
+            schedule.park(event, progress.caller);
+            continue;
+        }
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
+        schedule.wake();
+        if (thread != main_thread) ++progress.worker_calls;
         ++progress.calls;
     }
     throw std::runtime_error("cancelled");

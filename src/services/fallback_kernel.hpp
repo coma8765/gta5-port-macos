@@ -4,6 +4,7 @@
 #include "services/counter.hpp"
 
 #include <bit>
+#include <map>
 #include <string_view>
 
 namespace ps5::services {
@@ -12,6 +13,9 @@ namespace ps5::services {
 // libScePosix.txt, same revision. Keep the kernel key operation order.
 inline constexpr std::array<std::string_view, 4> scoped_posix_key_nids{
     "mqULNdimTn0", "6BpEZuDT7YI", "0-KXaS70xy4", "WrOLvHU0yQM"
+};
+inline constexpr std::array<std::string_view, 2> scoped_posix_sched_nids{
+    "Xs9hdiD7sAA", "FIs3-UQT9sg" // pthread_setschedparam, pthread_getschedparam
 };
 inline constexpr std::array<std::string_view, 3> scoped_aio_nids{
     "nu4a0-arQis", "vYU8P9Td2Zo", "9WK-vhNXimw"
@@ -30,23 +34,89 @@ class FallbackKernel {
     using Sample = Counter::Time (*)();
     // Pthread/include/Pthread.hpp DEFAULT_THREAD_AFFINITY and GuestCpuFromHost.
     static constexpr uint64_t process_mask = 0x1fff;
-    uint64_t affinity = process_mask;
-    const uint64_t self;
+    struct Thread {
+        uint32_t tid;
+        uint64_t affinity;
+        int32_t policy = 1, priority = 700;
+        std::array<uint64_t, 512> values{};
+    };
+    const uint64_t main_fs;
+    uint64_t current_fs;
+    std::map<uint64_t, Thread> threads;
+    uint32_t next_tid = 100001;
     const Sample sample;
     const Counter::Time origin;
 
-    // AnyPS5 7251c7a8 libkernel/Pthread/src/Tsd.cpp:91-135.
-    // The scoped session owns exactly one guest thread. Clear its value
-    // on key reuse. Keep destructor addresses opaque until a guest exit
-    // path exists. A diagnostic stop never invokes a guest destructor.
-    struct Key { bool used{}; uint64_t destructor{}, value{}; };
+    // Pthread/src/Tsd.cpp: keys belong to the session, values to each FS.
+    // Clearing a deleted key across all threads prevents stale values on reuse.
+    struct Key { bool used{}; uint64_t destructor{}; };
     std::array<Key, 512> keys{};
 
 public:
     // Construct once per session. An injected time source must be monotonic.
     explicit FallbackKernel(Sample now = nullptr, uint64_t thread_identity = 0)
-        : self(thread_identity), sample(now ? now : +[]() -> Counter::Time { return Counter::Clock::now(); }),
-          origin(sample()) {}
+        : main_fs(thread_identity), current_fs(thread_identity),
+          sample(now ? now : +[]() -> Counter::Time { return Counter::Clock::now(); }),
+          origin(sample()) {
+        threads.emplace(main_fs, Thread{100000, process_mask});
+    }
+
+    // Pthread/include/Pthread.hpp:136 and Pthread/src/Thread.cpp:681-699.
+    // Without explicit attributes, copy the creating thread's mask and scheduling state.
+    void register_thread(uint64_t fs, int32_t policy = 0, int32_t priority = 0) {
+        if (!fs || threads.contains(fs)) throw std::runtime_error("invalid_kernel_thread");
+        if (next_tid > INT32_MAX) throw std::runtime_error("kernel_tid_exhausted");
+        const auto& parent = threads.at(current_fs);
+        threads.emplace(fs, Thread{next_tid, parent.affinity, policy ? policy : parent.policy,
+                                   policy ? priority : parent.priority});
+        ++next_tid;
+    }
+
+    void select_thread(uint64_t fs) {
+        if (!threads.contains(fs)) throw std::runtime_error("invalid_kernel_thread");
+        current_fs = fs;
+    }
+
+    void retire_thread(uint64_t fs) {
+        auto it = threads.find(fs);
+        if (fs == main_fs || it == threads.end()) throw std::runtime_error("invalid_kernel_thread");
+        // A guest destructor needs a guest callback lane. Stop with all state
+        // intact so that a live destructor is never silently skipped.
+        for (size_t i = 0; i < keys.size(); ++i)
+            if (keys[i].used && keys[i].destructor && it->second.values[i])
+                throw std::runtime_error("unsupported_thread_key_destructor");
+        threads.erase(it);
+        if (current_fs == fs) current_fs = main_fs;
+    }
+
+    // AnyPS5 7251c7a8 Pthread/Posix/Thread.cpp:32-42,272-310,547-552.
+    // Scheduling parameters are guest metadata. Preserve POSIX copy order
+    // and return positive errno values without changing host priorities.
+    uint64_t posix_sched(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        const auto& [set, get] = scoped_posix_sched_nids;
+        if (nid != set && nid != get) throw std::runtime_error("unsupported_posix_sched");
+        if (!r.rdx || (nid == get && !r.rsi)) return 22;
+        if (nid == set) {
+            std::array<uint8_t, 4> bytes;
+            if (r.rdx > UINT64_MAX - 3 || memory.read(r.rdx, bytes) != cpu::CopyResult::ok) return 14;
+            const auto policy = int32_t(r.rsi);
+            const auto priority = std::bit_cast<int32_t>(bytes);
+            if (!r.rdi || (policy != 1 && policy != 3) ||
+                !((priority >= 256 && priority <= 767) || (priority >= 896 && priority <= 959))) return 22;
+            auto it = threads.find(r.rdi);
+            if (it == threads.end()) return 3;
+            it->second.policy = policy;
+            it->second.priority = priority;
+            return 0;
+        }
+        auto it = threads.find(r.rdi);
+        if (!r.rdi || it == threads.end()) return 3;
+        auto store = [&](uint64_t address, int32_t value) {
+            return address <= UINT64_MAX - 3 &&
+                   memory.write(address, std::bit_cast<std::array<uint8_t, 4>>(value)) == cpu::CopyResult::ok;
+        };
+        return store(r.rsi, it->second.policy) && store(r.rdx, it->second.priority) ? 0 : 14;
+    }
 
     // AnyPS5 7251c7a8 libkernel/Pthread/Posix/Tsd.cpp shares kernel keys.
     // Only status results use errno conversion. A pointer can have any bits.
@@ -61,10 +131,7 @@ public:
     }
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
-        // AnyPS5 7251c7a8 Pthread/include/Pthread.hpp nextThreadId and
-        // Pthread/src/Thread.cpp scePthreadGetthreadid. Only the initial
-        // thread exists in this session. This is distinct from its FS token.
-        if (nid == scoped_tid_nid) return 100000;
+        if (nid == scoped_tid_nid) return threads.at(current_fs).tid;
         // AnyPS5 7251c7a8 libkernel/Aio/src/Aio.cpp:353-375. Initialization
         // consumes no state. Request submission has a separate ABI.
         if (nid == scoped_aio_nids[1]) return 0;
@@ -99,12 +166,13 @@ public:
                             uint64_t(origin.time_since_epoch().count());
             return ns / 1000;
         }
-        if (nid == "g0VTBxfJyu0") return std::countr_zero(affinity);
-        // Pthread/src/Thread.cpp scePthread{Set,Get}affinity. Only the initial
-        // guest thread is registered. No host scheduling state is changed.
+        if (nid == "g0VTBxfJyu0") return std::countr_zero(threads.at(current_fs).affinity);
+        // Pthread/src/Thread.cpp scePthread{Set,Get}affinity. No host scheduling changes.
         if (nid == scoped_set_affinity || nid == scoped_get_affinity) {
             if (!r.rdi || !r.rsi) return 0x80020016;
-            if (r.rdi != self) return 0x80020003;
+            auto it = threads.find(r.rdi);
+            if (it == threads.end()) return 0x80020003;
+            auto& affinity = it->second.affinity;
             if (nid == scoped_set_affinity) {
                 const auto mask = r.rsi & process_mask;
                 if (!mask) return 0x80020016;
@@ -122,18 +190,20 @@ public:
                 const auto encoded = std::bit_cast<std::array<uint8_t, 4>>(uint32_t(i + 1));
                 if (!r.rdi || r.rdi > UINT64_MAX - 3 ||
                     memory.write(r.rdi, encoded) != cpu::CopyResult::ok) return fault;
-                keys[i] = {true, r.rsi, 0};
+                keys[i] = {true, r.rsi};
                 return 0;
             }
             return exhausted;
         }
         const auto index = uint32_t(r.rdi) - 1u;
         const bool live = index < keys.size() && keys[index].used;
-        if (nid == fallback_kernel_nids[6]) return live ? keys[index].value : 0;
+        if (nid == fallback_kernel_nids[6]) return live ? threads.at(current_fs).values[index] : 0;
         if (nid == fallback_kernel_nids[5] || nid == fallback_kernel_nids[7]) {
             if (!live) return invalid;
-            if (nid == fallback_kernel_nids[5]) keys[index] = {};
-            else keys[index].value = r.rsi;
+            if (nid == fallback_kernel_nids[5]) {
+                keys[index] = {};
+                for (auto& thread : threads) thread.second.values[index] = 0;
+            } else threads.at(current_fs).values[index] = r.rsi;
             return 0;
         }
         throw std::runtime_error("unsupported_fallback_kernel");

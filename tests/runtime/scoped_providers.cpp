@@ -84,7 +84,7 @@ int main() try {
     offer_missing_calls(options);
     offer_missing_calls(options);
     check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + services::scoped_position_nids.size() +
-              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + 1 &&
+              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() + 3 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -156,6 +156,38 @@ int main() try {
     check(fallback_dispatch(kernel, engine->memory(), seed.value, seed,
                             {.rax = 42, .rdi = 0x100000000ull}, nullptr, nullptr, 0, &random) == 42 &&
           random.next() == 0 && independent.next() == 0x1851f42d, "srand width and session isolation");
+    for (auto nid : {services::wcstod_nid, services::wcstof_nid}) {
+        auto b = seed;
+        const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offered != libc_dep->exports.end(), "wide float missing");
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offered->address;
+        constexpr auto input = slots + 3000;
+        engine->write(input, std::array<uint8_t, 10>{'2',0,'.',0,'5',0,'x',0,0,0});
+        engine->set_double_result(math_thread, 0);
+        check(fallback_dispatch(kernel, engine->memory(), b.value, b,
+              {.rax = 19, .rdi = input, .rsi = input + 16}, nullptr, engine.get(), math_thread) == 19 &&
+              load<uint64_t>(*engine, input + 16) == input + 6, "wide float ABI");
+        check(nid == services::wcstod_nid ? engine->double_arg(math_thread) == 2.5 :
+              engine->scalar_args(math_thread)[0] == 2.5f, "wide float XMM0");
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        const auto nid = services::scoped_split_nids[i];
+        auto b = seed;
+        const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offered != libc_dep->exports.end(), "modf missing");
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offered->address;
+        constexpr auto integral = slots + 3040;
+        if (i) engine->set_scalar_result(math_thread, -5.25f);
+        else engine->set_double_result(math_thread, -5.25);
+        check(fallback_dispatch(kernel, engine->memory(), b.value, b,
+              {.rax = 19, .rdi = integral}, nullptr, engine.get(), math_thread) == 19, "modf ABI");
+        check(i ? engine->scalar_args(math_thread)[0] == -0.25f && load<float>(*engine, integral) == -5.f :
+                  engine->double_arg(math_thread) == -0.25 && load<double>(*engine, integral) == -5., "modf XMM0");
+    }
     map_locale_tables(*engine);
     for (size_t i = 0; i < locale_nids.size(); ++i) {
         auto b = seed;

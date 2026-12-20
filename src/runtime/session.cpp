@@ -176,6 +176,12 @@ Event Session::run_services(uint64_t stop) {
     }
 }
 
+void Session::enqueue(unsigned thread) {
+    if (std::find(runnable.begin(), runnable.end(), thread) != runnable.end())
+        throw std::invalid_argument("duplicate_thread");
+    runnable.push_back(thread);
+}
+
 void Session::retire(unsigned thread) {
     auto it = std::find(runnable.begin(), runnable.end(), thread);
     if (it == runnable.end()) throw std::invalid_argument("unknown_thread");

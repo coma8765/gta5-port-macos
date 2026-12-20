@@ -348,7 +348,9 @@ public:
     Event resume_launch(const Event&, uint64_t pad, uint64_t payload = 0);
     void join_worker(const Event&);
     Event resume_join(const Event&);
+    void enqueue(unsigned thread);
     void retire(unsigned thread);
+    bool has_runnable() const { return !runnable.empty(); }
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
     unsigned fast_service_ret_count() const { return fast_service_returns; }

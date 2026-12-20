@@ -2,6 +2,7 @@
 #include "profile.hpp"
 #include "services/scoped_console.hpp"
 #include "services/scoped_numbers.hpp"
+#include "services/scoped_split_math.hpp"
 #include <bit>
 #include "services/fallback_rtc.hpp"
 #include "services/fallback_math.hpp"
@@ -21,7 +22,7 @@ inline constexpr std::array<std::string_view, 3> locale_nids{
     "sUP1hBaouOw", "1uJgoVq3bQU", "rcQCUr0EaRU"
 };
 inline constexpr uint64_t locale_base = guard + page;
-// One writable errno slot for this single-threaded guest session.
+// One writable errno slot per registered context in a reserved session page.
 // libkernel __error, ps5rs 6122a08e.
 inline constexpr uint64_t scoped_errno_address = locale_base + page;
 inline constexpr std::string_view scoped_errno_nid = "9BcDykPmo1I";
@@ -80,7 +81,7 @@ struct FallbackOffer {
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + 5> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + 7> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -104,6 +105,8 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : scoped_system_nids) out[i++] = {"libSceSystemService.prx", "libSceSystemService", nid};
     for (auto nid : scoped_apr_submit_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
     for (auto nid : scoped_equeue_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : {wcstod_nid, wcstof_nid}) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_split_nids) out[i++] = {"libc.prx", "libc", nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -137,7 +140,8 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
                                   cpu::Engine* engine = nullptr, unsigned thread = 0,
                                   services::Random* random = nullptr, uint64_t stdout_address = 0,
                                   services::ScopedThreadAttrs* attrs = nullptr,
-                                  services::ScopedApr* apr = nullptr, services::ScopedEqueue* queues = nullptr) {
+                                  services::ScopedApr* apr = nullptr, services::ScopedEqueue* queues = nullptr,
+                                  uint64_t errno_address = scoped_errno_address) {
     using namespace loader;
     if (pc < fallback_base || pc >= fallback_end || (pc & 1))
         throw std::runtime_error("invalid_fallback_trap");
@@ -159,12 +163,12 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         if (!queues) throw std::runtime_error("missing_fallback_context");
         return queues->dispatch(f.nid, memory, regs);
     }
-    if (f.nid == scoped_errno_nid) return scoped_errno_address;
+    if (f.nid == scoped_errno_nid) return errno_address;
     if (std::ranges::count(services::scoped_apr_nids, f.nid) ||
         std::ranges::count(services::scoped_apr_submit_nids, f.nid)) {
         if (!apr) throw std::runtime_error("missing_fallback_context");
         const auto result = apr->dispatch(f.nid, memory, regs);
-        if (result == UINT32_MAX && memory.write(scoped_errno_address,
+        if (result == UINT32_MAX && memory.write(errno_address,
             std::bit_cast<std::array<uint8_t, 4>>(apr->last_error())) != cpu::CopyResult::ok)
             throw std::runtime_error("scoped_errno_write_denied");
         return result;
@@ -178,6 +182,23 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         return locale_base + size_t(it - locale_nids.begin()) * locale_stride + 2;
     if (std::ranges::count(services::scoped_console_nids, f.nid))
         return services::scoped_console(f.nid, memory, regs, stdout_address);
+    const auto& split = services::scoped_split_nids;
+    if (auto it = std::ranges::find(split, f.nid); it != split.end()) {
+        if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
+        // Pairs of double and float entry points share the same integer ABI.
+        if ((it - split.begin()) % 2)
+            engine->set_scalar_result(thread, services::scoped_split(f.nid, memory, regs, engine->scalar_args(thread)[0]));
+        else
+            engine->set_double_result(thread, services::scoped_split(f.nid, memory, regs, engine->double_arg(thread)));
+        return regs.rax;
+    }
+    if (f.nid == services::wcstod_nid || f.nid == services::wcstof_nid) {
+        if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
+        if (f.nid == services::wcstod_nid)
+            engine->set_double_result(thread, services::scoped_wcstod(memory, regs));
+        else engine->set_scalar_result(thread, services::scoped_wcstof(memory, regs));
+        return regs.rax;
+    }
     if (std::ranges::count(services::scoped_numbers_nids, f.nid))
         return services::scoped_numbers(f.nid, memory, regs);
     if (f.nid == services::srand_nid) {
