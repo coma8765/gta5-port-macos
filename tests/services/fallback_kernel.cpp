@@ -98,6 +98,7 @@ int main() {
     constexpr std::array<std::string_view, 8> imports{
         process, ticks, frequency, cpu_id, create_key, delete_key, get_specific, set_specific};
     static_assert(services::fallback_kernel_nids == imports);
+    check(query("EI-5-jlq2dE") == 100000);
     check(!query(process) && !query(ticks) && !query(cpu_id));
     check(query(frequency) == services::Counter::frequency());
     now += 999ns;
@@ -109,6 +110,7 @@ int main() {
 
     services::FallbackKernel fresh(sample);
     check(!fresh.dispatch(process, memory, regs) && !fresh.dispatch(ticks, memory, regs));
+    check(query("EI-5-jlq2dE") == 100000 && fresh.dispatch("EI-5-jlq2dE", memory, regs) == 100000);
     now += 1s;
     check(fresh.dispatch(process, memory, regs) == 1'000'000 && query(process) == 2'500'000);
     check(fresh.dispatch(ticks, memory, regs) == query(frequency));

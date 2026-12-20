@@ -9,6 +9,7 @@
 namespace ps5::services {
 // libkernel.prx / libkernel only. NIDs from claimore22/ps5rs 6122a08e,
 // data/stubs/by_library/libkernel.txt. Reuse the existing counter identities.
+inline constexpr std::string_view scoped_tid_nid = "EI-5-jlq2dE";
 inline constexpr std::array<std::string_view, 8> fallback_kernel_nids{
     "4J2sUJmuHZQ", counter_nid, counter_frequency_nid, "g0VTBxfJyu0",
     "geDaqgH9lTg", "PrdHuuDekhY", "eoht7mQOCmo", "+BzXYkqYeLE"
@@ -36,6 +37,10 @@ public:
           origin(sample()) {}
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        // AnyPS5 7251c7a8 Pthread/include/Pthread.hpp nextThreadId and
+        // Pthread/src/Thread.cpp scePthreadGetthreadid. Only the initial
+        // thread exists in this session. This is distinct from its FS token.
+        if (nid == scoped_tid_nid) return 100000;
         if (nid == counter_frequency_nid) return Counter::frequency();
         if (nid == counter_nid) return Counter(origin).read(sample());
         if (nid == "4J2sUJmuHZQ") {

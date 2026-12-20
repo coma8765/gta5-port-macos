@@ -46,7 +46,7 @@ struct FallbackOffer {
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + 1> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + 2> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -60,6 +60,7 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : scoped_position_nids) out[i++] = {"libc.prx", "libc", nid, true};
     for (auto nid : scoped_console_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_numbers_nids) out[i++] = {"libc.prx", "libc", nid};
+    out[i++] = {"libkernel.prx", "libkernel", scoped_tid_nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
