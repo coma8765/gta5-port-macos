@@ -368,11 +368,22 @@ struct FexExecutor::Impl {
     Core::InternalThreadState* thread{};
     std::vector<std::unique_ptr<Fragment>> pool;
     std::unordered_map<std::string_view, Fragment*> intern;
+    // Private code stays at one address for the lifetime of the FEX context.
+    // An evicted PC slot can discard its link but must never recycle JIT bytes.
+    struct Pair {
+        alignas(64) uint8_t bytes[2 * sizeof(Fragment::bytes) + 17]{};
+        Fragment* tail{};
+        uint64_t pc{};
+        bool taken{}, entered{};
+    };
+    std::vector<std::unique_ptr<Pair>> pairs;
+    uint64_t fused{}, side_exits{};
     struct Slot {
         uint64_t pc{};
         Fragment* block{};
         unsigned visits{};
         Slot* edges[2]{};
+        Pair* pair{};
         bool known{};
         Decline decline{Decline::unsupported};
     };
@@ -474,6 +485,28 @@ struct FexExecutor::Impl {
         }
         return slot;
     }
+    void link(Slot& slot, const Slot& next, bool taken) {
+        if (!next.block || &slot == &next || pairs.size() == 4096) return;
+        const auto& head = *slot.block;
+        const auto& tail = *next.block;
+        // No indirect, stack or helper exits. A register-only successor
+        // cannot introduce another fault or require speculative data access.
+        if (!head.terminal || head.call || head.ret || !head.loop.empty() ||
+            tail.nmem || tail.fp.length || !tail.emitted || !tail.loop.empty()) return;
+        for (unsigned i = 0; i < head.nmem; ++i)
+            if ((tail.regs.read | tail.regs.write) & (1u << head.accesses[i].scratch)) return;
+        auto& pair = *pairs.emplace_back(std::make_unique<Pair>());
+        pair.pc = next.pc;
+        pair.tail = next.block;
+        pair.taken = taken;
+        std::memcpy(pair.bytes, head.bytes, head.emitted);
+        // Jcc +1 skips the private side exit. Invert Jcc when the observed
+        // hot successor was fall-through. The opposite arm still traps.
+        if (head.conditional && !taken) pair.bytes[head.emitted - 3] ^= 1;
+        std::memcpy(pair.bytes + head.emitted, tail.bytes, tail.emitted + 1);
+        slot.pair = &pair;
+    }
+
     template<class Stop> void precompile(Stop stop) {
         prepared = true;
         const auto start_time = now();
@@ -549,8 +582,8 @@ struct FexExecutor::Impl {
         }
         ctx->DestroyThread(thread);
         std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
-            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu\n",
-            loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained);
+            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu\n",
+            loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained, fused, side_exits);
         report("total");
         std::fprintf(stderr, "FEX_STATS {\"native_instructions\":%llu,\"fallback_instructions\":%llu,"
             "\"fallback_calls\":%llu,\"fallback_ns\":%llu,\"dispatches\":%llu,\"native_calls\":%llu,"
@@ -650,6 +683,16 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         r.decline = why;
         return finish(Boundary::fallback);
     };
+    auto commit = [&](const FexRegs& regs) {
+        if (regs.flags) {
+            dirty.flags = true;
+            dirty.logical = regs.logical;
+        }
+        live.read |= regs.write;
+        live.vread |= regs.vwrite;
+        dirty.write |= regs.write;
+        dirty.vwrite |= regs.vwrite;
+    };
     Impl::Slot* slot{};
     bool have_flags = false;
     for (;;) {
@@ -689,6 +732,21 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         FexRegs need;
         need.read = b.regs.read & ~live.read;
         need.vread = b.regs.vread & ~live.vread;
+        auto* pair = slot->pair;
+        if (pair) {
+            const auto& tail = *pair->tail;
+            const auto pc = pair->pc;
+            const auto* target = x.memory.lookup(pc, tail.size, 1);
+            if (b.count + tail.count > until_poll ||
+                (r.stop && r.stop - pc < tail.size) || (r.service && r.service - pc < tail.size) ||
+                !target || !x.memory.immutable(pc, tail.size) ||
+                std::memcmp(target, tail.source, tail.size)) {
+                pair = nullptr;
+            } else {
+                need.read |= tail.regs.read & ~(live.read | b.regs.write);
+                need.vread |= tail.regs.vread & ~(live.vread | b.regs.vwrite);
+            }
+        }
         if ((need.read || need.vread) && !transfer(uc, *x.ctx, x.thread, need, true))
             throw std::runtime_error("fex_import");
         live.read |= need.read;
@@ -711,7 +769,11 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         uint64_t return_pc{};
         bool taken = false;
         unsigned runs = 1;
-        if (b.fp.length) {
+        if (!b.emitted && b.terminal && !pair) {
+            // A standalone relative JMP has no flags or register effects.
+            ++x.jumps;
+            taken = true;
+        } else if (b.fp.length) {
             if (!have_mxcsr && uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
                 throw std::runtime_error("fex_mxcsr");
             have_mxcsr = true;
@@ -721,9 +783,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             changed_fp = true;
             ++x.fp_insns;
         } else {
-            if (b.conditional && !have_flags && !b.regs.flags)
+            const bool conditional = b.conditional || (pair && pair->tail->conditional);
+            if (conditional && !have_flags && !b.regs.flags)
                 x.ctx->SetFlagsFromCompactedEFLAGS(x.thread, flags);
-            have_flags |= b.conditional || b.regs.flags;
+            have_flags |= conditional || b.regs.flags;
             for (unsigned i = 0; i < b.nmem; ++i) {
                 auto& a = b.accesses[i];
                 saved[i] = s.gregs[a.scratch];
@@ -732,8 +795,8 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const uint64_t saved_r14 = s.gregs[14];
             if (b.call) s.gregs[14] = r.pc + b.size;
             const bool chain = !b.loop.empty() && until_poll >= 8 * b.count;
-            x.hooks.base = s.rip = reinterpret_cast<uint64_t>(chain ? b.loop.data() : b.bytes);
-            x.hooks.length = (chain ? 8 : 1) * b.emitted + 1;
+            x.hooks.base = s.rip = reinterpret_cast<uint64_t>(pair ? pair->bytes : chain ? b.loop.data() : b.bytes);
+            x.hooks.length = (chain ? 8 : 1) * b.emitted + (pair ? pair->tail->emitted : 0) + 1;
             frame.SynchronousFaultData = {};
             auto t = now();
             x.ctx->ExecuteThread(x.thread);
@@ -743,11 +806,13 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if (b.ret) return_pc = s.gregs[14];
             if (b.call || b.ret) s.gregs[14] = saved_r14;
             const auto offset = s.rip - x.hooks.base;
-            if (frame.SynchronousFaultData.TrapNo != 3 ||
-                (offset != x.hooks.length && !(b.conditional && offset &&
-                    offset < x.hooks.length && offset % b.emitted == 0)))
+            const bool full = offset == x.hooks.length;
+            const bool head_exit = b.conditional && offset && offset < x.hooks.length &&
+                                   (chain ? offset % b.emitted == 0 : offset == b.emitted);
+            const bool tail_exit = pair && pair->tail->conditional && offset + 1 == x.hooks.length;
+            if (frame.SynchronousFaultData.TrapNo != 3 || !(full || head_exit || tail_exit))
                 throw std::runtime_error("fex_unexpected_exit");
-            taken = b.terminal && offset == x.hooks.length;
+            taken = pair ? pair->taken != head_exit : b.terminal && full;
             if (chain) {
                 runs = taken ? 8 : offset / b.emitted;
                 x.chained += runs - 1;
@@ -760,22 +825,35 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             x.jumps += jump;
             x.native += b.count * runs - jump;
             ++x.calls;
-            auto& entered = chain ? b.loop_entered : b.entered;
+            auto& entered = pair ? pair->entered : chain ? b.loop_entered : b.entered;
             if (entered) ++x.hits;
             else {
                 entered = true;
                 x.cold_ns += ns;
             }
-            if (b.precompiled) x.precompiled_insns += b.count * runs - jump;
+            if (!pair && b.precompiled) x.precompiled_insns += b.count * runs - jump;
+            if (pair && head_exit) ++x.side_exits;
+            if (pair && !head_exit) {
+                const auto& tail = *pair->tail;
+                commit(b.regs);
+                commit(tail.regs);
+                have_flags |= tail.regs.flags;
+                const unsigned tail_jump = tail.terminal && !tail.conditional;
+                x.jumps += tail_jump;
+                x.native += tail.count - tail_jump;
+                r.remaining -= b.count + tail.count;
+                r.pc = pair->pc + tail.size;
+                if (tail.terminal && full) r.pc += tail.displacement;
+                x.branches += 1 + bool(tail.terminal);
+                x.block_exits += 2;
+                ++slot->visits;
+                ++x.fused;
+                ++x.chained;
+                slot = nullptr;
+                continue;
+            }
         }
-        if (b.regs.flags) {
-            dirty.flags = true;
-            dirty.logical = b.regs.logical;
-        }
-        live.read |= b.regs.write;
-        live.vread |= b.regs.vwrite;
-        dirty.write |= b.regs.write;
-        dirty.vwrite |= b.regs.vwrite;
+        commit(b.regs);
         r.remaining -= b.count * runs;
         r.pc += b.size;
         if (b.ret) r.pc = return_pc;
@@ -786,10 +864,12 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         auto*& edge = slot->edges[taken];
         if (!edge || !edge->known || edge->pc != r.pc) {
             auto* next = &x.lookup(r.pc);
+            if (next != slot && slot->visits == 8) x.link(*slot, *next, taken);
             if (next != slot || next->block == block) edge = next;
             slot = next;
         } else {
             ++x.links;
+            if (slot->visits == 8) x.link(*slot, *edge, taken);
             slot = edge;
         }
     }

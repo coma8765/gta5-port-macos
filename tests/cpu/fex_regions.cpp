@@ -133,9 +133,42 @@ void stack_and_services(Pair& p) {
     }
 }
 
+void linked_branches(Pair& p) {
+    constexpr auto entry = code + 640;
+    constexpr uint8_t program[]{
+        0x48,0x39,0xf7,       // cmp rdi,rsi
+        0x74,0x08,            // je service
+        0x48,0x29,0xd0,       // sub rax,rdx
+        0x75,0x03,            // jne service
+        0x48,0x01,0xd0,       // add rax,rdx
+        0xcc,
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, program);
+    const Registers hot{.rip = entry, .rax = 8, .rdi = 1, .rdx = 2};
+    for (int i = 0; i < 10; ++i) {
+        p.start(hot);
+        check(p.step(10, Reason::service).state.rax == 6, "linked fall-through");
+    }
+    p.start({.rip = entry, .rax = 8, .rdx = 2});
+    check(p.step(10, Reason::service).state.rax == 8, "linked head side exit");
+    p.start({.rip = entry, .rax = 2, .rdi = 1, .rdx = 2});
+    check(p.step(10, Reason::service).state.rax == 2, "linked tail side exit");
+    p.start(hot);
+    p.step(3, Reason::budget);
+    p.step(2, Reason::service);
+    p.start(hot);
+    p.step(10, Reason::stopped, entry + 8);
+    p.step(2, Reason::service);
+    for (auto* e : {p.control.get(), p.trial.get()})
+        e->write(entry + 6, std::array<uint8_t, 1>{0x01}); // sub -> add
+    p.start(hot);
+    check(p.step(10, Reason::service).state.rax == 10, "stale native successor");
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
+    linked_branches(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {
         for (auto* e : {p.control.get(), p.trial.get()})
