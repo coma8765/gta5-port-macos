@@ -1,4 +1,6 @@
 #include "scoped_entry.hpp"
+#include "runtime/session.hpp"
+#include "services/init_env.hpp"
 
 #include <iostream>
 
@@ -136,6 +138,15 @@ struct Application {
         call(28, 0x1310);
         call(40, 0x1310);
         call(45, 0x1200);
+        // Each PLT entry jumps through its own relocated slot. Neither the
+        // service PC nor the deferred stop address is embedded in guest text.
+        auto plt = [&](int pc, int slot) {
+            elf.bytes[pc] = 0xff;
+            elf.bytes[pc + 1] = 0x25;
+            elf.put(pc + 2, int32_t(slot - pc - 6));
+        };
+        plt(0x1300, data + 16);
+        plt(0x1310, data + 32);
 
         auto& image = plan.modules.emplace_back();
         image.name = "generated";
@@ -157,14 +168,14 @@ struct Application {
             b.offset = data + b.symbol_index * 8;
             b.target = bias + b.offset;
             b.addend = addend;
-            b.type = pc ? 1 : 7;
+            b.type = !pc || nid == "bzQExy189ZI" ? 7 : 1;
             b.required = {"libc.prx", 0x209, "257/1", kind, b.symbol};
             b.deferred = !pc;
             if (pc) b.selected = Provider{b.required, ProviderSource::runtime, pc};
             b.decision = pc ? BindingDecision::bound : BindingDecision::deferred;
             b.value = pc + addend;
             m.symbols.push_back({b.symbol, 0, 0, 0, uint8_t(kind == SymbolKind::function ? 0x12 : 0x11), 0});
-            m.relocations.push_back({b.offset, addend, b.type, b.symbol_index, !pc});
+            m.relocations.push_back({b.offset, addend, b.type, b.symbol_index, b.type == 7});
         };
         const auto vt = std::ranges::find(objects.exports(), "byV+FWlAnB4", &NativeExport::nid);
         bind(vt->nid, vt->address, SymbolKind::data, 16);
@@ -256,6 +267,37 @@ int main() try {
     for (auto pc : {read(bias + data + 32), app.plan.bindings.back().value})
         check(startup.targets.contains(pc) && read(pc, uint8_t{}) == 0xcc &&
               read(pc + 1, uint8_t{}) != 0xc3, "unsupported return enabled");
+
+    const auto& init = app.plan.bindings[1];
+    const auto& deferred = app.plan.bindings[3];
+    const auto lazy = read(deferred.target);
+    check(startup.targets.at(init.value) == &init && init.symbol.starts_with("bzQExy189ZI#") &&
+          startup.targets.at(lazy) == &deferred && deferred.deferred, "wrong PLT identities");
+    const std::array<runtime::Trap, 2> allowed{{{init.value, init.value + 1}, {lazy, lazy + 1}}};
+    const auto thread = engine->create(r);
+    runtime::Session session(*engine, std::array{thread}, 8, 32,
+                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    const auto before = session.dispatch(allowed);
+    const auto& frame = before.exit.state;
+    check(before.thread == thread && before.exit.reason == cpu::Reason::service &&
+          before.exit.trap_pc == init.value && frame.rip == init.value + 1 &&
+          frame.rsp == r.rsp - 48 && frame.fs == r.fs && frame.rdi == r.rdi && frame.rsi == r.rsi &&
+          services::init_env(mem, frame, init.target, r.rip + 25), "wrong init_env boundary");
+
+    // Simulate only the handler result. The engine must execute the actual
+    // RET, then the guest must forward the saved exit callback to the next PLT.
+    constexpr uint64_t result = 0x1234;
+    engine->set_rax(thread, result);
+    const auto resumed = session.dispatch({}, r.rip + 25);
+    check(resumed.thread == thread && resumed.exit.reason == cpu::Reason::stopped &&
+          resumed.exit.state.rip == r.rip + 25 && resumed.exit.state.rsp == frame.rsp + 8 &&
+          resumed.exit.state.rax == result && resumed.exit.state.fs == r.fs, "guest RET failed");
+    const auto stop = session.dispatch(allowed);
+    check(stop.thread == thread && stop.exit.reason == cpu::Reason::service &&
+          stop.exit.trap_pc == lazy && stop.exit.state.rip == lazy + 1 &&
+          stop.exit.state.rsp == frame.rsp && read(stop.exit.state.rsp) == r.rip + 33 &&
+          stop.exit.state.rax == result && stop.exit.state.rdi == r.rsi && stop.exit.state.fs == r.fs,
+          "wrong deferred import boundary");
 } catch (const std::runtime_error& e) {
     std::cerr << e.what() << '\n';
     return std::string_view(e.what()) == "unicorn_host_cache_unavailable" ? 77 : 1;
