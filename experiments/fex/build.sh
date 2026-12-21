@@ -51,7 +51,8 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     fi
     if [[ ${PS5_FEX_BUILD_FAST_TLB:-0} == 1 ]]; then patches+=("$here/fasttlb.patch"); fi
     if [[ ${PS5_FEX_BUILD_POLL_SHARE:-0} == 1 ]]; then patches+=("$here/poll-share.patch"); fi
-    if [[ ${PS5_FEX_BUILD_BLOCK_BUDGET:-0} == 1 || ${PS5_FEX_BUILD_REGION_POLL:-0} == 1 ]]; then
+    if [[ ${PS5_FEX_BUILD_BLOCK_BUDGET:-0} == 1 || ${PS5_FEX_BUILD_REGION_POLL:-0} == 1 ||
+          ${PS5_FEX_BUILD_VALIDATED_RANGE:-0} == 1 ]]; then
         patches+=("$here/sevenlayout.patch")
     fi
     if [[ ${PS5_FEX_BUILD_BLOCK_BUDGET:-0} == 1 ]]; then patches+=("$here/blockbudget.patch"); fi
@@ -59,6 +60,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
         patches+=("$here/blockbudget-short.patch")
     fi
     if [[ ${PS5_FEX_BUILD_REGION_POLL:-0} == 1 ]]; then patches+=("$here/regionpoll.patch"); fi
+    if [[ ${PS5_FEX_BUILD_VALIDATED_RANGE:-0} == 1 ]]; then patches+=("$here/validatedrange.patch"); fi
     for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then
         # Only patch a clean pinned checkout. In particular, reject stale

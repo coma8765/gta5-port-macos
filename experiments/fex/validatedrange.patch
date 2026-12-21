@@ -1,0 +1,133 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -103,2 +103,3 @@ struct CheckedRun {
+   bool ValidatedRange{};
++#define FEXCORE_CHECKED_VALIDATED_RANGE_V1 1
+   uint64_t ValidatedRangeSites{};
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index de58cbc..5a92f8c 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -118,7 +118,18 @@ DEF_OP(CheckedTLB) {
+     ARMEmitter::ForwardLabel Probe;
+-    sub(X, TMP1, Addr, Op->Adjacent);
+-    and_(X, TMP1, TMP1, 4095);
+-    add(X, TMP1, TMP1, Op->Adjacent + Op->Width - 1);
+-    tbnz_OrRestart(TMP1, 12, &Probe);
+-    add(X, GetReg(Node), GetReg(Op->TableOrValue), Op->Adjacent);
++    if (Op->Adjacent & 0x8000U) {
++      // Current is below the anchor. Their distance fits 12 bits and
++      // current width <= anchor width, so only a page change can fail.
++      // Use the guest offset even when the host mapping covers 16 KiB.
++      const unsigned Distance = Op->Adjacent & 4095;
++      and_(X, TMP1, Addr, 4095);
++      add(X, TMP1, TMP1, Distance);
++      tbnz_OrRestart(TMP1, 12, &Probe);
++      sub(X, GetReg(Node), GetReg(Op->TableOrValue), Distance);
++    } else {
++      sub(X, TMP1, Addr, Op->Adjacent);
++      and_(X, TMP1, TMP1, 4095);
++      add(X, TMP1, TMP1, Op->Adjacent + Op->Width - 1);
++      tbnz_OrRestart(TMP1, 12, &Probe);
++      add(X, GetReg(Node), GetReg(Op->TableOrValue), Op->Adjacent);
++    }
+     b_OrRestart(&Done);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 2a6b3ba..96fd027 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -196,3 +196,5 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   // Interior polls either leave execution or continue on the dominated edge.
+-  if (BlockEntry) CheckedRanges[0] = CheckedRanges[1] = {};
++  if (BlockEntry) {
++    for (auto& Range : CheckedRanges) Range = {};
++  }
+   constexpr auto Word = OpSize::i64Bit;
+@@ -2353,2 +2355,23 @@ void OpDispatchBuilder::CheckedStackOp(OpcodeArgs) {
+   };
++  // Only the explicit stack adjustment preserves old proofs: old RSP + D
++  // is new RSP + (D - adjustment). POP RSP and every other write still
++  // go through the ordinary invalidation, including partial destinations.
++  auto AdjustStack = [&](Ref Value, int Adjustment) {
++    const auto* Run = CTX->SyscallHandler->GetCheckedRun();
++    if (!Run->ValidatedRange || !Run->RangeReuse) {
++      StoreGPRRegister(X86State::REG_RSP, Value);
++      return;
++    }
++    RAMRange Saved[RangeSlots];
++    for (unsigned I = 0; I < RangeSlots; ++I) Saved[I] = CheckedRanges[I];
++    StoreGPRRegister(X86State::REG_RSP, Value);
++    for (unsigned I = 0; I < RangeSlots; ++I) {
++      auto& Range = Saved[I];
++      if (Range.Width && Range.Base == X86State::REG_RSP && Range.Index == X86State::REG_INVALID) {
++        Range.Offset -= Adjustment;
++        Range.Rebased = true;
++        CheckedRanges[I] = Range;
++      }
++    }
++  };
+   if (Push) {
+@@ -2367,3 +2390,3 @@ void OpDispatchBuilder::CheckedStackOp(OpcodeArgs) {
+     }
+-    StoreGPRRegister(X86State::REG_RSP, NewSP);
++    AdjustStack(NewSP, -8);
+     if (Call) {
+@@ -2387,3 +2410,3 @@ void OpDispatchBuilder::CheckedStackOp(OpcodeArgs) {
+     const auto Reg = Op->Dest.Data.GPR.GPR;
+-    if (Reg != X86State::REG_RSP) StoreGPRRegister(X86State::REG_RSP, Add(Word, SP, 8));
++    if (Reg != X86State::REG_RSP) AdjustStack(Add(Word, SP, 8), 8);
+     StoreGPRRegister(Reg, Value);
+@@ -6867,3 +6890,5 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+       Current.Unaligned = Unaligned;
+-      for (const auto& Prior : CheckedRanges) {
++      const unsigned Count = Run->ValidatedRange ? RangeSlots : 2;
++      for (unsigned I = 0; I < Count; ++I) {
++        const auto& Prior = CheckedRanges[I];
+         if (Prior.Width < Width || Prior.Base != Current.Base || Prior.Index != Current.Index ||
+@@ -6873,4 +6898,5 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+
+-        // Only full guards populate the two slots. Slot zero corresponds to
++        // Only full guards populate these slots. Slot zero corresponds to
+         // Last when still in its hit block. Never cache guest data itself.
++        if (I >= 2 || Prior.Rebased) ++Run->ValidatedRangeSites;
+         ++Run->RangeElisions;
+@@ -6935,2 +6961,8 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+         Adjacent = static_cast<uint16_t>(Delta);
++      } else if (Run->ValidatedRange && Delta && -Delta <= 4095 && Width && Width <= Last.Width &&
++                 (Unaligned || Width == 1 || (!Last.Unaligned && (-Delta % Width) == 0))) {
++        // Bit 15 distinguishes descending displacements. All other users
++        // of Adjacent only need to know whether it consumes the host input.
++        Adjacent = static_cast<uint16_t>(0x8000U | -Delta);
++        ++Run->ValidatedRangeSites;
+       }
+@@ -6950,4 +6982,3 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+     if (Run->RangeReuse) {
+-      CheckedRanges[1] = CheckedRanges[0];
+-      CheckedRanges[0] = Current;
++      RememberRange(Current, Run->ValidatedRange);
+     }
+@@ -7013,4 +7044,3 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+   if (Run->RangeReuse) {
+-    CheckedRanges[1] = CheckedRanges[0];
+-    CheckedRanges[0] = Current;
++    RememberRange(Current, Run->ValidatedRange);
+   }
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index cb8044b..bde1f58 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -425,5 +425,12 @@ public:
+     uint8_t Base {X86State::REG_INVALID}, Index {X86State::REG_INVALID}, Scale {1};
+-    bool Write {}, Unaligned {};
++    bool Write {}, Unaligned {}, Rebased {};
+   };
+-  RAMRange CheckedRanges[2] {};
++  static constexpr unsigned RangeSlots = 6;
++  RAMRange CheckedRanges[RangeSlots] {};
++  void RememberRange(const RAMRange& Range, bool Extended) {
++    for (unsigned I = Extended ? RangeSlots - 1 : 1; I; --I) {
++      CheckedRanges[I] = CheckedRanges[I - 1];
++    }
++    CheckedRanges[0] = Range;
++  }
+   // Guest-block facts, never IR references or copies of guest values.

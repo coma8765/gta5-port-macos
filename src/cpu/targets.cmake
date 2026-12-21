@@ -330,6 +330,11 @@ if(PS5_FEXCORE)
                         "${PROJECT_SOURCE_DIR}/tests/cpu/fex_cutmask.py" "$<TARGET_FILE:fex_cutmask_test>" --region-poll)
                     set_tests_properties(cpu.region_poll PROPERTIES TIMEOUT 60 ENVIRONMENT "PS5_FEX_ADMIT=0")
                 endif()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_validatedrange
+                    REGEX "^#define FEXCORE_CHECKED_VALIDATED_RANGE_V1 ")
+                if(fex_validatedrange)
+                    ps5_continuous_case(fex_validatedrange)
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
                     REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
                 if(poll_share)

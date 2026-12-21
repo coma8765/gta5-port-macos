@@ -883,3 +883,6 @@ Each switch has its own checked-plan key bit.
 * `REGION_POLL` (42) combines the cancellation byte and eligible CUTMASK
   suffix bits into one branch for suffixes 1 through 31. It retains every
   acquire and keeps the exact test for suffix 32.
+* `VALIDATED_RANGE` (43) extends short-lived memory proofs to deeper
+  reuse and descending fields. Crossings of a 4 KiB guest page return to
+  the normal probe. DIRECT_PAGE can be controlled independently.
