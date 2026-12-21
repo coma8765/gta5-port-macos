@@ -1,0 +1,517 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 69bebfe..50704e4 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -950,2 +950,4 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   const auto PrevNumAllocations = Relocations.size();
++  const auto PrevOpcodes = DebugData->GuestOpcodes.size();
++  const auto PrevSubblocks = DebugData->Subblocks.size();
+
+@@ -976,2 +978,6 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   PendingJumpThunks.clear();
++  DebugData->GuestOpcodes.resize(PrevOpcodes);
++  DebugData->Subblocks.resize(PrevSubblocks);
++  PendingRAMMisses.clear();
++  UnalignedAccesses.clear();
+   PendingGuards.clear();
+@@ -1144,2 +1150,4 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   ARMEmitter::ForwardLabel l_ExitLink;
++  EmitRAMMisses(Entry);
++  EmitUnalignedPaths();
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 906a434..149de9a 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -141,2 +141,20 @@ private:
+   fextl::vector<PendingGuard> PendingGuards;
++  struct PendingRAMMiss {
++    const IR::IROp_CheckedTLB* Op;
++    ARMEmitter::ForwardLabel Label;
++  };
++  fextl::vector<PendingRAMMiss> PendingRAMMisses;
++  void EmitCheckedSnapshot(const IR::IROp_Header& Header, unsigned First, uint64_t Snapshot, bool FlipCarry);
++  void EmitRAMMisses(uint64_t Entry);
++  struct PendingUnaligned {
++    ARMEmitter::Register Addr, Data;
++    IR::OpSize Size;
++    uint64_t PCOffset;
++    bool Store;
++    ARMEmitter::ForwardLabel Slow;
++    ARMEmitter::BackwardLabel Resume;
++  };
++  fextl::vector<PendingUnaligned> UnalignedAccesses;
++  void EmitUnalignedAccess(const PendingUnaligned& Access);
++  void EmitUnalignedPaths();
+   void EmitGuardExits(uint64_t Entry);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 6302c6c..fcb7533 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -13,2 +13,3 @@ $end_info$
+ #include "Interface/Core/JIT/JITClass.h"
++#include "Interface/Core/JIT/DebugData.h"
+ #include "Interface/IR/RegisterAllocationData.h"
+@@ -768,5 +769,46 @@ static void TraceCheckedAccess(const char* Kind, IR::OpSize Size) {
+
+-// Keep both arms in one IR instruction. Test the final checked pointer,
+-// without modifying NZCV or assuming the guest offset implies alignment.
+-// Unaligned addresses retain the original LDR + DMB LD / DMB SY + STR.
++static bool ColdUnaligned() {
++  static const bool Enabled = [] {
++    const auto* Flag = std::getenv("PS5_FEX_COLD_UNALIGNED");
++    if (!Flag || Flag[0] != '1' || Flag[1]) return false;
++    std::fprintf(stderr, "FEX_COLD_UNALIGNED 1\n");
++    return true;
++  }();
++  return Enabled;
++}
++
++// Both paths use the same allocated registers at the same IR position.
++// The side path may not clobber flags, scratch registers or other live
++// values. In particular, a load destination can alias its own address.
++void Arm64JITCore::EmitUnalignedAccess(const PendingUnaligned& Access) {
++  const auto Addr = Access.Addr;
++  const auto Data = Access.Data;
++  if (Access.Store) {
++    dmb(ARMEmitter::BarrierScope::SY);
++    switch (Access.Size) {
++    case IR::OpSize::i16Bit: strh(Data, Addr, 0); break;
++    case IR::OpSize::i32Bit: str(Data.W(), Addr, 0); break;
++    case IR::OpSize::i64Bit: str(Data.X(), Addr, 0); break;
++    default: FEX_UNREACHABLE;
++    }
++  } else {
++    switch (Access.Size) {
++    case IR::OpSize::i16Bit: ldrh(Data, Addr, 0); break;
++    case IR::OpSize::i32Bit: ldr(Data.W(), Addr, 0); break;
++    case IR::OpSize::i64Bit: ldr(Data.X(), Addr, 0); break;
++    default: FEX_UNREACHABLE;
++    }
++    dmb(ARMEmitter::BarrierScope::LD);
++  }
++}
++
++void Arm64JITCore::EmitUnalignedPaths() {
++  for (auto& Access : UnalignedAccesses) {
++    BindOrRestart(&Access.Slow);
++    DebugData->GuestOpcodes.push_back({Access.PCOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    EmitUnalignedAccess(Access);
++    b_OrRestart(&Access.Resume);
++  }
++}
++
+ DEF_OP(CheckedAcquire) {
+@@ -776,5 +818,13 @@ DEF_OP(CheckedAcquire) {
+   TraceCheckedAccess("load", Size);
+-  ARMEmitter::ForwardLabel Slow {}, Done {};
+-  and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Slow);
++  const auto PC = IROp->C<IR::IROp_CheckedAcquire>()->PCOffset;
++  PendingUnaligned Local {Addr, Dst, Size, PC, false, {}, {}};
++  const bool Cold = ColdUnaligned();
++  if (Cold) DebugData->GuestOpcodes.push_back({PC, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++  auto& Access = Cold ? UnalignedAccesses.emplace_back(std::move(Local)) : Local;
++  if (Cold && Size == IR::OpSize::i16Bit) {
++    tbnz_OrRestart(Addr, 0, &Access.Slow);
++  } else {
++    and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
++    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Access.Slow);
++  }
+   switch (Size) {
+@@ -785,11 +835,10 @@ DEF_OP(CheckedAcquire) {
+   }
+-  (void)b(&Done);
+-  (void)Bind(&Slow);
+-  switch (Size) {
+-  case IR::OpSize::i16Bit: ldrh(Dst, Addr, 0); break;
+-  case IR::OpSize::i32Bit: ldr(Dst.W(), Addr, 0); break;
+-  case IR::OpSize::i64Bit: ldr(Dst.X(), Addr, 0); break;
+-  default: FEX_UNREACHABLE;
++  if (Cold) {
++    (void)Bind(&Access.Resume);
++    return;
+   }
+-  dmb(ARMEmitter::BarrierScope::LD);
++  ARMEmitter::ForwardLabel Done {};
++  (void)b(&Done);
++  (void)Bind(&Access.Slow);
++  EmitUnalignedAccess(Access);
+   (void)Bind(&Done);
+@@ -803,5 +852,13 @@ DEF_OP(CheckedRelease) {
+   TraceCheckedAccess("store", Size);
+-  ARMEmitter::ForwardLabel Slow {}, Done {};
+-  and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Slow);
++  const auto PC = IROp->C<IR::IROp_CheckedRelease>()->PCOffset;
++  PendingUnaligned Local {Addr, Src, Size, PC, true, {}, {}};
++  const bool Cold = ColdUnaligned();
++  if (Cold) DebugData->GuestOpcodes.push_back({PC, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++  auto& Access = Cold ? UnalignedAccesses.emplace_back(std::move(Local)) : Local;
++  if (Cold && Size == IR::OpSize::i16Bit) {
++    tbnz_OrRestart(Addr, 0, &Access.Slow);
++  } else {
++    and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
++    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Access.Slow);
++  }
+   switch (Size) {
+@@ -812,11 +869,10 @@ DEF_OP(CheckedRelease) {
+   }
+-  (void)b(&Done);
+-  (void)Bind(&Slow);
+-  dmb(ARMEmitter::BarrierScope::SY);
+-  switch (Size) {
+-  case IR::OpSize::i16Bit: strh(Src, Addr, 0); break;
+-  case IR::OpSize::i32Bit: str(Src.W(), Addr, 0); break;
+-  case IR::OpSize::i64Bit: str(Src.X(), Addr, 0); break;
+-  default: FEX_UNREACHABLE;
++  if (Cold) {
++    (void)Bind(&Access.Resume);
++    return;
+   }
++  ARMEmitter::ForwardLabel Done {};
++  (void)b(&Done);
++  (void)Bind(&Access.Slow);
++  EmitUnalignedAccess(Access);
+   (void)Bind(&Done);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index f0ea2f5..ee3861d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -18,2 +18,3 @@ $end_info$
+ #include <bit>
++#include <cstdio>
+ #include <FEXCore/Debug/InternalThreadState.h>
+@@ -60,2 +61,163 @@ DEF_OP(Fence) {
+
++void Arm64JITCore::EmitCheckedSnapshot(const IR::IROp_Header& Header, unsigned First, uint64_t Snapshot, bool FlipCarry) {
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  constexpr auto SP = ARMEmitter::Reg::rsp;
++  // Register allocation can create cycles and repeated sources. Save all
++  // inputs before overwriting any fixed register. This stack space is
++  // separate from both the guest stack and the current RA spill slots.
++  const auto Bytes = 16 * std::popcount(Snapshot);
++  if (Bytes) sub(X, SP, SP, Bytes);
++  unsigned I = 0;
++  for (auto Bits = Snapshot; Bits; Bits &= Bits - 1, ++I) {
++    auto Src = Header.Args[First + I];
++    if (std::countr_zero(Bits) < 32) str(GetReg(Src).X(), SP, I * 16);
++    else str(GetVReg(Src).Q(), SP, I * 16);
++  }
++  I = 0;
++  for (auto Bits = Snapshot; Bits; Bits &= Bits - 1, ++I) {
++    const auto Slot = std::countr_zero(Bits);
++    if (Slot < 18) {
++      // 16 GPRs followed by raw PF and AF, matching x64::SRA.
++      ldr(StaticRegisters[Slot].X(), SP, I * 16);
++    } else if (Slot == 18) {
++      ldr(TMP1, SP, I * 16);
++      msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++    } else if (Slot < 48) {
++      ldr(StaticFPRegisters[Slot - 32].Q(), SP, I * 16);
++    } else {
++      ldr(VTMP1.Q(), SP, I * 16);
++      str(VTMP1.Q(), STATE, offsetof(Core::CpuStateFrame, State.avx_high) + (Slot - 48) * 16);
++    }
++  }
++  if (Bytes) add(X, SP, SP, Bytes);
++  if (FlipCarry) {
++    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++    eor(X, TMP1, TMP1, 1ULL << 29);
++    msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++  }
++}
++
++DEF_OP(CheckedTLB) {
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  const auto* Op = IROp->C<IR::IROp_CheckedTLB>();
++  const auto Addr = GetReg(Op->Addr);
++  PendingRAMMisses.push_back({Op, {}});
++  auto* Miss = &PendingRAMMisses.back().Label;
++
++  ARMEmitter::ForwardLabel Done;
++  if (Op->Adjacent) {
++    static const bool Reported = [] {
++      std::fprintf(stderr, "FEX_ADJACENT 1\n");
++      return true;
++    }();
++    (void)Reported;
++    // Recover the anchor's GUEST offset. Its offset plus the requested
++    // last byte is at most 8190, so bit 12 detects every page crossing.
++    // On crossing use the full local probe, including the original miss
++    // snapshot. A valid neighboring page need not exit to the dispatcher.
++    ARMEmitter::ForwardLabel Probe;
++    sub(X, TMP1, Addr, Op->Adjacent);
++    and_(X, TMP1, TMP1, 4095);
++    add(X, TMP1, TMP1, Op->Adjacent + Op->Width - 1);
++    tbnz_OrRestart(TMP1, 12, &Probe);
++    add(X, GetReg(Node), GetReg(Op->TableOrValue), Op->Adjacent);
++    b_OrRestart(&Done);
++    BindOrRestart(&Probe);
++  }
++
++  auto Bounds = [&] {
++    and_(X, TMP4, Addr, 4095);
++    if (Op->Width > 1) {
++      if (Op->Access & 8) {
++        add(X, TMP1, TMP4, Op->Width - 1);
++        tbnz_OrRestart(TMP1, 12, Miss);
++      } else {
++        and_(X, TMP1, TMP4, Op->Width - 1);
++        cbnz_OrRestart(X, TMP1, Miss);
++      }
++    }
++  };
++  auto CheckTag = [&](ARMEmitter::ForwardLabel* Reject) {
++    // Compare every page bit and all permission bits except W on reads.
++    // Preserve NZCV and the input address until every miss branch has passed.
++    and_(X, TMP1, Addr, ~4095ULL);
++    if (!(Op->Access & 2)) and_(X, TMP2, TMP2, ~2ULL);
++    eor(X, TMP1, TMP1, TMP2);
++    eor(X, TMP1, TMP1, Op->Access & 7);
++    cbnz_OrRestart(X, TMP1, Reject);
++  };
++  if (Op->Mirror) {
++    // Same per-dispatch {raw tag, bias} pair as the generic IR path.
++    static_assert(offsetof(HLE::CheckedRun::PageMirror, Bias) == 8);
++    ARMEmitter::ForwardLabel Probe;
++    Bounds();
++    LoadConstant(X, TMP1, Op->Mirror);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
++    CheckTag(&Probe);
++    add(X, GetReg(Node), TMP3, Addr);
++    b_OrRestart(&Done);
++    BindOrRestart(&Probe);
++  }
++
++  // One direct-mapped slot, one paired load. The table belongs to the
++  // executing thread and cannot be refilled while this code runs.
++  ubfx(X, TMP1, Addr, 12, 8);
++  // Under pressure rematerialize the immutable table in reserved scratch.
++  // TMP2 is free until LDP. Addr and every snapshot input are RA sources
++  // until the last branch, so the destination can alias any killed input.
++  const bool MaterializeTable = Op->ScratchTable || Op->Adjacent;
++  if (MaterializeTable) LoadConstant(X, TMP2, CTX->SyscallHandler->CheckedMemoryTable());
++  const auto Table = MaterializeTable ? TMP2.R() : GetReg(Op->TableOrValue);
++  add(X, TMP1, Table, TMP1, ARMEmitter::ShiftType::LSL, 4);
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
++  if (Op->Mirror) {
++    // Preserve all permissions. On a collision mirror the real slot, never
++    // the requested guest page. No callback can change the TLB until exit.
++    and_(X, TMP4, TMP2, ~4095ULL);
++    sub(X, TMP4, TMP3, TMP4);
++    LoadConstant(X, TMP1, Op->Mirror);
++    stp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, 0);
++    and_(X, TMP4, Addr, 4095);
++  } else {
++    Bounds();
++  }
++  CheckTag(Miss);
++  add(X, GetReg(Node), TMP3, TMP4);
++  if (Op->Adjacent || Op->Mirror) BindOrRestart(&Done);
++}
++
++void Arm64JITCore::EmitRAMMisses(uint64_t EntryRIP) {
++  if (PendingRAMMisses.empty()) return;
++  using RunState = HLE::CheckedRun;
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  ARMEmitter::ForwardLabel Trap;
++  for (auto& Pending : PendingRAMMisses) {
++    BindOrRestart(&Pending.Label);
++    const auto* Op = Pending.Op;
++    LoadConstant(X, TMP2, reinterpret_cast<uintptr_t>(Run));
++    str(GetReg(Op->Addr).X(), TMP2, offsetof(RunState, FaultAddress));
++    LoadConstant(X, TMP1, Op->Width);
++    str(TMP1, TMP2, offsetof(RunState, FaultWidth));
++    LoadConstant(X, TMP1, Op->Access);
++    str(TMP1, TMP2, offsetof(RunState, FaultPermission));
++    if (Run->BudgetRegister) {
++      add(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Op->Suffix);
++    } else {
++      ldr(TMP1, TMP2, offsetof(RunState, Remaining));
++      add(X, TMP1, TMP1, Op->Suffix);
++      str(TMP1, TMP2, offsetof(RunState, Remaining));
++    }
++    LoadConstant(X, TMP1, EntryRIP + Op->PCOffset);
++    str(TMP1, STATE, offsetof(Core::CpuStateFrame, State.rip));
++    // Capture the fault address above before restoring a possibly aliased GPR.
++    EmitCheckedSnapshot(Op->Header, Op->ScratchTable ? 1 : 2, Op->Snapshot, Op->FlipCarry);
++    b_OrRestart(&Trap);
++  }
++  BindOrRestart(&Trap);
++  IR::IROp_Break Exit{};
++  Exit.Reason = {.ErrorRegister = 0, .Signal = Core::FAULT_SIGSEGV, .TrapNumber = X86State::X86_TRAPNO_PF, .si_code = 0};
++  Op_Break(&Exit.Header, nullptr);
++}
++
+ DEF_OP(CheckedGuard) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 5946979..bd15209 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -298,3 +298,2 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Suffix) {
+-  LastCheckedRAM = {};
+   constexpr auto Word = OpSize::i64Bit;
+@@ -332,4 +331,7 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+                   Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI, SharedAF);
++    // Only the fast guard's fallthrough dominates the next SSA use.
++    if (!Run->RAMInline || LastCheckedRAM.Block != GetCurrentBlock()) LastCheckedRAM = {};
+     return;
+   }
++  LastCheckedRAM = {};
+   auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+@@ -372,2 +374,3 @@ void OpDispatchBuilder::CheckedRefund(uint64_t Count) {
+ OpDispatchBuilder::CheckedMode OpDispatchBuilder::CheckedFrontendOp(OpcodeArgs, uint64_t Suffix) {
++  CheckedAccessOffset = Op->PC - Entry;
+   auto Stop = [&]() {
+@@ -6583,3 +6586,3 @@ Ref OpDispatchBuilder::CheckedOrderedLoad(IR::OpSize Size, Ref Host) {
+   static const bool Split = CheckedAlignmentEnabled("PS5_FEX_ALIGN_LOADS");
+-  if (Split && Size != OpSize::i8Bit) return _CheckedAcquire(Size, Host);
++  if (Split && Size != OpSize::i8Bit) return _CheckedAcquire(Size, Host, CheckedAccessOffset);
+   Ref Value = _LoadMemGPR(Size, Host, OpSize::i8Bit);
+@@ -6592,3 +6595,3 @@ void OpDispatchBuilder::CheckedOrderedStore(IR::OpSize Size, Ref Host, Ref Value
+   if (Split && Size != OpSize::i8Bit) {
+-    _CheckedRelease(Size, Value, Host);
++    _CheckedRelease(Size, Value, Host, CheckedAccessOffset);
+     return;
+@@ -6721,3 +6724,6 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+   };
+-  CalculateDeferredFlags();
++  const auto Refund = Run->PrecisePolls ? 1 : CheckedSuffix;
++  const bool Inline = Run->RAMInline && Is64BitMode && Refund <= 4095;
++  const bool Live = Inline && Run->RAMLive && GetGuestVectorLength() == OpSize::i128Bit;
++  if (!Live) CalculateDeferredFlags();
+   const auto Mode = Decode();
+@@ -6773,2 +6779,69 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+   Ref Addr = LoadEffectiveAddress(this, Mode, Word, false);
++  // Classification affects locality only. Always compare the full guest
++  // page and permissions, including after RSP writes or dependent loads.
++  const bool Stack = (Mem.IsGPRIndirect() && Mem.Data.GPRIndirect.GPR == X86State::REG_RSP) ||
++                     (Mem.IsGPRDirect() && Mem.Data.GPR.GPR == X86State::REG_RSP) ||
++                     (Mem.IsSIB() && Mem.Data.SIB.Base == X86State::REG_RSP);
++  auto& Page = Stack ? Run->StackPage : Run->DataPage;
++  if (Inline) {
++    // Same slot numbering as CheckedGuard. NZCV stays in the host flags
++    // unless a cached word supersedes it. The hot probe never writes NZCV.
++    constexpr uint64_t Supported = 0xffffffff0003ffffULL;
++    const auto Dirty = RegCache.Written;
++    uint64_t Snapshot = Dirty | (NZCVDirty && CachedNZCV ? 1ULL << 18 : 0);
++    const auto GPRs = std::popcount(Snapshot & 0x7ffffULL);
++    // Five SSA inputs including Addr. Leave a dynamic GPR for the result
++    // even when every source survives, and account for the pinned budget.
++    const int Limit = Run->BudgetRegister ? 3 : 4;
++    bool ScratchTable = false;
++    bool FlipCarry = false;
++    if (Live && !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) &&
++        std::popcount(Snapshot) <= 4 && GPRs <= Limit) {
++      ScratchTable = std::popcount(Snapshot) == 4 || GPRs == Limit;
++      FlipCarry = CFInverted != CFInvertedABI;
++      if (Snapshot || FlipCarry) ++Run->RAMLiveSites;
++    } else {
++      FlushRegisterCache();
++      Snapshot = 0;
++    }
++    Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid()};
++    unsigned N = 0;
++    // A previous successful probe in this IR block dominates the next
++    // field. Consume its host pointer as an SSA input instead of the table.
++    // The ordinary probe remains mandatory on a page change or when live
++    // state needs the table's input slot. Never chain from a derived pointer.
++    static const bool AdjacentEnabled = [] {
++      const char* Flag = std::getenv("PS5_FEX_ADJACENT");
++      return Flag && Flag[0] == '1' && !Flag[1];
++    }();
++    uint16_t Adjacent = 0;
++    if (AdjacentEnabled && !ScratchTable && Last.Block == GetCurrentBlock() &&
++        Mode.Base && Mode.Base == Last.Mode.Base && Mode.Index == Last.Mode.Index &&
++        Mode.IndexScale == Last.Mode.IndexScale && Mode.IndexType == Last.Mode.IndexType &&
++        Mode.AddrSize == Word && Last.Mode.AddrSize == Word && !Mode.Segment && !Last.Mode.Segment &&
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) && (!Write || Last.Write)) {
++      const uint64_t Delta = uint64_t(Mode.Offset) - uint64_t(Last.Mode.Offset);
++      if (Delta && Width && Width <= 4096 && Delta <= 4096 - Width &&
++          (Unaligned || Width == 1 || (!Last.Unaligned && Last.Width >= Width && Delta % Width == 0))) {
++        Adjacent = static_cast<uint16_t>(Delta);
++      }
++    }
++    if (!ScratchTable) Values[N++] = Adjacent ? Last.Host : Constant(Table);
++    for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
++      const auto Slot = std::countr_zero(Bits);
++      Values[N++] = Slot == 18 ? CachedNZCV : RegCache.Value[Slot];
++    }
++    const auto Mirror = Run->DirectPage ? reinterpret_cast<uint64_t>(&Page) : 0;
++    if (Mirror) ++(Stack ? Run->StackSites : Run->DataSites);
++    Ref Pointer = _CheckedTLB(Word, Addr, Values[0], Values[1], Values[2], Values[3], Op->PC - Entry,
++                              Refund, Width, Permission | (Unaligned ? 8 : 0), Snapshot, FlipCarry, ScratchTable, Adjacent, Mirror);
++    ++Run->RAMInlineSites;
++    if (Adjacent) return Pointer;
++    LastCheckedRAM = {GetCurrentBlock(), Decode(), Pointer, Width, Write, Unaligned};
++    if (Run->RangeReuse) {
++      CheckedRanges[1] = CheckedRanges[0];
++      CheckedRanges[0] = Current;
++    }
++    return Pointer;
++  }
+   auto Reject = [&](Ref Addr, Ref Tag) {
+@@ -6790,8 +6863,2 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+   auto Miss = CreateNewCodeBlockAfter(Hit);
+-  // Classification affects locality only. Always compare the full guest
+-  // page and permissions, including after RSP writes or dependent loads.
+-  const bool Stack = (Mem.IsGPRIndirect() && Mem.Data.GPRIndirect.GPR == X86State::REG_RSP) ||
+-                     (Mem.IsGPRDirect() && Mem.Data.GPR.GPR == X86State::REG_RSP) ||
+-                     (Mem.IsSIB() && Mem.Data.SIB.Base == X86State::REG_RSP);
+-  auto& Page = Stack ? Run->StackPage : Run->DataPage;
+   auto TagPtr = [&] { return Constant(reinterpret_cast<uint64_t>(&Page.Tag)); };
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index f502415..8ef3e04 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -129,2 +129,3 @@ public:
+   uint64_t CheckedSuffix {};
++  uint64_t CheckedAccessOffset {};
+   void CheckedRefund(uint64_t Count);
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index e168772..352829e 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -580,3 +580,8 @@
+
+-      "GPR = CheckedAcquire OpSize:#Size, GPR:$Addr": {
++      "GPR = CheckedTLB OpSize:#Size, GPR:$Addr, SSA:$TableOrValue, SSA:$V1, SSA:$V2, SSA:$V3, u64:$PCOffset, u32:$Suffix, u8:$Width, u8:$Access, u64:$Snapshot, i1:$FlipCarry, i1:$ScratchTable, u16:$Adjacent, u64:$Mirror": {
++        "Desc": ["Return the checked host address or exit with the faulting guest state."],
++        "DestSize": "Size",
++        "HasSideEffects": true
++      },
++      "GPR = CheckedAcquire OpSize:#Size, GPR:$Addr, u64:$PCOffset": {
+         "Desc": ["Ordered integer load from a checked host pointer of unknown alignment."],
+@@ -586,3 +591,3 @@
+       },
+-      "CheckedRelease OpSize:#Size, GPR:$Value, GPR:$Addr": {
++      "CheckedRelease OpSize:#Size, GPR:$Value, GPR:$Addr, u64:$PCOffset": {
+         "Desc": ["Ordered integer store to a checked host pointer of unknown alignment."],
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 3080975..2cc7217 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -302,3 +302,4 @@ constexpr FlagInfo ClassifyConst(IROps Op) {
+
+-  case OP_CHECKEDGUARD: return FlagInfo::Pack({.Read = FLAG_ALL});
++  case OP_CHECKEDGUARD:
++  case OP_CHECKEDTLB: return FlagInfo::Pack({.Read = FLAG_ALL});
+   case OP_LOADNZCV: return FlagInfo::Pack({.Read = FLAG_NZCV});
+diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+index 8386b00..1bd1c43 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -602,3 +602,3 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+         // DecodeSRANode returns nullptr for the guard, blocking hoisting.
+-        if (IROp->Op == OP_CHECKEDGUARD) {
++        if (IROp->Op == OP_CHECKEDGUARD || IROp->Op == OP_CHECKEDTLB) {
+           for (auto Kind : {RegClass::GPRFixed, RegClass::FPRFixed}) {
+@@ -609,3 +609,4 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+               // across this edge only. All other barriers still apply.
+-              if (Kind == RegClass::GPRFixed && (R == 16 || R == 17) && IROp->C<IROp_CheckedGuard>()->SharedAF) continue;
++              if (IROp->Op == OP_CHECKEDGUARD && Kind == RegClass::GPRFixed &&
++                  (R == 16 || R == 17) && IROp->C<IROp_CheckedGuard>()->SharedAF) continue;
+               Class.RegToSSA[R] = CodeNode;

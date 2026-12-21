@@ -304,8 +304,23 @@ if(PS5_FEXCORE)
             ps5_continuous_case(fex_guardcache)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" admission
                 REGEX "^#define FEXCORE_CHECKED_ADMISSION_V1 ")
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" restored
+                REGEX "^#define FEXCORE_CHECKED_RAM_INLINE_V1 ")
+            if(admission AND restored)
+                foreach(case IN ITEMS raminline ramlive adjacent guardlit entryfast fastcut regcut cutmask checkpage vecproof)
+                    ps5_continuous_case(fex_${case})
+                    set_property(TEST cpu.continuous_fex_${case} APPEND PROPERTY ENVIRONMENT PS5_FEX_ADMIT=0)
+                endforeach()
+                add_test(NAME cpu.continuous_fex_coldmem COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/fex_coldmem.py" "$<TARGET_FILE:fex_alignpath_test>")
+                add_test(NAME cpu.continuous_fex_divss COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/fex_fphelper.py" "$<TARGET_FILE:fex_fphelper_test>" --inline-divss)
+                set_tests_properties(cpu.continuous_fex_coldmem cpu.continuous_fex_divss PROPERTIES TIMEOUT 30)
+            endif()
             if(admission)
                 ps5_continuous_case(fex_admit)
+                set_property(TEST cpu.continuous_fex_admit APPEND PROPERTY ENVIRONMENT
+                    PS5_FEX_ENTRY_FAST=0 PS5_FEX_FASTCUT=0)
             endif()
             ps5_continuous_case(fex_jumpmem)
             ps5_continuous_case(fex_pendinggpu)

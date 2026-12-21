@@ -17,10 +17,11 @@ frames = {}
 cases = {}
 for line in result.stderr.splitlines():
     if line.startswith("FEX_FRAME "):
-        seq, charged, native, calls, _, fallback, *_ = map(int, line.split()[1:])
+        row = list(map(int, line.split()[1:]))
+        seq, charged, native, calls = row[:4]
         if seq in frames:
             raise RuntimeError(f"duplicate frame {seq}")
-        frames[seq] = charged, native, calls, fallback
+        frames[seq] = charged, native, calls, row[5], row[19]
     elif line.startswith("FPGUARD_CASE "):
         _, seq, op, source, kind = line.split()
         if int(seq) in cases:
@@ -45,17 +46,19 @@ for op in ("VADDSS", "VSUBSS", "VMULSS", "VDIVSS", "VFMADD213SS",
         if actual != expected:
             raise RuntimeError(f"incomplete {op} {source} coverage {actual}")
 
+inline_div = env.get("PS5_FEX_INLINE_DIVSS") == "1" and env.get("PS5_FEX_FP_HELPER") == "1"
 for seq, (op, source, kind) in cases.items():
-    charged, native, calls, fallback = (
+    charged, native, calls, fallback, resumes = (
         b - a for a, b in zip(frames[seq], frames[seq + 1])
     )
     # ADD must retire exactly once across vector and memory refills.
     # INT3 is unreachable on a failed read or rejected corrected division.
     fault = kind == "fault" or (op, source, kind) == ("VDIVSS", "reg", "nan")
-    if (calls < 1 or native != 1 + (kind == "native") or
+    direct = kind == "native" or (inline_div and (op, source) == ("VDIVSS", "mem") and not fault)
+    if (calls < 1 or native != 1 + direct or
             (not fault and charged != 3) or
-            (kind == "native" and fallback) or (kind == "fault" and fallback != 1)):
-        raise RuntimeError(f"{op} {source} {kind} {charged=} {native=} {calls=} {fallback=}")
+            (direct and (fallback or resumes)) or (kind == "fault" and (fallback, resumes) != (1, 1))):
+        raise RuntimeError(f"{op} {source} {kind} {charged=} {native=} {calls=} {fallback=} {resumes=}")
     print(f"{op} {source} {kind} frame {seq} {charged=} {native=} {fallback=}")
 
 # Attribute calls, instructions and elapsed nanoseconds exactly once.

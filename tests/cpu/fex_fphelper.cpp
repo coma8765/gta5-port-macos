@@ -91,7 +91,15 @@ int main() try {
             if (fault) {
                 if (result.reason != Reason::fault || result.state.rip != first + 4 ||
                     result.fault_address != end + 2) throw std::runtime_error("helper memory fault");
-                continue;
+                if (std::string_view(name) != "div_fault") continue;
+                // Retry only the faulting second divide. The committed numerator
+                // is now +inf. A fresh -1 divisor must produce -inf, including
+                // after a lazy vector import or deferred RAM miss snapshot.
+                for (auto* cpu : {ref.get(), trial.get()}) {
+                    cpu->map(end, 4096, 6);
+                    cpu->write(end + 2, std::array<uint8_t,4>{0,0,0x80,0xbf});
+                }
+                result = compare(64);
             }
             if (result.reason != Reason::service || result.trap_pc != trap || result.state.rax)
                 throw std::runtime_error("helper service");
@@ -142,6 +150,8 @@ int main() try {
         {0x7f800111,0xff800222,0xffc00222}, {0xffc00222,0x7fc00111,0xffc00222},
         {0xff801234,0x7f801234,0x7fc01234}, {0x7fc01234,0xffc01234,0x7fc01234},
         {0x7fc13579,neg,0x7fc13579}, {inf,0xffc02468,0xffc02468},
+        {huge,tiny,inf}, {tiny,tiny,one}, {neg|tiny,0x40000000,neg},
+        {0x00800000,0x40000000,0x00400000},
     };
     for (auto [num, den, result] : divisions) {
         const uint64_t dest = 0x1234567800000000ULL | num;
@@ -153,7 +163,7 @@ int main() try {
     // must never consume the previous zero divisor or charge another helper.
     const std::vector<uint8_t> div_pair{0xc5,0xf2,0x5e,0x06, 0xc5,0xfa,0x5e,0x46,8};
     probe("div_pair", div_pair, one,0,inf,2,false,false,indefinite);
-    probe("fault", div_pair, one,0,inf,1,false,true);
+    probe("div_fault", div_pair, one,0,inf,1,false,true,neg|inf);
     probe("mode", {0xc5,0xf2,0x5e,0x06}, one,0,one,0,true);
 } catch (const std::exception& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
