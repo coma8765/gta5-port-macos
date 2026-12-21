@@ -47,6 +47,10 @@ class ActivationTests(unittest.TestCase):
             with self.subTest(leaked=marker):
                 self.verify(off=BASE + marker + "\n")
 
+    def test_concatenated_launches(self):
+        self.verify(off=BASE + BASE)
+        self.verify(on=ON + ON)
+
     def test_invalid_values(self):
         for line in ("FEX_RAM_INLINE 0", "FEX_RAM_LIVE 0", "FEX_VECTOR_PROOFS 0 13",
                      "FEX_VECTOR_PROOFS 5 0", "FEX_VECTOR_PROOFS 5", "FEX_RAM_LIVE -1",

@@ -21,7 +21,9 @@ def check(path, enabled):
                 continue
             name, values = fields[0][4:], fields[1:]
             if name == "GUEST":
-                guest = bool(re.fullmatch(r"compiled=[1-9][0-9]* refills=[0-9]+", " ".join(values)))
+                if guest or not re.fullmatch(r"compiled=[1-9][0-9]* refills=[0-9]+", " ".join(values)):
+                    raise SystemExit(f"{path}:{number} duplicate or invalid FEX guest")
+                guest = True
                 continue
             if name in {"ADMIT", "TIMING"}:
                 raise SystemExit(f"{path}:{number} incompatible {line.strip()}")
