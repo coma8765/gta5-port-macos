@@ -83,8 +83,9 @@ SubmissionCapture fixture(bool tiled) {
     return c;
 }
 
+bool metal{};
 Resource run(const SubmissionCapture& c) {
-    return offline_upload(c, offline::isolated_dispatch(c, c.commands.words.size()-5));
+    return (metal ? offline_upload_metal : offline_upload)(c, offline::isolated_dispatch(c, c.commands.words.size()-5));
 }
 
 void inspect(const SubmissionCapture& c) {
@@ -119,7 +120,8 @@ void replace(SubmissionCapture& c, Word op, Word replacement) {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    metal = argc == 2 && std::string_view(argv[1]) == "--metal";
     for (bool tiled : {true, false}) {
         const auto c = fixture(tiled);
         inspect(c);
@@ -145,6 +147,7 @@ int main() try {
     reject("invalid_upload_grid", [](auto& c) { c.commands.words[c.commands.words.size()-2] = 8192; });
     return 0;
 } catch (const Error& e) {
+    if (std::string_view(e.reason) == "metal_unavailable") return 77;
     std::cerr << e.reason << " at " << e.offset << '\n';
     return 1;
 }

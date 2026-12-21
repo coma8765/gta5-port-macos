@@ -45,6 +45,8 @@ fragment float4 pixel_main(ModulationInput in [[stage_in]],
         case multiply: rhs = a + " * " + b; break;
         case maximum: rhs = "max(" + a + ", " + b + ")"; break;
         case mad: rhs = a + " * " + b + " + " + c; break;
+        case truncate: rhs = "trunc(" + a + ")"; break;
+        case round_even: rhs = "rint(" + a + ")"; break;
         case ceil: rhs = "ceil(" + a + ")"; break;
         case floor: rhs = "floor(" + a + ")"; break;
         case fraction: rhs = a + " - floor(" + a + ")"; break;

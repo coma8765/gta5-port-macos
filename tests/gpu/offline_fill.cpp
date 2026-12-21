@@ -29,7 +29,30 @@ void reject(bool image, std::string_view reason, auto change) {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--metal") {
+        for (bool image : {false, true}) {
+            auto c = fixture(image);
+            const auto cmd = dispatch(c);
+            for (uint8_t value : {0x00, 0xff, 0x37}) {
+                c.resources[2].bytes[0] = value;
+                if (!value) std::ranges::fill(c.resources[2].bytes, 0);
+                else if (!image) c.resources[2].bytes[2] = 0x8f;
+                const auto before = c;
+                if (offline_fill_metal(c, cmd) != offline_fill(before, cmd) || c != before)
+                    throw std::runtime_error("Metal scalar fill mismatch or changed capture");
+            }
+            // A warm pipeline must never bypass shader validation.
+            c.resources[1].bytes[4] ^= 4;
+            try {
+                (void)offline_fill_metal(c, cmd);
+                throw std::runtime_error("accepted malformed scalar load");
+            } catch (const Error& e) {
+                if (std::string_view(e.reason) != "invalid_scalar_fill_load") throw;
+            }
+        }
+        return 0;
+    }
     for (bool image : {false, true}) {
         const auto c = fixture(image);
         auto expected = c.resources[3];
@@ -61,5 +84,5 @@ int main() try {
     return 0;
 } catch (const Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';
-    return 1;
+    return std::string_view(e.reason) == "metal_unavailable" ? 77 : 1;
 }

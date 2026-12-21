@@ -225,9 +225,8 @@ inline ProceduralProgram procedural_detail::decode(std::span<const Word> code,
                 if (extension >> 8 != 0x1606) throw Error{"invalid_procedural_sdwa", pc-1};
                 value = node(ceil,node(negative,read(extension & 255)));
             } else {
-                if (src < 256 || (op != 0x20 && op != 0x22 && op != 0x24))
-                    throw Error{"unsupported_procedural_unary", at};
-                value = node(op == 0x20 ? fraction : op == 0x22 ? ceil : floor, read(src-256));
+                const auto unary = graph_detail::rounding_op(op,src,at,"unsupported_procedural_unary");
+                value = node(unary,read(src-256));
             }
         } else if (src == 249) {
             const Word extension = take();

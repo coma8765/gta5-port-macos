@@ -170,6 +170,9 @@ inline void inspect_fill(const SubmissionCapture& capture, const CommandEvent& c
     (void)offline_fill_detail::preflight(capture, cmd);
 }
 
+// Execute only a validated scalar fill. Return a private write after readback verification.
+Resource offline_fill_metal(const SubmissionCapture&, const CommandEvent&);
+
 // CPU reference for an isolated dispatch reduced from this capture. Return
 // the new allocation without publishing it or completing a guest queue.
 inline Resource offline_fill(const SubmissionCapture& capture, const CommandEvent& cmd) {

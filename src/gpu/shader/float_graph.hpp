@@ -11,7 +11,7 @@ namespace ps5::gpu {
 enum class FloatOp {
     u, v, width, height, phase, constant, reciprocal, negative, absolute,
     add, subtract, multiply, maximum, mad, ceil, floor, fraction, greater, select,
-    minimum, saturate, sampled_alpha, channel, fmac, less
+    minimum, saturate, sampled_alpha, channel, fmac, less, truncate, round_even
 };
 
 struct FloatNode {
@@ -21,6 +21,14 @@ struct FloatNode {
 };
 
 namespace graph_detail {
+// GFX10 VOP1 e32 VGPR forms. SDWA and reciprocal have profile-specific checks.
+inline FloatOp rounding_op(Word opcode, Word src, std::size_t at, const char* reason) {
+    using enum FloatOp;
+    constexpr FloatOp ops[]{fraction, truncate, ceil, round_even, floor};
+    if (src < 256 || opcode < 0x20 || opcode > 0x24) throw Error{reason, at};
+    return ops[opcode - 0x20];
+}
+
 // Inputs are prevalidated. Only a typed decoder builds the ordered graph.
 // Widen both paths of a select and reserve binary32 exponent headroom.
 inline void validate(std::span<const FloatNode> graph, std::array<float,3> parameters,
@@ -76,6 +84,9 @@ inline void validate(std::span<const FloatNode> graph, std::array<float,3> param
         }
         case maximum: r = {std::max(x.lo,y.lo), std::max(x.hi,y.hi)}; break;
         case select: r = {std::min(y.lo,z.lo), std::max(y.hi,z.hi)}; break;
+        case truncate: r = {std::trunc(x.lo),std::trunc(x.hi)}; break;
+        // Enclose either tie direction independently of host rounding mode.
+        case round_even: r = {std::floor(x.lo),std::ceil(x.hi)}; break;
         case ceil: r = {std::ceil(x.lo),std::ceil(x.hi)}; break;
         case floor: r = {std::floor(x.lo),std::floor(x.hi)}; break;
         case channel: r = exact(color[n.bits]); break;
