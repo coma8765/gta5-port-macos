@@ -159,33 +159,50 @@ Use --render for supported captured frames.
   RGBA8Unorm view, padded rows and normalized nearest clamp. Each texture
   is populated directly from the snapshot into shared storage. No staging
   blit is needed. The emitter accepts implicit derivatives in whole-quad
-  regions and explicit level zero. Unsupported sampling modes fail closed.
+  regions, explicit LOD, level zero and selected non-sequential addresses.
+  Supported ALU forms include scalar literals, whole-word SDWA selection,
+  min/max, reciprocal, log/exp, square roots, fused and separately rounded
+  multiply-adds. Generated finite-input checks do not establish exceptional
+  value, denormal or rounding equivalence across devices.
 
 ### Compatibility matrix
 
 The [AnyPS5 backend](../tools/anyps5/archive-spirv.md) uses a generated
 wave64 registration profile. Its [Metal check](../tools/anyps5/metal/compile-modules.md)
-compiles individual functions with SPIRV-Cross. The replay column counts
-separate direct translations exercised with generated draw inputs.
+compiles individual functions with SPIRV-Cross. The [draw bridge](../tools/anyps5/metal/execution.md)
+executes compatible pairs in gpu_replay. Both readback columns count
+records with exact pixel comparisons under generated inputs. The direct
+records are a subset of the AnyPS5 results.
 
-| Stage | SPIR-V validated | Metal functions | Replay stages with readback |
-| --- | ---: | ---: | ---: |
-| Primitive | 96 / 96 | 46 vertex + 50 vertex-to-buffer kernels | 11 / 96 |
-| Pixel | 836 / 836 | 836 fragment | 46 / 836 |
+| Stage | SPIR-V validated | Metal functions | Bridge plans | AnyPS5 readback | Direct readback |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Primitive | 96 | 46 vertex + 50 kernels | 19 | 15 | 11 |
+| Pixel | 836 | 836 fragment | 375 | 221 | 200 |
+| Total | 932 | 932 | 394 | 236 | 211 |
 
-The kernel path verifies pipeline creation only. It needs a verified wave
-and vertex-buffer contract before dispatch. The direct path first rejects
-42 primitive records at SBfeU32 and 25 at SNop. The most frequent pixel
-rejections are SMovB32 (170), VMadF32 (109), VMinF32 (73) and VRcpF32 (69).
-These counts include operand and dataflow restrictions. A first rejection
-does not inventory all later instructions.
+The archive contains 932 records, including two repeated pixel allocation
+hashes. A plan describes an interface. It still needs compatible stages,
+inputs and device support. Of the 538 rejected profiles, 460 require wave
+execution, 73 use physical addressing and five lack supported color outputs.
+These are first rejections. A module can have several blockers.
+The [wave probe](../tools/anyps5/metal/wave-probe.md) checks the host width.
+No original vertex kernel was dispatched.
 
-The 11 vertices were each paired with 13 constant or buffer-reading pixel
-programs. The other 33 pixel programs used generated input states including
-flat attributes, multiple textures and up to 19 samples. For an indirect
-three-texture case, the pixel stage reads a V# at table offset 32, loads
-two floats at byte offset 0x838 and uses sampler descriptors at offsets
-0 and 16. Two coordinate scales and three patterned textures produced
-128 matching texels. The tests establish those input cases only. The
-875 other records have no verified readback. The archive lacks original
-stage pairings, draw-time resource snapshots and reference pixels.
+The direct decoder first rejects 42 primitive records at SBfeU32 and 25 at
+SNop. The most frequent pixel rejections are SMovB32 (109), VCvtU32F32
+(91), VRndneF32 (74) and SBfmB32 (44). These include operand restrictions.
+
+For an indirect three-texture case the direct path reads a V# at table
+offset 32, two floats at byte offset 0x838 and sampler descriptors at
+offsets 0 and 16. The bridge uses the compiler runtime block and separately
+supplied Metal resources. Both paths matched 128 texels across two scales
+with patterned inputs and pixel XY enabled. Other fixtures used uniform
+textures and constant attributes, so they do not test arbitrary gradients.
+The bridge also verified independent values on up to eight render targets.
+
+Of 17 fixed-index MSAA cases, 12 matched their references, four needed
+unsupported 8x samples and one red result (2178452) differed from the
+idealized reference by one FP16 step. Two array slice comparisons were
+differential only. These incomplete cases are excluded from exact counts.
+696 records lack exact readback. The archive does not establish original
+pairings, draw-time resources or reference pixels for a gameplay frame.

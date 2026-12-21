@@ -62,7 +62,13 @@ caller must verify the bindings against the shader and its descriptor plan.
 Each buffer is a little-endian array of 32-bit words with the exact logical
 extent. Textures use tightly packed RGBA8Unorm. A 2D input is 8 by 8,
 an array has eight slices, and a volume has eight Z planes. Planes are
-stored in increasing order. The diagnostic uses normalized nearest clamp
+stored in increasing order. Multisample inputs use one full plane per
+sample, in index order. A per-sample Metal pass transfers the supplied
+values to a shared multisample texture. Two, four or eight planes must be
+supported by the device and cover every static sample index. Dynamic
+selectors require an independently verified exclusive sample bound in
+Bindings.verified_sample_limit and are rejected by the CLI.
+The diagnostic uses normalized nearest clamp
 and one mip. Other sampler states require explicit bindings in the API.
 
 The probe submits a single non-indexed triangle with IDs 0, 1, 2. Each

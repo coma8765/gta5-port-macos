@@ -1,5 +1,7 @@
 # Offline archive SPIR-V diagnostic
 
+For checked Metal execution and compiler sidecars, see the [draw bridge](metal/execution.md).
+
 The optional `archive_spirv` target compiles unrelocated AGC graphics
 allocations with AnyPS5 revision `7251c7a862859da6026950850db2287ae027ba14`.
 Use a trusted local checkout, a matching private compiler build containing
