@@ -1,5 +1,6 @@
 #include "scoped_live.hpp"
-#include "scoped_submit.hpp"
+#include "scoped_release.hpp"
+#include "scoped_packets.hpp"
 #include "scoped_video.hpp"
 #include "scoped_shader_image.hpp"
 #include "../gpu/save.hpp"
@@ -30,6 +31,9 @@ struct Progress {
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
+    std::array<uint32_t, compute_end> serials{};
+    uint32_t guest_queue{}, first_opcode{};
+    uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
     std::string nid;
@@ -49,6 +53,9 @@ struct Progress {
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"agc_version\":" << agc_version << ",\"defaults_queries\":" << defaults_queries
+                  << ",\"guest_queue\":" << guest_queue << ",\"first_opcode\":" << first_opcode
+                  << ",\"suspend_points\":" << suspend_points
+                  << ",\"retired_submissions\":" << retired_submissions << ",\"retired_releases\":" << retired_releases
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
@@ -153,7 +160,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // Startup can generate sample buffers with tens of millions of scalar
     // imports while workers run. Keep the independent wall-clock deadline.
     Session session(engine, threads, 100000, 100'000'000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(240));
+                    std::chrono::steady_clock::now() + std::chrono::seconds(360));
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted)
@@ -245,19 +252,44 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             continue;
         }
         uint64_t value;
-        if (b.required.module == "libSceAgcDriver.prx" && nid == submit_dcb_nid) {
-            progress.submission = "rejected";
-            const auto capture = scoped_submit(engine, mappings, b, pc, progress.caller, regs);
-            progress.submission = "captured";
-            progress.command_words = capture.commands.words.size();
-            if (progress.capture_path) {
-                gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
-                progress.saved = true;
-            }
-            throw std::runtime_error("scoped_submission_pending_execution");
-        }
         try {
-            if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
+            const bool compute = pc == submit_acb_trap && nid == submit_acb_nid;
+            if (b.required.module == "libSceAgcDriver.prx" && (nid == submit_dcb_nid || compute)) {
+                progress.submission = "rejected";
+                progress.guest_queue = compute ? uint32_t(regs.rdi) : 0;
+                progress.first_opcode = 0;
+                progress.command_words = 0;
+                auto capture = compute ? scoped_submit_acb(engine, mappings, b, pc, progress.caller, regs)
+                                       : scoped_submit(engine, mappings, b, pc, progress.caller, regs);
+                progress.first_opcode = (capture.commands.words.front() >> 8) & 0xff;
+                auto& serial = progress.serials.at(progress.guest_queue);
+                capture.sequence = serial + 1;
+                progress.submission = "captured";
+                progress.command_words = capture.commands.words.size();
+                if (progress.capture_path) {
+                    gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
+                    progress.saved = true;
+                    throw std::runtime_error("scoped_submission_pending_execution");
+                }
+                progress.retired_releases += execute_scoped_releases(engine, mappings, capture, [] {
+                    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+                    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+                }, compute ? regs.rsi : regs.rdi);
+                ++serial;
+                if (compute) ++progress.fallback_calls;
+                ++progress.retired_submissions;
+                progress.submission = "release_only";
+                value = 0;
+            } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
+                       nid == agc_suspend_point_nid) {
+                // AnyPS5 7251c7a8 Driver/Queues/Submission.cpp:1131. A suspend
+                // boundary consumes a queue serial. All prior scoped work has
+                // retired synchronously, so no worker wait or interrupt is due.
+                check(agc.initialized(), "invalid_agc_setup");
+                ++progress.serials[0];
+                ++progress.suspend_points;
+                value = 0;
+            } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs))
                 value = regs.rax;
             else if (pc == intent_trap && b.required.module == "libSceNpGameIntent.prx" &&
@@ -327,12 +359,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     });
                 if (!value) ++progress.shader_calls;
             } else if (b.required.module == "libSceAgc.prx" &&
-                       ((pc == user_trap + 204 && nid == scratch_release_nid) ||
+                       ((pc == user_trap + 198 && nid == event_write_nid) ||
+                        (pc == user_trap + 200 && nid == scratch_nop_nid) ||
+                        (pc == user_trap + 204 && nid == scratch_release_nid) ||
                         (pc == user_trap + 214 && nid == acquire_nid))) {
                 // Scoped startup has no active scratch transaction. Encode into
                 // the guest DCB only. Execution and label writes belong to submit.
                 check(agc.initialized(), "invalid_agc_setup");
-                if (nid == scratch_release_nid) {
+                if (nid == event_write_nid) {
+                    value = scoped_event_write(engine, regs);
+                } else if (nid == scratch_nop_nid) {
+                    value = scoped_nop(engine, regs);
+                } else if (nid == scratch_release_nid) {
                     value = agc_release_standalone(engine, regs);
                     ++progress.release_packets;
                 } else {
