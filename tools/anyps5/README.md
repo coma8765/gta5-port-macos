@@ -311,6 +311,30 @@ together for reference packs or separately to isolate each pass. Rebuild
 existing packs and their preloaded index together. Compare full RGBA and
 attachment contents before timing GPU work with warmed pipelines.
 
+### Guarded scalar optimization
+
+Pack builds with precise inlining also run a fragment pass on the pinned
+SPIRV-Cross output. Use `--no-scalar-regions` to isolate its effect while
+keeping inlining and storage promotion enabled. The pack identity and
+artifact cache distinguish the two modes. Regenerate the pack and index
+before comparing replays with all optional sidecars off.
+
+The pass recognizes scalar FP32 arithmetic and bitcasts in generated MSL.
+It tracks finite intervals, sign and a lower bound on nonzero magnitude.
+It can remove subnormal handling and unordered comparisons when the
+bounds prove them redundant. A pre-sample branch checks positive varying
+components in [1/512, 2] and external float bit patterns in [128, 65536].
+These are optimization domains. Other inputs run the original arithmetic.
+Texture samples stay after reconvergence to preserve implicit derivatives.
+
+After sampling, an independent branch checks for exact positive-zero
+channel bits. It propagates zero through arithmetic only when the other
+operands are proven safe. Both paths keep the shader's output operations.
+The pass skips unsupported control flow, memory traffic and wave operations.
+Generated code can grow, and the benefit depends on the input data.
+This pass applies to offline Metal packs, including those loaded by replay.
+The direct archive compiler does not run the Python pack pass.
+
 ### Metal build cache
 
 Pass `--artifact-cache DIR` to `metal_pack.py` to retain validated lowering,

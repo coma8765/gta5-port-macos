@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from metal_regions import optimize as optimize_regions
 from barycentric import FRAGMENT_TOKEN, VERTEX_TOKEN, fragment_module, plan, vertex_module
 from frame_manifest import capture_draws, is_digest, require, sha, verify
 
@@ -279,7 +280,8 @@ def constant_storage_address_space(msl, abi):
 
 
 def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
-         inline_precise=True, constant_fragment_buffers=True, artifact_cache_dir=None):
+         inline_precise=True, constant_fragment_buffers=True, artifact_cache_dir=None,
+         scalar_regions=True):
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
     frame_data = json.loads(frame_bytes)
@@ -301,6 +303,8 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         toolchain["precise_arithmetic"] = "inline_no_contraction_v2"
     if constant_fragment_buffers:
         toolchain["fragment_storage"] = "constant_readonly_v1"
+    if scalar_regions and inline_precise:
+        toolchain["scalar_regions"] = "guarded_binary32_v1"
     toolchain_sha = sha(json_bytes(toolchain))
     artifact_cache = None
     if artifact_cache_dir is not None:
@@ -308,7 +312,8 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         source = Path(__file__).resolve()
         artifact_cache = ArtifactCache(artifact_cache_dir, toolchain, Path(run(metal, "-print-resource-dir")),
                                        [source, source.with_name("barycentric.py"), source.with_name("frame_manifest.py"),
-                                        source.with_name("metal_artifact_cache.py")])
+                                        source.with_name("metal_artifact_cache.py"), source.with_name("metal_regions.py"),
+                                        source.with_name("metal_ranges.py")])
     with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
         snapshot = Path(scratch)
         snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
@@ -346,9 +351,14 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                     run(helper, source, stage, msl, abi, *(["--inline-precise"] if inline_precise else []))
                 source_text = msl.read_text()
                 bindings = json.loads(abi.read_bytes())
-                if not restored and constant_storage:
-                    source_text = constant_storage_address_space(source_text, bindings)
-                    msl.write_text(source_text)
+                if not restored:
+                    original = source_text
+                    if constant_storage:
+                        source_text = constant_storage_address_space(source_text, bindings)
+                    if stage == "fragment" and scalar_regions and inline_precise:
+                        source_text = optimize_regions(source_text)
+                    if source_text != original:
+                        msl.write_text(source_text)
                 # Recheck the MSL signature even on a hit. Per-draw reflection
                 # and varying checks still run below against the fresh manifest.
                 remap = stage_abi(bindings, source_text)
@@ -511,6 +521,8 @@ def main():
     parser.add_argument("--spirv-dis", type=Path, help="Required alongside --spirv-as")
     parser.add_argument("--inline-precise-metal-ops", action=argparse.BooleanOptionalAction, default=True,
                         help="Inline SPIRV-Cross arithmetic helpers while preserving NoContraction")
+    parser.add_argument("--scalar-regions", action=argparse.BooleanOptionalAction, default=True,
+                        help="Use guarded FP32 range propagation with inlined precise helpers")
     parser.add_argument("--constant-fragment-buffers", action=argparse.BooleanOptionalAction, default=True,
                         help="Use Apple GPU constant address space for proven-read-only fragment storage")
     args = parser.parse_args()
@@ -525,6 +537,7 @@ def main():
                     args.spirv_dis.resolve() if args.spirv_dis else None,
                     inline_precise=args.inline_precise_metal_ops,
                     constant_fragment_buffers=args.constant_fragment_buffers,
+                    scalar_regions=args.scalar_regions,
                     artifact_cache_dir=args.artifact_cache)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"metal_pack_error={error}", file=sys.stderr)
