@@ -1,0 +1,236 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index a74613a..6d8e01c 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -581,7 +581,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     auto CodeBlocks = &BlockInfo->Blocks;
+-    if (LinkRegions && CodeBlocks->size() > 1 && SyscallHandler->CheckedCodePage(GuestRIP & ~4095ULL)) {
++    // Private interiors leave ordinary lookup entries independently linkable.
++    const bool Trace = Checked && Thread->FrontendDecoder->CheckedTrace;
++    if (LinkRegions && !Trace && CodeBlocks->size() > 1 && SyscallHandler->CheckedCodePage(GuestRIP & ~4095ULL)) {
+       // Give the ordinary native linker a bounded set of secondary entries.
+       // Each gets its own FEX prologue and the same CheckedStart as an
+       // internal edge. Never retain a host address or replace a live link.
+@@ -628,6 +630,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         }
+       }
+
++      Thread->OpDispatcher->CheckedTrace = Trace;
++      Thread->OpDispatcher->CheckedNext = Trace && j + 1 < CodeBlocks->size() ? CodeBlocks->at(j + 1).Entry : 0;
++
+       // Set the block entry point
+       Thread->OpDispatcher->SetNewBlockIfChanged(Block.Entry);
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 6da8349..09213b6 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1177,6 +1177,17 @@ void Decoder::BranchTargetInMultiblockRange() {
+     if ((!Jcc && Op != 0xeb && Op != 0xe9) || !DecodeInst->Src[0].IsLiteral()) return;
+     const auto Target = InstEnd + DecodeInst->Src[0].Literal();
+     const auto Page = EntryPoint & ~4095ULL;
++    // Start only at the root. Once selected, extend a single forward
++    // chain or stop. A stale hint cannot introduce a new decode address.
++    auto* Run = CTX->SyscallHandler->GetCheckedRun();
++    if ((Run->PrecisePolls || Run->PrefixPolls) && (CheckedTrace || BlockInfo.Blocks.size() == 1)) {
++      const auto Hot = CTX->SyscallHandler->CheckedHotSuccessor(DecodeInst->PC, Target, Jcc ? InstEnd : Target);
++      if (Hot && Hot >= InstEnd && Hot - Page < 4096 && (Hot == Target || (Jcc && Hot == InstEnd))) {
++        CheckedTrace = true;
++        AddBranchTarget(Hot);
++      }
++      if (CheckedTrace) return;
++    }
+     if (Jcc && InstEnd - Page < 4096) AddBranchTarget(InstEnd);
+     if (Target >= EntryPoint && Target - Page < 4096) AddBranchTarget(Target);
+     return;
+@@ -1450,6 +1461,7 @@ void Decoder::DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thre
+   BlockInfo.Is64BitMode = CSSegment->L == 1;
+   LOGMAN_THROW_A_FMT(BlockInfo.Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
+
++  CheckedTrace = false;
+   EntryPoint = PC;
+   BlockInfo.EntryPoints = {PC};
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 5e75169..bb5c389 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -59,6 +59,8 @@ public:
+
+   void DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
+
++  bool CheckedTrace {};
++
+   // Post-decode only. Keep JIT entry emission and code-page invalidation
+   // in sync, without introducing any new decode targets.
+   void MarkCheckedEntry(size_t Index) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 5870805..c418448 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -171,6 +171,14 @@ void OpDispatchBuilder::LEAOp(OpcodeArgs) {
+
+ // Reserve once per linked block, or per instruction for precise polls.
+ // CondJump flushes register and lazy flag state on both outgoing edges.
++// Training slots are stable for the lifetime of the checked engine
++// and serialized like CheckedRun::Entered.
++void OpDispatchBuilder::CountCheckedEdge(uint64_t* Slot) {
++  constexpr auto Word = OpSize::i64Bit;
++  Ref Counter = Constant(reinterpret_cast<uint64_t>(Slot));
++  _StoreMemGPR(Word, Counter, Add(Word, _LoadMemGPR(Word, Counter, Word), Constant(1)), Word);
++}
++
+ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry,
+                                      const X86Tables::DecodedInst* Prefix) {
+   LastCheckedRAM = {}; // IR node addresses can be recycled between translations.
+@@ -2814,14 +2822,21 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+   }
+
+   FlushRegisterCache();
+-  auto TrueBlock = JumpTargets.find(Target);
+-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
++  // Cold joins and backedges to private interiors must use normal entries.
++  auto Local = [&](uint64_t PC) {
++    return !CheckedTrace || PC == Entry || PC == CheckedNext ? JumpTargets.find(PC) : JumpTargets.end();
++  };
++  auto TrueBlock = Local(Target);
++  auto FalseBlock = Local(Op->PC + Op->InstSize);
+
+   auto CurrentBlock = GetCurrentBlock();
+
+   {
+     IRPair<IR::IROp_CondJump> CondJump_;
+-    auto OP = Op->OP & 0xF;
++    // ARM64 falls through the false arm. Invert only a selected
++    // forward Jcc (x86 condition pairs differ in bit zero).
++    const bool Invert = CheckedTrace && CheckedNext && Target == CheckedNext && TrueBlock != JumpTargets.end();
++    auto OP = (Op->OP & 0xF) ^ Invert;
+     auto Cond = DecodeNZCVCondition(OP);
+     if (Cond) {
+       CondJump_ = CondJumpNZCV(*Cond);
+@@ -2830,33 +2845,41 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+       CondJump_ = CondJumpBit(LoadPFRaw(false, false), 0, OP == 0xB);
+     }
+
++    auto* Counts = CTX->SyscallHandler->GetCheckedRun() ?
++      CTX->SyscallHandler->CheckedEdgeCounters(Op->PC, Target, Op->PC + Op->InstSize) : nullptr;
+     // Taking branch block
+-    if (TrueBlock != JumpTargets.end()) {
+-      SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
++    if (!Counts && TrueBlock != JumpTargets.end()) {
++      if (Invert) SetFalseJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
++      else SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
+     } else {
+       // Make sure to start a new block after ending this one
+       auto JumpTarget = CreateNewCodeBlockAtEnd();
+-      SetTrueJumpTarget(CondJump_, JumpTarget);
++      if (Invert) SetFalseJumpTarget(CondJump_, JumpTarget);
++      else SetTrueJumpTarget(CondJump_, JumpTarget);
+       SetCurrentCodeBlock(JumpTarget);
+       StartNewBlock();
+
+-      // Store the new RIP
+-      ExitRelocatedPC(Op, TargetOffset);
++      if (Counts) CountCheckedEdge(Counts);
++      if (TrueBlock != JumpTargets.end()) Jump(TrueBlock->second.BlockEntry);
++      else ExitRelocatedPC(Op, TargetOffset);
+     }
+
+     // Failure to take branch
+-    if (FalseBlock != JumpTargets.end()) {
+-      SetFalseJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
++    if (!Counts && FalseBlock != JumpTargets.end()) {
++      if (Invert) SetTrueJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
++      else SetFalseJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
+     } else {
+       // Make sure to start a new block after ending this one
+-      // Place it after this block for fallthrough optimization
+-      auto JumpTarget = CreateNewCodeBlockAfter(CurrentBlock);
+-      SetFalseJumpTarget(CondJump_, JumpTarget);
++      // Keep a hot taken successor contiguous by moving its cold exit out of line.
++      auto JumpTarget = Invert ? CreateNewCodeBlockAtEnd() : CreateNewCodeBlockAfter(CurrentBlock);
++      if (Invert) SetTrueJumpTarget(CondJump_, JumpTarget);
++      else SetFalseJumpTarget(CondJump_, JumpTarget);
+       SetCurrentCodeBlock(JumpTarget);
+       StartNewBlock();
+
+-      // Leave block & store the new RIP
+-      ExitRelocatedPC(Op);
++      if (Counts) CountCheckedEdge(Counts + 1);
++      if (FalseBlock != JumpTargets.end()) Jump(FalseBlock->second.BlockEntry);
++      else ExitRelocatedPC(Op);
+     }
+   }
+ }
+@@ -2873,8 +2896,12 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
+
+   Ref CondReg = LoadGPRRegister(X86State::REG_RCX, JcxGPRSize);
+
+-  auto TrueBlock = JumpTargets.find(Target);
+-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
++  // Cold joins and backedges to private interiors must use normal entries.
++  auto Local = [&](uint64_t PC) {
++    return !CheckedTrace || PC == Entry || PC == CheckedNext ? JumpTargets.find(PC) : JumpTargets.end();
++  };
++  auto TrueBlock = Local(Target);
++  auto FalseBlock = Local(Op->PC + Op->InstSize);
+
+   auto CurrentBlock = GetCurrentBlock();
+
+@@ -2945,8 +2972,12 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
+   }
+
+   CalculateDeferredFlags();
+-  auto TrueBlock = JumpTargets.find(Target);
+-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
++  // Cold joins and backedges to private interiors must use normal entries.
++  auto Local = [&](uint64_t PC) {
++    return !CheckedTrace || PC == Entry || PC == CheckedNext ? JumpTargets.find(PC) : JumpTargets.end();
++  };
++  auto TrueBlock = Local(Target);
++  auto FalseBlock = Local(Op->PC + Op->InstSize);
+
+   {
+     auto CondJump_ = CondJump(CondReg);
+@@ -3009,7 +3040,10 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
+   CalculateDeferredFlags();
+   // This is just an unconditional relative literal jump
+   if (Multiblock) {
+-    auto JumpBlock = JumpTargets.find(TargetRIP);
++    if (CTX->SyscallHandler->GetCheckedRun()) {
++      if (auto* Counts = CTX->SyscallHandler->CheckedEdgeCounters(Op->PC, TargetRIP, TargetRIP)) CountCheckedEdge(Counts);
++    }
++    auto JumpBlock = !CheckedTrace || TargetRIP == Entry || TargetRIP == CheckedNext ? JumpTargets.find(TargetRIP) : JumpTargets.end();
+     if (JumpBlock != JumpTargets.end()) {
+       Jump(GetNewJumpBlock(TargetRIP));
+     } else {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index f502415..d80f574 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -128,6 +128,9 @@ public:
+   uint64_t CheckedTextLow {}, CheckedTextEnd {};
+   uint64_t CheckedSuffix {};
+   void CheckedRefund(uint64_t Count);
++  bool CheckedTrace {};
++  uint64_t CheckedNext {};
++  void CountCheckedEdge(uint64_t* Slot);
+   void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry = true,
+                     const X86Tables::DecodedInst* Prefix = nullptr);
+   void CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Suffix);
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index caf156d..ca3dbe2 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -106,6 +106,9 @@ class SourcecodeResolver;
+ class SyscallHandler {
+ public:
+   virtual ~SyscallHandler() = default;
++#define FEXCORE_CHECKED_HOT_REGIONS_V1 1
++  virtual uint64_t CheckedHotSuccessor(uint64_t, uint64_t, uint64_t) { return 0; }
++  virtual uint64_t* CheckedEdgeCounters(uint64_t, uint64_t, uint64_t) { return nullptr; }
+   virtual CheckedRun* GetCheckedRun() { return nullptr; }
+   virtual const uint8_t* CheckedCodePage(uint64_t Page) { return nullptr; }
+   // Permit a second immutable page only to finish a canonical B8+rd,

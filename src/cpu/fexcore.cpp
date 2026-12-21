@@ -2,6 +2,7 @@
 #include "ps5/cpu.hpp"
 #include "fex_code.hpp"
 #include "fex_profile.hpp"
+#include "fex_edges.hpp"
 #include "fex_checked_plan.hpp"
 #include "fex_state.hpp"
 #include "fex_address.hpp"
@@ -72,6 +73,15 @@ struct ConfigLifetime {
 
 struct Hooks final : HLE::SyscallHandler {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
+#ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
+    FexEdges edges;
+    uint64_t CheckedHotSuccessor(uint64_t pc, uint64_t taken, uint64_t next) override {
+        return edges.successor(pc, taken, next);
+    }
+    uint64_t* CheckedEdgeCounters(uint64_t pc, uint64_t taken, uint64_t next) override {
+        return edges.counters(pc, taken, next);
+    }
+#endif
     FexMemory* guest{};
     HLE::CheckedRun run{};
     HLE::CheckedRun* GetCheckedRun() override { return guest ? &run : nullptr; }

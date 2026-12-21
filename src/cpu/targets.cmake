@@ -269,6 +269,13 @@ if(PS5_FEXCORE)
             ps5_continuous_case(fex_budgetreg)
             ps5_continuous_case(fex_alignpath)
             ps5_continuous_case(fex_regionsopt)
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" hot_regions
+                REGEX "^#define FEXCORE_CHECKED_HOT_REGIONS_V1 ")
+            if(hot_regions)
+                add_test(NAME cpu.continuous_fex_hotregions COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regionsopt.py" "$<TARGET_FILE:fex_regionsopt_test>" --hot)
+                set_tests_properties(cpu.continuous_fex_hotregions PROPERTIES TIMEOUT 30)
+            endif()
             ps5_continuous_case(fex_guardcache)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" admission
                 REGEX "^#define FEXCORE_CHECKED_ADMISSION_V1 ")
