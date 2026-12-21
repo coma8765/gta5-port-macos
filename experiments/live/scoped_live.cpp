@@ -151,6 +151,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedUser users;
     services::ScopedWeb web;
     services::ScopedOffline offline;
+    services::ScopedResolver resolver;
     services::ScopedNp np;
     services::GameIntent intent;
     services::ScopedJson json;
@@ -238,7 +239,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         engine.checkpoint_state(ar);
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
-           cxx, vm, direct, mappings, video, audio, pad, users, web, offline, np, intent, json,
+           cxx, vm, direct, mappings, video, audio, pad, users, web, offline, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
            posix, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
@@ -715,7 +716,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     } else ++progress.worker_create_errors;
                 }
             } else if (pc >= fallback_base && pc < fallback_end) {
-                if (nid == scoped_setjmp_nid) {
+                if (std::ranges::find(services::scoped_resolver_nids, nid) != services::scoped_resolver_nids.end()) {
+                    checked_fallback_offer(pc, b);
+                    value = resolver.dispatch(nid, engine.memory(), regs, context.error_slot);
+                } else if (nid == scoped_setjmp_nid) {
                     checked_fallback_offer(pc, b);
                     value = scoped_setjmp(engine, thread, regs, progress.caller);
                 } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
@@ -881,7 +885,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services6-graphics/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services7-resolver/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

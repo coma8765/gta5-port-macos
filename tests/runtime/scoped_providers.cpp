@@ -656,12 +656,19 @@ int main() try {
     for (size_t i = 0; i < web_modules.size(); ++i) {
         const auto d = std::ranges::find(actual.native_dependencies, web_modules[i], &NativeDependency::dependency);
         check(d != actual.native_dependencies.end() && d->startup == NativeStartup::stateless &&
-              d->exports.size() == std::ranges::count(web_modules, web_modules[i]), "offline web dependency");
+              d->exports.size() == size_t(std::ranges::count(web_modules, web_modules[i])) +
+                  (web_modules[i] == "libSceNet.prx" ? services::scoped_resolver_nids.size() : 0), "offline web dependency");
         const auto nid = services::scoped_web_nids[i];
         const auto it = std::ranges::find_if(d->exports, [&](const auto& e) { return e.nid == nid; });
         check(it != d->exports.end() && scoped_web_call(it->address, d->dependency, nid) &&
               !scoped_web_call(it->address, "other.prx", nid) &&
               !scoped_web_call(it->address + 1, d->dependency, nid), "web export mismatch");
+    }
+    for (auto nid : services::scoped_resolver_nids) {
+        const auto dep = std::ranges::find(actual.native_dependencies, "libSceNet.prx", &NativeDependency::dependency);
+        const auto it = std::ranges::find_if(dep->exports, [&](const auto& e) { return e.nid == nid; });
+        check(it != dep->exports.end() && it->address >= fallback_base && it->address < fallback_end &&
+              !scoped_web_call(it->address, dep->dependency, nid), "missing resolver fallback");
     }
     services::ScopedOffline offline, other_offline;
     stops("share_not_loaded", [&] { offline.share("nBDD66kiFW8"); });
