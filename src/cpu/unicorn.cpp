@@ -30,11 +30,13 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 #include <iterator>
 #include <map>
 #include <sys/sysctl.h>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace ps5::cpu {
@@ -284,6 +286,17 @@ private:
     // threads own their saved context, and the allocation survives switches.
     uc_context* resident{};
     bool resident_dispatch{};
+#ifdef PS5_NATIVE_CHECKED_RET
+    const bool ret_diagnostics = [] {
+        const char* value = std::getenv("PS5_RET_DIAGNOSTICS");
+        return value && std::string_view(value) == "1";
+    }();
+    std::map<std::string_view, uint64_t> ret_declines;
+    std::nullopt_t decline_ret(std::string_view why) {
+        if (ret_diagnostics) ++ret_declines[why];
+        return std::nullopt;
+    }
+#endif
     std::unique_ptr<rosetta::Worker> worker;
     bool batch_complement_copy{};
     std::unique_ptr<native_blocks::Cache> blocks;
@@ -347,7 +360,21 @@ private:
                                   : uc_context_reg_write(context, reg, value));
     }
 
+    // Only diagnostic history. Never use this to authorize a RET or clear
+    // Unicorn's private exception state. A service may follow many native
+    // dispatches without a single intervening Unicorn resume.
+#ifdef PS5_NATIVE_CHECKED_RET
+    uc_err last_resume{UC_ERR_OK};
+#endif
     uc_err resume_execution(std::optional<uint64_t> retry_pc) {
+        const auto status = resume_unicorn(retry_pc);
+#ifdef PS5_NATIVE_CHECKED_RET
+        if (ret_diagnostics) last_resume = status;
+#endif
+        return status;
+    }
+
+    uc_err resume_unicorn(std::optional<uint64_t> retry_pc) {
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         // Invalid-instruction recovery has already committed the next RIP.
         if (resident) return uc_x86_resume_resident_dispatch(engine.get());
@@ -1097,21 +1124,22 @@ public:
         const auto rsp = trap.state.rsp;
         constexpr auto low_canonical_end = uint64_t{1} << 47;
         if (trap.reason != Reason::service || trap.detail != "int3" ||
-            !pc || trap.trap_pc != pc - 1 || pc >= low_canonical_end ||
-            !stop || stop == pc || stop == trap.trap_pc || stop >= low_canonical_end - 4111 ||
-            !rsp || (rsp & 7) || rsp >= low_canonical_end - 8 ||
-            !budget || t.service_stop || t.at_service ||
-            std::atomic_ref(cancelled).load(std::memory_order_relaxed))
-            return std::nullopt;
+            !pc || trap.trap_pc != pc - 1 || pc >= low_canonical_end) return decline_ret("trap");
+        if (!stop || stop == pc || stop == trap.trap_pc || stop >= low_canonical_end - 4111)
+            return decline_ret("stop");
+        if (!rsp || (rsp & 7) || rsp >= low_canonical_end - 8) return decline_ret("rsp");
+        if (!budget) return decline_ret("budget");
+        if (t.service_stop || t.at_service) return decline_ret("service_stop");
+        if (std::atomic_ref(cancelled).load(std::memory_order_relaxed)) return decline_ret("cancelled");
         if (tail_end && rsp >= (tail_end > saved.size() ? tail_end - saved.size() : 0) &&
             rsp <= (tail_end & ~uint64_t{4095}) + 4095)
-            return std::nullopt;
-        if (gpu_failure || pending_access(rsp, 8) || !checked.ordinary_data(rsp, 8, false) ||
-            // Unicorn's next TB may translate ahead of its first stop hook.
-            !checked.immutable_exec_range(stop, 4096 + 15))
-            return std::nullopt;
+            return decline_ret("tail");
+        if (gpu_failure || pending_access(rsp, 8)) return decline_ret("gpu");
+        if (!checked.ordinary_data(rsp, 8, false)) return decline_ret("stack_mapping");
+        // Unicorn's next TB may translate ahead of its first stop hook.
+        if (!checked.immutable_exec_range(stop, 4096 + 15)) return decline_ret("target_mapping");
         const auto* opcode = checked.immutable_text(engine.get(), pc);
-        if (!opcode || *opcode != 0xc3) return std::nullopt;
+        if (!opcode || *opcode != 0xc3) return decline_ret("opcode");
         uint64_t word{};
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         const bool read = resident == t.saved.get()
@@ -1120,13 +1148,14 @@ public:
 #else
         const bool read = uc_mem_read(engine.get(), rsp, &word, sizeof(word)) == UC_ERR_OK;
 #endif
-        if (!read || word != stop ||
-            std::atomic_ref(cancelled).load(std::memory_order_relaxed) || Clock::now() >= limit)
-            return std::nullopt;
+        if (!read) return decline_ret("stack_read");
+        if (word != stop) return decline_ret("target");
+        if (std::atomic_ref(cancelled).load(std::memory_order_relaxed)) return decline_ret("cancelled");
+        if (Clock::now() >= limit) return decline_ret("deadline");
 
         // Match the one-instruction guard and its polling/accounting cadence.
         deadline = limit;
-        if (((budget - 1) & 1023) == 0 && deadline_expired()) return std::nullopt;
+        if (((budget - 1) & 1023) == 0 && deadline_expired()) return decline_ret("poll");
         std::array<uint64_t, 12> result;
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         auto* context = t.saved.get();
@@ -1136,7 +1165,24 @@ public:
 #else
         const bool committed = uc_x86_commit_checked_ret(engine.get(), t.saved.get(), pc, rsp, stop, result.data());
 #endif
-        if (!committed) return std::nullopt;
+        if (!committed) {
+            if (!ret_diagnostics) return std::nullopt;
+            // The public commit ABI exposes only a bool. Check the paused
+            // context without modifying it, then classify by the last TCG
+            // result. UC_ERR_INSN_INVALID is a correlation, not proof of #UD.
+            const auto saved = t.saved.get();
+            uint64_t rip{}, sp{};
+            auto inspect = [&](int reg, uint64_t& value) {
+                return resident == saved ? uc_reg_read(engine.get(), reg, &value)
+                                         : uc_context_reg_read(saved, reg, &value);
+            };
+            if (inspect(UC_X86_REG_RIP, rip) != UC_ERR_OK || inspect(UC_X86_REG_RSP, sp) != UC_ERR_OK)
+                return decline_ret("commit_unreadable");
+            if (rip != pc || sp != rsp) return decline_ret("commit_state");
+            if (last_resume == UC_ERR_INSN_INVALID) return decline_ret("commit_after_invalid");
+            if (last_resume != UC_ERR_OK) return decline_ret("commit_after_error");
+            return decline_ret("commit_after_ok");
+        }
         remaining = budget - 1;
         checkpoint = instruction_pc = stop;
         service_stop = 0;
@@ -1366,6 +1412,18 @@ public:
         return 0;
 #endif
     }
+    void profile_frame(uint64_t sequence) override {
+#ifdef PS5_NATIVE_CHECKED_RET
+        if (!ret_diagnostics) return;
+        for (auto& [reason, count] : ret_declines) {
+            if (count) std::fprintf(stderr, "RET_DECLINE %llu %.*s %llu\n",
+                                    sequence, int(reason.size()), reason.data(), count);
+            count = 0;
+        }
+#else
+        (void)sequence;
+#endif
+    }
     ~CheckedEngine() override {
 #ifdef UC_X86_CHECKED_SPANS
         if (register_spans)
@@ -1483,6 +1541,7 @@ public:
     FexReplay replay;
 #endif
     void profile_frame(uint64_t sequence) override {
+        CheckedEngine::profile_frame(sequence);
         native.frame(sequence);
         if (!single_fallback) single_fallback = native.enable_coverage(sequence);
 #ifdef PS5_FEX_REPLAY
