@@ -912,19 +912,22 @@ void packed_float_lanes(bool guarded) {
         0xc5, 0xf4, 0x59, 0x57, 32,   // vmulps 32(%rdi), ymm1, ymm2
         0xc5, 0xec, 0x58, 0x57, 32,   // vaddps 32(%rdi), ymm2, ymm2
         0xc5, 0xec, 0x5c, 0xd9,       // vsubps ymm1, ymm2, ymm3
-        0xc5, 0xe4, 0xc2, 0xe1, 1,    // vcmpltps ymm1, ymm3, ymm4
+        0xc5, 0xe4, 0xc2, 0xe1, 0xe1, // high bits ignored, vcmpltps ymm1, ymm3, ymm4
         0xc5, 0xe4, 0x5f, 0xd9,       // vmaxps ymm1, ymm3, ymm3
         0xc5, 0xfe, 0x5b, 0xdb,       // vcvttps2dq ymm3, ymm3
         0xc5, 0xfe, 0x7f, 0x5f, 64,
-        0xc5, 0xfe, 0x7f, 0x67, 96, 0xcc,
+        0xc5, 0xfe, 0x7f, 0x67, 96,
+        0x0f, 0xae, 0x1f, 0xcc,       // stmxcsr (%rdi)
+
     });
     if (guarded) enable_native_instruction_guard(*cpu);
     const std::array<int32_t, 8> input{-9,-4,-1,0,1,2,3,8};
-    const std::array<float, 8> scale{0.5f,2,3,-0.5f,2,1,1.5f,3};
+    const std::array<float, 8> scale{0.5f,2,3,-0.5f,2,1,1.5f,2.5f};
     cpu->write(data, std::bit_cast<Ymm>(input));
     cpu->write(data + 32, std::bit_cast<Ymm>(scale));
     const auto id = cpu->create({.rip = code, .rdi = data});
     check(run(*cpu, id).reason == Reason::service, "packed arithmetic stopped");
+    check((read(*cpu, data)[0] & 0x3f) == 32, "packed conversion precision flag");
     const auto output = std::bit_cast<std::array<int32_t, 8>>(read(*cpu, data + 64));
     const auto mask = std::bit_cast<std::array<uint32_t, 8>>(read(*cpu, data + 96));
     for (size_t i = 0; i < input.size(); ++i) {

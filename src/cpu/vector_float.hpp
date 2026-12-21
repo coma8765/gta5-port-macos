@@ -66,7 +66,7 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
                                 const std::array<uint32_t, 8>& lhs, const std::array<uint32_t, 8>& rhs,
                                 std::array<uint32_t, 8>& dst, uint32_t& mxcsr, bool accelerated = false) {
     if (pp != 0 && !(opcode == 0x5b && pp == 2)) return "unsupported_packed_float";
-    if (opcode == 0xc2 && immediate != 1) return "unsupported_packed_float";
+    if (opcode == 0xc2 && (immediate & 31u) != 1) return "unsupported_packed_float";
     if ((mxcsr & ~63u) != 0x1f80) return "unsupported_packed_float_mxcsr";
     auto status = mxcsr;
     std::array<uint32_t, 8> result{};
