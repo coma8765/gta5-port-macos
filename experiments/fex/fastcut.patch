@@ -17,7 +17,7 @@
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 @@ -85,2 +85,3 @@
-   bool GuardLiteral{}; // fixed at dispatcher creation, requires FastGuards
+   uint64_t RAMLiveSites{}; // translations with deferred state on the miss edge
 +  bool FastCut{}; // fixed at dispatcher creation, requires fast prefix guards
  };
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
