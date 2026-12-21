@@ -1606,6 +1606,7 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+        if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING_SKIPPED_RUNS %llu\n", dispatches);
         if (byte_sums) std::fprintf(stderr, "FEX_BYTE_ADD chunks=%llu\n", sum_chunks);
         const auto fex_ns = ticks_to_ns(fex_ticks);
         const auto cold_ns = ticks_to_ns(cold_ticks);
@@ -1857,11 +1858,11 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 }
 void FexExecutor::begin() {
     impl->before = impl->fallback_calls;
-    impl->start = now();
+    if (impl->detailed_timing) impl->start = now();
 }
 void FexExecutor::end(uint64_t charged, bool budget) {
     auto& x = *impl;
-    x.elapsed += now() - x.start;
+    if (x.detailed_timing) x.elapsed += now() - x.start;
     ++x.dispatches;
     x.total += charged;
     x.fallback += x.fallback_calls != x.before;

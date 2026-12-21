@@ -534,9 +534,15 @@ exact overlap, virtual ticket behavior and synchronization. This safety
 policy has a separate opt-out, `PS5_FEX_GPU_PAGES=0`, which returns the
 entire pending interval to the reference engine.
 
-Use `PS5_FEX_TIMING=0` to omit detailed clocks in primary execution.
-Deadline polling and aggregate counts remain active. The scoring harness
-rejects counters-only runs. Leave timing enabled for engine time shares.
+Use `PS5_FEX_TIMING=0` in continuous primary execution to omit the
+per-run engine clock as well as dispatch, ExecuteThread, first-use and
+fallback clocks. Their zero values and any derived residuals or shares
+are unavailable for scoring. `FEX_TIMING counters_only` announces the
+mode and `FEX_TIMING_SKIPPED_RUNS N` reports completed runs at shutdown.
+The outer gameplay CPU timer (`RT_FRAME.unicorn_us`), thread CPU time,
+compilation timing, deadline polling and aggregate counts remain active.
+Use the default detailed timing for ExecuteThread comparisons, including
+cold code.
 
 For continuous FEX with detailed timing, set `PS5_FEX_PROFILE_REFILLS=1`
 to emit `FEX_LOOKUP sequence probes ns`. The benchmark reports per-frame
