@@ -160,6 +160,22 @@ and writes that alias a draw input. Compute results, attachment and labels
 commit together. Register restores followed by synchronization and a
 terminal interrupt can complete without counting a flip.
 
+The indexed renderer matches registered vertex and fragment programs
+before selecting a Metal implementation. Supported masks include 512×512
+and 512×256 images with ten mip levels and a 128×128 palette image with
+eight levels. A valid texture descriptor alone cannot select a shader.
+Unrecognized shader pairs and unsupported effects stop the submission.
+
+Large scoped CPU copies may span adjacent direct mappings. Each operand
+must stay within one reservation and be mapped throughout. The CPU reads
+the source before issuing a single checked write. Overlap, gaps and denied
+access fail without a partial copy.
+
+Scoped save probes use an empty offline store. A valid open for an absent
+slot returns the guest's missing-save error and leaves the output untouched.
+Create requests remain unsupported. Restoring a checkpoint does not grant
+access to host saves.
+
 An explicit submission capture stops before publication. Resource collection
 and write planning are diagnostic in that mode. A raw command buffer can
 still be saved when a dependency is missing. Check the capture diagnostics

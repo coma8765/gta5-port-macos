@@ -958,6 +958,9 @@ void scoped_scalar_modes(bool guarded) {
     trial({0xc5,0xfa,0x59,0xc1}, neg|1, one, 0, 0x1fc0, neg, 0);
     trial({0xc5,0xfa,0x59,0x47,0x20}, tiny, half, 0, 0x9fc0, 0, 0x30);
     trial({0xc4,0xe1,0x7a,0x59,0xc1}, 1, one, 0, 0x9f80, 0, 0x32);
+    constexpr uint32_t qnan = 0x7fc00001;
+    trial({0xc4,0xe1,0x7a,0x59,0xc1}, 1, qnan, 0, 0x1f80, qnan, 0);
+    trial({0xc4,0xe1,0x7a,0x59,0xc1}, qnan, 1, 0, 0x1f80, qnan, 0);
     trial({0xc4,0xe2,0x71,0xa9,0xc2}, tiny, half, 1, 0x1fc0, tiny/2, 0);
     trial({0xc4,0xe2,0x71,0xbf,0xc2}, 1, tiny, half, 0x9fc0, neg, 0x30);
     trial({0xc4,0xe2,0x71,0x99,0xc2}, 1, one, 0x7f800000, 0x9fc0, 0xffc00000, 1);
@@ -1008,6 +1011,111 @@ void scoped_packed_modes(bool guarded) {
     check(detail::packed_float(0x59,0,0,a,b,out,status) && status==0x9fc0, "default packed MXCSR");
     status=0xbfc0;
     check(apply(0x59) && status==0xbfc0, "scoped packed non-nearest");
+}
+
+void scalar_register_merge(bool guarded) {
+    for (uint8_t control : {0xf2, 0xf3}) for (uint8_t opcode : {0x10, 0x11}) {
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07, 0xc5,0xfe,0x6f,0x4f,32, 0xc5,0xfe,0x6f,0x57,64,
+            0xc5,control,opcode,uint8_t(opcode == 0x10 ? 0xc2 : 0xd0), // dst=0 merge=1 scalar=2
+            0xc5,0xfe,0x7f,0x07,
+            0xc5,control,opcode,0xd2, // dst aliases scalar
+            0xc5,0xfe,0x7f,0x57,64, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, pattern(121));
+        cpu->write(data+32, std::bit_cast<Ymm>(Words{9,10,11,12,13,14,15,16}));
+        cpu->write(data+64, std::bit_cast<Ymm>(Words{17,18,19,20,21,22,23,24}));
+        const auto id = cpu->create({.rip=code, .rdi=data});
+        const Words expected{17, control == 0xf2 ? 10u : 18u, 11, 12};
+        check(run(*cpu, id).reason == Reason::service &&
+              read(*cpu,data) == std::bit_cast<Ymm>(expected) &&
+              read(*cpu,data+64) == std::bit_cast<Ymm>(expected),
+              "VMOVSS/SD register merge and YMMH clear");
+    }
+}
+
+void extract_ps(bool guarded) {
+    auto cpu = program({
+        0xc5,0x7e,0x6f,0x0f,              // vmovdqu ymm9, [rdi]
+        0xc4,0x43,0x79,0x17,0xc9,0x82,    // vextractps r9d, xmm9, 0x82
+        0xc4,0x63,0x79,0x17,0xc9,0xff,    // vextractps ecx, xmm9, 0xff
+        0xc5,0x7e,0x7f,0x4f,32, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    const Words input{1,2,0xff800001,0x80000000,5,6,7,8};
+    cpu->write(data, std::bit_cast<Ymm>(input));
+    const auto id = cpu->create({.rip=code, .rdi=data, .rcx=UINT64_MAX, .r9=UINT64_MAX});
+    const auto result = run(*cpu, id);
+    check(result.reason == Reason::service && result.state.r9 == input[2] && result.state.rcx == input[3] &&
+          read(*cpu,data+32) == std::bit_cast<Ymm>(input), "VEXTRACTPS raw bits, zero extension or source");
+}
+
+void subtract_unpack(bool guarded) {
+    for (bool wide : {false, true}) {
+        const uint8_t length = wide ? 4 : 0;
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07, 0xc5,0xfe,0x6f,0x4f,32, 0xc5,0xfe,0x6f,0x57,64,
+            0xc5,uint8_t(0xf9 | length),0xfb,0xd1, // vpsubq dst2, src0, src1
+            0xc5,uint8_t(0xf8 | length),0x14,0xc9, // vunpcklps dst1, src0, src1
+            0xc5,0xfe,0x7f,0x57,64, 0xc5,0xfe,0x7f,0x4f,32, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Words{0,1,0,0,4,5,6,7}));
+        cpu->write(data+32, std::bit_cast<Ymm>(Words{1,0,1,0,8,9,10,11}));
+        cpu->write(data+64, pattern(72));
+        const auto id = cpu->create({.rip=code, .rdi=data});
+        Words diff{UINT32_MAX,0,UINT32_MAX,UINT32_MAX,0xfffffffc,0xfffffffb,0xfffffffc,0xfffffffb};
+        Words zip{0,1,1,0,4,8,5,9};
+        if (!wide) {
+            std::fill(diff.begin()+4, diff.end(), 0);
+            std::fill(zip.begin()+4, zip.end(), 0);
+        }
+        check(run(*cpu, id).reason == Reason::service &&
+              read(*cpu,data+64) == std::bit_cast<Ymm>(diff) &&
+              read(*cpu,data+32) == std::bit_cast<Ymm>(zip), "VPSUBQ borrows and VUNPCKLPS lanes");
+    }
+}
+
+void scoped_compare_mask(bool guarded) {
+    constexpr uint32_t yes = UINT32_MAX, sign = 0x80000000u, one = 0x3f800000u, inf = 0x7f800000u;
+    const Words a{sign, one, sign|one, inf, 0x7fc00001, 0, 1, sign|inf};
+    const Words b{0, 0, one, inf, one, 0xff800001, 0, sign|one};
+    const Words mask{yes, 0, yes, yes, 0, 0, yes, yes};
+    auto cpu = program({
+        0xc5,0xfe,0x6f,0x07, 0xc5,0xfe,0x6f,0x4f,32,
+        0x0f,0xae,0x57,64,              // ldmxcsr
+        0xc4,0x61,0x7c,0xc2,0xf9,0x02, // vcmpleps ymm15, ymm0, ymm1
+        0xc5,0x7e,0x7f,0x7f,96,        // save mask
+        0xc4,0xe3,0x7d,0x4a,0xc9,0xf0, // vblendvps ymm1, ymm0, ymm1, ymm15
+        0xc5,0xfe,0x7f,0x4f,32,
+        0xc5,0x84,0x55,0xc9,           // vandnps ymm1, ymm15, ymm1
+        0xc4,0xc1,0x7d,0xfa,0xc7,      // vpsubd ymm0, ymm0, ymm15
+        0xc4,0xc1,0x7d,0xfe,0xc7,      // vpaddd ymm0, ymm0, ymm15
+        0xc5,0xfe,0x7f,0x07, 0xc5,0xfe,0x7f,0x4f,64, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    enable_scoped_vdivss(*cpu);
+    cpu->write(data, std::bit_cast<Ymm>(a));
+    cpu->write(data+32, std::bit_cast<Ymm>(b));
+    cpu->write(data+64, std::bit_cast<Ymm>(Words{0x9fc4}));
+    const auto id = cpu->create({.rip=code, .rdi=data});
+    check(run(*cpu, id).reason == Reason::service && cpu->jump_state(id).mxcsr == 0x9fc5 &&
+          read(*cpu,data+96) == std::bit_cast<Ymm>(mask), "VCMPLEPS signed zeros, NaNs, DAZ and sticky flags");
+    const auto blended = std::bit_cast<Words>(read(*cpu,data+32));
+    const auto masked = std::bit_cast<Words>(read(*cpu,data+64));
+    for (unsigned i=0; i<8; ++i)
+        check(blended[i] == (mask[i] ? b[i] : a[i]) && masked[i] == (a[i] & ~mask[i]),
+              "VBLENDVPS high mask and VANDNPS destination alias");
+    check(read(*cpu,data) == std::bit_cast<Ymm>(a), "VPSUBD and VPADDD mask roundtrip");
+
+    Words out = a;
+    uint32_t status = 0x1f80;
+    check(detail::packed_float(0xc2,0,2,a,b,out,status) &&
+          detail::packed_float(0xc2,0,3,a,b,out,status,false,true,true) &&
+          out == a && status == 0x1f80, "CMPPS unsupported predicate isolation");
+    check(!detail::packed_float(0xc2,0,0xe2,a,b,out,status,false,true,true) &&
+          out[6] == 0 && status == 0x1f83, "VCMPLEPS gradual denormal and signaling predicate");
 }
 
 void scoped_divide(bool guarded) {
@@ -3428,6 +3536,8 @@ void unsupported() {
     invalid({0xc5, 0xf5, 0x7f, 0xc2, 0xcc});       // VMOVDQA store reserved vvvv
     invalid({0xc5, 0xf1, 0x6e, 0x02, 0xcc});       // VMOVD m32 reserved vvvv
     invalid({0xc4, 0xe3, 0xf1, 0x16, 0xc1, 1, 0xcc}); // VPEXTRQ reserved vvvv
+    invalid({0xc4, 0xe3, 0x71, 0x17, 0xc1, 1, 0xcc}); // VEXTRACTPS reserved vvvv
+    invalid({0xc4, 0xe3, 0x7d, 0x17, 0xc1, 1, 0xcc}); // VEXTRACTPS reserved L
     invalid({0xc4, 0xe1, 0x72, 0x7e, 0x02, 0xcc}); // VMOVQ reserved vvvv
     invalid({0xc4, 0xe1, 0x7e, 0x7e, 0x02, 0xcc}); // VMOVQ reserved L
     invalid({0xc5, 0xfd, 0x7e, 0xc1, 0xcc});       // VMOVD reserved L
@@ -3484,6 +3594,10 @@ int main(int argc, char** argv) try {
         scoped_divide(guarded);
         scoped_scalar_modes(guarded);
         scoped_packed_modes(guarded);
+        scoped_compare_mask(guarded);
+        scalar_register_merge(guarded);
+        extract_ps(guarded);
+        subtract_unpack(guarded);
         scalar_multiply_indexed(guarded);
         scalar_subtract_alias(guarded);
         scalar_binary_page_edge(guarded);

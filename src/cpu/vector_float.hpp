@@ -79,9 +79,9 @@ inline uint32_t truncate_binary32(uint32_t bits, uint32_t& status) {
     return bits >> 31 ? 0u - integer : integer;
 }
 
-// MAXPS and CMPPS LT_OS signal invalid for either kind of NaN. MAXPS
+// MAXPS and CMPPS LT_OS/LE_OS signal invalid for either kind of NaN. MAXPS
 // forwards the second operand unchanged on unordered or equal inputs.
-inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t& status) {
+inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t& status, bool or_equal = false) {
     constexpr uint32_t sign = 0x80000000u;
     const auto x = a & ~sign, y = b & ~sign;
     if (x > 0x7f800000u || y > 0x7f800000u) {
@@ -89,7 +89,7 @@ inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t&
         return maximum ? b : 0;
     }
     if ((x && x < 0x800000u) || (y && y < 0x800000u)) status |= 2;
-    if ((!x && !y) || a == b) return maximum ? b : 0;
+    if ((!x && !y) || a == b) return maximum ? b : (or_equal ? UINT32_MAX : 0);
     const bool negative = (a & sign) != 0;
     const bool less = ((a ^ b) & sign) ? negative : (negative ? x > y : x < y);
     if (maximum) return less ? b : a;
@@ -104,7 +104,8 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
                                 std::array<uint32_t, 8>& dst, uint32_t& mxcsr, bool accelerated = false,
                                 bool wide = true, bool scoped = false) {
     if (pp != 0 && !(opcode == 0x5b && pp == 2)) return "unsupported_packed_float";
-    if (opcode == 0xc2 && (immediate & 31u) != 1) return "unsupported_packed_float";
+    const bool less_equal = scoped && wide && opcode == 0xc2 && (immediate & 31u) == 2;
+    if (opcode == 0xc2 && (immediate & 31u) != 1 && !less_equal) return "unsupported_packed_float";
     const bool modes = scoped && (mxcsr & 0x8040u);
     if ((mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80) return "unsupported_packed_float_mxcsr";
     auto status = mxcsr;
@@ -121,7 +122,7 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
         prepare_scoped_ss(modes, status, a, b);
         if (opcode == 0x5b || opcode == 0x5f || opcode == 0xc2) {
             result[i] = opcode == 0x5b ? truncate_binary32(b, status)
-                                      : compare_binary32(a, b, opcode == 0x5f, status);
+                                      : compare_binary32(a, b, opcode == 0x5f, status, less_equal);
             status |= prior;
             continue;
         }

@@ -491,6 +491,9 @@ private:
         switch (map) {
         case 1:
             switch (opcode) {
+            case 0x14: return (op[prefix - 1] & 3) == 0; // VUNPCKLPS
+            case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBQ
+            case 0x55: return (op[prefix - 1] & 7) == 4; // VANDNPS YMM
             case 0x54:
                 return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM
             case 0xe6: return (op[prefix - 1] & 3) == 2;
@@ -535,7 +538,7 @@ private:
         case 3:
             return opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
                    opcode == 0x18 || opcode == 0x19 || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
-                   opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
+                   opcode == 0x17 || opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
         default:
             return false;
         }
@@ -561,7 +564,8 @@ private:
             if (op[2] == 0x13 && (op[1] & 0x7f) == 0x79 && op[3] < 0xc0) return true;
             if (op[2] == 0x10 || op[2] == 0x11) {
                 const auto pp = op[1] & 3;
-                return pp >= 2 || (!(op[1] & 4) && (pp == 1 || (op[1] & 0x78) == 0x78));
+                if (pp >= 2) return op[3] < 0xc0 || (op[1] & 4);
+                return !(op[1] & 4) && (pp == 1 || (op[1] & 0x78) == 0x78);
             }
             if (op[2] == 0x28 || op[2] == 0x29) return (op[1] & 7) != 4;
             if (op[2] == 0x2a || op[2] == 0x2c) return true;
