@@ -190,6 +190,37 @@ submission interval including services. First frame time starts at the first
 process monitor sample and includes launch qualification. Cold and warm
 refer to the entry plan, not OS file caches.
 
+## Measuring checked instruction coverage
+
+Use a scored Unicorn control with the same inputs. From the comparison
+above, run this diagnostic separately from performance trials.
+
+```bash
+PS5_FEX_MULTIBLOCK=1 PS5_FEX_PROFIT=1 PS5_FEX_VEX_PROFILE=1 \
+PS5_FEX_FAST_DISPATCH=1 PS5_FEX_TCG_SPANS=1 \
+python3 -B tools/fex_bench.py "${candidate[@]}" --coverage-only \
+  --backend fexcore --output "$PRIVATE/coverage"
+```
+
+The tool enables the continuous frontend and sets
+`PS5_FEX_COVERAGE_AFTER` to the last warmup submission. After this boundary
+the adapter disables profitability filtering, allows one charged guest
+instruction per Unicorn resume and retries FEX. Precise polls invalidate
+existing linked code at activation and reserve each instruction separately.
+Set `PS5_FEX_PRECISE_POLLS=0` to retain block reservations. Ordinary runs
+keep their previous accounting and fallback policy.
+
+`coverage.csv` lists each frame's native and charged counts. The aggregate
+in `coverage.json` divides total native retirements by all charged guest
+instructions, including fallback and service charges. The report also
+gives the lowest frame, the number of frames reaching 95%, and the shares
+of engine time in FEX and Unicorn. The remainder includes adapter costs.
+`fallback.csv` ranks exit reasons by elapsed resume time and includes guest
+instruction volume. The optional profile splits unsupported primary and
+0F opcodes into `FEX_OPCODES` and VEX forms into `FEX_VEX`. These runs
+can make millions of transitions per frame. They never produce a gameplay
+performance score.
+
 ## Fallback attribution
 
 Each FEX engine emits cumulative `FEX_FALLBACK <sequence> <json>` records
