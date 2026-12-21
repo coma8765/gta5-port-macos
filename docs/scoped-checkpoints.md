@@ -125,13 +125,36 @@ or to the mapping records used by `sceKernelVirtualQuery`. The query
 provider covers scoped VM reservations and their installed direct mappings.
 
 The scoped graphics epoch records the active display slot, flip argument,
-timestamp and whether the initial graphics state has been consumed. Recreate
+timestamp, indexed flip count and the supported compute, pixel and vertex
+user register banks, including which slots have been written. Recreate
 older archives from startup. A submission checkpoint follows publication of
 all validated stores and the virtual flip. It does not prove that any visible
-pixel changed. The synchronous executor rejects further mixed work that
-would require reconstructing inherited graphics state.
+pixel changed. The `indexed_flips` counter counts committed guest
+flips only. A uniform clear or logo background can fill a display slot and
+still leave the game without a recognizable image.
+
+After the initial graphics submission, the scoped renderer accepts a
+self-contained indexed pass with verified shader bindings and full opaque
+coverage on the first draw. It renders into shared Metal storage, tiles
+the result for the registered guest surface, then commits the surface,
+compression mask and labels together before advancing the display slot.
+A register-only update followed by releases also publishes its register
+changes only after successful label writes. Draws that require unsupported
+inherited graphics state still fail explicitly.
 
 An explicit submission capture stops before publication. Resource collection
 and write planning are diagnostic in that mode. A raw command buffer can
 still be saved when a dependency is missing. Check the capture diagnostics
 before using a snapshot for offline analysis.
+
+Use `--checkpoint-on-varied-flip` with `--checkpoint-save NEW_FILE` to
+stop after the next committed indexed flip containing more than one RGB
+color. This compares active BGRA8 pixels within each flip, ignoring alpha
+and allocation padding. It starts watching after restore. A hit is a
+candidate for visual review and does not imply a recognizable scene.
+
+The scoped CPU dispatch allowance applies from startup to the first
+committed indexed flip and between consecutive committed indexed flips.
+Restores retain the unused allowance. Labels and failed draws never renew
+it. The six-minute per-run deadline remains independent, and the service
+and event counters remain cumulative.

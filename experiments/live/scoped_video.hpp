@@ -54,8 +54,13 @@ public:
     bool fresh_graphics() const { return !graphics_started; }
     void validate_first_flip(cpu::Engine& engine, const services::ScopedMap& mappings,
                              uint32_t handle, uint32_t index) const {
+        if (graphics_started) throw std::runtime_error("invalid_scoped_surface_flip");
+        validate_surface(engine, mappings, handle, index);
+    }
+    void validate_surface(cpu::Engine& engine, const services::ScopedMap& mappings,
+                          uint32_t handle, uint32_t index) const {
         const auto* group = registration(handle);
-        if (graphics_started || !handle || blank_handle() != handle || !group || index >= group->addresses.size())
+        if (!handle || blank_handle() != handle || !group || index >= group->addresses.size())
             throw std::runtime_error("invalid_scoped_surface_flip");
         const auto attr = std::bit_cast<std::array<uint32_t,20>>(group->attribute);
         const uint64_t width = attr[3], height = attr[4];

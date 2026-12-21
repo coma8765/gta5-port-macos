@@ -1,0 +1,171 @@
+#include "scoped_indexed_plan.hpp"
+
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("scoped_indexed_plan_test_failed");
+}
+}
+
+int main() try {
+    constexpr uint32_t base = 0x1000000, dcb = base + 0x100, label = base + 0x1000;
+    constexpr uint32_t pred = base + 0x2000, descriptor = base + 0x3000;
+    gpu::SubmissionCapture capture{};
+    capture.origin = gpu::Origin::live;
+    capture.queue_id = capture.sequence = 1;
+    capture.submit_pc = 0x400000;
+    capture.resources.push_back({pred, std::vector<uint8_t>(8)});
+    capture.commands.address = dcb;
+    auto& w = capture.commands.words;
+    w = {0xc0107600, 0x240};
+    w.resize(18, 0xc0033500); // header-like data
+    w.insert(w.end(), {0xc0064900, 0x528, 0x60000000, label, 0, 0, 0, 0,
+                       0xc0021018, 4, 1, 0, 0xc0004600, 0x407});
+    const auto nop = w.size();
+    const auto scratch = dcb + uint32_t(nop + 1) * 4;
+    w.insert(w.end(), {
+        0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xc0055000, 0x40000000, 0, 0, scratch, 0, 4,
+        0xc0064900, 0x514, 0x20000000, scratch, 0, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000, scratch,
+        0xc0053c00, 0x13, scratch, 0, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103e0});
+    std::vector<size_t> offsets;
+    for (auto first : {0u, 6u}) {
+        w.insert(w.end(), {0xc0036300, 0x900000, 0, 0x80000000, 2, 0xc0087600, 0x8c});
+        w.resize(w.size() + 8);
+        offsets.push_back(w.size() + 10);
+        w.insert(w.end(), {0xc0002f00, 1, 0xc0012600, 0x800000, 0, 0xc0001300, 12,
+                           0xc0017a00, 0x20000243, 0x401, 0xc0033500, 6, first, 6, 0});
+    }
+    const auto call = w.size();
+    w.insert(w.end(), {0xc0022000, 0x31100, pred, 0, 0xc0023f01, 0x700000, 0, 0x0f200003,
+                       0xc0022000, 0x1100, 0, 0});
+    const auto flip = w.size();
+    w.insert(w.end(), {0xc004105c, 4, 1, 1, 7, 9,
+                       0xc0064900, 0x528, 0x40000000, label + 8, 0, 31, 2, 0,
+                       0xc0064900, 0x528, 0x42000000, label + 16, 0, 42, 0, 0});
+    const auto plan = plan_scoped_indexed(capture);
+    check(plan.handle == 4 && plan.index == 1 && plan.argument == (9ull << 32 | 7) &&
+          plan.draws == offsets && plan.sync.releases == 4 && plan.sync.acquires == 1 &&
+          plan.sync.waits == 1 && plan.sync.dma == 1 && plan.sync.interrupt);
+    auto reject = [&](const auto& bad) {
+        try { (void)plan_scoped_indexed(bad); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("indexed_plan_accepted_invalid_stream");
+    };
+    auto mutate = [&](size_t at, uint32_t value) {
+        auto bad = capture;
+        bad.commands.words.at(at) = value;
+        reject(bad);
+    };
+    mutate(1, 0x241);
+    mutate(20, 0x42000000); // premature interrupt
+    mutate(21, pred); // release invalidates predicate
+    mutate(nop + 33, 2); // unsatisfied wait
+    mutate(offsets[0] - 1, 0x400);
+    mutate(offsets[0], 0xc0031500); // dispatch
+    mutate(offsets[1] + 2, UINT32_MAX); // index overrun
+    mutate(call + 9, 0); // missing predicate disable
+    mutate(flip + 2, 0);
+    mutate(w.size() - 6, 0x40000000); // no EOP
+    auto bad = capture;
+    bad.resources.front().bytes[7] = 1;
+    reject(bad);
+    bad.resources.clear();
+    reject(bad);
+    bad = capture;
+    bad.commands.words.resize(offsets[1] + 4);
+    reject(bad);
+
+    // Generated guest memory only. Prove staging is separate from publication.
+    auto engine = cpu::unicorn();
+    constexpr uint64_t slot = 0x100000, page = 0x4000;
+    engine->map(slot, page, 6);
+    engine->protect_data(slot, page, 6);
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(uint64_t(base)));
+    services::ScopedMap mappings;
+    auto all = [](uint64_t, uint64_t) { return true; };
+    constexpr size_t tile = 65536, image = base + tile, extent = gpu::max_submission_bytes + tile;
+    check(!mappings.map(*engine, {.rdi=slot, .rsi=extent + 2*tile, .rdx=0x32, .rcx=0x10}, all, all));
+    engine->write(dcb, std::span(reinterpret_cast<const uint8_t*>(w.data()), w.size() * 4));
+    auto snapshot = [&] {
+        std::array<uint8_t, page> bytes{};
+        engine->read(base, bytes);
+        return bytes;
+    };
+    auto expected = snapshot();
+    std::vector<uint8_t> pixels(extent, 0xa5);
+    const auto block = std::span(pixels).first(tile);
+    auto fails = [&](std::string_view reason, auto&& action) {
+        try { action(); }
+        catch (const std::runtime_error& e) {
+            check(reason == e.what() && snapshot() == expected);
+            return;
+        }
+        throw std::runtime_error("accepted_invalid_attachment");
+    };
+    // The extra allowance is available to only one display attachment.
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        fails("scoped_write_budget", [&] { journal.stage(image, pixels); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage_attachment(image, block);
+        fails("scoped_write_budget", [&] { journal.stage(image + tile, pixels); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage_attachment(image, block);
+        fails("invalid_scoped_attachment", [&] { journal.stage_attachment(image + tile, block); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        fails("scoped_write_command_alias", [&] { journal.stage_attachment(base, block); });
+    }
+    {
+        auto aliased = capture;
+        aliased.resources.push_back({image + tile - 8, std::vector<uint8_t>(8)});
+        ScopedWriteSet journal(*engine, mappings, aliased, descriptor);
+        fails("scoped_write_input_alias", [&] { journal.stage_attachment(image, block); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage_attachment(image, block);
+        fails("partial_scoped_write_overlap", [&] { journal.stage(image + 8, block.first(8)); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        stage_scoped_indexed_sync(plan, journal, [] { return uint64_t{10}; });
+        journal.stage_attachment(image, block);
+        std::vector<uint8_t> prior(tile);
+        engine->read(image, prior);
+        prior.back() ^= 1;
+        engine->write(image + tile - 1, std::span(prior).last(1));
+        fails("stale_scoped_write_target", [&] { journal.commit(); });
+        std::vector<uint8_t> after(tile);
+        engine->read(image, after);
+        check(after == prior);
+    }
+    ScopedWriteSet writes(*engine, mappings, capture, descriptor);
+    unsigned samples = 0;
+    stage_scoped_indexed_sync(plan, writes, [&] { return uint64_t{55} + samples++; });
+    check(writes.size() == 5 && samples == 1 && snapshot() == expected);
+    writes.stage_attachment(image, pixels);
+    writes.commit();
+    std::vector<uint8_t> actual(extent);
+    engine->read(image, actual);
+    check(actual == pixels);
+    const std::array<uint64_t, 3> values{55, 2ull << 32 | 31, 42};
+    std::memcpy(expected.data() + (label - base), values.data(), sizeof(values));
+    expected[scratch - base] = 1;
+    check(snapshot() == expected && !engine->began_execution());
+    return 0;
+} catch (const std::runtime_error& e) {
+    if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

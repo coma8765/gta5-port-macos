@@ -1,0 +1,102 @@
+#pragma once
+#include "../gpu/scoped_indexed.hpp"
+#include "checkpoint/archive.hpp"
+#include "gpu/guest_surface_write.hpp"
+#include "scoped_indexed_draw.hpp"
+#include "scoped_indexed_plan.hpp"
+#include "scoped_resources.hpp"
+#include "scoped_video.hpp"
+#include "scoped_release.hpp"
+
+namespace ps5::runtime::live_profile {
+// Exact compiler specialization keys, not an image or command-stream key.
+// Any changed instruction, entry or allocation needs independent lowering.
+inline void check_indexed_stage(const gpu::SubmissionCapture& capture, cpu::Engine& engine,
+                                const services::ScopedShader& shaders, auto&& owned,
+                                std::span<const uint8_t> code, uint32_t slot, bool coverage) {
+    auto it = std::ranges::find_if(capture.resources, [&](const auto& r) {
+        return code.data() == r.bytes.data() && code.size() == r.bytes.size();
+    });
+    if (it == capture.resources.end() || it->address % 256)
+        throw std::runtime_error("invalid_indexed_entry");
+    const auto addr = it->address;
+    const auto registered = shaders.verified_program(engine.memory(),
+        {slot, uint32_t(addr >> 8), slot + 1, uint32_t(addr >> 40)}, owned);
+    if (!registered || registered->record.code != addr || registered->sizes.code != code.size())
+        throw std::runtime_error("unverified_indexed_program");
+    constexpr std::string_view primitive = "1194ac4628cfb90977b25179546658540ec592e1b89554cffac822ba046f7122";
+    constexpr std::string_view pixel = "643cd3c278a60fa0a1c69d13eb6f2bb0ebc6297a936003c140812f53bfb91146";
+    checkpoint::Hash hash;
+    hash.add(code.data(), code.size());
+    std::string key;
+    constexpr char hex[] = "0123456789abcdef";
+    for (auto v : hash.finish()) {
+        key += hex[v >> 4];
+        key += hex[v & 15];
+    }
+    constexpr std::string_view coverage_vs = "2d2e86d5a74aa23de56dfd91645953a6adc4580d1920d26c685eab7087368f5f";
+    constexpr std::string_view coverage_ps = "5a499d3bf0ca63b9bc31d89ae80df45ff3261227893cb0c1476ef1611477a480";
+    if (key != (slot == 0xc8 ? (coverage ? coverage_vs : primitive) : (coverage ? coverage_ps : pixel)))
+        throw std::runtime_error("unsupported_indexed_program");
+}
+
+inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const services::ScopedMap& mappings,
+        const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
+        gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
+        auto&& owned, auto&& counter, bool* varied) {
+    ScopedResourceState fresh;
+    auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
+                     .indexed_dependencies();
+    if (!extra.missing.empty() || !extra.overflow.empty())
+        throw std::runtime_error("incomplete_indexed_dependencies");
+    const auto plan = plan_scoped_indexed(capture);
+    video.validate_surface(engine, mappings, plan.handle, plan.index);
+    const auto& group = *video.registration(plan.handle);
+    const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
+    const auto width = attr[3], height = attr[4];
+    const auto target = group.addresses[plan.index];
+    const gpu::OfflineDisplay display{plan.handle, width, height, group.addresses, attr[1], attr[5], attr[8]};
+    display.validate();
+    const auto surface = gpu::rgba_tiles(target, width, height);
+    if (attr[1] || attr[8] || surface.size > (64u << 20))
+        throw std::runtime_error("unsupported_indexed_display");
+    indexed_detail::Bank final_sh;
+    const auto draws = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height, &final_sh);
+    if (draws.empty() || draws.size() != plan.draws.size())
+        throw std::runtime_error("incomplete_indexed_draws");
+    const auto mask = draws.front().mask_address;
+    const auto mask_size = draws.front().mask_bytes;
+    std::vector<gpu::ScopedIndexedDraw> inputs;
+    for (const auto& draw : draws) {
+        if (draw.offset != plan.draws[inputs.size()] || draw.mask_address != mask ||
+            draw.mask_bytes != mask_size)
+            throw std::runtime_error("inconsistent_indexed_attachment");
+        check_indexed_stage(capture, engine, shaders, owned, draw.vertex_code, 0xc8, !draw.coverage.empty());
+        check_indexed_stage(capture, engine, shaders, owned, draw.fragment_code, 8, !draw.coverage.empty());
+        inputs.push_back({draw.indices, draw.vertices, draw.vertex_uniform, draw.fragment_uniform, draw.texture, draw.coverage});
+    }
+    auto pending = registers;
+    // The binder folds direct and indirect writes in issue order. Only
+    // persistent user-data banks survive this self-contained draw pass.
+    for (const auto& [reg, value] : final_sh)
+        (void)pending.update(reg, std::span(&value, 1));
+    ScopedWriteSet journal(engine, mappings, capture, descriptor);
+    // Fully opaque first-pass coverage is checked by Metal. Preserve tile
+    // padding and mark the fully materialized, uncompressed surface expanded
+    // (AnyPS5 Draw.cpp materializeCmaskClearOf).
+    auto linear = gpu::render_scoped_indexed(width, height, inputs);
+    std::vector<uint8_t> tiled(surface.size);
+    if (engine.memory().read(target, tiled) != cpu::CopyResult::ok)
+        throw std::runtime_error("unreadable_indexed_target");
+    gpu::write_guest_surface(surface, linear, tiled);
+    journal.stage_attachment(target, tiled);
+    journal.stage(mask, std::vector<uint8_t>(mask_size, 0xff));
+    stage_scoped_indexed_sync(plan, journal, clock_ticks);
+    const auto ticks = counter();
+    journal.commit();
+    registers = pending;
+    video.retire_validated_flip(plan.index, plan.argument, ticks);
+    if (varied) *varied = gpu::indexed_rgb_varies(linear);
+    return plan.sync;
+}
+}

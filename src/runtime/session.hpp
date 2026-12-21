@@ -378,6 +378,11 @@ public:
     bool has_runnable() const { return !runnable.empty(); }
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
+    // Scoped execution uses a dispatch budget between completed indexed
+    // flips. Keep the original per-invocation deadline and cancellation.
+    // The checkpoint stores this interval's ticks. Lifetime call and event
+    // counts belong to the scoped dispatcher and continue monotonically.
+    void begin_scoped_flip_interval() { elapsed = 0; }
     unsigned fast_service_ret_count() const { return fast_service_returns; }
     void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout,
                               bool preserve_join_time, bool live_progression) {

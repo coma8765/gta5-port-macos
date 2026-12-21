@@ -1,4 +1,5 @@
 #pragma once
+#include "scoped_scissors.hpp"
 #include "scoped_child_draw.hpp"
 #include "scoped_compute.hpp"
 #include "scoped_graphics_plan.hpp"
@@ -68,7 +69,13 @@ inline ScopedGraphicsResult stage_scoped_graphics(const gpu::SubmissionCapture& 
                     std::array<uint32_t,2> pair;
                     std::memcpy(pair.data(), data.data() + off, 8);
                     require(pair[0] <= 0xffff);
-                    if (p[0] == 0xc0039f00) continue; // child pushes a cleared CX bank
+                    if (p[0] == 0xc0039f00) {
+                        // A child pushes a cleared CX bank. Parent scissor
+                        // state can survive until the next indexed draw.
+                        for (const auto& [reg, value] : initial_scissors)
+                            if (pair[0] == reg) require(pair[1] == value);
+                        continue;
+                    }
                     require(pair[0] < 0x400);
                     bank[pair[0]] = pair[1];
                 }

@@ -14,6 +14,7 @@
 #include "scoped_shader_image.hpp"
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
+#include "scoped_indexed.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
@@ -46,7 +47,7 @@ struct Progress {
     bool saved{};
     std::array<uint32_t, compute_end> serials{};
     uint32_t guest_queue{}, first_opcode{};
-    uint64_t retired_dma{}, retired_waits{}, retired_acquires{};
+    uint64_t retired_dma{}, retired_waits{}, retired_acquires{}, indexed_flips{};
     uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
@@ -76,7 +77,7 @@ struct Progress {
         ar(workers_started, worker_create_errors, workers_exited, worker_calls, fallback_calls,
            calls, pc, trap, caller, fault, map_prot, map_bytes, map_result, mapped_bytes,
            rejected_at_bytes, fill_bytes, batches, batch_result, serials, guest_queue, first_opcode,
-           retired_submissions, retired_releases, retired_dma, retired_waits, retired_acquires, synchronized, graphics,
+           retired_submissions, retired_releases, retired_dma, retired_waits, retired_acquires, indexed_flips, synchronized, graphics,
            suspend_points, release_packets, acquire_packets,
            command_words, agc_version, defaults_queries, shader_calls, nid, busiest_return,
            busiest_count, window_end, events);
@@ -101,6 +102,7 @@ struct Progress {
                   << ",\"retired_submissions\":" << retired_submissions << ",\"retired_releases\":" << retired_releases
                   << ",\"retired_dma\":" << retired_dma << ",\"retired_waits\":" << retired_waits
                   << ",\"retired_acquires\":" << retired_acquires
+                  << ",\"indexed_flips\":" << indexed_flips
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
@@ -266,9 +268,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
+    bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted) {
-        if (options.save && !options.failure && ((options.calls && progress.calls == options.calls) ||
+        if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized) || options.before_event == progress.events + 1)) {
             if (options.expected_prefix && options.expected_prefix != progress.prefix)
@@ -496,21 +499,29 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         result = execute_scoped_sync(engine, mappings, capture, clock_ticks,
                                                      descriptor, video.blank_handle());
                     } catch (const std::runtime_error& e) {
-                        if (compute || std::string_view(e.what()) != "unsupported_scoped_submission" ||
-                            !video.fresh_graphics()) throw;
-                        const auto units = plan_scoped_graphics(words, capture.commands.address);
-                        std::vector<ScopedDispatchState> states;
-                        capture_scoped_state(engine, mappings, shaders, descriptor, capture,
-                            [&](uint64_t at, uint64_t bytes, bool code) {
-                                return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                            }, &states);
-                        ScopedWriteSet journal(engine, mappings, capture, descriptor);
-                        const auto pending_flip = stage_scoped_graphics(capture, units, states, journal, clock_ticks);
-                        video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
-                        const auto ticks = counter.read();
-                        journal.commit();
-                        video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
-                        result = pending_flip.sync;
+                        if (compute || std::string_view(e.what()) != "unsupported_scoped_submission") throw;
+                        if (!video.fresh_graphics()) {
+                            result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
+                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
+                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr);
+                            ++progress.indexed_flips;
+                            session.begin_scoped_flip_interval();
+                        } else {
+                            const auto units = plan_scoped_graphics(words, capture.commands.address);
+                            std::vector<ScopedDispatchState> states;
+                            capture_scoped_state(engine, mappings, shaders, descriptor, capture,
+                                [&](uint64_t at, uint64_t bytes, bool code) {
+                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                                }, &states);
+                            ScopedWriteSet journal(engine, mappings, capture, descriptor);
+                            const auto pending_flip = stage_scoped_graphics(capture, units, states, journal, clock_ticks);
+                            video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
+                            const auto ticks = counter.read();
+                            journal.commit();
+                            video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
+                            result = pending_flip.sync;
+                        }
                         graphics = true;
                     }
                     if (result.blank_flip) video.retire_blank(counter.read());
@@ -933,7 +944,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services16-agc-providers/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services19-indexed-mask-clock/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

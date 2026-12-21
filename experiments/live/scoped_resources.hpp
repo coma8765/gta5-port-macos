@@ -1,4 +1,5 @@
 #pragma once
+#include "../gpu/scoped_mip.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/indexed_attributes.hpp"
@@ -55,6 +56,7 @@ class Snapshotter {
     ScopedResourceState& queue;
     size_t fork_budget = 1u << 20; // aggregate register entries copied
     const gpu::OfflineDisplay* display;
+    bool indexed_inputs = false;
     CapturedResources result;
     size_t indirect_budget = 4ull << 20;
     std::set<Address> active_buffers;
@@ -300,6 +302,10 @@ class Snapshotter {
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
+                } else if (d[3] == 0x90990f2e && bank == 0xc && !i) {
+                    if (auto image = at<8>(state.sh, bank); image && gpu::scoped_mip_descriptor(*image))
+                        fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
+                    i += 4;
                 } else if (d[3] == 0x90100fac) {
                     if (auto image = at<8>(state.sh, bank + i)) standard_256_image(*image);
                 } else if (d[3] == 0x90000fac) {
@@ -332,6 +338,7 @@ class Snapshotter {
             if (auto selectors = at<2>(state.sh, 0x96); selectors && pointer(*selectors))
                 fetch(pointer(*selectors), 8);
         }
+        if (indexed_inputs) return; // Display attachment and CMASK are journal outputs.
         depth_targets(state);
         for (Word i = 0; i < 8; ++i) {
             auto base = at<1>(state.cx, 0x318 + i*15);
@@ -525,7 +532,7 @@ class Snapshotter {
             if (n >= 4 && (p[1] & 16)) fetch(addr(2), op == 0x93 ? 8 : 4);
             break;
         case 0x49:
-            if (n == 8 && addr(3) && (p[2] >> 29)) fetch(addr(3), (p[2] >> 29) == 1 ? 4 : 8);
+            if (!indexed_inputs && n == 8 && addr(3) && (p[2] >> 29)) fetch(addr(3), (p[2] >> 29) == 1 ? 4 : 8);
             break;
         case 0x46:
             if (n == 4 && addr(2)) fetch(addr(2), (p[1] & 63) == 0x39 ? 248 : 8);
@@ -631,6 +638,13 @@ public:
     Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
                 const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration)
         : engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration) {}
+
+    CapturedResources indexed_dependencies() {
+        // Preserve all reads, including an input that aliases a release label.
+        // The write journal must reject such a label before publication.
+        indexed_inputs = true;
+        return capture();
+    }
 
     CapturedResources capture() {
         static_assert(std::endian::native == std::endian::little);

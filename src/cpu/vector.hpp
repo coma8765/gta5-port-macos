@@ -185,6 +185,8 @@ inline bool multiply_scalar(Word& dst, Word rhs, uint32_t& mxcsr, bool accelerat
     return true;
 }
 
+#include "vector_double.hpp"
+
 inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0, bool accelerated=false) {
     using Vector = std::array<uint32_t, 8>;
     auto read = [&](int id, auto& value) { return uc_reg_read(uc, id, &value) == UC_ERR_OK; };
@@ -240,9 +242,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool direct = mod == 3;
     const bool extended_index = vex3 && !(op[1] & 64);
     const bool sib = !direct && low == 4;
+    const bool scalar_double = map == 1 && pp == 3 && !wide &&
+        (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e);
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
         (opcode == 0x5c || (!direct && (opcode == 0x58 || opcode == 0x59)));
+    const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
+        (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
     const bool scalar_fma = map == 2 && pp == 1 && !wide && (opcode & 0xf9) == 0xa9;
+    const bool double_convert = map == 1 && ((pp == 2 && opcode == 0xe6) || (pp == 1 && opcode == 0x5a));
+    const bool double_binary = map == 1 && pp == 1 && (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c);
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && !pp &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || (wide && (opcode == 0x5f || opcode == 0xc2)));
@@ -308,9 +316,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool dup_high = map == 1 && pp == 2 && !lhs && opcode == 0x16;
     // VPBLENDD and VBLENDPS select identical 32-bit lanes without conversion.
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
-    const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b && (wide || direct);
+    const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
-    if ((sib || extended_index) && !scalar_binary && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
+    if ((sib || extended_index) && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -355,12 +363,16 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     using Kind = detail::VectorKind;
     Kind kind;
     unsigned length = wide ? 32 : 16;
-    if (scalar_binary) {
+    if (scalar_binary || scalar_double) {
         kind = Kind::float_lanes;
-        length = 4;
-    } else if (scalar_fma) {
+        length = scalar_double ? 8 : 4;
+    } else if (scalar_fma || packed_fma) {
         kind = Kind::scalar_fma;
-        length = w ? 8 : 4;
+        if (scalar_fma) length = w ? 8 : 4;
+    } else if (double_convert || double_binary) {
+        if (double_convert && lhs) return {};
+        if (opcode == 0xe6) length /= 2;
+        kind = Kind::float_lanes;
     } else if (float_convert || float_binary) {
         if (float_convert && lhs) return {};
         kind = Kind::float_lanes;
@@ -594,7 +606,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             uint64_t source{};
             if (!read(bases[rm], source)) return {};
             rhs[0] = static_cast<uint32_t>(source);
-        } else if (!scalar_fma && !read(UC_X86_REG_YMM0 + rm, rhs)) return {};
+        } else if (!scalar_fma && !packed_fma && !read(UC_X86_REG_YMM0 + rm, rhs)) return {};
     } else {
         uint64_t address = next;
         if (sib) {
@@ -626,6 +638,28 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         }
         if (store) return {next};
     }
+    if (scalar_double) {
+        std::array<uint64_t, 4> lanes{};
+        uint32_t status{};
+        if (!read(UC_X86_REG_XMM0 + lhs, lanes) || !read(UC_X86_REG_MXCSR, status)) return {};
+        const auto original = status;
+        if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
+        const auto right = std::bit_cast<decltype(lanes)>(rhs)[0];
+        if (opcode == 0x5e) {
+            if (!divide_binary64(lanes[0], right, status)) return {0, {}, "double_host_environment_failed"};
+        } else if (opcode == 0x59) {
+            if (!multiply_scalar(lanes[0], right, status, accelerated)) return {0, {}, "unsupported_vmulsd"};
+        } else {
+            const uint64_t flip = opcode == 0x5c ? uint64_t{1} << 63 : 0;
+            uint64_t sum = std::bit_cast<uint64_t>(1.0);
+            if (!fma213_nonfinite(sum, lanes[0], right, status, uint64_t{}, flip) &&
+                !fused_scalar(sum, lanes[0], right ^ flip, status, accelerated))
+                return {0, {}, "double_host_environment_failed"};
+            lanes[0] = sum;
+        }
+        if (!commit_scalar(lanes.data(), status, original)) return {};
+        return {next};
+    }
     // VADDSS/VMULSS m32 and VSUBSS register or memory take the first operand and lanes 1..3 from
     // VEX.vvvv. The zero-initialized upper half clears YMMH on commit.
     if (scalar_binary) {
@@ -648,37 +682,71 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!commit_scalar(value.data(), mxcsr, original)) return {};
         return {next};
     }
-    // FMA213 reads the destination and multiplier before writing. An m32/m64
-    // addend has already passed the same checked read as other memory operands.
+    // Snapshot all three sources before writing any lane. A checked memory
+    // operand supplies exactly the scalar or packed width selected above.
     if (kind == Kind::scalar_fma) {
         auto apply = [&](auto word) -> const char* {
             using Word = decltype(word);
             alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> dst{};
-            alignas(uint64_t) std::array<Word, 16 / sizeof(Word)> a{}, b{};
+            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> a{}, b{};
             uint32_t mxcsr{};
-            const int inputs[]{UC_X86_REG_XMM0 + reg, UC_X86_REG_XMM0 + lhs,
-                               UC_X86_REG_MXCSR, UC_X86_REG_XMM0 + rm};
+            const int bank = wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0;
+            const int inputs[]{bank + reg, bank + lhs,
+                               UC_X86_REG_MXCSR, bank + rm};
             void* sources[]{dst.data(), a.data(), &mxcsr, b.data()};
-            if (!try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(),
-                                      rm, direct ? b.data() : nullptr) &&
+            if ((packed_fma || !try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(),
+                                      rm, direct ? b.data() : nullptr)) &&
                 uc_reg_read_batch(uc, inputs, sources, direct ? 4 : 3) != UC_ERR_OK)
                 return "fma_state_unreadable";
-            if (!direct) b[0] = std::bit_cast<std::array<Word, 32 / sizeof(Word)>>(rhs)[0];
+            if (!direct) b = std::bit_cast<decltype(b)>(rhs);
             const auto original = mxcsr;
             if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
             constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
             const Word product_sign_flip = opcode & 4 ? sign : 0;
             const Word addend_sign_flip = opcode & 2 ? sign : 0;
-            if (!fma213_nonfinite(dst[0], a[0], b[0], mxcsr, product_sign_flip, addend_sign_flip)) {
-                dst[0] ^= product_sign_flip;
-                if (!fused_scalar(dst[0], a[0], b[0] ^ addend_sign_flip, mxcsr, accelerated))
-                    return "fma_host_environment_failed";
+            for (unsigned i = 0; i < length / sizeof(Word); ++i) {
+                // fma213_nonfinite selects NaNs in multiplier, multiplicand,
+                // addend order. Arrange each permutation before sign changes.
+                Word x = dst[i], y = a[i], z = b[i];
+                if ((opcode >> 4) == 9) { y = dst[i]; x = b[i]; z = a[i]; }
+                if ((opcode >> 4) == 11) { x = b[i]; z = dst[i]; }
+                if (!fma213_nonfinite(x, y, z, mxcsr, product_sign_flip, addend_sign_flip)) {
+                    x ^= product_sign_flip;
+                    if (!fused_scalar(x, y, z ^ addend_sign_flip, mxcsr, accelerated))
+                        return "fma_host_environment_failed";
+                }
+                dst[i] = x;
             }
             if (!commit_scalar(dst.data(), mxcsr, original))
                 return "fma_state_write_failed";
             return nullptr;
         };
         if (const auto* reason = w ? apply(uint64_t{}) : apply(uint32_t{})) return {0, {}, reason};
+        return {next};
+    }
+    if (double_convert || double_binary) {
+        uint32_t status{};
+        if (!read(UC_X86_REG_MXCSR, status)) return {};
+        const auto original = status;
+        if (opcode == 0xe6) {
+            // All signed 32-bit integers have exact binary64 representations.
+            std::array<double, 4> result{};
+            for (int i = 0; i < (wide ? 4 : 2); ++i) result[i] = std::bit_cast<int32_t>(rhs[i]);
+            value = std::bit_cast<Vector>(result);
+        } else {
+            if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
+            if (opcode == 0x5a) {
+                const auto source = std::bit_cast<std::array<uint64_t, 4>>(rhs);
+                for (int i = 0; i < (wide ? 4 : 2); ++i)
+                    value[i] = detail::narrow_binary64(source[i], status);
+            } else {
+                Vector left{};
+                if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+                if (auto reason = packed_double(opcode, left, rhs, value, status, accelerated, wide))
+                    return {0, {}, reason};
+            }
+        }
+        if (!commit_scalar(value.data(), status, original)) return {};
         return {next};
     }
     if (kind == Kind::float_lanes) {

@@ -1,0 +1,298 @@
+#pragma once
+#include "../gpu/scoped_mip.hpp"
+#include "scoped_scissors.hpp"
+
+#include "gpu/indexed_attributes.hpp"
+#include "gpu/submission.hpp"
+#include "gpu/tiled.hpp"
+#include "scoped_indirect.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace ps5::runtime::live_profile {
+
+// Byte spans borrow the immutable submission. Indices are relative to the
+// beginning of vertices, which may be an interior slice of a larger stream.
+struct ScopedIndexedDraw {
+    std::vector<uint32_t> indices;
+    std::span<const uint8_t> vertices, vertex_uniform, fragment_uniform, texture;
+    std::span<const uint8_t> vertex_code, fragment_code;
+    size_t offset{};
+    uint64_t mask_address{};
+    size_t mask_bytes{};
+    std::span<const uint8_t> coverage{};
+};
+
+namespace indexed_detail {
+using Bytes = std::span<const uint8_t>;
+using W = uint32_t;
+using A = uint64_t;
+using Bank = std::map<W,W>;
+
+inline void require(bool condition) {
+    if (!condition) throw std::runtime_error("unsupported_scoped_indexed_draw");
+}
+
+inline W get(const Bank& bank, W index) {
+    const auto it = bank.find(index);
+    require(it != bank.end());
+    return it->second;
+}
+
+template<class T>
+T load(Bytes bytes, size_t offset) {
+    require(offset <= bytes.size() && sizeof(T) <= bytes.size() - offset);
+    T result;
+    std::memcpy(&result, bytes.data() + offset, sizeof(T));
+    return result;
+}
+
+// ScopedShader registration permits variable-size primitive headers. Resolve
+// the relocated sections and unique adjacent program pair within the exact
+// header allocation. Code identity still requires an ISA decoder downstream.
+inline Bytes program(const gpu::SubmissionCapture& capture, const Bank& sh, bool primitive) {
+    const W lo = primitive ? 0xc8 : 8;
+    const W low = get(sh, lo), high = get(sh, lo + 1);
+    const A entry = (A(high & 255) << 40) | (A(low) << 8);
+    require(entry != 0);
+    Bytes result;
+    for (const auto& [header, storage] : capture.resources) {
+        const Bytes b = storage;
+        if (b.size() < 96 || b[90] != (primitive ? 2 : 1) ||
+            load<W>(b, 0) != 0x34333231 || load<W>(b, 4) != 0x18) continue;
+        const auto base = load<A>(b, 16);
+        const auto length = load<W>(b, 68);
+        if (entry < base || entry - base >= length) continue;
+        require(header && !(header % 8) && b.size() <= 65536 && load<W>(b, 64) == b.size());
+        require(base && !(base % 256) && !(length % 4));
+        gpu::check_resource_range(header, b.size());
+        gpu::check_resource_range(base, length);
+        std::vector<std::pair<size_t,size_t>> sections;
+        auto section = [&](size_t field, size_t bytes, size_t alignment) -> size_t {
+            const A address = load<A>(b, field);
+            if (!address && !bytes) return 0;
+            require(address >= header + 96 && !(address % alignment) &&
+                    address - header <= b.size() && bytes <= b.size() - (address - header));
+            const size_t start = address - header;
+            if (bytes) {
+                for (auto [begin,end] : sections) require(start >= end || start + bytes <= begin);
+                sections.emplace_back(start, start + bytes);
+            }
+            return start;
+        };
+        const size_t user = section(8, load<A>(b, 8) ? 56 : 0, 8);
+        section(24, 8u * b[91], 4);
+        const size_t table = section(32, 8u * b[92], 4);
+        section(40, load<uint16_t>(b, 88), 4);
+        section(48, 4ull * load<W>(b, 80), 4);
+        section(56, 4u * load<uint16_t>(b, 86), 4);
+        if (user) for (size_t i = 0; i < 5; ++i)
+            section(user + i*8, 2u * load<uint16_t>(b, user + 44 + i*2), 2);
+        bool found = false;
+        for (size_t i = 0; i < b[92]; ++i) {
+            const size_t pos = table + i*8;
+            const W reg = load<W>(b, pos);
+            require(reg != lo + 1);
+            if (reg != lo) continue;
+            require(!found && i+1 < b[92] && load<W>(b, pos+8) == lo + 1);
+            found = load<W>(b, pos+4) == low && load<W>(b, pos+12) == high;
+            require(found);
+            ++i;
+        }
+        require(found && result.empty());
+        auto code = std::ranges::find(capture.resources, base, &gpu::Resource::address);
+        require(code != capture.resources.end() && code->bytes.size() == length);
+        result = Bytes(code->bytes).subspan(entry-base);
+    }
+    require(!result.empty());
+    return result;
+}
+} // namespace indexed_detail
+
+// Only resolves draw inputs. The caller must verify stage semantics, queue
+// effects (including prior writes to inputs or predicates), display ownership
+// and initial attachment contents before consuming the returned records.
+inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
+    const gpu::SubmissionCapture& capture, uint32_t handle, uint32_t slot,
+    uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr) {
+    using namespace indexed_detail;
+    static_assert(std::endian::native == std::endian::little);
+    gpu::validate_submission(capture, gpu::Layout::disjoint);
+    require(capture.queue_id == 1 && handle && slot < 2);
+    const auto surface = gpu::rgba_tiles(target, width, height);
+    std::vector<gpu::Snapshot> memory;
+    for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+    auto fetch = [&](A address, size_t bytes) {
+        require(address && !(address % 4));
+        return gpu::resource_range(address, bytes, memory);
+    };
+    auto disjoint = [&](A address, size_t bytes) {
+        gpu::check_resource_range(address, bytes);
+        auto check = [&](A base, size_t size) {
+            if (size) require(base >= address + bytes || (base < address && size <= address - base));
+        };
+        for (auto& r : capture.resources) check(r.address, r.bytes.size());
+        for (auto buf : {&capture.commands, &capture.vertex, &capture.fragment})
+            check(buf->address, buf->words.size()*4);
+    };
+    disjoint(target, surface.size);
+    Bank cx, sh, uc;
+    W pixel_words = 0;
+    cx.insert(initial_scissors.begin(), initial_scissors.end());
+    auto c = [&](W i) { return get(cx, i); };
+    auto address = [&](W lo, W hi) {
+        require(c(hi) < 256);
+        return (A(c(hi)) << 40) | (A(c(lo)) << 8);
+    };
+    std::vector<ScopedIndexedDraw> draws;
+    const std::span<const W> words = capture.commands.words;
+    A base{};
+    W capacity{}, instances{};
+    size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
+    bool waited = false, flipped = false, child = false;
+    for (size_t i = 0; i < words.size();) {
+        const W op = words[i];
+        size_t n = 2 + ((op >> 16) & 0x3fff);
+        require(n <= words.size() - i);
+        const auto p = words.subspan(i, n);
+        switch (op) {
+        case 0xc0039f00: case 0xc0036300: case 0xc0036400: {
+            require(!flipped && !child && p[3] == 0x80000000 && p[4] && p[4] <= pairs_left);
+            pairs_left -= p[4];
+            auto& bank = op == 0xc0039f00 ? cx : op == 0xc0036300 ? sh : uc;
+            auto table = fetch(A(p[1]) | (A(p[2]) << 32), 8ull*p[4]);
+            for (size_t j = 0; j < table.size(); j += 8) {
+                const auto reg = load<W>(table,j);
+                require(reg < 0x400);
+                bank[reg] = load<W>(table,j+4);
+            }
+            break;
+        }
+        case 0xc0087600: case 0xc0107600: case 0xc0147600:
+            require(!flipped && !child && (n == 10 ? p[1] == 0x8c : (p[1] == 12 || (n == 18 && p[1] == 0x240))));
+            if (p[1] == 12) pixel_words = n - 2;
+            for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
+            break;
+        case 0xc0002f00: instances = p[1]; break;
+        case 0xc0012600: base = p[1] | (A(p[2]) << 32); break;
+        case 0xc0001300: capacity = p[1]; break;
+        case 0xc0017a00:
+            require(p[1] == 0x20000243 && p[2] == 0x401);
+            uc[0x243] = p[2];
+            break;
+        case 0xc0021018:
+            require(!waited && draws.empty() && p[1] == handle && p[2] == slot && !p[3]);
+            waited = true;
+            break;
+        case 0xc0022000: {
+            require(!child && !flipped && !draws.empty() && words.size() - i >= 12);
+            const auto jump = scoped_predicated_jump(words.subspan(i, 12));
+            require(load<A>(fetch(jump.predicate, 8), 0) == 0);
+            n = 12;
+            child = true;
+            break;
+        }
+        case 0xc004105c:
+            require(!flipped && !draws.empty() && p[1] == handle && p[2] == slot && p[3] == 1);
+            flipped = true;
+            break;
+        case 0xc0033500: {
+            require(waited && !flipped && !child && instances == 1 && base && !(base % 4));
+            require(get(uc,0x242) == 4 && get(uc,0x243) == 0x401 && get(uc,0x24a) == 0);
+            const W count = p[3];
+            require(count && count % 3 == 0 && p[1] == count && !p[4] &&
+                    p[2] <= capacity && count <= capacity - p[2] && count <= indices_left);
+            indices_left -= count;
+            gpu::check_resource_range(base, 4ull*capacity);
+            require(address(0x318,0x390) == target && c(0x31b) == 0 && c(0x31c) == 0xa828 &&
+                    c(0x31d) == 0 && c(0x31e) == 0x48 && c(0x3b8) == 0x4dc6c000 &&
+                    c(0x3b0) == (((width-1) << 14) | (height-1)));
+            require(address(0x321,0x3a0) == target && !c(0x323) && !c(0x324) && !c(0x325));
+            const bool coverage = pixel_words == 20;
+            require(pixel_words == 16 || coverage);
+            require(c(0x1e0) == (coverage ? 0x61070504 : 0x65010504) && c(0x8e) == 15 && c(0x8f) == 15 && c(0x1c5) == 4 &&
+                    !c(0x200) && !c(0x201) && c(0x203) == 0x10 && c(0x204) == 0x1080000 &&
+                    c(0x205) == 0x240 && c(0x292) == 2);
+            require(c(0x191) == 0 && c(0x192) == 3 && c(0x1b6) == 2 &&
+                    c(0x1b3) == 2 && c(0x1b4) == 2 && c(0x1b8) == 0x1000000);
+            const W extent = (height << 16) | width;
+            require(!c(0xc) && c(0xd) == extent && !c(0x94) && c(0x95) == extent);
+            // Graphics/src/State.cpp intersect uses 15-bit coordinates for
+            // the window and generic scissors. TL bit 31 disables offset.
+            require(!c(0x80));
+            for (W reg : {0x81u, 0x90u}) {
+                const W tl = c(reg), br = c(reg+1);
+                require(!(tl & 0x7fffffffu) && !(br & 0x80008000u) &&
+                        (br & 0x7fffu) >= width && (br >> 16) >= height);
+            }
+            const std::array viewport{width*0.5f, width*0.5f, height*-0.5f, height*0.5f, 1.f, 0.f};
+            for (W j = 0; j < viewport.size(); ++j)
+                require(std::bit_cast<float>(c(0x10f+j)) == viewport[j]);
+
+            ScopedIndexedDraw draw;
+            draw.offset = i;
+            draw.mask_address = address(0x31f,0x398);
+            draw.mask_bytes = 4096ull * ((width+1023)/1024) * ((height+511)/512);
+            require(draw.mask_address && !(draw.mask_address % 4096));
+            disjoint(draw.mask_address, draw.mask_bytes);
+            require(draw.mask_address >= target + surface.size || draw.mask_address + draw.mask_bytes <= target);
+            require(draws.empty() || draws.front().mask_address == draw.mask_address);
+            require(get(sh,0x8b) == 0x30010 && get(sh,0xb) == (coverage ? 0x28 : 0x20));
+            draw.vertex_code = program(capture, sh, true);
+            draw.fragment_code = program(capture, sh, false);
+            const auto raw = fetch(base + 4ull*p[2], 4ull*count);
+            draw.indices.resize(count);
+            std::memcpy(draw.indices.data(), raw.data(), raw.size());
+            std::array<W,8> vs{};
+            for (W j = 0; j < vs.size(); ++j) vs[j] = get(sh,0x8c+j);
+            const auto view = gpu::resolve_indexed_attributes(vs, draw.indices, fetch);
+            draw.vertices = fetch(view.selected_address, view.selected_bytes);
+            draw.vertex_uniform = fetch(view.uniform, 64);
+            for (auto& index : draw.indices) index -= view.first;
+
+            auto uniform = [&](W slot, W records) {
+                const W ctrl = get(sh,slot+1);
+                require((ctrl >> 16) == 16 && get(sh,slot+2) == records && get(sh,slot+3) == 0x4dfac);
+                return fetch(get(sh,slot) | (A(ctrl & 65535) << 32), 16 * records);
+            };
+            if (coverage) {
+                std::array<W,8> image{};
+                for (W j = 0; j < image.size(); ++j) image[j] = get(sh,12+j);
+                require(gpu::scoped_mip_descriptor(image));
+                require(get(sh,20) == 0x600 && get(sh,21) == 0xfff000 &&
+                        get(sh,22) == 0x6f00000 && !get(sh,23));
+                draw.texture = fetch(A(image[0]) << 8, gpu::scoped_mip_bytes);
+                draw.coverage = uniform(28,4);
+                draw.fragment_uniform = uniform(24,2);
+            } else {
+                // One 8x8 standard-256 block, 1x1 RGBA8 image and clamp sampler.
+                const std::array<W,11> image{0x03800000,0,0x90100fac,0,0x700000,0,0,
+                                             0x92,0xfff000,0x6500000,0};
+                for (W j = 0; j < image.size(); ++j) require(get(sh,13+j) == image[j]);
+                draw.texture = fetch(A(get(sh,12)) << 8, 256).first(4);
+                draw.fragment_uniform = uniform(24,1);
+            }
+            draws.push_back(std::move(draw));
+            break;
+        }
+        // Non-draw effects are validated and retired separately by the caller.
+        case 0xc0064900: case 0xc0004600: case 0xc0081000: case 0xc0055000:
+        case 0xc0053c00: case 0xc0065800: break;
+        case 0xc0027904: case 0xc0017904: require(p[1] == 0x342); break;
+        default: throw std::runtime_error("unsupported_scoped_indexed_packet");
+        }
+        i += n;
+    }
+    require(flipped);
+    for (const auto& [reg,value] : initial_scissors) require(c(reg) == value);
+    if (final_sh) *final_sh = std::move(sh);
+    return draws;
+}
+} // namespace ps5::runtime::live_profile
