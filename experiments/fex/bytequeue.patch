@@ -1,0 +1,34 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1459,10 +1459,14 @@
+   case 0x84: { // TEST
+-    // Only ModRM register operands, optionally with one REX prefix.
+     // Keep the decoder's HighBits for AH..BH distinct from SPL..DIL.
+-    if (!Is64BitMode || ModRM < 0xc0 || Op->ModRM != ModRM ||
++    if (!Is64BitMode || Op->ModRM != ModRM ||
+         !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
+-        !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() || !Op->Src[2].IsNone() ||
++        !Op->Src[1].IsNone() || !Op->Src[2].IsNone() ||
+         GetDstSize(Op) != 1 || GetSrcSize(Op) != 1) return Stop();
+-    if (Op->InstSize != I + 2 || !Op->Src[1].IsNone()) return Stop();
+-    return CheckedMode::Native;
++    if (ModRM >= 0xc0) {
++      if (Op->InstSize != I + 2 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR()) return Stop();
++      return CheckedMode::Native;
++    }
++    if (Opcode == 0x84 || Op->Dest.IsGPR() != bool(Opcode & 2)) return Stop();
++    CheckedSuffix = Suffix;
++    return CheckedMemoryOp(Op, Opcode) ? CheckedMode::Memory : Stop();
+   }
+@@ -5990,2 +5994,5 @@
+   case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x63: // MOV and MOVSXD
++  case 0x00: case 0x02: case 0x08: case 0x0A: // Byte ADD, OR
++  case 0x20: case 0x22: case 0x28: case 0x2A: // Byte AND, SUB
++  case 0x30: case 0x32: case 0x38: case 0x3A: // Byte XOR, CMP
+   case 0x01: case 0x03: case 0x09: case 0x0B: // ADD, OR
+@@ -6019,3 +6026,4 @@
+   }
+-  const bool Write = MemDest && Opcode != 0x39 && Opcode != 0x3B && Opcode != 0x85 &&
++  const bool Compare = Opcode >= 0x38 && Opcode <= 0x3B;
++  const bool Write = MemDest && !Compare && Opcode != 0x85 &&
+                      !(Immediate && Group == 7);

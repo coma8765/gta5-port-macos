@@ -1,0 +1,42 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -433,2 +433,39 @@
+       else BEXTRBMIOp(Op);
++      CheckedALUValue = {};
++      return CheckedMode::Memory;
++    }
++    const bool AndNot = Map2 && Opcode == 0xf2 && PP == 0;
++    const bool Rotate = Map == 3 && Opcode == 0xf0 && PP == 3;
++    if (AndNot || Rotate) {
++      // RORX has a reserved vvvv field and a trailing imm8. ANDN reads
++      // its complemented source from vvvv and the other source from r/m.
++      const unsigned RM = Bytes[4];
++      const unsigned Width = Ctrl & 128 ? 8 : 4;
++      const unsigned Dest = ((RM >> 3) & 7) | ((~Bytes[1] & 128) >> 4);
++      if ((Ctrl & 4) || Op->OP != (Rotate ? 0xbf0 : 0x4f2) ||
++          !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) || Op->ModRM != RM ||
++          !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != Dest || !Op->Src[2].IsNone() ||
++          GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
++      if (Rotate) {
++        if ((Ctrl & 0x78) != 0x78 || Op->InstSize < 6 || !Op->Src[1].IsLiteral() ||
++            Op->Src[1].Literal() != Bytes[Op->InstSize - 1]) return Stop();
++      } else if (!Op->Src[0].IsGPR() || Op->Src[0].Data.GPR.GPR != ((~Ctrl >> 3) & 15)) return Stop();
++      const auto& Src = Op->Src[AndNot ? 1 : 0];
++      if (RM >= 0xc0) {
++        const unsigned Reg = (RM & 7) | ((~Bytes[1] & 32) >> 2);
++        if (Op->InstSize != 5 + Rotate || !Src.IsGPR() || Src.Data.GPR.GPR != Reg) return Stop();
++      } else {
++        if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++            !(Src.IsGPRDirect() || Src.IsGPRIndirect() || Src.IsSIB())) return Stop();
++        CheckedSuffix = Suffix;
++        Ref Host = CheckedRAM(Op, Src, Width, false, true);
++        CheckedALUValue = _LoadMemGPR(IR::SizeToOpSize(Width), Host, OpSize::i8Bit);
++        _Fence(FenceType::Load);
++      }
++      if (Rotate) {
++        RORX(Op);
++      } else {
++        ANDNBMIOp(Op);
++        SetAFAndFixup(Constant(0)); // TCG applies its logical flag policy.
++      }
+       CheckedALUValue = {};
