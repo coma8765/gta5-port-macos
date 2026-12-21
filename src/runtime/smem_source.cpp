@@ -32,7 +32,13 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     // A direct load can supply the descriptor for a scalar buffer read.
     // Prove those bytes first, then re-stage from the original submission
     // so the final layout and budgets cover the entire plan in one pass.
-    const auto direct_reads = roots(capture, frame);
+    // Resolve the first pass strictly against the registration inventory.
+    // The second pass sees those exact same resources plus enrichment.
+    // A second matching shader header is rejected by lookup as ambiguous.
+    gpu::SubmissionCapture registered{capture.origin, capture.queue_id, capture.sequence,
+        capture.submit_pc, capture.commands, {}, {},
+        {capture.resources.begin(), capture.resources.begin() + prefix}};
+    const auto direct_reads = roots(registered, frame);
     const auto descriptors = materialize(engine, direct, capture, state, authority, prefix, frame, direct_reads);
     const auto ranges = plan(descriptors, frame);
     if (ranges.size() > 4096) throw gpu::Error{"smem_range_budget", 0};

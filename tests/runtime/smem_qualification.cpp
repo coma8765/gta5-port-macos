@@ -32,7 +32,7 @@ Plan reads(const SubmissionCapture& capture) {
 // must fit one actual snapshot, not a concatenation of unrelated neighbors.
 std::size_t owners(const SubmissionCapture& capture, const Plan& plan) {
     std::set<Address> roots;
-    for (auto [address, bytes] : plan) {
+    for (auto [address, bytes, root] : plan) {
         const auto it = std::ranges::find_if(capture.resources, [&](const Resource& r) {
             return bytes && bytes <= r.bytes.size() && address >= r.address &&
                    address - r.address <= r.bytes.size() - bytes;
@@ -61,7 +61,7 @@ void controls() {
             const Word op = width == 32 ? 3 : 2;
             shader.insert(shader.end(), {(0x3du << 26) | (op << 18) | (32u << 6) | 10u,
                                          (125u << 25) | offset});
-            expected.push_back({root + offset, width});
+            expected.push_back({root + offset, width, root});
         }
         shader.push_back(0xbf810000);
         program(c, pc, shader);
