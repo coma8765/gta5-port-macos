@@ -1,0 +1,119 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index de58cbc..a3e7d6d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -234,8 +234,9 @@ DEF_OP(CheckedGuard) {
+   const auto* Run = CTX->SyscallHandler->GetCheckedRun();
+   if (Run->FastCut) {
+-    // Independent STATE-relative loads. Check the freshly acquired byte
++    // Only the address may be shared. Check the freshly acquired byte
+     // and the exact 64-bit index separately, without touching guest NZCV.
+     constexpr auto X = ARMEmitter::Size::i64Bit;
+-    ldr(TMP1, STATE, offsetof(Core::CPUState, CheckedCancel));
++    if (!Op->SharedCancel) ldr(TMP1, STATE, offsetof(Core::CPUState, CheckedCancel));
++    const auto Cancel = Op->SharedCancel ? GetReg(Op->Header.Args[std::popcount(Op->Snapshot)]) : TMP1.R();
+     if (Run->MaskedPrefix(Op->Index + Op->Suffix)) {
+       static const bool Reported = [] {
+@@ -244,5 +245,5 @@ DEF_OP(CheckedGuard) {
+       }();
+       (void)Reported;
+-      ldarb(TMP1.W(), TMP1);
++      ldarb(TMP1.W(), Cancel);
+       cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
+       tbnz_OrRestart(REG_CHECKED_BUDGET, 32 + (Op->Suffix & 31), Cold);
+@@ -257,5 +258,5 @@ DEF_OP(CheckedGuard) {
+       sub(X, TMP2, TMP2, Op->Index);
+     }
+-    ldarb(TMP1.W(), TMP1);
++    ldarb(TMP1.W(), Cancel);
+     cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
+     cbz_OrRestart(X, TMP2, Cold);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index f82d667..c9422db 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -200,4 +200,5 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   // without assumptions about the paused Unicorn context.
+   CheckedVectorValid = CheckedVectorDirty = 0;
++  PollBlock = PollAddress = nullptr;
+   LastCheckedRAM = {}; // IR node addresses can be recycled between translations.
+   // Every guest entry (including re-entry after a miss) starts unproved.
+@@ -390,7 +391,25 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+       Values[N++] = Slot == 18 ? CachedNZCV : RegCache.Value[Slot];
+     }
++    // Literal exits recover Run themselves. Append one ordinary SSA
++    // input after the snapshot without changing cold-edge slot numbering.
++    // Leave one GPR for fills, and avoid starting a range on the last cut.
++    if (PollBlock != GetCurrentBlock()) PollAddress = nullptr;
++    const bool Share = Run->SharePollAddress() && N < std::size(Values) &&
++                       (!Run->BudgetRegister || std::popcount(Snapshot & 0x7ffffULL) < 4) &&
++                       (PollAddress || Suffix > 1);
++    if (Share) {
++      if (PollAddress) {
++        ++Run->SharedPollSites;
++      } else {
++        PollBlock = GetCurrentBlock();
++        PollAddress = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCancel));
++      }
++      Values[N] = PollAddress;
++    } else {
++      PollAddress = nullptr;
++    }
+     if (SharedAF) ++Run->SharedFlagGuards;
+     _CheckedGuard(Values[0], Values[1], Values[2], Values[3], Values[4],
+-                  Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI, SharedAF);
++                  Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI, SharedAF, Share);
+     // Only the fast guard's fallthrough dominates the next SSA use.
+     if (!Run->RAMInline || LastCheckedRAM.Block != GetCurrentBlock()) LastCheckedRAM = {};
+@@ -398,4 +417,5 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+   }
+   LastCheckedRAM = {};
++  PollAddress = nullptr;
+   Ref Ptr, Cut;
+   if (Run->FastCut) {
+@@ -6985,4 +7005,9 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+       }
+     }
++    // End the live range before a tight inline probe. Address, optional
++    // table/adjacent input and result must fit alongside the final snapshot.
++    if (PollAddress && std::popcount(Snapshot & 0x7ffffULL) + 2 + !ScratchTable >= (Run->BudgetRegister ? 5 : 6)) {
++      PollAddress = nullptr;
++    }
+     if (!ScratchTable) Values[N++] = Adjacent ? Last.Host : Constant(Table);
+     for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index c08b391..d50ab75 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -422,4 +422,7 @@ public:
+     bool Unaligned;
+   } LastCheckedRAM {};
++  // CheckedCancel points at a dispatch-local byte. Only the address has
++  // an SSA lifetime, and only within a single straight-line IR block.
++  Ref PollBlock {}, PollAddress {};
+   // Structural facts only. No IR nodes or host pointers survive a poll.
+   struct RAMRange {
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index db104ff..dabdfda 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -321,5 +321,5 @@
+         "RAOverride": "2"
+       },
+-      "CheckedGuard SSA:$RunOrValue, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry, i1:$SharedAF": {
++      "CheckedGuard SSA:$RunOrValue, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry, i1:$SharedAF, i1:$SharedCancel": {
+         "HasSideEffects": true,
+         "Desc": ["A precise cancellation or reservation cut, with materialization only on the exit edge."]
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index cceb126..16c9dfe 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -109,4 +109,8 @@ struct CheckedRun {
+   }
+   bool RegisterCut{}; // With x24 cuts, CutIndex holds the withheld dispatch budget.
++#define FEXCORE_CHECKED_POLL_SHARE_V1 1
++  bool PollShare{}; // Fixed before dispatch initialization
++  uint64_t SharedPollSites{}; // Static reuses, excluding the first load
++  bool SharePollAddress() const { return PollShare && FastCut && GuardLiteral; }
+   bool FastCut{}; // fixed at dispatcher creation, requires fast prefix guards
+ #define FEXCORE_CHECKED_ADMISSION_V1 1
