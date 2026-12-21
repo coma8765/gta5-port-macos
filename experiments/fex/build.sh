@@ -33,6 +33,9 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     if [[ ${PS5_FEX_BUILD_CODE_MAP:-0} == 1 ]]; then
         patches+=("$here/attribution.patch")
     fi
+    if [[ ${PS5_FEX_BUILD_HOT_REGIONS:-0} == 1 ]]; then
+        patches+=("$here/hotregions.patch")
+    fi
     patches+=("$here/admission.patch")
     for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then

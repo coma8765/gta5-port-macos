@@ -580,3 +580,40 @@ checkpoint. The same live validation, register writes, checked RET and engine
 fallback run in both modes. No service timing is required to use the index.
 With profiling also enabled, `SERVICE_INDEX_ACTIVE` marks the first successful
 indexed dynamic call in the session.
+
+### Profile-guided checked regions
+
+Rebuild FEX in a fresh prefix and rebuild the adapter against its matching
+headers. Both training and consumption are off by default. Use continuous
+checked FEX with multiblock and either precise or prefix polling. Keep the
+same guest layout for both runs.
+
+1. Set `PS5_FEX_TRAIN_EDGES=1` for a separate diagnostic run. The adapter
+   reports the more frequent destination of each observed direct Jcc or JMP
+   at engine destruction. Training adds native counters and takes precedence
+   over profile input. Exclude it from timings.
+2. Extract the private profile with
+   `awk '/^FEX_EDGE / {print $2, $3, $4, $5}' run.log > edges.txt`.
+   Each row contains the branch instruction PC and destination in hex
+   without prefixes, then hits and total in decimal, separated by single
+   spaces. Keep profiles and logs out of source control.
+3. Unset training and set `PS5_FEX_HOT_REGIONS=/absolute/path/to/edges.txt`
+   before creating the engine. For diagnostics only, `PS5_FEX_HOT_VERBOSE=1`
+   logs matching hints. Unset both variables for the control.
+
+The adapter accepts a regular file up to 6 MiB and 65,536 rows. Malformed
+input disables selection. Conflicting hot destinations disable that PC.
+A candidate needs at least 32 hits and 90% of observations. These are
+experimental thresholds. The decoder checks the current literal branch,
+forward direction and entry page before adding a successor. An unprofiled
+root keeps the ordinary graph. A selected root extends only along matching
+edges within the existing instruction cap. A cold exit uses the ordinary
+linker. The root can still receive a loop backedge.
+
+Private successors keep their full checked block starts but have no external
+prologue or lookup entry, even with `PS5_FEX_LINK_REGIONS=1`. External
+callers use ordinary translations, compiled lazily if needed. The enclosing
+translation owns the private code and its page dependencies. Normal text
+invalidation retires it together with links to the root. Hints contain no
+native addresses or executable bytes. Replacing the profile takes effect
+on the next engine construction.
