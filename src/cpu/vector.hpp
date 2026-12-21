@@ -169,6 +169,22 @@ namespace ps5::cpu {
 // VEX3 + opcode + ModRM + SIB + disp32 + imm8.
 inline constexpr unsigned checked_vex_max_size = 11;
 
+template<class Word>
+inline bool multiply_scalar(Word& dst, Word rhs, uint32_t& mxcsr, bool accelerated) {
+    // Fusing a zero of the product's sign gives one rounded multiply,
+    // including negative zero, with the same checked MXCSR handling.
+    const auto zero = (dst ^ rhs) & (Word{1} << (sizeof(Word) * 8 - 1));
+    if (!fused_scalar(dst, rhs, zero, mxcsr, accelerated)) {
+        // The multiply selects the first source's NaN payload. Reuse the
+        // bitwise exceptional path with that source in first position.
+        if ((mxcsr & ~63u) != 0x1f80 ||
+            !fma213_nonfinite(rhs, dst, zero, mxcsr, Word{}, Word{}))
+            return false;
+        dst = rhs;
+    }
+    return true;
+}
+
 inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0, bool accelerated=false) {
     using Vector = std::array<uint32_t, 8>;
     auto read = [&](int id, auto& value) { return uc_reg_read(uc, id, &value) == UC_ERR_OK; };
@@ -224,7 +240,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool direct = mod == 3;
     const bool extended_index = vex3 && !(op[1] & 64);
     const bool sib = !direct && low == 4;
-    const bool scalar_add = map == 1 && pp == 2 && !wide && !direct && opcode == 0x58;
+    const bool scalar_binary = map == 1 && pp == 2 && !wide &&
+        (opcode == 0x5c || (!direct && (opcode == 0x58 || opcode == 0x59)));
     const bool scalar_fma = map == 2 && pp == 1 && !wide && (opcode & 0xf9) == 0xa9;
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && wide && !pp &&
@@ -293,7 +310,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
     const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b && (wide || direct);
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
-    if ((sib || extended_index) && !scalar_add && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
+    if ((sib || extended_index) && !scalar_binary && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -324,17 +341,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             if (!try_read_scalar_regs(accelerated, uc, mxcsr, lhs, dst.data(), rm, rhs.data()) &&
                 uc_reg_read_batch(uc, inputs, sources, 3) != UC_ERR_OK) return {};
             const auto original = mxcsr;
-            // Fusing a zero of the product's sign gives one rounded multiply,
-            // including negative zero, with the same checked MXCSR handling.
-            const auto zero = (dst[0] ^ rhs[0]) & (Word{1} << (sizeof(Word) * 8 - 1));
-            if (!fused_scalar(dst[0], rhs[0], zero, mxcsr, accelerated)) {
-                // The multiply selects the first source's NaN payload. Reuse the
-                // bitwise exceptional path with that source in first position.
-                if ((mxcsr & ~63u) != 0x1f80 ||
-                    !fma213_nonfinite(rhs[0], dst[0], zero, mxcsr, Word{}, Word{}))
-                    return {0, {}, sizeof(Word) == 8 ? "unsupported_vmulsd" : "unsupported_vmulss"};
-                dst[0] = rhs[0];
-            }
+            if (!multiply_scalar(dst[0], rhs[0], mxcsr, accelerated))
+                return {0, {}, sizeof(Word) == 8 ? "unsupported_vmulsd" : "unsupported_vmulss"};
             if (!commit_scalar(dst.data(), mxcsr, original)) return {};
             return {pc + 4};
         };
@@ -347,7 +355,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     using Kind = detail::VectorKind;
     Kind kind;
     unsigned length = wide ? 32 : 16;
-    if (scalar_add) {
+    if (scalar_binary) {
         kind = Kind::float_lanes;
         length = 4;
     } else if (scalar_fma) {
@@ -618,18 +626,25 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         }
         if (store) return {next};
     }
-    // VADDSS xmmD,xmmV,m32 takes both the addend and lanes 1..3 from
+    // VADDSS/VMULSS m32 and VSUBSS register or memory take the first operand and lanes 1..3 from
     // VEX.vvvv. The zero-initialized upper half clears YMMH on commit.
-    if (scalar_add) {
+    if (scalar_binary) {
         uint32_t mxcsr{};
         if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, mxcsr)) return {};
         const auto original = mxcsr;
-        uint32_t sum = 0x3f800000; // 1 * source + m32, rounded once
-        if ((mxcsr & ~63u) != 0x1f80 ||
-            (!fma213_nonfinite(sum, value[0], rhs[0], mxcsr, 0u, 0u) &&
-             !fused_scalar(sum, value[0], rhs[0], mxcsr, accelerated)))
-            return {0, {}, "unsupported_vaddss"};
-        value[0] = sum;
+        if (opcode == 0x59) {
+            if (!multiply_scalar(value[0], rhs[0], mxcsr, accelerated))
+                return {0, {}, "unsupported_vmulss"};
+        } else {
+            const bool subtract = opcode == 0x5c;
+            const auto flip = subtract ? 0x80000000u : 0u;
+            uint32_t sum = 0x3f800000; // 1 * source +/- rhs, rounded once
+            if ((mxcsr & ~63u) != 0x1f80 ||
+                (!fma213_nonfinite(sum, value[0], rhs[0], mxcsr, 0u, flip) &&
+                 !fused_scalar(sum, value[0], rhs[0] ^ flip, mxcsr, accelerated)))
+                return {0, {}, subtract ? "unsupported_vsubss" : "unsupported_vaddss"};
+            value[0] = sum;
+        }
         if (!commit_scalar(value.data(), mxcsr, original)) return {};
         return {next};
     }

@@ -927,6 +927,52 @@ void scoped_divide(bool guarded) {
     }
 }
 
+void scalar_multiply_indexed(bool guarded) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
+        0xc5, 0xfe, 0x6f, 0x57, 0x20, // vmovdqu 32(%rdi),%ymm2
+        0xc5, 0xfa, 0x59, 0x14, 0x87, // vmulss (%rdi,%rax,4),%xmm0,%xmm2
+        0xc5, 0xfe, 0x7f, 0x07,
+        0xc5, 0xfe, 0x7f, 0x57, 0x20,
+        0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    const Words lhs{0x40400000, 11, 12, 13, 14, 15, 16, 17}; // 3
+    const Words dst{0x40a00000, 21, 22, 23, 24, 25, 26, 27}; // 5
+    const Words rhs{0x40800000, 0x40000000}; // choose 2 at byte offset 68
+    cpu->write(data, std::bit_cast<Ymm>(lhs));
+    cpu->write(data + 32, std::bit_cast<Ymm>(dst));
+    cpu->write(data + 64, std::bit_cast<Ymm>(rhs));
+    const auto thread = cpu->create({.rip = code, .rax = 17, .rdi = data});
+    const auto step = run(*cpu, thread, 3);
+    check(step.reason == Reason::budget && step.state.rip == code + 14, "indexed VMULSS budget");
+    check(run(*cpu, thread).reason == Reason::service, "indexed VMULSS resume");
+    const auto result = std::bit_cast<Words>(read(*cpu, data + 32));
+    check(result[0] == 0x40c00000, "indexed VMULSS expected 3 * 2");
+    check(result == Words{0x40c00000, 11, 12, 13}, "indexed VMULSS merge or upper clearing");
+    check(read(*cpu, data) == std::bit_cast<Ymm>(lhs) &&
+          read(*cpu, data + 64) == std::bit_cast<Ymm>(rhs), "indexed VMULSS changed operands");
+}
+
+void scalar_subtract_alias(bool guarded) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x27,       // vmovdqu (%rdi),%ymm4
+        0xc5, 0xfe, 0x6f, 0x47, 0x20, // vmovdqu 32(%rdi),%ymm0
+        0xc5, 0xda, 0x5c, 0xc0,       // vsubss %xmm0,%xmm4,%xmm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x40,
+        0xc5, 0xda, 0x5c, 0x47, 0x20, // vsubss 32(%rdi),%xmm4,%xmm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x60, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    cpu->write(data, std::bit_cast<Ymm>(Words{0x40400000, 11, 12, 13, 14, 15, 16, 17}));
+    cpu->write(data + 32, std::bit_cast<Ymm>(Words{0x40a00000, 21, 22, 23, 24, 25, 26, 27}));
+    const auto thread = cpu->create({.rip = code, .rdi = data});
+    check(run(*cpu, thread).reason == Reason::service, "VSUBSS execution");
+    const auto expected = std::bit_cast<Ymm>(Words{0xc0000000, 11, 12, 13}); // 3 - 5
+    check(read(*cpu, data + 64) == expected, "VSUBSS RHS alias");
+    check(read(*cpu, data + 96) == expected, "VSUBSS memory");
+}
+
 void scalar_multiply_rhs_alias(bool guarded) {
     auto trial = [guarded](uint32_t a, uint32_t b, uint32_t expected, uint32_t flags) {
         auto cpu = program({
@@ -2921,6 +2967,8 @@ int main(int argc, char** argv) try {
         scalar_add_divide(guarded);
         scalar_double_rhs_alias(guarded);
         scoped_divide(guarded);
+        scalar_multiply_indexed(guarded);
+        scalar_subtract_alias(guarded);
         scalar_multiply_rhs_alias(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);
