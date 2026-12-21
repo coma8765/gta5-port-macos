@@ -137,7 +137,8 @@ for fd in range(3, 1024):
 sys.exit(1)
 """
         with patch.object(bench, "HOST_LOCK", path), bench.host_lock() as lease:
-            with patch.object(bench.time, "sleep", side_effect=lambda _: lease.close()) as pause:
+            with patch.object(bench.time, "monotonic", side_effect=[0, 4.9, 5.1]), \
+                    patch.object(bench.time, "sleep", side_effect=lambda _: lease.close()) as pause:
                 status = bench_peer.main(["--wait", "5", "--", sys.executable, "-B", "-c",
                                           probe, str(path), "--flag", "a b; $(literal)"])
             pause.assert_called_once()

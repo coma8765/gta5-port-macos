@@ -430,9 +430,10 @@ def host_lock(*, shared=False, wait=0):
             except BlockingIOError:
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
-                    time.sleep(min(remaining, wait / 4, 0.25))
-                    if time.monotonic() < deadline:
-                        continue
+                    # Retry once after the last sleep in case the lease
+                    # was released during that final interval.
+                    time.sleep(min(remaining, 0.25))
+                    continue
                 print("BUSY: incompatible host benchmark lease", file=sys.stderr, flush=True)
                 raise SystemExit(BUSY)
         # A queued peer must never launch on a stale or replaced inode.
