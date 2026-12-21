@@ -1,0 +1,238 @@
+#include "runtime/smem_plan.hpp"
+#include "gpu/draw_requirements.hpp"
+
+#include <bit>
+#include <map>
+
+namespace ps5::runtime::smem {
+namespace {
+using gpu::Word;
+using gpu::Address;
+using gpu::Error;
+
+// GFX10 wave64, RDNA 1.0 ISA, scalar and vector instruction encodings.
+// Track only unchanged entry SGPRs. A load may overwrite its own base.
+// Never interpret a value read from guest memory as another pointer.
+struct Budget {
+    std::size_t words = 1u << 20;
+    std::size_t work = 1u << 20;
+};
+constexpr std::size_t max_words = 65536;
+constexpr std::size_t max_reads = 8192;
+
+struct Planner {
+    std::span<const Word> code, users;
+    Budget& budget;
+    Plan& out;
+    bool storage;
+    std::size_t pc{};
+    Word live{};
+
+    void kill(Word first, Word width = 2) {
+        if (first < 32) live &= ~(((1u << width) - 1) << first);
+    }
+    Word user(Word i) const {
+        if (i >= users.size() || !(live & (1u << i)))
+            throw Error{"smem_unknown_source", pc};
+        return users[i];
+    }
+    Word extension() const {
+        if (pc + 1 >= code.size()) throw Error{"truncated_shader", pc};
+        return code[pc + 1];
+    }
+
+    Range load(Word w) {
+        const Word ext = extension(), op = (w >> 18) & 255;
+        const Word base = (w & 63) * 2, dst = (w >> 6) & 127;
+        // Only ordinary loads, no cache-policy, fault or reserved bits.
+        if ((w & 0x3e000) || (ext & 0x01f00000) || op > 12 || (op & 7) > 4)
+            throw Error{"unsupported_smem", pc};
+        const Word width = 1u << (op & 7);
+        if (dst + width > 108 || dst % std::min(width, 4u))
+            throw Error{"smem_destination", pc};
+        const Word soffset = ext >> 25;
+        const Address offset = (ext & 0x1fffff) + Address(soffset == 125 ? 0 : user(soffset));
+        const std::size_t bytes = width * sizeof(Word);
+        if (offset % 4 || offset > UINT32_MAX) throw Error{"invalid_interval", pc};
+        Range result{};
+        if (op < 8) {
+            const Address pointer = user(base) | (Address(user(base + 1)) << 32);
+            if (!pointer || pointer % 4) throw Error{"invalid_interval", pc};
+            gpu::check_resource_range(pointer, offset + bytes);
+            result = {pointer + offset, bytes};
+        } else {
+            if (base % 4) throw Error{"invalid_buffer_descriptor", pc};
+            const std::array descriptor{user(base), user(base+1), user(base+2), user(base+3)};
+            const gpu::Float4Buffer buffer(descriptor, descriptor[2]);
+            if (offset + bytes > buffer.size_bytes()) throw Error{"buffer_bounds", pc};
+            result = {buffer.address() + offset, bytes};
+            // Metal binds storage from the descriptor base. The phase view
+            // must also cover the complete record used by first-draw capture.
+            if (storage) {
+                result = {buffer.address(), std::size_t(offset + bytes)};
+                if (base == 12 && buffer.records() == 91 && offset == 0x570 && width == 1)
+                    result.bytes = buffer.size_bytes();
+            }
+        }
+        kill(dst, width);
+        return result;
+    }
+
+    // Decode the boundary and invalidate possible scalar destinations.
+    // No vector values or condition bits are used to authorize addresses.
+    unsigned ordinary(Word w) {
+        const Word src = w & 511, dst = (w >> 16) & 127;
+        if (!(w >> 31)) {
+            const auto op = w >> 25;
+            const bool extra = src == 249 || src == 250 || src == 255 || src == 233 || src == 234;
+            const bool k = op == 32 || op == 33 || op == 44 || op == 45 || op == 55 || op == 56;
+            if (k && extra) throw Error{"unsupported_vector_literal", pc};
+            if (op == 63 && ((w >> 9) & 255) == 2) kill((w >> 17) & 255, 1);
+            if (op == 62 && src == 249) kill((extension() >> 8) & 127);
+            return 1 + (extra || k);
+        }
+        if (w >> 30 == 2) {
+            const Word family = (w >> 23) & 127;
+            if (family == 125) { // SOP1
+                const Word op = (w >> 8) & 255;
+                if (op < 3 || op > 46 || (op >= 32 && op <= 35))
+                    throw Error{"unsupported_scalar_control", pc};
+                kill(dst, op == 3 ? 1 : 2);
+                return 1 + ((w & 255) == 255);
+            }
+            if (family >= 96 && family < 125) { // SOPK, exclude calls and register writes
+                if (family - 96 > 15) throw Error{"unsupported_scalar_control", pc};
+                kill(dst, 1);
+                return 1;
+            }
+            if (family != 126) { // SOP2. SOPC only writes SCC.
+                if (family > 55) throw Error{"unsupported_scalar_control", pc};
+                kill(dst);
+            }
+            return 1 + ((w & 255) == 255 || ((w >> 8) & 255) == 255);
+        }
+        switch (w >> 26) {
+        case 0x32: return 1; // VINTRP
+        case 0x33: // VOP3P
+        case 0x35: { // VOP3
+            const Word op = (w >> 16) & 1023, operands = extension();
+            if (w >> 26 == 0x35) {
+                if (op < 256 || op == 0x182 || op == 0x360) kill(w & 255);
+                if ((op >= 0x128 && op <= 0x12a) || op == 0x16d || op == 0x16e ||
+                    op == 0x176 || op == 0x177 || op == 0x30f || op == 0x310 || op == 0x319)
+                    kill((w >> 8) & 127);
+            }
+            return 2 + ((operands & 511) == 255 || ((operands >> 9) & 511) == 255 ||
+                        ((operands >> 18) & 511) == 255);
+        }
+        case 0x36: case 0x37: case 0x38: case 0x3a: case 0x3e: return 2;
+        case 0x3c: return 2 + ((w >> 1) & 3); // MIMG NSA words
+        default: throw Error{"unsupported_shader_encoding", pc};
+        }
+    }
+
+    void walk(std::size_t entry) {
+        if (users.size() > 32) throw Error{"stage_user_count_overflow", entry};
+        if (code.size() > max_words || code.size() > budget.words)
+            throw Error{"planner_code_budget", entry};
+        budget.words -= code.size();
+        if (entry >= code.size()) throw Error{"fragment_entry_outside_code", entry};
+
+        // Intersect unchanged registers at every join. Revisiting a block
+        // can only lose proofs. Reject branches into decoded payload words.
+        struct Node { Word mask{}; bool reached{}, payload{}; };
+        std::vector<Node> nodes(code.size());
+        std::vector<std::size_t> pending;
+        auto enqueue = [&](std::size_t at) {
+            if (at >= code.size() || nodes[at].payload) throw Error{"planner_branch_target", pc};
+            auto& node = nodes[at];
+            if (node.reached && (node.mask & live) == node.mask) return;
+            node.mask = node.reached ? node.mask & live : live;
+            node.reached = true;
+            pending.push_back(at);
+        };
+        live = UINT32_MAX;
+        enqueue(entry);
+        std::map<std::size_t, Range> reads;
+        bool ended = false;
+        while (!pending.empty()) {
+            pc = pending.back();
+            pending.pop_back();
+            if (!budget.work) throw Error{"planner_work_budget", pc};
+            --budget.work;
+            live = nodes[pc].mask;
+            const Word w = code[pc];
+            unsigned length = 1;
+            if (w >> 26 == 0x3d) {
+                reads.insert_or_assign(pc, load(w));
+                if (reads.size() + out.size() > max_reads) throw Error{"planner_budget", pc};
+                length = 2;
+            } else if ((w & 0xff800000) == 0xbf800000) { // SOPP
+                const Word op = (w >> 16) & 127;
+                if (op == 1) {
+                    ended = true;
+                    continue;
+                }
+                if (op == 2 || (op >= 4 && op <= 9)) {
+                    const auto target = int64_t(pc) + 1 + std::bit_cast<int16_t>(uint16_t(w));
+                    if (target < 0) throw Error{"planner_branch_target", pc};
+                    enqueue(std::size_t(target));
+                    if (op == 2) continue;
+                } else if (op != 0 && op != 12 && op != 32 && op != 33) {
+                    throw Error{"unsupported_scalar_control", pc};
+                }
+            } else length = ordinary(w);
+            if (length > code.size() - pc) throw Error{"truncated_shader", pc};
+            for (unsigned i = 1; i < length; ++i) {
+                if (nodes[pc+i].reached) throw Error{"planner_branch_target", pc+i};
+                nodes[pc+i].payload = true;
+            }
+            enqueue(pc + length);
+        }
+        if (!ended) throw Error{"missing_fragment_end", entry};
+        for (const auto& [at, range] : reads) out.push_back(range);
+    }
+};
+}
+
+Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const Word> users) {
+    Budget budget;
+    Plan out;
+    Planner{code, users, budget, out, false}.walk(entry);
+    return out;
+}
+
+Plan plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {
+    using namespace gpu::fragment_resource;
+    validate_capture(capture);
+    Plan out;
+    Budget budget;
+    std::size_t draws = 0;
+    for (const auto& event : frame.events) {
+        const auto* draw = std::get_if<gpu::CommandEvent>(&event);
+        if (!draw || draw->kind != gpu::CommandKind::draw) continue;
+        if (++draws > gpu::max_generic_audit_draws) throw Error{"draw_audit_limit", draw->offset};
+        const auto program = lookup(capture, reduced_draw_binding(capture, *draw, false), false, true);
+        const auto config = draw->get(0x2c0b);
+        if (!config) throw Error{"missing_fragment_user_count", draw->offset};
+        const Word count = ((*config >> 1) & 31) | (((*config >> 27) & 1) << 5);
+        if (count > 32 || (*config >> 28)) throw Error{"invalid_fragment_user_count", draw->offset};
+        std::array<Word, 32> users{};
+        for (Word i = 0; i < count; ++i) {
+            const auto value = draw->get(0x2c0c + i);
+            if (!value) throw Error{"missing_fragment_user_word", draw->offset};
+            users[i] = *value;
+        }
+        const auto& resource = program.resource;
+        const auto start = program.binding.entry() - resource.address;
+        if ((start | resource.bytes.size()) % 4) throw Error{"unaligned_code", draw->offset};
+        const auto words = resource.bytes.size() / 4;
+        if (words > max_words || words > budget.words) throw Error{"planner_code_budget", draw->offset};
+        std::vector<Word> code(words);
+        for (std::size_t i = 0; i < words; ++i) code[i] = Word(read(resource, i*4, 4));
+        Planner{code, std::span(users).first(count), budget, out, true}.walk(start/4);
+    }
+    if (!draws) throw Error{"missing_draw", 0};
+    return out;
+}
+}
