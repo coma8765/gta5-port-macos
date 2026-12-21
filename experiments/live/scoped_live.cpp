@@ -147,6 +147,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    ScopedQueueRegisters queue_registers;
     services::ScopedAudio audio;
     services::ScopedPad pad;
     services::ScopedUser users;
@@ -243,7 +244,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ar(progress, pending, initialized, workers, schedule, recent, window,
            cxx, vm, direct, mappings, video, audio, pad, users, web, offline, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
-           posix, flags, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
+           posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
     auto transfer = [&](bool load) {
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
@@ -481,6 +482,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (release_only) {
                     progress.retired_releases += execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "release_only";
+                } else if (!compute && !video.fresh_graphics() && !words.empty() &&
+                           (words.front() & 0xc000ffffu) == 0xc0007600u) {
+                    progress.retired_releases += queue_registers.execute(
+                        engine, mappings, capture, clock_ticks, descriptor);
+                    progress.submission = "registers_and_releases";
                 } else {
                     ScopedSyncResult result;
                     bool graphics = false;
@@ -911,7 +917,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services11-uds-events/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services12-queue-registers/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

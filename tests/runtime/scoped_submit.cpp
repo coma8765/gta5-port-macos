@@ -4,6 +4,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_write_set.hpp"
 #include "scoped_graphics.hpp"
+#include <string_view>
 
 using namespace ps5;
 
@@ -195,6 +196,58 @@ int main() try {
     std::array<uint8_t, sizeof(Labels)> result{};
     engine->read(labels - 8, result);
     check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, tick + 1, sentinel});
+
+    // Queue 1 publishes compute user registers and labels as a single submission.
+    {
+        runtime::live_profile::ScopedQueueRegisters registers{};
+        std::array<uint32_t, 42> stream{0xc0107600, 0x240};
+        std::array<uint32_t, 16> expected{};
+        for (unsigned i = 0; i < expected.size(); ++i)
+            stream[i + 2] = expected[i] = 0x12340000u + i;
+        std::ranges::copy(release(timestamp, labels, 0), stream.begin() + 18);
+        std::ranges::copy(release(timestamp, labels + 8, 0), stream.begin() + 26);
+        std::ranges::copy(release(immediate, labels + 16, payload), stream.begin() + 34);
+        auto run = [&](const gpu::SubmissionCapture& capture) {
+            return registers.execute(*engine, mappings, capture, [&] { return tick + samples++; }, desc);
+        };
+        store(labels - 8, initial);
+        samples = 0;
+        check(run(capture_releases(stream, stream.size())) == 3 && samples == 2);
+        engine->read(labels - 8, result);
+        check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, tick + 1, payload, sentinel});
+        check(registers.words == expected && std::ranges::all_of(registers.present, [](bool b) { return b; }));
+
+        // A late label failure must not publish a replacement register set.
+        stream[2] ^= 1;
+        auto page_bytes = [&] {
+            std::array<uint8_t, page> bytes{};
+            engine->read(base, bytes);
+            return bytes;
+        };
+        auto reject_stream = [&](const auto& words, uint32_t count,
+                                 std::string_view reason = "unsupported_scoped_submission") {
+            store(labels - 8, initial);
+            const auto capture = capture_releases(words, count);
+            if (reason == "stale_scoped_commands") store(dcb + 8, expected[0]);
+            const auto before = page_bytes();
+            const auto saved = registers;
+            samples = 0;
+            bool failed = false;
+            try { (void)run(capture); }
+            catch (const std::runtime_error& e) { failed = e.what() == reason; }
+            check(failed && !samples && page_bytes() == before &&
+                  registers.words == saved.words && registers.present == saved.present);
+        };
+        reject_stream(stream, 17); // missing final SET_SH_REG value
+        reject_stream(stream, 18); // no label release
+        reject_stream(stream, stream.size() - 1); // truncated final release
+        reject_stream(stream, stream.size(), "stale_scoped_commands");
+        auto crossing = stream;
+        crossing[1] = 0x241;
+        reject_stream(crossing, crossing.size());
+        std::ranges::copy(release(immediate, dcb + 8, payload), stream.begin() + 34);
+        reject_stream(stream, stream.size(), "invalid_scoped_release_target");
+    }
 
     // A bad final packet must reject the entire stream before even sampling
     // a clock. Compare all mapped bytes, including both protected inputs.
