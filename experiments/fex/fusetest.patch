@@ -1,0 +1,62 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -29,10 +29,25 @@
+ #include <array>
+ #include <cstdint>
+ #include <cstdlib>
++#include <cstdio>
+
+ namespace FEXCore::IR {
+
+ using X86Tables::OpToIndex;
++
++// Process-wide translation policy, like checked aligned accesses. Report
++// the first lowering of each form, never instrument generated code.
++enum class CheckedTestForm { Memory, Self };
++template<CheckedTestForm Form>
++static bool FuseCheckedTest() {
++  static const bool Enabled = [] {
++    const char* Flag = std::getenv("PS5_FEX_FUSE_TEST");
++    if (!Flag || Flag[0] != '1' || Flag[1]) return false;
++    std::fprintf(stderr, "FEX_FUSE_TEST %s\n", Form == CheckedTestForm::Memory ? "memory" : "self");
++    return true;
++  }();
++  return Enabled;
++}
+
+ #define OpcodeArgs [[maybe_unused]] FEXCore::X86Tables::DecodedOp Op
+
+@@ -1825,7 +1840,14 @@
+         return CheckedMode::Memory;
+       }
+       if (Group == 0) {
+-        SetNZP_ZeroCV(Size, _And(ALU, Right, Constant(Op->Src[1].Literal())));
++        Ref Mask = Constant(Op->Src[1].Literal());
++        if (!Byte && FuseCheckedTest<CheckedTestForm::Memory>()) {
++          // ANDS produces N/Z and clears C/V. Keep its result for parity.
++          HandleNZ00Write();
++          CalculatePF(_AndWithFlags(Size, Right, Mask));
++        } else {
++          SetNZP_ZeroCV(Size, _And(ALU, Right, Mask));
++        }
+         // CheckedLogicalFlags normalizes AF after the handler.
+         return CheckedMode::Memory;
+       }
+@@ -3145,7 +3167,16 @@
+
+   if (Dest == Src) {
+     // Optimize out the AND.
+-    SetNZP_ZeroCV(Size, Src);
++    if (Size >= OpSize::i32Bit && !IsValueConstant(WrapNode(Src)) &&
++        CTX->SyscallHandler && CTX->SyscallHandler->GetCheckedRun() && FuseCheckedTest<CheckedTestForm::Self>()) {
++      // CMP x,0 supplies the same NZCV as SUBS x,x,0. Reuse the low byte
++      // of x for parity without allocating a subtract result. Preserve the
++      // inverted carry convention used by SetNZ_ZeroCV.
++      SetNZ_ZeroCV(Size, Src);
++      CalculatePF(Src);
++    } else {
++      SetNZP_ZeroCV(Size, Src);
++    }
+   } else if (Size < OpSize::i32Bit && AlwaysNonnegative) {
+     // If we know the result is always nonnegative, we can use a 32-bit test.
+     auto Res = _And(OpSize::i32Bit, Dest, Src);
