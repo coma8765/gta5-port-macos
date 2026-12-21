@@ -683,6 +683,27 @@ int main() try {
               scoped_worker_operation("3kg7rT0NQIs") == "FJrT5LuUBAU" &&
               scoped_worker_operation("YvmY5Jf0VYU") == "YvmY5Jf0VYU", "worker aliases");
     }
+    size_t extended_stops = 0;
+    for (size_t i=0; i<extended_imports.size(); ++i) {
+        const auto& ext = extended_imports[i];
+        const auto pc = web_model_end + 2*i;
+        if (extended_terminal(pc)) {
+            ++extended_stops;
+            check(ext.service == ExtendedService::libc && !extended_terminal(pc+1), "terminal identity");
+        }
+        const auto dep = std::ranges::find_if(actual.native_dependencies, [&](const auto& d) {
+            return d.dependency == ext.module && d.library == ext.library;
+        });
+        check(dep != actual.native_dependencies.end() && dep->startup != NativeStartup::offline_lazy,
+              "missing extended dependency");
+        const auto e = std::ranges::find(dep->exports, ext.nid, &NativeExport::nid);
+        check(e != dep->exports.end() && e->address == pc &&
+              &extended_import(pc, ext.module, ext.nid) == &ext, "extended export identity");
+        stops("invalid_extended_slot", [&] { extended_import(pc+1, ext.module, ext.nid); });
+        stops("invalid_extended_binding", [&] { extended_import(pc, "other", ext.nid); });
+        stops("invalid_extended_binding", [&] { extended_import(pc, ext.module, "other"); });
+    }
+    check(extended_stops == 5, "extended terminal count");
     auto check_optional_exports = [&](std::string_view module, const auto& ids, uint64_t offset) {
         const auto dep = std::ranges::find(actual.native_dependencies, module, &NativeDependency::dependency);
         check(dep != actual.native_dependencies.end() && dep->startup == NativeStartup::stateless,
@@ -701,7 +722,7 @@ int main() try {
         const auto ajm = std::ranges::find(actual.native_dependencies, "libSceAjm", &NativeDependency::library);
         check(ajm != actual.native_dependencies.end() && ajm->dependency == "libSceAjm.native.prx" &&
               ajm->module == "libSceAjm" && ajm->startup == NativeStartup::stateless &&
-              ajm->exports.size() == services::scoped_ajm_nids.size(), "AJM identity");
+              ajm->exports.size() == services::scoped_ajm_nids.size() + services::media_ajm_nids.size(), "AJM identity");
         for (auto nid : services::scoped_ajm_nids) {
             const auto entry = std::ranges::find(ajm->exports, nid, &NativeExport::nid);
             check(entry != ajm->exports.end() && scoped_ajm_call(entry->address, ajm->dependency, nid) &&
@@ -741,6 +762,7 @@ int main() try {
         const auto d = std::ranges::find(actual.native_dependencies, web_modules[i], &NativeDependency::dependency);
         check(d != actual.native_dependencies.end() && d->startup == NativeStartup::stateless &&
               d->exports.size() == size_t(std::ranges::count(web_modules, web_modules[i])) +
+                  std::ranges::count(extended_imports, web_modules[i], &ExtendedImport::module) +
                   (web_modules[i] == "libSceNet.prx" ? services::scoped_resolver_nids.size() : 0), "offline web dependency");
         const auto nid = services::scoped_web_nids[i];
         const auto it = std::ranges::find_if(d->exports, [&](const auto& e) { return e.nid == nid; });
@@ -872,7 +894,13 @@ int main() try {
         };
         stops("np_web_not_loaded", [&] { call(params, output); });
         stops("unsupported_sysmodule_id", [&] { np.load(0x10115); });
-        for (auto module : services::scoped_np_modules) check(!np.load(module), "offline module");
+        for (auto module : services::scoped_np_modules) {
+            check(!np.load(module) && !np.load(module) && np.count(module)==2, "nested offline module");
+            check(!np.unload(module,true) && np.count(module)==1, "partial module unload");
+            if (module == 0xe7) stops("scoped_np_module_in_use", [&] { np.unload(module,true); });
+            check(!np.unload(module) && !np.count(module) && np.unload(module)==0x805a1001 &&
+                  !np.load(module), "offline module reload");
+        }
         constexpr auto ctx = output + 48;
         engine->write(output + 20, std::array<uint8_t,4>{7});
         check(!call(params, output) && load<uint32_t>(*engine, output+16) == 700 &&

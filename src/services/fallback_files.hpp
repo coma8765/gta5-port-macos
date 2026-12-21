@@ -265,6 +265,7 @@ public:
 
     ScopedFileMeta metadata;
 
+    bool owns_fd(uint32_t fd) const { return files.contains(fd); }
     bool owns_stream(uint64_t token) const { return streams.contains(token); }
 
     explicit FallbackFiles(const content::Tree& source) : tree(source) {}

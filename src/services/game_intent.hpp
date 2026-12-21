@@ -23,6 +23,7 @@ inline bool game_intent_binding(const loader::Binding& binding, uint64_t trap) {
 class GameIntent {
     bool initialized{};
 public:
+    bool is_initialized() const { return initialized; }
     template<class A> void checkpoint(A& ar) { ar(initialized); }
 
     uint32_t call(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {

@@ -156,6 +156,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPad pad;
     services::ScopedUser users;
     services::ScopedWeb web;
+    services::ScopedNetwork network;
+    services::ScopedMedia media;
+    services::ScopedJsonValues json_values;
+    services::ScopedLibcRuntime crt;
+    services::ScopedSystemExtra system_extra;
     services::ScopedOffline offline;
     AdditionalServices additional;
     services::ScopedResolver resolver;
@@ -250,7 +255,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         engine.checkpoint_state(ar);
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
-           cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, offline, additional, resolver, np, intent, json,
+           cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
@@ -543,6 +548,48 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 ++progress.retired_submissions;
                 if (progress.stream) progress.stream->retire();
                 value = 0;
+            } else if (pc >= web_model_end && pc < extended_end) {
+                const auto& ext = extended_import(pc, b.required.module.value_or(""), nid);
+                if (ext.gate) check(np.supports(ext.gate) ? np.count(ext.gate) != 0 : modules.loaded(ext.gate),
+                                    "extended_module_not_loaded");
+                auto& memory = engine.memory();
+                switch (ext.service) {
+                case ExtendedService::network:
+                    if (nid == services::network_posix_nids[3] && files.owns_fd(uint32_t(regs.rdi)))
+                        value = files.dispatch(services::fallback_file_nids[4], memory, regs);
+                    else value = network.dispatch(nid, memory, regs, context.error_slot, web);
+                    break;
+                case ExtendedService::media:
+                    value = media.dispatch(nid, memory, regs, intent.is_initialized(),
+                                           ajm.valid_context(uint32_t(regs.rdi)), offline.extra_save.is_initialized());
+                    break;
+                case ExtendedService::json:
+                    check(np.json_loaded(), "json_module_not_loaded");
+                    value = json_values.dispatch(nid, memory, regs, heap);
+                    break;
+                case ExtendedService::fiber:
+                    value = services::scoped_fiber(nid, memory, regs);
+                    break;
+                case ExtendedService::kernel:
+                    value = system_extra.dispatch(nid, memory, regs,
+                        [&](uint32_t fd, uint64_t address, uint64_t size, uint64_t offset) {
+                            return files.dispatch(services::fallback_file_nids[2], memory,
+                                {.rdi=fd, .rsi=address, .rdx=size, .rcx=offset});
+                        }, [&](const auto& args) { return direct.allocate_range(memory,args); }, map_direct);
+                    break;
+                case ExtendedService::libc: {
+                    const auto& ids = services::libc_runtime_nids;
+                    value = regs.rax;
+                    if (nid == ids[0]) {
+                        const auto [x,y] = engine.scalar_args(thread);
+                        engine.set_scalar_result(thread, crt.scaled_sinh(x,y));
+                    } else if (nid == ids[20] || nid == ids[30])
+                        engine.set_double_result(thread, crt.number(memory,regs,nid == ids[30]));
+                    else if (nid == ids[28]) crt.trig(memory,regs,engine.double_arg(thread));
+                    else value = crt.dispatch(nid,memory,regs,heap,stdout_address,files.owns_stream(regs.rdi));
+                    break;
+                }
+                }
             } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
                        nid == agc_suspend_point_nid) {
                 // AnyPS5 7251c7a8 Driver/Queues/Submission.cpp:1131. A suspend
@@ -575,15 +622,24 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = manager.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
                 const bool loaded = regs.rdi == ScopedUpdateModule::id ? updates.count != 0 :
+                                    np.supports(regs.rdi) ? np.count(regs.rdi) != 0 :
                                     regs.rdi == services::uds_module_id ? uds.loaded() : modules.loaded(regs.rdi);
                 value = loaded ? 0 : 0x805a1001;
             } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
                 if (regs.rdi == ScopedUpdateModule::id) value = updates.unload(regs.rdi);
                 else if (regs.rdi == services::uds_module_id) value = uds.unload();
+                else if (np.supports(regs.rdi)) {
+                    value = np.unload(regs.rdi, !json_values.empty());
+                    if (!value && !np.count(regs.rdi)) {
+                        if (regs.rdi == 0xe7) json = {};
+                        if (regs.rdi == 0x9d) media.reset(0x9d);
+                    }
+                }
                 else {
                     value = modules.unload(regs.rdi);
                     if (!value && !modules.loaded(regs.rdi)) {
                         optional.reset(regs.rdi);
+                        media.reset(uint32_t(regs.rdi));
                         peripherals.reset(regs.rdi);
                         if (regs.rdi == 0xa5) av.reset();
                         guest_dialogs.reset(uint32_t(regs.rdi));
@@ -970,7 +1026,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services23-scoped-providers/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services25-scoped-extensions/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

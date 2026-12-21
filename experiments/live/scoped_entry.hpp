@@ -129,7 +129,8 @@ inline std::set<uint64_t> callable(const loader::Plan& plan, const services::Nat
             check(!r.plt, "invalid_scoped_data");
             continue;
         }
-        if (std::ranges::none_of(scoped_calls, [&](auto c) { return c.pc == b.value && c.terminal; }))
+        if (!extended_terminal(b.value) &&
+            std::ranges::none_of(scoped_calls, [&](auto c) { return c.pc == b.value && c.terminal; }))
             result.insert(b.value);
     }
     return result;

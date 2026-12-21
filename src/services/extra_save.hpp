@@ -34,6 +34,7 @@ class ExtraSave {
     }
 
 public:
+    bool is_initialized() const { return initializations != 0; }
     template<class A> void checkpoint(A& ar) { ar(initializations, next_transaction); }
     uint32_t initialize() {
         if (initializations == UINT32_MAX) throw std::runtime_error("save_initialization_limit");

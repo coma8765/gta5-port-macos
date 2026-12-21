@@ -22,6 +22,19 @@ class ScopedNp {
 public:
     template<class A> void checkpoint(A& ar) { ar(loads, contexts, next); }
 
+    static bool supports(uint64_t id) { return std::ranges::count(scoped_np_modules, id); }
+    uint32_t count(uint64_t id) const {
+        const auto it = std::ranges::find(scoped_np_modules, id);
+        if (it == scoped_np_modules.end()) throw std::runtime_error("unsupported_sysmodule_id");
+        return loads[it - scoped_np_modules.begin()];
+    }
+    uint32_t unload(uint64_t id, bool has_json_values = false) {
+        if (!count(id)) return 0x805a1001;
+        if (count(id) == 1 && ((id == 0x115 && !contexts.empty()) || (id == 0xe7 && has_json_values)))
+            throw std::runtime_error("scoped_np_module_in_use");
+        --loads[std::ranges::find(scoped_np_modules, id) - scoped_np_modules.begin()];
+        return 0;
+    }
     bool json_loaded() const { return loads[2] != 0; }
     uint32_t load(uint64_t id) {
         const auto it = std::ranges::find(scoped_np_modules, id);

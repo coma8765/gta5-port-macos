@@ -35,6 +35,15 @@ public:
     static constexpr uint64_t capacity = 13824ull << 20;
     static constexpr size_t max_blocks = 4096;
 
+    // AnyPS5 DirectMemory/Export.cpp:324-346. A zero upper limit is a
+    // sentinel only for a nonzero lower limit inside the physical pool.
+    uint32_t allocate_range(cpu::GuestMemory& memory, const cpu::Registers& r) {
+        auto end = r.rsi;
+        if (!end && r.rdi && r.rdi < capacity) end = capacity;
+        if (end > INT64_MAX || end <= r.rdi) return invalid;
+        return allocate(memory, r.rdx, r.rcx, uint32_t(r.r8), r.r9, r.rdi, std::min(end, capacity));
+    }
+
     static bool valid_span(uint64_t start, uint64_t length) {
         return length && !(start % page) && !(length % page) &&
                length <= capacity && start <= capacity - length;
@@ -136,14 +145,20 @@ private:
     }
 
     uint32_t allocate(cpu::GuestMemory& memory, uint64_t length, uint64_t alignment,
-                      uint32_t type, uint64_t output) {
+                      uint32_t type, uint64_t output, uint64_t lower = 0, uint64_t upper = capacity) {
         if (!output || !length || length % page || alignment % page) return invalid;
         if (length > capacity) return exhausted;
         if (!alignment) alignment = page;
 
         // Physical alignment can be any page multiple. Offset zero satisfies
         // even an alignment larger than the pool.
-        uint64_t start = 0;
+        if (lower >= upper) return exhausted;
+        uint64_t start = lower;
+        if (auto remainder = start % alignment) {
+            const auto padding = alignment - remainder;
+            if (padding > upper - start) return exhausted;
+            start += padding;
+        }
         auto next = blocks.begin();
         for (; next != blocks.end(); ++next) {
             if (start <= next->start && length <= next->start - start) break;
@@ -155,7 +170,7 @@ private:
                 start += padding;
             }
         }
-        if (length > capacity - start) return exhausted;
+        if (start > upper || length > upper - start) return exhausted;
         if (blocks.size() == max_blocks) return no_memory;
         if (output > UINT64_MAX - 7) return fault;
 

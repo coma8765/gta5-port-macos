@@ -1,7 +1,7 @@
 #pragma once
 
 #include "scoped_fallback.hpp"
-#include "scoped_web_models.hpp"
+#include "scoped_extensions.hpp"
 #include "scoped_video.hpp"
 #include "services/scoped_event_flag.hpp"
 #include "offline_dependencies.hpp"
@@ -374,6 +374,17 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     }
     offer_missing_calls(options);
     offer_progression(options, true);
+    for (auto& dep : options.native_dependencies) {
+        uint64_t address = web_model_end;
+        for (const auto& ext : extended_imports) {
+            if (dep.dependency == ext.module && dep.library == ext.library &&
+                std::ranges::none_of(dep.exports, [&](const auto& item) { return item.nid == ext.nid; })) {
+                if (dep.startup == NativeStartup::offline_lazy) dep.startup = NativeStartup::stateless;
+                dep.exports.push_back({std::string(ext.nid), SymbolKind::function, address});
+            }
+            address += 2;
+        }
+    }
     return options;
 }
 
