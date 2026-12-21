@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
 
 namespace ps5::runtime::smem {
 namespace {
@@ -116,7 +117,7 @@ std::vector<Group> group_ranges(const gpu::SubmissionCapture& capture, std::size
             continue;
         }
         auto& prior = groups.back();
-        prior.span.bytes = std::max(prior.span.bytes, item.span.address - prior.span.address + item.span.bytes);
+        prior.span.bytes = std::max<std::size_t>(prior.span.bytes, item.span.address - prior.span.address + item.span.bytes);
         prior.requested |= item.requested;
         prior.snapshots.insert(prior.snapshots.end(), item.snapshots.begin(), item.snapshots.end());
     }
