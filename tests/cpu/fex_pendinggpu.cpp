@@ -14,6 +14,7 @@ using namespace std::chrono_literals;
 
 namespace {
 constexpr uint64_t load = 0x180000, store = load + 16, stream = load + 32;
+constexpr uint64_t byte_load = load + 8;
 constexpr uint64_t data = 0x100004000, page = 4096, edge = data + 2 * page;
 constexpr uint64_t target = edge + 128, label = data + 64;
 constexpr uint64_t old = 0x1122334455667788ULL, fresh = 0x8877665544332211ULL;
@@ -34,6 +35,7 @@ std::vector<Exit> exercise(Engine& cpu, bool profile) {
     cpu.map(data, 4 * page, 6);
     cpu.protect_data(data, 4 * page, 6);
     cpu.write(load, std::array<uint8_t, 4>{0x48,0x8b,7,0xcc});  // mov rax,[rdi]
+    cpu.write(byte_load, std::array<uint8_t, 4>{0x0f,0xb6,7,0xcc}); // movzx eax,byte [rdi]
     cpu.write(store, std::array<uint8_t, 4>{0x48,0x89,7,0xcc}); // mov [rdi],rax
     std::vector<uint8_t> block;
     for (unsigned i = 0; i < 32; ++i)
@@ -123,6 +125,80 @@ std::vector<Exit> exercise(Engine& cpu, bool profile) {
     check(run(load, target, 0, "dependent").rax == fresh && joins == before + 1, "missing frame publication");
     drain(before + 1);
     check(get(label) == 99, "late publication overwrote acknowledgement");
+
+    // Reject ticket aliases before coalescing. A rejected submission must
+    // leave no pending callback or virtual value on a previously warm page.
+    check(run(load, label, 0).rax == 99, "ticket warmup");
+    auto unexpected = [&] { ++joins; };
+    for (auto other : {GpuWriteRange{label - 1, 2}, GpuWriteRange{label + 7, 1},
+                       GpuWriteRange{label + 8, 8, 3}}) {
+        check(!cpu.defer_gpu_writes(std::array{other, frame.back()}, unexpected),
+              "accepted ambiguous ticket");
+    }
+    check(!cpu.defer_gpu_writes(std::array{GpuWriteRange{label + 1, 8, 2}}, unexpected),
+          "accepted misaligned ticket");
+    check(run(load, label, 0).rax == 99, "rejected ticket became visible");
+    drain(before + 1);
+
+    // Partial guest accesses, host copies and an unpolled guest store must
+    // wait for real publication, even after warming the original mapping.
+    enum class Access { partial, host_read, host_write, unpolled_store };
+    for (auto kind : {Access::partial, Access::host_read, Access::host_write, Access::unpolled_store}) {
+        run(store, label, 1);
+        check(run(load, label, 0).rax == 1, "ticket rearm warmup");
+        const auto prior = joins;
+        check(cpu.defer_gpu_writes(frame, [&] {
+            ++joins;
+            check(get(label) == 1, "ticket modified before publication");
+            put(label, 2);
+            put(target, fresh);
+        }) && joins == prior, "ticket rearm");
+        Word bytes = std::bit_cast<Word>(old);
+        switch (kind) {
+        case Access::partial:
+            check(run(byte_load, label, 0).rax == 2, "partial ticket read");
+            break;
+        case Access::host_read:
+            check(run(load, label, 0).rax == 2 && joins == prior, "ticket poll retired early");
+            check(cpu.memory().read(label, bytes) == CopyResult::ok &&
+                  std::bit_cast<uint64_t>(bytes) == 2, "host ticket read");
+            break;
+        case Access::host_write:
+            check(cpu.memory().write(label, bytes) == CopyResult::ok, "host ticket write");
+            break;
+        case Access::unpolled_store:
+            run(store, label, old);
+            break;
+        }
+        check(joins == prior + 1, "ticket access skipped retirement");
+        drain(prior + 1);
+        const auto expected = kind == Access::partial || kind == Access::host_read ? 2 : old;
+        check(get(label) == expected, "ticket access lost publication order");
+    }
+
+    // Downgrade a warmed writable mapping while a publication is pending.
+    // The callback must still have write permission, but the next guest
+    // store must fault until the owner restores the mapping.
+    run(store, target, old);
+    check(run(load, target, 0).rax == old, "protection warmup");
+    const auto prior = joins;
+    check(cpu.defer_gpu_writes(std::array{GpuWriteRange{target, 8}}, [&] {
+        ++joins;
+        check(cpu.memory().write(target, std::bit_cast<Word>(fresh)) == CopyResult::ok,
+              "protection preceded publication");
+    }) && joins == prior, "arm protection fence");
+    cpu.protect_data(data, 4 * page, 4);
+    check(joins == prior + 1 && !cpu.gpu_writable(target, 8), "protection skipped retirement");
+    drain(prior + 1);
+    check(run(load, target, 0).rax == fresh, "stale protected read");
+    const auto writer = cpu.create({.rip=store, .rax=old, .rdi=target});
+    const auto fault = cpu.run(writer, 128, std::chrono::steady_clock::now() + 3s);
+    check(fault.reason == Reason::fault && fault.detail == "write_protected" &&
+          fault.fault_address == target && get(target) == fresh, "stale writable translation");
+    exits.push_back(fault);
+    cpu.protect_data(data, 4 * page, 6);
+    run(store, target, old);
+    check(run(load, target, 0).rax == old, "writable translation not restored");
 
     // A failed callback is sticky even after its ranges have been cleared.
     unsigned attempts = 0;
