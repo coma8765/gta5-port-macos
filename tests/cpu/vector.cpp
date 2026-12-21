@@ -220,6 +220,11 @@ void packed_differential() {
         wide({0xc5, 0xf5, 0xd2}, -1, 16, {}, "VPSRLD high count bits");
         memory.operand = initial[2] = {32};
         wide({0xc5, 0xf5, 0xf2}, -1, 16, {}, "VPSLLD overshift");
+        initial[1] = {0x80000000, 0x7fffffff, 0x80000001, 1, m, 64, 0x80000000, 0x40000000};
+        memory.operand = initial[2] = {1, 31, 32, 33, 0, 3, 256, m};
+        wide({0xc4, 0xe2, 0x71, 0x46}, -1, 16, {0xc0000000, 0, m, 0}, "VPSRAVD XMM signed counts");
+        wide({0xc4, 0xe2, 0x75, 0x46}, -1, 32, {0xc0000000, 0, m, 0, m, 8, m, 0},
+             "VPSRAVD YMM sign and overshift");
         // Variable qword counts are independent, unsigned and never masked.
         // The second lane would shift by one if the count were narrowed.
         initial[1].fill(m);
@@ -1101,6 +1106,29 @@ void aligned_integer_moves() {
     check(denied.reason == Reason::fault && denied.detail == "write_protected" &&
           denied.state.rip == code + 6 && denied.fault_address == source && read(*cpu, source) == Ymm{},
           "VMOVDQA protected store");
+}
+
+void signed_dword_shifts(bool guarded) {
+    constexpr Words input{0x80000000, 0x7fffffff, 2, UINT32_MAX, 0, 0x80000001, 3, 0xc0000000};
+    for (bool wide : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc4, 0xe2, uint8_t(wide ? 0x7d : 0x79), 0x46, 0x05, 0x33, 0x10, 0, 0,
+            0xc5, 0xfe, 0x7f, 0x47, 32,
+            0xc5, uint8_t(wide ? 0xfd : 0xf9), 0x72, 0xe0, 255,
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(input));
+        cpu->write(data + 64, std::bit_cast<Ymm>(Words{1, 31, 0, 65, 2, 30, 0, 256}));
+        auto id = cpu->create({.rip = code, .rdi = data});
+        constexpr auto m = UINT32_MAX;
+        const Words shifted{0xc0000000, 0, 2, m, 0, wide ? m - 1 : 0, wide ? 3u : 0, wide ? m : 0};
+        const Words signs{m, 0, 0, m, 0, wide ? m : 0, 0, wide ? m : 0};
+        check(run(*cpu, id).reason == Reason::service &&
+              read(*cpu, data + 32) == std::bit_cast<Ymm>(shifted) &&
+              read(*cpu, data) == std::bit_cast<Ymm>(signs), "VPSRAVD RIP and VPSRAD overshift");
+    }
 }
 
 void variable_qword_shifts(bool guarded) {
@@ -2466,6 +2494,7 @@ int main(int argc, char** argv) try {
         scalar_fma(guarded);
         scalar_fma_double(guarded);
         scalar_fma_memory(guarded);
+        signed_dword_shifts(guarded);
         variable_qword_shifts(guarded);
         immediate_xmm_shifts(guarded);
     }
