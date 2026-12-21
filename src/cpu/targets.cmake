@@ -316,6 +316,16 @@ if(PS5_FEXCORE)
                     ps5_continuous_case(fex_${case})
                     set_property(TEST cpu.continuous_fex_${case} APPEND PROPERTY ENVIRONMENT PS5_FEX_ADMIT=0)
                 endforeach()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
+                    REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
+                if(poll_share)
+                    foreach(case IN ITEMS cutmask checked_plan regcut)
+                        add_test(NAME cpu.poll_share_${case} COMMAND "${Python3_EXECUTABLE}" -B
+                            "${PROJECT_SOURCE_DIR}/tests/cpu/fex_${case}.py" "$<TARGET_FILE:fex_${case}_test>" --poll-share)
+                        set_tests_properties(cpu.poll_share_${case} PROPERTIES TIMEOUT 60
+                            ENVIRONMENT "PS5_FEX_ADMIT=0;PS5_FEX_RETAIN_FLAGS=1;PS5_FEX_AOT_CACHE=")
+                    endforeach()
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fast_tlb
                     REGEX "^#define FEXCORE_CHECKED_FAST_TLB_V2 ")
                 if(fast_tlb)

@@ -50,6 +50,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
         patches+=("$here/entrypair30.patch")
     fi
     if [[ ${PS5_FEX_BUILD_FAST_TLB:-0} == 1 ]]; then patches+=("$here/fasttlb.patch"); fi
+    if [[ ${PS5_FEX_BUILD_POLL_SHARE:-0} == 1 ]]; then patches+=("$here/poll-share.patch"); fi
     for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then
         # Only patch a clean pinned checkout. In particular, reject stale
