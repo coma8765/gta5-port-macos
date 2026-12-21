@@ -26,10 +26,11 @@ struct Memory final : cpu::GuestMemory {
 
 int main() {
     // AnyPS5 7251c7a8 libSceAjm.native/src/Ajm.cpp:2355-2384.
-    constexpr std::array<std::string_view, 4> imports{
-        "dl+4eHSzUu4", "MHur6qCsUus", "Q3dyFuwGn64", "Wi7DtlLV+KI"};
+    constexpr std::array<std::string_view, 7> imports{
+        "dl+4eHSzUu4", "MHur6qCsUus", "Q3dyFuwGn64", "Wi7DtlLV+KI",
+        "MmpF1XsQiHw", "bkRHEYG6lEM", "pIpGiaYkHkM"};
     static_assert(services::scoped_ajm_nids == imports);
-    const auto& [init, finalize, add, remove] = imports;
+    const auto& [init, finalize, add, remove, batch, map, unmap] = imports;
     constexpr uint32_t invalid = 0x80930005;
     services::ScopedAjm ajm;
     Memory memory;
@@ -63,6 +64,15 @@ int main() {
     call(init, {.rsi=16}, invalid);
     initialize(60, 2);
     reject("5tOfnaClcqM", "unsupported_scoped_ajm"); // sceAjmBatchStart
+
+    call(map, {.rdi=1, .rsi=0x123400000000, .rdx=2});
+    call(unmap, {.rdi=1, .rsi=0x123400000000});
+    call(batch, {.rdi=0, .rsi=64, .rdx=32}, invalid);
+    for (uint64_t address : std::array<uint64_t, 5>{0, 8, 16, 41, UINT64_MAX - 12})
+        call(batch, {.rdi=8, .rsi=64, .rdx=address}, invalid);
+    const std::array<uint64_t, 3> info{0x123400000000, 0, 0x100000010};
+    std::memcpy(expected.data() + 33, info.data(), sizeof(info));
+    call(batch, {.rdi=info[0], .rsi=info[2], .rdx=33});
 
     uint32_t saved{};
     auto save = [&](uint32_t id) { saved = id; };
