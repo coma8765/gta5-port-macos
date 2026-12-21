@@ -1,0 +1,87 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -404,4 +404,14 @@
+   void LEAOp(OpcodeArgs);
+   Ref CheckedMemoryPointer {};
++  // Translation-time proof only. Host is an SSA value produced by the
++  // current execution of the hit block, never a cached mapping across runs.
++  struct {
++    Ref Block;
++    AddressMode Mode;
++    Ref Host;
++    unsigned Width;
++    bool Write;
++    bool Unaligned;
++  } LastCheckedRAM {};
+   Ref CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write, bool Unaligned = false);
+   bool CheckedMemoryOp(OpcodeArgs, unsigned Opcode);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -172,4 +172,5 @@
+ // CondJump flushes register and lazy flag state on both outgoing edges.
+ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry) {
++  LastCheckedRAM = {}; // IR node addresses can be recycled between translations.
+   constexpr auto Word = OpSize::i64Bit;
+   const auto Run = CTX->SyscallHandler->GetCheckedRun();
+@@ -5518,14 +5519,24 @@
+   constexpr auto Word = OpSize::i64Bit;
+   const auto Permission = Write ? 6 : 4;
+-  auto Address = [&]() {
+-    auto Mode = DecodeAddress(Op, Mem, MemoryAccessType::DEFAULT, !Write);
+-    return LoadEffectiveAddress(this, Mode, Word, false);
+-  };
+-  auto Slot = [&](Ref Addr) {
+-    return Add(Word, Constant(Table), _Lshl(Word, _Bfe(Word, 8, 12, Addr), Constant(4)));
++  auto Decode = [&]() { return DecodeAddress(Op, Mem, MemoryAccessType::DEFAULT, !Write); };
++  auto Slot = [&](Ref Addr, uint64_t Field) {
++    return Add(Word, Constant(Table + Field), _Lshl(Word, _Bfe(Word, 8, 12, Addr), Constant(4)));
+   };
+   CalculateDeferredFlags();
+-  Ref Addr = Address();
+-  Ref Tag = _LoadMemGPR(Word, Slot(Addr), Word);
++  const auto Mode = Decode();
++  const auto& Last = LastCheckedRAM;
++  // A checked run cannot remap RAM inside straight-line native code.
++  // Match SSA inputs, not register numbers. A narrower access at the
++  // same start lies inside the checked span. Widths are powers of two,
++  // so natural alignment implies alignment for each narrower width.
++  if (Last.Block == GetCurrentBlock() && Last.Width >= Width && (!Write || Last.Write) &&
++      (Unaligned || !Last.Unaligned || Width == 1) &&
++      Mode.AddrSize == Last.Mode.AddrSize && Mode.Segment == Last.Mode.Segment &&
++      Mode.Base == Last.Mode.Base && Mode.Index == Last.Mode.Index && Mode.Offset == Last.Mode.Offset &&
++      Mode.IndexScale == Last.Mode.IndexScale && Mode.IndexType == Last.Mode.IndexType) {
++    return Last.Host;
++  }
++  Ref Addr = LoadEffectiveAddress(this, Mode, Word, false);
++  Ref Tag = _LoadMemGPR(Word, Slot(Addr, 0), Word);
+   // Read permission accepts only ordinary R or RW data. Require RW for
+   // stores and read-modify-write. Never translate across a page boundary.
+@@ -5541,10 +5552,12 @@
+   }
+   Ref Bad = _Or(Word, _Xor(Word, Tag, Expected), Bounds);
+-  auto Miss = CreateNewCodeBlockAfter(GetCurrentBlock());
+-  auto Hit = CreateNewCodeBlockAfter(Miss);
++  // The AArch64 emitter falls through to an adjacent false target.
++  // Keep the refund and trap out of the hot instruction stream.
++  auto Hit = CreateNewCodeBlockAfter(GetCurrentBlock());
++  auto Miss = CreateNewCodeBlockAfter(Hit);
+   CondJump(Bad, Miss, Hit, CondClass::NEQ);
+   SetCurrentCodeBlock(Miss);
+   StartNewBlock();
+-  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultAddress)), Address(), Word);
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultAddress)), LoadEffectiveAddress(this, Decode(), Word, false), Word);
+   _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultWidth)), Constant(Width), Word);
+   // Bit 3 permits an unaligned refill only. It is never part of the TLB tag.
+@@ -5558,6 +5571,9 @@
+   // No guest instruction, mapping change or host callback can intervene
+   // here. Reconstruct the same address without any cross-block SSA edges.
+-  Ref Checked = Address();
+-  Ref Host = _LoadMemGPR(Word, Add(Word, Slot(Checked), 8), Word);
+-  return Add(Word, Host, _Bfe(Word, 12, 0, Checked));
++  const auto CheckedModeAddr = Decode();
++  Ref Checked = LoadEffectiveAddress(this, CheckedModeAddr, Word, false);
++  Ref Host = _LoadMemGPR(Word, Slot(Checked, 8), Word);
++  Ref Pointer = Add(Word, Host, _Bfe(Word, 12, 0, Checked));
++  LastCheckedRAM = {GetCurrentBlock(), CheckedModeAddr, Pointer, Width, Write, Unaligned};
++  return Pointer;
+ }
