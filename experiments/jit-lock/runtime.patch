@@ -28,7 +28,7 @@
   This is done in two cases:
 --- /dev/null
 +++ b/include/unicorn/x86-checked-guard.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,42 @@
 +#ifndef UC_X86_CHECKED_GUARD_H
 +#define UC_X86_CHECKED_GUARD_H
 +#include "unicorn.h"
@@ -60,6 +60,10 @@
 +    /* Optional guarantee about the sole code callback, including slow exits. */
 +    bool (*preserves_globals)(struct uc_x86_checked_guard *, uint64_t pc,
 +                              const uint8_t *bytes, size_t length);
++#define UC_X86_MEMORY_GLOBALS 1
++    uint16_t memory_guards;
++    bool (*preserves_memory_globals)(struct uc_x86_checked_guard *, uint64_t pc,
++                                     const uint8_t *bytes, size_t length);
 +} uc_x86_checked_guard;
 +UNICORN_EXPORT uc_err uc_x86_set_checked_guard_v3(uc_engine *uc,
 +                                               uc_x86_checked_guard *guard);
@@ -481,7 +485,7 @@
          gen_interrupt(s, EXCP03_INT3, pc_start - s->cs_base, s->pc - s->cs_base);
          break;
      case 0xcd: /* int N */
-@@ -9181,6 +9301,37 @@
+@@ -9181,6 +9301,44 @@
              tcg_op = QTAILQ_FIRST(&tcg_ctx->ops);
          }
          tcg_op->args[1] = s->pc - pc_start;
@@ -505,6 +509,13 @@
 +                        unsigned n = TCGOP_CALLI(guard_select) + TCGOP_CALLO(guard_select);
 +                        guard_select->args[n + 1] |= TCG_CALL_NO_WRITE_GLOBALS;
 +                        guard_select->checked_reg_only = g->register_spans != 0;
++                    } else if (g->preserves_memory_globals &&
++                               g->preserves_memory_globals(g, pc_start, bytes, length)) {
++                        /* Only the code hook is read-only. Publish PC and
++                           budget before the potentially faulting access. */
++                        unsigned n = TCGOP_CALLI(guard_select) + TCGOP_CALLO(guard_select);
++                        guard_select->args[n + 1] |= TCG_CALL_NO_WRITE_GLOBALS;
++                        if (g->memory_guards != UINT16_MAX) ++g->memory_guards;
 +                    }
 +                    if (guard_sync_pc) {
 +                        /* Use the same exact PC for the guard and CPU state. */

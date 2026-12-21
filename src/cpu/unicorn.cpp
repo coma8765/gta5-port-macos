@@ -1344,6 +1344,13 @@ public:
     NativeBlockStats block_stats() const {
         return blocks ? NativeBlockStats{blocks->iterations, blocks->bytes, blocks->plain_hits} : NativeBlockStats{};
     }
+    unsigned memory_guard_count() const {
+#ifdef UC_X86_MEMORY_GLOBALS
+        return memory_guards;
+#else
+        return 0;
+#endif
+    }
     unsigned translated_span_edges() const {
 #ifdef UC_X86_CHECKED_SPANS
         return span_edges;
@@ -1379,6 +1386,30 @@ public:
 #ifdef UC_X86_CHECKED_REGISTER_REUSE
         if (const char* value = std::getenv("PS5_TCG_REGISTER_REUSE");
             !value || std::string_view(value) != "0") {
+#ifdef UC_X86_MEMORY_GLOBALS
+            if (const char* mem = std::getenv("PS5_TCG_MEMORY_REUSE");
+                mem && std::string_view(mem) == "1") {
+                preserves_memory_globals = [](CheckedInstructionState* state, uint64_t pc,
+                                              const uint8_t* bytes, size_t size) {
+                    // Called only after the ordinary guard excludes substitutions.
+                    // Admit decoded integer r/m forms without LOCK, segment or
+                    // REP prefixes. The memory operation retains its own normal
+                    // TLB, protection, fault and callback barriers.
+                    const auto prefix = (bytes[0] & 0xf0) == 0x40 ? 1u : 0u;
+                    if (size < prefix + 2 || bytes[prefix + 1] >= 0xc0) return false;
+                    switch (bytes[prefix]) {
+                    case 0x01: case 0x03: case 0x09: case 0x0b:
+                    case 0x21: case 0x23: case 0x29: case 0x2b:
+                    case 0x31: case 0x33: case 0x39: case 0x3b:
+                    case 0x63: case 0x80: case 0x81: case 0x83:
+                    case 0x84: case 0x85: case 0x88: case 0x89:
+                    case 0x8a: case 0x8b: case 0xc6: case 0xc7:
+                        return static_cast<CheckedEngine*>(state)->checked.immutable_exec_range(pc, size);
+                    default: return false;
+                    }
+                };
+            }
+#endif
             preserves_globals = [](CheckedInstructionState* state, uint64_t pc,
                                     const uint8_t* bytes, size_t size) {
                 bool spans = false;
@@ -1490,6 +1521,10 @@ NativeBlockStats native_block_stats(const Engine& engine) {
 }
 
 // Test diagnostic only. No per-instruction runtime counter in the hot path.
+unsigned translated_memory_guards_for_test(const Engine& engine) {
+    return dynamic_cast<const CheckedEngine&>(engine).memory_guard_count();
+}
+
 unsigned translated_span_edges_for_test(const Engine& engine) {
     return dynamic_cast<const CheckedEngine&>(engine).translated_span_edges();
 }
