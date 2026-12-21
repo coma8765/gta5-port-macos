@@ -63,6 +63,8 @@ struct PreparedStartup {
     std::map<uint64_t, uint64_t> function_slots{};
     std::vector<uint64_t> argument_record; // Prepared argc, argv pointers and null terminator.
     bool secondary_heap_mapped{};
+    // Owned by the live launcher. No tree, file token or port crosses sessions.
+    std::function<uint64_t(size_t, cpu::Engine&, const cpu::Registers&, uint64_t, uint64_t, bool)> reuse_call;
 };
 
 // Apply a checked plan to already mapped modules. The owner must separately
