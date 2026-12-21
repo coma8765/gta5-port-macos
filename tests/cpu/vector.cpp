@@ -1893,6 +1893,51 @@ void avx2_indexed_memory() {
           read(*moves, edge - 32) == mask, "VMOVDQU XMM SIB partial store");
 }
 
+void stack_xor(bool guarded) {
+    const auto lhs = pattern(0xf1), rhs = pattern(0x38);
+    constexpr auto end = data + page;
+    for (bool wide : {false, true}) for (bool indexed : {false, true}) {
+        auto cpu = program({
+            0xc5, 0x7e, 0x6f, 0x37, // vmovdqu ymm14, [rdi]
+            // vpxor v14, v14, [rsp-56] or [rsp+rcx*2-56]
+            0xc5, uint8_t(wide ? 0x0d : 0x09), 0xef, 0x74, uint8_t(indexed ? 0x4c : 0x24), 0xc8,
+            0xc5, 0x7e, 0x7f, 0x77, 32, 0xcc
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        const size_t width = wide ? 32 : 16;
+        Ymm expected{};
+        for (size_t i = 0; i < width; ++i) expected[i] = lhs[i] ^ rhs[i];
+        cpu->write(data, lhs);
+        auto start = [&](uint64_t operand) {
+            const auto sp = operand + 56 - (indexed ? 14 : 0);
+            return cpu->create({.rip=code, .rsp=sp, .rdi=data, .rcx=7});
+        };
+        for (auto operand : {data + 99, end - width}) {
+            cpu->write(operand, std::span(rhs).first(width));
+            cpu->write(data + 32, lhs);
+            const auto id = start(operand);
+            const auto step = run(*cpu, id, 2);
+            check(step.reason == Reason::budget && step.state.rip == code + 10, "VPXOR stack length");
+            check(run(*cpu, id).reason == Reason::service && read(*cpu, data + 32) == expected,
+                  "VPXOR stack address, high register alias or upper clearing");
+        }
+        // Supply the last byte after a fault. Retrying the same instruction
+        // must still XOR against the original destination.
+        const auto operand = end - width + 1;
+        cpu->write(operand, std::span(rhs).first(width - 1));
+        cpu->write(data + 32, lhs);
+        const auto id = start(operand);
+        const auto fault = run(*cpu, id);
+        check(fault.reason == Reason::fault && fault.detail == "read_unmapped" &&
+              fault.state.rip == code + 4 && fault.fault_address == operand &&
+              read(*cpu, data + 32) == lhs, "VPXOR stack short operand");
+        cpu->map(end, page, 6);
+        cpu->write(end, std::span(rhs).subspan(width - 1, 1));
+        check(run(*cpu, id).reason == Reason::service && read(*cpu, data + 32) == expected,
+              "VPXOR stack retry after fault");
+    }
+}
+
 void packed_xor() {
     const Words narrow{UINT32_MAX, 0x8000001e, 0, 42};
     const Words wide{UINT32_MAX, 0x8000001e, 0, 42, 4, 4, 4, 12};
@@ -2603,6 +2648,7 @@ int main(int argc, char** argv) try {
         signed_dword_shifts(guarded);
         unsigned_dword_products(guarded);
         packed_byte_add_memory(guarded);
+        stack_xor(guarded);
         variable_qword_shifts(guarded);
         immediate_xmm_shifts(guarded);
     }

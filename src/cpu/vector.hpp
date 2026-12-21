@@ -230,6 +230,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool float_binary = map == 1 && wide && !pp &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5f || opcode == 0xc2);
     const bool float_xor = map == 1 && wide && !pp && opcode == 0x57;
+    const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;
     const bool aligned_integer_move = map == 1 && wide && pp == 1 && (opcode == 0x6f || opcode == 0x7f);
     const bool aligned_move = aligned_integer_move ||
         (map == 1 && wide && pp == 0 && (opcode == 0x28 || opcode == 0x29));
@@ -288,7 +289,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !scalar_add && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
-        !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
+        !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
@@ -471,8 +472,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (map == 1 && pp == 1 && opcode == 0x7e && direct) {
         if (lhs || wide) return {};
         kind = Kind::to_gpr;
-    } else if (map == 1 && ((pp <= 1 && opcode == 0x57 && (direct || float_xor)) ||
-                            (pp == 1 && opcode == 0xef))) {
+    } else if (packed_xor || (map == 1 && pp <= 1 && opcode == 0x57 && (direct || float_xor))) {
         kind = Kind::xor_bits; // VXORPS/VXORPD register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
     } else if (map == 1 && pp == 1 && opcode == 0x76 && direct) {
         kind = Kind::equal;
