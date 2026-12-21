@@ -221,6 +221,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
     const bool add_qwords = map == 1 && pp == 1 && wide && opcode == 0xd4;
+    const bool shared_shift = map == 1 && pp == 1 && wide && (opcode == 0xd2 || opcode == 0xf2);
     const bool wide_dwords = map == 1 && pp == 1 && wide &&
         (opcode == 0xfe || opcode == 0xfa || opcode == 0x70);
     const bool pack_unsigned = map == 1 && pp == 1 && opcode == 0x67;
@@ -249,7 +250,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((sib || extended_index) && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !load_dword && !insert_dword &&
         !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
-        !add_qwords && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
+        !add_qwords && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_d && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_words && !compare_words && !extract_byte) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
@@ -455,6 +456,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::and_not;
     } else if (map == 2 && pp == 1 && !wide && !w && relative && opcode == 0x3f) {
         kind = Kind::maximum;
+    } else if (shared_shift) {
+        kind = opcode == 0xf2 ? Kind::shift_left : Kind::shift_right;
+        length = 16; // XMM/m128 count operand even for a YMM result.
     } else if (map == 2 && pp == 1 && !w && (wide ? direct : relative) &&
                (opcode == 0x47 || opcode == 0x45)) {
         kind = opcode == 0x47 ? Kind::shift_left : Kind::shift_right;
@@ -507,7 +511,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
 #if defined(__aarch64__) && defined(__ARM_NEON)
     // Snapshot both register inputs in one Unicorn call before writing even
     // when the destination aliases a source. Memory still uses checked reads.
-    if (direct && accelerated && !add_qwords && detail::packed_binary(kind)) {
+    if (direct && accelerated && !add_qwords && !shared_shift && detail::packed_binary(kind)) {
         alignas(uint64_t) Vector x{};
         const int base = wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0;
         const int inputs[]{base + lhs, base + rm};
@@ -584,6 +588,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             return {0, {}, reason};
         if (!commit_scalar(value.data(), status, original)) return {};
         return {next};
+    }
+    if (shared_shift) {
+        // VPSLLD/VPSRLD use the low 64 bits as one unsigned count.
+        const auto count = uint64_t(rhs[0]) | (uint64_t(rhs[1]) << 32);
+        rhs.fill(count < 32 ? uint32_t(count) : 32u);
+        length = 32;
     }
     if (kind == Kind::broadcast) std::fill_n(value.begin(), wide ? 8 : 4, rhs[0]);
     else if (kind == Kind::broadcast_lane) {

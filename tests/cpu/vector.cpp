@@ -181,6 +181,14 @@ void packed_differential() {
         wide({0xc4, 0xe3, 0xfd, 0x00}, 0x1b, 32, {1, 0x80000000, m, m, 1, 2, 1, 0}, "VPERMQ lanes");
         wide({0xc4, 0xe3, 0x75, 0x38}, 0xfe, 16, {1, 0, 1, 2, 1, 0, m, 0x80000000}, "VINSERTI128 low");
         wide({0xc4, 0xe3, 0x75, 0x38}, 0xff, 16, {m, m, 0, 1, 1, 0, 1, 2}, "VINSERTI128 high");
+        wide({0xc5, 0xf5, 0xd2}, -1, 16, {m >> 1, m >> 1, 0, 0, 0, 0, m >> 1, 0x40000000},
+             "VPSRLD common count ignores upper qword");
+        wide({0xc5, 0xf5, 0xf2}, -1, 16, {m - 1, m - 1, 0, 2, 2, 0, m - 1, 0},
+             "VPSLLD common count across halves");
+        memory.operand = initial[2] = {0, 1};
+        wide({0xc5, 0xf5, 0xd2}, -1, 16, {}, "VPSRLD high count bits");
+        memory.operand = initial[2] = {32};
+        wide({0xc5, 0xf5, 0xf2}, -1, 16, {}, "VPSLLD overshift");
         // Full unsigned counts, including values whose low byte would act
         // as an in-range count if the implementation truncated them.
         initial[1] = {m, 0x80000001, m, 0x80000001, m, m, m, 0x12345678};
