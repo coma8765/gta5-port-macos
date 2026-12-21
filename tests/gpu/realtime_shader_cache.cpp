@@ -1,4 +1,6 @@
 #include "realtime_shader_cache.hpp"
+#include "realtime_shader_relocation.hpp"
+#include <sstream>
 #include "realtime_shader_cache_entries.hpp"
 #include "realtime_shader_request.hpp"
 
@@ -39,7 +41,33 @@ bool test_requests(const std::filesystem::path& directory) {
     return fails([&] { wait(); }, "realtime_export_failed");
 }
 
+bool test_relocation_guards() {
+    using namespace ps5::gpu::realtime_relocation;
+    const std::string digest(64, 'a');
+    const auto parse = [](const std::string& text) {
+        std::istringstream input(text);
+        return read_certificates(input);
+    };
+    const std::string schema = "gfx1010-srt-v1\n";
+    const auto valid = schema + "256 48 " + digest + "\n";
+    const auto certs = parse(valid);
+    if (certs.size() != 1 || certs[0].sha256 != digest || certs[0].code_bytes != 256 ||
+        certs[0].table_bytes != 48) return false;
+    if (!parse("").empty() || !parse("other 256 48 " + digest).empty() ||
+        !parse(valid + "256 48").empty() || !parse(valid + "256 48 xyz").empty() ||
+        !parse(schema + "255 48 " + digest).empty() || !parse(schema + "256 132 " + digest).empty())
+        return false;
+    if (!covers_table(48, 48, 0x3c) || covers_table(0, 48, 0x3c) ||
+        covers_table(48, 44, 0x3c) || covers_table(48, 132, 0x3c) ||
+        covers_table(48, 48, 0x3d)) return false;
+    std::array<uint8_t, 8> selectors{0, 0, 0, 0, 1, 0, 0, 0};
+    if (!packed_selectors(selectors)) return false;
+    selectors[7] = 1;
+    return !packed_selectors(selectors);
+}
+
 int main() {
+    if (!test_relocation_guards()) return 28;
     // A legacy shader subtracts the exact original start. A smaller ID
     // would wrap before modulo, even for a matching residue.
     RealtimeShaderCacheEntries phases;
