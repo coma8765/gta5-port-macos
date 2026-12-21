@@ -1,4 +1,4 @@
-"""Opt-in FP32 rewrite for one reviewed, post-transformation MSL layout."""
+"""Checked FP32 rewrite for one reviewed, post-transformation MSL layout."""
 import re
 from string import Template
 
@@ -6,7 +6,7 @@ from frame_manifest import require, sha
 
 
 INPUT_SHA = "d4b46719dc820bb8652cc2e8d696c427555a367cdd91b16f2e6e5cc78d9bcfa0"
-OUTPUT_SHA = "583e76e370831c752ca15a8b7c9fdf9c1d0835d8e406f453f48197f19f315f85"
+OUTPUT_SHA = "e69d2da8eaa2f8bde7f124758339a7000139408c93538f6fdc33fdadae333f01"
 
 
 def literals(line, count):
@@ -70,7 +70,10 @@ static inline uint rtChannelProduct(float sampleValue, float weight, float coeff
 
 
 def specialize(source):
-    require(sha(source.encode()) == INPUT_SHA, "unsupported finite-domain source")
+    identity = sha(source.encode())
+    if identity == OUTPUT_SHA:
+        return source
+    require(identity == INPUT_SHA, "unsupported finite-domain source")
     lines = source.splitlines(keepends=True)
 
     def span(first, last):
@@ -84,26 +87,58 @@ def specialize(source):
     red, green, blue = literals(span(588, 590), 3)
     helpers = HELPERS.substitute(horizontal=horizontal, xstep=xstep, xbias=xbias)
 
-    # Keep reciprocal handling, the weight calculation, and all sample
-    # sites outside the new branches. Retain both original cold paths.
-    original = span(161, 172) + span(180, 287) + span(289, 454) + span(456, 457)
-    decl, slow = cold(original, ["_1450", "_1455", "_1472", "_1478", "_1483"])
-    fast = span(288, 288) + span(173, 179) + decl + Template("""
-    if (rtCoordinate(_356) && rtCoordinate(_366) && rtCoordinate(_401) && rtCoordinate(_406)) {
-        float sy = spvFMul($vertical, as_type<float>(_366));
-        _1450 = as_type<uint>(spvFAdd(spvFMul($ystep, floor(sy)),
-                                      $ybias));
-        _1472 = rtFraction(sy);
-        _1455 = rtHorizontal(as_type<float>(_406), false);
-        _1478 = rtHorizontal(as_type<float>(_356), true);
-        _1483 = rtHorizontal(as_type<float>(_401), true);
+    # A size in [1, 65536] gives a normal reciprocal and half texel.
+    # Both clamp bounds are positive and ordered. The cubic interpolation
+    # of positive normal coordinates cannot produce NaN or signed zero.
+    # Keep the original arithmetic outside the checked interval. Reconverge
+    # before sampling so implicit texture derivatives still see the whole quad.
+    shift, = literals(span(159, 159), 1)
+    fast = Template("""
+    float3 rgbU;
+    float sharedV;
+    uint _11102;
+    uint2 sizes = uint2(_251, _314);
+    float2 step = 1.0 / as_type<float2>(sizes);
+    float left = spvFAdd(spvFMul($shift, -step.x), in_param_0.x);
+    float right = spvFAdd(spvFMul($shift, step.x), in_param_0.x);
+    if (all(sizes - 0x3f800000u <= 0x47800000u - 0x3f800000u)
+        && rtCoordinate(as_type<uint>(left)) && rtCoordinate(as_type<uint>(right))
+        && rtCoordinate(as_type<uint>(in_param_0.x)) && rtCoordinate(as_type<uint>(in_param_0.y))) {
+        float sy = spvFMul($vertical, in_param_0.y);
+        float y = spvFAdd(spvFMul($ystep, floor(sy)), $ybias);
+        float3 u = as_type<float3>(uint3(rtHorizontal(left, false),
+            rtHorizontal(in_param_0.x, true), rtHorizontal(right, true)));
+        rgbU = clamp(u, float3(0.5 * step.x), float3(spvFAdd(spvFMul(-0.5, step.x), 1.0)));
+        sharedV = clamp(y, 0.5 * step.y, spvFAdd(spvFMul(-0.5, step.y), 1.0));
+        float t = spvFMul(2.0, abs(spvFSub(0.5, rtFraction(sy))));
+        _11102 = as_type<uint>(spvFMul(spvFMul(t, t), spvFAdd(spvFMul(-2.0, t), 3.0)));
     } else {
-""").substitute(vertical=vertical, ystep=ystep, ybias=ybias) + slow + '    }\n' + span(455, 455)
+""").substitute(shift=shift, vertical=vertical, ystep=ystep, ybias=ybias)
+    slow = span(134, 508)
+    samples = ""
+    for component, line, result in zip("xyz", (509, 513, 516), ("_4888", "_7977", "_11066")):
+        call, sep, args = span(line, line).partition("float2(")
+        u, end, _ = args.partition(", as_type<float>(_1641)")
+        require(sep and end, "unexpected sample coordinates")
+        slow += f"    rgbU.{component} = {u};\n"
+        sample = call.split(" = ")[1] + f"float2(rgbU.{component}, sharedV))"
+        samples += f"    uint {result} = as_type<uint>({sample}.{component});\n"
+    slow += "    sharedV = as_type<float>(_1641);\n"
+    slow += span(519, 526).replace("uint _11102 =", "_11102 =")
+    coordinates = fast + slow + "    }\n" + samples
 
     decl, slow = cold(span(527, 648) + span(663, 663) + span(678, 678), ["_11745", "_11791", "_11828"])
     color = decl + Template("""
     if ((_11102 == 0u || (_11102 - 0x25800000u) <= (0x3f800000u - 0x25800000u))
         && rtChannel(_4888) && rtChannel(_7977) && rtChannel(_11066)) {
+        // Each channel product contains the sampled channel as a factor.
+        // For +0 the finite product is +0 and exp2(0.75 * log2(+0))
+        // and half packing preserve it. Never bypass helper-lane handling.
+        if ((_4888 | _7977 | _11066) == 0u && _175) {
+            _12907 = float4(as_type<float3>(uint3(_4888, _7977, _11066)), 1.0);
+            out_mrt_0 = _12907;
+            return;
+        }
         float weight = as_type<float>(_11102);
         _11745 = rtChannelProduct(as_type<float>(_4888), weight, $red);
         _11791 = rtChannelProduct(as_type<float>(_7977), weight, $green);
@@ -111,7 +146,7 @@ def specialize(source):
     } else {
 """).substitute(red=red, green=green, blue=blue) + slow + '    }\n'
     # Restore the original log, exponent, and packing operations verbatim.
-    result = (span(1, 107) + helpers + span(108, 160) + fast + span(458, 526) + color
+    result = (span(1, 107) + helpers + span(108, 133) + coordinates + color
               + span(649, 662) + span(664, 677) + span(679, len(lines)))
     require(sha(result.encode()) == OUTPUT_SHA, "unexpected finite-domain output")
     return result

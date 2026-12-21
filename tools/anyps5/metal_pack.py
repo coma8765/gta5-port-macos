@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+import rt16_finite_domain as finite
 from barycentric import FRAGMENT_TOKEN, VERTEX_TOKEN, fragment_module, plan, vertex_module
 from frame_manifest import capture_draws, is_digest, require, sha, verify
 
@@ -244,7 +245,10 @@ def readonly_fragment_modules(manifest, snapshot):
     candidates, excluded = set(), set()
     for draw in manifest["draws"]:
         fragment = draw.get("fragment", {})
-        if "module_sha256" not in fragment or "reflection" not in fragment:
+        if "module_sha256" not in fragment:
+            continue
+        if not fragment.get("reflection"):
+            excluded.add(fragment["module_sha256"])
             continue
         reflection = json.loads((snapshot / fragment["reflection"]).read_bytes())
         storage = [b for b in reflection["bindings"] if b["kind"] == METAL_KIND["storage_buffer"][1]]
@@ -271,8 +275,16 @@ def constant_storage_address_space(msl, abi):
                   lambda match: "constant " if match.group(1) in structures else match.group(), msl)
 
 
+def optimize_fragment(msl, bindings):
+    """Only specialize a reviewed translation after proving read-only storage."""
+    candidate = constant_storage_address_space(inline_precise_arithmetic(msl), bindings)
+    if sha(candidate.encode()) != finite.INPUT_SHA:
+        return msl
+    return finite.specialize(candidate)
+
+
 def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
-         inline_precise=False, constant_fragment_buffers=False, artifact_cache_dir=None):
+         inline_precise=False, constant_fragment_buffers=False, artifact_cache_dir=None, optimize_composition=True):
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
     frame_data = json.loads(frame_bytes)
@@ -294,6 +306,8 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         toolchain["precise_arithmetic"] = "inline_no_contraction_v1"
     if constant_fragment_buffers:
         toolchain["fragment_storage"] = "constant_readonly_v1"
+    if optimize_composition:
+        toolchain["composition"] = finite.OUTPUT_SHA
     toolchain_sha = sha(json_bytes(toolchain))
     artifact_cache = None
     if artifact_cache_dir is not None:
@@ -301,12 +315,13 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         source = Path(__file__).resolve()
         artifact_cache = ArtifactCache(artifact_cache_dir, toolchain, Path(run(metal, "-print-resource-dir")),
                                        [source, source.with_name("barycentric.py"), source.with_name("frame_manifest.py"),
-                                        source.with_name("metal_artifact_cache.py")])
+                                        source.with_name("metal_artifact_cache.py"), source.with_name("rt16_finite_domain.py")])
     with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
         snapshot = Path(scratch)
         snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
         manifest = verify(capture_data, snapshot, validator)
-        constant_modules = readonly_fragment_modules(manifest, snapshot) if constant_fragment_buffers else set()
+        readonly = (readonly_fragment_modules(manifest, snapshot)
+                    if constant_fragment_buffers or optimize_composition else set())
         _, commands = capture_draws(capture_data)
         output.mkdir()
         (output / "metal").mkdir()
@@ -329,8 +344,9 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 if replacement:
                     state.update(translated_spirv_path=replacement[0], translated_spirv_sha256=effective)
                     source = output / replacement[0]
-                constant_storage = stage == "fragment" and digest in constant_modules
-                inputs = ["stage", stage, digest, effective, constant_storage]
+                read_only = stage == "fragment" and digest in readonly
+                constant_storage = read_only and constant_fragment_buffers
+                inputs = ["stage", stage, digest, effective, constant_storage, read_only and optimize_composition]
                 outputs = {"msl": msl, "air": air, "abi": abi}
                 restored = artifact_cache and artifact_cache.restore(inputs, outputs)
                 if not restored:
@@ -338,11 +354,14 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 source_text = msl.read_text()
                 bindings = json.loads(abi.read_bytes())
                 if not restored:
+                    original = source_text
+                    if read_only and optimize_composition:
+                        source_text = optimize_fragment(source_text, bindings)
                     if inline_precise:
                         source_text = inline_precise_arithmetic(source_text)
                     if constant_storage:
                         source_text = constant_storage_address_space(source_text, bindings)
-                    if inline_precise or constant_storage:
+                    if source_text != original:
                         msl.write_text(source_text)
                 # Recheck the MSL signature even on a hit. Per-draw reflection
                 # and varying checks still run below against the fresh manifest.
@@ -506,6 +525,8 @@ def main():
     parser.add_argument("--spirv-dis", type=Path, help="Required alongside --spirv-as")
     parser.add_argument("--inline-precise-metal-ops", action="store_true",
                         help="Inline SPIRV-Cross arithmetic helpers while preserving NoContraction")
+    parser.add_argument("--no-composition-opt", action="store_true",
+                        help="Disable the guarded composition rewrite for reference comparisons")
     parser.add_argument("--constant-fragment-buffers", action="store_true",
                         help="Use Apple GPU constant address space for proven-read-only fragment storage")
     args = parser.parse_args()
@@ -520,7 +541,7 @@ def main():
                     args.spirv_dis.resolve() if args.spirv_dis else None,
                     inline_precise=args.inline_precise_metal_ops,
                     constant_fragment_buffers=args.constant_fragment_buffers,
-                    artifact_cache_dir=args.artifact_cache)
+                    artifact_cache_dir=args.artifact_cache, optimize_composition=not args.no_composition_opt)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"metal_pack_error={error}", file=sys.stderr)
         return 1

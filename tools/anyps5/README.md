@@ -294,6 +294,22 @@ hits or matching screenshots. The matcher requires the reviewed user-data
 mode, complete identical table bytes and the vertex-fetch checks. Only
 the low pointer word can vary. A missing proof keeps that word in the key.
 
+### Composition in Metal packs
+
+The default pack build optimizes a reviewed composition fragment when
+all uses have read-only storage and its normalized Metal source matches
+the pinned layout. The rewrite keeps all three samples together for
+implicit derivatives, falls back to the original coordinate arithmetic
+outside the checked domain and skips redundant color math for exact
+positive-zero RGB under the weight and lane guards. Unrecognized sources
+keep their usual translation. No draw number or title selects this path.
+
+Rebuild existing packs and their preloaded index to pick up the change.
+Use `metal_pack.py --no-composition-opt` for a reference build with the
+same inputs and toolchain. The two builds have distinct cache keys.
+Compare full RGBA output before measuring the final draw with Metal
+fragment timestamps. Report warm pipeline and fresh process runs separately.
+
 ### Metal build cache
 
 Pass `--artifact-cache DIR` to `metal_pack.py` to retain validated lowering,

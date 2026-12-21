@@ -38,11 +38,16 @@ class AbiTests(unittest.TestCase):
             {"fragment": {"module_sha256": "read_only", "reflection": "read.json"}},
             {"fragment": {"module_sha256": "mixed", "reflection": "read.json"}},
             {"fragment": {"module_sha256": "mixed", "reflection": "write.json"}},
+            {"fragment": {"module_sha256": "incomplete", "reflection": "read.json"}},
+            {"fragment": {"module_sha256": "incomplete"}},
+            {"fragment": {"module_sha256": "atomic", "reflection": "atomic.json"}},
         ]
         storage = {"kind": 1, "count": 1, "buffer_written": [False], "buffer_atomic": [False]}
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             (folder / "read.json").write_text(json.dumps({"bindings": [storage]}))
+            (folder / "atomic.json").write_text(
+                json.dumps({"bindings": [dict(storage, buffer_atomic=[True])]}))
             (folder / "write.json").write_text(
                 json.dumps({"bindings": [dict(storage, buffer_written=[True])]}))
             self.assertEqual(readonly_fragment_modules({"draws": draws}, folder), {"read_only"})

@@ -1,6 +1,11 @@
 # Measuring optional Metal fragment variants
 
-Build the realtime worker normally. It uses original shaders by default.
+Build the realtime worker normally. It uses the supplied pack by default.
+New packs already include the guarded composition optimization for matching
+fragments. To measure the pack change, leave all sidecar switches off and
+compare a reference pack built with `--no-composition-opt` against a default
+build, regenerating each index. For the optional sidecar experiments below,
+use the reference pack for both arms.
 Keep the worker optimizations on in both arms. Compare the same executable
 on the same image, preloaded shader index, input sequence and lag policy.
 For the control leave the switches below unset. For the candidate set
