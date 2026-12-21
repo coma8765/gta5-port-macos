@@ -1,0 +1,421 @@
+#pragma once
+#include "gpu/submission.hpp"
+#include "gpu/tiled.hpp"
+#include "gpu/vertex_range.hpp"
+#include "services/scoped_map.hpp"
+#include "services/scoped_shader.hpp"
+
+#include <cstring>
+#include <map>
+#include <set>
+
+namespace ps5::runtime::live_profile {
+struct CapturedResources {
+    std::vector<gpu::Resource> overflow;
+    std::vector<gpu::BufferRange> missing;
+};
+
+// Observation only. The original packets, including unsupported ones, remain
+// the sole source of execution order. Keep one instance per submission queue.
+struct ScopedResourceState {
+    using Bank = std::map<uint32_t, uint32_t>;
+    Bank sh, cx, uc;
+    std::optional<Bank> saved;
+    uint64_t index_base{}, draw_base{}, dispatch_base{};
+    uint32_t index_type{UINT32_MAX}, index_count{};
+};
+
+namespace resource_detail {
+using gpu::Word;
+using gpu::Address;
+using Words = std::span<const Word>;
+
+inline Address pointer(Words w) {
+    return Address(w[0]) | (Address(w[1]) << 32);
+}
+
+class Snapshotter {
+    cpu::Engine& engine;
+    const services::ScopedMap& mappings;
+    gpu::SubmissionCapture& submission;
+    const services::ScopedShader& shaders;
+    ScopedResourceState& state;
+    CapturedResources result;
+    std::map<Address, std::vector<uint8_t>> data;
+    std::set<std::pair<Address, size_t>> absent;
+    std::set<std::pair<Word, Address>> programs;
+    size_t read_budget = 128ull << 20;
+    size_t table_budget = 1ull << 20;
+
+    void missing(Address base, size_t n) {
+        if (!n || !absent.emplace(base, n).second) return;
+        if (absent.size() > 4096) throw gpu::Error{"capture_dependency_limit", 0, base, n};
+        result.missing.push_back({base, n});
+    }
+
+    // Requests can be repeated, nested or partially overlapping. Never
+    // merge adjacent allocations. Never authorize a read from an address
+    // alone, including references embedded in descriptor or index tables.
+    std::span<const uint8_t> fetch(Address base, size_t n, bool registered = false) {
+        constexpr Address end = 1ull << 48;
+        if (!n || absent.contains({base, n})) return {};
+        if (!base || base >= end || n > end - base) {
+            missing(base, n);
+            return {};
+        }
+        auto first = data.upper_bound(base);
+        if (first != data.begin()) {
+            auto prev = std::prev(first);
+            if (base - prev->first < prev->second.size()) first = prev;
+        }
+        if (first != data.end() && first->first <= base &&
+            first->first + first->second.size() >= base + n)
+            return std::span(first->second).subspan(base - first->first, n);
+
+        auto lo = base, hi = base + n;
+        auto last = first;
+        for (; last != data.end() && last->first < hi; ++last) {
+            lo = std::min(lo, last->first);
+            hi = std::max(hi, last->first + last->second.size());
+        }
+        const auto length = hi - lo;
+        auto aliases = [&](Address a, size_t size) {
+            return size && lo < a + size && a < hi;
+        };
+        for (const auto* buf : {&submission.commands, &submission.vertex, &submission.fragment}) {
+            if (lo >= buf->address && hi - buf->address <= buf->words.size() * 4)
+                return {reinterpret_cast<const uint8_t*>(buf->words.data()) + (base - buf->address), n};
+            if (aliases(buf->address, buf->words.size() * 4)) {
+                missing(base, n);
+                return {};
+            }
+        }
+        for (const auto& r : submission.resources) {
+            if (lo >= r.address && hi - r.address <= r.bytes.size())
+                return std::span(r.bytes).subspan(base - r.address, n);
+            if (aliases(r.address, r.bytes.size())) {
+                missing(base, n);
+                return {};
+            }
+        }
+        if (length > read_budget || data.size() >= 4096 ||
+            (registered && length != n) ||
+            (!registered && (!engine.gpu_readable(lo, length) || !mappings.owns_virtual(lo, length)))) {
+            missing(base, n);
+            return {};
+        }
+        read_budget -= length;
+        std::vector<uint8_t> bytes(length);
+        if (engine.memory().read(lo, bytes) != cpu::CopyResult::ok) {
+            missing(base, n);
+            return {};
+        }
+        data.erase(first, last);
+        auto it = data.emplace(lo, std::move(bytes)).first;
+        return std::span(it->second).subspan(base-lo, n);
+    }
+
+    template<size_t N>
+    static std::optional<std::array<Word, N>> at(const ScopedResourceState::Bank& bank, Word slot) {
+        std::array<Word, N> words;
+        for (Word i = 0; i < N; ++i) {
+            auto it = bank.find(slot + i);
+            if (it == bank.end()) return {};
+            words[i] = it->second;
+        }
+        return words;
+    }
+
+    void program(Word slot) {
+        const auto pair = at<2>(state.sh, slot);
+        if (!pair) return;
+        const auto entry = (pointer(*pair) & 0xffffffffffull) << 8;
+        if (!entry || !programs.emplace(slot, entry).second) return;
+        bool found = false;
+        shaders.for_each_shader([&](const services::Shader::Record& r, size_t n, auto image) {
+            const auto& regs = services::Shader::program_registers;
+            if (r.type >= regs.size() || regs[r.type] != slot || entry < r.code || entry - r.code >= n)
+                return;
+            found = true;
+            // Shader metadata may have been registered from the guest heap
+            // or the image. Never follow pointers from a changed header.
+            auto header = fetch(r.header, image.size(), true);
+            if (!std::ranges::equal(header, image)) {
+                missing(r.header, image.size());
+                return;
+            }
+            if (!engine.gpu_readable(r.code, n)) missing(r.code, n);
+            else fetch(r.code, n, true);
+        });
+        if (!found) missing(entry, 4);
+    }
+
+    void vertex_data(Words vertices, Word count, Address descriptor = 0) {
+        // Indexed/indirect draws have no contiguous vertex count. Keep
+        // the full validated stream in that case, including unused records.
+        auto first = at<1>(state.uc, 0x24a);
+        try {
+            auto view = gpu::plan_vertex_range(vertices, count ? count : vertices[2],
+                                               count && first ? first->front() : 0,
+                                               gpu::FramePolicy::generic, descriptor);
+            fetch(view.selected_address, view.selected_bytes);
+        } catch (const gpu::Error&) {
+            // The exact descriptor remains available for diagnostics.
+        }
+    }
+
+    void linear_image(Words image) {
+        // Same uncompressed single-level T# layout as gpu::resolve_image.
+        const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
+        const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
+        const Word height = 1 + ((image[2] >> 14) & 0x3fff);
+        const Word pitch = image[4] ? image[4] + 1 : width;
+        if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) != (1u << 31) ||
+            image[4] > 0x3fff || image[5] || image[6] || image[7] || pitch < width || pitch % 64)
+            missing(base, 4);
+        else fetch(base, Address(pitch)*height*4);
+    }
+
+    // Restrict pointer chasing to the same descriptor encodings consumed by
+    // the generic GPU views. A random scalar pair is not a guest allocation.
+    void bindings(bool compute, Word count = 0) {
+        for (Word slot : services::Shader::program_registers)
+            if (slot && (slot == 0x20c) == compute) program(slot);
+        for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
+            if ((bank == 0x240) != compute) continue;
+            for (Word i = 0; i < 32; i += 4) {
+                const auto desc = at<4>(state.sh, bank + i);
+                if (!desc) continue;
+                auto& d = *desc;
+                const auto stride = d[1] >> 16;
+                const auto address = pointer(d) & 0xffffffffffffull;
+                if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
+                    if (auto pair = at<8>(state.sh, bank + i)) vertex_data(*pair, count);
+                } else if (d[3] == 0x90000fac) {
+                    if (auto image = at<8>(state.sh, bank + i)) linear_image(*image);
+                } else if (d[3] == 0x01014fac) {
+                    try {
+                        auto b = gpu::describe_buffer(d, d[2]);
+                        fetch(b.address, b.size);
+                    } catch (const gpu::Error&) { missing(address, 4); }
+                } else if ((d[3] == 0x0004dfac || d[3] == 0x0004bfac) && stride == 16 && d[2]) {
+                    fetch(address, size_t(stride) * d[2]);
+                } else if (auto image = at<8>(state.sh, bank + i);
+                           image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
+                    try {
+                        auto t = gpu::tiled_image_geometry(*image, gpu::TiledFormatPolicy::compiled);
+                        fetch(t.address, t.size);
+                    } catch (const gpu::Error&) { missing((address << 8) & 0xffffffffffffull, 4); }
+                }
+            }
+        }
+        if (compute) return;
+        if (auto pair = at<2>(state.sh, 0x94); pair && pointer(*pair)) {
+            const auto address = pointer(*pair);
+            auto raw = fetch(address, 32);
+            if (!raw.empty()) {
+                std::array<Word, 8> vertices;
+                std::memcpy(vertices.data(), raw.data(), raw.size());
+                vertex_data(vertices, count, address);
+            }
+            if (auto selectors = at<2>(state.sh, 0x96); selectors && pointer(*selectors))
+                fetch(pointer(*selectors), 8);
+        }
+        for (Word i = 0; i < 8; ++i) {
+            auto base = at<1>(state.cx, 0x318 + i*15);
+            auto hi = at<1>(state.cx, 0x390 + i);
+            auto info = at<1>(state.cx, 0x31c + i*15);
+            auto dims = at<1>(state.cx, 0x3b0 + i);
+            if (!base || !hi || !info || !dims || hi->front() > 255 || dims->front() >> 28) continue;
+            Address target = (Address(base->front()) << 8) | (Address(hi->front()) << 40);
+            if (!target || !info->front()) continue;
+            const auto mode = at<1>(state.cx, 0x3b8 + i);
+            const Word width = 1 + (dims->front() >> 14);
+            const Word height = 1 + (dims->front() & 16383);
+            if (mode && mode->front() == 0x09000000 && info->front() == 0x8028 && !(width % 64)) {
+                fetch(target, Address(width)*height*4);
+                continue;
+            }
+            if (!mode || mode->front() != 0x4dc6c000) { missing(target, 4); continue; }
+            gpu::TiledPixelFormat format;
+            switch (info->front()) {
+            case 0x8028: format = gpu::TiledPixelFormat::rgba8_unorm; break;
+            case 0x40730: format = gpu::TiledPixelFormat::rgba16_float; break;
+            case 0x40714: format = gpu::TiledPixelFormat::rg16_float; break;
+            default: missing(target, 4); continue;
+            }
+            try {
+                auto surface = gpu::color_tiles(target, width, height, format);
+                fetch(surface.address, surface.size);
+            } catch (const gpu::Error&) { missing(target, 4); }
+        }
+    }
+
+    void indices(Address base, Word first, Word count) {
+        if (!count) return;
+        if (state.index_type > 2) { missing(base, 1); return; }
+        const Address width = std::array{2u, 4u, 1u}[state.index_type];
+        if (!base || base > UINT64_MAX - first * width) { missing(base, 1); return; }
+        fetch(base + first * width, count * width);
+    }
+
+    // Pinned AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp,
+    // writeRegister, ResolveDraw, ReadIndirectRegisters and Execute.
+    void packet(Words p) {
+        const auto op = (p[0] >> 8) & 255;
+        const size_t n = p.size();
+        auto addr = [&](size_t at) { return pointer(p.subspan(at)); };
+        auto write = [&](Word slot, Word value) {
+            if (slot >= 0x400) return;
+            if (op == 0x69 || op == 0x9f) state.cx[slot] = value;
+            else if (op == 0x76 || op == 0x63) state.sh[slot] = value;
+            else {
+                state.uc[slot] = value;
+                if (slot == 0x243) state.index_type = value & 3;
+            }
+        };
+        switch (op) {
+        case 0x63: case 0x64: case 0x9f:
+            if (n == 5 && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff && !(p[1] & 3)) {
+                const auto bytes = size_t(p[4]) * 8;
+                if (bytes > table_budget) throw gpu::Error{"capture_table_limit", 0, addr(1), bytes};
+                table_budget -= bytes;
+                auto table = fetch(addr(1), bytes);
+                for (size_t i = 0; i < table.size(); i += 8) {
+                    Word pair[2];
+                    std::memcpy(pair, table.data() + i, 8);
+                    write(pair[0], pair[1]);
+                }
+            }
+            break;
+        case 0x69: case 0x76: case 0x79: case 0x7a:
+            if (p[1] < 0x400)
+                for (size_t i = 2; i < n; ++i) write(p[1] + i - 2, p[i]);
+            break;
+        case 0x10: case 0x12:
+            if (op == 0x10) {
+                const auto custom = (p[0] >> 2) & 0x3f;
+                if (custom == 9) state = {};
+                if (custom != 0x1a) break;
+            }
+            if (p[1] == 1 || p[1] == 3) state.saved = state.cx;
+            if (p[1] == 0 || p[1] == 3) state.cx.clear();
+            if (p[1] == 2 && state.saved) { state.cx = std::move(*state.saved); state.saved.reset(); }
+            break;
+        case 0x11:
+            if (n == 4) ((p[0] & 2) ? state.dispatch_base : state.draw_base) = addr(2);
+            break;
+        case 0x13: state.index_count = p[1]; break;
+        case 0x26: if (n == 3) state.index_base = addr(1); break;
+        case 0x2a: state.index_type = p[1]; break;
+        case 0x91:
+            if (n == 4 && !(p[1] & 15) && p[3] <= 65535 && addr(1) <= UINT64_MAX - p[3]*16) {
+                auto raw = fetch(addr(1) + p[3]*16, 16);
+                if (!raw.empty()) {
+                    std::array<Word,4> attrs;
+                    std::memcpy(attrs.data(), raw.data(), 16);
+                    state.index_base = pointer(attrs);
+                    state.index_count = attrs[2];
+                    state.index_type = attrs[3];
+                }
+            }
+            break;
+        case 0x27:
+            if (n == 6) indices(addr(2), 0, p[4]);
+            bindings(false);
+            break;
+        case 0x35:
+            if (n == 5) indices(state.index_base, p[2], p[3]);
+            bindings(false);
+            break;
+        case 0x2d: bindings(false, p[1]); break;
+        case 0x24: case 0x25: case 0x2c: case 0x38: {
+            const bool indexed = op == 0x25 || op == 0x38;
+            const bool multi = op == 0x2c || op == 0x38;
+            if (multi && n < 9) break;
+            const auto count = multi ? p[5] : 1;
+            const Address size = indexed ? 20 : 16;
+            if (multi && (p[4] & (1u << 30))) fetch(addr(6), 4);
+            if (count && state.draw_base && state.draw_base <= UINT64_MAX - p[1])
+                fetch(state.draw_base + p[1], size + Address(count - 1) * (multi ? p[8] : 0));
+            if (indexed) indices(state.index_base, 0, state.index_count);
+            bindings(false);
+            break;
+        }
+        case 0x16:
+            if (state.dispatch_base && state.dispatch_base <= UINT64_MAX - p[1])
+                fetch(state.dispatch_base + p[1], 12);
+            [[fallthrough]];
+        case 0x15: bindings(true); break;
+        case 0x3c: case 0x93:
+            if (n >= 4 && (p[1] & 16)) fetch(addr(2), op == 0x93 ? 8 : 4);
+            break;
+        case 0x49:
+            if (n == 8 && addr(3) && (p[2] >> 29)) fetch(addr(3), (p[2] >> 29) == 1 ? 4 : 8);
+            break;
+        case 0x46:
+            if (n == 4 && addr(2)) fetch(addr(2), 8);
+            break;
+        case 0x37:
+            if (n >= 5 && (p[1] & 0xf00)) fetch(addr(2), (p[1] & 0x10000) ? 4 : 4*(n-4));
+            break;
+        case 0x40:
+            if (n == 6) {
+                auto src = ((p[1] & 15) << 1) | ((p[1] >> 30) & 1);
+                auto dst = ((p[1] >> 8) & 15) << 1;
+                auto bytes = p[1] & 0x10000 ? 8 : 4;
+                if (src == 2 || src == 4 || src == 5) fetch(addr(2), bytes);
+                if (dst == 2 || dst == 4 || dst == 10) fetch(addr(4), bytes);
+            }
+            break;
+        case 0x50:
+            if (n == 7) {
+                auto src = ((p[1] >> 29) & 3) | ((p[6] >> 24) & 4) | ((p[6] >> 25) & 8);
+                auto dst = ((p[1] >> 20) & 3) | ((p[6] >> 25) & 4) | ((p[6] >> 26) & 8);
+                auto bytes = p[6] & 0x3ffffff;
+                if (src == 0 || src == 3) fetch(addr(2), bytes);
+                if (dst == 0 || dst == 3) fetch(addr(4), bytes);
+            }
+            break;
+        }
+    }
+
+public:
+    Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
+                const services::ScopedShader& sh, ScopedResourceState& saved)
+        : engine(e), mappings(m), submission(s), shaders(sh), state(saved) {}
+
+    CapturedResources capture() {
+        static_assert(std::endian::native == std::endian::little);
+        auto available = gpu::max_submission_bytes - gpu::encode_submission(submission).size();
+        Words words = submission.commands.words;
+        while (!words.empty()) {
+            if (words.front() == 0x80000000 || words.front() == 0xffff1000) {
+                words = words.subspan(1);
+                continue;
+            }
+            const auto length = 2 + ((words.front() >> 16) & 0x3fff);
+            if ((words.front() >> 30) != 3 || length > words.size()) break;
+            packet(words.first(length));
+            words = words.subspan(length);
+        }
+        for (auto& [address, bytes] : data) {
+            // A PS5S v1 resource descriptor is an address plus a byte count.
+            auto size = bytes.size() + 12;
+            if (size <= available && submission.resources.size() < gpu::max_submission_resources) {
+                submission.resources.push_back({address, std::move(bytes)});
+                available -= size;
+            } else result.overflow.push_back({address, std::move(bytes)});
+        }
+        return std::move(result);
+    }
+};
+}
+
+inline CapturedResources capture_resources(cpu::Engine& engine, const services::ScopedMap& mappings,
+                                          gpu::SubmissionCapture& capture, const services::ScopedShader& shaders,
+                                          ScopedResourceState* inherited = nullptr) {
+    ScopedResourceState local;
+    return resource_detail::Snapshotter(engine, mappings, capture, shaders, inherited ? *inherited : local).capture();
+}
+}

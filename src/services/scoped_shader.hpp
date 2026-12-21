@@ -111,6 +111,13 @@ class ScopedShader {
 public:
     template<class A> void checkpoint(A& ar) { ar(live, retained); }
 
+    // A paused capture can use these bounds to locate an entry point inside
+    // a registered allocation. The caller must reread and verify guest bytes.
+    template<class Visitor> void for_each_shader(Visitor&& visit) const {
+        for (const auto& [header, item] : live)
+            visit(item.record, item.code_size, std::span<const uint8_t>(item.image));
+    }
+
     const Shader::Record* lookup(uint64_t header) const {
         const auto it = live.find(header);
         return it == live.end() ? nullptr : &it->second.record;

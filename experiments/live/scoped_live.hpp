@@ -6,7 +6,7 @@
 
 namespace ps5::runtime::live_profile {
 struct Checkpoints {
-    const char *load{}, *save{}, *capture{};
+    const char *load{}, *save{}, *capture{}, *gpu_directory{};
     std::string_view nid;
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{};
@@ -23,6 +23,7 @@ struct Checkpoints {
             std::string_view arg(argv[i]);
             if (flag == "--checkpoint-save" && !save) save = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
+            else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
             else if (flag == "--checkpoint-before-import" && nid.empty() && arg.size() == 11) nid = arg;
             else {
@@ -37,7 +38,7 @@ struct Checkpoints {
                 else return false;
             }
         }
-        return !(failure && capture) && int(save != nullptr) == failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+        return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
 int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&);

@@ -1,0 +1,255 @@
+#include "offline_render.hpp"
+#include "compiled_artifact.hpp"
+#include "gpu/bridge.hpp"
+#include "mixed.hpp"
+#include "observed_batch.hpp"
+#include "offline_sync.hpp"
+#include "pixel_replay.hpp"
+#include "rdna_replay.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <zlib.h>
+
+namespace ps5::gpu {
+namespace {
+namespace fs = std::filesystem;
+using Bytes = std::vector<uint8_t>;
+
+void check_metal(int rc) {
+    if (rc) throw Error{rc == 77 ? "metal_unavailable" : "render_failed", 0, 0, 0, "renderer"};
+}
+
+void write_png(const fs::path& path, const OfflineReadback& image) {
+    const auto [w,h] = std::pair{image.width, image.height};
+    if (!w || !h || w > 16384 || h > 16384 || size_t(w)*h*4 != image.rgba.size())
+        throw Error{"invalid_readback_size", 0};
+    Bytes raw(image.rgba.size() + h);
+    for (size_t row = 0; row < h; ++row)
+        std::memcpy(raw.data()+row*(4*w+1)+1, image.rgba.data()+row*4*w, 4*w);
+    uLongf size = compressBound(raw.size());
+    Bytes compressed(size);
+    if (compress2(compressed.data(), &size, raw.data(), raw.size(), Z_BEST_SPEED) != Z_OK)
+        throw Error{"png_compression_failed", 0};
+    compressed.resize(size);
+    Bytes png{137,80,78,71,13,10,26,10};
+    auto big = [](Bytes& into, Word value) {
+        for (int i = 24; i >= 0; i -= 8) into.push_back(uint8_t(value >> i));
+    };
+    auto chunk = [&](const char* tag, const Bytes& data) {
+        big(png, data.size());
+        const auto at = png.size();
+        png.insert(png.end(), tag, tag + 4);
+        png.insert(png.end(), data.begin(), data.end());
+        big(png, crc32(0, png.data() + at, png.size() - at));
+    };
+    Bytes header;
+    big(header, w);
+    big(header, h);
+    header.insert(header.end(), {8,6,0,0,0});
+    chunk("IHDR", header);
+    chunk("IDAT", compressed);
+    chunk("IEND", {});
+    auto* file = std::fopen(path.c_str(), "wbx");
+    if (!file) throw Error{"frame_create_failed", 0};
+    const auto written = std::fwrite(png.data(), 1, png.size(), file);
+    if (std::fclose(file) || written != png.size()) {
+        std::remove(path.c_str());
+        throw Error{"frame_write_failed", 0};
+    }
+}
+
+bool overlaps(Address a, size_t n, Address b, size_t m) {
+    return n && m && (a < b ? b - a < n : a - b < m);
+}
+
+OfflineReadback ordered(const SubmissionCapture& capture, const fs::path& directory) {
+    const auto manifest = directory / "export/frame.json";
+    const auto registration = directory / "registration.json";
+    const auto pack = directory / "pack/pack.json";
+    const auto proof = directory / "draw70-storage-proof.json";
+    if (!fs::is_regular_file(manifest) || !fs::is_regular_file(registration))
+        throw Error{"missing_ordered_frame_artifacts", 0, 0, 0, "registration"};
+    OfflineReadback image;
+    check_metal(replay_ordered_frame(capture, encode_submission(capture),
+        manifest.c_str(), registration.c_str(), false, 0, fs::is_regular_file(pack) ? pack.c_str() : nullptr,
+        fs::is_regular_file(proof) ? proof.c_str() : nullptr, false, nullptr, &image));
+    return image;
+}
+}
+
+struct OfflineRenderer::State {
+    fs::path output;
+    size_t count{}, blanks{};
+    bool failed{};
+    std::optional<MetalRenderer> triangles;
+    std::optional<BatchRenderer> batches;
+    std::map<Word, FrameQueue> queues;
+    std::vector<Resource> writes;
+
+    // Only completed GPU outputs can supply a range absent from a subsequent
+    // snapshot. A fresh CPU observation supersedes any intersecting version.
+    void invalidate(Address base, size_t size) {
+        std::erase_if(writes, [&](const auto& r) { return overlaps(base, size, r.address, r.bytes.size()); });
+    }
+    void publish(Address base, Bytes bytes) {
+        invalidate(base, bytes.size());
+        size_t total = bytes.size();
+        for (const auto& r : writes) total += r.bytes.size();
+        if (total > 128u << 20 || writes.size() >= 4096)
+            throw Error{"offline_write_limit", 0, base, bytes.size(), "resource"};
+        writes.push_back({base, std::move(bytes)});
+    }
+
+    void sync(const SubmissionCapture& capture, std::span<const uint64_t> ticks) {
+        // As in AnyPS5 7251c7a8 Pm4.cpp DecodeLabelWrite/ReleaseMemValue,
+        // a null destination has no effect. Use only the recorded guest tick.
+        std::vector<offline::SyncStep> steps;
+        const auto& commands = capture.commands;
+        try { steps = offline::decode_scoped_sync(commands.words, commands.address); }
+        catch (const std::runtime_error&) { throw Error{"unsupported_sync_packet", 0, 0, 0, "packet"}; }
+        std::vector<Snapshot> memory;
+        for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+        size_t sample = 0, blank = 0;
+        Address scratch = 0, end = 0;
+        Word value = 0;
+        for (const auto& step : steps) {
+            using enum offline::SyncStep::Kind;
+            switch (step.kind) {
+            case blank_flip:
+                // Signed index -1 has no surface and cannot emit an image.
+                // Offline replay does not assert a live registration.
+                if (capture.queue_id != 1) throw Error{"invalid_blank_queue", step.offset, 0, 0, "sync"};
+                ++blank;
+                break;
+            case nop:
+                scratch = commands.address + (step.offset + 1)*4;
+                end = commands.address + (step.offset + step.length)*4;
+                break;
+            case dma:
+                if (step.address < scratch || step.address >= end)
+                    throw Error{"invalid_scratch_target", step.offset, step.address, 4, "resource"};
+                value = 0;
+                break;
+            case release:
+                if (step.mask == UINT32_MAX) {
+                    value = Word(step.value);
+                    Bytes bytes(sizeof(value));
+                    std::memcpy(bytes.data(), &value, sizeof(value));
+                    publish(step.address, std::move(bytes));
+                } else if (step.address) {
+                    resource_range(step.address, 8, memory);
+                    if (step.timestamp && sample >= ticks.size())
+                        throw Error{"missing_release_timestamp", step.offset, step.address, 8, "sync"};
+                    const auto data = step.timestamp ? ticks[sample++] : step.value;
+                    Bytes bytes(8);
+                    std::memcpy(bytes.data(), &data, 8);
+                    publish(step.address, std::move(bytes));
+                }
+                break;
+            case wait:
+                if ((value & step.mask) != step.value)
+                    throw Error{"unsatisfied_wait", step.offset, step.address, 4, "sync"};
+                break;
+            case event:
+            case acquire:
+                break; // Serial owner waits for all work before accepting the next submit.
+            }
+        }
+        if (sample != ticks.size()) throw Error{"extra_release_timestamp", 0, 0, 0, "sync"};
+        blanks += blank;
+    }
+
+    size_t run(const SubmissionCapture& original, const fs::path& source, std::span<const uint64_t> ticks) {
+        if (original.commands.words.empty()) throw Error{"empty_submission_buffer", 0};
+        auto emit = [&](const OfflineReadback& image) {
+            write_png(output / ("frame-" + std::to_string(count + 1) + ".png"), image);
+            ++count;
+            return size_t{1};
+        };
+        for (const auto* b : {&original.commands, &original.vertex, &original.fragment})
+            invalidate(b->address, b->words.size()*4);
+        for (const auto& r : original.resources) invalidate(r.address, r.bytes.size());
+        const auto root = source.parent_path();
+        const bool artifacts = !source.empty() && source.filename() == "frame.ps5s" &&
+            (fs::exists(root / "registration.json") || fs::exists(root / "export/frame.json"));
+        if (artifacts) {
+            if (!ticks.empty()) throw Error{"extra_release_timestamp", 0};
+            return emit(ordered(original, root));
+        }
+        std::optional<SubmissionCapture> extended;
+        if (!writes.empty()) {
+            extended.emplace(original);
+            for (const auto& r : writes) extended->resources.push_back(r);
+        }
+        const auto& capture = extended ? *extended : original;
+        const auto& words = capture.commands.words;
+        if (words.front() == 0xc0064900 || words.front() == 0xc0081000 || words.front() == 0xc0004600) {
+            sync(capture, ticks);
+            return 0;
+        }
+        if (!ticks.empty()) throw Error{"extra_release_timestamp", 0};
+        OfflineReadback image;
+        if (words.front() == 0xc0001200 && capture.fragment.words.empty()) {
+            const ObservedBatch batch(capture);
+            if (!batches) batches.emplace();
+            check_metal(batch.run(*batches, image.rgba));
+            const auto dims = batch.final_dimensions();
+            image.width = dims[0];
+            image.height = dims[1];
+        } else if (capture.fragment.words.empty() && capture.vertex.words.empty()) {
+            std::vector<Snapshot> memory;
+            for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+            const auto dispatch = indexed_dispatch({words, memory}, capture.commands.address);
+            const auto dst = resolve_buffer(dispatch.descriptor(0x2e44), memory, dispatch.lanes());
+            Bytes result;
+            check_metal(replay_rdna(capture, result));
+            publish(dst.address, std::move(result));
+            return 0;
+        } else if (words.front() == 0xc0067600 && words.size() > 1 && words[1] == 14) {
+            Readback rgba;
+            check_metal(render_mixed(capture, rgba));
+            image = {readback_side, readback_side, Bytes(rgba.begin(), rgba.end())};
+        } else if (capture.fragment.words.size() == 3 && std::ranges::equal(capture.vertex.words, triangle_vertex)) {
+            auto& queue = queues[capture.queue_id];
+            const auto& frame = submit_snapshot(queue, capture);
+            if (!triangles) triangles.emplace();
+            Readback clear, rgba;
+            check_metal(triangles->render(frame.draw, frame.shaders, clear, rgba));
+            queue.complete(frame.draw.fence);
+            queue.flip(frame.draw.fence);
+            queue.discard(frame.draw.fence);
+            image = {readback_side, readback_side, Bytes(rgba.begin(), rgba.end())};
+        } else {
+            ImageView target{};
+            Bytes rows;
+            check_metal(replay_pixel(capture, rows, &target, [&](Address address, Bytes bytes) {
+                publish(address, std::move(bytes));
+            }));
+            image.width = target.width;
+            image.height = target.height;
+            for (size_t y = 0; y < target.height; ++y) {
+                auto first = rows.begin() + y*target.row_bytes;
+                image.rgba.insert(image.rgba.end(), first, first + target.width*4);
+            }
+        }
+        return emit(image);
+    }
+};
+
+OfflineRenderer::OfflineRenderer(const fs::path& output) : state(std::make_unique<State>()) {
+    state->output = output;
+}
+OfflineRenderer::~OfflineRenderer() = default;
+size_t OfflineRenderer::blank_flips() const { return state->blanks; }
+size_t OfflineRenderer::frames() const { return state->count; }
+size_t OfflineRenderer::submit(const SubmissionCapture& capture, const fs::path& source,
+                               std::span<const uint64_t> ticks) {
+    if (state->failed) throw Error{"offline_stream_failed", 0};
+    state->failed = true;
+    const auto emitted = state->run(capture, source, ticks);
+    state->failed = false;
+    return emitted;
+}
+}

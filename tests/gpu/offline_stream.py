@@ -1,0 +1,85 @@
+"""Offline replay has no dependency on a game, save state or live runtime."""
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+replay, fixture = sys.argv[1:]
+
+
+def run(path, output=None, status=0):
+    mode = ["--render", "--output", output] if output else ["--analyze-all"]
+    result = subprocess.run([replay, path, *mode], capture_output=True, text=True)
+    assert result.returncode == status, result
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+
+def triangle(path):
+    base = 0x100001000
+    commands = [0xc0057600, 0, 0xff3c2814, 1, 0x2000, 1, 1, 0xc0012d00, 3, 2,
+                0xc0064900, 7, 0, 0, 0, 0, 0, 0]
+    vertex = [0x01030000, 0x01030100, 0x01030001]
+    fragment = [0x7e0002ff, 0x3f800000, 0x020f0100]
+    texture = bytes([220, 40, 60, 128, 20, 240, 60, 128, 20, 40, 220, 128, 255, 255, 255, 255])
+    data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, 1, 1, 1, base + 64, 1))
+    for start, words in [(256, commands), (340, vertex), (328, fragment)]:
+        data += struct.pack(f"<QI{len(words)}I", base + start, len(words), *words)
+    data += struct.pack("<QI", base + 4096, len(texture)) + texture
+    path.write_bytes(data + struct.pack("<I", zlib.crc32(data)))
+
+
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    stream = root / "capture"
+    subprocess.run([fixture, stream], check=True)
+    rows = run(stream)
+    assert [r["retired_at_capture"] for r in rows[:-1]] == [True, True, False]
+    assert all(not r["analysis"]["executed"] for r in rows[:-1])
+    assert rows[1]["analysis"]["findings"][0]["reason"] == "requires_prior_label"
+    assert rows[2]["analysis"]["finding_count"] and rows[-1]["submissions"] == 3
+    rows = run(stream, root / "partial", 1)
+    assert [r["images"] for r in rows[:-1]] == [0, 0]
+    assert rows[-1]["reason"] == "unsupported_operation"
+    assert not list((root / "partial").iterdir())
+    index = stream / "stream.ps5gpu"
+    original = index.read_bytes()
+    index.unlink()
+    assert run(stream, status=1)[0]["reason"] == "missing_stream_index"
+    index.write_bytes(original.rsplit(b"end ", 1)[0])
+    assert run(stream, status=1)[0]["reason"] == "unfinished_capture"
+    index.write_bytes(original.replace(b"submit 2 1 2", b"submit 2 1 4"))
+    assert run(stream, status=1)[0]["reason"] == "queue_sequence_gap"
+    body = b"".join(line for line in original.splitlines(True)
+                    if not line.startswith((b"clock ", b"end ")))
+    index.write_bytes(body + f"end 3 {zlib.crc32(body)}\n".encode())
+    assert run(stream)[0]["analysis"]["findings"][0]["reason"] == "missing_release_timestamp"
+    assert run(stream, root / "no-clock", 1)[0]["reason"] == "missing_release_timestamp"
+    index.write_bytes(original)
+    sidecar = stream / "1/ranges.bin"
+    sidecar.write_bytes(sidecar.read_bytes()[:-1])
+    (stream / "2/frame.ps5s").write_bytes((stream / "3/frame.ps5s").read_bytes())
+    rows = run(stream, status=1)
+    assert rows[0]["reason"] == "capture_resource_checksum"
+    assert rows[1]["reason"] == "capture_submission_checksum"
+    assert rows[2]["sequence"] == 3 and rows[-1]["failed_inputs"] == 2
+
+    path = root / "triangle.ps5s"
+    triangle(path)
+    assert run(path)[0]["origin"] == "generated"
+    reference = subprocess.run([replay, path], capture_output=True)
+    if reference.returncode == 77:
+        sys.exit(77)
+    assert reference.returncode == 0, reference.stderr
+    output = root / "images"
+    assert run(path, output)[-1]["frames"] == 1
+    png = (output / "frame-1.png").read_bytes()
+    width, height = struct.unpack_from(">II", png, 16)
+    start = png.index(b"IDAT")
+    data = zlib.decompress(png[start+4:])
+    stride = 4 * width + 1
+    assert len(data) == stride * height and not any(data[::stride])
+    assert b"".join(data[i+1:i+stride] for i in range(0, len(data), stride)) == reference.stdout
+    assert run(path, output, 1)[0]["reason"] == "output_directory_create"
