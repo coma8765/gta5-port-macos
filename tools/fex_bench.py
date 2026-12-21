@@ -5,6 +5,8 @@ Pass the same --marker, --skip, --frames and --dispatches as tools/cpu_bench.py.
 Use --backend unicorn first, then --backend fexcore --reference BASE_RUN.
 For normal one-frame CPU lead, pass --async-gameplay on both runs.
 The existing RT_FRAME unicorn_us field measures the entire CPU engine interval.
+For FEX runs, gameplay.json also reports fex_elapsed from steady fex_ns
+deltas, including first-use calls and any compilation inside the timer.
 """
 
 import argparse
@@ -219,6 +221,18 @@ def steady(lines, first, last, *, per_frame=None):
     return result
 
 
+def fex_elapsed(per_frame):
+    """Summarize the entire steady window without rounding before the cutoff."""
+    times = sorted(row["fex_ns"] for row in per_frame.values())
+    require(times and times[0] >= 0, "missing or decreasing FEX elapsed counter")
+    n = len(times)
+    return dict(frames=n, mean_ms=statistics.mean(times) / 1e6,
+                median_ms=statistics.median(times) / 1e6,
+                p95_ms=times[math.ceil(.95 * n) - 1] / 1e6,
+                p99_ms=times[math.ceil(.99 * n) - 1] / 1e6,
+                frames_at_or_below_30ms=sum(ns <= 30_000_000 for ns in times))
+
+
 def write_frame_csv(path, records, warmup, per_frame):
     """Join validated frame timings to the same cumulative intervals as steady()."""
     measured = records[warmup:]
@@ -303,6 +317,7 @@ def score(args, peers, rss):
     per_frame = {}
     if counters:
         report["steady"] = steady(lines, args.warmup, args.frames, per_frame=per_frame)
+        report["fex_elapsed"] = fex_elapsed(per_frame)
         if args.backend == "fexcore-aot":
             info = next(line for line in lines if line.startswith("FEX_PRECOMPILE "))
             report["precompile"] = {k: int(v) for k, v in

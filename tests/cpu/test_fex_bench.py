@@ -31,6 +31,18 @@ def sample(seq, a, b=None):
 
 
 class GameplayLagTests(unittest.TestCase):
+    def test_fex_elapsed(self):
+        # Reverse order and include a first-use frame just above the target.
+        rows = {seq: {"fex_ns": ns, "compile_ns": 10}
+                for seq, ns in enumerate(range(30_000_060, 29_999_940, -1), 1821)}
+        self.assertEqual(bench.fex_elapsed(rows), dict(
+            frames=120, mean_ms=30.0000005, median_ms=30.0000005,
+            p95_ms=30.000054, p99_ms=30.000059, frames_at_or_below_30ms=60))
+        rows[1821]["fex_ns"] = -1
+        for invalid in (rows, {}):
+            with self.assertRaisesRegex(ValueError, "elapsed counter"):
+                bench.fex_elapsed(invalid)
+
     def test_lag_manifest_and_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
