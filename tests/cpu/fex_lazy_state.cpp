@@ -30,6 +30,7 @@ int main() {
     std::fprintf(stderr, "RESIDENT_AVAILABLE\n");
 #endif
     constexpr uint8_t start[]{
+        0x0f,0xae,0x57,0x64,       // ldmxcsr [rdi+100]
         0xc5,0xfe,0x6f,0x1f,       // vmovdqu ymm3,[rdi]
         0x48,0x83,0xc0,1,          // add rax,1
         0x49,0x89,0xc7,            // mov r15,rax
@@ -66,6 +67,8 @@ int main() {
         Registers input{.rip=code, .rsp=addr + 128, .rax=UINT64_MAX - i, .rdi=addr};
         std::array<uint8_t, 136> seed{};
         for (unsigned j = 0; j < 32; ++j) seed[j] = uint8_t(13 * i + 7 * j);
+        seed[100] = uint8_t(0x80 + i); // masked, distinct sticky flags
+        seed[101] = 0x1f;
         std::memcpy(seed.data() + 128, &target, sizeof(target));
         for (auto* cpu : {ref.get(), trial.get()}) cpu->write(addr, seed);
         threads[i] = {ref->create(input), trial->create(input)};
@@ -73,7 +76,7 @@ int main() {
     // Keep one context live through a budget cut and two service exits,
     // then switch away with a pending vector before running the fallback.
     for (auto ids : threads) {
-        compare(ids, Reason::budget, 1);
+        compare(ids, Reason::budget, 2);
         compare(ids, Reason::service);
         ref->set_rax(ids.a, 0x1234 + ids.a);
         trial->set_rax(ids.b, 0x1234 + ids.a);
@@ -101,4 +104,22 @@ int main() {
         auto x = ref->jump_state(ids.a), y = trial->jump_state(ids.b);
         check(x.r15 == y.r15 && x.mxcsr == y.mxcsr, "jump state mismatch");
     }
+
+    // A statically linked service pauses before its entry, sets RAX and
+    // redirects RIP to its own RET. Resume through the guest instruction.
+    constexpr uint64_t entry = code + sizeof(start) - 2;
+    Registers input{.rip=code, .rsp=data + 128, .rax=23, .rdi=data};
+    Pair ids{ref->create(input), trial->create(input)};
+    ref->set_service_stop(ids.a, entry);
+    trial->set_service_stop(ids.b, entry);
+    compare(ids, Reason::service);
+    compare(ids, Reason::stopped);
+    ref->service_ret(ids.a, entry, input.rsp, entry + 1, 0x1234);
+    trial->service_ret(ids.b, entry, input.rsp, entry + 1, 0x1234);
+    ref->set_scalar_result(ids.a, 3.25f);
+    trial->set_scalar_result(ids.b, 3.25f);
+    check(ref->scalar_args(ids.a) == trial->scalar_args(ids.b), "resident scalar result");
+    auto returned = compare(ids, Reason::service);
+    check(returned.state.rsp == input.rsp + 8 && (returned.state.rax & 255) == 0x34,
+          "static service return");
 }
