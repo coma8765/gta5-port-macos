@@ -16,15 +16,15 @@ frames = {}
 for line in run.stderr.splitlines():
     if line.startswith("FEX_FRAME "):
         row = list(map(int, line.split()[1:]))
-        frames[row[0]] = row[1], row[2], row[3], row[19]
+        frames[row[0]] = row[1], row[2], row[3], row[19], row[23]
 if set(frames) != set(range(46)):
     raise RuntimeError("incomplete jump samples")
 for case in range(23):
-    charged, native, calls, fallback = (b-a for a, b in zip(frames[2*case], frames[2*case+1]))
+    charged, native, calls, fallback, host_jumps = (b-a for a, b in zip(frames[2*case], frames[2*case+1]))
     if case in (4, 11, 18):
         if not fallback or native != 1:
             raise RuntimeError(f"mutable destination bypassed Unicorn {case=}")
-    elif (charged, native, fallback) != (4, 3, 0):
+    elif (charged, native + host_jumps, fallback) != (4, 3, 0):
         raise RuntimeError(f"{case=} {charged=} {native=} {fallback=}")
-    elif case in (1, 8, 15, 22) and calls != 1:
+    elif case in (1, 8, 15, 22) and (calls != 1 or host_jumps):
         raise RuntimeError(f"expected warm target in one FEX dispatch {case=} {calls=}")

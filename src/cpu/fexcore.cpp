@@ -1312,7 +1312,7 @@ struct FexExecutor::Impl {
                 const auto target = run.BranchOperand;
                 if (target >= 4096 && target < (1ULL << 47) && memory.text(target)) {
                     run.JumpPages[(target >> 12) & 63] = target & ~4095ULL;
-                    ++native;
+                    ++jumps; // Host completion after the translated jump refunded its budget.
                     --r.remaining;
                     r.pc = target;
                     retries = 0;
@@ -1557,6 +1557,15 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
         settings |= x.hooks.run.PrefixPolls << 5;
 #endif
+        unsigned bit = 6;
+        for (const char* name : {"PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
+                                 "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
+                                 "PS5_FEX_LINK_REGIONS", "PS5_FEX_JUMPMEM", "PS5_FEX_FP_HELPER",
+                                 "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS"}) {
+            const auto* option = std::getenv(name);
+            if (option && std::string_view(option) == "1") settings |= 1u << bit;
+            ++bit;
+        }
         return x.checked_plan.prepare(x.memory, settings, stop, [&](uint64_t pc) {
             x.ctx->CompileRIP(x.thread, pc);
             x.used = x.hooks.run.CompiledBlocks; // Include warmed code in invalidation.
