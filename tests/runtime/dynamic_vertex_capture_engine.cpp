@@ -1199,6 +1199,43 @@ void test_source_collector_revalidates_each_submission() {
     }
 }
 
+void test_source_collector_dependent_buffer() {
+    Fixture f(true, true, 0x6010, true);
+    // Load the descriptor into s[32:35], wait, then read two DWORDs through it.
+    put(f.engine, pixel_code, std::array<gpu::Word, 6>{
+        (0x3du << 26) | (2u << 18) | (32u << 6) | 10u, 125u << 25, 0xbf8cc07fu,
+        (0x3du << 26) | (9u << 18) | (42u << 6) | 16u, 125u << 25, 0xbf810000u});
+    const auto root = f.base + 0x10100;
+    const auto data = f.input_base + 0x3800;
+    const std::array<uint8_t, 8> payload{3, 1, 4, 1, 5, 9, 2, 6};
+    put(f.engine, data, payload);
+    DynamicFrameCache cache;
+    for (auto address : {data, f.target}) {
+        const std::array<gpu::Word, 4> descriptor{
+            gpu::Word(address), gpu::Word(address >> 32) | 0x00100000, 1, 0x0004dfac};
+        put(f.engine, root, descriptor);
+        auto capture = f.capture;
+        DrawInputRecording recording;
+        const auto status = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders,
+            capture, f.state, &recording, false, {}, nullptr, true, &cache);
+        require(status.verified && status.paused_frame, "missing dependent draw authority");
+        const auto table = std::ranges::find(capture.resources, root, &gpu::Resource::address);
+        const auto buffer = std::ranges::find(capture.resources, data, &gpu::Resource::address);
+        if (address == data) {
+            require(!status.frame_descriptor_reason && status.frame_descriptor_ranges == 2,
+                    status.frame_descriptor_reason ? status.frame_descriptor_reason : "missing dependent read");
+            require(table != capture.resources.end() && buffer != capture.resources.end() &&
+                    std::ranges::equal(table->bytes, std::bit_cast<std::array<uint8_t, 16>>(descriptor)) &&
+                    std::ranges::equal(buffer->bytes, payload), "incorrect dependent read bytes");
+        } else {
+            require(status.frame_descriptor_reason &&
+                    std::string_view(status.frame_descriptor_reason) == "smem_protected_overlap" &&
+                    status.frame_descriptor_ranges == 0 && table == capture.resources.end() &&
+                    buffer == capture.resources.end(), "failed dependent read published partial resources");
+        }
+    }
+}
+
 void test_source_collector_rejects_stale_authority() {
     Fixture f(true, true, 0x6010, true);
     DynamicVertexAuthority authority{};
@@ -1341,6 +1378,7 @@ int main() {
 #ifdef PS5_SOURCE_SMEM_COLLECTOR
         test_source_collector_revalidates_each_submission();
         test_source_collector_rejects_stale_authority();
+        test_source_collector_dependent_buffer();
 #endif
         test_retained_tiled_sample();
         test_resumed_linear_capture();

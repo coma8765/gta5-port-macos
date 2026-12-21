@@ -108,6 +108,8 @@ std::vector<Group> group_ranges(const gpu::SubmissionCapture& capture, std::size
             r.address >= address_limit || r.bytes > address_limit - r.address)
             fail("smem_invalid_range", r);
         if (r.bytes > gpu::max_submission_bytes) fail("smem_budget", r);
+        if (r.root && (r.root > r.address || r.root % sizeof(gpu::Word)))
+            fail("smem_invalid_range", r);
         inputs.push_back({r, true, {}});
     }
     for (auto i = prefix; i < capture.resources.size(); ++i) {
@@ -124,6 +126,9 @@ std::vector<Group> group_ranges(const gpu::SubmissionCapture& capture, std::size
             continue;
         }
         auto& prior = groups.back();
+        if (prior.requested && item.requested && prior.span.root != item.span.root)
+            fail("smem_protected_overlap", item.span);
+        if (item.requested) prior.span.root = item.span.root;
         prior.span.bytes = std::max<std::size_t>(prior.span.bytes, item.span.address - prior.span.address + item.span.bytes);
         prior.requested |= item.requested;
         prior.snapshots.insert(prior.snapshots.end(), item.snapshots.begin(), item.snapshots.end());
@@ -133,7 +138,8 @@ std::vector<Group> group_ranges(const gpu::SubmissionCapture& capture, std::size
         if (!merged.empty() && item.requested && merged.back().requested) {
             auto& prior = merged.back();
             const auto size = prior.span.bytes + item.span.bytes;
-            if (prior.span.address + prior.span.bytes == item.span.address && size <= max_root_bytes &&
+            if (prior.span.root == item.span.root && prior.span.address + prior.span.bytes == item.span.address &&
+                size <= max_root_bytes &&
                 std::ranges::find(protection.roots, item.span.address) == protection.roots.end() &&
                 direct.gpu_contains(prior.span.address, size)) {
                 prior.span.bytes = size;
@@ -159,13 +165,28 @@ gpu::SubmissionCapture materialize(cpu::Engine& engine, const services::DirectMe
     const auto protection = protect(engine, direct, capture, authority, prefix, frame);
     const auto groups = group_ranges(capture, prefix, ranges, direct, protection);
     if (groups.size() > gpu::max_submission_resources - prefix) fail("smem_budget");
+    // An old snapshot must not widen a descriptor table or bridge a gap
+    // between unrelated loads. Prove every byte from the same pointer.
+    auto ordered = ranges;
+    std::ranges::sort(ordered, {}, &Range::address);
     std::vector<gpu::BufferRange> layout;
     for (std::size_t i = 0; i < prefix; ++i)
         layout.push_back({capture.resources[i].address, capture.resources[i].bytes.size()});
     for (const auto& g : groups) {
-        const auto [address, bytes] = g.span;
+        const auto [address, bytes, root] = g.span;
+        if (root) {
+            auto end = address;
+            for (const auto& read : ordered) {
+                if (read.address > end) break;
+                if (read.root == root && read.address >= address)
+                    end = std::max<uint64_t>(end, read.address + read.bytes);
+            }
+            if (end < address + bytes) fail("smem_protected_overlap", g.span);
+        }
         if (g.requested) {
             protection.check(g.span);
+            if (std::ranges::find(protection.roots, address) != protection.roots.end() && root != address)
+                fail("smem_protected_overlap", g.span);
             if (!direct.gpu_contains(address, bytes) || !engine.gpu_readable(address, bytes))
                 fail("smem_range_not_visible", g.span);
         }

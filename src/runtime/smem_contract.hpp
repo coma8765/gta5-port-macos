@@ -13,6 +13,7 @@ namespace ps5::runtime::smem {
 struct Range {
     uint64_t address;
     std::size_t bytes;
+    uint64_t root{}; // Incoming pointer for direct scalar loads, zero for buffers.
     bool operator==(const Range&) const = default;
 };
 using Plan = std::vector<Range>;

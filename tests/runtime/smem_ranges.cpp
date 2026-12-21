@@ -121,10 +121,14 @@ struct Fixture {
 
 void draw_ranges() {
     Fixture f(true);
-    auto staged = f.read({{input-4,4}, {input,16}, {input+16,16}});
+    auto staged = f.read({{input-4,4}, {input,16,input}, {input+16,16,input}});
     check(staged.resources.size() == 4 && staged.resources[2].address == input-4 &&
           staged.resources[2].bytes.size() == 4 && staged.resources[3].address == input &&
           staged.resources[3].bytes.size() == 32, "descriptor root lost");
+    auto separate = f.read({{input,16,input}, {input+16,16}});
+    check(separate.resources.size() == 4 && separate.resources[2].bytes.size() == 16,
+          "unrelated buffer extended a descriptor root");
+    f.reject({{input,16,input}, {input+8,16}}, "smem_protected_overlap");
     f.reject({{input-4,8}, {input,32}}, "smem_protected_overlap");
     f.reject({{input,132}}, "smem_protected_overlap");
     f.reject({{target,4}}, "smem_protected_overlap");

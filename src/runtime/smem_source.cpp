@@ -1,4 +1,4 @@
-#include "runtime/smem_contract.hpp"
+#include "runtime/smem_plan.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 
 namespace ps5::runtime::smem {
@@ -29,8 +29,20 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
         memory.push_back({capture.resources[i].address, capture.resources[i].bytes});
     const auto frame = gpu::CommandReducer{}.reduce_frame({capture.commands.words, memory},
         capture.commands.address, gpu::FramePolicy::generic);
-    const auto ranges = plan(capture, frame);
+    // A direct load can supply the descriptor for a scalar buffer read.
+    // Prove those bytes first, then re-stage from the original submission
+    // so the final layout and budgets cover the entire plan in one pass.
+    const auto direct_reads = roots(capture, frame);
+    const auto descriptors = materialize(engine, direct, capture, state, authority, prefix, frame, direct_reads);
+    const auto ranges = plan(descriptors, frame);
     if (ranges.size() > 4096) throw gpu::Error{"smem_range_budget", 0};
+    std::size_t next = 0;
+    for (const auto& r : ranges) {
+        if (!r.root) continue;
+        if (next == direct_reads.size() || direct_reads[next++] != r)
+            throw gpu::Error{"smem_root_plan_changed", 0};
+    }
+    if (next != direct_reads.size()) throw gpu::Error{"smem_root_plan_changed", 0};
     auto staged = materialize(engine, direct, capture, state, authority, prefix, frame, ranges);
 
     // Publish only a complete snapshot. Coalescing can change resource
@@ -47,7 +59,9 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     memory.clear();
     memory.reserve(staged.resources.size());
     for (const auto& r : staged.resources) memory.push_back({r.address, r.bytes});
-    for (const auto& r : capture.resources) {
+    // The authority check above is synchronous. Also require the fresh
+    // descriptor bytes used by the second plan to match its final reads.
+    for (const auto& r : descriptors.resources) {
         const auto bytes = gpu::resource_range(r.address, r.bytes.size(), memory);
         if (!std::ranges::equal(bytes, r.bytes))
             throw gpu::Error{"smem_snapshot_changed", 0, r.address, r.bytes.size(), "resource"};
