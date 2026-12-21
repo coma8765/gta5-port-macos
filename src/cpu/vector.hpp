@@ -2,6 +2,10 @@
 #include "ps5/cpu.hpp"
 #include "vector_neon.hpp"
 #include <unicorn/unicorn.h>
+#if __has_include(<unicorn/x86-resident-dispatch.h>)
+#include <unicorn/x86-resident-dispatch.h>
+#endif
+#include <cstdlib>
 #include <algorithm>
 #include <bit>
 #include <cfenv>
@@ -16,6 +20,26 @@ inline constexpr bool reuse_mxcsr = false;
 inline constexpr bool reuse_mxcsr = true;
 #endif
 
+
+#ifdef UC_X86_SCALAR_REGS
+inline bool direct_scalar_regs() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("PS5_CPU_DIRECT_SCALAR_REGS");
+        return value && value[0] == '1' && !value[1];
+    }();
+    return enabled;
+}
+#endif
+
+inline bool try_read_scalar_regs(bool accelerated, uc_engine* uc, uint32_t& mxcsr,
+                                 int i, void* a, int j, void* b, int k = 0, void* c = nullptr) {
+#ifdef UC_X86_SCALAR_REGS
+    return accelerated && direct_scalar_regs() &&
+           uc_x86_read_scalar_regs(uc, &mxcsr, i, a, j, b, k, c);
+#else
+    return false;
+#endif
+}
 
 // Checked VEX subset. A null detail with no result delegates unrelated
 // instructions to Unicorn. Never use privileged writes for guest operands.
@@ -243,6 +267,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
+#ifdef UC_X86_SCALAR_REGS
+        if (accelerated && direct_scalar_regs() &&
+            uc_x86_write_scalar_regs(uc, reg, lanes, mxcsr, !reuse_mxcsr || mxcsr != original)) return true;
+#endif
         if (reuse_mxcsr && accelerated && mxcsr == original) return uc_reg_write(uc, UC_X86_REG_YMM0 + reg, lanes) == UC_ERR_OK;
         const int outputs[]{UC_X86_REG_MXCSR, UC_X86_REG_YMM0 + reg};
         void* values[]{&mxcsr, lanes};
@@ -257,7 +285,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         uint32_t mxcsr{};
         const int inputs[]{UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
         void* sources[]{dst.data(), rhs.data(), &mxcsr};
-        if (uc_reg_read_batch(uc, inputs, sources, 3) != UC_ERR_OK) return {};
+        if (!try_read_scalar_regs(accelerated, uc, mxcsr, lhs, dst.data(), rm, rhs.data()) &&
+            uc_reg_read_batch(uc, inputs, sources, 3) != UC_ERR_OK) return {};
         const auto original = mxcsr;
         // Fusing a zero of the product's sign gives one rounded multiply,
         // including negative zero, with the same checked MXCSR handling.
@@ -285,7 +314,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             const int inputs[]{UC_X86_REG_XMM0 + reg, UC_X86_REG_XMM0 + lhs,
                                UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
             void* sources[]{dst.data(), a.data(), b.data(), &mxcsr};
-            if (uc_reg_read_batch(uc, inputs, sources, 4) != UC_ERR_OK) return "fma_state_unreadable";
+            if (!try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(), rm, b.data()) &&
+                uc_reg_read_batch(uc, inputs, sources, 4) != UC_ERR_OK) return "fma_state_unreadable";
             const auto original = mxcsr;
             if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
             constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);

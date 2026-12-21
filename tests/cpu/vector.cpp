@@ -56,6 +56,37 @@ Exit run(Engine& cpu, unsigned thread, uint64_t budget = 32, uint64_t stop = 0) 
     return cpu.run(thread, budget, std::chrono::steady_clock::now() + 1s, stop);
 }
 
+#ifdef UC_X86_SCALAR_REGS
+void scalar_registers() {
+    uc_engine* raw{};
+    check(uc_open(UC_ARCH_X86, UC_MODE_64, &raw) == UC_ERR_OK, "scalar engine");
+    std::unique_ptr<uc_engine, decltype(&uc_close)> engine(raw, uc_close);
+    alignas(uint64_t) const auto seed = pattern(23);
+    alignas(uint64_t) const auto result = pattern(76);
+    uint32_t flags = 0x1f80;
+    check(uc_reg_write(raw, UC_X86_REG_YMM15, seed.data()) == UC_ERR_OK &&
+          uc_reg_write(raw, UC_X86_REG_MXCSR, &flags) == UC_ERR_OK &&
+          uc_reg_write(raw, UC_X86_REG_RIP, &code) == UC_ERR_OK, "scalar seed");
+    Ymm a{}, b{}, c{};
+    flags = 0;
+    check(!uc_x86_read_scalar_regs(raw, &flags, 15, a.data(), 15, b.data(), 16, c.data()) &&
+          !flags && a == Ymm{} && b == Ymm{} && c == Ymm{}, "invalid scalar source");
+    check(!uc_x86_write_scalar_regs(raw, 16, result.data(), 0x1fa0, true), "invalid scalar destination");
+    Ymm low{};
+    std::copy_n(seed.begin(), 16, low.begin());
+    check(uc_x86_read_scalar_regs(raw, &flags, 15, a.data(), 15, b.data(), 15, c.data()) &&
+          flags == 0x1f80 && a == low && b == low && c == low, "aliased scalar inputs");
+    uint64_t rip{};
+    alignas(uint64_t) Ymm actual{};
+    for (bool update : {false, true}) {
+        check(uc_x86_write_scalar_regs(raw, 15, result.data(), 0x1fa0, update) &&
+              uc_reg_read(raw, UC_X86_REG_YMM15, actual.data()) == UC_ERR_OK && actual == result &&
+              uc_reg_read(raw, UC_X86_REG_MXCSR, &flags) == UC_ERR_OK && flags == (update ? 0x1fa0u : 0x1f80u) &&
+              uc_reg_read(raw, UC_X86_REG_RIP, &rip) == UC_ERR_OK && rip == code, "scalar commit");
+    }
+}
+#endif
+
 // Exercise the same decoded bytes through the portable and resident paths.
 void packed_differential() {
     using Words = std::array<uint32_t, 8>;
@@ -1972,6 +2003,9 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc != 1) return 2;
+#ifdef UC_X86_SCALAR_REGS
+    scalar_registers();
+#endif
     service_stops();
     packed_differential();
     add_qwords_relative();
