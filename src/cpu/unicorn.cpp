@@ -290,6 +290,7 @@ private:
     // threads own their saved context, and the allocation survives switches.
     uc_context* resident{};
     bool resident_dispatch{};
+    bool scoped_vdivss{};
 #ifdef PS5_NATIVE_CHECKED_RET
     const bool ret_diagnostics = [] {
         const char* value = std::getenv("PS5_RET_DIAGNOSTICS");
@@ -635,7 +636,7 @@ private:
             return;
         }
         case Correction::vex:
-            const auto step = correct_vex(uc, self.checked, pc, size, self.resident_dispatch);
+            const auto step = correct_vex(uc, self.checked, pc, size, self.resident_dispatch, self.scoped_vdivss);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
                     self.halt(Reason::fault, "invalid_instruction");
@@ -1415,6 +1416,11 @@ public:
 
     void enable_loop_batching() { batch_complement_copy = true; }
 
+    void enable_scoped_vdivss() {
+        if (began_execution()) throw std::logic_error("late_scoped_vdivss");
+        scoped_vdivss = true;
+    }
+
     void enable_native_blocks() {
         if (blocks) return;
         checked.enable_decision_cache();
@@ -1646,6 +1652,10 @@ void enable_loop_batching(Engine& engine) {
 
 void enable_native_instruction_guard(Engine& engine) {
     if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) backend->enable_native_instruction_guard();
+}
+
+void enable_scoped_vdivss(Engine& engine) {
+    dynamic_cast<Unicorn&>(engine).enable_scoped_vdivss();
 }
 
 #ifdef PS5_FEXCORE

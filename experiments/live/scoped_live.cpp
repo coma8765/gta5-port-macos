@@ -749,6 +749,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
             }
         }
         engine = cpu::unicorn();
+        cpu::enable_scoped_vdivss(*engine);
         const auto startup = prepare_scoped_entry(*engine, plan, *image, objects);
         services::ScopedProcess process;
         try {

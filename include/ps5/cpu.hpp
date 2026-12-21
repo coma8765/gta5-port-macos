@@ -110,4 +110,6 @@ NativeBlockStats native_block_stats(const Engine&);
 void enable_native_blocks(Engine&);
 void enable_loop_batching(Engine&);
 void enable_native_instruction_guard(Engine&);
+// Opt in before starting scoped Unicorn execution. Leaves FEX unchanged.
+void enable_scoped_vdivss(Engine&);
 }

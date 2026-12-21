@@ -799,6 +799,76 @@ void scalar_double_rhs_alias(bool guarded) {
           Lanes{std::bit_cast<uint64_t>(61.0), 11, 0, 0}, "VMULSD RHS alias and upper lanes");
 }
 
+void scoped_divide(bool guarded) {
+    constexpr uint32_t one = 0x3f800000, two = 0x40000000, inf = 0x7f800000;
+    for (bool scoped : {false, true}) for (bool dst_lhs : {false, true}) {
+        if (!scoped && dst_lhs) continue; // The default backend delegates this alias.
+        // Use XMM1 for the destructive form so both rejected operands
+        // can be inspected via the public scalar register pair.
+        const uint8_t lhs_mem = dst_lhs ? 0x4f : 0x57;
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,         // vmovdqu ymm0, [rdi]
+            0xc5, 0xfe, 0x6f, lhs_mem, 0x20, // vmovdqu ymm1/2, [rdi+32]
+            0x0f, 0xae, 0x57, 0x40,         // ldmxcsr [rdi+64]
+            0xc5, uint8_t(dst_lhs ? 0xf2 : 0xea), 0x5e, uint8_t(dst_lhs ? 0xc8 : 0xc0),
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xfe, 0x7f, lhs_mem, 0x20,
+            0x0f, 0xae, 0x5f, 0x40, 0xcc
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        if (scoped) enable_scoped_vdivss(*cpu);
+        auto trial = [&](uint32_t a, uint32_t b, uint32_t expected, uint32_t flags,
+                         uint32_t initial = 0x1f80, bool rejected = false) {
+            const Words lhs{a, 11, 12, 13, 14, 15, 16, 17}, rhs{b, 21, 22, 23, 24, 25, 26, 27};
+            cpu->write(data, std::bit_cast<Ymm>(rhs));
+            cpu->write(data + 32, std::bit_cast<Ymm>(lhs));
+            cpu->write(data + 64, std::bit_cast<Ymm>(Words{initial}));
+            const auto id = cpu->create({.rip=code, .rdi=data});
+            const auto step = run(*cpu, id, 4);
+            if (rejected) {
+                check(step.reason == Reason::fault && step.state.rip == code + 13 &&
+                      step.detail == "unsupported_vdivss" &&
+                      std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == b &&
+                      (!dst_lhs || std::bit_cast<uint32_t>(cpu->scalar_args(id)[1]) == a) &&
+                      cpu->jump_state(id).mxcsr == initial, "VDIVSS unsupported control mutated state");
+                return;
+            }
+            check(step.reason == Reason::budget && step.state.rip == code + 17 &&
+                  run(*cpu, id).reason == Reason::service, "VDIVSS scoped step");
+            const Words output{expected, 11, 12, 13};
+            check(read(*cpu, data) == std::bit_cast<Ymm>(dst_lhs ? rhs : output) &&
+                  read(*cpu, data + 32) == std::bit_cast<Ymm>(dst_lhs ? output : lhs),
+                  "VDIVSS masked result, alias, source lanes or upper clearing");
+            check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == (initial | flags),
+                  "VDIVSS sticky MXCSR and controls");
+        };
+        trial(one, two, 0x3f000000, 0, 0x1fa1);
+        if (!scoped) {
+            trial(one, 0, 0, 0, 0x1f80, true);
+            trial(0, 0, 0, 0, 0x1f80, true);
+            continue;
+        }
+        trial(one, 0, inf, 4, 0x1fa1);
+        trial(one, 0x80000000, 0xff800000, 4);
+        trial(0, 0, 0xffc00000, 1, 0x1fa4);
+        trial(inf, inf, 0xffc00000, 1);
+        trial(inf, 0, inf, 0);
+        trial(0xbf800000, inf, 0x80000000, 0);
+        trial(0x7fc12345, 0xff812345, 0x7fc12345, 1);
+        trial(one, 0xff812345, 0xffc12345, 1);
+        trial(one, 0x7fc54321, 0x7fc54321, 0);
+        trial(one, 0x40400000, 0x3eaaaaab, 0x20);
+        trial(0x7f7fffff, 0x3f000000, inf, 0x28);
+        trial(0x00800000, two, 0x00400000, 0);
+        trial(3, two, 2, 0x32); // Halfway between subnormal units 1 and 2.
+        trial(1, two, 0, 0x32); // Denormal operand, underflow and inexact.
+        trial(0x80800000, two, 0x80000000, 0x30, 0x9f80); // FTZ
+        trial(one, 0x80000001, 0xff800000, 4, 0x1fc0); // DAZ
+        trial(one, 0, 0, 0, 0x1d80, true); // Divide-by-zero unmasked.
+        trial(one, two, 0, 0, 0x3f80, true); // Round down.
+    }
+}
+
 void scalar_multiply_rhs_alias(bool guarded) {
     auto trial = [guarded](uint32_t a, uint32_t b, uint32_t expected, uint32_t flags) {
         auto cpu = program({
@@ -2641,6 +2711,7 @@ int main(int argc, char** argv) try {
         packed_float_lanes(guarded);
         scalar_add_divide(guarded);
         scalar_double_rhs_alias(guarded);
+        scoped_divide(guarded);
         scalar_multiply_rhs_alias(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);
