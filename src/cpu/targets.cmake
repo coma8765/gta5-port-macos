@@ -202,6 +202,11 @@ if(PS5_FEXCORE)
                 set_tests_properties(cpu.continuous_${case} PROPERTIES TIMEOUT 30
                     ENVIRONMENT "PS5_FEX_CONTINUOUS=1;PS5_FEX_MULTIBLOCK=1;PS5_FEX_AOT_CACHE=")
             endfunction()
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" direct_page
+                REGEX "^#define FEXCORE_CHECKED_DIRECT_PAGE_V1 ")
+            if(direct_page)
+                ps5_continuous_case(fex_directpage)
+            endif()
             ps5_continuous_case(fex_stack)
             ps5_continuous_case(fex_cmov)
             ps5_continuous_case(fex_setcc)
