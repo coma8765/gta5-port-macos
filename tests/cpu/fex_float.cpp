@@ -214,6 +214,10 @@ void differential(bool aot) {
     trial("VADDSS alias rhs", {0xc5,0xf2,0x58,0xc0}, 0x3f800000, 0x40400000, 0, 0x40800000, 0, 1);
     trial("VADDSS sNaN", {0xc5,0xf2,0x58,0xc2}, 0, 0xff812345, 0x7fc54321, 0xffc12345, 1, 1);
     trial("VADDSS denormal", {0xc5,0xf2,0x58,0xc2}, 0, 1, 2, 3, 2, 1);
+    trial("VMULSD alias rhs", {0xc5,0xf3,0x59,0xc0}, std::bit_cast<uint64_t>(30.5),
+          std::bit_cast<uint64_t>(2.0), 0, std::bit_cast<uint64_t>(61.0), 0, 1, true);
+    trial("VMULSD negative zero", {0xc5,0xf3,0x59,0xc2}, 0, 0, std::bit_cast<uint64_t>(-2.0),
+          std::bit_cast<uint64_t>(-0.0), 0, 1, true);
     trial("VMULSS alias lhs", {0xc5,0xfa,0x59,0xc2}, 0, 0, 0xc0000000, 0x80000000, 0);
     // The finite probe sees a denormal only when it precedes the NaN.
     trial("VMULSS denormal then qNaN", {0xc5,0xf2,0x59,0xc2}, 0, 1, 0xffc54321, 0xffc54321, 2, 1);

@@ -324,6 +324,7 @@ public:
     bool save_dialog_loaded() const { return modules.save_dialog_loaded(); }
     bool ngs2_loaded() const { return returned_load && modules.ngs2_loaded(); }
     bool ngs2_queried() const { return returned_query; }
+    ScalarTrace scalar_trace{};
     void bind_pad(services::Pad::Source source) { pad.bind(std::move(source)); }
     bool pad_info_returned() const { return returned_pad_info; }
     bool copied() const { return returned_copy; }

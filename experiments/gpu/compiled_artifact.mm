@@ -1759,7 +1759,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
                          NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images,
                          std::span<const OrderedReplayAttachment> initial_attachments = {},
-                         ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false, bool display = false) {
+                         ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false, bool display = false,
+                         const FragmentObserver* observer = nullptr) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -2065,6 +2066,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             }
             open_target = draw.target.address;
         }
+        if (observer && ready.fragment.buffer_count >= 2)
+            (*observer)(capture.sequence, i, draw.packet.offset, ready.fragment.buffers[1]);
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
                     target, std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache, open_pass,
                     light_args, ready.alpha_only, ready.coverage);
@@ -2557,7 +2560,7 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         output.writer = plan.flip_writer;
         output.plan_us = elapsed_us(start);
         const int rc = run_ordered_compiled(plan, capture, artifacts, nullptr, nullptr, nil, nil, nil,
-                                            after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu, input.display);
+                                            after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu, input.display, input.observe_fragment);
         if (rc) throw Error{rc == 77 ? "metal_unavailable" : "ordered_execution_failed", 0, 0, 0, "renderer"};
         return output;
     }

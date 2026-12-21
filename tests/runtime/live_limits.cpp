@@ -398,11 +398,12 @@ void gameplay_policies() {
         throw std::logic_error("input survived cancellation or restart");
 
     constexpr std::string_view intros[]{
-        "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91",
+        "e62226092c9a57e85584300ef312ba34a98ab5fcc7a22cf7beb51563b93e1f9a",
         "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2"};
     constexpr std::string_view menus[]{
-        "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1",
+        "e7b5410b7f7c214510f4e9a35c007c8e3427ecc67e138af3841cc97d17c5ec40",
         "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad"};
+    constexpr size_t menu_pixels[]{4245138, 4233724};
     frame.queue = 1;
     frame.display_ticket = 482;
     for (auto [device, advance, record] : {std::tuple{0, false, false}, {1, true, false}, {0, true, true}}) {
@@ -421,13 +422,19 @@ void gameplay_policies() {
             if (std::string_view(e.what()) != "realtime_expected_menu_black") throw;
         }
         try {
-            script.captured(frame, 4233724, menus[1 - device]);
+            script.captured(frame, menu_pixels[device], menus[1 - device]);
             throw std::logic_error("mixed device references");
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != "realtime_menu_did_not_match") throw;
         }
-        if (!script.observe(frame, 4233724, intro) || script.allow_compact() ||
-            script.captured(frame, 4233724, menus[device]) != StepControl::cross || !script.allow_compact())
+        try {
+            script.captured(frame, menu_pixels[1 - device], menus[device]);
+            throw std::logic_error("wrong menu pixel count accepted");
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "realtime_menu_did_not_match") throw;
+        }
+        if (!script.observe(frame, menu_pixels[device], intro) || script.allow_compact() ||
+            script.captured(frame, menu_pixels[device], menus[device]) != StepControl::cross || !script.allow_compact())
             throw std::logic_error("verified menu did not trigger Cross");
         frame.sequence++;
         if (script.observe(frame, 1, intro) != (!advance || record) ||

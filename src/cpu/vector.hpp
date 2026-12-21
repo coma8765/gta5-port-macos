@@ -302,31 +302,34 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         void* values[]{&mxcsr, lanes};
         return uc_reg_write_batch(uc, outputs, values, 2) == UC_ERR_OK;
     };
-    // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
-    // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
-    if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
+    // Unicorn treats these register forms as destructive SSE. Snapshot both
+    // operands before writing, including when the destination is the RHS.
+    if (!vex3 && (pp == 2 || pp == 3) && !wide && direct && opcode == 0x59) {
         if (decoded_size && decoded_size != 4) return delegate;
-        alignas(uint64_t) Vector dst{};
-        alignas(uint64_t) std::array<uint32_t, 4> rhs{};
-        uint32_t mxcsr{};
-        const int inputs[]{UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
-        void* sources[]{dst.data(), rhs.data(), &mxcsr};
-        if (!try_read_scalar_regs(accelerated, uc, mxcsr, lhs, dst.data(), rm, rhs.data()) &&
-            uc_reg_read_batch(uc, inputs, sources, 3) != UC_ERR_OK) return {};
-        const auto original = mxcsr;
-        // Fusing a zero of the product's sign gives one rounded multiply,
-        // including negative zero, with the same checked MXCSR handling.
-        const auto zero = (dst[0] ^ rhs[0]) & 0x80000000u;
-        if (!fused_scalar(dst[0], rhs[0], zero, mxcsr, accelerated)) {
-            // VMULSS selects the first source's NaN payload. Reuse the
-            // bitwise exceptional path with that source in first position.
-            if ((mxcsr & ~63u) != 0x1f80 ||
-                !fma213_nonfinite(rhs[0], dst[0], zero, mxcsr, 0u, 0u))
-                return {0, {}, "unsupported_vmulss"};
-            dst[0] = rhs[0];
-        }
-        if (!commit_scalar(dst.data(), mxcsr, original)) return {};
-        return {pc + 4};
+        auto multiply = [&]<typename Word>(Word) -> VectorStep {
+            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> dst{};
+            alignas(uint64_t) std::array<Word, 16 / sizeof(Word)> rhs{};
+            uint32_t mxcsr{};
+            const int inputs[]{UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
+            void* sources[]{dst.data(), rhs.data(), &mxcsr};
+            if (!try_read_scalar_regs(accelerated, uc, mxcsr, lhs, dst.data(), rm, rhs.data()) &&
+                uc_reg_read_batch(uc, inputs, sources, 3) != UC_ERR_OK) return {};
+            const auto original = mxcsr;
+            // Fusing a zero of the product's sign gives one rounded multiply,
+            // including negative zero, with the same checked MXCSR handling.
+            const auto zero = (dst[0] ^ rhs[0]) & (Word{1} << (sizeof(Word) * 8 - 1));
+            if (!fused_scalar(dst[0], rhs[0], zero, mxcsr, accelerated)) {
+                // The multiply selects the first source's NaN payload. Reuse the
+                // bitwise exceptional path with that source in first position.
+                if ((mxcsr & ~63u) != 0x1f80 ||
+                    !fma213_nonfinite(rhs[0], dst[0], zero, mxcsr, Word{}, Word{}))
+                    return {0, {}, sizeof(Word) == 8 ? "unsupported_vmulsd" : "unsupported_vmulss"};
+                dst[0] = rhs[0];
+            }
+            if (!commit_scalar(dst.data(), mxcsr, original)) return {};
+            return {pc + 4};
+        };
+        return pp == 3 ? multiply(uint64_t{}) : multiply(uint32_t{});
     }
     constexpr int bases[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
                           UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,

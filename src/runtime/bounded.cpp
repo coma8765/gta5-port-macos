@@ -506,6 +506,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline, false, limits.dynamic_agc);
         session.bind_pad(limits.pad_input);
+        session.scalar_trace = limits.scalar_trace;
         const bool live_progression = !result.in_initializer && startup.origin == gpu::Origin::live &&
             limits.dynamic_agc && limits.continue_submission;
         if (!result.in_initializer && limits.upload_slices) {
