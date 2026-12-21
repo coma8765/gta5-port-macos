@@ -1377,6 +1377,7 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_FAST_GUARDS_V1
                     const auto* guards = std::getenv("PS5_FEX_FAST_GUARDS");
                     hooks.run.FastGuards = guards && std::string_view(guards) == "1";
+                    if (hooks.run.FastGuards) std::fprintf(stderr, "FEX_FAST_GUARDS 1\n");
 #endif
                     std::fprintf(stderr, "FEX_PREFIX_POLLS 1\n");
                 }

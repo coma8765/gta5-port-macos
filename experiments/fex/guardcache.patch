@@ -1,0 +1,207 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -673,5 +673,8 @@
+         // side effect here and (if that behaviour is required) we should handle
+         // that more explicitly later.
+-        Thread->OpDispatcher->FlushRegisterCache(true);
++        // Fast interior guards explicitly name every dirty value in the IR.
++        // Retain the cache until a real CFG edge or an oversized snapshot.
++        if (!Checked || !Checked->FastGuards || !Checked->PrefixPolls || Checked->PrecisePolls)
++          Thread->OpDispatcher->FlushRegisterCache(true);
+
+         if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -968,4 +968,5 @@
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  PendingGuards.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+@@ -1133,4 +1134,5 @@
+   PendingTargetLabel = nullptr;
+
++  EmitGuardExits(Entry);
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -135,4 +135,10 @@
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
++  struct PendingGuard {
++    const IR::IROp_CheckedGuard* Op;
++    ARMEmitter::ForwardLabel Label;
++  };
++  fextl::vector<PendingGuard> PendingGuards;
++  void EmitGuardExits(uint64_t Entry);
+
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempAllocator;
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -15,4 +15,6 @@
+
+ #include <FEXCore/Core/SignalDelegator.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <bit>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+@@ -55,4 +57,86 @@
+   default: LOGMAN_MSG_A_FMT("Unknown Fence: {}", Op->Fence); break;
+   }
++}
++
++DEF_OP(CheckedGuard) {
++  using RunState = HLE::CheckedRun;
++  static_assert(offsetof(RunState, CutIndex) == offsetof(RunState, Cancelled) + 8);
++  auto Op = IROp->C<IR::IROp_CheckedGuard>();
++  // ForwardLabel owns code addresses, never references into this vector.
++  // Both branches are emitted before another push can move the label.
++  PendingGuards.push_back({Op, {}});
++  auto* Cold = &PendingGuards.back().Label;
++  // Never cache the cancellation byte, even when the run pointer lives
++  // in a register. Acquire keeps later guest memory operations after it.
++  // No host NZCV writes: even a following ADC/Jcc sees the original flags.
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, GetReg(Op->Run), offsetof(RunState, Cancelled));
++  ldarb(TMP1.W(), TMP1);
++  sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, Op->Index);
++  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
++  cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, Cold);
++}
++
++void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
++  if (PendingGuards.empty()) return;
++  using RunState = HLE::CheckedRun;
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  constexpr auto SP = ARMEmitter::Reg::rsp;
++  ARMEmitter::ForwardLabel Trap;
++  for (auto& Pending : PendingGuards) {
++    BindOrRestart(&Pending.Label);
++    const auto* Op = Pending.Op;
++    const auto Run = GetReg(Op->Run);
++    // Refund the structural suffix modulo 2^64, just like CheckedRefund.
++    if (CTX->SyscallHandler->GetCheckedRun()->BudgetRegister) {
++      add(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Op->Suffix);
++    } else {
++      ldr(TMP1, Run, offsetof(RunState, Remaining));
++      add(X, TMP1, TMP1, Op->Suffix);
++      str(TMP1, Run, offsetof(RunState, Remaining));
++    }
++    LoadConstant(X, TMP1, 2);
++    str(TMP1, Run, offsetof(RunState, GuardExit));
++    LoadConstant(X, TMP1, EntryRIP + Op->PCOffset);
++    str(TMP1, STATE, offsetof(Core::CpuStateFrame, State.rip));
++
++    // Register allocation can create cycles and repeated sources. Save all
++    // inputs before overwriting any fixed register. This stack space is
++    // separate from both the guest stack and the current RA spill slots.
++    const auto Bytes = 16 * std::popcount(Op->Snapshot);
++    if (Bytes) sub(X, SP, SP, Bytes);
++    unsigned I = 0;
++    for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
++      auto Src = Op->Header.Args[1 + I];
++      if (std::countr_zero(Bits) < 32) str(GetReg(Src).X(), SP, I * 16);
++      else str(GetVReg(Src).Q(), SP, I * 16);
++    }
++    I = 0;
++    for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
++      const auto Slot = std::countr_zero(Bits);
++      if (Slot < 18) {
++        // 16 GPRs followed by raw PF and AF, matching x64::SRA.
++        ldr(StaticRegisters[Slot].X(), SP, I * 16);
++      } else if (Slot == 18) {
++        ldr(TMP1, SP, I * 16);
++        msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++      } else if (Slot < 48) {
++        ldr(StaticFPRegisters[Slot - 32].Q(), SP, I * 16);
++      } else {
++        ldr(VTMP1.Q(), SP, I * 16);
++        str(VTMP1.Q(), STATE, offsetof(Core::CpuStateFrame, State.avx_high) + (Slot - 48) * 16);
++      }
++    }
++    if (Bytes) add(X, SP, SP, Bytes);
++    if (Op->FlipCarry) {
++      mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++      eor(X, TMP1, TMP1, 1ULL << 29);
++      msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++    }
++    b_OrRestart(&Trap);
++  }
++  BindOrRestart(&Trap);
++  IR::IROp_Break Exit{};
++  Exit.Reason = {.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0};
++  Op_Break(&Exit.Header, nullptr); // resets the original spill stack and enters the normal dispatcher
+ }
+
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -256,4 +256,25 @@
+   static_assert(offsetof(State, CutIndex) == offsetof(State, Cancelled) + sizeof(uint64_t));
+   const auto Run = CTX->SyscallHandler->GetCheckedRun();
++  // No CFG split on success. RA must see the exact state of every possible
++  // exit, including deferred NZCV. Slots follow FlushRegisterCache order by
++  // ascending index, with unused index 18 reserved for the raw NZCV word.
++  static_assert(GPR0Index == 0 && PFIndex == 16 && AFIndex == 17 && FPR0Index == 32 && AVXHigh0Index == 48);
++  constexpr uint64_t LazyNZCV = 1ULL << 18;
++  constexpr uint64_t Supported = 0xffffffff0003ffffULL;
++  const auto Dirty = RegCache.Written;
++  const auto Snapshot = Dirty | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
++  if (Run->FastGuards && Is64BitMode && GetGuestVectorLength() == OpSize::i128Bit &&
++      !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) && std::popcount(Snapshot) <= 4 &&
++      Index <= 4095 && Suffix <= 4095) {
++    Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid()};
++    unsigned N = 0;
++    for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
++      const auto Slot = std::countr_zero(Bits);
++      Values[N++] = Slot == 18 ? CachedNZCV : RegCache.Value[Slot];
++    }
++    _CheckedGuard(Constant(reinterpret_cast<uint64_t>(Run)), Values[0], Values[1], Values[2], Values[3],
++                  Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI);
++    return;
++  }
+   auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+   auto Cancel = _LoadMemGPR(OpSize::i8Bit, Pair.Low, OpSize::i8Bit);
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -321,4 +321,8 @@
+         "RAOverride": "2"
+       },
++      "CheckedGuard GPR:$Run, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry": {
++        "HasSideEffects": true,
++        "Desc": ["A precise cancellation or reservation cut, with materialization only on the exit edge."]
++      },
+       "Break BreakDefinition:$Reason": {
+         "HasSideEffects": true
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -301,4 +301,5 @@
+     });
+
++  case OP_CHECKEDGUARD: return FlagInfo::Pack({.Read = FLAG_ALL});
+   case OP_LOADNZCV: return FlagInfo::Pack({.Read = FLAG_NZCV});
+
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -598,4 +598,14 @@
+         // End of iteration gunk
+
++        // The cold edge observes all unchanged fixed registers. Do not
++        // coalesce a later SRA write into a producer before this guard.
++        // DecodeSRANode returns nullptr for the guard, blocking hoisting.
++        if (IROp->Op == OP_CHECKEDGUARD) {
++          for (auto Kind : {RegClass::GPRFixed, RegClass::FPRFixed}) {
++            auto& Class = Classes[FEXCore::ToUnderlying(Kind)];
++            for (unsigned R = 0; R < Class.Count; ++R) Class.RegToSSA[R] = CodeNode;
++          }
++        }
++
+         // Record preferred registers for SRA. We also record the Node accessing
+         // each register, used below. Since we initialized Class->Available,
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -69,3 +69,5 @@
+   uint64_t RangeElisions{}; // translation count, never charged as guest instructions
+   bool RangeReuse{}; // immutable for the lifetime of compiled code
++#define FEXCORE_CHECKED_FAST_GUARDS_V1 1
++  bool FastGuards{}; // immutable translation policy, requires PrefixPolls
+ };
