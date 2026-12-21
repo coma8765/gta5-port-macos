@@ -36,6 +36,7 @@
 #include <optional>
 #include <stop_token>
 #include <vector>
+#include <unordered_map>
 
 namespace ps5::runtime {
 // Memoize only immutable command reduction. The key is the complete
@@ -248,6 +249,8 @@ public:
 
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0,
                    const Event* checked_return = nullptr);
+    // Optional per-session counters for validated service entries.
+    std::unordered_map<uint64_t, uint64_t> trace_counts;
     void enable_fast_service_ret() { fast_service_ret = true; }
     void measure_engine_time(std::chrono::steady_clock::duration& elapsed) { measured_engine_time = &elapsed; }
     // Opt in before first dispatch. Only successfully retired draws are visible.

@@ -671,6 +671,7 @@ int main() try {
               !call(services::uds_create_handle_nid, params + 20) &&
               !call(services::uds_register_context_nid, load<uint32_t>(*engine, params + 16),
                     load<uint32_t>(*engine, params + 20)), "scoped UDS lifecycle");
+        check(!call("su7jW3VDDb4", params) && !load<uint64_t>(*engine, params), "scoped UDS memory stat");
         stops("unsupported_scoped_service", [&] { call("unknown", 0); });
     }
     {

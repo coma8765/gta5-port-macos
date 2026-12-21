@@ -45,7 +45,7 @@
 #include "services/protection.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
-#include "services/fallback_libc.hpp"
+#include "services/progression.hpp"
 #include "services/format.hpp"
 #include "services/strings.hpp"
 #include "services/compare.hpp"
@@ -65,7 +65,9 @@ inline constexpr uint64_t user_trap = video_trap + 2;
 inline constexpr auto srand_trap = user_trap + 242 + 2 * services::float_math_imports.size();
 inline constexpr uint64_t swprintf_trap = srand_trap + 2;
 inline constexpr uint64_t wcscpy_trap = swprintf_trap + 2;
-static_assert(wcscpy_trap + 1 < callbacks);
+using services::progression_base;
+static_assert(wcscpy_trap + 2 <= progression_base);
+static_assert(progression_base + 2 * services::progression_imports.size() <= callbacks);
 inline constexpr uint64_t pad_reset_light_bar_trap = user_trap + 228;
 inline constexpr uint64_t ngs2_voice_state_flags_trap = user_trap + 230;
 inline constexpr std::array headless_audio_imports{
@@ -303,8 +305,29 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
     return true;
 }
 static_assert(valid_registry(adapters));
+// Run once after the mode-specific native and stateful providers. Preserve
+// trap addresses even when a higher-priority provider owns an import.
+inline void offer_progression(loader::LinkOptions& options) {
+    using Tier = services::ProgressionTier;
+    for (auto tier : {Tier::local, Tier::adapted, Tier::offline}) {
+        for (size_t i = 0; i < services::progression_imports.size(); ++i) {
+            const auto& entry = services::progression_imports[i];
+            if (entry.tier() != tier) continue;
+            for (auto& dep : options.native_dependencies) {
+                if (dep.dependency != entry.module || dep.startup != loader::NativeStartup::stateless ||
+                    dep.abi != 0x209 || dep.module_bits != 0x101 || dep.library_bits != 1 ||
+                    dep.module != dep.library || dep.module + ".prx" != dep.dependency ||
+                    std::ranges::any_of(dep.exports, [&](const auto& e) { return e.nid == entry.nid; }))
+                    continue;
+                dep.exports.push_back({std::string(entry.nid), loader::SymbolKind::function, progression_base + 2 * i});
+            }
+        }
+    }
+}
+
 inline loader::LinkOptions profile(Through through = Through::first_call, bool dynamic_agc = false,
-                                   bool progression = false, bool headless_audio = false) {
+                                   bool progression = false, bool headless_audio = false,
+                                   bool scoped = false) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
@@ -359,6 +382,8 @@ inline loader::LinkOptions profile(Through through = Through::first_call, bool d
         for (size_t i = 0; i < constructor_nids.size(); ++i)
             options.native_dependencies.back().exports.push_back(
                 {constructor_nids[i], SymbolKind::function, service_base + 2 * i});
+    if (progression && dynamic_agc && through == Through::launch && !scoped)
+        offer_progression(options);
     return options;
 }
 }

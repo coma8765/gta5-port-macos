@@ -3,6 +3,7 @@
 #include "services/init_env.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <bit>
 #include <stdexcept>
 #include <unordered_set>
@@ -234,6 +235,11 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
             Clock::now() >= deadline) {
             exit.reason = Reason::cancelled;
             exit.detail = "deadline";
+        }
+        if (!trace_counts.empty() && exit.reason == Reason::service) {
+            auto hit = trace_counts.find(exit.trap_pc);
+            if (hit != trace_counts.end() && ++hit->second == 1)
+                std::fprintf(stderr, "SERVICE_FIRST %llx\n", static_cast<unsigned long long>(exit.trap_pc));
         }
         // A failed trap must never resume at the instruction after it.
         if (exit.reason == Reason::fault || exit.reason == Reason::cancelled) engine.cancel();

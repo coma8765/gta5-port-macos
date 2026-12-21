@@ -571,6 +571,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = services::scoped_memory(nid, heap, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
+            else if (pc == wcscpy_trap && b.required.module == "libc.prx" && nid == services::wcscpy_nid)
+                value = services::fallback_libc(nid, engine.memory(), regs);
+            else if (pc == swprintf_trap && b.required.module == "libc.prx" && nid == services::swprintf_nid)
+                value = services::guest_swprintf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::rand_nid)
                 value = random.next();
             else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
@@ -672,7 +676,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/1/scoped-abi1/services1/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/1/scoped-abi1/services2/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else
