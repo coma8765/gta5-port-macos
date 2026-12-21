@@ -2,7 +2,11 @@
 #include "runtime/smem_contract.hpp"
 #include "../gpu/mixed_sequence.hpp"
 
+#include <algorithm>
 #include <fstream>
+#include <initializer_list>
+#include <string_view>
+#include <utility>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -63,7 +67,7 @@ void controls() {
         program(c, pc, shader);
         draw(c, ordinal, pc, 0, 1);
         auto& w = c.commands.words;
-        w.insert(w.end()-3, {0xc0017600, 0x0b, 22u << 1, 0xc0027600, 0x20,
+        w.insert(w.end()-3, {0xc0017600, 0x0b, 22u << 1, 0xc0067600, 0x1c, 0, 0, 0, 0,
                             Word(root), Word(root >> 32)});
         c.resources.push_back(bytes(root, Words(size / 4, ordinal)));
     };
