@@ -1409,7 +1409,7 @@ public:
                 result = UC_ERR_OK;
                 break;
             }
-            auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch);
+            auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
                 if (step.detail && std::string_view(step.detail) != "invalid_instruction") {

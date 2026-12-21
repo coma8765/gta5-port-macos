@@ -102,21 +102,27 @@ inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t&
 inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate,
                                 const std::array<uint32_t, 8>& lhs, const std::array<uint32_t, 8>& rhs,
                                 std::array<uint32_t, 8>& dst, uint32_t& mxcsr, bool accelerated = false,
-                                bool wide = true) {
+                                bool wide = true, bool scoped = false) {
     if (pp != 0 && !(opcode == 0x5b && pp == 2)) return "unsupported_packed_float";
     if (opcode == 0xc2 && (immediate & 31u) != 1) return "unsupported_packed_float";
-    if ((mxcsr & ~63u) != 0x1f80) return "unsupported_packed_float_mxcsr";
+    const bool modes = scoped && (mxcsr & 0x8040u);
+    if ((mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80) return "unsupported_packed_float_mxcsr";
     auto status = mxcsr;
     std::array<uint32_t, 8> result{};
     for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) {
-        const auto b = rhs[i];
-        if (opcode == 0x5b) {
-            result[i] = pp == 2 ? truncate_binary32(b, status) : dword_to_binary32(b, status);
+        auto a = lhs[i], b = rhs[i];
+        // Integer inputs and comparison masks must never be processed as
+        // floats. MAXPS forwards its selected operand without FTZ rounding.
+        if (opcode == 0x5b && pp == 0) {
+            result[i] = dword_to_binary32(b, status);
             continue;
         }
-        const auto a = lhs[i];
-        if (opcode == 0x5f || opcode == 0xc2) {
-            result[i] = compare_binary32(a, b, opcode == 0x5f, status);
+        const auto prior = status;
+        prepare_scoped_ss(modes, status, a, b);
+        if (opcode == 0x5b || opcode == 0x5f || opcode == 0xc2) {
+            result[i] = opcode == 0x5b ? truncate_binary32(b, status)
+                                      : compare_binary32(a, b, opcode == 0x5f, status);
+            status |= prior;
             continue;
         }
         if (opcode != 0x58 && opcode != 0x59 && opcode != 0x5c) return "unsupported_packed_float";
@@ -129,6 +135,7 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
         if (!fma213_nonfinite(factor, a, addend, status, 0u, flip) &&
             !fused_scalar(factor, a, addend ^ flip, status, accelerated))
             return "packed_float_host_environment_failed";
+        if (modes) finish_scoped_ss(factor, status, prior);
         result[i] = factor;
     }
     dst = result;

@@ -920,6 +920,96 @@ void scalar_double_rhs_alias(bool guarded) {
           Lanes{std::bit_cast<uint64_t>(61.0), 11, 0, 0}, "VMULSD RHS alias and upper lanes");
 }
 
+void scoped_scalar_modes(bool guarded) {
+    auto trial = [&](std::initializer_list<uint8_t> insn, uint32_t a, uint32_t b, uint32_t c,
+                     uint32_t mode, uint32_t result, uint32_t flags,
+                     const char* reject = nullptr, bool scoped = true) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,        // ymm0 = old dst (and first binary input)
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20, // ymm1 = second input
+            0xc5, 0xfe, 0x6f, 0x57, 0x40, // ymm2 = third FMA input
+            0x0f, 0xae, 0x57, 0x60,        // ldmxcsr
+        });
+        cpu->write(code + 18, {insn.begin(), insn.size()});
+        constexpr uint8_t tail[]{0xc5,0xfe,0x7f,0x07,0xcc};
+        cpu->write(code + 18 + insn.size(), tail);
+        if (guarded) enable_native_instruction_guard(*cpu);
+        if (scoped) enable_scoped_vdivss(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Words{a,11,12,13,14,15,16,17}));
+        cpu->write(data + 32, std::bit_cast<Ymm>(Words{b}));
+        cpu->write(data + 64, std::bit_cast<Ymm>(Words{c}));
+        cpu->write(data + 96, std::bit_cast<Ymm>(Words{mode}));
+        const auto id = cpu->create({.rip=code, .rdi=data});
+        const auto step = run(*cpu, id);
+        if (reject) {
+            check(step.reason == Reason::fault && step.detail == reject && step.state.rip == code + 18 &&
+                  cpu->jump_state(id).mxcsr == mode && std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == a,
+                  "scalar FP mode rejection");
+            return;
+        }
+        check(step.reason == Reason::service && read(*cpu,data) == std::bit_cast<Ymm>(Words{result,11,12,13}) &&
+              cpu->jump_state(id).mxcsr == (mode | flags), "scalar DAZ/FTZ result and flags");
+    };
+    constexpr uint32_t one=0x3f800000, half=0x3f000000, neg=0x80000000, tiny=0x00800000;
+    trial({0xc5,0xfa,0x58,0xc1}, neg|1, neg, 0, 0x1fc0, neg, 0);
+    trial({0xc5,0xfa,0x58,0xc1}, tiny, neg|(tiny+1), 0, 0x9f81, neg, 0x30);
+    trial({0xc5,0xfa,0x5c,0xc1}, tiny, tiny+1, 0, 0x9fc0, neg, 0x30);
+    trial({0xc5,0xfa,0x5c,0xc1}, tiny, 1, 0, 0x9fd0, tiny, 0); // prior sticky underflow
+    trial({0xc5,0xfa,0x59,0xc1}, neg|1, one, 0, 0x1fc0, neg, 0);
+    trial({0xc5,0xfa,0x59,0x47,0x20}, tiny, half, 0, 0x9fc0, 0, 0x30);
+    trial({0xc4,0xe1,0x7a,0x59,0xc1}, 1, one, 0, 0x9f80, 0, 0x32);
+    trial({0xc4,0xe2,0x71,0xa9,0xc2}, tiny, half, 1, 0x1fc0, tiny/2, 0);
+    trial({0xc4,0xe2,0x71,0xbf,0xc2}, 1, tiny, half, 0x9fc0, neg, 0x30);
+    trial({0xc4,0xe2,0x71,0x99,0xc2}, 1, one, 0x7f800000, 0x9fc0, 0xffc00000, 1);
+    trial({0xc5,0xfa,0x5c,0xc1}, one, 1, 0, 0xbfc0, 0, 0, "unsupported_scoped_ss_mxcsr");
+    trial({0xc5,0xfa,0x58,0xc1}, one, 1, 0, 0x9f40, 0, 0, "unsupported_scoped_ss_mxcsr");
+    trial({0xc5,0xfa,0x5c,0xc1}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_vsubss", false);
+    trial({0xc4,0xe2,0x71,0xa8,0xc2}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_fma_mxcsr", false);
+    trial({0xc4,0xe2,0xf1,0xa9,0xc2}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_fma_mxcsr");
+}
+
+void scoped_packed_modes(bool guarded) {
+    constexpr uint32_t one=0x3f800000, half=0x3f000000, neg=0x80000000, tiny=0x00800000;
+    for (bool wide : {false, true}) for (bool fma : {false, true}) {
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07, 0xc5,0xfe,0x6f,0x4f,32,
+            0x0f,0xae,0x57,96, // ldmxcsr
+            0xc5,0xfe,0x6f,0x57,64,
+            0xc4, uint8_t(fma ? 0xe2 : 0xe1), uint8_t((wide ? 4 : 0) | (fma ? 0x71 : 0x78)),
+            uint8_t(fma ? 0xa8 : 0x59), uint8_t(fma ? 0xc2 : 0xc1),
+            0xc5,0xfe,0x7f,0x07,0xcc,
+        });
+        // vfmadd213ps xmm0, xmm1, xmm2 or vmulps xmm0, xmm0, xmm1
+        if (guarded) enable_native_instruction_guard(*cpu);
+        enable_scoped_vdivss(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Words{tiny|neg, one, 1, tiny, 1, one, neg|1, tiny}));
+        cpu->write(data+32, std::bit_cast<Ymm>(Words{half, one, neg|one, one, 0x7f800000, half, one, half}));
+        cpu->write(data+64, std::bit_cast<Ymm>(Words{0, 1, neg, 0, 0, 0, neg, 0}));
+        cpu->write(data+96, std::bit_cast<Ymm>(Words{0x9fc4}));
+        const auto id = cpu->create({.rip=code, .rdi=data});
+        Words expected{neg, one, neg, tiny, 0xffc00000, half, neg, 0};
+        if (!wide) std::fill(expected.begin()+4, expected.end(), 0);
+        check(run(*cpu, id).reason == Reason::service && read(*cpu,data) == std::bit_cast<Ymm>(expected) &&
+              cpu->jump_state(id).mxcsr == (wide ? 0x9ff5u : 0x9ff4u), "scoped packed lane flags and upper clear");
+    }
+    Words a{tiny, one, 1}, b{neg|(tiny+1), one, neg|1}, out{};
+    uint32_t status=0x9fc0;
+    auto apply = [&](uint8_t op, uint8_t pp = 0) {
+        return detail::packed_float(op, pp, 1, a, b, out, status, false, true, true);
+    };
+    check(!apply(0x58) && out[0]==neg && out[1]==0x40000000 && status==0x9ff0, "FTZ addps");
+    check(!apply(0x5c) && out[0]==0x01000000 && !out[1] && status==0x9ff0, "sticky subps");
+    check(!apply(0x5f) && out[2]==neg, "DAZ maxps");
+    check(!apply(0xc2) && !out[2], "DAZ cmpps");
+    b = {1};
+    status=0x9fc0;
+    check(!apply(0x5b, 2) && !out[0] && status==0x9fc0, "DAZ truncate");
+    check(!apply(0x5b) && out[0]==one && status==0x9fc0, "integer source unaffected");
+    check(detail::packed_float(0x59,0,0,a,b,out,status) && status==0x9fc0, "default packed MXCSR");
+    status=0xbfc0;
+    check(apply(0x59) && status==0xbfc0, "scoped packed non-nearest");
+}
+
 void scoped_divide(bool guarded) {
     constexpr uint32_t one = 0x3f800000, two = 0x40000000, inf = 0x7f800000;
     for (bool scoped : {false, true}) for (bool dst_lhs : {false, true}) {
@@ -3392,6 +3482,8 @@ int main(int argc, char** argv) try {
         scalar_double_divisor_alias(guarded);
         scalar_double_rhs_alias(guarded);
         scoped_divide(guarded);
+        scoped_scalar_modes(guarded);
+        scoped_packed_modes(guarded);
         scalar_multiply_indexed(guarded);
         scalar_subtract_alias(guarded);
         scalar_binary_page_edge(guarded);
