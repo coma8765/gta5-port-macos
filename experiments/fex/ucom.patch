@@ -1,14 +1,14 @@
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 @@ -56,2 +56,3 @@
-   uint64_t ReturnTargets[64]{};
+   uint32_t LegacyFPSource{};
 +  uint64_t CompareOperand{};
  };
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -324,3 +324,24 @@
-     uint64_t Inputs = 0, Outputs = 0;
--    if (Memory) {
+                         (Memory || C4 || Opcode == 0x5c || (Opcode == 0x5e && FPIndex == Merge));
+-    if (Legacy) {
 +    const bool Compare = !Map2 && PP <= 1 && (Opcode == 0x2e || Opcode == 0x2f);
 +    if (Compare) {
 +      using namespace X86Tables::DecodeFlags;
@@ -30,7 +30,7 @@
 +        if (Op->InstSize != N + 2 || !Source.IsGPR() || VectorBit(Source.Data.GPR.GPR) != (1ULL << R)) return Stop();
 +        Inputs |= 1ULL << R;
 +      }
-+    } else if (Memory) {
++    } else if (Legacy) {
        using namespace X86Tables::DecodeFlags;
 @@ -442,3 +463,40 @@
      }
@@ -71,5 +71,5 @@
 +      Comiss(Size, Left(), CheckedRHS);
 +      return CheckedMode::Memory;
 +    }
-     if (Memory) {
+     if (Memory && Legacy) {
        CheckedSuffix = Suffix;
