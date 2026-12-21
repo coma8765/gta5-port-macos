@@ -485,3 +485,15 @@ On the continuous primary backend, set one or more of these variables to
 
 All three settings are part of the checked-plan identity. Restart the
 process after changing any of them.
+
+The following switches are opt-in extensions of the checked lowering
+experiments. Set each to `1` to enable it and restart after changes.
+
+* `PS5_FEX_CHECKPAGE` with `PS5_FEX_ENTRY_FAST` refreshes a stop and service
+  page mask on dispatch. Collisions or page crossings retain exact checks.
+* `PS5_FEX_FASTCUT` with fast prefix guards places the active cut and
+  cancellation pointer in the checked CPU state. Generated code continues
+  to poll the cancellation byte on every interior guard.
+* `PS5_FEX_RAM_LIVE` with `PS5_FEX_RAM_INLINE` keeps eligible dirty values
+  live on a TLB hit. The miss path restores the snapshot and refunds the
+  unexecuted suffix. Larger snapshots use the ordinary flush path.
