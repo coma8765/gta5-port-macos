@@ -680,3 +680,34 @@ alongside training. This overrides the boundary variables. Run
 `FEX_LOOP_TOTAL` trailer. The rate column stays empty. These counts span
 the entire engine lifetime. Verify successful termination at the intended
 submission separately before interpreting startup results.
+
+### Checked byte addition loops
+
+`PS5_FEX_BYTE_ADD=1` opts primary continuous FEX into a native helper for
+a counted loop with signed dword index, two zero-extended byte inputs,
+modulo-256 addition and one output. Leave it unset or use `0` for the
+ordinary path. Edge training disables this helper. At shutdown
+`FEX_BYTE_ADD chunks=N` counts completed groups of 16 iterations.
+These instructions count toward native retirement and adapter time.
+They execute outside the timed FEX ExecuteThread call.
+
+The decoder compares the entire instruction pattern on one immutable
+page, including both branch destinations and repeated uses of the same
+index. The five frame offsets are independent. A dispatch in the middle
+can run the remaining instructions through ordinary checked FEX before
+trying a group at the header. No entry addresses or profile hints are
+trusted. The final signed comparison and short tail still run normally.
+
+Each group needs 304 available instructions before the next deadline poll.
+A stop or service inside the loop excludes it. With the guest paused on
+one owner and no pending GPU work, the helper validates ordinary pages,
+frame slots, signed bounds and address arithmetic before any write.
+The destination must be disjoint from both input spans. None of the
+three spans may touch the frame slots. Input spans may overlap each other.
+A later group reads memory again, preserving dependencies between groups.
+
+NEON byte addition wraps just like the masked dword sum. Each guest
+instruction keeps its cancellation read. On cancellation the helper commits
+only the completed prefix, including a partially executed iteration's
+registers, flags, byte store, index and next instruction. The raw Unicorn
+test compares all 305 boundaries for three different initial states.
