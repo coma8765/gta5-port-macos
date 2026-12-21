@@ -656,6 +656,30 @@ int main() try {
             check(services::scoped_posix::operation(alias.kernel) == alias.posix, "kernel pthread alias");
         }
         check_trap(scoped_usleep_nid);
+        const auto posix = std::ranges::find(actual.native_dependencies, "libScePosix", &NativeDependency::library);
+        check(posix != actual.native_dependencies.end() && posix->dependency == "libkernel.prx", "POSIX worker library");
+        auto binding = [&](bool kernel, std::string_view nid, uint64_t address) {
+            const auto& entries = (kernel ? dep : posix)->exports;
+            const auto& other = (kernel ? posix : dep)->exports;
+            const auto it = std::ranges::find(entries, nid, &NativeExport::nid);
+            check(it != entries.end() && it->address == address && std::ranges::count(entries, nid, &NativeExport::nid) == 1 &&
+                  !std::ranges::count(other, nid, &NativeExport::nid) && locations.insert(address).second,
+                  "worker trap identity");
+        };
+        binding(true, "6UgtwV+0zb4", user_trap + 36);
+        binding(true, "onNY9Byn-W8", scoped_services + 0x350);
+        binding(true, "3kg7rT0NQIs", scoped_services + 0x352);
+        binding(false, "QcteRwbsnV0", scoped_services + 0x2d2);
+        for (size_t i = 0; i < scoped_worker_nids.size(); ++i) {
+            const auto nid = scoped_worker_nids[i];
+            binding(false, nid, scoped_services + 0x2a0 + 2 * i);
+            check(scoped_worker_operation(nid) == nid && scoped_worker_result(nid, 22) == 22,
+                  "POSIX worker ABI changed");
+        }
+        check(scoped_worker_operation("6UgtwV+0zb4") == "Jmi+9w9u0E4" &&
+              scoped_worker_operation("onNY9Byn-W8") == "h9CcP3J0oVM" &&
+              scoped_worker_operation("3kg7rT0NQIs") == "FJrT5LuUBAU" &&
+              scoped_worker_operation("YvmY5Jf0VYU") == "YvmY5Jf0VYU", "worker aliases");
     }
     auto check_audio = [&](std::string_view name, const auto& ids) {
         const auto dep = std::ranges::find(actual.native_dependencies, name, &NativeDependency::library);

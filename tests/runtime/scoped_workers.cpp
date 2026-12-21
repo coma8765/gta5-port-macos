@@ -1,4 +1,5 @@
 #include "scoped_schedule.hpp"
+#include "scoped_providers.hpp"
 #include "checkpoint/archive.hpp"
 
 #include <chrono>
@@ -70,9 +71,17 @@ int main() try {
     engine->write(r.r8, name);
     engine->write(r.rdi, std::bit_cast<Word>(seed));
     reject(r, 63);
+    uint64_t selected = 123;
+    auto kernel_create = [&](ScopedWorkers::Worker& worker) {
+        constexpr auto nid = "6UgtwV+0zb4";
+        return scoped_worker_result(nid, workers.create(attrs, r, scoped_worker_operation(nid) == scoped_worker_nids[0],
+                                                       worker, &selected));
+    };
+    check(kernel_create(first) == 0x8002003fu && !first.fs && !read(r.rdi) && selected == 123,
+          "kernel create name error");
     name.back() = 0;
     engine->write(r.r8, name);
-    check(!workers.create(attrs, r, true, first) && read(r.rdi) == first.fs &&
+    check(!kernel_create(first) && !selected && read(r.rdi) == first.fs &&
           first.top - first.bottom == 32768 && !first.detached, "first worker");
     Word probe{};
     check(memory.write(first.bottom - 8, probe) != cpu::CopyResult::ok &&
@@ -149,10 +158,25 @@ int main() try {
           !schedule.delay(timer, 33, 1000), "timer resume");
     schedule.validate(33);
     ScopedWorkers::Worker third{};
-    r.rsi = 0;
     r.rcx = data + 384;
-    check(!workers.create(attrs, r, false, third), "scheduled worker");
-    schedule.start(third, bridge, data + 320);
+    auto set_mask = [&](uint64_t mask) {
+        check(!attrs.dispatch_kernel(services::scoped_kernel_attr_nids[14], memory, {.rdi = slot, .rsi = mask}),
+              "set kernel affinity");
+    };
+    r.rsi = slot;
+    r.r8 = 0;
+    check(!attrs.dispatch(ids[10], memory, {.rdi = slot, .rsi = 0}), "set joinable");
+    set_mask(0x2000);
+    const auto old_handle = read(r.rdi);
+    check(kernel_create(third) == 0x80020016u && !third.fs && read(r.rdi) == old_handle && !selected,
+          "empty clipped affinity");
+    set_mask(0x2fff);
+    check(!kernel_create(third) && selected == 0xfff, "scheduled worker");
+    schedule.start(third, bridge, data + 320, selected);
+    check(!kernel.dispatch(services::scoped_get_affinity, memory, {.rdi = third.fs, .rsi = data + 464}) &&
+          read(data + 464) == 0xfff, "published kernel affinity");
+    r.rsi = 0;
+    r.r8 = UINT64_MAX;
     auto expect = [](auto call, std::string_view reason) {
         try { call(); } catch (const std::runtime_error& e) {
             if (e.what() == reason) return;
@@ -162,6 +186,11 @@ int main() try {
     };
     constexpr auto result = data + 400;
     auto join = [&] { return schedule.join(memory, parent_fs, third.fs, result); };
+    auto kernel_join = [&](uint64_t target) {
+        return scoped_worker_result("onNY9Byn-W8", schedule.join(memory, parent_fs, target, result));
+    };
+    check(kernel_join(0) == 0x80020016u && kernel_join(parent_fs) == 0x8002000bu &&
+          kernel_join(UINT64_MAX) == 0x80020003u, "kernel join identity");
     check(schedule.join(memory, parent_fs, 0, result) == 22 &&
           schedule.join(memory, parent_fs, parent_fs, result) == 11 &&
           schedule.join(memory, parent_fs, UINT64_MAX, result) == 3, "join identity");
@@ -186,7 +215,8 @@ int main() try {
           schedule.select(retry).error_slot == data + 320, "join retry");
     expect([&] { schedule.validate(41); }, "changed_scoped_return");
     schedule.validate(42);
-    check(!join() && read(result) == child_arg && join() == 3, "join publication");
+    check(!kernel_join(third.fs) && read(result) == child_arg && join() == 3 &&
+          kernel_join(third.fs) == 0x80020003u, "join publication");
     engine->set_rax(parent, 0);
     const auto other = schedule.next(traps);
     check(other.thread == fourth.thread && other.exit.trap_pc == ScopedWorkers::return_trap &&

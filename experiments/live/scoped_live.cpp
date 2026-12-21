@@ -696,11 +696,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     const auto us = ((period - phase) * 1000000 + scale - 1) / scale;
                     if (schedule.delay(event, progress.caller, uint32_t(us))) continue;
                 }
-            } else if (b.required.module == "libkernel.prx" && nid == scoped_usleep_nid) {
+            } else if (b.required.module == "libkernel.prx" &&
+                       (nid == scoped_usleep_nid || nid == scoped_posix_usleep_nid)) {
                 if (schedule.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
                 value = 0;
-            } else if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
-                if (nid == scoped_worker_nids[3]) {
+            } else if (const auto worker_op = scoped_worker_operation(nid);
+                       b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, worker_op)) {
+                if (worker_op == scoped_worker_nids[3]) {
                     check(thread != main_thread, "scoped_main_exit");
                     check(!growing.contains(thread), "unfinished_agc_growth");
                     schedule.finish(thread, regs.rdi);
@@ -709,16 +711,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     ++progress.worker_calls;
                     continue;
                 }
-                if (nid == scoped_worker_nids[2])
-                    value = schedule.join(engine.memory(), regs.fs, regs.rdi, regs.rsi);
+                uint32_t error;
+                if (worker_op == scoped_worker_nids[2])
+                    error = schedule.join(engine.memory(), regs.fs, regs.rdi, regs.rsi);
                 else {
                     ScopedWorkers::Worker child{};
-                    value = workers.create(attrs, regs, nid == scoped_worker_nids[0], child);
-                    if (!value) {
-                        schedule.start(child, initial, scoped_errno_address);
+                    uint64_t selected = 0;
+                    error = workers.create(attrs, regs, worker_op == scoped_worker_nids[0], child,
+                                           nid == services::thread_create_nid ? &selected : nullptr);
+                    if (!error) {
+                        schedule.start(child, initial, scoped_errno_address, selected);
                         ++progress.workers_started;
                     } else ++progress.worker_create_errors;
                 }
+                value = scoped_worker_result(nid, error);
             } else if (pc >= fallback_base && pc < fallback_end) {
                 if (std::ranges::find(services::scoped_resolver_nids, nid) != services::scoped_resolver_nids.end()) {
                     checked_fallback_offer(pc, b);
@@ -896,7 +902,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services8-cond/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services9-workers/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

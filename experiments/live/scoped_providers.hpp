@@ -66,6 +66,22 @@ inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
 
 inline constexpr std::string_view scoped_usleep_nid = "1jfXLRVzisc";
 
+inline constexpr std::string_view scoped_posix_usleep_nid = "QcteRwbsnV0";
+inline constexpr std::string_view scoped_kernel_join_nid = "onNY9Byn-W8";
+inline constexpr std::string_view scoped_kernel_exit_nid = "3kg7rT0NQIs";
+
+// scePthreadCreate already has a primary trap and takes the optional name in R8.
+constexpr std::string_view scoped_worker_operation(std::string_view nid) {
+    if (nid == services::thread_create_nid) return scoped_worker_nids[0];
+    if (nid == scoped_kernel_join_nid) return scoped_worker_nids[2];
+    if (nid == scoped_kernel_exit_nid) return scoped_worker_nids[3];
+    return nid;
+}
+
+constexpr uint32_t scoped_worker_result(std::string_view nid, uint32_t error) {
+    return error && scoped_worker_operation(nid) != nid ? 0x80020000u | error : error;
+}
+
 inline constexpr auto scoped_calls = [] {
     using namespace services;
     std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
@@ -276,12 +292,13 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             install_group(scoped_worker_nids, 0x2a0);
             install_group(services::scoped_posix_sched_nids, 0x2b0);
             install_group(services::scoped_scheduler_nids, 0x2c0);
-            install_group(std::array{services::scoped_gettimeofday_nid}, 0x2d0);
+            install_group(std::array{services::scoped_gettimeofday_nid, scoped_posix_usleep_nid}, 0x2d0);
         }
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);
             static_assert(0x300 + 2 * services::scoped_pthread_nids.size() <= 0x340);
             install_group(std::array{scoped_usleep_nid}, 0x340);
+            install_group(std::array{scoped_kernel_join_nid, scoped_kernel_exit_nid}, 0x350);
             install_group(services::scoped_direct_nids, 0x400);
             install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid, scoped_query_nid}, 0x410);
             dep.exports.push_back({std::string(services::reserve_virtual_range_nid),

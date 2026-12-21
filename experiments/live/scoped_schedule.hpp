@@ -96,8 +96,8 @@ public:
         if (!active.empty()) throw std::runtime_error("checkpoint_missing_thread");
     }
 
-    void start(ScopedWorkers::Worker worker, const ScopedCallbacks& initial, uint64_t base) {
-        kernel.register_thread(worker.fs, worker.policy, worker.priority);
+    void start(ScopedWorkers::Worker worker, const ScopedCallbacks& initial, uint64_t base, uint64_t selected = 0) {
+        kernel.register_thread(worker.fs, worker.policy, worker.priority, selected);
         auto& c = contexts.try_emplace(worker.thread).first->second;
         c.worker = worker;
         c.bridge.inherit_slots(initial);
