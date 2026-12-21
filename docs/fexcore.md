@@ -509,3 +509,10 @@ experiments. Set each to `1` to enable it and restart after changes.
   An earlier checkpoint temporarily reduces the budget to the legal
   prefix length. The dispatcher restores the difference after any exit,
   including an earlier TLB miss. Cancellation is polled independently.
+* `PS5_FEX_CUTMASK` requires `PS5_FEX_REGCUT`. For blocks of 2–33
+  instructions, a short reservation enters the checkpoint path to find
+  the exact native prefix. The upper word of x24 marks the one suffix
+  at which to exit. A full reservation leaves it clear. The lower word
+  retains the signed budget for guards with larger register snapshots.
+  Longer blocks use the ordinary register cut. Cancellation still loads
+  the live byte before every instruction.

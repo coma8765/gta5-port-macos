@@ -1612,7 +1612,8 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
                                  "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS", "PS5_FEX_GUARDLIT",
                                  "PS5_FEX_RAM_INLINE", "PS5_FEX_ENTRY_FAST", "PS5_FEX_RAM_LIVE",
                                  "PS5_FEX_FASTCUT", "PS5_FEX_CHECKPAGE", "PS5_FEX_SINGLE_ENTRY",
-                                 "PS5_FEX_ENTRY_LOCAL", "PS5_FEX_ADJACENT", "PS5_FEX_REGCUT"}) {
+                                 "PS5_FEX_ENTRY_LOCAL", "PS5_FEX_ADJACENT", "PS5_FEX_REGCUT",
+                                 "PS5_FEX_CUTMASK"}) {
             const auto* option = std::getenv(name);
             if (option && std::string_view(option) == "1") settings |= 1u << bit;
             ++bit;
