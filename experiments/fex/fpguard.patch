@@ -1,0 +1,52 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -758,6 +758,24 @@
+     if (Arithmetic || Legacy) {
+-      // Nonzero FP32 magnitudes in [2^-32,2^61) give a product on the
+-      // 2^-110 grid, a fused sum below 2^123 and a normal nonzero ratio.
+-      // FP64 uses [2^-400,2^500), grid 2^-904 and sum below 2^1001.
+-      // Only sticky precision can change. Inspect integer bits before FP.
++      // Choose bounds at translation time. Both zero signs are allowed
++      // except for divisors. Nonzero magnitudes are in [2^Low,2^High).
++      // ADD/SUB: the finest input grid is the least normal value, so
++      // cancellation cannot give a subnormal. Each input is <= MAX/2.
++      // MUL: the minimum product is normal. At the upper end, squaring
++      // the largest significand below 1 still leaves it below that value.
++      // DIV: a nonzero quotient lies strictly between 2^-126 and 2^126.
++      // FMA: product and addend share the 2^-126 (double 2^-904) grid,
++      // and their sum is below 2^127 (double 2^1001).
++      const bool FP64 = Double || (PackedMath && PP);
++      const bool Division = Opcode == 0x5e;
++      struct Bounds { int Low, High; };
++      const auto Range = [&]() -> Bounds {
++        if (Fused) return FP64 ? Bounds{-400, 500} : Bounds{-40, 63};
++        if (Opcode == 0x59) return FP64 ? Bounds{-511, 512} : Bounds{-63, 64};
++        if (Division) return {-62, 64};
++        return FP64 ? Bounds{-970, 1023} : Bounds{-103, 127};
++      }();
++      const int Bias = FP64 ? 1023 : 127;
++      const unsigned Fraction = FP64 ? 52 : 23;
++      const uint64_t First = Bias + Range.Low;
++      const uint64_t Limit = Bias + Range.High;
+       const auto Dst = Op->Dest.Data.GPR.GPR;
+@@ -772,5 +790,5 @@
+         auto Mag = _Bfe(Word, Double ? 63 : 31, 0, Lane);
+-        auto Exponent = _Lshr(Word, Mag, Constant(Double ? 52 : 23));
+-        auto ExponentOffset = Sub(Word, Exponent, Constant(Double ? 623 : 95));
+-        auto Outside = Select01(Word, CondClass::UGE, ExponentOffset, Constant(Double ? 900 : 93));
++        auto Exponent = _Lshr(Word, Mag, Constant(Fraction));
++        auto ExponentOffset = Sub(Word, Exponent, Constant(First));
++        auto Outside = Select01(Word, CondClass::UGE, ExponentOffset, Constant(Limit - First));
+         if (Denominator) return Outside;
+@@ -787,4 +805,4 @@
+         auto Mask = Splat(PP ? 0x7fffffffffffffffULL : 0x7fffffffULL);
+-        auto Min = Splat(PP ? 623ULL << 52 : 95ULL << 23);
+-        auto Max = Splat((PP ? 1523ULL << 52 : 188ULL << 23) - 1);
++        auto Min = Splat(First << Fraction);
++        auto Max = Splat((Limit << Fraction) - 1);
+         auto Invalid = [&](Ref Value) {
+@@ -797,3 +815,3 @@
+       } else {
+-        Bad = _Or(Word, Unsafe(Left), Unsafe(Right(), Opcode == 0x5e));
++        Bad = _Or(Word, Unsafe(Left), Unsafe(Right(), Division));
+       }
