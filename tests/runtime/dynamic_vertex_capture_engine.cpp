@@ -1224,6 +1224,15 @@ void test_source_collector_rejects_stale_authority() {
     put(f.engine, dcb + 24, authority.down + 4);
     reject(authority, "unverified_dcb");
     put(f.engine, dcb + 24, authority.down);
+    for (auto address : {cx_table, pixel_code}) {
+        std::array<uint8_t, 4> live{};
+        require(f.engine.memory().read(address, live) == cpu::CopyResult::ok,
+                "missing provenance bytes");
+        put(f.engine, address, std::bit_cast<gpu::Word>(live) ^ 1u);
+        reject(authority, "smem_stale_provenance");
+        put(f.engine, address, live);
+        require(collect(authority).range_count == 1, "restored provenance failed");
+    }
     put(f.engine, authority.up - sizeof(gpu::Word), f.capture.commands.words.back() ^ 1u);
     reject(authority, "stale_command_capture");
 }
