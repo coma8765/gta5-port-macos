@@ -174,7 +174,7 @@ int main(int argc, char** argv) {
         }
         for (unsigned offset : {0, 3}) {
             auto run = [&](Engine& cpu) {
-                auto id = cpu.create({.rip=code + offset, .rax=19, .rcx=1, .rdi=far_target});
+                auto id = cpu.create({.rip=code + offset, .rax=19, .rdi=far_target, .rcx=1});
                 return cpu.run(id, 128, std::chrono::steady_clock::now() + 3s);
             };
             auto a = run(*ref), b = run(*trial);
@@ -347,7 +347,7 @@ int main(int argc, char** argv) {
     for (auto* cpu : {ref.get(), trial.get()}) cpu->write(scalar_pc, arithmetic);
     auto scalar = [&](Engine& cpu, uint32_t a, uint8_t mode, bool profile) {
         cpu.write(bytes, std::array<uint8_t,4>{mode,0x1f,0,0});
-        auto id = cpu.create({.rip=scalar_pc, .rax=a, .rdx=0x40000000, .rdi=bytes});
+        auto id = cpu.create({.rip=scalar_pc, .rax=a, .rdi=bytes, .rdx=0x40000000});
         const auto deadline = std::chrono::steady_clock::now() + 3s;
         if (cpu.run(id, 1, deadline).reason != Reason::budget)
             throw std::runtime_error("MXCSR initialization");
