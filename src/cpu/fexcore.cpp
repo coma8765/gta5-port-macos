@@ -649,6 +649,9 @@ struct FexExecutor::Impl {
     // only prefetch extra fresh registers. The IR guards still catch misses.
     using VectorHints = std::array<uint16_t, 4096>;
     std::unique_ptr<VectorHints> vector_hints;
+    // Only the requested guard bits, never a previous thread's mode.
+    using ModeHints = std::array<uint8_t, 4096>;
+    std::unique_ptr<ModeHints> mode_hints;
     bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
@@ -1093,6 +1096,23 @@ struct FexExecutor::Impl {
         run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
         auto* const vector_hint = vector_hints
             ? &(*vector_hints)[(entry ^ (entry >> 12)) % vector_hints->size()] : nullptr;
+        auto* const mode_hint = mode_hints
+            ? &(*mode_hints)[(entry ^ (entry >> 12)) % mode_hints->size()] : nullptr;
+        constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
+        auto read_modes = [&](uint64_t requested, bool speculative) -> uint64_t {
+            uint32_t mxcsr{};
+            uint64_t fpcr{};
+            asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+            if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK) {
+                if (speculative) return 0; // Retry at the precise guard if reached.
+                throw std::runtime_error("fex_guest_mxcsr");
+            }
+            if (fpcr || (mxcsr & ~63u) != 0x1f80) return 0;
+            // A late legacy guard must never undo a retired helper's status.
+            const auto supported = requested & (legacy | ((mxcsr & 32) ? sticky : 0));
+            if (supported & sticky) fp.mxcsr = mxcsr;
+            return supported;
+        };
 #endif
         fenv_t env;
         auto leave = [&](Boundary boundary) {
@@ -1181,6 +1201,10 @@ struct FexExecutor::Impl {
                     throw std::runtime_error("fex_guest_import");
 #ifdef FEXCORE_CHECKED_VEX_V1
                 run.VectorLive = inputs.vread;
+                // The paused context is authoritative until leave(). A hash
+                // collision can only request a redundant fresh mode check.
+                if (mode_hint && *mode_hint)
+                    run.VectorLive |= read_modes(uint64_t(*mode_hint) << 16, true);
 #endif
                 static_assert(sizeof(entry_gprs) == sizeof(cpu.gregs));
                 if (dirty_gprs) std::memcpy(entry_gprs, cpu.gregs, sizeof(entry_gprs));
@@ -1296,22 +1320,15 @@ struct FexExecutor::Impl {
                 // Corrected operations require sticky precision. The
                 // reference delegates legacy SSE operations without writing
                 // MXCSR, so those require only the common control mode.
-                constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
-                if (missing & (sticky | legacy)) {
-                    uint32_t mxcsr{};
-                    uint64_t fpcr{};
-                    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
-                    if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
-                        throw std::runtime_error("fex_guest_mxcsr");
-                    if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
-                        return decline(Decline::fp_mode);
-                    if (missing & sticky) fp.mxcsr = mxcsr;
+                if (const auto required = missing & (sticky | legacy)) {
+                    if (read_modes(required, false) != required) return decline(Decline::fp_mode);
+                    if (mode_hint) *mode_hint |= static_cast<uint8_t>(required >> 16);
                 }
                 if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
                     !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
                     throw std::runtime_error("fex_guest_vector_import");
-                // Never predict MXCSR/FPCR guards or mark an unimported
-                // register live. Dirty outputs already satisfy their reads.
+                // Dirty outputs already satisfy their reads. Only cache
+                // masks for registers actually imported on this path.
                 if (vector_hint) *vector_hint |= static_cast<uint16_t>(missing);
                 run.VectorLive |= missing;
                 run.VectorRequest = 0;
@@ -1410,6 +1427,11 @@ struct FexExecutor::Impl {
             const auto* dirty = std::getenv("PS5_FEX_DIRTY_GPRS");
             dirty_gprs = dirty && std::string_view(dirty) == "1";
 #ifdef FEXCORE_CHECKED_VEX_V1
+            const auto* mode = std::getenv("PS5_FEX_MODE_IMPORT");
+            if (primary_execution && mode && std::string_view(mode) == "1") {
+                mode_hints = std::make_unique<ModeHints>();
+                std::fprintf(stderr, "FEX_MODE_IMPORT 1\n");
+            }
             const auto* lazy = std::getenv("PS5_FEX_VECTOR_HINTS");
             if (lazy && std::string_view(lazy) == "1") vector_hints = std::make_unique<VectorHints>();
 #endif
@@ -1555,6 +1577,7 @@ void FexExecutor::invalidate() {
     // guest-PC lookups, including cached branch edges, must be discarded.
     impl->slots.fill({});
     if (impl->vector_hints) impl->vector_hints->fill(0);
+    if (impl->mode_hints) impl->mode_hints->fill(0);
     impl->checked_plan.recording = false; // Text no longer matches the training digest.
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
