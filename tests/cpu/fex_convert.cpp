@@ -34,38 +34,50 @@ int main() try {
     unsigned seq = 0;
     uint64_t pc = code;
     auto probe = [&](bool to_float, bool wide, bool memory, uint64_t input, uint64_t expected,
-                     uint32_t mode = 0x1f84, uint64_t address = data + 257) {
+                     uint32_t mode = 0x1f84, uint64_t address = data + 257, bool high = false) {
         // Keep distinct destination and VEX.vvvv lanes. The reference SSE
         // helper ignores vvvv and leaves all 224 upper destination bits live.
         State initial{{{0x1234567800000000,11,12,13}, {21,22,23,24},
                        {0xdeadbeef00000000ULL | uint32_t(input),31,32,33}, {mode}}};
+        const uint8_t prefix = high ? 0x7e : 0xfe;
         std::vector<uint8_t> program{
             0x0f,0xae,0x57,0x60,       // ldmxcsr [rdi+96]
-            0xc5,0xfe,0x6f,0x07,
-            0xc5,0xfe,0x6f,0x4f,0x20,
-            0xc5,0xfe,0x6f,0x57,0x40,
+            0xc5,prefix,0x6f,0x07,
+            0xc5,prefix,0x6f,0x4f,0x20,
+            0xc5,prefix,0x6f,0x57,0x40,
         };
         const auto entry = pc + program.size();
         program.insert(program.end(), {0x83,0xc0,1}); // set CF, PF, AF, ZF
         const auto conversion = pc + program.size();
-        // xmm0,xmm1,edx/rdx or ecx/rcx,xmm2. Memory uses [rsi].
-        if (wide) program.insert(program.end(), {0xc4,0xe1});
-        else program.push_back(0xc5);
-        program.push_back(to_float ? 0xf2 : 0xfa);
-        program.push_back(to_float ? 0x2a : 0x2c);
-        program.push_back((memory ? 0x06 : 0xc2) | (to_float ? 0 : 8));
+        if (high) {
+            // C4 W=0/1, xmm8,xmm9,r9d/r9 or r8d/r8,xmm10.
+            // In memory forms r8 is both the base and the integer result.
+            program.insert(program.end(), {0xc4, uint8_t(memory ? 0x01 : 0x41),
+                uint8_t((wide ? 0x80 : 0) | (to_float ? 0x32 : 0x7a)),
+                uint8_t(to_float ? 0x2a : 0x2c)});
+            if (memory) program.insert(program.end(), {0x44,0x88,0xfd}); // [r8+r9*4-3]
+            else program.push_back(to_float ? 0xc1 : 0xc2);
+        } else {
+            // xmm0,xmm1,edx/rdx or ecx/rcx,xmm2. Memory uses [rsi].
+            if (wide) program.insert(program.end(), {0xc4,0xe1});
+            else program.push_back(0xc5);
+            program.push_back(to_float ? 0xf2 : 0xfa);
+            program.push_back(to_float ? 0x2a : 0x2c);
+            program.push_back((memory ? 0x06 : 0xc2) | (to_float ? 0 : 8));
+        }
         const auto trap = pc + program.size();
         program.insert(program.end(), {
             0xcc,0x9f,                 // int3, lahf
-            0xc5,0xfe,0x7f,0x07,
-            0xc5,0xfe,0x7f,0x4f,0x20,
-            0xc5,0xfe,0x7f,0x57,0x40,
+            0xc5,prefix,0x7f,0x07,
+            0xc5,prefix,0x7f,0x4f,0x20,
+            0xc5,prefix,0x7f,0x57,0x40,
             0x0f,0xae,0x5f,0x60,0xcc,  // stmxcsr, int3
         });
         const unsigned width = to_float && wide ? 8 : 4;
         const bool fault = memory && address + width > end;
-        const Registers regs{.rip=pc, .rax=0xffffffff, .rdi=data, .rsi=address,
-                             .rdx=input, .rcx=0xabcdef1234567890};
+        const Registers regs{.rip=pc, .rax=0xffffffff, .rdi=data, .rsi=high ? 0 : address,
+                             .rdx=high ? 0 : input, .rcx=0xabcdef1234567890,
+                             .r8=address - 17, .r9=memory ? 5 : input};
         for (auto* cpu : {ref.get(), trial.get()}) {
             cpu->write(pc, program);
             cpu->write(data, std::bit_cast<Bytes>(initial));
@@ -86,17 +98,20 @@ int main() try {
             throw std::runtime_error("conversion setup");
         std::fprintf(stderr, "CONVERT_CASE %u %s %u %s %s\n", seq,
                      to_float ? "VCVTSI2SS" : "VCVTTSS2SI", wide ? 64u : 32u,
-                     memory ? "mem" : "reg", fault ? "fault" : (mode & ~63u) == 0x1f80 ? "native" : "mode");
+                     high ? (memory ? "sib" : "high") : (memory ? "mem" : "reg"),
+                     fault ? "fault" : (mode & ~63u) == 0x1f80 ? "native" : "mode");
         trial->profile_frame(seq++);
         auto result = compare(512);
         trial->profile_frame(seq++);
         if (fault) {
             if (result.reason != Reason::fault || result.state.rip != conversion ||
-                result.state.rax || result.state.rcx != regs.rcx || result.fault_address != end)
+                result.state.rax || result.state.rcx != regs.rcx || result.state.r8 != regs.r8 ||
+                result.state.r9 != regs.r9 || result.fault_address != end)
                 throw std::runtime_error("conversion refund");
         } else {
             if (result.reason != Reason::service || result.state.rip != trap + 1 ||
-                result.trap_pc != trap || result.state.rcx != (to_float ? regs.rcx : expected))
+                result.trap_pc != trap || result.state.rcx != (to_float || high ? regs.rcx : expected) ||
+                result.state.r8 != (to_float || !high ? regs.r8 : expected) || result.state.r9 != regs.r9)
                 throw std::runtime_error("conversion result");
             auto saved = compare(512);
             if (saved.reason != Reason::service || saved.state.rip != pc + program.size() ||
@@ -131,6 +146,13 @@ int main() try {
     probe(true, false, false, 0x01000001, 0x4b800001, 0x5f80); // upward
     probe(false, true, true, 0x3fc00000, 1, 0x9f80);          // FTZ
     for (bool wide : {false, true}) {
+        for (bool memory : {false, true}) {
+            probe(true, wide, memory, 0xffffffff01000001, wide ? 0xcf7f0000 : 0x4b800000,
+                  0x1f80, data + 257, true);
+            probe(false, wide, memory, 0xc0700000, wide ? 0xfffffffffffffffd : 0xfffffffd,
+                  0x1f80, data + 257, true);
+        }
+        probe(false, wide, true, 0, 0, 0x1f80, end - 3, true);
         for (bool to_float : {false, true}) {
             const unsigned width = to_float && wide ? 8 : 4;
             probe(to_float, wide, true, 0x3f800000, to_float ? 0x4e7e0000 : 1, 0x1f80, end - width);

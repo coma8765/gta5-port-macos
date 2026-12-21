@@ -26,14 +26,16 @@ for line in result.stderr.splitlines():
             raise RuntimeError(f"duplicate case {seq}")
         cases[int(seq)] = op, width, source, kind
 
-if "FEX_GUEST " not in result.stderr or set(cases) != set(range(0, 104, 2)):
+if "FEX_GUEST " not in result.stderr or set(cases) != set(range(0, 124, 2)):
     raise RuntimeError("missing continuous frontend or conversion cases")
 counts = Counter(cases.values())
 for op in ("VCVTSI2SS", "VCVTTSS2SI"):
     for width in ("32", "64"):
-        for source in ("reg", "mem"):
+        for source in ("reg", "mem", "high", "sib"):
             if not counts[op, width, source, "native"]:
                 raise RuntimeError(f"missing {op} {width} {source}")
+        if op == "VCVTTSS2SI" and counts[op, width, "sib", "fault"] != 1:
+            raise RuntimeError(f"missing base alias fault for {op} {width}")
         if counts[op, width, "mem", "fault"] != 1:
             raise RuntimeError(f"missing fault for {op} {width}")
 if sum(n for (*_, kind), n in counts.items() if kind == "mode") != 2:
