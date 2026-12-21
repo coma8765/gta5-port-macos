@@ -16,11 +16,13 @@ inline constexpr std::array<std::string_view, 8> scoped_equeue_nids{
     "F6e0kwo4cnk", "mJ7aghmgvfc", "kwGyyjohI50", "fzyMKs9kim0"
 };
 
+inline constexpr std::string_view scoped_agc_add_eq_event_nid = "w2rJhmD+dsE";
+
 // AnyPS5 7251c7a8 libkernel/Equeue/Equeue.cpp:314,528,732-848,869,943.
 // Serialized session. No host descriptors, wall-clock waits or implicit completions.
 class ScopedEqueue {
     static constexpr uint32_t error = 0x80020000, bad = error + 9, fault = error + 14, invalid = error + 22;
-    static constexpr int16_t user = -11, ampr = -25;
+    static constexpr int16_t user = -11, graphics = -14, ampr = -25;
     struct Event {
         uint64_t id;
         int16_t filter;
@@ -142,13 +144,18 @@ public:
                 throw std::runtime_error("invalid_equeue_event");
             return std::bit_cast<uint64_t>(bytes);
         }
-        if (nid != add_ampr && nid != add_user && nid != trigger)
+        // AnyPS5 7251c7a8 libSceAgcDriver/Eq/src/Event.cpp. Register a
+        // single graphics queue by id. Only an EOP interrupt could signal it.
+        const bool agc = nid == scoped_agc_add_eq_event_nid;
+        if (!agc && nid != add_ampr && nid != add_user && nid != trigger)
             throw std::runtime_error("unsupported_equeue_call");
+        if (agc && int32_t(r.rsi) < 0) throw std::runtime_error("invalid_agc_event_id");
         auto it = queues.find(r.rdi);
+        if (agc && it == queues.end()) throw std::runtime_error("invalid_agc_equeue");
         if (it == queues.end()) return bad;
         auto& queue = it->second;
         const auto id = uint64_t(int32_t(r.rsi));
-        const auto filter = nid == add_ampr ? ampr : user;
+        const auto filter = agc ? graphics : nid == add_ampr ? ampr : user;
         auto entry = find(queue, id, filter);
         if (nid == trigger) {
             if (entry == queue.end()) return error + 2;
@@ -156,10 +163,13 @@ public:
             entry->pending.assign(1, r.rdx);
             entry->udata = r.rdx;
         } else {
-            const auto udata = filter == ampr ? r.rdx : 0;
+            const auto udata = filter == user ? 0 : r.rdx;
             if (entry != queue.end()) entry->udata = udata;
             else {
-                if (queue.size() >= 1024) return error + 12;
+                if (queue.size() >= 1024) {
+                    if (agc) throw std::runtime_error("agc_equeue_limit");
+                    return error + 12;
+                }
                 queue.push_back({id, filter, udata, {}});
             }
         }
