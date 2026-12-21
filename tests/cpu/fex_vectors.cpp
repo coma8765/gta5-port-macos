@@ -88,15 +88,32 @@ void vector_boundaries(Engine& reference, Engine& candidate) {
         check(a == b, "vector page boundary mismatch");
     };
 
-    for (uint8_t opcode : {0x6f, 0x28}) {
-        install({
-            0xc5,0xfd,opcode,0x07,      // vmovdqa / vmovapd ymm0,[rdi]
-            0xc5,0xfe,0x7f,0x47,0x40,   // compare seeded high lanes via vmovdqu
-            0xcc,
-        });
-        run(boundary, 3, Reason::fault);
-        run(boundary, 1, Reason::fault);
+    // The checked reference supports aligned VMOVDQA. Check the entire
+    // result after uninterrupted execution and after a one-op budget cut.
+    install({
+        0xc5,0xfd,0x6f,0x06,        // vmovdqa ymm0,[rsi]
+        0xc5,0xfe,0x7f,0x47,0x40,   // vmovdqu [rdi+64],ymm0
+        0xcc,
+    });
+    std::array<uint8_t, 32> aligned{};
+    reference.read(data, aligned);
+    for (unsigned budget : {3u, 1u}) {
+        for (auto* e : {&reference, &candidate}) e->write(data + 64, std::span(pattern).first(32));
+        run(data, budget, budget == 1 ? Reason::budget : Reason::service);
+        std::array<uint8_t, 32> actual{};
+        candidate.read(data + 64, actual);
+        check(actual == aligned, "aligned VMOVDQA payload");
+        run(data + 1, budget, Reason::fault);
     }
+
+    // The aligned packed-double encoding remains unsupported.
+    install({
+        0xc5,0xfd,0x28,0x07,        // vmovapd ymm0,[rdi]
+        0xc5,0xfe,0x7f,0x47,0x40,   // compare seeded high lanes via vmovdqu
+        0xcc,
+    });
+    run(boundary, 3, Reason::fault);
+    run(boundary, 1, Reason::fault);
 
     install({
         0xc5,0xfe,0x6f,0x06,           // vmovdqu ymm0,[rsi] across RW/R
