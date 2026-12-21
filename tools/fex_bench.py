@@ -213,7 +213,7 @@ def score(args, peers, rss):
     run = args.output
     log = run / "stderr.log"
     lines = log.read_text().splitlines()
-    require(not any(x.startswith("FEX_REPLAY ") for x in lines), "diagnostic replay is unscored")
+    require(not any(x.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")) for x in lines), "diagnostic execution is unscored")
     records = frames(log)
     require(len(records) == args.frames, "incomplete frames")
     # Reject any peer activity or CPU contention from loading through gameplay.
