@@ -244,8 +244,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x5c || (!direct && (opcode == 0x58 || opcode == 0x59)));
     const bool scalar_fma = map == 2 && pp == 1 && !wide && (opcode & 0xf9) == 0xa9;
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
-    const bool float_binary = map == 1 && wide && !pp &&
-        (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5f || opcode == 0xc2);
+    const bool float_binary = map == 1 && !pp &&
+        (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || (wide && (opcode == 0x5f || opcode == 0xc2)));
     const bool float_xor = map == 1 && wide && !pp && opcode == 0x57;
     const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;
     const bool aligned_integer_move = map == 1 && wide && pp == 1 && (opcode == 0x6f || opcode == 0x7f);
@@ -684,9 +684,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if (kind == Kind::float_lanes) {
         Vector left{};
         uint32_t status{};
-        if ((float_binary && !read(UC_X86_REG_YMM0 + lhs, left)) || !read(UC_X86_REG_MXCSR, status)) return {};
+        const int bank = wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0;
+        if ((float_binary && !read(bank + lhs, left)) || !read(UC_X86_REG_MXCSR, status)) return {};
+        // Previously decoded XMM arithmetic stays with Unicorn outside the
+        // correction's supported rounding, exception and denormal controls.
+        if (!wide && decoded_size && (status & ~63u) != 0x1f80) return delegate;
         const auto original = status;
-        if (auto reason = detail::packed_float(opcode, pp, selector, left, rhs, value, status, accelerated))
+        if (auto reason = detail::packed_float(opcode, pp, selector, left, rhs, value, status, accelerated, wide))
             return {0, {}, reason};
         if (!commit_scalar(value.data(), status, original)) return {};
         return {next};

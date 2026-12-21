@@ -494,13 +494,14 @@ private:
             case 0x54:
                 return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM
             case 0x5c:
+                if ((op[prefix - 1] & 3) == 0) return true; // VSUBPS XMM/YMM
                 if ((op[prefix - 1] & 7) == 2) return true; // VSUBSS
                 [[fallthrough]];
             case 0x5b: case 0x5f: case 0xc2:
                 return (op[prefix - 1] & 4) != 0;
             case 0x58: case 0x59:
                 if ((op[prefix - 1] & 7) == 2 && op[prefix + 1] < 0xc0) return true;
-                if ((op[prefix - 1] & 7) == 4) return true;
+                if ((op[prefix - 1] & 3) == 0) return true; // VADDPS/VMULPS XMM/YMM
                 if (!vex3 && opcode == 0x59 && (op[1] & 7) == 3 && op[3] >= 0xc0) return true;
                 [[fallthrough]];
             case 0x5e:

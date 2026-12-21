@@ -61,16 +61,18 @@ inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t&
 }
 
 // Included after the scalar FMA helpers in vector.hpp. Commit the complete
-// YMM result and sticky flags together only after all eight lanes succeed.
+// YMM result and sticky flags together only after all active lanes succeed.
+// VEX.128 clears YMMH without evaluating any of its lanes.
 inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate,
                                 const std::array<uint32_t, 8>& lhs, const std::array<uint32_t, 8>& rhs,
-                                std::array<uint32_t, 8>& dst, uint32_t& mxcsr, bool accelerated = false) {
+                                std::array<uint32_t, 8>& dst, uint32_t& mxcsr, bool accelerated = false,
+                                bool wide = true) {
     if (pp != 0 && !(opcode == 0x5b && pp == 2)) return "unsupported_packed_float";
     if (opcode == 0xc2 && (immediate & 31u) != 1) return "unsupported_packed_float";
     if ((mxcsr & ~63u) != 0x1f80) return "unsupported_packed_float_mxcsr";
     auto status = mxcsr;
     std::array<uint32_t, 8> result{};
-    for (unsigned i = 0; i < result.size(); ++i) {
+    for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) {
         const auto b = rhs[i];
         if (opcode == 0x5b) {
             result[i] = pp == 2 ? truncate_binary32(b, status) : dword_to_binary32(b, status);
