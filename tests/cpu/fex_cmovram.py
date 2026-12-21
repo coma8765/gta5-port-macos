@@ -18,7 +18,7 @@ for line in result.stderr.splitlines():
             raise RuntimeError(f"duplicate profile frame {sequence}")
         rows[sequence] = charged, native, calls, fallback
 
-conditions = "O NO B AE E NE BE A S NS P NP".split()
+conditions = "O NO B AE E NE BE A S NS P NP L GE LE G".split()
 for group, width in enumerate((32, 64)):
     for cc, suffix in enumerate(conditions):
         name = f"CMOV{suffix} r{width},m{width}"

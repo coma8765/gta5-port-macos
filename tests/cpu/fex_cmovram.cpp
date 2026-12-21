@@ -28,7 +28,7 @@ int main() {
     std::vector<uint8_t> bytes;
     std::vector<uint64_t> entries;
     for (unsigned width : {32, 64}) {
-        for (uint8_t op = 0x40; op <= 0x4b; ++op) {
+        for (uint8_t op = 0x40; op <= 0x4f; ++op) {
             entries.push_back(code + bytes.size());
             bytes.insert(bytes.end(), {0x48, 0x39, 0xf7}); // cmp rdi,rsi
             if (width == 64) {
@@ -58,8 +58,8 @@ int main() {
     };
     for (unsigned form = 0; form < entries.size(); ++form) {
         bool taken = false, skipped = false;
-        const bool wide = form >= 12;
-        const auto label = "CMOV condition " + std::to_string(form % 12) + (wide ? "/64" : "/32");
+        const bool wide = form >= 16;
+        const auto label = "CMOV condition " + std::to_string(form % 16) + (wide ? "/64" : "/32");
         for (unsigned i = 0; i < inputs.size(); ++i) {
             Registers start{.rip = entries[form], .rsp = stack + 4096, .rax = dst,
                             .rdi = inputs[i][0], .rsi = inputs[i][1], .rdx = 4,
