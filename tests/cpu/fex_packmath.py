@@ -15,13 +15,15 @@ result.check_returncode()
 rows = {}
 for line in result.stderr.splitlines():
     if line.startswith("FEX_FRAME "):
-        sequence, charged, native, calls, _, fallback, *_ = map(int, line.split()[1:])
+        row = list(map(int, line.split()[1:]))
+        sequence = row[0]
         if sequence in rows:
             raise RuntimeError(f"duplicate packed arithmetic frame {sequence}")
-        rows[sequence] = charged, native, calls, fallback
+        rows[sequence] = row[1], row[2], row[3], row[5], row[21]
 if not any(line.startswith("FEX_GUEST ") for line in result.stderr.splitlines()):
     raise RuntimeError("missing guest-address context")
 
+helper_enabled = os.environ.get("PS5_FEX_FP_HELPER") == "1"
 frame = 0
 for mnemonic in ("VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD"):
     for source in ("xmm", "m128"):
@@ -33,12 +35,15 @@ for mnemonic in ("VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD"):
             name = f"{mnemonic} xmm,{source} {case}"
             start, end = rows[frame], rows[frame + 1]
             frame += 2
-            charged, native, calls, fallback = (b - a for a, b in zip(start, end))
+            charged, native, calls, fallback, helpers = (b - a for a, b in zip(start, end))
             if case in accepted:
-                if (charged, native, fallback) != (2, 1, 0) or calls < 2:
+                if (charged, native, fallback, helpers) != (2, 1, 0, 0) or calls < 2:
                     raise RuntimeError(f"{name} expected native arithmetic, got {start} -> {end}")
-            elif native or not fallback or (case != "page fault" and charged != 2):
-                raise RuntimeError(f"{name} expected precise fallback, got {start} -> {end}")
-            print(f"{name} {charged=} {native=} {calls=} {fallback=}")
+            else:
+                helper = int(helper_enabled and case in ("subnormal", "large finite"))
+                expected = (1 if case == "page fault" else 2, 0, 1 - helper, helper)
+                if (charged, native, fallback, helpers) != expected:
+                    raise RuntimeError(f"{name} expected {expected}, got {start} -> {end}")
+            print(f"{name} {charged=} {native=} {calls=} {fallback=} {helpers=}")
 if set(rows) != set(range(frame)):
     raise RuntimeError("unexpected packed arithmetic profile frames")
