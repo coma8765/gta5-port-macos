@@ -692,10 +692,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 ++progress.batches;
                 value = progress.batch_result = services::scoped_batch(engine, regs, map_direct);
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
-                if (nid == services::scoped_direct_nids[2] && direct.valid_span(regs.rdi, regs.rsi) &&
-                    mappings.overlaps_physical(regs.rdi, regs.rsi))
-                    value = 0x80020010u; // EBUSY, active mapping
-                else value = direct.dispatch(nid, engine.memory(), regs);
+                if (nid == services::scoped_direct_nids[2]) {
+                    value = mappings.release_direct(engine, direct, regs.rdi, regs.rsi);
+                    progress.mapped_bytes = mappings.mapped_bytes();
+                } else value = direct.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid)) {
                 value = posix.dispatch(nid, engine.memory(), regs, regs.fs);
                 if (!value && (nid == services::scoped_posix::cond_signal ||

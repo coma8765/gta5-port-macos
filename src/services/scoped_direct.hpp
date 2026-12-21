@@ -89,6 +89,26 @@ public:
     }
 
 private:
+    friend class ScopedMap;
+
+    // Only the virtual mapping owner may publish a release that intersects
+    // installed guest pages. Prepare the physical split before the engine's
+    // irreversible unmap. Independently pinned map() ranges remain busy.
+    template<class Unmap>
+    uint32_t release_mapped(uint64_t start, uint64_t length, Unmap&& unmap) {
+        if (installing || !contains(start, length)) return busy;
+        ScopedDirect next;
+        try {
+            next = *this;
+        } catch (const std::bad_alloc&) {
+            return no_memory;
+        }
+        if (const auto error = next.release(start, length)) return error;
+        unmap();
+        blocks.swap(next.blocks);
+        return 0;
+    }
+
     // libkernel/KernelErrors.hpp: EINVAL, EFAULT, EBUSY, EAGAIN, ENOMEM.
     static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e;
     static constexpr uint32_t busy = 0x80020010;
@@ -158,8 +178,7 @@ private:
     uint32_t release(uint64_t start, uint64_t length) {
         if (!valid_span(start, length)) return invalid;
         const auto end = start + length;
-        // Without engine unmap support, releasing a live mapping would let
-        // an unrelated allocation inherit an alias. Reject the entire request.
+        // Mappings installed by map() are pinned independently of ScopedMap.
         if (overlaps_mapping(start, end)) return busy;
         // The unchecked release API ignores free pages. Only a cut wholly
         // inside one block can grow the table, so stage that split first.

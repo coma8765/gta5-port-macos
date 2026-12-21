@@ -1554,6 +1554,34 @@ public:
         return started;
     }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
+
+protected:
+    void unmap_unicorn_data(uint64_t address, uint64_t size) {
+        finish_gpu_writes();
+        // Only ordinary data may be removed. GPU-visible fragments must
+        // remain aligned for protect_data during checkpoint restoration.
+        if (!size || (address | size) % 4096 || !checked.ordinary_data(address, size, false))
+            throw std::invalid_argument("invalid_data_unmap");
+        auto& layout = checked.mappings;
+        const auto region = layout.upper_bound(address);
+        const auto original = region->second;
+        if (original.gpu && (address | size) % (16 * 1024))
+            throw std::invalid_argument("invalid_data_unmap");
+
+        // Prepare both surviving records before changing the backend. The
+        // checkpoint visitor serializes this same exclusive-end map.
+        const auto end = address + size;
+        decltype(checked.mappings) fragments;
+        if (original.start < address) fragments.emplace(address, original);
+        if (end < region->first)
+            fragments.emplace(region->first, CheckedMemory::Mapping{end, original.flags, original.gpu});
+        check(uc_mem_unmap(engine.get(), address, size));
+        layout.erase(region);
+        layout.merge(fragments);
+        checked.invalidate_text();
+        check(uc_ctl_flush_tlb(engine.get()));
+        check(uc_ctl_flush_tb(engine.get()));
+    }
 };
 
 #include "unicorn_checkpoint.inc"
@@ -1561,6 +1589,9 @@ public:
 class Unicorn final : public CheckedEngine {
 public:
     using CheckedEngine::CheckedEngine;
+    void unmap_data(uint64_t address, uint64_t size) override {
+        unmap_unicorn_data(address, size);
+    }
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
         return run_quantum<false>(thread, budget, limit, stop);
     }

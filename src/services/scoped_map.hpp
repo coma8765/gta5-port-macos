@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/scoped_direct.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -11,7 +12,7 @@ namespace ps5::services {
 inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 
 // One paused engine per session. Callers retain ownership of reservations
-// and physical allocations and must reject release while either overlaps.
+// and physical allocations. Mapped releases must go through release_direct.
 // No aliases, backing replacement, or executable pages.
 class ScopedMap {
     static constexpr uint64_t page = 0x4000, limit = 1ull << 47;
@@ -53,6 +54,46 @@ public:
 
     bool overlaps_physical(uint64_t start, uint64_t size) const {
         return std::ranges::any_of(mappings, [&](auto m) { return overlaps(start, size, m.physical, m.size); });
+    }
+
+    // AnyPS5 7251c7a8 DirectMemory/Export.cpp:195,525 and
+    // DirectMemory.cpp:2390. Release all intersecting views before recycling
+    // physical pages. The engine can retire one mapping per transaction.
+    uint32_t release_direct(cpu::Engine& engine, ScopedDirect& direct, uint64_t start, uint64_t length) {
+        constexpr uint32_t busy = 0x80020010;
+        if (!ScopedDirect::valid_span(start, length)) return invalid;
+        if (!overlaps_physical(start, length)) return direct.release(start, length);
+        if (!direct.contains(start, length)) return busy;
+        const auto end = start + length;
+        uint64_t first = 0, removed = 0;
+        std::vector<Mapping> next;
+        try {
+            // A cut can split at most one disjoint physical mapping.
+            next.reserve(mappings.size() + 1);
+        } catch (const std::bad_alloc&) {
+            return exhausted;
+        }
+        for (const auto& m : mappings) {
+            const auto lo = std::max(start, m.physical);
+            const auto hi = std::min(end, m.physical + m.size);
+            if (lo >= hi) {
+                next.push_back(m);
+                continue;
+            }
+            if (removed || !direct.contains(m.physical, m.size)) return busy;
+            const auto left = lo - m.physical, right = hi - m.physical;
+            first = m.address + left;
+            removed = right - left;
+            if (left) next.push_back({m.address, m.physical, left, m.protection, m.flags});
+            if (right < m.size)
+                next.push_back({m.address + right, hi, m.size - right, m.protection, m.flags});
+        }
+        if (!removed || removed > used) return busy;
+        return direct.release_mapped(start, length, [&] {
+            engine.unmap_data(first, removed);
+            mappings.swap(next);
+            used -= removed;
+        });
     }
     // A submitted command extent must belong to one mapping. Engine
     // permissions are independent and must be checked at the time of use.
@@ -97,7 +138,8 @@ public:
         // The fixed result is the input pointer. Validate the complete output
         // with an identical write before map(), which has no rollback API.
         if (memory.write(slot, bytes) != cpu::CopyResult::ok) return fault;
-        if (mappings.empty()) mappings.reserve(budget / page);
+        // A split or checkpoint restore may have reduced spare capacity.
+        if (mappings.size() == mappings.capacity()) mappings.reserve(budget / page);
         // Propagate engine failures so the owner discards a failed session.
         engine.map(address, length, (prot & 2) ? 6 : 4);
         if (shared) engine.protect_data(address, length, 6);

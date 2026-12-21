@@ -178,6 +178,90 @@ int main() try {
         check(query(start, 0, out, 72) == fault);
     engine->read(slot + page - guard.size(), observed);
     check(guard == observed && !engine->began_execution());
+
+    // Release the middle page of one direct mapping. The reservation stays
+    // intact and both surviving fragments retain their original protections.
+    constexpr auto region = start + 4*page, middle = region + page, physical = 3*page;
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(region));
+    check(!vm.reserve(memory, slot, 3*page, 0x10, page));
+    auto allocate_at = [&](uint64_t offset, uint64_t length, uint32_t type) {
+        check(!direct.dispatch(services::scoped_direct_nids[1], memory,
+                               {.rdi=length, .rsi=page, .rdx=type, .rcx=slot}));
+        std::array<uint8_t, 8> value{};
+        engine->read(slot, value);
+        check(std::bit_cast<uint64_t>(value) == offset);
+    };
+    auto map_at = [&](uint64_t address, uint64_t offset, uint64_t length, uint32_t prot) {
+        engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(address));
+        check(!mapped.map(*engine, {.rdi=slot, .rsi=length, .rdx=prot, .rcx=0x10, .r8=offset},
+                          [&](auto a, auto n) { return vm.contains(a, n); },
+                          [&](auto a, auto n) { return direct.contains(a, n); }));
+    };
+    allocate_at(physical, 3*page, 10);
+    map_at(region, physical, 3*page, 0x32);
+    check(mapped.fill(memory, region, 0xbc, 3*page) == region);
+    check(mapped.mapped_bytes() == 5*page);
+    check(mapped.release_direct(*engine, direct, physical + 1, page) == invalid);
+    check(mapped.release_direct(*engine, direct, physical, page - 1) == invalid);
+    constexpr uint32_t busy = 0x80020010;
+    check(mapped.release_direct(*engine, direct, physical - page, 2*page) == busy);
+    // An engine with no such VA rejects unmap. Neither ownership table
+    // should publish the staged split when the backend refuses the request.
+    auto empty_engine = cpu::unicorn();
+    bool failed = false;
+    try { (void)mapped.release_direct(*empty_engine, direct, physical + page, page); }
+    catch (const std::invalid_argument& e) { failed = std::string_view(e.what()) == "invalid_data_unmap"; }
+    check(failed);
+    check(mapped.mapped_bytes() == 5*page && mapped.owns_virtual(region, 3*page) &&
+          direct.contains(physical, 3*page) && engine->gpu_writable(region, 3*page));
+    verify(start + 2*page, 0, backed);
+    check(memory.read(middle, byte) == cpu::CopyResult::ok && byte[0] == 0xbc);
+    check(!mapped.release_direct(*engine, direct, physical + page, page));
+    check(mapped.mapped_bytes() == 4*page && vm.contains(region, 3*page) &&
+          !mapped.overlaps_virtual(middle, page) && !mapped.overlaps_physical(physical + page, page) &&
+          !direct.contains(physical + page, page) && !engine->gpu_readable(middle, page) &&
+          !engine->gpu_writable(middle, page));
+    verify(middle, 0, {middle, middle + page});
+    for (auto at : {middle, middle + page - 1}) {
+        check(memory.read(at, byte) == cpu::CopyResult::unmapped);
+        check(memory.write(at, byte) == cpu::CopyResult::unmapped);
+    }
+    auto neighbors = [&] {
+        for (auto delta : {uint64_t{0}, 2*page}) {
+            const auto at = region + delta;
+            check(direct.contains(physical + delta, page) && mapped.owns_virtual(at, page) &&
+                  engine->gpu_readable(at, page) && engine->gpu_writable(at, page));
+            verify(at, 0, {at, at + page, physical + delta, (10ull << 32) | 0x33, 0x12});
+            check(memory.read(at, byte) == cpu::CopyResult::ok && byte[0] == 0xbc);
+            check(memory.read(at + page - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xbc);
+        }
+    };
+    neighbors();
+    allocate_at(physical + page, page, 3);
+    map_at(middle, physical + page, page, 1);
+    check(mapped.mapped_bytes() == 5*page && mapped.owns_virtual(middle, page) &&
+          !engine->gpu_readable(middle, page) && !engine->gpu_writable(middle, page));
+    check(memory.read(middle, byte) == cpu::CopyResult::ok && !byte[0]);
+    check(memory.write(middle, byte) == cpu::CopyResult::protected_access);
+    verify(middle, 0, {middle, middle + page, physical + page, (3ull << 32) | 1, 0x12});
+    neighbors();
+
+    // Adjacent virtual addresses installed separately remain distinct
+    // backend records, even when their physical offsets are contiguous.
+    constexpr auto pair = region + 3*page, offset = physical + 3*page;
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(pair));
+    check(!vm.reserve(memory, slot, 2*page, 0x10, page));
+    allocate_at(offset, 2*page, 10);
+    map_at(pair, offset, page, 0x32);
+    map_at(pair + page, offset + page, page, 0x32);
+    check(mapped.release_direct(*engine, direct, offset, 2*page) == busy);
+    check(mapped.mapped_bytes() == 7*page && direct.contains(offset, 2*page) &&
+          engine->gpu_readable(pair, 2*page));
+    check(!mapped.release_direct(*engine, direct, offset, page));
+    check(!engine->gpu_readable(pair, page) && engine->gpu_writable(pair + page, page));
+    check(!mapped.release_direct(*engine, direct, offset + page, page));
+    check(mapped.mapped_bytes() == 5*page && !mapped.overlaps_virtual(pair, 2*page));
+    check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

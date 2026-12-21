@@ -73,7 +73,6 @@ struct Engine {
         throw std::runtime_error("unsupported_service_ret");
     }
     virtual void set_rax(unsigned, uint64_t) { throw std::runtime_error("unsupported_rax"); }
-    virtual JumpState jump_state(unsigned) { throw std::runtime_error("unsupported_jump_state"); }
     virtual std::array<float, 2> scalar_args(unsigned) { throw std::runtime_error("unsupported_xmm"); }
     virtual void set_scalar_result(unsigned, float) { throw std::runtime_error("unsupported_xmm"); }
     virtual double double_arg(unsigned, unsigned = 0) { throw std::runtime_error("unsupported_xmm"); }
@@ -98,6 +97,11 @@ struct Engine {
     // Paused engine only. Load onto a freshly prepared guest and discard on error.
     virtual void checkpoint_state(ps5::checkpoint::Archive&) {
         throw std::runtime_error("unsupported_checkpoint_backend");
+    }
+    virtual JumpState jump_state(unsigned) { throw std::runtime_error("unsupported_jump_state"); }
+    // Paused owner only. Remove a page-aligned subrange of one data mapping.
+    virtual void unmap_data(uint64_t, uint64_t) {
+        throw std::runtime_error("unsupported_data_unmap");
     }
 };
 std::unique_ptr<Engine> unicorn();
