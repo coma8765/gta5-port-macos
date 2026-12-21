@@ -375,6 +375,74 @@ void vector_moves() {
     }
 }
 
+void extended_moves() {
+    constexpr uint64_t pc = 0x100000;
+    constexpr uint8_t ops[]{
+        0xc5,0xfc,0x10,0x47,1,           // vmovups ymm0,[rdi+1]
+        0xc4,0x61,0x7c,0x10,0x47,33,     // vmovups ymm8,[rdi+33]
+        0xc4,0x61,0x78,0x28,0xc0,        // vmovaps xmm8,xmm0
+        0xc5,0x7c,0x11,0x47,65,          // vmovups [rdi+65],ymm8
+        0xc5,0xfc,0x28,0xc8,             // vmovaps ymm1,ymm0
+        0xc5,0xf8,0x10,0x4f,33,          // vmovups xmm1,[rdi+33]
+        0xc5,0xf2,0x10,0xc8,             // vmovss xmm1,xmm1,xmm0
+        0xc5,0xfe,0x7f,0x4f,97,          // vmovdqu [rdi+97],ymm1
+        0xc5,0xf8,0x13,0x8f,129,0,0,0,   // vmovlps [rdi+129],xmm1
+        0xc4,0x61,0x79,0x13,0x87,137,0,0,0, // vmovlpd [rdi+137],xmm8
+        0xcc,
+    };
+    using Buffer = std::array<uint8_t,160>;
+    Buffer input{};
+    for (unsigned i = 0; i < input.size(); ++i) input[i] = uint8_t(i * 13 + 9);
+    Buffer expected = input;
+    for (unsigned i = 0; i < 32; ++i) {
+        // Legacy SSE delegation preserves YMMH on narrow moves.
+        expected[65+i] = input[(i < 16 ? 1 : 33) + i];
+        expected[97+i] = input[(i < 4 || i >= 16 ? 1 : 33) + i];
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        expected[129+i] = expected[97+i];
+        expected[137+i] = expected[65+i];
+    }
+    auto ref = unicorn(), trial = fexcore();
+    constexpr auto boundary = base + 4 * page;
+    for (auto* cpu : {ref.get(), trial.get()}) {
+        cpu->map(pc, page, 5);
+        cpu->map(base, 8 * page, 6);
+        cpu->write(pc, ops);
+        for (unsigned split = 0; split <= 10; ++split) {
+            cpu->write(base, input);
+            const auto id = cpu->create({.rip=pc, .rdi=base});
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            if (split) check(cpu->run(id, split, deadline).reason == Reason::budget, "extended move split");
+            const bool profile = cpu == trial.get() && !split;
+            if (profile) cpu->profile_frame(16);
+            const auto result = cpu->run(id, 128, deadline);
+            if (profile) cpu->profile_frame(17);
+            Buffer actual{};
+            cpu->read(base, actual);
+            check(result.reason == Reason::service && result.state.rip == pc + sizeof(ops) &&
+                  actual == expected, "unaligned vector moves or high lanes");
+        }
+        // Fill the writable page's tag first. A store crossing by one byte
+        // must delegate without modifying any part of either page.
+        constexpr uint8_t crossing[]{
+            0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
+            0xc5,0xfc,0x11,0x47,1,     // vmovups [rdi+1],ymm0
+            0xcc,
+        };
+        cpu->write(pc, crossing);
+        cpu->write(boundary - 32, input);
+        cpu->protect_data(boundary, 4 * page, 4);
+        const auto id = cpu->create({.rip=pc, .rdi=boundary - 32});
+        auto result = cpu->run(id, 128, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        Buffer actual{};
+        cpu->read(boundary - 32, actual);
+        check(result.reason == Reason::fault && result.state.rip == pc + 4 &&
+              result.detail == "write_protected" && result.fault_address == boundary - 31 &&
+              actual == input, "cross-page vector store bypassed protection");
+    }
+}
+
 void guest_store() {
     FexMemory m;
     auto cpu = shared_unicorn(m);
@@ -407,6 +475,7 @@ int main() try {
     dynamic_accesses();
     immediate_groups();
     vector_moves();
+    extended_moves();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     throw;
