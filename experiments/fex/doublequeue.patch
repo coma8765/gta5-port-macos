@@ -1,0 +1,72 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -615,5 +615,10 @@
+                         (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c || Opcode == 0x5e) &&
+                         (Memory || C4 || Opcode == 0x5c || (Opcode == 0x5e && FPIndex == Merge));
+-    const bool Legacy = LegacyScalar || PackedMath;
++    // The pinned SD arithmetic helpers read the old destination, ignore
++    // vvvv and write only the low double, even for two-byte VEX.
++    const bool LegacySD = Map == 1 && (Ctrl & 7) == 3 && !(C4 && (Ctrl & 128)) &&
++                          (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c || Opcode == 0x5e);
++    const bool Legacy = LegacyScalar || LegacySD || PackedMath;
++    const unsigned LegacyWidth = PackedMath ? 16 : LegacySD ? 8 : 4;
+     const bool MinMax = Map == 1 && !Wide && PP >= 2 && !(C4 && (Ctrl & 128)) &&
+                         (Opcode == 0x5d || Opcode == 0x5f);
+@@ -782,5 +787,6 @@
+       using namespace X86Tables::DecodeFlags;
+       if (MinMax && (!CTX->SyscallHandler->GetCheckedRun() || (!Memory && C4 && !(Bytes[1] & 64)))) return Stop();
+-      const unsigned FPWidth = PackedMath || Logic ? 16 : (MinMax && PP == 3 ? 8 : 4);
++      if (LegacySD && (!CTX->SyscallHandler->GetCheckedRun() || (!Memory && C4 && !(Bytes[1] & 64)))) return Stop();
++      const unsigned FPWidth = Legacy ? LegacyWidth : Logic ? 16 : (PP == 3 ? 8 : 4);
+       if (!(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
+           (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
+@@ -1170,6 +1176,6 @@
+     } else if (Memory && Legacy) {
+       CheckedSuffix = Suffix;
+-      const auto Size = PackedMath ? OpSize::i128Bit : OpSize::i32Bit;
+-      auto Host = CheckedRAM(Op, Op->Src[1], PackedMath ? 16 : 4, false, true);
++      const auto Size = IR::SizeToOpSize(LegacyWidth);
++      auto Host = CheckedRAM(Op, Op->Src[1], LegacyWidth, false, true);
+       // Read once using the ordered SIMD load. Keep the
+       // exact bits through the guard without a cross-block SSA dependency.
+@@ -1212,8 +1218,9 @@
+       // MUL: the minimum product is normal. At the upper end, squaring
+       // the largest significand below 1 still leaves it below that value.
+-      // DIV: a nonzero quotient lies strictly between 2^-126 and 2^126.
++      // DIV: exponent spans of 126 (SS) and 1022 (SD) keep nonzero
++      // quotients above the smallest normal and below overflow.
+       // FMA: product and addend share the 2^-126 (double 2^-904) grid,
+       // and their sum is below 2^127 (double 2^1001).
+-      const bool FP64 = Double || (PackedMath && PP);
++      const bool FP64 = Double || LegacySD || (PackedMath && PP);
+       const bool Division = Opcode == 0x5e;
+       struct Bounds { int Low, High; };
+@@ -1221,5 +1228,5 @@
+         if (Fused) return FP64 ? Bounds{-400, 500} : Bounds{-40, 63};
+         if (Opcode == 0x59) return FP64 ? Bounds{-511, 512} : Bounds{-63, 64};
+-        if (Division) return {-62, 64};
++        if (Division) return FP64 ? Bounds{-510, 512} : Bounds{-62, 64};
+         return FP64 ? Bounds{-970, 1023} : Bounds{-103, 127};
+       }();
+@@ -1231,11 +1238,11 @@
+       const auto Src = Op->Src[0].Data.GPR.GPR;
+       auto Right = [&]() -> Ref {
+-        if (Memory) return _LoadMemFPR(PackedMath ? OpSize::i128Bit : OpSize::i32Bit, Address(&Run->LegacyFPSource));
++        if (Memory) return _LoadMemFPR(IR::SizeToOpSize(LegacyWidth), Address(&Run->LegacyFPSource));
+         return LoadXMMRegister(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0);
+       };
+       auto Unsafe = [&](Ref Value, bool Denominator = false) -> Ref {
+-        auto Size = Double ? OpSize::i64Bit : OpSize::i32Bit;
++        auto Size = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+         auto Lane = _VExtractToGPR(OpSize::i128Bit, Size, Value, 0);
+-        auto Mag = _Bfe(Word, Double ? 63 : 31, 0, Lane);
++        auto Mag = _Bfe(Word, FP64 ? 63 : 31, 0, Lane);
+         auto Exponent = _Lshr(Word, Mag, Constant(Fraction));
+         auto ExponentOffset = Sub(Word, Exponent, Constant(First));
+@@ -1281,5 +1288,5 @@
+         AVX128_StoreXMMRegister(FPIndex, Result, false);
+       } else if (Legacy) {
+-        constexpr auto S = OpSize::i32Bit;
++        const auto S = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+         Ref A = LoadXMMRegister(FPIndex), B = Right(), Result {};
+         switch (Opcode) {
