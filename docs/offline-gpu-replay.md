@@ -317,3 +317,5 @@ addresses. These checks establish replay equivalence for each recording,
 without establishing identical live scheduling across checkpoint restores.
 
 See the [shader matrix and Metal integration contract](shader-matrix.md) for checkpoint comparisons.
+
+See [Metal graphics diagnostics](graphics-archive.md#metal-replay-diagnostic) for the optional generated PS5S draw path.
