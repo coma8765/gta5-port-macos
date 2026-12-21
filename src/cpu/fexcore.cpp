@@ -1510,6 +1510,14 @@ struct FexExecutor::Impl {
             if (dirty_gprs || vector_hints)
                 std::fprintf(stderr, "FEX_BANK_REUSE vector_hints=%d dirty_gprs=%d\n", !!vector_hints, dirty_gprs);
             if (primary_execution) {
+#if !defined(FEXCORE_CHECKED_RAM_LIVE_V1) || !defined(FEXCORE_CHECKED_RAM_INLINE_V1) || \
+    !defined(FEXCORE_CHECKED_VECTOR_PROOFS_V1) || !defined(FEXCORE_CHECKED_DIVSS_V1)
+                const auto* preset = std::getenv("PS5_FEX_GOAL30");
+                const auto* defaults = std::getenv("PS5_FEX_PRIMARY_DEFAULTS");
+                if (preset && std::string_view(preset) == "1" &&
+                    (!defaults || std::string_view(defaults) != "0"))
+                    throw std::invalid_argument("fex_goal30_requires_integrated_prefix");
+#endif
                 profit = false;
                 // Deadline polls and the outer engine timer are independent.
                 // Never disable clocks used to train the retention policy.
@@ -1530,7 +1538,14 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_ADMISSION_V1
                     const auto* admit = std::getenv("PS5_FEX_ADMIT");
                     hooks.run.Admit = admit && std::string_view(admit) == "1";
-                    if (hooks.run.Admit) std::fprintf(stderr, "FEX_ADMIT 1\n");
+                    if (hooks.run.Admit) {
+                        for (const char* name : {"PS5_FEX_ENTRY_FAST", "PS5_FEX_FASTCUT"}) {
+                            const auto* value = std::getenv(name);
+                            if (value && std::string_view(value) == "1")
+                                throw std::invalid_argument("conflicting_fex_admission");
+                        }
+                        std::fprintf(stderr, "FEX_ADMIT 1\n");
+                    }
 #endif
 #ifdef FEXCORE_CHECKED_FAST_GUARDS_V1
                     const auto* guards = std::getenv("PS5_FEX_FAST_GUARDS");
