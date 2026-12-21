@@ -65,8 +65,8 @@
 +        Inputs = VectorBit(From) | (KeepHigh ? VectorBit(Dst) : 0);
 +        Outputs = VectorBit(Dst);
 +      } else if (Arithmetic) {
-         if (!Op->Src[1].IsGPR()) return Stop();
-         const auto Rhs = Op->Src[1].Data.GPR.GPR;
+         using namespace X86Tables::DecodeFlags;
+         if (!Op->Src[1].IsGPR() || !Op->Src[2].IsNone() || !(Op->Flags & FLAG_DECODED_MODRM) ||
 @@ -315,14 +331,16 @@
      if (Memory) {
        CheckedSuffix = Suffix;
