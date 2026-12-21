@@ -711,3 +711,21 @@ instruction keeps its cancellation read. On cancellation the helper commits
 only the completed prefix, including a partially executed iteration's
 registers, flags, byte store, index and next instruction. The raw Unicorn
 test compares all 305 boundaries for three different initial states.
+
+### Per-frame gameplay export
+
+After scoring and reference comparisons, `tools/fex_bench.py` writes
+`frames.csv` in the private run directory. Use it alongside the successful
+`gameplay.json` and the matching inputs and context. The first measured row
+uses the final warmup frame as its predecessor. `frame_ns` is the change in
+the later of GPU retirement and guest return, matching the FPS window.
+The `*_us` columns retain the live phase units. A blank optional phase was
+unavailable. `unicorn_us` is the CPU interval for either backend.
+
+FEX rows also contain successive differences of cumulative frame counters,
+including compilation and lookup metrics where available. `primary_dispatch_ns`
+includes adapter and helper work around `fex_ns`. Their difference is not a
+standalone helper timer. `compile_ns` is nested in FEX calls and
+`first_use_ns` includes execution of calls that compiled code. Do not sum
+overlapping columns. Unicorn rows omit the FEX columns. Coverage-only runs
+skip this export. Exclude instrumented diagnostics from timing comparisons.
