@@ -15,7 +15,7 @@ OPTIONS = ("GUARDLIT", "ENTRY_FAST", "FASTCUT", "CHECKPAGE", "SINGLE_ENTRY",
            "BYTE_ADD", "VECTOR_BOUNDS")
 
 
-def run(path, mode="", *, warm=False, multi="1", option=None, tlb="0"):
+def run(path, mode="", *, warm=False, multi="1", option=None, tlb="0", share=None):
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1",
                PS5_FEX_COVERAGE="0", PS5_FEX_PREFIX_POLLS="0", PS5_FEX_BANKS="1",
                PS5_FEX_MULTIBLOCK=multi, PS5_FEX_CHECKED_PLAN=str(path))
@@ -23,6 +23,9 @@ def run(path, mode="", *, warm=False, multi="1", option=None, tlb="0"):
     env["PS5_FEX_TRAIN_EDGES"] = "0"
     for name in OPTIONS:
         env["PS5_FEX_" + name] = "1" if name == option else "0"
+    if share is not None:
+        env.update(PS5_FEX_PREFIX_POLLS="1", PS5_FEX_FAST_GUARDS="1", PS5_FEX_GUARDLIT="1",
+                   PS5_FEX_FASTCUT="1", PS5_FEX_ADMIT="0", PS5_FEX_POLL_SHARE=share)
     result = subprocess.run([sys.argv[1], mode], env=env, capture_output=True, text=True)
     if result.returncode == 77:
         sys.exit(77)
@@ -95,3 +98,11 @@ with tempfile.TemporaryDirectory() as folder:
         run(fast, option="RAM_INLINE")
         run(plain, warm=True, option="RAM_INLINE")
         run(fast, warm=True, option="RAM_INLINE", tlb="1")
+
+    if "--poll-share" in sys.argv[2:]:
+        plain, shared = Path(folder) / "plain", Path(folder) / "shared"
+        for path, own, other in ((plain, "0", "1"), (shared, "1", "0")):
+            run(path, "train", share=own)
+            run(path, warm=True, share=own)
+            run(path, share=other)
+            run(path, warm=True, share=own)

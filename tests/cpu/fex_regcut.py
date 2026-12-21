@@ -11,12 +11,21 @@ def run(enabled, literal, entry, budget="1", fast="1", prefix="1", guards="1"):
                PS5_FEX_PREFIX_POLLS=prefix, PS5_FEX_AOT_CACHE="", PS5_FEX_CHECKED_PLAN="",
                PS5_FEX_BUDGETREG=budget, PS5_FEX_FAST_GUARDS=guards, PS5_FEX_ENTRY_FAST=entry,
                PS5_FEX_GUARDLIT=literal, PS5_FEX_FASTCUT=fast, PS5_FEX_REGCUT=enabled)
+    if "--poll-share" in sys.argv[2:]:
+        env.update(PS5_FEX_POLL_SHARE="1", PS5_FEX_CUTMASK="1")
     result = subprocess.run([sys.argv[1]], env=env, stderr=subprocess.PIPE, text=True, timeout=60)
     sys.stderr.write(result.stderr)
     if result.returncode == 77:
         sys.exit(77)
     result.check_returncode()
     lines = result.stderr.splitlines()
+    if "--poll-share" in sys.argv[2:]:
+        sites = [int(line.split()[1]) for line in lines if line.startswith("FEX_POLL_SHARE ")]
+        if literal == fast == prefix == guards == "1":
+            if len(sites) != 1 or sites[0] <= 0:
+                raise RuntimeError(f"no cancellation address reuse {sites=}")
+        elif sites:
+            raise RuntimeError(f"unexpected cancellation sharing {sites=}")
     active = all(flag == "1" for flag in (enabled, budget, fast, prefix, guards))
     if lines.count("FEX_REGCUT 1") != int(active):
         raise RuntimeError(f"wrong register cut mode {enabled=} {budget=} {fast=} {prefix=} {guards=}")

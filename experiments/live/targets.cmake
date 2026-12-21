@@ -182,6 +182,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     ps5_sign_cpu(ps5_live)
     add_test(NAME runtime.live_gate COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/live.py" "$<TARGET_FILE:ps5_live>")
+    add_test(NAME integration.fex_window COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/integration/test_fex_window.py")
     add_test(NAME integration.animal_well.runner COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/integration/animal_well/test_runner.py")
     if(PS5_PRIVATE_IMAGE)

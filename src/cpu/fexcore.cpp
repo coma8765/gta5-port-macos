@@ -1540,6 +1540,10 @@ struct FexExecutor::Impl {
                 if (prefix && std::string_view(prefix) == "1") {
                     hooks.run.PrecisePolls = false;
                     hooks.run.PrefixPolls = true;
+#ifdef FEXCORE_CHECKED_POLL_SHARE_V1
+                    const auto* share = std::getenv("PS5_FEX_POLL_SHARE");
+                    hooks.run.PollShare = share && std::string_view(share) == "1";
+#endif
 #ifdef FEXCORE_CHECKED_VECTOR_PROOFS_V1
                     const auto* proofs = std::getenv("PS5_FEX_VECTOR_PROOFS");
                     hooks.run.VectorProofs = proofs && std::string_view(proofs) == "1";
@@ -1614,6 +1618,10 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
         if (hooks.guest && hooks.run.RangeReuse)
             std::fprintf(stderr, "FEX_RANGE_REUSE %llu\n", hooks.run.RangeElisions);
+#endif
+#ifdef FEXCORE_CHECKED_POLL_SHARE_V1
+        if (hooks.guest && hooks.run.SharePollAddress())
+            std::fprintf(stderr, "FEX_POLL_SHARE %llu\n", hooks.run.SharedPollSites);
 #endif
 #ifdef FEXCORE_CHECKED_VECTOR_PROOFS_V1
         if (hooks.guest && hooks.run.VectorProofs)
@@ -1815,6 +1823,9 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
             bounds && std::string_view(bounds) == "1") settings |= uint64_t{1} << 36;
 #ifdef FEXCORE_CHECKED_FAST_TLB_V2
         if (x.hooks.run.RAMInline && FEXCore::HLE::FastTLBEnabled()) settings |= uint64_t{1} << 39;
+#endif
+#ifdef FEXCORE_CHECKED_POLL_SHARE_V1
+        if (x.hooks.run.SharePollAddress()) settings |= uint64_t{1} << 40;
 #endif
         if (x.byte_sums) settings |= uint64_t{1} << 35;
 #ifdef FEXCORE_CHECKED_ENTRYPAIR30_V1

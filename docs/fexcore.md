@@ -840,3 +840,18 @@ independently of the paired load. For naturally aligned accesses without
 a page mirror, low address bits join the mismatch before the miss branch.
 Mirrors retain the early alignment exit and compute the offset after
 refill. Unaligned accesses retain the original page-crossing test.
+
+### Sharing the cancellation address
+
+Build a fresh FEX prefix with `PS5_FEX_BUILD_POLL_SHARE=1`. Run the primary
+continuous JIT with `PS5_FEX_GOAL30=1` and explicitly set
+`PS5_FEX_POLL_SHARE=1`. Use `0` for the control. The preset alone leaves
+sharing disabled. The option requires prefix polls, fast guards, literal
+guards and FastCut. Active sharing uses checked-plan bit 40.
+
+Eligible guards in one straight-line IR block share an SSA value for the
+address of the cancellation byte. Each guard still reads the byte with
+LDARB. Branches, block entries and high register pressure end reuse.
+No host register is reserved. At teardown, `FEX_POLL_SHARE N` counts
+translated guards that reused an address, excluding each initial load.
+The count does not measure dynamic executions or allocator spills.

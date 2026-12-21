@@ -25,7 +25,8 @@ def build(directory, unicorn, profile, mode):
              "use": f"-fprofile-instr-use={profile}"}
     run("cmake", "-S", ROOT, "-B", directory, "-G", "Unix Makefiles",
         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_OSX_ARCHITECTURES=arm64",
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DBUILD_TESTING=ON", "-DPS5_CPU_AUTO_PGO=OFF", "-DPS5_OPTIMIZED_UNICORN=OFF", "-DPS5_CPU=ON",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DBUILD_TESTING=ON", "-DPS5_CPU_AUTO_PGO=OFF", "-DPS5_OPTIMIZED_UNICORN=OFF",
+        "-DPS5_CPU=ON", "-DPS5_FEXCORE=OFF",
         f"-DUNICORN_ROOT={unicorn}", f"-DPS5_CPU_PROFILE_GENERATE={int(mode == 'generate')}",
         f"-DPS5_CPU_PROFILE_USE={profile if mode == 'use' else ''}")
     commands = json.loads((directory / "compile_commands.json").read_text())

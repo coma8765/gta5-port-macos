@@ -136,17 +136,9 @@ if(BUILD_TESTING)
         PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
 endif()
 
-option(PS5_FEXCORE "Build the experimental Apple Silicon FEXCore adapter" OFF)
-option(PS5_FEX_CHECKED_IR "Lower dependent MOVs inline via the patched FEX TLB" OFF)
-if(PS5_FEX_CHECKED_IR AND NOT PS5_FEXCORE)
-    message(FATAL_ERROR "PS5_FEX_CHECKED_IR requires PS5_FEXCORE")
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/fex_build.cmake")
 if(PS5_FEXCORE)
     option(PS5_FEX_REPLAY "Enable diagnostic in-memory replay of a sampled guest quantum" OFF)
-    set(FEX_ROOT "" CACHE PATH "Prefix from experiments/fex/build.sh")
-    if(NOT APPLE OR NOT EXISTS "${FEX_ROOT}/lib/libFEXCore.a")
-        message(FATAL_ERROR "Build experiments/fex/build.sh on Apple Silicon and set FEX_ROOT")
-    endif()
     foreach(adapter IN ITEMS ps5_cpu cpu_training_adapter)
         if(TARGET ${adapter})
             target_sources(${adapter} PRIVATE src/cpu/fexcore.cpp src/cpu/fex_memory.cpp src/cpu/fex_state.cpp)
@@ -172,6 +164,8 @@ if(PS5_FEXCORE)
             set_tests_properties(cpu.fex_replay PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
                 ENVIRONMENT "PS5_FEX_AOT_CACHE=" PASS_REGULAR_EXPRESSION "FEX_REPLAY status=matched")
         endif()
+        add_test(NAME cpu.fex_build COMMAND "${CMAKE_COMMAND}" "-DFEX_ROOT=${FEX_ROOT}"
+            -P "${PROJECT_SOURCE_DIR}/tests/cpu/fex_build.cmake")
         add_test(NAME cpu.fex_goal30 COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_fex_goal30.py")
         add_test(NAME cpu.fex_attribution COMMAND "${Python3_EXECUTABLE}" -B
@@ -316,6 +310,16 @@ if(PS5_FEXCORE)
                     ps5_continuous_case(fex_${case})
                     set_property(TEST cpu.continuous_fex_${case} APPEND PROPERTY ENVIRONMENT PS5_FEX_ADMIT=0)
                 endforeach()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
+                    REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
+                if(poll_share)
+                    foreach(case IN ITEMS cutmask checked_plan regcut)
+                        add_test(NAME cpu.poll_share_${case} COMMAND "${Python3_EXECUTABLE}" -B
+                            "${PROJECT_SOURCE_DIR}/tests/cpu/fex_${case}.py" "$<TARGET_FILE:fex_${case}_test>" --poll-share)
+                        set_tests_properties(cpu.poll_share_${case} PROPERTIES TIMEOUT 60
+                            ENVIRONMENT "PS5_FEX_ADMIT=0;PS5_FEX_RETAIN_FLAGS=1;PS5_FEX_AOT_CACHE=")
+                    endforeach()
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fast_tlb
                     REGEX "^#define FEXCORE_CHECKED_FAST_TLB_V2 ")
                 if(fast_tlb)
