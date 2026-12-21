@@ -19,7 +19,7 @@ struct Budget {
 };
 constexpr std::size_t max_words = 65536;
 constexpr std::size_t max_reads = 4096;
-constexpr Address pending = Address{1} << 63;
+constexpr Address pending_bit = Address{1} << 63;
 
 struct Provenance {
     Word users = UINT32_MAX;
@@ -64,7 +64,7 @@ struct Planner {
             throw Error{"invalid_buffer_descriptor", pc};
         const auto address = live.descriptors[base/4];
         if (!address) return {user(base), user(base+1), user(base+2), user(base+3)};
-        if (address & pending) throw Error{"smem_missing_wait", pc};
+        if (address & pending_bit) throw Error{"smem_missing_wait", pc};
         const auto bytes = gpu::resource_range(address, 16, snapshots);
         std::array<Word,4> result{};
         for (unsigned i = 0; i < bytes.size(); ++i)
@@ -112,7 +112,7 @@ struct Planner {
         kill(dst, width);
         if (op < 8 && !direct_only && width >= 4)
             for (Word i = 0; i < width; i += 4)
-                live.descriptors[(dst+i)/4] = pending | (result.address + 4*i);
+                live.descriptors[(dst+i)/4] = pending_bit | (result.address + 4*i);
         return result;
     }
 
@@ -212,7 +212,7 @@ struct Planner {
             } else if ((w & 0xff800000) == 0xbf800000) { // SOPP
                 const Word op = (w >> 16) & 127;
                 if (op == 12 && (w & 0x3f00) == 0) // S_WAITCNT lgkmcnt(0)
-                    for (auto& address : live.descriptors) address &= ~pending;
+                    for (auto& address : live.descriptors) address &= ~pending_bit;
                 if (op == 1) {
                     ended = true;
                     continue;
