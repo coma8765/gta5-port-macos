@@ -30,7 +30,7 @@ for line in run.stderr.splitlines():
 if set(cases) != set(range(0, 416, 2)):
     raise RuntimeError("missing double cases")
 for form in range(16):
-    expected = Counter(native=5, mode=1, unsafe=7 if form >= 12 else 5)
+    expected = Counter(native=5, mode=1, finite=3, unsafe=4 if form >= 12 else 2)
     if form & 1:
         expected["native"] += 1
         expected["fault"] = 2
@@ -39,6 +39,9 @@ for form in range(16):
 helper_enabled = env.get("PS5_FEX_FP_HELPER") == "1"
 helper_count = 0
 for seq, (form, kind) in cases.items():
+    if kind == "finite":
+        direct = form < 12 and helper_enabled and env.get("PS5_FEX_FINITE_LEGACY") == "1"
+        kind = "native" if direct else "unsafe"
     charged, native, calls, fallback, helpers = (b-a for a, b in zip(frames[seq], frames[seq+1]))
     if (native != 1 + (kind == "native") or calls < 1 or
             helpers not in (0, 1) or (helpers and (not helper_enabled or kind != "unsafe")) or

@@ -1376,6 +1376,11 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+#ifdef FEXCORE_CHECKED_FINITE_LEGACY_V1
+            const auto* finite = std::getenv("PS5_FEX_FINITE_LEGACY");
+            hooks.run.FiniteLegacy = fp_helper && finite && std::string_view(finite) == "1";
+            if (hooks.run.FiniteLegacy) std::fprintf(stderr, "FEX_FINITE_LEGACY 1\n");
+#endif
 #ifdef FEXCORE_CHECKED_DIVSS_V1
             const auto* divss = std::getenv("PS5_FEX_INLINE_DIVSS");
             hooks.run.InlineDivSS = fp_helper && divss && std::string_view(divss) == "1";
@@ -1618,16 +1623,21 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
         settings |= x.hooks.run.PrefixPolls << 5;
 #endif
-        unsigned bit = 6;
-        for (const char* name : {"PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
-                                 "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
-                                 "PS5_FEX_LINK_REGIONS", "PS5_FEX_JUMPMEM", "PS5_FEX_FP_HELPER",
-                                 "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS", "PS5_FEX_GUARDLIT",
-                                 "PS5_FEX_RAM_INLINE", "PS5_FEX_ENTRY_FAST", "PS5_FEX_RAM_LIVE",
-                                 "PS5_FEX_FASTCUT", "PS5_FEX_CHECKPAGE", "PS5_FEX_SINGLE_ENTRY",
-                                 "PS5_FEX_ENTRY_LOCAL", "PS5_FEX_ADJACENT", "PS5_FEX_REGCUT",
-                                 "PS5_FEX_CUTMASK", "PS5_FEX_VECTOR_PROOFS", "PS5_FEX_COLD_UNALIGNED",
-                                 "PS5_FEX_INLINE_DIVSS"}) {
+        constexpr unsigned first_option = 6;
+        constexpr const char* options[]{
+            "PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
+            "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
+            "PS5_FEX_LINK_REGIONS", "PS5_FEX_JUMPMEM", "PS5_FEX_FP_HELPER",
+            "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS", "PS5_FEX_GUARDLIT",
+            "PS5_FEX_RAM_INLINE", "PS5_FEX_ENTRY_FAST", "PS5_FEX_RAM_LIVE",
+            "PS5_FEX_FASTCUT", "PS5_FEX_CHECKPAGE", "PS5_FEX_SINGLE_ENTRY",
+            "PS5_FEX_ENTRY_LOCAL", "PS5_FEX_ADJACENT", "PS5_FEX_REGCUT",
+            "PS5_FEX_CUTMASK", "PS5_FEX_VECTOR_PROOFS", "PS5_FEX_COLD_UNALIGNED",
+            "PS5_FEX_INLINE_DIVSS", "PS5_FEX_FINITE_LEGACY"
+        };
+        static_assert(first_option + std::size(options) <= 32, "widen the checked plan settings first");
+        unsigned bit = first_option;
+        for (const char* name : options) {
             const auto* option = std::getenv(name);
             if (option && std::string_view(option) == "1") settings |= 1u << bit;
             ++bit;

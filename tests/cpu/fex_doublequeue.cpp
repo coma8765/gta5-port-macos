@@ -117,9 +117,9 @@ int main() try {
         probe("native", hi - 1, div ? lo : (hi - 1) | (opcode == 0x5c ? sign : 0));
         probe("native", one + 1, sign | (one + 1));
         probe("mode", one, three);
-        probe("unsafe", lo - 1, one);
-        probe("unsafe", one, hi);
-        probe("unsafe", 1, one);
+        probe("finite", lo - 1, one);
+        probe("finite", one, hi);
+        probe("finite", 1, one);
         probe("unsafe", one, 0x7ff0000000000001);
         probe("unsafe", 0xfff0000000000000, one);
         if (div) {
