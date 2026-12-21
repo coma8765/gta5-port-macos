@@ -9,11 +9,11 @@ import signal
 import subprocess
 import time
 
-from audit import audit, require
+from audit import audit, require, wire_action
 from shaders import start
 
 # Requests are made on the next changed nonblack frame. A hold lasts 24 frames.
-DEFAULT = {1900: "cross", 1910: "cross", 1920: "cross", 1930: "jump-right",
+DEFAULT = {1900: "circle", 1910: "cross", 1920: "cross", 1930: "jump-right",
            1960: "jump-right", 1990: "jump-right", 2050: "right", 2270: "right"}
 
 
@@ -24,9 +24,9 @@ def schedule(values, frames):
     for value in values:
         n, _, action = value.partition(":")
         n = int(n)
-        require(action in ("right", "jump-right", "left", "cross", "hold-cross", "wiggle"),
-                "expected right, jump-right, left, cross, hold-cross or wiggle")
-        require(n > 963 and n + (2 if action == "cross" else 24) <= frames and n not in actions,
+        require(action in ("right", "jump-right", "left", "cross", "circle", "hold-cross", "wiggle"),
+                "expected right, jump-right, left, cross, circle, hold-cross or wiggle")
+        require(n > 963 and n + (2 if action in ("cross", "circle") else 24) <= frames and n not in actions,
                 f"invalid action at {n}")
         actions[n] = action
     return dict(sorted(actions.items()))
@@ -42,7 +42,7 @@ def decide(root, n, action):
     require(not control.exists(), f"duplicate decision at {n}")
     temp = frame / "pending-control"
     with temp.open("xb") as stream:
-        stream.write(f"{action}\n{hashlib.sha256(data).hexdigest()}\n".encode())
+        stream.write(f"{wire_action(action)}\n{hashlib.sha256(data).hexdigest()}\n".encode())
     temp.rename(control)
 
 

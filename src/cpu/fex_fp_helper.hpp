@@ -26,11 +26,22 @@ struct FexFPHelper {
         auto xmm = cpu.xmm.sse.data;
         // FEX checks bit 16 before the corrected register arithmetic guard.
         // FexFloat stages the result and flags until every input qualifies.
-        if (const auto op = memory ? FexFloat{} : decode_float(bytes); op.length) {
+        FexOperand address{};
+        const auto op = memory ? decode_legacy_float(bytes, address) : decode_float(bytes);
+        if (op.length && (!memory || op.memory_add)) {
             if (!(run.VectorLive & (1ULL << 16)) || (live & op.inputs) != op.inputs ||
                 (mxcsr & ~31u) != 0x1fa0) return 0;
             const auto before = mxcsr;
-            if (!op.execute(xmm, mxcsr)) return 0;
+            uint64_t loaded{};
+            if (memory) {
+                // Reuse the checked m32 captured before the native range guard.
+                if constexpr (requires { run.LegacyFPSource; }) {
+                    uint32_t word;
+                    std::memcpy(&word, &run.LegacyFPSource, sizeof(word));
+                    loaded = word;
+                } else return 0;
+            }
+            if (!op.execute(xmm, mxcsr, memory ? &loaded : nullptr)) return 0;
             changed |= before != mxcsr;
             std::memset(cpu.avx_high[op.dest], 0, 16);
             run.VectorDirty |= 1ULL << op.dest;

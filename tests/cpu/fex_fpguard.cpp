@@ -50,7 +50,7 @@ int main() try {
         const bool fused = form.opcode == 0xa9;
         const bool packed = !fused && form.pp != 2;
         const bool pd = packed && form.pp;
-        const bool corrected = !memory && !packed && form.opcode != 0x5c;
+        const bool corrected = !packed && (form.opcode == 0x58 || (!memory && form.opcode != 0x5c));
         const unsigned width = packed ? 16 : 4;
         const bool fault = std::string_view(kind) == "fault";
         const auto address = fault ? end - width + 1 : data + 257;
@@ -118,8 +118,11 @@ int main() try {
                 result.state.rip != operation || result.state.rax)
                 throw std::runtime_error("corrected divide fault");
         } else if (fault) {
+            // The checked vector reader reports the failed operand's base.
+            // Unicorn's delegated SSE reads report the first unmapped byte.
+            const auto failed_address = corrected ? address : end;
             if (result.reason != Reason::fault || result.state.rip != operation ||
-                result.state.rax || result.state.rcx != regs.rcx || result.fault_address != end)
+                result.state.rax || result.state.rcx != regs.rcx || result.fault_address != failed_address)
                 throw std::runtime_error("operation refund");
         } else {
             if (result.reason != Reason::service || result.state.rip != trap + 1 ||

@@ -29,11 +29,12 @@ paths to the cache tools and seed cache on the first two lines.
 * The default run retires 3,020 live submissions. Use `--frames 965` for a
   menu smoke test. Qualification runs first. New Game is selected only at
   the checked menu in submission 963, even with a visible intro.
-* The full run taps Cross at 1900, 1910 and 1920. It tries jump-right at
+* The full run interacts with Circle at 1900 and taps Cross at 1910 and 1920. It tries jump-right at
   1930, 1960 and 1990, then Right at 2050 and 2270. Requests use the first
   changed nonblack frame at or after each target. Each directional hold lasts
   24 retired submissions. A shorter frame limit omits late actions.
-* Repeat `--action FRAME:ACTION` to replace the default plan. Use `cross`
+* Repeat `--action FRAME:ACTION` to replace the default plan. Use `circle`
+  for interaction (held until the next decision), `cross`
   for a tap, `hold-cross`, `left` or `right` for a 24-frame hold, and
   `jump-right` for a Cross tap combined with a Right hold. Use `wiggle` to
   alternate Left and Right every four frames for 24 frames, starting left. Use

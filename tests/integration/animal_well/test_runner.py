@@ -44,6 +44,17 @@ class RunnerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             decide(self.run_dir, 964, "advance")
 
+    def test_flower_interaction(self):
+        self.assertEqual(schedule(None, 2100)[1900], "circle")
+        self.assertEqual(schedule(["1900:circle"], 1902), {1900: "circle"})
+        frame = self.run_dir / "1900"
+        frame.mkdir()
+        data = b'{"status":"matched","queue":1,"sequence":1900}'
+        (frame / "registration.json").write_bytes(data)
+        decide(self.run_dir, 1900, "circle")
+        self.assertEqual((frame / "step-control").read_bytes(),
+                         b"pad-2000\n" + hashlib.sha256(data).hexdigest().encode() + b"\n")
+
     def test_light(self):
         pixels = bytearray(b"\x00\x00\x00\xff" * (RAW_BYTES // 4))
         with self.assertRaisesRegex(ValueError, "flower"):

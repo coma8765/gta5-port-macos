@@ -29,9 +29,12 @@ WINDOW first_presented line in stderr confirms a displayed drawable. For a
 bounded measurement append `--realtime-frames 1050`. The interactive default
 limit is 1,000,000 frames. Close the window to stop.
 
-Use arrows or WASD to move. Space, Return and Z confirm or jump. X backs out,
+Use arrows or WASD to move. Space, Return and Z confirm or jump. X sends Circle (back or interact),
 C and V trigger actions, and Escape opens options. Losing focus clears keys.
 Input events go directly to the pad channel.
+
+At the starting flower, press X to open the bulb. Once the jump prompt appears,
+release X and hold Right or D while pressing Space or Z to jump out.
 
 The display borrows the packed guest writeback buffer until Metal completes.
 Its preview is capped at 960 × 540 and scaled to the window. A full display
@@ -163,12 +166,17 @@ Exit 1 means the mean missed that budget. Exit 2 indicates an incomplete
 measurement or skipped/failed encoding. Check the shown count separately
 since a committed drawable may never reach the display.
 
-## Menu motion diagnostics
+## CPU requirements for movement
 
-Two-byte VEX register VMULSD uses the encoded first source by default in FEX
-and Unicorn. Rebuild older checked FEX dependencies with
+FEX and Unicorn use the encoded first source for two-byte VEX register
+VMULSD and for VADDSS with a memory operand. The latter affects contact
+checks in gameplay. For example, a floor starting at 152 with width 16
+must end at 168 regardless of the previous destination register value.
+Rebuild older checked FEX dependencies with
 `bash experiments/fex/build.sh /path/to/new-prefix` and configure CMake
 with `-DFEX_ROOT=/path/to/new-prefix`. No trace option is needed for the fix.
+
+## Menu motion diagnostics
 
 Add `--trace-menu NEW_DIR` to a realtime launch to save private diagnostic
 data. The directory must not exist. In the window this preserves controller

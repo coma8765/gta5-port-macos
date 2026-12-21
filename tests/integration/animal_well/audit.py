@@ -42,6 +42,11 @@ HOLDS = {"right": "PAD_RIGHT", "jump-right": "PAD_RIGHT", "left": "PAD_LEFT",
          "hold-cross": "PAD_CROSS", "wiggle": "PAD_WIGGLE"}
 
 
+def wire_action(action):
+    # Circle uses the existing manual pad protocol until the next decision.
+    return "pad-2000" if action == "circle" else action
+
+
 def telemetry(run, actions):
     rows, decisions, holds = [], set(), []
     previous = 0
@@ -118,9 +123,9 @@ def audit(run: Path, frames: int, actions: dict[int, str]) -> dict:
             control = (path / "step-control").read_bytes()
             if seq == frames and seq not in actions and control.startswith(b"stop\n"):
                 action = "stop"
-            require(action in HOLDS or action in ("advance", "cross") or
+            require(action in HOLDS or action in ("advance", "cross", "circle") or
                     (action == "stop" and seq == frames), f"invalid action at {seq}")
-            require(control == f"{action}\n{sha256(receipt).hexdigest()}\n".encode(),
+            require(control == f"{wire_action(action)}\n{sha256(receipt).hexdigest()}\n".encode(),
                     f"control mismatch at {seq}")
             if action in ("cross", "jump-right"):
                 for marker in ("cross-pressed", "cross-released"):
