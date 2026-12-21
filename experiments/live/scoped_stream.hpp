@@ -11,7 +11,8 @@ public:
     explicit ScopedCapture(const char* path) : writer(path) {}
     void submit(cpu::Engine& engine, const services::ScopedMap& mappings,
                 const services::ScopedShader& shaders, const gpu::SubmissionCapture& original,
-                const services::VideoBuffers::Registration* registration) {
+                const services::VideoBuffers::Registration* registration,
+                bool fresh_graphics = false) {
         // Enrich a private copy. Neither replay coverage nor capture limits
         // change the command buffer passed to the runtime for retirement.
         auto copy = original;
@@ -25,7 +26,7 @@ public:
         }
         const auto* active = display ? &*display : nullptr;
         auto ranges = capture_resources(engine, mappings, copy, shaders, &registers[copy.queue_id], active);
-        writer.submit(copy, ranges.overflow, ranges.missing, active);
+        writer.submit(copy, ranges.overflow, ranges.missing, active, fresh_graphics);
     }
     void suspend(uint32_t serial) { writer.suspend(1, serial); }
     void clock(uint64_t tick) { writer.clock(tick); }

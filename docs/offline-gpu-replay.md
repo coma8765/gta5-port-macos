@@ -100,7 +100,8 @@ PYTHON
 
 Read `control.events` for predicate locations, indirect packet counts and
 requested flips. The scanner follows both possible branches without evaluating
-predicates. It limits nesting to eight levels, one million indirect words
+predicates. Nested register lists report the bank, guest address, pair count
+and validation result. Unknown nested opcodes include the child packet offset. It limits nesting to eight levels, one million indirect words
 and 4096 events. Check `control.truncated` and individual event reasons.
 An observed backing range proves neither a completed write nor presentation.
 
@@ -149,8 +150,9 @@ selection checks registered code and descriptors. The supported subset covers
 * Bounded GFX10.3 integer shader execution for pitched RGBA8 UINT 3D uploads
   and the aligned single-texel tiled case
 
-A taken depth-maintenance branch requires graphics history from serial 1 with
-only synchronization before this submission. The classifier validates push,
+A taken depth-maintenance branch requires a known initial graphics state
+and only synchronization before this submission. This history can begin at
+serial 1 or at an explicitly recorded fresh graphics boundary. The classifier validates push,
 context reset, register tables, instance count, draw and pop. Only the
 single-sample in-place pass without color writes, pixel shader or enabled
 depth/stencil tests qualifies for no memory writes. Shader and user registers
@@ -169,6 +171,10 @@ The scoped hook takes a private copy after the runtime has copied guest commands
 before executing them. Call `ScopedCapture::submit` at that point, forward the exact
 timestamp samples through `clock`, then call `retire` only after success.
 Pass the current VideoOut registration to `submit` if one exists.
+When integrating with an executor that tracks graphics retirement in CPU
+checkpoints, pass `video.fresh_graphics()` as the final argument only if it
+proves that all earlier graphics work was synchronization only. Otherwise
+leave the argument false. Starting a new recording does not reset guest state.
 Record graphics suspension serials with `suspend`. Call `finish` on normal and
 handled failure exits. The live runtime remains responsible for VideoOut, worker
 scheduling and retirement. No host handles or register pointers are restored.
@@ -179,7 +185,10 @@ the RDNA instruction family decoder. The local implementation retains the existi
 PS5S codec, guest mapping checks, register reducers and Metal pipelines.
 
 * `stream.ps5gpu` v1 orders submissions, suspension, clock and retirement events.
-  An optional `display` record immediately after `submit` contains the active
+  A late first submission on queue 1 may include a single `fresh_graphics`
+  record before display or clock data. Replay and the ordered probe use this
+  evidence only for the initial state. Later markers are rejected.
+  An optional `display` record after `submit` contains the active
   VideoOut handle, width, height, two slot addresses, tiling mode, pitch and
   pixel format. It applies to that submission only. Older journals lacking
   this observation can still yield offscreen images.
@@ -192,7 +201,11 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
 * Capture follows known direct and indirect bindings, registered shader headers
   and code, vertex and index ranges, texture and target layouts, DMA and labels.
   Predicated indirect commands, known CMASK layouts and supported depth,
-  stencil and HTILE planes are captured before execution. An empty unresolved
+  stencil and HTILE planes are captured before execution. The recorder
+  tracks correlated register and instance state for both outcomes across
+  submissions, coalescing identical paths. More than eight distinct paths
+  or exhausting the per-submission fork budget of 1,048,576 entries stops
+  capture with `capture_predication_limit`. An empty unresolved
   list covers only the ranges the recorder recognizes.
   Arbitrary shader pointers and unknown descriptor layouts require further work.
   A missing observation is never synthesized. Unsupported commands can require
@@ -269,3 +282,16 @@ the original observations for 53 untouched ranges. The registered 3840 × 2160
 slot 0 PNG matched its zero backing byte for byte. The next stop was an
 unresolved resolver import before another submission. No non-black Pathless
 frame has been verified.
+
+A second experiment stopped after 93,049,000 service calls with 16 submissions
+retired. Two compatible integration builds restored that same private checkpoint
+in 515 ms and 699 ms as reported by the runtime, excluding qualification.
+Recording through submission 17 produced just one submission at graphics
+serial 18. Both recordings had byte-identical PS5S and range files. All
+six indirect register tables were readable. Of 30 ordered writes, 26 matched
+exactly and four matched the respective recorded clocks. A read-only comparison
+again verified all 71 ranges against live memory. The image matched the
+continuous recording. Service counts at retirement differed between runs,
+and a separate run from an earlier checkpoint used different allocation
+addresses. These checks establish replay equivalence for each recording,
+without establishing identical live scheduling across checkpoint restores.

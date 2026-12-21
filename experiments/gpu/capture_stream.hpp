@@ -78,7 +78,7 @@ class Writer {
     Order order;
     size_t count{}, length{};
     uint32_t crc{};
-    bool pending{};
+    bool pending{}, seen_graphics{};
 
     void record(std::string line) {
         line += '\n';
@@ -107,7 +107,8 @@ public:
     ~Writer() { if (fd >= 0) close(fd); }
 
     void submit(const SubmissionCapture& capture, std::span<const Resource> extra = {},
-                std::span<const BufferRange> missing = {}, const OfflineDisplay* display = nullptr) {
+                std::span<const BufferRange> missing = {}, const OfflineDisplay* display = nullptr,
+                bool fresh_graphics = false) {
         require(!pending && count < max_events, "invalid_capture_submit");
         if (display) display->validate();
         order.observe(capture.queue_id, capture.sequence);
@@ -121,6 +122,10 @@ public:
         record("submit " + id + " " + std::to_string(capture.queue_id) + " " +
                std::to_string(capture.sequence) + " " + std::to_string(submission_checksum(bytes)) + " " +
                std::to_string(checksum(ranges)));
+        if (capture.queue_id == 1 && !seen_graphics) {
+            seen_graphics = true;
+            if (fresh_graphics && capture.sequence != 1) record("fresh_graphics");
+        }
         if (display) {
             record("display " + std::to_string(display->handle) + " " +
                    std::to_string(display->width) + " " + std::to_string(display->height) + " " +

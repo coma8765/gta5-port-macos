@@ -2,6 +2,7 @@
 #include "offline_display.hpp"
 #include "gpu/submission.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <ostream>
@@ -17,7 +18,7 @@ class ControlInventory {
     const OfflineDisplay* display;
     std::ostream& out;
     std::set<Address> active;
-    size_t words_left = 1u << 20, events_left = 4096;
+    size_t words_left = 1u << 20, table_words_left = max_submission_words, events_left = 4096;
     bool comma{}, truncated{};
 
     bool event(size_t at, Address base, const char* kind) {
@@ -38,6 +39,72 @@ class ControlInventory {
         return find_resource_range(base, size, memory);
     }
 
+    // Inspect each child table independently. A bad list must not prevent
+    // later packets from reporting their own missing inputs. Do not apply
+    // any of these writes to the parent reducer.
+    void table(std::span<const Word> p, size_t at, Address base, const char* bank) {
+        if (!event(at, base, "indirect_register_table")) return;
+        out << R"(,"bank":")" << bank << R"(","opcode":)" << ((p[0] >> 8) & 255);
+        if (p.size() != 5) {
+            out << R"(,"reason":"invalid_table_size","header":)" << p[0] << '}';
+            return;
+        }
+        const Address address = p[1] | (Address(p[2]) << 32);
+        const auto bytes = size_t(p[4]) * 8;
+        out << R"(,"address":)" << address << R"(,"pairs":)" << p[4] << R"(,"bytes":)" << bytes;
+        constexpr Address limit = Address{1} << 48;
+        if (!address || address >= limit || bytes > limit - address || !p[4] || p[4] > 0x3fff) {
+            out << R"(,"reason":"invalid_table_range"})";
+            return;
+        }
+        if (bytes / 4 > table_words_left) {
+            out << R"(,"reason":"indirect_table_limit"})";
+            truncated = true;
+            return;
+        }
+        table_words_left -= bytes / 4;
+        // Include adjacent contributors as inspect() can read a split list.
+        auto first = std::ranges::upper_bound(memory, address, {}, &Snapshot::address);
+        if (first != memory.begin()) --first;
+        auto end = std::ranges::lower_bound(memory, address + bytes, {}, &Snapshot::address);
+        try {
+            const auto checked = inspect({p, std::span<const Snapshot>(first, end)});
+            const auto& pairs = checked.front().pairs;
+            for (size_t i = 0; i < pairs.size(); i += 2) {
+                if (pairs[i] < 0x400) continue;
+                out << R"(,"reason":"unsupported_register","pair":)" << i/2
+                    << R"(,"register":)" << pairs[i] << '}';
+                return;
+            }
+            out << R"(,"validated":true})";
+        } catch (const Error& e) {
+            out << R"(,"reason":")" << e.reason << '"';
+            if (e.bytes) out << R"(,"fault_address":)" << e.address << R"(,"fault_bytes":)" << e.bytes;
+            out << '}';
+        }
+    }
+
+    void nested_packet(std::span<const Word> p, size_t at, Address base, Word op) {
+        switch (op) {
+        case 0x63: return table(p, at, base, "SH");
+        case 0x64: return table(p, at, base, "UC");
+        case 0x9f: return table(p, at, base, "CX");
+        case 0x20: case 0x3f:
+            if (p.size() != 4 && event(at, base, "invalid_indirect_packet"))
+                out << R"(,"reason":"invalid_control_size","opcode":)" << op
+                    << R"(,"header":)" << p[0] << '}';
+            return;
+        // These families have decoders elsewhere. Inventory is independent
+        // of execution support for a particular shape or register layout.
+        case 0x10: case 0x12: case 0x15: case 0x2d: case 0x2f: case 0x37: case 0x3c:
+        case 0x46: case 0x49: case 0x50: case 0x58: case 0x76: case 0x79:
+            return;
+        default:
+            if (event(at, base, "unsupported_indirect_opcode"))
+                out << R"(,"opcode":)" << op << R"(,"header":)" << p[0] << '}';
+        }
+    }
+
     void scan(std::span<const Word> words, Address base, unsigned depth) {
         std::map<Word, size_t> counts;
         for (size_t at = 0; at < words.size() && !truncated;) {
@@ -51,7 +118,10 @@ class ControlInventory {
             const auto p = words.subspan(at, n);
             const auto op = (header >> 8) & 255;
             auto addr = [&](size_t i) { return p[i] | (Address(p[i+1]) << 32); };
-            if (depth) ++counts[op];
+            if (depth) {
+                ++counts[op];
+                nested_packet(p, at, base, op);
+            }
             if (header == 0xc004105c && event(at, base, "flip_request")) {
                 out << R"(,"handle":)" << p[1] << R"(,"slot":)" << p[2] << R"(,"mode":)" << p[3]
                     << R"(,"argument":)" << addr(4);
@@ -113,8 +183,9 @@ public:
     ControlInventory(const SubmissionCapture& capture, const OfflineDisplay* registration, std::ostream& result)
         : display(registration), out(result) {
         for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+        std::ranges::sort(memory, {}, &Snapshot::address);
         active.insert(capture.commands.address);
-        out << R"({"executed":false,"events":[)";
+        out << R"({"executed":false,"diagnostic_only":true,"events":[)";
         scan(capture.commands.words, capture.commands.address, 0);
         out << R"(],"truncated":)" << std::boolalpha << truncated << '}';
     }

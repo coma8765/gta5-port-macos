@@ -145,6 +145,43 @@ with tempfile.TemporaryDirectory() as temp:
                                 capture_output=True, text=True)
         assert result.returncode == 1 and json.loads(result.stdout)["reason"] == reason, result
 
+    # Initial zero is not a branch verdict. Inspect all nested dependencies,
+    # including entries after a missing list, without applying any SH writes.
+    def nested_control(child, resources):
+        parent = [0xc0022000, 0x31100, 0x4000, 1, 0xc0023f01, 0x2000, 1, len(child)]
+        ranges = [(0x2000, child), (0x4000, [0, 0]), *resources]
+        data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, 1, 1, 1, base + 64, len(ranges)))
+        for start, words in [(256, parent), (340, [1]), (328, [2])]:
+            data += struct.pack(f"<QI{len(words)}I", base + start, len(words), *words)
+        for low, words in ranges:
+            data += struct.pack(f"<QI{len(words)}I", (1 << 32) + low, 4*len(words), *words)
+        path.write_bytes(data + struct.pack("<I", zlib.crc32(data)))
+        return run(path)[0]["control"]
+
+    def table(opcode, address, count=1):
+        return [0xc0030000 | (opcode << 8), address, 1, 0x80000000, count]
+
+    child = [*table(0x63, 0x5000), 0xc000fe00, 0, *table(0x64, 0x6000),
+             *table(0x9f, 0x7000, 2), *table(0x63, 0x8001),
+             0xc0006400, 0, *table(0x63, 0x9000)]
+    control = nested_control(child, [(0x6000, [0x400, 7]), (0x7000, [0x94, 0]),
+                                     (0x7008, [0x95, 0]), (0x9000, [0x20c, 0])])
+    assert control["diagnostic_only"] and not control["executed"] and not control["truncated"]
+    pred, ib, missing, unknown, bad, cx, unaligned, short, sh, counts = control["events"]
+    assert pred["captured"] and ib["predicated"]
+    assert all(e["command_address"] == ib["address"] for e in control["events"][2:])
+    assert missing["bank"] == "SH" and missing["reason"] == "missing_range"
+    assert missing["fault_address"] == (1 << 32) + 0x5000 and missing["fault_bytes"] == 8
+    assert unknown["kind"] == "unsupported_indirect_opcode" and unknown["packet_offset"] == 5
+    assert unknown["opcode"] == 0xfe and unknown["header"] == child[5]
+    assert bad["bank"] == "UC" and bad["reason"] == "unsupported_register" and bad["register"] == 0x400
+    assert cx["bank"] == "CX" and cx["validated"] and cx["pairs"] == 2
+    assert unaligned["reason"] == "unsupported_table" and short["reason"] == "invalid_table_size"
+    assert sh["validated"] and sh["packet_offset"] == len(child)-5
+    assert {"opcode": 0xfe, "count": 1} in counts["opcodes"]
+    bounded = nested_control(table(0x63, 0x5000, 0x3fff)*3, [])
+    assert bounded["truncated"] and any(e.get("reason") == "indirect_table_limit" for e in bounded["events"])
+
     compute = root / "compute"
     subprocess.run([fixture, compute, "compute"], check=True)
     inventory = run(compute)[0]["analysis"]
@@ -166,6 +203,20 @@ with tempfile.TemporaryDirectory() as temp:
         assert row["requested_slot"] == 0 and not row["all_backing_bytes_zero"]
         return row
     assert probe()["writes"] == frame["writes"]
+    restored = root / "restored"
+    subprocess.run([fixture, restored, "restored"], check=True)
+    late = run(restored, root / "late")[0]
+    assert late["fresh_graphics"] and late["sequence"] == 18
+    assert late["image"] == frame["image"] and late["writes"] == frame["writes"]
+    index = restored / "stream.ps5gpu"
+    body = index.read_bytes().split(b"end ")[0]
+    for repeat in (0, 2):
+        marker = b"fresh_graphics\n"
+        changed = body.replace(marker, marker * repeat)
+        index.write_bytes(changed + f"end 1 {zlib.crc32(changed)}\n".encode())
+        reason = "unexpected_fresh_graphics" if repeat else "unproven_display_state"
+        assert run(restored, root / f"bad-{repeat}", 1)[0]["reason"] == reason
+
     index = compute / "stream.ps5gpu"
     body = index.read_bytes().split(b"clock ")[0]
     index.write_bytes(body + f"end 1 {zlib.crc32(body)}\n".encode())

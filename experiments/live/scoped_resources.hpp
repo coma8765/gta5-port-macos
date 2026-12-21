@@ -18,12 +18,20 @@ struct CapturedResources {
 
 // Observation only. The original packets, including unsupported ones, remain
 // the sole source of execution order. Keep one instance per submission queue.
-struct ScopedResourceState {
+struct ScopedResourceRegisters {
     using Bank = std::map<uint32_t, uint32_t>;
     Bank sh, cx, uc;
     std::optional<Bank> saved;
     uint64_t index_base{}, draw_base{}, dispatch_base{};
     uint32_t index_type{UINT32_MAX}, index_count{};
+    bool operator==(const ScopedResourceRegisters&) const = default;
+};
+
+struct ScopedResourceState {
+    // Whole register files keep low/high descriptor words, saved context
+    // and index parameters correlated across conditional calls.
+    static constexpr size_t max_paths = 8;
+    std::vector<ScopedResourceRegisters> paths{1};
 };
 
 namespace resource_detail {
@@ -40,7 +48,10 @@ class Snapshotter {
     const services::ScopedMap& mappings;
     gpu::SubmissionCapture& submission;
     const services::ScopedShader& shaders;
-    ScopedResourceState& state;
+    using Registers = ScopedResourceRegisters;
+    using Paths = std::vector<Registers>;
+    ScopedResourceState& queue;
+    size_t fork_budget = 1u << 20; // aggregate register entries copied
     const gpu::OfflineDisplay* display;
     CapturedResources result;
     size_t indirect_budget = 4ull << 20;
@@ -120,7 +131,7 @@ class Snapshotter {
     }
 
     template<size_t N>
-    static std::optional<std::array<Word, N>> at(const ScopedResourceState::Bank& bank, Word slot) {
+    static std::optional<std::array<Word, N>> at(const Registers::Bank& bank, Word slot) {
         std::array<Word, N> words;
         for (Word i = 0; i < N; ++i) {
             auto it = bank.find(slot + i);
@@ -130,7 +141,7 @@ class Snapshotter {
         return words;
     }
 
-    void program(Word slot) {
+    void program(const Registers& state, Word slot) {
         const auto pair = at<2>(state.sh, slot);
         if (!pair) return;
         const auto entry = (pointer(*pair) & 0xffffffffffull) << 8;
@@ -154,7 +165,7 @@ class Snapshotter {
         if (!found) missing(entry, 4);
     }
 
-    void vertex_data(Words vertices, Word count, Address descriptor = 0) {
+    void vertex_data(const Registers& state, Words vertices, Word count, Address descriptor = 0) {
         // Indexed/indirect draws have no contiguous vertex count. Keep
         // the full validated stream in that case, including unused records.
         auto first = at<1>(state.uc, 0x24a);
@@ -215,7 +226,7 @@ class Snapshotter {
                     ((height + tile_height - 1) / tile_height));
     }
 
-    Address surface_base(Word lo, Word hi) const {
+    Address surface_base(const Registers& state, Word lo, Word hi) const {
         auto low = at<1>(state.cx, lo);
         auto high = at<1>(state.cx, hi);
         if (!low || !high || high->front() > 255) return 0;
@@ -224,7 +235,7 @@ class Snapshotter {
 
     // AnyPS5 State.cpp decodeDepthPlane and DepthSurface.cpp
     // HtileMetadataBytes. Single-sample SW_64KB_Z_X, mip zero, one slice.
-    void depth_targets() {
+    void depth_targets(const Registers& state) {
         auto z = at<1>(state.cx, 0x10);
         auto dims = at<1>(state.cx, 7);
         auto view = at<1>(state.cx, 2);
@@ -235,7 +246,7 @@ class Snapshotter {
         const Word width = (dims->front() & 0x3fff) + 1;
         const Word height = ((dims->front() >> 16) & 0x3fff) + 1;
         auto plane = [&](Word slot, Word tw, Word th, size_t block) {
-            auto base = surface_base(slot, slot == 5 ? 0x1e : slot + 8);
+            auto base = surface_base(state, slot, slot == 5 ? 0x1e : slot + 8);
             if (!base) return;
             if (base % block) missing(base, 4);
             else fetch(base, block * ((width + tw - 1) / tw) * ((height + th - 1) / th));
@@ -251,9 +262,9 @@ class Snapshotter {
 
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
-    void bindings(bool compute, Word count = 0) {
+    void bindings(const Registers& state, bool compute, Word count = 0) {
         for (Word slot : services::Shader::program_registers)
-            if (slot && (slot == 0x20c) == compute) program(slot);
+            if (slot && (slot == 0x20c) == compute) program(state, slot);
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
             for (Word i = 0; i < 32; i += 4) {
@@ -269,7 +280,7 @@ class Snapshotter {
                     if (auto image = at<8>(state.sh, bank + i)) storage_image(*image);
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
-                    if (auto pair = at<8>(state.sh, bank + i)) vertex_data(*pair, count);
+                    if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
                 } else if (d[3] == 0x90000fac) {
                     if (auto image = at<8>(state.sh, bank + i)) linear_image(*image);
                 } else if (d[3] == 0x01014fac) {
@@ -295,12 +306,12 @@ class Snapshotter {
             if (!raw.empty()) {
                 std::array<Word, 8> vertices;
                 std::memcpy(vertices.data(), raw.data(), raw.size());
-                vertex_data(vertices, count, address);
+                vertex_data(state, vertices, count, address);
             }
             if (auto selectors = at<2>(state.sh, 0x96); selectors && pointer(*selectors))
                 fetch(pointer(*selectors), 8);
         }
-        depth_targets();
+        depth_targets(state);
         for (Word i = 0; i < 8; ++i) {
             auto base = at<1>(state.cx, 0x318 + i*15);
             auto hi = at<1>(state.cx, 0x390 + i);
@@ -323,7 +334,7 @@ class Snapshotter {
             if (info->front() & 0x2000) {
                 auto view = at<1>(state.cx, 0x31b + i*15);
                 auto attr = at<1>(state.cx, 0x31d + i*15);
-                auto mask = surface_base(0x31f + i*15, 0x398 + i);
+                auto mask = surface_base(state, 0x31f + i*15, 0x398 + i);
                 if (!view || !attr || view->front() || attr->front() || !mask || mask % 4096) {
                     missing(mask, 4);
                     continue;
@@ -345,7 +356,7 @@ class Snapshotter {
         }
     }
 
-    void indices(Address base, Word first, Word count) {
+    void indices(const Registers& state, Address base, Word first, Word count) {
         if (!count) return;
         if (state.index_type > 2) { missing(base, 1); return; }
         const Address width = std::array{2u, 4u, 1u}[state.index_type];
@@ -355,7 +366,7 @@ class Snapshotter {
 
     // Pinned AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp,
     // writeRegister, ResolveDraw, ReadIndirectRegisters and Execute.
-    void packet(Words p) {
+    void packet(Words p, Registers& state, std::span<const uint8_t> table) {
         const auto op = (p[0] >> 8) & 255;
         const size_t n = p.size();
         auto addr = [&](size_t at) { return pointer(p.subspan(at)); };
@@ -381,43 +392,11 @@ class Snapshotter {
         case 0x22:
             if (n == 5 && !(p[1] & 3)) fetch(addr(1), 4);
             break;
-        case 0x3f:
-            if (n == 4) {
-                const auto base = addr(1);
-                const size_t bytes = (p[3] & 0xfffffu) * 4;
-                if (!bytes || (base & 3) || bytes > indirect_budget ||
-                    active_buffers.size() >= 8 || active_buffers.contains(base)) {
-                    missing(base, bytes ? bytes : 4);
-                    break;
-                }
-                indirect_budget -= bytes;
-                const auto raw = fetch(base, bytes);
-                if (raw.empty()) break;
-                // Nested resource reads may merge or replace raw's backing.
-                std::vector<Word> nested(bytes / 4);
-                std::memcpy(nested.data(), raw.data(), bytes);
-                active_buffers.insert(base);
-                if (p[0] & 1) {
-                    // Inventory the possible branch without committing its
-                    // speculative bindings to the enclosing queue.
-                    auto before = state;
-                    scan(nested);
-                    state = std::move(before);
-                } else scan(nested);
-                active_buffers.erase(base);
-            }
-            break;
         case 0x63: case 0x64: case 0x9f:
-            if (n == 5 && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff && !(p[1] & 3)) {
-                const auto bytes = size_t(p[4]) * 8;
-                if (bytes > table_budget) throw gpu::Error{"capture_table_limit", 0, addr(1), bytes};
-                table_budget -= bytes;
-                auto table = fetch(addr(1), bytes);
-                for (size_t i = 0; i < table.size(); i += 8) {
-                    Word pair[2];
-                    std::memcpy(pair, table.data() + i, 8);
-                    write(pair[0], pair[1]);
-                }
+            for (size_t i = 0; i < table.size(); i += 8) {
+                Word pair[2];
+                std::memcpy(pair, table.data() + i, 8);
+                write(pair[0], pair[1]);
             }
             break;
         case 0x69: case 0x76: case 0x79: case 0x7a:
@@ -461,14 +440,14 @@ class Snapshotter {
             }
             break;
         case 0x27:
-            if (n == 6) indices(addr(2), 0, p[4]);
-            bindings(false);
+            if (n == 6) indices(state, addr(2), 0, p[4]);
+            bindings(state, false);
             break;
         case 0x35:
-            if (n == 5) indices(state.index_base, p[2], p[3]);
-            bindings(false);
+            if (n == 5) indices(state, state.index_base, p[2], p[3]);
+            bindings(state, false);
             break;
-        case 0x2d: bindings(false, p[1]); break;
+        case 0x2d: bindings(state, false, p[1]); break;
         case 0x24: case 0x25: case 0x2c: case 0x38: {
             const bool indexed = op == 0x25 || op == 0x38;
             const bool multi = op == 0x2c || op == 0x38;
@@ -478,15 +457,15 @@ class Snapshotter {
             if (multi && (p[4] & (1u << 30))) fetch(addr(6), 4);
             if (count && state.draw_base && state.draw_base <= UINT64_MAX - p[1])
                 fetch(state.draw_base + p[1], size + Address(count - 1) * (multi ? p[8] : 0));
-            if (indexed) indices(state.index_base, 0, state.index_count);
-            bindings(false);
+            if (indexed) indices(state, state.index_base, 0, state.index_count);
+            bindings(state, false);
             break;
         }
         case 0x16:
             if (state.dispatch_base && state.dispatch_base <= UINT64_MAX - p[1])
                 fetch(state.dispatch_base + p[1], 12);
             [[fallthrough]];
-        case 0x15: bindings(true); break;
+        case 0x15: bindings(state, true); break;
         case 0x3c: case 0x93:
             if (n >= 4 && (p[1] & 16)) fetch(addr(2), op == 0x93 ? 8 : 4);
             break;
@@ -520,7 +499,50 @@ class Snapshotter {
         }
     }
 
-    void scan(Words words) {
+    // Keep both outcomes until later register writes make them identical.
+    // No decision about the predicate can be made from pre-submit memory.
+    static void coalesce(Paths& paths) {
+        for (auto it = paths.begin(); it != paths.end(); ++it)
+            paths.erase(std::remove(std::next(it), paths.end(), *it), paths.end());
+    }
+
+    void indirect(Words p, Paths& paths) {
+        if (p.size() != 4) return;
+        const auto base = pointer(p.subspan(1));
+        const size_t bytes = (p[3] & 0xfffffu) * 4;
+        if (!bytes || (base & 3) || bytes > indirect_budget ||
+            active_buffers.size() >= 8 || active_buffers.contains(base)) {
+            missing(base, bytes ? bytes : 4);
+            return;
+        }
+        indirect_budget -= bytes;
+        const auto raw = fetch(base, bytes);
+        if (raw.empty()) return;
+        // Nested reads may merge or replace the original backing.
+        std::vector<Word> nested(bytes / 4);
+        std::memcpy(nested.data(), raw.data(), bytes);
+        active_buffers.insert(base);
+        if (p[0] & 1) {
+            coalesce(paths);
+            for (const auto& path : paths) {
+                const size_t cost = 1 + path.sh.size() + path.cx.size() + path.uc.size() +
+                                    (path.saved ? path.saved->size() : 0);
+                if (cost > fork_budget) throw gpu::Error{"capture_predication_limit", 0, base, bytes};
+                fork_budget -= cost;
+            }
+            auto taken = paths;
+            scan(nested, taken);
+            for (auto& path : taken) {
+                if (std::ranges::find(paths, path) != paths.end()) continue;
+                if (paths.size() == ScopedResourceState::max_paths)
+                    throw gpu::Error{"capture_predication_limit", 0, base, bytes};
+                paths.push_back(std::move(path));
+            }
+        } else scan(nested, paths);
+        active_buffers.erase(base);
+    }
+
+    void scan(Words words, Paths& paths) {
         while (!words.empty()) {
             if (words.front() == 0x80000000 || words.front() == 0xffff1000) {
                 words = words.subspan(1);
@@ -528,7 +550,24 @@ class Snapshotter {
             }
             const auto length = 2 + ((words.front() >> 16) & 0x3fff);
             if ((words.front() >> 30) != 3 || length > words.size()) break;
-            packet(words.first(length));
+            const auto p = words.first(length);
+            const auto op = (p[0] >> 8) & 255;
+            if (op == 0x3f) {
+                indirect(p, paths);
+            } else {
+                // A table has one address and length regardless of the
+                // register history. Charge and read it once per command.
+                std::span<const uint8_t> table;
+                if ((op == 0x63 || op == 0x64 || op == 0x9f) && length == 5 &&
+                    p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff && !(p[1] & 3)) {
+                    const auto bytes = size_t(p[4]) * 8;
+                    const auto base = pointer(p.subspan(1));
+                    if (bytes > table_budget) throw gpu::Error{"capture_table_limit", 0, base, bytes};
+                    table_budget -= bytes;
+                    table = fetch(base, bytes);
+                }
+                for (auto& state : paths) packet(p, state, table);
+            }
             words = words.subspan(length);
         }
     }
@@ -536,13 +575,16 @@ class Snapshotter {
 public:
     Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
                 const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration)
-        : engine(e), mappings(m), submission(s), shaders(sh), state(saved), display(registration) {}
+        : engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration) {}
 
     CapturedResources capture() {
         static_assert(std::endian::native == std::endian::little);
         auto available = gpu::max_submission_bytes - gpu::encode_submission(submission).size();
-        Words words = submission.commands.words;
-        scan(words);
+        // A failed observation (including excessive branching) must not
+        // leave a partially updated queue for the next submission.
+        auto paths = queue.paths;
+        scan(submission.commands.words, paths);
+        coalesce(paths);
         for (auto& [address, bytes] : data) {
             // A PS5S v1 resource descriptor is an address plus a byte count.
             auto size = bytes.size() + 12;
@@ -551,6 +593,7 @@ public:
                 available -= size;
             } else result.overflow.push_back({address, std::move(bytes)});
         }
+        queue.paths = std::move(paths);
         return std::move(result);
     }
 };

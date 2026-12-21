@@ -30,7 +30,7 @@ Bytes read_file(const fs::path& path, size_t limit) {
 struct Entry {
     fs::path file;
     Word queue{}, serial{}, checksum{}, ranges{};
-    bool retired{};
+    bool retired{}, fresh_graphics{};
     std::optional<OfflineDisplay> display;
     std::vector<uint64_t> ticks;
 };
@@ -42,7 +42,7 @@ std::vector<Entry> journal(const fs::path& directory) {
     data.remove_prefix(9);
     Order order;
     std::vector<Entry> entries;
-    bool pending = false;
+    bool pending = false, seen_graphics = false;
     while (!data.empty()) {
         const auto start = bytes.size() - data.size();
         auto n = data.find('\n');
@@ -75,6 +75,12 @@ std::vector<Entry> journal(const fs::path& directory) {
             item.checksum = number();
             item.ranges = number();
             pending = true;
+        } else if (kind == "fresh_graphics") {
+            require(pending && !seen_graphics && entries.back().queue == 1 &&
+                    entries.back().serial != 1 && !entries.back().fresh_graphics &&
+                    !entries.back().display && entries.back().ticks.empty(),
+                    "unexpected_fresh_graphics");
+            entries.back().fresh_graphics = true;
         } else if (kind == "suspend") {
             require(!pending, "suspend_before_retirement");
             auto queue = number();
@@ -96,6 +102,7 @@ std::vector<Entry> journal(const fs::path& directory) {
             entries.back().ticks.push_back(number(uint64_t{}));
         } else if (kind == "retire") {
             require(pending && number() == entries.size(), "invalid_capture_retirement");
+            seen_graphics |= entries.back().queue == 1;
             entries.back().retired = true;
             pending = false;
         } else if (kind == "end") {
@@ -204,8 +211,8 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
             require(mkdir(output, 0700) == 0, "output_directory_create");
             renderer.emplace(output);
         }
-        // Only a journal beginning at graphics serial 1 can prove that no
-        // earlier draw bound a pixel shader or acquired a display buffer.
+        // A checkpoint may start after sync-only records. Require explicit
+        // evidence from the live executor before accepting a late start.
         bool first_graphics = true, clean_graphics = false;
         Order legacy;
         OfflineAnalysis analysis;
@@ -239,7 +246,8 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
                 }
                 if (entry.queue == 1 && first_graphics) {
                     first_graphics = false;
-                    clean_graphics = entry.serial == 1;
+                    clean_graphics = entry.serial == 1 || entry.fresh_graphics;
+                    if (entry.fresh_graphics) row << R"(,"fresh_graphics":true)";
                 }
                 if (selected && !probe_offset && index != selected) {
                     try {
@@ -291,7 +299,7 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
                     if (!missing.empty()) throw Error{"missing_capture_dependency", 0, missing[0].address,
                                                       missing[0].bytes, "resource"};
                     auto emitted = renderer->submit(snapshot, entry.file, entry.ticks,
-                                                    entry.display ? &*entry.display : nullptr);
+                                                    entry.display ? &*entry.display : nullptr, entry.fresh_graphics);
                     if (auto image = renderer->last_image()) {
                         row << R"(,"image":{"width":)" << image->width << R"(,"height":)" << image->height
                             << R"(,"nonblack_pixels":)" << image->nonblack_pixels

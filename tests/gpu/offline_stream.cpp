@@ -9,11 +9,12 @@ using namespace ps5::gpu;
 // Supply an actual RELEASE_MEM timestamp, then require the written label in a
 // different queue. No first-frame data is assumed.
 int main(int argc, char** argv) try {
-    if (argc == 3 && std::string_view(argv[2]) == "compute") {
+    const bool restored = argc == 3 && std::string_view(argv[2]) == "restored";
+    if (restored || (argc == 3 && std::string_view(argv[2]) == "compute")) {
         using namespace fill_fixture;
         stream::Writer writer(argv[1]);
         auto c = fixture(false);
-        c.sequence = 1;
+        c.sequence = restored ? 18 : 1;
         const OfflineDisplay d{1, 129, 3, {0x200300000, 0x200400000}, 0, 0, 0};
         auto& w = c.commands.words;
         w.insert(w.begin(), {0xc0064900, 0x528, 0x60000000, 0x4000, 0, 0, 0, 0});
@@ -34,7 +35,7 @@ int main(int argc, char** argv) try {
         Resource surface{tile.address, std::vector<uint8_t>(tile.size, 0xee)};
         write_guest_surface(tile, bgra, surface.bytes);
         c.resources.push_back(std::move(surface));
-        writer.submit(c, {}, {}, &d);
+        writer.submit(c, {}, {}, &d, restored);
         writer.clock(77);
         writer.retire();
         writer.finish();

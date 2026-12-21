@@ -102,15 +102,69 @@ int main() try {
         0xc0087602, 0x240, vertices, 4<<16, 3, 0x14204, indices, 1<<16, 3, 0x5004,
         0xc0031502, 1, 1, 1, 1};
     write(ib, nested);
-    second = make({0xc0022000, 3<<16, label, 0, 0xc0023f01, ib, 0, 0x0f20000f,
-                   0xc0022000, 0, 0, 0});
+    second = make({0xc0022000, 0x31100, label, 0, 0xc0023f01, ib, 0, 0x0f20000f,
+                   0xc0022000, 0x1100, 0, 0});
     ScopedResourceState branch;
     auto conditional = capture_resources(*engine, mappings, second, shaders, &branch);
-    check(branch.sh.empty() && conditional.missing.empty() && second.resources.size() == 4);
+    check(branch.paths.size() == 2 && branch.paths.front().sh.empty());
+    check(conditional.missing.empty() && second.resources.size() == 4);
     verify(ib, sizeof(nested), 2);
     verify(label, 8, 77);
     verify(vertices, 12, 87);
     verify(indices, 3, 99);
+    // A child can set a binding consumed only outside the IB. Exercise
+    // both a same-submit dispatch and an inherited one on the next submit.
+    auto conditional_setter = [&](uint32_t source) {
+        // Push and restore CX around an SH update. SH persists after pop.
+        write(ib, std::array<uint32_t, 14>{0xc0031068, 3, 0, 0, 0,
+              0xc0047600, 0x240, source, 1<<16, 3, 0x5004, 0xc0011068, 2, 0});
+        return make({0xc0047600, 0x240, vertices, 1<<16, 4, 0x5004,
+                     0xc0022000, 0x31100, label, 0, 0xc0023f01, ib, 0, 0x0f20000e,
+                     0xc0022000, 0x1100, 0, 0, 0xc0031500, 1, 1, 1, 0x41});
+    };
+    for (uint64_t value : {0, 1}) {
+        write(label, value);
+        ScopedResourceState alternatives;
+        second = conditional_setter(indices);
+        auto both = capture_resources(*engine, mappings, second, shaders, &alternatives);
+        check(alternatives.paths.size() == 2 && both.missing.empty() && second.resources.size() == 4);
+        verify(label, 8, value);
+        verify(ib, 56, 0x68);
+        verify(vertices, 4, 87);
+        verify(indices, 3, 99);
+        second = make({0xc0031500, 1, 1, 1, 0x41});
+        auto inherited = capture_resources(*engine, mappings, second, shaders, &alternatives);
+        check(inherited.missing.empty() && second.resources.size() == 2);
+        verify(vertices, 4, 87);
+        verify(indices, 3, 99);
+        second = make({0xc0047600, 0x240, target, 1<<16, 2, 0x5004, 0xc0031500, 1, 1, 1, 0x41});
+        auto common = capture_resources(*engine, mappings, second, shaders, &alternatives);
+        check(alternatives.paths.size() == 1 && common.missing.empty() && second.resources.size() == 1);
+        verify(target, 2, 62);
+    }
+    write(label, uint64_t(77));
+    second = conditional_setter(0x50000000);
+    auto missing = capture_resources(*engine, mappings, second, shaders);
+    check(missing.missing.size() == 1 && missing.missing[0].address == 0x50000000 &&
+          missing.missing[0].bytes == 3);
+    verify(vertices, 4, 87);
+
+    // Independent conditional writes double the set of possible states.
+    // Reject an unbounded union without mutating the last committed state.
+    ScopedResourceState bounded;
+    for (unsigned bit = 0; bit < 4; ++bit) {
+        write(ib, std::array<uint32_t, 3>{0xc0017600, 0x240 + bit, bit + 1});
+        second = make({0xc0022000, 0x31100, label, 0, 0xc0023f01, ib, 0, 0x0f200003,
+                       0xc0022000, 0x1100, 0, 0});
+        auto previous = bounded.paths;
+        try {
+            capture_resources(*engine, mappings, second, shaders, &bounded);
+            check(bit < 3 && bounded.paths.size() == (2u << bit));
+        } catch (const gpu::Error& e) {
+            check(bit == 3 && std::string_view(e.reason) == "capture_predication_limit" &&
+                  bounded.paths == previous && second.resources.empty());
+        }
+    }
     write(ib, std::array<uint32_t, 4>{0xc0023f00, ib, 0, 4});
     second = make({0xc0023f00, ib, 0, 4});
     auto loop = capture_resources(*engine, mappings, second, shaders);

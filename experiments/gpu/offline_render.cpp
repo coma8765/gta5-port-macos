@@ -219,7 +219,7 @@ struct OfflineRenderer::State {
     }
 
     size_t run(const SubmissionCapture& original, const fs::path& source, std::span<const uint64_t> ticks,
-               const OfflineDisplay* display) {
+               const OfflineDisplay* display, bool fresh_graphics) {
         completed.clear();
         report.reset();
         if (original.commands.words.empty()) throw Error{"empty_submission_buffer", 0};
@@ -238,7 +238,7 @@ struct OfflineRenderer::State {
         for (const auto& r : original.resources) invalidate(r.address, r.bytes.size());
         if (original.queue_id == 1 && !seen_graphics) {
             seen_graphics = true;
-            sync_only_graphics = original.sequence == 1;
+            sync_only_graphics = original.sequence == 1 || fresh_graphics;
         }
         const bool clean = original.queue_id == 1 && sync_only_graphics;
         if (original.queue_id == 1) sync_only_graphics = false;
@@ -339,10 +339,11 @@ std::optional<OfflineRenderer::ImageReport> OfflineRenderer::last_image() const 
 }
 size_t OfflineRenderer::frames() const { return state->count; }
 size_t OfflineRenderer::submit(const SubmissionCapture& capture, const fs::path& source,
-                               std::span<const uint64_t> ticks, const OfflineDisplay* display) {
+                               std::span<const uint64_t> ticks, const OfflineDisplay* display,
+                               bool fresh_graphics) {
     if (state->failed) throw Error{"offline_stream_failed", 0};
     state->failed = true;
-    const auto emitted = state->run(capture, source, ticks, display);
+    const auto emitted = state->run(capture, source, ticks, display, fresh_graphics);
     state->failed = false;
     return emitted;
 }

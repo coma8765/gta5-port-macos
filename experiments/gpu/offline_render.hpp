@@ -15,7 +15,8 @@ public:
     explicit OfflineRenderer(const std::filesystem::path& output);
     ~OfflineRenderer();
     size_t submit(const SubmissionCapture&, const std::filesystem::path& source = {},
-                  std::span<const uint64_t> ticks = {}, const OfflineDisplay* display = nullptr);
+                  std::span<const uint64_t> ticks = {}, const OfflineDisplay* display = nullptr,
+                  bool fresh_graphics = false);
     struct ImageReport {
         Word width, height;
         size_t nonblack_pixels;
