@@ -469,3 +469,19 @@ executable mappings, host and translation settings. Keep profiles out of
 source control. Generated code embeds process-local addresses for run
 state, memory and the dispatcher. Reusing those bytes would require
 relocation records and validation for every binding.
+
+### Optional ARM64 lowering experiments
+
+On the continuous primary backend, set one or more of these variables to
+`1` before launch. Unset or `0` retains the previous lowering.
+
+* `PS5_FEX_ENTRY_FAST` uses a combined prefix reservation with a precise
+  slow path when a stop or service address falls inside the block.
+* `PS5_FEX_GUARDLIT` requires fast prefix guards. It loads a shared run
+  pointer literal and combines cancellation and cut checks in one branch.
+* `PS5_FEX_RAM_INLINE` emits a paired tag and host-pointer load for checked
+  RAM. Misses leave at the faulting instruction. The `FEX_RAM_INLINE` log
+  counts translation sites. A site may serve many guest accesses.
+
+All three settings are part of the checked-plan identity. Restart the
+process after changing any of them.
