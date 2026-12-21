@@ -998,7 +998,23 @@ void aligned_integer_moves() {
 void immediate_integer_shifts() {
     using Quads = std::array<uint64_t, 4>;
     const Words seed{1, 0x80000000, 0x12345678, 0xabcdef01, 0x80000001, 0, UINT32_MAX, 3};
-    for (uint8_t n : {0, 1, 31, 32, 63, 64, 255}) {
+    for (uint8_t n : {0, 1, 8, 31, 32, 63, 64, 255}) {
+        auto reverse = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xf5, 0x72, 0xd0, n, // vpsrld $n, %ymm0, %ymm1
+            0xc5, 0xfd, 0x73, 0xf0, n, // vpsllq $n, %ymm0, %ymm0
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xfe, 0x7f, 0x4f, 32, 0xcc,
+        });
+        reverse->write(data, std::bit_cast<Ymm>(seed));
+        auto quads = std::bit_cast<Quads>(seed);
+        auto words = seed;
+        for (auto& q : quads) q = n < 64 ? q << n : 0;
+        for (auto& d : words) d = n < 32 ? d >> n : 0;
+        auto thread = reverse->create({.rip = code, .rdi = data});
+        check(run(*reverse, thread).reason == Reason::service &&
+              read(*reverse, data) == std::bit_cast<Ymm>(quads) &&
+              read(*reverse, data + 32) == std::bit_cast<Ymm>(words), "VPSLLQ/VPSRLD width or destination");
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x0f,              // vmovdqu (%rdi), %ymm1
             0xc5, 0xad, 0x73, 0xd1, n,           // vpsrlq $n, %ymm1, %ymm10 (vvvv destination)

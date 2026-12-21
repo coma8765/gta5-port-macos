@@ -378,8 +378,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = opcode == 0x6b ? Kind::pack_dwords : Kind::pack_words;
     } else if (map == 1 && pp == 1 && direct &&
                ((opcode == 0x71 && ((reg & 7) == 6 || (reg & 7) == 2 || (!wide && (reg & 7) == 4))) ||
-                (wide && opcode == 0x72 && (reg & 7) == 6) ||
-                (wide && opcode == 0x73 && (reg & 7) == 2))) {
+                (wide && (opcode == 0x72 || opcode == 0x73) && ((reg & 7) == 6 || (reg & 7) == 2)))) {
         kind = Kind::shift_words; // Packed immediate shifts: VEX.vvvv is the destination.
     } else if (map == 1 && pp == 1 && wide && direct && opcode == 0xfc) {
         kind = Kind::add_bytes;
@@ -624,11 +623,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         value = std::bit_cast<Vector>(out);
     } else if (kind == Kind::shift_words && opcode == 0x73) {
         auto lanes = std::bit_cast<std::array<uint64_t, 4>>(rhs);
-        for (auto& lane : lanes) lane = selector < 64 ? lane >> selector : 0;
+        for (auto& lane : lanes)
+            lane = selector >= 64 ? 0 : (reg & 7) == 6 ? lane << selector : lane >> selector;
         value = std::bit_cast<Vector>(lanes);
     } else if (kind == Kind::shift_words && opcode == 0x72) {
         for (unsigned i = 0; i < value.size(); ++i)
-            value[i] = selector < 32 ? rhs[i] << selector : 0;
+            value[i] = selector >= 32 ? 0 : (reg & 7) == 6 ? rhs[i] << selector : rhs[i] >> selector;
     } else if (kind == Kind::shift_words) {
         auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);
         for (auto& word : words) {
