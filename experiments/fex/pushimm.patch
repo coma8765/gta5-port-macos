@@ -1,0 +1,48 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1042,2 +1042,16 @@
+   if (Opcode != Op->OPRaw) return Stop();
++  if (Opcode == 0x68 || Opcode == 0x6a) {
++    // In long mode both forms push a full word. Check the decoder's
++    // sign extension against the instruction, including optional REX.
++    const unsigned Length = Opcode == 0x68 ? 4 : 1;
++    if (!Is64BitMode || !CTX->SyscallHandler->CheckedMemoryTable() || Op->InstSize != I + 1 + Length ||
++        (Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) || GetSrcSize(Op) != 8 || GetDstSize(Op) != 8 ||
++        !Op->Src[0].IsLiteral() || !Op->Src[1].IsNone()) return Stop();
++    uint64_t Raw = 0;
++    for (unsigned N = 0; N < Length; ++N) Raw |= uint64_t(Bytes[I + 1 + N]) << (8 * N);
++    const uint64_t Sign = 1ULL << (8 * Length - 1);
++    if (Op->Src[0].Literal() != ((Raw ^ Sign) - Sign)) return Stop();
++    CheckedSuffix = Suffix;
++    return CheckedMode::Stack;
++  }
+   if ((Opcode & 0xf0) == 0x50 || (!I && (Opcode == 0xe8 || Opcode == 0xc3 || Opcode == 0xc2))) {
+@@ -1450,3 +1464,4 @@
+   const bool Call = Op->OPRaw == 0xe8 || (Indirect && Group == 2);
+-  const bool Push = Call || (Indirect && Group == 6) || (Op->OPRaw & 0xf8) == 0x50;
++  const bool Immediate = Op->OPRaw == 0x68 || Op->OPRaw == 0x6a;
++  const bool Push = Immediate || Call || (Indirect && Group == 6) || (Op->OPRaw & 0xf8) == 0x50;
+   auto OperandSlot = [&]() { return Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->BranchOperand)); };
+@@ -1505,3 +1520,3 @@
+   const bool Return = Op->OPRaw == 0xc3 || Op->OPRaw == 0xc2;
+-  Ref Host = CheckedRAM(Op, Stack, 8, Push, Return);
++  Ref Host = CheckedRAM(Op, Stack, 8, Push, Return || Immediate);
+   Ref SP = LoadGPRRegister(X86State::REG_RSP);
+@@ -1515,3 +1530,4 @@
+     Ref Value;
+-    if (Call) Value = GetRelocatedPC(Op);
++    if (Immediate) Value = Constant(Op->Src[0].Literal());
++    else if (Call) Value = GetRelocatedPC(Op);
+     else if (Indirect) Value = _LoadMemGPR(Word, OperandSlot(), Word);
+@@ -1519,3 +1535,10 @@
+     Ref NewSP = Sub(Word, SP, Constant(8));
+-    _StoreMemGPRAutoTSO(Word, Host, Value, Word);
++    if (Immediate) {
++      // CheckedRAM allows byte alignment for these stores. STLR can
++      // fault on an unaligned address, so order an ordinary STR instead.
++      _Fence(FenceType::LoadStore);
++      _StoreMemGPR(Word, Host, Value, OpSize::i8Bit);
++    } else {
++      _StoreMemGPRAutoTSO(Word, Host, Value, Word);
++    }
+     StoreGPRRegister(X86State::REG_RSP, NewSP);

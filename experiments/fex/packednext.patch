@@ -1,0 +1,45 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -439,5 +439,6 @@
+     const auto& Operand = Op->Src[ToFloat ? 1 : 0];
+     const bool Sqrt = Map == 1 && Opcode == 0x51;
+-    const bool UnaryFP = Sqrt || (Map == 1 && Opcode == 0x5b && !PP);
++    const bool RoundDword = Map == 1 && Opcode == 0x5b && PP == 1 && !Memory;
++    const bool UnaryFP = Sqrt || RoundDword || (Map == 1 && Opcode == 0x5b && !PP);
+     const bool ScalarRoot = Sqrt && PP >= 2;
+     const auto& UnarySource = Op->Src[ScalarRoot ? 1 : 0];
+@@ -727,5 +728,5 @@
+     if (UnaryFP) {
+       constexpr auto V = OpSize::i128Bit;
+-      const bool FP64 = PP & 1;
++      const bool FP64 = Sqrt && (PP & 1);
+       const auto Element = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+       const auto Size = ScalarRoot ? Element : V;
+@@ -769,4 +770,27 @@
+           Result = _VFSqrt(V, Element, Value);
+         }
++      } else if (RoundDword) {
++        // VCVTPS2DQ xmm,xmm. ARM saturates on overflow and maps NaN to
++        // zero. Reject exceptional lanes by integer bits before FRINTI.
++        // The largest positive float below 2^31 is 0x4effffff. Its next
++        // magnitude is legal only with a negative sign (exact INT32_MIN).
++        auto Splat = [&](uint64_t Bits) { return _VDupFromGPR(V, Element, Constant(Bits)); };
++        auto Mag = _VAnd(V, Element, Value, Splat(0x7fffffff));
++        auto Limit = _VAdd(V, Element, Splat(0x4effffff), _VUShrI(V, Element, Value, 31));
++        auto Tiny = _VAnd(V, Element, _VCMPGT(V, Element, Splat(0x00800000), Mag), _VCMPGTZ(V, Element, Mag));
++        auto Invalid = _VOr(V, Element, Tiny, _VCMPGT(V, Element, Mag, Limit));
++        auto Bad = _VExtractToGPR(V, Element, _VUMaxV(V, Element, Invalid), 0);
++        auto Accept = CreateNewCodeBlockAfter(GetCurrentBlock());
++        auto Reject = CreateNewCodeBlockAfter(Accept);
++        CondJump(Bad, Reject, Accept, CondClass::NEQ);
++        SetCurrentCodeBlock(Reject);
++        StartNewBlock();
++        _StoreMemGPR(Word, Address(&Run->VectorRequest), Constant(1ULL << 17), Word);
++        Stop();
++        SetCurrentCodeBlock(Accept);
++        StartNewBlock();
++        // Request bit 18 already established nearest/even and default
++        // FPCR. Read the original source again on this side of the guard.
++        Result = _Vector_FToS(V, Element, Register());
+       } else {
+         Result = _Vector_SToF(V, Element, Value);

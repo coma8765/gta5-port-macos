@@ -34,7 +34,7 @@ if fused[:2] != (9, 6):
 # A retained interval's historical cause must not also appear in the
 # opcode breakdown, which reports observed refusals only.
 probe = subprocess.run([sys.argv[1], "--retained"], stderr=subprocess.PIPE, text=True,
-                       env={**os.environ, "PS5_FEX_COVERAGE": "0", "PS5_FEX_PROFIT": "1",
+                       env={**os.environ, "PS5_FEX_PRIMARY": "0", "PS5_FEX_COVERAGE": "0", "PS5_FEX_PROFIT": "1",
                             "PS5_FEX_VEX_PROFILE": "1"})
 sys.stderr.write(probe.stderr)
 probe.check_returncode()
@@ -59,6 +59,15 @@ for index, key in enumerate(("fallback_calls", "fallback_instructions", "fallbac
     if sum(c[index] for c in costs.values()) != stats[key]:
         raise RuntimeError(f"retained interval mismatch for {key}")
 
+probe = subprocess.run([sys.argv[1], "--groups"], stderr=subprocess.PIPE, text=True, check=True,
+                       env={**os.environ, "PS5_FEX_PRIMARY": "1", "PS5_FEX_COVERAGE": "0",
+                            "PS5_FEX_VEX_PROFILE": "1"})
+groups = record("FEX_OPCODES total ")
+if set(groups) != {"normal.unsupported.opd3.ext2.reg", "normal.unsupported.opd3.ext3.mem"}:
+    raise RuntimeError(f"incorrect group attribution {groups}")
+if [sum(c[i] for c in groups.values()) for i in range(3)] != record("FEX_FALLBACK total ")["normal.unsupported"]:
+    raise RuntimeError("group cost totals changed")
+
 # A nested ClearCache used to restore execute mode while CompileCode was
 # still copying code. Require actual generation past the initial cache.
 roll = subprocess.run([sys.argv[1], "--rollover"], stderr=subprocess.PIPE, text=True)
@@ -75,11 +84,15 @@ if emitted <= 16 * 1024 * 1024 or counters["native_instructions"] != 192 * 1024 
 for option, after, primary, banks in (("--coverage", 0, False, False),
                                      ("--coverage-guarded", 2, False, False),
                                      ("--coverage-guarded", 0, True, True),
-                                     ("--coverage", 0, True, False)):
+                                     ("--coverage", 0, True, False),
+                                     ("--prefix", 0, True, False),
+                                     ("--prefix", 0, True, True)):
+    prefix = option == "--prefix"
     diagnostic = subprocess.run(
         [sys.argv[1], option], stderr=subprocess.PIPE, text=True,
         env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_COVERAGE": str(int(not primary)),
              "PS5_FEX_PRIMARY": str(int(primary)), "PS5_FEX_BANKS": str(int(banks)),
+             "PS5_FEX_PREFIX_POLLS": str(int(prefix)),
              "PS5_FEX_COVERAGE_AFTER": str(after), "PS5_FEX_PRECISE_POLLS": "1"})
     sys.stderr.write(diagnostic.stderr)
     diagnostic.check_returncode()
@@ -87,12 +100,19 @@ for option, after, primary, banks in (("--coverage", 0, False, False),
     markers = [s for s in lines if s.startswith("FEX_COVERAGE ")]
     if markers != ([] if primary else [f"FEX_COVERAGE after={after} timing=excluded"]):
         raise RuntimeError("coverage activation boundary")
+    if lines.count("FEX_PREFIX_POLLS 1") != int(prefix):
+        raise RuntimeError("prefix reservation activation")
     samples = {}
     for line in lines:
         if line.startswith("FEX_FRAME "):
             seq, *values = map(int, line.split()[1:])
             samples[seq] = values[0], values[1], values[18]  # charged, native, fallback calls
-    for seq, expected in ((3, (201, 120, 80)), (4, (4, 1, 2)), (5, (22, 19, 0))):
+    checks = [(3, (201, 120, 80)), (4, (4, 1, 2)), (5, (22, 19, 0))]
+    if prefix:
+        # Three series of cuts after 1..6 instructions, then six complete
+        # poll-crossing runs. LAHF is the only fallback, at position five.
+        checks.append((6, (105, 87, 12)))
+    for seq, expected in checks:
         delta = tuple(b - a for a, b in zip(samples[seq-1], samples[seq]))
         if delta != expected:
             raise RuntimeError(f"coverage sample {seq} got {delta}, expected {expected}")

@@ -1,0 +1,126 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -611,5 +611,6 @@
+
+       if (Checked && (!Checked->PrecisePolls || !InstsInBlock)) {
+-        Thread->OpDispatcher->CheckedStart(Block.Entry, Block.Size, InstsInBlock);
++        Thread->OpDispatcher->CheckedStart(Block.Entry, Block.Size, InstsInBlock, true,
++                                          Checked->PrefixPolls && InstsInBlock > 1 ? Block.DecodedInstructions : nullptr);
+       }
+       if (InstsInBlock == 0) {
+@@ -632,4 +633,6 @@
+           if (Checked->PrecisePolls) {
+             Thread->OpDispatcher->CheckedStart(InstAddress, DecodedInfo->InstSize, 1, i == 0);
++          } else if (Checked->PrefixPolls && i) {
++            Thread->OpDispatcher->CheckedInterior(InstAddress, i, InstsInBlock - i);
+           }
+           Admission = Thread->OpDispatcher->CheckedFrontendOp(DecodedInfo, InstsInBlock - i);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -171,5 +171,6 @@
+ // Reserve once per linked block, or per instruction for precise polls.
+ // CondJump flushes register and lazy flag state on both outgoing edges.
+-void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry) {
++void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry,
++                                     const X86Tables::DecodedInst* Prefix) {
+   LastCheckedRAM = {}; // IR node addresses can be recycled between translations.
+   constexpr auto Word = OpSize::i64Bit;
+@@ -192,5 +193,8 @@
+   Ref Remaining = _LoadMemGPR(Word, Base, Word);
+   Ref Cancelled = _LoadMemGPR(OpSize::i8Bit, CancelPtr, OpSize::i8Bit);
+-  auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Count));
++  // In prefix mode a short reservation is valid up to instruction Remaining.
++  // A cut at index zero must still stop before entering the block.
++  if (Prefix) _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
++  auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Prefix ? 1 : Count));
+   auto Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
+   Bad = _Or(Word, Bad, Checkpoints(Base));
+@@ -205,4 +209,30 @@
+   SetCurrentCodeBlock(Stop);
+   StartNewBlock();
++  if (Prefix) {
++    // Only a checkpoint inside this block can shorten a nonempty prefix.
++    // Match precise mode's half-open instruction ranges, including a target
++    // inside an instruction. Never retain decoded instruction pointers.
++    auto Pair = LoadMemPair(RegClass::GPR, Word, Address(), offsetof(State, Stop));
++    auto A = Sub(Word, Pair.Low, Constant(PC));
++    auto B = Sub(Word, Pair.High, Constant(PC));
++    Ref Distance = _Select(Word, Word, CondClass::ULT, A, B, A, B);
++    Ref Index = Constant(0);
++    uint64_t Offset = 0;
++    for (uint64_t i = 1; i < Count; ++i) {
++      Offset += Prefix[i - 1].InstSize;
++      Index = _Select(Word, Word, CondClass::UGE, Distance, Constant(Offset), Constant(i), Index);
++    }
++    Ref Cut = Constant(reinterpret_cast<uint64_t>(&Run->CutIndex));
++    Ref Budget = _LoadMemGPR(Word, Cut, Word);
++    Ref First = _Select(Word, Word, CondClass::ULT, Index, Budget, Index, Budget);
++    _StoreMemGPR(Word, Cut, First, Word);
++    Ref Ptr = _LoadMemGPR(Word, Address(), _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
++    Ref Cancel = _LoadMemGPR(OpSize::i8Bit, Ptr, OpSize::i8Bit);
++    auto Reject = CreateNewCodeBlockAfter(Stop);
++    CondJump(_Or(Word, _Bfe(Word, 8, 0, Cancel), Select01(Word, CondClass::EQ, First, Constant(0))),
++             Reject, Body, CondClass::NEQ);
++    SetCurrentCodeBlock(Reject);
++    StartNewBlock();
++  }
+   // Empty precise blocks reserve nothing. CheckedRefund otherwise
+   // refunds a single instruction in precise mode or the entire block.
+@@ -218,4 +248,31 @@
+     _StoreMemGPR(Word, Counter, Add(Word, _LoadMemGPR(Word, Counter, Word), Constant(1)), Word);
+   }
++}
++
++void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Suffix) {
++  LastCheckedRAM = {};
++  constexpr auto Word = OpSize::i64Bit;
++  using State = HLE::CheckedRun;
++  static_assert(offsetof(State, CutIndex) == offsetof(State, Cancelled) + sizeof(uint64_t));
++  const auto Run = CTX->SyscallHandler->GetCheckedRun();
++  auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
++  auto Cancel = _LoadMemGPR(OpSize::i8Bit, Pair.Low, OpSize::i8Bit);
++  auto AtCut = Select01(Word, CondClass::EQ, Pair.High, Constant(Index));
++  auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
++  auto Stop = CreateNewCodeBlockAfter(Body);
++  CondJump(_Or(Word, _Bfe(Word, 8, 0, Cancel), AtCut), Stop, Body, CondClass::NEQ);
++  SetCurrentCodeBlock(Stop);
++  StartNewBlock();
++  // The full reservation may temporarily wrap on a short budget. This
++  // refund restores exactly zero at that cut. All other side exits use
++  // the same structural suffix, including lazy vector imports and faults.
++  CheckedRefund(Suffix);
++  // The adapter handles zero remaining, exact stops and cancellation first.
++  // Only a checkpoint inside an instruction needs the reference decoder.
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->GuardExit)), Constant(2), Word);
++  _StoreContextGPR(Word, _EntrypointOffset(Word, PC - Entry), offsetof(Core::CPUState, rip));
++  Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0});
++  SetCurrentCodeBlock(Body);
++  StartNewBlock();
+ }
+
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -129,5 +129,7 @@
+   uint64_t CheckedSuffix {};
+   void CheckedRefund(uint64_t Count);
+-  void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry = true);
++  void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry = true,
++                    const X86Tables::DecodedInst* Prefix = nullptr);
++  void CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Suffix);
+   void CheckedLogicalFlags(FEXCore::X86Tables::DecodedOp Op) {
+     // OPRaw also holds the second byte of near Jcc. Only accumulator
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -47,4 +47,6 @@
+   uint64_t Remaining, Stop, Service;
+   const uint8_t* Cancelled;
++#define FEXCORE_CHECKED_PREFIX_POLLS_V1 1
++  uint64_t CutIndex{};
+   uint64_t FaultAddress{}, FaultWidth{}, FaultPermission{}, CompiledBlocks{};
+   uint64_t Entered{}, GuardExit{};
+@@ -63,4 +65,5 @@
+   // Compile-time policy. Invalidate old code before changing it.
+   bool PrecisePolls{};
++  bool PrefixPolls{};
+   // One checked scalar or packed load across the square-root guard.
+   alignas(16) uint64_t RootOperand[2]{};

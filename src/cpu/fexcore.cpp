@@ -667,6 +667,16 @@ struct FexExecutor::Impl {
             case 0x65: mov_map = 6; continue;
             case 0x66: if (mov_map == 1) mov_map = 7; continue;
             case 0x89: case 0x8b: return (mov_map << 8) | op;
+            case 0x80: case 0x81: case 0x83: case 0xc0: case 0xc1:
+            case 0xd0: case 0xd1: case 0xd2: case 0xd3:
+            case 0xf6: case 0xf7: case 0xfe: case 0xff: {
+                // Split group refusals by ModR/M extension and operand class.
+                // Never fetch another page for telemetry or record addresses.
+                if (i + 1 == end) return 0x100u | op;
+                const unsigned modrm = src[i + 1];
+                const unsigned form = modrm >= 0xc0 ? 1 : 2;
+                return (form << 15) | (((modrm >> 3) & 7) << 12) | 0x100u | op;
+            }
             case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x67: case 0xf0: case 0xf2: case 0xf3: continue;
             case 0xc4: case 0xc5: return vex_key(src + i, end - i);
             case 0x0f:
@@ -717,6 +727,9 @@ struct FexExecutor::Impl {
                 std::snprintf(encoding, sizeof(encoding), "m%u.op%02x.pp%u.w%u.l%u.%s",
                     (key >> 14) & 31, (key >> 6) & 255, (key >> 3) & 3,
                     (key >> 2) & 1, (key >> 5) & 1, forms[key & 3]);
+            else if (key & (3u << 15))
+                std::snprintf(encoding, sizeof(encoding), "op%02x.ext%u.%s",
+                    key & 255, (key >> 12) & 7, forms[(key >> 15) & 3]);
             else if (key & 0xfff) {
                 static constexpr const char* maps[]{"", "", "0f", "0f38", "0f3a", "64", "65", "66"};
                 std::snprintf(encoding, sizeof(encoding), "op%s%02x", maps[(key >> 8) & 7], key & 255);
@@ -1276,6 +1289,14 @@ struct FexExecutor::Impl {
                 profit = false;
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
                 hooks.run.PrecisePolls = true;
+#ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
+                const auto* prefix = std::getenv("PS5_FEX_PREFIX_POLLS");
+                if (prefix && std::string_view(prefix) == "1") {
+                    hooks.run.PrecisePolls = false;
+                    hooks.run.PrefixPolls = true;
+                    std::fprintf(stderr, "FEX_PREFIX_POLLS 1\n");
+                }
+#endif
 #endif
             }
             const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
