@@ -1,3 +1,4 @@
+#include "runtime/service_index.hpp"
 #include "runtime/session.hpp"
 #include "runtime/generated_startup.hpp"
 #include "services/init_env.hpp"
@@ -191,7 +192,9 @@ void Session::retire(unsigned thread) {
     if (next == runnable.size()) next = 0;
 }
 
-Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return) {
+Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
+                        ServiceIndex* index) {
+    if (index && !allowed.empty()) throw std::invalid_argument("multiple_service_allowlists");
     using cpu::Reason;
     if (runnable.empty()) throw std::logic_error("no_runnable_threads");
     for (;;) {
@@ -219,9 +222,15 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
         if (fast) ++fast_service_returns;
         if (exit.reason == Reason::budget) continue;
         if (exit.reason == Reason::service) {
-            auto trap = std::find_if(allowed.begin(), allowed.end(),
-                                     [&](Trap t) { return t.pc == exit.trap_pc; });
-            if (exit.detail != "int3" || trap == allowed.end()) {
+            const Trap* trap = nullptr;
+            if (index) {
+                trap = index->find(exit.trap_pc);
+            } else {
+                const auto found = std::find_if(allowed.begin(), allowed.end(),
+                                                [&](Trap t) { return t.pc == exit.trap_pc; });
+                if (found != allowed.end()) trap = &*found;
+            }
+            if (exit.detail != "int3" || !trap) {
                 exit.reason = Reason::fault;
                 exit.detail = "unknown_service";
             } else if (trap->pc == UINT64_MAX || trap->resume_pc != trap->pc + 1 ||

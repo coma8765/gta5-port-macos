@@ -1,5 +1,6 @@
 #include "fixtures.hpp"
 #include "runtime/session.hpp"
+#include "runtime/service_index.hpp"
 
 #include <array>
 #include <filesystem>
@@ -7,6 +8,7 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 
 namespace {
 using namespace ps5::runtime;
@@ -88,6 +90,46 @@ void scheduling_controls() {
             check(event.thread == second && event.exit.reason == Reason::service &&
                   event.exit.trap_pc == trap.pc, "retired context ran again");
         }
+    }
+}
+
+void indexed_dispatch_controls() {
+    using namespace ps5::cpu;
+    constexpr uint64_t base = 0x400000;
+    constexpr uint8_t program[]{0xcc, 0xcc, 0xcc, 0xcc};
+    const std::array traps{Trap{base, base + 1}, Trap{base + 1, base + 2},
+                           Trap{base + 2, base + 4}, Trap{base + 2, base + 3}};
+    const DynamicImport ordinary{.binding = nullptr, .service = {}, .matches = true, .ordinary = true};
+    const std::unordered_map<uint64_t, DynamicImport> imports{
+        {base, ordinary}, {base + 1, {}}, {base + 3, ordinary}};
+    ServiceIndex index(traps, imports);
+    check(index.find(base) && index.ordinary() == &imports.at(base), "ordinary lookup");
+    check(index.find(base + 1) && !index.ordinary(), "stale ordinary on special trap");
+    check(index.find(base + 2) && !index.ordinary(), "trap without import");
+    check(index.find(base) && !index.find(base + 3) && !index.ordinary(), "unlisted import");
+
+    auto run = [&](unsigned offset, bool indexed) {
+        auto engine = unicorn();
+        engine->map(base, 4096, 5);
+        engine->write(base, program);
+        unsigned threads[]{engine->create({.rip = base + offset, .rax = 42, .rdi = 17})};
+        Session session(*engine, threads, 1, 4, Clock::now() + std::chrono::seconds(1));
+        auto event = indexed ? session.dispatch({}, 0, nullptr, &index) : session.dispatch(traps);
+        check(session.ticks() == 1 && event.thread == threads[0], "indexed scheduling");
+        if (offset >= 2)
+            check(session.dispatch().exit.reason == Reason::cancelled, "resumed rejected trap");
+        return event.exit;
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        auto reference = run(i, false);
+        auto actual = run(i, true);
+        check(actual.reason == reference.reason && actual.detail == reference.detail &&
+              actual.trap_pc == reference.trap_pc && actual.state.rip == reference.state.rip &&
+              actual.state.rax == reference.state.rax && actual.state.rdi == reference.state.rdi,
+              "indexed service diverged");
+        if (i < 2) check(actual.reason == Reason::service, "rejected allowed trap");
+        if (i == 2) check(actual.detail == "invalid_resume_pc", "duplicate bypassed first trap");
+        if (i == 3) check(actual.detail == "unknown_service", "import bypassed allowlist");
     }
 }
 
@@ -215,6 +257,7 @@ int main(int argc, char** argv) try {
     late_exits();
     scheduling_controls();
     dispatch_controls();
+    indexed_dispatch_controls();
     rejected_copy();
     auto first = compare(root, Fixture::A);
     compare(root, Fixture::B);

@@ -571,3 +571,10 @@ scalar and double argument reads, result writes and RAX publication at the
 runtime boundary. Return time includes dispatch and any engine-internal
 synchronization. Both are subsets of total time. `checked` counts successful
 checked RET shortcuts. Timer overhead is included in totals.
+
+Set `PS5_SERVICE_INDEX=1` to index the live ordinary service drain when
+dynamic AGC and fast service returns are enabled. Unset it for linear lookup.
+A trap PC selects the first matching allowlist entry and its ordinary import,
+if present. Dedicated handlers and declined calls still go through the full
+checkpoint. The same live validation, register writes, checked RET and engine
+fallback run in both modes. No service timing is required to use the index.

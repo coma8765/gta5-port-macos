@@ -248,7 +248,7 @@ public:
     Session& operator=(const Session&) = delete;
 
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0,
-                   const Event* checked_return = nullptr);
+                   const Event* checked_return = nullptr, class ServiceIndex* index = nullptr);
     // Optional per-session counters for validated service entries.
     std::unordered_map<uint64_t, uint64_t> trace_counts;
     void enable_fast_service_ret() { fast_service_ret = true; }
