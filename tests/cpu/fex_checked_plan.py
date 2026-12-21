@@ -8,14 +8,18 @@ import sys
 import tempfile
 
 
-def run(path, mode="", *, warm=False, multi="1"):
+def run(path, mode="", *, warm=False, multi="1", tlb=None):
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1",
                PS5_FEX_COVERAGE="0", PS5_FEX_PREFIX_POLLS="0", PS5_FEX_BANKS="1",
                PS5_FEX_MULTIBLOCK=multi, PS5_FEX_CHECKED_PLAN=str(path))
+    if tlb is not None:
+        env.update(PS5_FEX_RAM_INLINE="1", PS5_FEX_FAST_TLB=tlb)
     result = subprocess.run([sys.argv[1], mode], env=env, capture_output=True, text=True)
     if result.returncode == 77:
         sys.exit(77)
     log = result.stderr
+    if tlb is not None and log.splitlines().count("FEX_FAST_TLB 1") != int(tlb):
+        raise RuntimeError("unexpected TLB policy")
     if result.returncode:
         sys.stderr.write(log)
         result.check_returncode()
@@ -57,3 +61,11 @@ with tempfile.TemporaryDirectory() as folder:
     plan.write_bytes(original)
     link.symlink_to(plan)
     run(link)
+    for setting, other in (("0", "1"), ("1", "0")):
+        keyed = Path(folder) / ("tlb-" + setting)
+        run(keyed, "train", tlb=setting)
+        saved = keyed.read_bytes()
+        run(keyed, tlb=other)
+        if keyed.read_bytes() != saved:
+            raise RuntimeError("other TLB policy replaced the plan")
+        run(keyed, warm=True, tlb=setting)
