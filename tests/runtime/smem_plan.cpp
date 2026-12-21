@@ -109,11 +109,31 @@ void invalid_programs() {
     nops.push_back(endpgm);
     reject([&] { plan_program(nops, 0, descriptor); });
     std::vector<Word> reads;
-    for (unsigned n = 0; n < 4096; ++n) reads.insert(reads.end(), {load[0], load[1]});
+    for (unsigned n = 0; n < 4096; ++n) reads.insert(reads.end(), {load[0], load[1], 0xbf8cc07fu});
     reads.push_back(endpgm);
     check(plan_program(reads, 0, descriptor).size() == 4096, "valid read budget");
-    reads.insert(reads.begin(), {load[0], load[1]});
-    reject([&] { plan_program(reads, 0, descriptor); });
+    reads.insert(reads.begin(), {load[0], load[1], 0xbf8cc07fu});
+    reject([&] { plan_program(reads, 0, descriptor); }, "planner_budget");
+}
+
+void pending_writes() {
+    constexpr std::array<Word, 8> users{0x5000, 0x100000, 1, 0x4dfac, 0x90000, 0, 0xa0000, 0};
+    constexpr Word wait = 0xbf8cc07f;
+    // s[32:35] from two different roots, or just its final one or two words.
+    constexpr Word first = 0xf4080802, second = 0xf4080803;
+    constexpr Word single = 0xf40008c2, pair = 0xf4040882, buffer = 0xf42008c0;
+    for (Word load : {first, single, pair, buffer}) {
+        const std::array code{load, null_offset, second, null_offset, wait, endpgm};
+        reject([&] { plan_program(code, 0, users); }, "smem_pending_write");
+    }
+    constexpr std::array waited{first, null_offset, wait, second, null_offset, wait, endpgm};
+    check(plan_program(waited, 0, users) == Plan{{0x90000, 16, 0x90000}, {0xa0000, 16, 0xa0000}},
+          "waited overwrite");
+    // Only the taken path writes s35. The join must retain that pending bit
+    // even if the path with no outstanding write reached the second load first.
+    constexpr std::array branch{0xbf840001u, 0xbf820002u, single, null_offset,
+                                second, null_offset, wait, endpgm};
+    reject([&] { plan_program(branch, 0, users); }, "smem_pending_write");
 }
 
 void assembled_shaders() {
@@ -208,6 +228,7 @@ void draw() {
 int main() try {
     programs();
     invalid_programs();
+    pending_writes();
     assembled_shaders();
     draw();
     dependent_loads();
