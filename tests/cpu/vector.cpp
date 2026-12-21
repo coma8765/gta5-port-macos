@@ -927,6 +927,80 @@ void scoped_divide(bool guarded) {
     }
 }
 
+void scalar_multiply_indexed(bool guarded) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
+        0xc5, 0xfe, 0x6f, 0x57, 0x20, // vmovdqu 32(%rdi),%ymm2
+        0xc5, 0xfa, 0x59, 0x14, 0x87, // vmulss (%rdi,%rax,4),%xmm0,%xmm2
+        0xc5, 0xfe, 0x7f, 0x07,
+        0xc5, 0xfe, 0x7f, 0x57, 0x20,
+        0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    const Words lhs{0x40400000, 11, 12, 13, 14, 15, 16, 17}; // 3
+    const Words dst{0x40a00000, 21, 22, 23, 24, 25, 26, 27}; // 5
+    const Words rhs{0x40800000, 0x40000000}; // choose 2 at byte offset 68
+    cpu->write(data, std::bit_cast<Ymm>(lhs));
+    cpu->write(data + 32, std::bit_cast<Ymm>(dst));
+    cpu->write(data + 64, std::bit_cast<Ymm>(rhs));
+    const auto thread = cpu->create({.rip = code, .rax = 17, .rdi = data});
+    const auto step = run(*cpu, thread, 3);
+    check(step.reason == Reason::budget && step.state.rip == code + 14, "indexed VMULSS budget");
+    check(run(*cpu, thread).reason == Reason::service, "indexed VMULSS resume");
+    const auto result = std::bit_cast<Words>(read(*cpu, data + 32));
+    check(result[0] == 0x40c00000, "indexed VMULSS expected 3 * 2");
+    check(result == Words{0x40c00000, 11, 12, 13}, "indexed VMULSS merge or upper clearing");
+    check(read(*cpu, data) == std::bit_cast<Ymm>(lhs) &&
+          read(*cpu, data + 64) == std::bit_cast<Ymm>(rhs), "indexed VMULSS changed operands");
+}
+
+void scalar_binary_page_edge(bool guarded) {
+    constexpr uint64_t edge = data + page;
+    for (uint8_t opcode : {0x59, 0x5c}) for (bool crosses : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20,
+            // VEX3.W1, first source xmm1, destination xmm0, last float via RIP.
+            0xc4, 0xe1, 0xf2, opcode, 0x05, uint8_t(crosses ? 0xeb : 0xea), 0x1f, 0, 0,
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Words{0x40000000}));
+        cpu->write(data + 32, std::bit_cast<Ymm>(Words{0x40400000, 1, 2, 3, 4, 5, 6, 7}));
+        cpu->write(edge - 4, std::bit_cast<std::array<uint8_t, 4>>(5.f));
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        const auto step = run(*cpu, id);
+        if (crosses) {
+            check(step.reason == Reason::fault && step.state.rip == code + 9 &&
+                  step.detail == "read_unmapped" && step.fault_address == edge - 3 &&
+                  cpu->scalar_args(id) == std::array<float, 2>{2.f, 3.f}, "scalar m32 fault");
+        } else {
+            const auto expected = std::bit_cast<uint32_t>(opcode == 0x59 ? 15.f : -2.f);
+            check(step.reason == Reason::service &&
+                  read(*cpu, data) == std::bit_cast<Ymm>(Words{expected, 1, 2, 3}), "scalar m32 edge");
+        }
+    }
+}
+
+void scalar_subtract_alias(bool guarded) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x27,       // vmovdqu (%rdi),%ymm4
+        0xc5, 0xfe, 0x6f, 0x47, 0x20, // vmovdqu 32(%rdi),%ymm0
+        0xc5, 0xda, 0x5c, 0xc0,       // vsubss %xmm0,%xmm4,%xmm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x40,
+        0xc5, 0xda, 0x5c, 0x47, 0x20, // vsubss 32(%rdi),%xmm4,%xmm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x60, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    cpu->write(data, std::bit_cast<Ymm>(Words{0x40400000, 11, 12, 13, 14, 15, 16, 17}));
+    cpu->write(data + 32, std::bit_cast<Ymm>(Words{0x40a00000, 21, 22, 23, 24, 25, 26, 27}));
+    const auto thread = cpu->create({.rip = code, .rdi = data});
+    check(run(*cpu, thread).reason == Reason::service, "VSUBSS execution");
+    const auto expected = std::bit_cast<Ymm>(Words{0xc0000000, 11, 12, 13}); // 3 - 5
+    check(read(*cpu, data + 64) == expected, "VSUBSS RHS alias");
+    check(read(*cpu, data + 96) == expected, "VSUBSS memory");
+}
+
 void scalar_multiply_rhs_alias(bool guarded) {
     auto trial = [guarded](uint32_t a, uint32_t b, uint32_t expected, uint32_t flags) {
         auto cpu = program({
@@ -1180,6 +1254,77 @@ void packed_float_boundaries() {
     status = 0x9f80;
     check(detail::packed_float(0x58, 0, 0, {}, {}, result, status) &&
           result == input && status == 0x9f80, "unsupported controls changed state");
+}
+
+void packed_float_xmm(bool guarded) {
+    constexpr uint64_t edge = data + page;
+    // Dirty upper halves include signaling NaNs. Only four lanes contribute flags.
+    constexpr Words lhs{0x40400000, 0xc0000000, 0x3f800000, 0x40800000,
+                        0x7f800001, 0x7f800000, 1, 0xff800000};
+    constexpr Words rhs{0x40000000, 0x40a00000, 0x3f800000, 0x40000000,
+                        0x7f800002, 0, 1, 0xff800000};
+    auto trial = [&](uint8_t opcode, Words expected) {
+        for (bool memory : {false, true}) for (bool crosses : {false, true}) {
+            if (!memory && crosses) continue;
+            // Register form aliases the right operand, e.g. vmulps %xmm0,%xmm2,%xmm0.
+            // VEX3 memory form addresses -8(%rsi,%rax,4) at the end of the page.
+            auto cpu = program({
+                0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
+                0xc5, 0xfe, 0x6f, 0x57, 0x20, // vmovdqu 32(%rdi),%ymm2
+            });
+            const std::vector<uint8_t> op = memory
+                ? std::vector<uint8_t>{0xc4, 0xe1, 0x68, opcode, 0x44, 0x86, 0xf8}
+                : std::vector<uint8_t>{0xc5, 0xe8, opcode, 0xc0};
+            cpu->write(code + 9, op);
+            constexpr uint8_t stores[]{
+                0xc5, 0xfe, 0x7f, 0x07,       // vmovdqu %ymm0,(%rdi)
+                0xc5, 0xfe, 0x7f, 0x57, 0x20, // vmovdqu %ymm2,32(%rdi)
+                0x0f, 0xae, 0x5f, 0x40, 0xcc, // stmxcsr 64(%rdi)
+            };
+            cpu->write(code + 9 + op.size(), stores);
+            if (guarded) enable_native_instruction_guard(*cpu);
+            const auto dst = memory ? Words{0x40e00000, 11, 12, 13, 14, 15, 16, 17} : rhs;
+            cpu->write(data, std::bit_cast<Ymm>(dst));
+            cpu->write(data + 32, std::bit_cast<Ymm>(lhs));
+            const auto operand = std::bit_cast<Ymm>(rhs);
+            cpu->write(edge - 16, std::span(operand).first(16));
+            const auto id = cpu->create({.rip = code, .rax = 5, .rdi = data, .rsi = edge - 28 + crosses});
+            const auto step = run(*cpu, id, 3);
+            if (crosses) {
+                check(step.reason == Reason::fault && step.state.rip == code + 9 &&
+                      step.detail == "read_unmapped" && step.fault_address == edge - 15 &&
+                      cpu->scalar_args(id)[0] == 7.f, "packed XMM m128 fault");
+                continue;
+            }
+            check(step.reason == Reason::budget && step.state.rip == code + 9 + op.size(),
+                  "packed XMM instruction budget");
+            check(run(*cpu, id).reason == Reason::service, "packed XMM resume");
+            check(read(*cpu, data) == std::bit_cast<Ymm>(expected), "packed XMM result or upper clearing");
+            check(read(*cpu, data + 32) == std::bit_cast<Ymm>(lhs), "packed XMM changed lhs");
+            check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == 0x1f80, "packed XMM inactive flags");
+        }
+    };
+    trial(0x59, {0x40c00000, 0xc1200000, 0x3f800000, 0x41000000}); // 6, -10, 1, 8
+    trial(0x58, {0x40a00000, 0x40400000, 0x40000000, 0x40c00000}); // 5, 3, 2, 6
+    trial(0x5c, {0x3f800000, 0xc0e00000, 0, 0x40000000});          // 1, -7, 0, 2
+
+    // Keep a pre-existing divide-by-zero flag, add invalid in lane 2 and inexact in lane 3.
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07,
+        0xc5, 0xfe, 0x6f, 0x57, 0x20,
+        0x0f, 0xae, 0x57, 0x40, // ldmxcsr 64(%rdi)
+        0xc5, 0xe8, 0x59, 0xc0,
+        0xc5, 0xfe, 0x7f, 0x07,
+        0x0f, 0xae, 0x5f, 0x40, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    cpu->write(data, std::bit_cast<Ymm>(Words{0, 0, 0, 0x3f800001, 1, 2, 3, 4}));
+    cpu->write(data + 32, std::bit_cast<Ymm>(Words{0, 0, 0x7f800000, 0x3f800001}));
+    cpu->write(data + 64, std::bit_cast<Ymm>(Words{0x1f84}));
+    const auto id = cpu->create({.rip = code, .rdi = data});
+    check(run(*cpu, id).reason == Reason::service &&
+          read(*cpu, data) == std::bit_cast<Ymm>(Words{0, 0, 0xffc00000, 0x3f800002}) &&
+          std::bit_cast<Words>(read(*cpu, data + 64))[0] == 0x1fa5, "packed XMM sticky flags");
 }
 
 void packed_float_lanes(bool guarded) {
@@ -2917,10 +3062,14 @@ int main(int argc, char** argv) try {
     saved_double();
     scalar_moves();
     for (bool guarded : {false, true}) {
+        packed_float_xmm(guarded);
         packed_float_lanes(guarded);
         scalar_add_divide(guarded);
         scalar_double_rhs_alias(guarded);
         scoped_divide(guarded);
+        scalar_multiply_indexed(guarded);
+        scalar_subtract_alias(guarded);
+        scalar_binary_page_edge(guarded);
         scalar_multiply_rhs_alias(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);

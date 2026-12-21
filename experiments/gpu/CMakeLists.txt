@@ -273,6 +273,9 @@ if(BUILD_TESTING)
     target_link_libraries(gpu_generic_vertex_range_test PRIVATE ps5_gpu)
     add_test(NAME gpu.generic.vertex_range COMMAND gpu_generic_vertex_range_test)
 
+    add_executable(gpu_indexed_attributes_test ../../tests/gpu/indexed_attributes.cpp)
+    target_link_libraries(gpu_indexed_attributes_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.indexed_attributes COMMAND gpu_indexed_attributes_test)
 endif()
 
 if(BUILD_TESTING)

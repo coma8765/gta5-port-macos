@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -43,34 +44,45 @@ inline void publish_releases(std::span<const ReleaseWrite> writes, auto&& store)
 // AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp, ReleaseMemValue
 // and DecodeLabelWrite. Scoped queues have no outstanding work. Only
 // timestamp and immediate releases without interrupts can retire inline.
-inline size_t execute_scoped_releases(cpu::Engine& engine, const services::ScopedMap& mappings,
+namespace scoped_detail {
+inline bool inline_release(const uint32_t* p) {
+    // Event 0x28, index 5, no GCR operations, memory destination.
+    // Cache policy does not alter the label value on shared host memory.
+    return p[0] == 0xc0064900 && (p[1] & ~0x06000000u) == 0x528 &&
+           (p[2] == (3u << 29) || p[2] == (2u << 29)) && !p[7];
+}
+
+inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMap& mappings,
                                       const gpu::SubmissionCapture& capture, auto&& clock_ticks,
-                                      uint64_t descriptor = 0) {
+                                      uint64_t descriptor, size_t first) {
     const auto& words = capture.commands.words;
     const auto base = capture.commands.address;
     const auto bytes = words.size() * sizeof(uint32_t);
     const bool compute = capture.queue_id > compute_begin && capture.queue_id <= compute_end;
     if (capture.origin != gpu::Origin::live || (capture.queue_id != 1 && !compute) || !capture.sequence ||
-        words.empty() || words.size() > gpu::max_submission_words || words.size() % 8 ||
+        words.empty() || words.size() > gpu::max_submission_words || first >= words.size() || (words.size() - first) % 8 ||
         base % 4 || !mappings.owns_virtual(base, bytes) || !engine.gpu_readable(base, bytes))
         throw std::runtime_error("unsupported_scoped_submission");
     auto& memory = engine.memory();
-    using scoped_detail::ReleaseWrite;
+    // A state-only prefix still belongs to the immutable command range.
+    if (first) {
+        std::vector<uint8_t> live(first * sizeof(uint32_t));
+        if (memory.read(base, live) != cpu::CopyResult::ok ||
+            std::memcmp(live.data(), words.data(), live.size()))
+            throw std::runtime_error("stale_scoped_commands");
+    }
     std::vector<ReleaseWrite> writes;
-    writes.reserve(words.size() / 8);
+    writes.reserve((words.size() - first) / 8);
     auto combine = [](uint32_t lo, uint32_t hi) { return lo | (uint64_t(hi) << 32); };
-    for (size_t i = 0; i < words.size(); i += 8) {
+    for (size_t i = first; i < words.size(); i += 8) {
         std::array<uint8_t, 32> live{};
         if (memory.read(base + i * 4, live) != cpu::CopyResult::ok ||
             !std::ranges::equal(std::bit_cast<std::array<uint32_t, 8>>(live),
                                 std::span(words).subspan(i, 8)))
             throw std::runtime_error("stale_scoped_commands");
         const auto* p = words.data() + i;
-        // Event 0x28, index 5, no GCR operations, memory destination.
-        // Cache policy does not alter the label value on shared host memory.
         const bool timestamp = p[2] == (3u << 29);
-        if (p[0] != 0xc0064900 || (p[1] & ~0x06000000u) != 0x528 ||
-            (!timestamp && p[2] != (2u << 29)) || p[7])
+        if (!inline_release(p))
             throw std::runtime_error("unsupported_scoped_submission");
         const auto address = combine(p[3], p[4]);
         if (!address) continue;
@@ -91,6 +103,64 @@ inline size_t execute_scoped_releases(cpu::Engine& engine, const services::Scope
     scoped_detail::publish_releases(writes, [&](uint64_t address, const auto& data) {
         return memory.write(address, data);
     });
-    return words.size() / 8;
+    return (words.size() - first) / 8;
 }
+}
+
+inline size_t execute_scoped_releases(cpu::Engine& engine, const services::ScopedMap& mappings,
+                                      const gpu::SubmissionCapture& capture, auto&& clock_ticks,
+                                      uint64_t descriptor = 0) {
+    return scoped_detail::execute_release_tail(engine, mappings, capture, clock_ticks, descriptor, 0);
+}
+
+// Queue 1 may set COMPUTE_USER_DATA_0..15 before a release-only tail.
+// No dispatch is implied. Publish the register changes only after the labels.
+struct ScopedQueueRegisters {
+    std::array<uint32_t, 16> words{};
+    std::array<bool, 16> present{};
+
+    template<class A> void checkpoint(A& ar) { ar(words, present); }
+
+    // Mixed graphics streams can begin with the same register writes.
+    // Select this path only for a complete, non-interrupting release tail.
+    static bool matches(const gpu::SubmissionCapture& capture) {
+        const auto& commands = capture.commands.words;
+        const size_t first = register_prefix(capture, nullptr);
+        if (!first || first == commands.size() || (commands.size() - first) % 8) return false;
+        for (size_t i = first; i < commands.size(); i += 8)
+            if (!scoped_detail::inline_release(commands.data() + i)) return false;
+        return true;
+    }
+
+    size_t execute(cpu::Engine& engine, const services::ScopedMap& mappings,
+                   const gpu::SubmissionCapture& capture, auto&& clock_ticks,
+                   uint64_t descriptor = 0) {
+        auto pending = *this;
+        const auto first = register_prefix(capture, &pending);
+        if (!first) throw std::runtime_error("unsupported_scoped_submission");
+        const auto releases = scoped_detail::execute_release_tail(engine, mappings, capture, clock_ticks, descriptor, first);
+        *this = pending;
+        return releases;
+    }
+
+private:
+    static size_t register_prefix(const gpu::SubmissionCapture& capture, ScopedQueueRegisters* pending) {
+        const auto& commands = capture.commands.words;
+        if (capture.queue_id != 1 || commands.size() > gpu::max_submission_words) return 0;
+        size_t i = 0;
+        while (i < commands.size() && (commands[i] & 0xc000ffffu) == 0xc0007600u) {
+            const size_t count = (commands[i] >> 16) & 0x3fffu;
+            if (!count || count + 2 > commands.size() - i) return 0;
+            const auto reg = commands[i + 1];
+            if (reg < 0x240 || reg >= 0x250 || count > 0x250 - reg) return 0;
+            if (pending) {
+                const auto slot = reg - 0x240;
+                std::copy_n(commands.begin() + i + 2, count, pending->words.begin() + slot);
+                std::fill_n(pending->present.begin() + slot, count, true);
+            }
+            i += count + 2;
+        }
+        return i;
+    }
+};
 }

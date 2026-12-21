@@ -123,6 +123,22 @@ int main() {
     check(memory.words[1] == 0xab0001 && !call(acquire, 8));
     reject("invalid_scoped_cxx_read", [&] { call(acquire, UINT64_MAX); });
 
+    // Two worker initializers may complete in acquisition order. Each
+    // worker still has to release its own innermost guard first.
+    auto worker = [&](std::string_view nid, uint64_t address, uint64_t fs) {
+        return cxx.dispatch(nid, memory, {.fs = fs, .rdi = address});
+    };
+    check(worker(acquire, 640, 1) == 1 && worker(acquire, 648, 2) == 1);
+    reject("scoped_lock_wait", [&] { worker(acquire, 640, 2); });
+    reject("invalid_scoped_guard_owner", [&] { worker(release, 648, 1); });
+    reject("invalid_scoped_guard_owner", [&] { worker(abort_guard, 640, 2); });
+    check(memory.words[80] == 0x100 && memory.words[81] == 0x100);
+    worker(release, 640, 1);
+    check(!worker(acquire, 640, 2) && memory.words[81] == 0x100);
+    worker(abort_guard, 648, 2);
+    check(worker(acquire, 648, 1) == 1);
+    worker(release, 648, 1);
+
     for (size_t i = 0; i < 64; ++i) check(call(acquire, 1024 + 8 * i) == 1);
     reject("scoped_guard_busy", [&] { call(acquire, 1536); });
     check(!memory.words[192]);

@@ -52,6 +52,20 @@ int main() try {
     auto make = [=](std::vector<uint32_t> words) {
         return gpu::SubmissionCapture{gpu::Origin::live, 1, 1, 0x7000, {base+8192, std::move(words)}, {}, {}, {}};
     };
+    // A banked GE_INDEX_TYPE controls both offset and byte extent.
+    for (auto [type, width] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{0, 2}, {1, 4}, {2, 1}}}) {
+        auto draw = make({0xc0012600, indices, 0, 0xc0017a00, 0x20000243, 0x400 | type,
+                          0xc0033500, 6, 1, 6, 0});
+        auto proof = capture_resources(*engine, mappings, draw, shaders);
+        check(proof.missing.empty() && draw.resources.size() == 1);
+        check(draw.resources[0].address == indices + width && draw.resources[0].bytes.size() == 6 * width);
+    }
+    for (uint32_t selector : {0x10000243u, 0x30000243u, 0x10000242u}) {
+        auto draw = make({0xc0012600, indices, 0, 0xc0017a00, selector, 1,
+                          0xc0033500, 6, 0, 6, 0});
+        auto proof = capture_resources(*engine, mappings, draw, shaders);
+        check(proof.missing.size() == 1 && proof.missing[0].address == indices && draw.resources.empty());
+    }
     auto first = make({0xc0036300, table, 0, 0x80000000, 4,
                        0xc0087600, 0x0c, texture >> 8, 56u << 20, 0, 0x91b00fac, 0, 0x700000, 0, 0,
                        0xc0016900, 0x318, target >> 8,
@@ -74,6 +88,33 @@ int main() try {
         auto it = std::ranges::find(second.resources, address, &gpu::Resource::address);
         check(it != second.resources.end() && it->bytes.size() == bytes && it->bytes[0] == value);
     };
+    {
+        auto primitive = blob;
+        primitive[22] = 2u << 16;
+        primitive[24] = 0xc8;
+        primitive[26] = 0xc9;
+        write(header + 256, primitive);
+        write(code + 256, uint32_t(0xbf810000));
+        check(!shaders.create(engine->memory(), slot+16, header+256, code+256, [](auto...) { return true; }));
+        constexpr uint32_t uniform = base + 0x400000, meta = uniform + 128, stream = uniform + 256;
+        write(meta, std::array<uint32_t,4>{77*128+96, (16<<14)+64*128+32,
+                                       (24<<14)+64*128+32, (32<<14)+56*128+96});
+        write(meta+16, std::array<uint32_t,4>{stream, 40<<16, 4, 0x5204});
+        write(meta+32, std::array<uint32_t,3>{0,1,2});
+        write(stream+40, uint32_t(32));
+        auto indexed = make({0xc0027600, 0xc8, (code+256)>>8, 0,
+                             0xc0097600, 0x8b, 0x30010, uniform, 0x100000, 4, 0x4dfac, meta+16, 0, meta, 0,
+                             0xc0017a00, 0x10000242, 4, 0xc0017900, 0x24a, 1,
+                             0xc0012600, meta+32, 0, 0xc0017a00, 0x20000243, 0x401,
+                             0xc0033500, 3, 0, 3, 0});
+        auto proof = capture_resources(*engine, mappings, indexed, shaders);
+        check(proof.missing.empty() && proof.overflow.empty());
+        std::swap(indexed, second);
+        verify(stream+40, 120, 32);
+        verify(meta, 16, uint8_t(77*128+96));
+        verify(meta+16, 16, uint8_t(stream));
+        std::swap(indexed, second);
+    }
     verify(indices, 6, 99);
     verify(label, 8, 77);
     verify(code, 16, 0);
@@ -95,6 +136,15 @@ int main() try {
     verify(vertices, 96, 87);
     verify(texture, 256, 61);
     verify(target, 256, 62);
+    for (uint32_t extent : {0u, 8u}) {
+        second = make({0xc0087600, 0x0c, texture >> 8, 56u << 20, (extent << 14) | (extent >> 2),
+                       0x90100fac, 0, 0x700000, 0, 0, 0xc0012d00, 3, 2});
+        check(capture_resources(*engine, mappings, second, shaders).missing.empty());
+        verify(texture, extent ? 1024 : 256, 61);
+    }
+    second = make({0xc0087600, 0x0c, texture >> 8, 56u << 20, 0,
+                   0x90100fac, 1, 0x700000, 0, 0, 0xc0012d00, 3, 2});
+    check(capture_resources(*engine, mappings, second, shaders).missing.size() == 1);
     // A predicated IB may be skipped. Capture resources in both cases
     // without using the pre-submit value of the GPU predicate to decide.
     constexpr auto ib = base + 1024;

@@ -147,7 +147,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    ScopedQueueRegisters queue_registers;
     services::ScopedAudio audio;
+    services::ScopedAjm ajm;
     services::ScopedPad pad;
     services::ScopedUser users;
     services::ScopedWeb web;
@@ -241,9 +243,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         engine.checkpoint_state(ar);
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
-           cxx, vm, direct, mappings, video, audio, pad, users, web, offline, resolver, np, intent, json,
+           cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, offline, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
-           posix, flags, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
+           posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
     auto transfer = [&](bool load) {
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
@@ -481,6 +483,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (release_only) {
                     progress.retired_releases += execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "release_only";
+                } else if (!compute && !video.fresh_graphics() && ScopedQueueRegisters::matches(capture)) {
+                    progress.retired_releases += queue_registers.execute(
+                        engine, mappings, capture, clock_ticks, descriptor);
+                    progress.submission = "registers_and_releases";
                 } else {
                     ScopedSyncResult result;
                     bool graphics = false;
@@ -683,6 +689,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = agc_acquire_standalone(engine, regs);
                     ++progress.acquire_packets;
                 } else throw std::runtime_error("unsupported_scoped_service");
+            } else if (b.required.module && scoped_ajm_call(pc, *b.required.module, nid)) {
+                value = ajm.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module && scoped_audio_call(pc, *b.required.module, nid)) {
                 if (schedule.delay(event, progress.caller, audio.delay_us(nid, regs))) continue;
                 value = audio.dispatch(nid, engine.memory(), regs);
@@ -911,7 +919,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services11-uds-events/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services15-worker-guards/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

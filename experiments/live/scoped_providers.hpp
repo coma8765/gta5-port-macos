@@ -8,6 +8,7 @@
 #include "services/scoped_playgo.hpp"
 #include "services/scoped_ampr.hpp"
 #include "services/scoped_audio.hpp"
+#include "services/scoped_ajm.hpp"
 #include "services/scoped_dialogs.hpp"
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
@@ -43,6 +44,14 @@ inline constexpr uint64_t object_base = 0x62000000;
 inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
 inline constexpr uint64_t audio_offset = 0x680, audio2_offset = 0x6a0;
+
+inline constexpr uint64_t ajm_offset = 0x6c0;
+inline bool scoped_ajm_call(uint64_t pc, std::string_view module, std::string_view nid) {
+    if (module != "libSceAjm.native.prx") return false;
+    const auto delta = pc - (scoped_services + ajm_offset);
+    const auto& ids = services::scoped_ajm_nids;
+    return !(delta % 2) && delta / 2 < ids.size() && ids[delta / 2] == nid;
+}
 
 inline bool scoped_audio_call(uint64_t pc, std::string_view module, std::string_view nid) {
     if (module != "libSceAudioOut.prx") return false;
@@ -223,6 +232,11 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
+        }
+        if (dep.dependency == "libSceAjm.native.prx" && dep.module == "libSceAjm" &&
+            dep.library == "libSceAjm" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
+            dep.startup = NativeStartup::stateless;
+            install_group(services::scoped_ajm_nids, ajm_offset);
         }
         if (dep.dependency == "libSceAudioOut.prx" && dep.module == "libSceAudioOut") {
             if (dep.library == "libSceAudioOut") install_group(services::scoped_audio_nids, audio_offset);

@@ -683,6 +683,19 @@ int main() try {
               scoped_worker_operation("3kg7rT0NQIs") == "FJrT5LuUBAU" &&
               scoped_worker_operation("YvmY5Jf0VYU") == "YvmY5Jf0VYU", "worker aliases");
     }
+    {
+        const auto ajm = std::ranges::find(actual.native_dependencies, "libSceAjm", &NativeDependency::library);
+        check(ajm != actual.native_dependencies.end() && ajm->dependency == "libSceAjm.native.prx" &&
+              ajm->module == "libSceAjm" && ajm->startup == NativeStartup::stateless &&
+              ajm->exports.size() == services::scoped_ajm_nids.size(), "AJM identity");
+        for (auto nid : services::scoped_ajm_nids) {
+            const auto entry = std::ranges::find(ajm->exports, nid, &NativeExport::nid);
+            check(entry != ajm->exports.end() && scoped_ajm_call(entry->address, ajm->dependency, nid) &&
+                  !scoped_ajm_call(entry->address + 1, ajm->dependency, nid) &&
+                  !scoped_ajm_call(entry->address + 2, ajm->dependency, nid) &&
+                  !scoped_ajm_call(entry->address, "other.prx", nid), "AJM trap identity");
+        }
+    }
     auto check_audio = [&](std::string_view name, const auto& ids) {
         const auto dep = std::ranges::find(actual.native_dependencies, name, &NativeDependency::library);
         check(dep != actual.native_dependencies.end() && dep->dependency == "libSceAudioOut.prx" &&
