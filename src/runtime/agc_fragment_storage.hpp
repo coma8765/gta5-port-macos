@@ -41,21 +41,33 @@ inline std::optional<gpu::BufferRange> phase_prefix(
 
 inline gpu::DrawRequirements missing_storage_prefixes(const gpu::SubmissionCapture& capture,
                                                       const gpu::FrameCommands& frame,
-                                                      std::span<const gpu::Snapshot> snapshots) {
+                                                      std::span<const gpu::Snapshot> snapshots,
+                                                      bool reuse = false) {
     gpu::DrawRequirements plan;
+    bool validated = false;
     for (const auto& event : frame.events) {
         const auto* draw = std::get_if<gpu::CommandEvent>(&event);
         if (!draw || draw->kind != gpu::CommandKind::draw) continue;
-        const auto program = gpu::fragment_resource::bound_entry(capture, *draw, false);
+        // Only the immutable submission proof is shared. Resolve every draw
+        // against its own register state, including changes between draws.
+        using namespace gpu::fragment_resource;
+        const auto program = validated
+            ? lookup(capture, reduced_draw_binding(capture, *draw, false), false)
+            : bound_entry(capture, *draw, false);
+        validated = reuse;
         const auto pair = parameter_pair(program, *draw);
         if (!pair) continue;
         for (const auto& range : {pair, phase_prefix(program, *draw)}) {
             if (!range) continue;
-            try {
-                gpu::resource_range(range->address, range->bytes, snapshots);
-                continue;
-            } catch (const gpu::Error& error) {
-                if (std::string_view(error.reason) != "missing_range") throw;
+            if (reuse) {
+                if (!gpu::find_resource_range(range->address, range->bytes, snapshots).empty()) continue;
+            } else {
+                try {
+                    gpu::resource_range(range->address, range->bytes, snapshots);
+                    continue;
+                } catch (const gpu::Error& error) {
+                    if (std::string_view(error.reason) != "missing_range") throw;
+                }
             }
             const auto duplicate = std::ranges::any_of(plan.ranges, [&](const gpu::DrawRange& row) {
                 return row.address == range->address && row.size == range->bytes;
@@ -69,15 +81,24 @@ inline gpu::DrawRequirements missing_storage_prefixes(const gpu::SubmissionCaptu
 
 inline std::optional<gpu::SubmissionCapture> capture_fragment_storage_prefixes(
         cpu::Engine& engine, const services::DirectMemory& direct, const gpu::SubmissionCapture& capture,
-        const DynamicAgcState& state, const DynamicVertexAuthority& authority) {
+        const DynamicAgcState& state, const DynamicVertexAuthority& authority,
+        std::optional<gpu::FrameCommands>* paused_frame = nullptr) {
     using namespace gpu;
     first_draw_capture_detail::validate_authority(engine, direct, capture, state, authority);
     std::vector<Snapshot> snapshots;
     snapshots.reserve(capture.resources.size());
     for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
-    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
-                                                      capture.commands.address, FramePolicy::generic);
-    const auto plan = fragment_storage_capture_detail::missing_storage_prefixes(capture, frame, snapshots);
+    // Only borrow the reduction of this same paused DCB and indirect tables.
+    // Resource snapshots and all ownership checks remain local to this call.
+    std::optional<FrameCommands> local;
+    if (!paused_frame || !*paused_frame) {
+        paused_frame = nullptr;
+        local = CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
+                                               capture.commands.address, FramePolicy::generic);
+    }
+    const auto& frame = paused_frame ? **paused_frame : *local;
+    const auto plan = fragment_storage_capture_detail::missing_storage_prefixes(capture, frame, snapshots,
+                                                                                paused_frame != nullptr);
     if (plan.ranges.empty()) return {};
 
     gpu::metal::ReplayWrites writes;
@@ -101,7 +122,7 @@ inline std::optional<gpu::SubmissionCapture> capture_fragment_storage_prefixes(
     }
     if (plan.ranges.size() > max_submission_resources - capture.resources.size())
         throw Error{"fragment_storage_resource_limit", 0};
-    const auto fill_writes = draw_detail::collect_geometry_fill_writes(capture, true);
+    const auto fill_writes = draw_detail::collect_geometry_fill_writes(capture, true, paused_frame);
     auto staged = draw_detail::stage_draw_inputs(capture, plan, fill_writes,
         [&](Address address, std::size_t bytes) {
             Resource resource{address, std::vector<uint8_t>(bytes)};
