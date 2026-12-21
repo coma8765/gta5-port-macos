@@ -1,0 +1,112 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -99,2 +99,4 @@ struct CheckedRun {
+   bool BlockBudget{};
++#define FEXCORE_CHECKED_BLOCK_BUDGET_V1 1
++  bool PackedBudget() const { return BlockBudget && RegisterCut; }
+   uint64_t BlockBudgetSites{};
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 7951e77..bd20e56 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -377,2 +377,10 @@ void Dispatcher::EmitDispatcher() {
+       }
++      if (BudgetRun->PackedBudget()) {
++        // Restore any mask/bias above before observing the block count.
++        // Entry starts with Entered == 0 and at most 1024 charges.
++        constexpr auto X = ARMEmitter::Size::i64Bit;
++        lsr(X, TMP2, REG_CHECKED_BUDGET, 12);
++        str(TMP2, TMP1, offsetof(HLE::CheckedRun, Entered));
++        sbfx(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, 0, 12);
++      }
+       str(REG_CHECKED_BUDGET, TMP1, 0);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index b2291cb..b9240f3 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -271,8 +271,18 @@ DEF_OP(CheckedReserve) {
+     // for the page filter, which may OR checkpoint hits into TMP2.
+-    sub(X, TMP2, Remaining, Op->Count);
+-    mov(Remaining, TMP2);
++    if (CTX->SyscallHandler->GetCheckedRun()->PackedBudget()) {
++      add(X, Remaining, Remaining, 4096 - Op->Count);
++      lsl(X, TMP2, Remaining, 52); // sign of the low 12-bit reservation
++    } else {
++      sub(X, TMP2, Remaining, Op->Count);
++      mov(Remaining, TMP2);
++    }
+   } else {
+     sub(X, TMP2, Remaining, 1);
+-    bic(X, TMP2, TMP2, Remaining); // bit 63 iff Remaining == 0
+-    sub(X, Remaining, Remaining, Op->Count);
++    if (CTX->SyscallHandler->GetCheckedRun()->PackedBudget()) {
++      lsl(X, TMP2, TMP2, 52); // low 12 bits of Remaining - 1
++      add(X, Remaining, Remaining, 4096 - Op->Count);
++    } else {
++      bic(X, TMP2, TMP2, Remaining); // bit 63 iff Remaining == 0
++      sub(X, Remaining, Remaining, Op->Count);
++    }
+   }
+@@ -314,3 +324,8 @@ DEF_OP(CheckedReserve) {
+ DEF_OP(ReadCheckedBudget) {
+-  mov(GetReg(Node).X(), REG_CHECKED_BUDGET);
++  if (CTX->SyscallHandler->GetCheckedRun()->PackedBudget()) {
++    // A short prefix can temporarily borrow from the entry count.
++    sbfx(ARMEmitter::Size::i64Bit, GetReg(Node).X(), REG_CHECKED_BUDGET, 0, 12);
++  } else {
++    mov(GetReg(Node).X(), REG_CHECKED_BUDGET);
++  }
+ }
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 10d42f0..7612418 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -291,2 +291,3 @@ DEF_OP(CheckedGuard) {
+       add(X, TMP2, REG_CHECKED_BUDGET, Op->Suffix);
++      if (Run->PackedBudget()) and_(X, TMP2, TMP2, 4095);
+     } else {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 4f206f1..1723c9a 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -239,2 +239,7 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   }();
++  // x24 = 4096 * Entered + Remaining. Signed low 12 bits cover the
++  // complete [-128,1024] reservation range. At most 1024 retired
++  // instructions and one empty exit fit below the upper cut-mask word.
++  const bool Packed = BlockEntry && Run->PackedBudget();
++  if (Packed) ++Run->BlockBudgetSites;
+   bool Precount = false;
+@@ -251,6 +256,8 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+       (void)Reported;
+-      Precount = true;
+-      auto Offset = _InlineConstant(offsetof(State, Entered));
+-      auto Entered = _LoadMemGPR(Word, Base, Offset, Word, MemOffsetType::SXTX, 1);
+-      _StoreMem(RegClass::GPR, Word, Add(Word, Entered, Constant(1)), Base, Offset, Word, MemOffsetType::SXTX, 1);
++      if (!Packed) {
++        Precount = true;
++        auto Offset = _InlineConstant(offsetof(State, Entered));
++        auto Entered = _LoadMemGPR(Word, Base, Offset, Word, MemOffsetType::SXTX, 1);
++        _StoreMem(RegClass::GPR, Word, Add(Word, Entered, Constant(1)), Base, Offset, Word, MemOffsetType::SXTX, 1);
++      }
+     }
+@@ -282,3 +289,5 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+     // modulo-2^64 subtraction before the trap, even on a short budget.
+-    if (Count) {
++    if (Packed) {
++      _AdjustCheckedBudget(4096 - Count);
++    } else if (Count) {
+       if (Run->BudgetRegister) _AdjustCheckedBudget(uint64_t{0} - Count);
+@@ -346,3 +355,6 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   }
+-  if (Count) CheckedRefund(Count);
++  // Only rejection undoes Entered. A fault on the first admitted op
++  // refunds the entire suffix but must still count that block.
++  if (Packed) _AdjustCheckedBudget(Count - uint64_t{4096});
++  else if (Count) CheckedRefund(Count);
+   auto Checkpoint = Checkpoints(Address());
+@@ -353,3 +365,3 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   StartNewBlock();
+-  if (BlockEntry && !Precount) {
++  if (BlockEntry && !Precount && !Packed) {
+     Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));

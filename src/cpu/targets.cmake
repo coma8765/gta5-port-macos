@@ -310,6 +310,19 @@ if(PS5_FEXCORE)
                     ps5_continuous_case(fex_${case})
                     set_property(TEST cpu.continuous_fex_${case} APPEND PROPERTY ENVIRONMENT PS5_FEX_ADMIT=0)
                 endforeach()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" block_budget
+                    REGEX "^#define FEXCORE_CHECKED_BLOCK_BUDGET_V1 ")
+                if(block_budget)
+                    set(pair_fixture)
+                    if(entrypair30)
+                        set(pair_fixture "$<TARGET_FILE:fex_entrypair30_test>")
+                    endif()
+                    add_test(NAME cpu.block_budget COMMAND "${Python3_EXECUTABLE}" -B
+                        "${PROJECT_SOURCE_DIR}/tests/cpu/fex_blockbudget.py"
+                        "$<TARGET_FILE:fex_cutmask_test>" "$<TARGET_FILE:fex_entryfast_test>"
+                        "$<TARGET_FILE:fex_budgetreg_test>" ${pair_fixture})
+                    set_tests_properties(cpu.block_budget PROPERTIES TIMEOUT 60)
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
                     REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
                 if(poll_share)
