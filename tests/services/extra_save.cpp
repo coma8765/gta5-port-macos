@@ -24,6 +24,40 @@ void check(bool ok) {
 int main() {
     Memory mem;
     services::ScopedOffline offline;
+    {
+        Memory probe;
+        std::array<uint64_t,10> request{0x10000000, 96, 96, 0, 1, 1};
+        auto mount = [&](uint64_t input = 8, uint64_t result = 160) {
+            std::memcpy(probe.data.data() + 8, request.data(), sizeof(request));
+            return offline.mount(probe, {.rdi=input, .rsi=result});
+        };
+        std::fill_n(probe.data.data() + 96, 30, 'a');
+        check(mount() == 0x809f0008);
+        check(mount(0) == 0x809f0000 && mount(8, 0) == 0x809f0000);
+        check(mount(177) == 0x809f0000 && mount(UINT64_MAX) == 0x809f0000);
+        request[0] = request[2] = 0;
+        request[4] = 2;
+        check(mount() == 0x809f0008);
+        for (unsigned mode : {0u, 5u, 0x22u}) {
+            request[4] = mode;
+            bool rejected = false;
+            try { (void)mount(); }
+            catch (const std::runtime_error& e) {
+                rejected = std::string_view(e.what()) == (mode ? "unsupported_save_mount_create"
+                                                               : "unsupported_save_mount_mode");
+            }
+            check(rejected);
+        }
+        request[4] = 1;
+        for (auto name : {"", ".", "..", "a/b", "a\\b", "a:b", "12345678901234567890123456789012"}) {
+            std::memcpy(probe.data.data() + 96, name, std::strlen(name) + 1);
+            check(mount() == 0x809f0000);
+        }
+        request[1] = UINT64_MAX;
+        check(mount() == 0x809f0000);
+        request[1] = 0;
+        check(mount() == 0x809f0000);
+    }
     auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0) {
         return offline.extra_save.call(nid, mem, {.rdi = a, .rsi = b});
     };

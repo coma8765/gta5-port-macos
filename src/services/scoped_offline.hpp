@@ -2,6 +2,7 @@
 #include "services/extra_save.hpp"
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string_view>
 
@@ -35,6 +36,31 @@ public:
     }
     // libSceSaveData.native/Export.cpp. Empty session with no mounts,
     // event handlers, pending publication or persistent save storage.
+    // AnyPS5 7251c7a8 mount3 (Export.cpp:1702) checks a non-null result
+    // but leaves it untouched for an absent directory. Unlike mount2 it
+    // does not gate opens on initialization, user identity or block count.
+    uint32_t mount(cpu::GuestMemory& memory, const cpu::Registers& r) const {
+        constexpr uint32_t parameter = 0x809f0000, not_found = 0x809f0008;
+        std::array<uint8_t, 80> request{};
+        std::array<uint8_t, 32> name{};
+        auto read = [&](uint64_t at, auto& bytes) {
+            return at && at <= UINT64_MAX - (bytes.size() - 1) &&
+                   memory.read(at, bytes) == cpu::CopyResult::ok;
+        };
+        if (!r.rsi || !read(r.rdi, request)) return parameter;
+        uint64_t directory{};
+        uint32_t mode{};
+        std::memcpy(&directory, request.data() + 8, sizeof(directory));
+        std::memcpy(&mode, request.data() + 32, sizeof(mode));
+        if (!read(directory, name) || !std::memchr(name.data(), 0, name.size())) return parameter;
+        const std::string_view path(reinterpret_cast<const char*>(name.data()));
+        if (path.empty() || path == "." || path == ".." ||
+            path.find_first_of("/\\:") != std::string_view::npos) return parameter;
+        if (mode & 0x24) throw std::runtime_error("unsupported_save_mount_create");
+        if (!(mode & 3)) throw std::runtime_error("unsupported_save_mount_mode");
+        return not_found;
+    }
+
     uint32_t save(std::string_view nid) {
         const auto& [init, create, term] = scoped_save_nids;
         if (nid == init) return extra_save.initialize();

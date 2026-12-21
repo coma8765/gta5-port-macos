@@ -27,6 +27,7 @@
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
 #include "services/game_intent.hpp"
+#include "services/mount.hpp"
 #include "services/save_stat.hpp"
 #include "services/scoped_stat.hpp"
 #include "services/scalar_math.hpp"
@@ -672,6 +673,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = np.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
                 value = offline.share(nid);
+            else if (b.required.module == "libSceSaveData.native.prx" && nid == services::save_mount_nid)
+                value = offline.mount(engine.memory(), regs);
             else if (b.required.module == "libSceSaveData.native.prx" && std::ranges::count(services::scoped_save_nids, nid))
                 value = offline.save(nid);
             else if (b.required.module == "libSceNpUniversalDataSystem.prx")
