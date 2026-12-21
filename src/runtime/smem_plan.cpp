@@ -2,6 +2,7 @@
 #include "gpu/draw_requirements.hpp"
 
 #include <bit>
+#include <bitset>
 #include <map>
 
 namespace ps5::runtime::smem {
@@ -19,18 +20,23 @@ struct Budget {
 };
 constexpr std::size_t max_words = 65536;
 constexpr std::size_t max_reads = 4096;
-constexpr Address pending_bit = Address{1} << 63;
+
 
 struct Provenance {
     Word users = UINT32_MAX;
+    // An outstanding writer on either incoming path may still complete.
+    // Keep this independent of descriptor tags and intervening ALU kills.
+    std::bitset<108> outstanding{};
     // Only a whole, aligned quartet can supply a buffer descriptor.
     std::array<Address, 26> descriptors{};
     bool join(const Provenance& other) {
         const auto old = *this;
         users &= other.users;
+        outstanding |= other.outstanding;
         for (std::size_t i = 0; i < descriptors.size(); ++i)
             if (descriptors[i] != other.descriptors[i]) descriptors[i] = 0;
-        return users != old.users || descriptors != old.descriptors;
+        return users != old.users || descriptors != old.descriptors ||
+               outstanding != old.outstanding;
     }
 };
 
@@ -64,7 +70,8 @@ struct Planner {
             throw Error{"invalid_buffer_descriptor", pc};
         const auto address = live.descriptors[base/4];
         if (!address) return {user(base), user(base+1), user(base+2), user(base+3)};
-        if (address & pending_bit) throw Error{"smem_missing_wait", pc};
+        for (Word i = base; i < base + 4; ++i)
+            if (live.outstanding[i]) throw Error{"smem_missing_wait", pc};
         const auto bytes = gpu::resource_range(address, 16, snapshots);
         std::array<Word,4> result{};
         for (unsigned i = 0; i < bytes.size(); ++i)
@@ -82,7 +89,10 @@ struct Planner {
         const Word width = 1u << (op & 7);
         if (dst + width > 108 || (dst < 106 && dst + width > 106) || dst % std::min(width, 4u))
             throw Error{"smem_destination", pc};
+        for (Word i = dst; i < dst + width; ++i)
+            if (live.outstanding[i]) throw Error{"smem_pending_write", pc};
         if (direct_only && op >= 8) {
+            for (Word i = dst; i < dst + width; ++i) live.outstanding.set(i);
             kill(dst, width);
             return {};
         }
@@ -109,14 +119,15 @@ struct Planner {
             // must also cover the complete record used by first-draw capture.
             if (storage) {
                 result = {buffer.address(), std::size_t(offset + bytes)};
-                if (dynamic || buffer.records() == 91)
+                if (dynamic || buffer.records() == gpu::phase_buffer_records)
                     result.bytes = buffer.size_bytes();
             }
         }
+        for (Word i = dst; i < dst + width; ++i) live.outstanding.set(i);
         kill(dst, width);
         if (op < 8 && !direct_only && width >= 4)
             for (Word i = 0; i < width; i += 4)
-                live.descriptors[(dst+i)/4] = pending_bit | (result.address + 4*i);
+                live.descriptors[(dst+i)/4] = result.address + 4*i;
         return result;
     }
 
@@ -216,7 +227,7 @@ struct Planner {
             } else if ((w & 0xff800000) == 0xbf800000) { // SOPP
                 const Word op = (w >> 16) & 127;
                 if (op == 12 && (w & 0x3f00) == 0) // S_WAITCNT lgkmcnt(0)
-                    for (auto& address : live.descriptors) address &= ~pending_bit;
+                    live.outstanding.reset();
                 if (op == 1) {
                     ended = true;
                     continue;
