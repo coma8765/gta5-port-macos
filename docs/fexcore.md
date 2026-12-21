@@ -420,10 +420,16 @@ timings. Use a separate build with replay disabled for acceptance runs.
 
 ## Checked runtime experiments
 
-Use the Release backend with `--experimental-fexcore` and
-`PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1 PS5_FEX_MULTIBLOCK=1 PS5_FEX_PREFIX_POLLS=1`
-for prefix reservations. Set a switch below to 1 to enable it, or leave
-it unset for comparison. Restart after changing translation settings.
+Unicorn remains the default. In `ps5_live`, select the experimental primary JIT
+with `PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1` and `--experimental-fexcore`.
+This enables `PS5_FEX_MULTIBLOCK`, `PS5_FEX_PREFIX_POLLS` and the switches
+below except `PS5_FEX_LARGE_REGIONS`. It leaves the TCG configuration unchanged.
+
+Set any switch to `0` to disable it, or set `PS5_FEX_PRIMARY_DEFAULTS=0` to
+restore the previous opt-in configuration. Explicit settings take precedence.
+Disabling prefix polls restores precise instruction polls and disables fast
+interior guards. Restart after changing translation settings. The preset does
+not apply to AOT, coverage, retained execution or standalone CPU tests.
 
 | Switch | Effect |
 |---|---|

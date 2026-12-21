@@ -2,6 +2,7 @@
 #include "ps5/cpu.hpp"
 #include "scoped_live.hpp"
 #include "gpu_launch.hpp"
+#include "fex_defaults.hpp"
 #include "progression.hpp"
 #include "realtime_launch.hpp"
 #include "macos/runtime_worker.hpp"
@@ -19,6 +20,7 @@
 #include <cerrno>
 #include <charconv>
 #include <csignal>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -472,6 +474,11 @@ int main(int argc, char** argv) {
         ps5::runtime::LiveReport blocked;
         blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
         print(blocked);
+        return 1;
+    }
+    if (execute && !ps5::runtime::live_profile::configure_primary_fex(
+            launch, std::getenv, [](const char* name) { return ::setenv(name, "1", 0) == 0; })) {
+        std::cerr << "reason=fex_defaults_failed\n";
         return 1;
     }
     std::stop_source cancel;
