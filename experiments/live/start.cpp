@@ -225,6 +225,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression,
                                                          prep.limits.headless_audio || bool(prep.limits.audio_sink)));
     constexpr std::array optional_progression_imports{
+        std::pair{swprintf_trap, services::swprintf_binding},
         std::pair{pad_reset_light_bar_trap, services::pad_reset_light_bar_binding},
         std::pair{ngs2_voice_state_flags_trap, services::ngs2_voice_get_state_flags_binding},
         std::pair{headless_audio_imports[0].second, services::headless_ngs2_binding<services::ngs2_voice_query_nid>},

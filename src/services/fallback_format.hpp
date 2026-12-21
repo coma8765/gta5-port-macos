@@ -11,7 +11,8 @@ namespace ps5::services {
 // AnyPS5 7251c7a8 libc/src/FormattingWide.cpp FormatWideInto and
 // vswprintf_nid_postfix. Copy the guest SysV va_list cursor, never pass
 // guest format strings, pointers or argument lists to a host formatter.
-inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers& r) {
+namespace wide_detail {
+inline uint32_t format(cpu::GuestMemory& memory, const cpu::Registers& r, bool direct) {
     constexpr size_t limit = 4096;
     auto read = [&]<class T>(uint64_t base, size_t off, T& value) {
         if (!base || base > UINT64_MAX - off - (sizeof(T) - 1) ||
@@ -21,7 +22,20 @@ inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers&
     struct Cursor { uint32_t gp, fp; uint64_t overflow, save; } args{};
     static_assert(sizeof(Cursor) == 24);
     bool ready = false;
+    size_t argument = 0;
     auto next = [&](bool floating = false) {
+        if (direct) {
+            // SysV swprintf has three fixed GP arguments. Float arguments
+            // require a vector bank that this service does not capture.
+            if (floating) throw std::runtime_error("unsupported_swprintf_arguments");
+            const auto i = argument++;
+            if (i == 0) return r.rcx;
+            if (i == 1) return r.r8;
+            if (i == 2) return r.r9;
+            uint64_t word{};
+            read(r.rsp, (i - 2) * sizeof(word), word);
+            return word;
+        }
         if (!ready) {
             read(r.rcx, 0, args);
             if (args.gp > 48 || args.gp % 8) throw std::runtime_error("invalid_format_cursor");
@@ -164,5 +178,15 @@ inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers&
         return length < r.rsi ? uint32_t(length) : UINT32_MAX;
     }
     return out.empty() ? 0 : UINT32_MAX;
+}
+} // namespace wide_detail
+
+inline uint32_t scoped_vswprintf(cpu::GuestMemory& memory, const cpu::Registers& r) {
+    return wide_detail::format(memory, r, false);
+}
+
+inline uint32_t guest_swprintf(cpu::GuestMemory& memory, const cpu::Registers& r) {
+    if (r.rax & 0xff) throw std::runtime_error("unsupported_swprintf_arguments");
+    return wide_detail::format(memory, r, true);
 }
 }
