@@ -588,6 +588,19 @@ int main() try {
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
     stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
     const auto actual = scoped_profile(nullptr);
+    auto check_audio = [&](std::string_view name, const auto& ids) {
+        const auto dep = std::ranges::find(actual.native_dependencies, name, &NativeDependency::library);
+        check(dep != actual.native_dependencies.end() && dep->dependency == "libSceAudioOut.prx" &&
+              dep->module == "libSceAudioOut", "audio library identity");
+        for (auto nid : ids) {
+            const auto entry = std::ranges::find(dep->exports, nid, &NativeExport::nid);
+            check(entry != dep->exports.end() && scoped_audio_call(entry->address, dep->dependency, nid) &&
+                  !scoped_audio_call(entry->address + 1, dep->dependency, nid) &&
+                  !scoped_audio_call(entry->address, "other.prx", nid), "audio trap identity");
+        }
+    };
+    check_audio("libSceAudioOut", services::scoped_audio_nids);
+    check_audio("libSceAudioOut2", services::scoped_audio2_nids);
     for (size_t i = 0; i < web_modules.size(); ++i) {
         const auto d = std::ranges::find(actual.native_dependencies, web_modules[i], &NativeDependency::dependency);
         check(d != actual.native_dependencies.end() && d->startup == NativeStartup::stateless &&

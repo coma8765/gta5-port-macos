@@ -143,6 +143,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    services::ScopedAudio audio;
     services::ScopedPad pad;
     services::ScopedUser users;
     services::ScopedWeb web;
@@ -234,7 +235,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         engine.checkpoint_state(ar);
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
-           cxx, vm, direct, mappings, video, pad, users, web, offline, np, intent, json,
+           cxx, vm, direct, mappings, video, audio, pad, users, web, offline, np, intent, json,
            manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
            posix, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
@@ -624,6 +625,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = agc_acquire_standalone(engine, regs);
                     ++progress.acquire_packets;
                 } else throw std::runtime_error("unsupported_scoped_service");
+            } else if (b.required.module && scoped_audio_call(pc, *b.required.module, nid)) {
+                if (schedule.delay(event, progress.caller, audio.delay_us(nid, regs))) continue;
+                value = audio.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid)) {
                 value = video.dispatch(engine, mappings, nid, regs);
                 if (!value && nid == scoped_video_nids[4]) {
@@ -819,7 +823,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services4-query/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services5-audio/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

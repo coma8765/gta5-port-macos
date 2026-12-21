@@ -6,6 +6,7 @@
 #include "services/scoped_app_content.hpp"
 #include "services/scoped_playgo.hpp"
 #include "services/scoped_ampr.hpp"
+#include "services/scoped_audio.hpp"
 #include "services/scoped_dialogs.hpp"
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
@@ -40,6 +41,17 @@ namespace ps5::runtime::live_profile {
 inline constexpr uint64_t object_base = 0x62000000;
 inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
+inline constexpr uint64_t audio_offset = 0x680, audio2_offset = 0x6a0;
+
+inline bool scoped_audio_call(uint64_t pc, std::string_view module, std::string_view nid) {
+    if (module != "libSceAudioOut.prx") return false;
+    const auto matches = [&](uint64_t offset, const auto& ids) {
+        const auto delta = pc - (scoped_services + offset);
+        return !(delta % 2) && delta / 2 < ids.size() && ids[delta / 2] == nid;
+    };
+    return matches(audio_offset, services::scoped_audio_nids) ||
+           matches(audio2_offset, services::scoped_audio2_nids);
+}
 
 struct ScopedCall {
     std::string_view dependency, nid;
@@ -162,6 +174,8 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
     catalog.push_back({"libkernel.prx", "libkernel", "libScePosix",
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
+    catalog.push_back({"libSceAudioOut.prx", "libSceAudioOut", "libSceAudioOut2",
+                       0x101, 1, 0x209, NativeStartup::stateless, {}});
     for (auto& dep : catalog) {
         auto install_group = [&](const auto& nids, uint64_t offset) {
             for (auto nid : nids) {
@@ -189,6 +203,10 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
+        }
+        if (dep.dependency == "libSceAudioOut.prx" && dep.module == "libSceAudioOut") {
+            if (dep.library == "libSceAudioOut") install_group(services::scoped_audio_nids, audio_offset);
+            if (dep.library == "libSceAudioOut2") install_group(services::scoped_audio2_nids, audio2_offset);
         }
         if (dep.dependency == "libScePad.prx" && dep.module == "libScePad" &&
             dep.library == "libScePad")

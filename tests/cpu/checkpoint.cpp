@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 #include "checkpoint/archive.hpp"
+#include <array>
 #include <fstream>
 #include <iterator>
 #include <string_view>
@@ -39,6 +40,37 @@ int main() try {
     cold->map(0x50000, 16384, 6);
     cold->map(0x54000, 16384, 6);
     cold->protect_data(0x54000, 16384, 6);
+    // Split one dynamic GPU allocation, dirtying every page before release.
+    constexpr uint64_t base = 0x60000, page = 16384, hole = base + page;
+    using Page = std::array<uint8_t, page>;
+    Page left, middle, right;
+    left.fill(0x11);
+    middle.fill(0x22);
+    right.fill(0x33);
+    cold->map(base, 3 * page, 6);
+    cold->protect_data(base, 3 * page, 6);
+    require(cold->gpu_writable(base, 3 * page));
+    require(cold->memory().write(base, left) == cpu::CopyResult::ok);
+    require(cold->memory().write(hole, middle) == cpu::CopyResult::ok);
+    require(cold->memory().write(hole + page, right) == cpu::CopyResult::ok);
+    cold->unmap_data(hole, page);
+    auto check_fragments = [&](cpu::Engine& engine) {
+        Page bytes;
+        for (auto address : {base, hole + page}) {
+            require(engine.gpu_readable(address, page) && engine.gpu_writable(address, page));
+            require(engine.memory().read(address, bytes) == cpu::CopyResult::ok);
+            require(bytes == (address == base ? left : right));
+        }
+    };
+    auto check_split = [&](cpu::Engine& engine) {
+        check_fragments(engine);
+        Page bytes;
+        require(!engine.gpu_readable(hole, page) && !engine.gpu_writable(hole, page));
+        require(!engine.gpu_readable(base, 3 * page));
+        require(engine.memory().read(hole, bytes) == cpu::CopyResult::unmapped);
+        require(engine.memory().write(hole, middle) == cpu::CopyResult::unmapped);
+    };
+    check_split(*cold);
     cold->create({0x1000, 0x8888, 0x4000});
     auto run = [](cpu::Engine& engine) {
         auto exit = engine.run(0, 10000, std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -58,6 +90,15 @@ int main() try {
     checkpoint::Archive{}.load(first.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
     checkpoint::Archive{}.save(second.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
     require(read_file(first) == read_file(second));
+    check_split(*restored);
+    restored->map(hole, page, 6);
+    require(!restored->gpu_readable(hole, page) && !restored->gpu_writable(hole, page));
+    Page fresh = middle;
+    require(restored->memory().read(hole, fresh) == cpu::CopyResult::ok && fresh == Page{});
+    restored->protect_data(hole, page, 6);
+    require(restored->gpu_writable(base, 3 * page));
+    require(restored->memory().write(hole, middle) == cpu::CopyResult::ok);
+    check_fragments(*restored);
     require(!restored->gpu_readable(0x50000, 1) && restored->gpu_writable(0x54000, 1));
     restored->protect_data(0x54000, 16384, 4);
     require(restored->memory().write(0x50000, tail) == cpu::CopyResult::ok);
