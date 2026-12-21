@@ -56,7 +56,7 @@ int main() try {
             for (auto* cpu : {ref.get(), trial.get()}) cpu->write(pc + 64 * c4, program);
         }
 
-        auto probe = [&](State input, uint64_t addr, bool c4 = false) {
+        auto probe = [&](State input, uint64_t addr, bool c4 = false, uint32_t raised = 0) {
             const auto label = "packed arithmetic " + std::to_string(frame / 2);
             const auto start = pc + 64 * c4;
             const auto entry = start + sizeof(setup_bytes);
@@ -98,9 +98,8 @@ int main() try {
             if (corrected && (result[2] || result[3])) throw std::runtime_error(label + " YMMH");
             for (unsigned i = corrected ? 4 : 2; i < 12; ++i)
                 if (result[i] != input[i]) throw std::runtime_error(label + " preserved lanes");
-            const auto status = result[12] >> 32;
-            if ((!corrected && status != input[12]) || (corrected && (status & ~63ULL) != 0x1f80) ||
-                (status & input[12]) != input[12]) throw std::runtime_error(label + " visible MXCSR");
+            if ((result[12] >> 32) != (input[12] | raised))
+                throw std::runtime_error(label + " visible MXCSR");
         };
 
         const uint64_t one = pd ? 0x3ff0000000000000ULL : 0x3f800000ULL;
@@ -129,16 +128,16 @@ int main() try {
         probe(sticky, end - 16, true);
         auto bad = input;
         bad[9] = pd ? infinity | 1 : pair(one, infinity | 1);
-        probe(bad, addr);
+        probe(bad, addr, false, pd ? 0 : 1);
         bad = input;
         bad[pd ? 1 : 5] = 1;
-        probe(bad, addr);
+        probe(bad, addr, false, pd ? 0 : 2);
         bad = input;
         bad[8] = infinity;
         probe(bad, addr);
         bad = input;
         bad[pd ? 0 : 4] = infinity - 1;
-        probe(bad, addr);
+        probe(bad, addr, false, !pd && op == 0x59 ? 8 : 0);
         bad = input;
         bad[12] = 0x5f80;
         probe(bad, addr);
@@ -147,7 +146,7 @@ int main() try {
         if (!pd) {
             auto clear = input;
             clear[12] = 0x1f80;
-            probe(clear, addr);
+            probe(clear, addr, false, 0x20);
         }
         if (mem) probe(input, end - 15);
     }

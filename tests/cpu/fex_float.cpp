@@ -30,7 +30,8 @@ void differential(bool aot) {
 
     uint64_t pc = code;
     auto memory_op = [&](const char* name, std::initializer_list<uint8_t> op, Vector dst,
-                      Vector src, uint32_t mode, Vector expected = {}, unsigned offset = 0, std::string_view fault = {}, uint32_t raised = 0) {
+                      Vector src, uint32_t mode, Vector expected = {}, unsigned offset = 0,
+                         std::string_view fault = {}, uint32_t raised = 0) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
             0xc5,0xfe,0x6f,0x4f,0x20,  // vmovdqu ymm1,[rdi+32]
@@ -123,7 +124,7 @@ void differential(bool aot) {
     auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
                      uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,
                      bool fp64 = false, bool legacy_alias = false, bool memory = false, bool pair = false,
-                     uint32_t mode = 0x1f84, bool reference_only = false) {
+                     uint32_t mode = 0x1f84, std::string_view fault = {}) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,        // vmovdqu ymm0,[rdi]
             0xc5,0xfe,0x6f,0x4f,0x20,   // vmovdqu ymm1,[rdi+32]
@@ -158,9 +159,11 @@ void differential(bool aot) {
             auto before = cpu->run(id, 4, deadline);
             check(before.reason == Reason::budget && before.state.rip == entry, "before scalar");
             auto after = cpu->run(id, pair ? 2 : 1, deadline);
-            if (mode == 0x1f04) {
-                check(after.reason == Reason::fault && after.state.rip == entry &&
-                      after.detail == "unsupported_vsubss", name);
+            if (!fault.empty()) {
+                check(after.reason == Reason::fault && after.state.rip == entry && after.detail == fault, name);
+                Bytes saved{};
+                cpu->read(data, saved);
+                check(saved == std::bit_cast<Bytes>(initial), name);
                 continue;
             }
             check(after.reason == Reason::budget && after.state.rip == entry + op.size(), "after scalar");
@@ -177,7 +180,7 @@ void differential(bool aot) {
                 expected[0][2] = 12;
                 expected[0][3] = 13;
             }
-            if (!reference_only) check(result == expected, name);
+            check(result == expected, name);
         }
         pc += program.size();
     };
@@ -200,18 +203,18 @@ void differential(bool aot) {
     trial("VSUBSS memory", {0xc5,0xfa,0x5c,0x47,0x40}, 0x40000000, 0, 0x40400000,
           0xbf800000, 0, 0, false, false, true);
     trial("VSUBSS unmasked invalid with exact inputs", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0,
-          0x3f800000, 0x40000000, 0, 0, false, false, true, false, 0x1f04);
+          0x3f800000, 0x40000000, 0, 0, false, false, true, false, 0x1f04, "unsupported_vsubss");
     // SUBSS captures both inputs before writing the aliased destination.
     trial("VSUBSS alias rhs", {0xc5,0xf2,0x5c,0xc0}, 0x40000000, 0x40400000, 0,
           0x3f800000, 0, 1);
     trial("VSUBSS dirty upper", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0, 0x3f800000,
           0x40000000, 0);
     trial("VSUBSS sNaN", {0xc5,0xfa,0x5c,0xc2}, 0xff812345, 0, 0x7fc54321,
-          0, 0, 0, false, false, true, false, 0x1f84, true);
+          0xffc12345, 1, 0, false, false, true);
     trial("VSUBSS infinite memory", {0xc5,0xfa,0x5c,0x47,0x40}, 0x7f800000, 0, 0x7f800000,
-          0, 0, 0, false, false, true, false, 0x1f84, true);
+          0xffc00000, 1, 0, false, false, true);
     trial("VSUBSS inexact", {0xc5,0xfa,0x5c,0xc2}, 0x3f800000, 0, 0x33000000,
-          0, 0, 0, false, false, true, false, 0x1f84, true);
+          0x3f800000, 0x20, 0, false, false, true);
     trial("VADDSS memory", {0xc5,0xfa,0x58,0x47,0x40}, 0x3f800000, 0, 0x40400000,
           0x40800000, 0, 0, false, false, true);
     // Floor right edge, XMM1 + [rsp-20]. Varying the old destination
