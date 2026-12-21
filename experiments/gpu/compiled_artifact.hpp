@@ -3,6 +3,7 @@
 #include "gpu/compiled_draw.hpp"
 #include "gpu/metal/ordered_frame.hpp"
 
+#include <functional>
 #include <memory>
 
 namespace ps5::gpu {
@@ -58,6 +59,7 @@ struct OrderedReplayAttachment {
     std::span<const uint8_t> bytes;
 };
 
+using FragmentObserver = std::function<void(Word, size_t, size_t, std::span<const uint8_t>)>;
 struct OrderedReplayInput {
     metal::ReplayRegistration registration;
     size_t flip_offset, writer_offset;
@@ -67,6 +69,7 @@ struct OrderedReplayInput {
     bool async_gpu{};
     const metal::AdmittedFrame* admitted{};
     bool display{};
+    const FragmentObserver* observe_fragment{}; // borrowed during synchronous encoding
 };
 
 struct OrderedReplayResource {

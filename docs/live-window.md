@@ -162,3 +162,44 @@ Exit 0 means average CPU and display GPU work summed to less than 2 ms.
 Exit 1 means the mean missed that budget. Exit 2 indicates an incomplete
 measurement or skipped/failed encoding. Check the shown count separately
 since a committed drawable may never reach the display.
+
+## Menu motion diagnostics
+
+Two-byte VEX register VMULSD uses the encoded first source by default in FEX
+and Unicorn. Rebuild older checked FEX dependencies with
+`bash experiments/fex/build.sh /path/to/new-prefix` and configure CMake
+with `-DFEX_ROOT=/path/to/new-prefix`. No trace option is needed for the fix.
+
+Add `--trace-menu NEW_DIR` to a realtime launch to save private diagnostic
+data. The directory must not exist. In the window this preserves controller
+input. For a reproducible Animal Well menu run, use a headless benchmark
+with an existing prepared shader index and exporter. Use a fresh run path.
+
+```sh
+run=$(mktemp -d)
+PS5_FEX_PRIMARY=1 PS5_FEX_CONTINUOUS=1 build-fex/ps5_live "$IMAGE" \
+  --execute-launch --experimental-fexcore --experimental-realtime "$INDEX" \
+  --headless-audio --realtime-gameplay "$run/obs" --benchmark-advance \
+  --benchmark-neutral --compact-readbacks --realtime-frames 1844 \
+  --shader-requests "$run/requests" --shader-exporter "$EXPORTER" \
+  --trace-menu "$run/trace"
+python3 tools/menu_trace.py "$run/trace"
+```
+
+`--benchmark-neutral` consumes scripted steps but supplies a neutral pad to
+the guest. It requires tracing and `--benchmark-advance`. Do not use it for
+gameplay progression tests. The benchmark still verifies the exact frame pair
+before advancing. Diagnostic compression and I/O affect timing.
+
+- Frames 962–975, 1830–1843 and 2010–2025 save available 3840×2160 RGBA
+  readbacks as zlib streams. The example stops before the last range.
+- At 969–970 and 1829–1833 the guest trace records decimal return PC,
+  function, argument and optional divisor in headerless CSV. The renderer
+  saves the 1456-byte fragment buffer at slot 1 for draw index 69 only when
+  its packet offset matches the observed menu pass.
+- The offline tool checks the 21 vertical positions against the captured
+  modulo arguments, reports the three rightmost positions and compares the
+  phase against linear and squared time. It measures mean blue intensity
+  in the upper-right patch. Missing or ambiguous evidence fails analysis.
+
+Keep these files local. They contain guest memory and rendered images.

@@ -1,6 +1,7 @@
 #include "realtime_launch.hpp"
 
 #include "realtime.hpp"
+#include "menu_trace.hpp"
 #include "window_export.hpp"
 #include "window_shader_store.hpp"
 #include "shader_projection.hpp"
@@ -28,6 +29,7 @@ class Renderer {
     gpu::RealtimeShaderCache shaders;
     gpu::PersistentOrderedReplay replay;
     bool async_gpu;
+    gpu::FragmentObserver observer;
     Window* window;
     std::filesystem::path shader_requests;
     WindowExport exporter;
@@ -165,7 +167,8 @@ class Renderer {
     }
 
 public:
-    Renderer(const RealtimeOptions& options, const std::filesystem::path& requests)
+    Renderer(const RealtimeOptions& options, const std::filesystem::path& requests,
+             const std::shared_ptr<MenuTrace>& trace)
         : shaders(options.shader_library, requests.empty() ? gpu::RealtimeShaderCache::Bootstrap::require_index
                                                           : gpu::RealtimeShaderCache::Bootstrap::on_demand,
                   options.worker_optimizations, (options.window || !options.shader_exporter.empty()) ? gpu::RealtimeShaderCache::Capacity::extended
@@ -176,6 +179,9 @@ public:
           replay(options.worker_optimizations), async_gpu(options.async_gpu), window(options.window), shader_requests(requests),
           exporter(options.shader_exporter, options.prepare_shaders, options.shader_store),
           store(options.shader_store), preparing(options.prepare_shaders) {
+        if (trace) observer = [trace](auto seq, auto ordinal, auto offset, auto bytes) {
+            trace->fragment(seq, ordinal, offset, bytes);
+        };
         if (preparing) store.preload();
     }
 
@@ -200,7 +206,8 @@ public:
         std::vector<gpu::OrderedReplayArtifact> fresh;
         auto frame = replay.run(input.capture,
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings,
-             initial, async_gpu, input.admitted, window != nullptr},
+             initial, async_gpu, input.admitted, window != nullptr,
+             observer && MenuTrace::detail(input.capture.sequence) ? &observer : nullptr},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 if (preparing) {
                     auto& artifact = bindings.at(ordinal);
@@ -262,6 +269,7 @@ bool sample_frame(gpu::Word sequence) {
 struct RunTiming {
     Window* window{};
     std::filesystem::path sample_directory;
+    std::shared_ptr<MenuTrace> trace;
     uint64_t resume_ns{};
     std::optional<LiveCpuTiming> cpu;
     std::optional<RealtimeFrameTiming> frame;
@@ -273,6 +281,7 @@ struct RunTiming {
     std::stop_token pending_stop;
 
     void retired(const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba, const Result& result) {
+        if (trace) trace->pixels(timing.sequence, rgba);
         if (!sample_directory.empty() && sample_frame(timing.sequence)) {
             const auto path = sample_directory / (std::to_string(timing.sequence) + ".rgba");
             gpu::save_capture(path.c_str(), rgba);
@@ -362,11 +371,21 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     auto requests = options.shader_requests;
     if (requests.empty() && !options.gameplay_directory.empty())
         requests = options.gameplay_directory / "shader-requests";
-    auto renderer = std::make_shared<Renderer>(options, requests);
+    std::shared_ptr<MenuTrace> trace;
+    if (!options.menu_trace.empty()) {
+        if (mkdir(options.menu_trace.c_str(), 0700) != 0)
+            throw std::runtime_error("menu_trace_directory_create_failed");
+        trace = std::make_shared<MenuTrace>(options.menu_trace);
+        limits.scalar_trace = [trace](auto seq, auto caller, auto sine, auto x, auto y) {
+            trace->math(seq, caller, sine, x, y);
+        };
+    }
+    auto renderer = std::make_shared<Renderer>(options, requests, trace);
     if (!options.sample_directory.empty() && mkdir(options.sample_directory.c_str(), 0700) != 0)
         throw std::runtime_error("realtime_sample_directory_create_failed");
 
     auto timing = std::make_shared<RunTiming>();
+    timing->trace = trace;
     timing->window = options.window;
     timing->frame_lag = options.frame_lag;
     timing->worker_optimizations = options.worker_optimizations;
@@ -374,7 +393,10 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     if (!options.gameplay_directory.empty()) {
         timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks,
                                                             options.benchmark_advance, options.benchmark_record);
-        limits.pad_input = [timing] { return timing->gameplay->sample_pad(); };
+        limits.pad_input = [timing, neutral = options.benchmark_neutral] {
+            auto pad = timing->gameplay->sample_pad();
+            return neutral ? services::Pad::Input{} : pad;
+        };
         limits.record_submission_attempt = [directory = options.gameplay_directory](const Result& result) {
             const auto& frame = result.dynamic_frame;
             if (!frame || !frame->decoded || frame->frame_descriptor_reason || frame->first_draw_scalar_reason ||
@@ -421,6 +443,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         }
     };
     limits.stop_after_submission_return = [timing, limit = options.frames](gpu::Word sequence) {
+        if (timing->trace) timing->trace->submitted(sequence);
         return timing->returned(sequence, limit);
     };
     timing->resume_ns = monotonic_ns();

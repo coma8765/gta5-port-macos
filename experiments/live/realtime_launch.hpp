@@ -11,6 +11,8 @@ struct RealtimeOptions {
     std::filesystem::path shader_library;
     std::filesystem::path shader_requests, shader_exporter;
     std::filesystem::path sample_directory;
+    std::filesystem::path menu_trace;
+    bool benchmark_neutral{};
     std::filesystem::path gameplay_directory;
     std::filesystem::path shader_store;
     bool prepare_shaders{};

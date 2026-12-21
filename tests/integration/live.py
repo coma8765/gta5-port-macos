@@ -152,7 +152,7 @@ else:
             if probe.returncode != 2 or expected.isdisjoint(probe.stderr.splitlines()):
                 raise ValueError("FEXCore selector was not handled before execution")
         # Trigger the post-parse gameplay check without starting the GPU or guest.
-        for flags in (["--no-worker-optimizations", "--experimental-frame-lag=0"],
+        for flags in (["--trace-menu", scratch], ["--no-worker-optimizations", "--experimental-frame-lag=0"],
                       ["--experimental-frame-lag=1", "--no-worker-optimizations"]):
             parsed = subprocess.run([sys.argv[1], path, "--execute-launch", *flags, "--compact-readbacks"],
                                     stderr=subprocess.PIPE, timeout=5)
@@ -201,6 +201,10 @@ else:
             ("--execute-launch", ["--experimental-shader-prep", "--no-worker-optimizations"]),
             ("--execute-launch", ["--benchmark-record"]),
             ("--execute-launch", ["--sync-gpu", "--sync-gpu"]),
+            ("--execute-launch", ["--trace-menu"]),
+            ("--execute-launch", ["--trace-menu", scratch, "--trace-menu", scratch]),
+            ("--execute-launch", ["--benchmark-neutral"]),
+            ("--execute-launch", ["--trace-menu", scratch, "--benchmark-neutral"]),
             ("--execute-launch", ["--no-worker-optimizations", "--no-worker-optimizations"]),
             ("--execute-launch", ["--experimental-realtime", scratch, "--experimental-frame-lag=2"]),
             ("--execute-launch", ["--experimental-realtime", scratch, "--experimental-frame-lag="]),
