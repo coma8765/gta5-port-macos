@@ -43,13 +43,13 @@ struct Protection {
 // A single immutable snapshot cannot represent a changing shader input.
 Protection protect(cpu::Engine& engine, const services::DirectMemory& direct,
                    const gpu::SubmissionCapture& capture, const DynamicVertexAuthority& authority,
-                   const gpu::FrameCommands& frame) {
+                   std::size_t prefix, const gpu::FrameCommands& frame) {
     Protection result;
     result.forbidden.push_back({authority.dcb, 7 * sizeof(uint64_t)});
     result.forbidden.push_back({authority.bottom, authority.down - authority.bottom});
     for (const auto* buffer : {&capture.vertex, &capture.fragment})
         result.forbidden.push_back({buffer->address, buffer->words.size() * sizeof(gpu::Word)});
-    for (std::size_t i = 0; i < authority.provenance_resources; ++i) {
+    for (std::size_t i = 0; i < prefix; ++i) {
         const auto& r = capture.resources[i];
         result.forbidden.push_back({r.address, r.bytes.size()});
     }
@@ -149,15 +149,14 @@ std::vector<Group> group_ranges(const gpu::SubmissionCapture& capture, std::size
 
 gpu::SubmissionCapture materialize(cpu::Engine& engine, const services::DirectMemory& direct,
         const gpu::SubmissionCapture& capture, const DynamicAgcState& state,
-        const DynamicVertexAuthority& authority, const gpu::FrameCommands& frame, const Plan& ranges) {
+        const DynamicVertexAuthority& authority, std::size_t prefix, const gpu::FrameCommands& frame, const Plan& ranges) {
     gpu::validate_submission(capture, gpu::Layout::disjoint);
     first_draw_capture_detail::validate_authority(engine, direct, capture, state, authority);
-    const auto prefix = authority.provenance_resources;
     if (!prefix || prefix > capture.resources.size()) fail("smem_invalid_authority");
     if (ranges.size() > max_requests) fail("smem_budget");
     if (ranges.empty()) return capture;
 
-    const auto protection = protect(engine, direct, capture, authority, frame);
+    const auto protection = protect(engine, direct, capture, authority, prefix, frame);
     const auto groups = group_ranges(capture, prefix, ranges, direct, protection);
     if (groups.size() > gpu::max_submission_resources - prefix) fail("smem_budget");
     std::vector<gpu::BufferRange> layout;

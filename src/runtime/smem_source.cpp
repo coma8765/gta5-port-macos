@@ -5,13 +5,12 @@ namespace ps5::runtime::smem {
 
 Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
                    const gpu::SubmissionCapture& capture, const DynamicAgcState& state,
-                   const DynamicVertexAuthority& authority) {
+                   const DynamicVertexAuthority& authority, std::size_t prefix) {
     first_draw_capture_detail::validate_authority(engine, direct, capture, state, authority);
     gpu::fragment_resource::validate_capture(capture);
 
     // Only the prefix inventoried by capture_dynamic_submission may
     // establish indirect register state and registered shader identity.
-    const auto prefix = authority.provenance_resources;
     if (!prefix || prefix > capture.resources.size())
         throw gpu::Error{"smem_invalid_authority", 0};
     std::vector<uint8_t> live;
@@ -32,7 +31,7 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
         capture.commands.address, gpu::FramePolicy::generic);
     const auto ranges = plan(capture, frame);
     if (ranges.size() > 8192) throw gpu::Error{"smem_range_budget", 0};
-    auto staged = materialize(engine, direct, capture, state, authority, frame, ranges);
+    auto staged = materialize(engine, direct, capture, state, authority, prefix, frame, ranges);
 
     // Publish only a complete snapshot. Coalescing can change resource
     // boundaries but must preserve all prior bytes and every planned view.

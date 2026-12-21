@@ -241,7 +241,7 @@ inline bool capture_dynamic_submission(cpu::Engine& engine, const services::Dire
     capture.resources = std::move(staged);
     if (authority)
         *authority = {baseline->dcb, baseline->generation, baseline->bottom, baseline->top, descriptor[2],
-                      descriptor[3] ? descriptor[3] : descriptor[1], capture.resources.size()};
+                      descriptor[3] ? descriptor[3] : descriptor[1]};
     return true;
 } catch (const gpu::Error&) {
     return false;

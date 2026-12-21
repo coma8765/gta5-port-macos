@@ -22,15 +22,16 @@ using Plan = std::vector<Range>;
 [[nodiscard]] gpu::SubmissionCapture materialize(
     cpu::Engine& engine, const services::DirectMemory& direct, const gpu::SubmissionCapture& capture,
     const DynamicAgcState& state, const DynamicVertexAuthority& authority,
-    const gpu::FrameCommands& frame, const Plan& ranges);
+    std::size_t prefix, const gpu::FrameCommands& frame, const Plan& ranges);
 
 struct Collection {
     gpu::SubmissionCapture capture;
     std::size_t range_count;
 };
 
-// Only for live, paused captures immediately following dynamic provenance.
+// Only for live, paused captures. Prefix is the number of protected resources
+// at the end of dynamic provenance, before geometry or scalar enrichment.
 [[nodiscard]] Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
                                  const gpu::SubmissionCapture& capture, const DynamicAgcState& state,
-                                 const DynamicVertexAuthority& authority);
+                                 const DynamicVertexAuthority& authority, std::size_t prefix);
 }

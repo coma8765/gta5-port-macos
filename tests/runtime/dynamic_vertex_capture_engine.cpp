@@ -1206,7 +1206,7 @@ void test_source_collector_rejects_stale_authority() {
             "missing collector authority");
     const auto original = f.capture;
     const auto collect = [&](const DynamicVertexAuthority& auth) {
-        return smem::collect(f.engine, f.direct, f.capture, f.state, auth);
+        return smem::collect(f.engine, f.direct, f.capture, f.state, auth, original.resources.size());
     };
     require(collect(authority).range_count == 1, "invalid collector control");
     const auto reject = [&](const DynamicVertexAuthority& auth, std::string_view reason) {

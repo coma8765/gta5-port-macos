@@ -6,9 +6,6 @@ namespace ps5::runtime {
 
 struct DynamicVertexAuthority {
     uint64_t dcb{}, generation{}, bottom{}, top{}, up{}, down{};
-    // The paused provenance pass places indirect tables and registered
-    // shader headers/code first. Later enrichment must preserve this prefix.
-    std::size_t provenance_resources{};
 };
 
 struct PrimitiveValidationFailure {

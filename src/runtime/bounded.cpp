@@ -204,6 +204,10 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         status.authority_reason = "unverified_dynamic_provenance";
         return status;
     }
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+    // Geometry and scalar enrichment only append to this protected prefix.
+    const auto provenance_resources = capture.resources.size();
+#endif
     bool geometry_arithmetic_unavailable = false;
     const char* geometry_reason = nullptr;
     try {
@@ -258,7 +262,8 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         CaptureTimer timer(timing, &LiveCpuTiming::descriptor_us);
         try {
 #ifdef PS5_SOURCE_SMEM_COLLECTOR
-            auto collected = smem::collect(engine, direct_memory, capture, dynamic_agc_state, authority);
+            auto collected = smem::collect(engine, direct_memory, capture, dynamic_agc_state,
+                                           authority, provenance_resources);
             status.frame_descriptor_ranges = collected.range_count;
 #else
             auto collected = paused_frame
