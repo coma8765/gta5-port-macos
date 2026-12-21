@@ -30,7 +30,7 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     const auto frame = gpu::CommandReducer{}.reduce_frame({capture.commands.words, memory},
         capture.commands.address, gpu::FramePolicy::generic);
     const auto ranges = plan(capture, frame);
-    if (ranges.size() > 8192) throw gpu::Error{"smem_range_budget", 0};
+    if (ranges.size() > 4096) throw gpu::Error{"smem_range_budget", 0};
     auto staged = materialize(engine, direct, capture, state, authority, prefix, frame, ranges);
 
     // Publish only a complete snapshot. Coalescing can change resource

@@ -24,6 +24,7 @@ struct Fixture {
     services::DirectMemory direct;
     DynamicAgcState state;
     DynamicVertexAuthority authority{};
+    std::size_t prefix{};
     gpu::SubmissionCapture capture;
     gpu::FrameCommands frame{};
     std::array<uint8_t, 64> pattern{};
@@ -79,7 +80,8 @@ struct Fixture {
         }
         const auto draw = state.draw(*engine, {.rdi=dcb, .rsi=6, .rdx=0x40000000});
         state.commit_draw(*engine, dcb, draw, 6);
-        authority = {dcb, state.generation(), base, top, draw + 12, tail, capture.resources.size()};
+        authority = {dcb, state.generation(), base, top, draw + 12, tail};
+        prefix = capture.resources.size();
         capture.origin = gpu::Origin::live;
         capture.queue_id = capture.sequence = 1;
         capture.submit_pc = 0x170000;
@@ -98,7 +100,7 @@ struct Fixture {
     }
 
     gpu::SubmissionCapture read(const smem::Plan& plan) {
-        return smem::materialize(*engine, direct, capture, state, authority, frame, plan);
+        return smem::materialize(*engine, direct, capture, state, authority, prefix, frame, plan);
     }
 
     void reject(const smem::Plan& plan, std::string_view reason) {
@@ -180,7 +182,7 @@ void exercise() {
     f.reject({{input,4}}, "unsupported_replay_memory_write");
     f.frame.events.clear();
 
-    smem::Plan many(8192, {input,4});
+    smem::Plan many(4096, {input,4});
     check(f.read(many).resources.size() == 2, "repeated reads exhausted resource budget");
     many.push_back({input,4});
     f.reject(many, "smem_budget");
@@ -199,11 +201,11 @@ void exercise() {
     check(gpu::encode_submission(f.capture).size() == gpu::max_submission_bytes, "byte budget setup");
     f.reject({{input,4}}, "smem_budget");
     f.capture = original;
-    f.authority.provenance_resources = 0;
+    f.prefix = 0;
     f.reject({{input,4}}, "smem_invalid_authority");
-    f.authority.provenance_resources = original.resources.size() + 1;
+    f.prefix = original.resources.size() + 1;
     f.reject({{input,4}}, "smem_invalid_authority");
-    f.authority.provenance_resources = original.resources.size();
+    f.prefix = original.resources.size();
     ++f.authority.generation;
     f.reject({{input,4}}, "unverified_dcb");
     --f.authority.generation;

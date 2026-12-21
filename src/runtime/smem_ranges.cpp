@@ -9,7 +9,7 @@
 
 namespace ps5::runtime::smem {
 namespace {
-constexpr std::size_t max_requests = 8192;
+constexpr std::size_t max_requests = 4096;
 constexpr std::size_t max_root_bytes = 128;
 constexpr uint64_t address_limit = uint64_t{1} << 48;
 
