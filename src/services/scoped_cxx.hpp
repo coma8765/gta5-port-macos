@@ -26,6 +26,13 @@ inline constexpr std::array<std::string_view, 18> scoped_cxx_nids{
 // ABI references below are boykopovar/AnyPS5 7251c7a8 core/libs/prx/libc/src.
 class ScopedCxx {
 public:
+    template<class A> void checkpoint(A& ar) {
+        // Segment permissions, process parameters and hook come from the verified startup plan.
+        ar(pending, initialized, heap_api, heap_finalize, exits, active, depth, sync);
+        if (depth > active.size() || exits.size() > exit_limit)
+            throw std::runtime_error("checkpoint_cxx_state");
+    }
+
     struct Exit {
         uint64_t callback, argument, dso;
         bool takes_argument;

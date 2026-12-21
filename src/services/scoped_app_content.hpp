@@ -60,6 +60,8 @@ class ScopedAppContent {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(loads, ready, active); }
+
     // libSceSysmodule/{ModuleTable.hpp,Export.cpp}. The caller qualifies the
     // existing public load binding. Reject internal or unrelated module IDs.
     static constexpr uint16_t module_id = 180;

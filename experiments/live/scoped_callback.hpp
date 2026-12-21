@@ -46,6 +46,17 @@ public:
         owner = initial.owner;
         targets = initial.targets;
     }
+    // Owner and slot addresses are inherited from the freshly prepared launcher.
+    template<class A> void checkpoint(A& ar) {
+        ar(depth);
+        if (depth > frames.size()) throw std::runtime_error("checkpoint_callback_depth");
+        for (size_t i = 0; i < depth; ++i) {
+            ar(frames[i]);
+            if (!owner || !installed(frames[i].pc) || frames[i].rsp < 16 || frames[i].rsp > limit - 8)
+                throw std::runtime_error("checkpoint_callback_slot");
+        }
+    }
+
     bool active() const { return depth != 0; }
 
     bool installed(uint64_t pc) const {

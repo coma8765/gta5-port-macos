@@ -14,6 +14,8 @@ namespace ps5::services {
 // addresses below refer to the guest. No pointers into host storage escape.
 class ScopedAgc {
 public:
+    template<class A> void checkpoint(A& ar) { ar(original, initialized7); }
+
     static constexpr uint64_t public_base = 0x51400000, internal_base = 0x51600000;
 private:
     static constexpr uint64_t page = 0x4000;

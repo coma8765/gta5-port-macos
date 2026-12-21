@@ -32,6 +32,8 @@ class ScopedModules {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(counts); }
+
     static constexpr bool supports(uint64_t id) { return index(id) != ids.size(); }
 
     uint32_t load(uint64_t id) {

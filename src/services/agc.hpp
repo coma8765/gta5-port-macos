@@ -22,6 +22,8 @@ class Agc {
     bool initialized_{};
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(initialized_); }
+
     bool initialized() const { return initialized_; }
 
     // The raw NID and named sceAgcInit resolved to distinct entry points.

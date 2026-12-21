@@ -55,6 +55,11 @@ class ScopedWeb {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) {
+        ar(libraries, next_library, next_push, pools, ssl, http2, contexts, templates,
+           next_pool, next_ssl, next_http, next_http2);
+    }
+
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory,
                       const cpu::Registers& r, uint64_t errno_address = 0) {
         static_assert(std::endian::native == std::endian::little);

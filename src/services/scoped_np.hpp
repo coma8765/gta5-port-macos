@@ -20,6 +20,8 @@ class ScopedNp {
     uint64_t next = 1;
     static constexpr uint32_t invalid = 0x80553503, exhausted = 0x80553504;
 public:
+    template<class A> void checkpoint(A& ar) { ar(loads, contexts, next); }
+
     bool json_loaded() const { return loads[2] != 0; }
     uint32_t load(uint64_t id) {
         const auto it = std::ranges::find(scoped_np_modules, id);

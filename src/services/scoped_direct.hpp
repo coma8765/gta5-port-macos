@@ -24,6 +24,13 @@ inline constexpr std::array<std::string_view, 3> scoped_direct_nids{
 // addresses. This service creates no backing pages, mappings or AMM claims.
 class ScopedDirect {
 public:
+    template<class A> void checkpoint(A& ar) {
+        if (installing) throw std::runtime_error("checkpoint_direct_install");
+        ar(blocks, mapped);
+        if (blocks.size() > max_blocks || mapped.size() > max_blocks)
+            throw std::runtime_error("checkpoint_direct_limit");
+    }
+
     static constexpr uint64_t page = 0x4000;
     static constexpr uint64_t capacity = 13824ull << 20;
     static constexpr size_t max_blocks = 4096;

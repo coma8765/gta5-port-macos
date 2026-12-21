@@ -18,6 +18,8 @@ inline constexpr std::array<std::string_view, 3> scoped_save_nids{
 class ScopedOffline {
     uint32_t loads{}, initializations{}, next_transaction{1};
 public:
+    template<class A> void checkpoint(A& ar) { ar(loads, initializations, next_transaction); }
+
     uint32_t load_share() {
         if (loads == UINT32_MAX) throw std::runtime_error("sysmodule_load_limit");
         ++loads;

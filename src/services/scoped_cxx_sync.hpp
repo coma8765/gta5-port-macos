@@ -60,6 +60,8 @@ class ScopedCxxSync {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(next, objects, pending, system_lock); }
+
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r, uint64_t fs) {
         const auto& [signal, destroy_mutex, destroy_cond, init_cond, broadcast,
                      init_mutex, unlock, lock, init_named, wait, sys_lock, sys_unlock] = scoped_cxx_sync_nids;

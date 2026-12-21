@@ -1,0 +1,110 @@
+# Scoped guest checkpoints
+
+Use a local Release build of `ps5_live` with Unicorn 2.1.4 on Apple silicon.
+Use a fresh output path outside the repository. Treat the file as private game
+data. Anyone who can read it can read the guest's entire address space.
+
+```sh
+build/ps5_live "$GAME" --execute-scoped \
+  --checkpoint-after-calls 89000000 --checkpoint-save "$STATE/startup.ps5state"
+
+build/ps5_live "$GAME" --execute-scoped \
+  --checkpoint-load "$STATE/startup.ps5state"
+
+build/ps5_live "$GAME" --execute-scoped \
+  --checkpoint-load "$STATE/startup.ps5state" \
+  --checkpoint-before-import "$NID" --checkpoint-save "$STATE/next.ps5state"
+```
+
+A successful save stops execution with status 0 and reason `checkpoint_saved`.
+Load alone continues through the ordinary dispatcher and returns its usual
+status, including 1 for a runtime failure. A run that stops before a requested
+trigger reports the real stop. A file that already exists is never replaced.
+
+## Selecting the boundary
+
+Specify exactly one trigger with `--checkpoint-save`. Counts are positive,
+absolute and include work before a restore.
+
+| Trigger | Boundary |
+| --- | --- |
+| `--checkpoint-after-init` | Return from the guest libc heap initializer, or the initial environment call when there is no replacement initializer. Other guest startup work may still follow. |
+| `--checkpoint-after-calls N` | Immediately after the scoped service counter reaches N, before the next scheduler selection. |
+| `--checkpoint-before-import NID` | Next matching 11-character NID. The scheduler has already selected the thread. The pending INT3 event is included, and the provider has yet to run. |
+| `--checkpoint-after-submission N` | After N successful synchronous retirements. A rejected submission or capture-only stop does not retire. |
+| `--checkpoint-before-event N` | Before dispatch N, counting callback returns, retries and worker exits. Use the failure event printed on stderr by a prior checkpoint run. |
+| `--checkpoint-before-failure` | Discover the failing event, then automatically repeat from the original input checkpoint or startup and stop one dispatch before it. |
+
+Failure discovery can take two passes. It avoids persisting partially executed
+providers. The second pass checks the preceding dispatch order using a rolling
+fingerprint of thread, trap and stack pointer. This check cannot establish
+that wall-clock inputs or a later failure will repeat. Prefer a known import
+or call count when timing matters. Cancellation and pre-dispatch failures do
+not trigger a retry. Failure discovery excludes capture-file output.
+
+## Checking continuation
+
+Run cold and restored with the same `--checkpoint-observe-from N` set to the
+saved service count. Compare the following stderr fields and the final JSON.
+
+* `checkpoint_observed` and `sequence_sha256` cover each subsequent dispatch
+  in order, including thread, trap and resume PC. The binding table is part
+  of compatibility, so each imported trap keeps the same meaning.
+* `submissions` and `commands_sha256` cover queue, word count and all command
+  words at each successfully decoded submission, including a submission that
+  later fails to retire. Zero submissions provide no command-buffer evidence.
+* Compare reason, NID, PC, return address, fault address, service and worker
+  counts, queue serial progress and graphics counters.
+
+`checkpoint_save_ms` measures encoding through publication.
+`checkpoint_load_ms` includes file read, checksum, CPU and provider restore.
+Both exclude the normal launcher's build qualification, module planning and
+fresh loader setup. A rebuild can invalidate the launcher's qualification
+receipt and incur its full control run even when the snapshot is compatible.
+
+## State and compatibility
+
+The archive is local and versioned. Its first 32 bytes are a SHA-256 identity
+over the executable and loaded dependencies, their names and sizes, the
+schema, runtime ABI, service epoch, CPU backend, guest and host architecture,
+and the planned binding table. The host executable hash and Git revision are
+intentionally excluded. The loader rebuilds callback slots, tree references,
+provider dependencies, trap targets and immutable image data. The engine
+checks the Unicorn version, layout, protections, tail and executable bytes.
+A trailing SHA-256 covers identity and payload. Load verifies a private copy
+before decoding. Save uses a private temporary file and publishes by hard
+link after flushing. Use a local filesystem supporting hard links.
+
+Only load trusted files created locally. The checksum detects accidental
+damage and carries no authentication. Keep app0 unchanged. Open files and
+registered paths are revalidated by type and size, and directory listings
+are compared. Same-size changes to non-module assets can go undetected.
+Guest mappings use 64 KiB zero elision. Register transfers use architectural
+values instead of Unicorn context bytes. Thread stacks, TLS, heap and GPU
+buffer contents live in guest mappings. Scheduler queues, pending imports,
+callback frames, allocator metadata, file cursors, handles, AGC state and
+queue serials have separate logical records. Monotonic times are relative
+to a common epoch. The host watchdog restarts. Real time, external file
+changes and scheduling races remain observable.
+
+When changing the runtime, update the identity in `run_scoped_live` for any
+change to the wire layout, guest ABI, configuration or semantics affecting
+the saved prefix. Give each new mutable provider a checkpoint method and add
+it to the state visitor. Adding an instruction or implementing a previously
+unhandled call can keep the same epoch when the saved prefix and guest
+linkage are unchanged. Changing trap placement requires recapture. A
+different host build alone does not require recapture.
+
+The design borrows logical event identities from AnyPS5 at 7251c7a8
+(`libSceAgcDriver/Graphics/include/CommandCheckpoints.hpp` and
+`Execution/include/SubmissionSnapshots.hpp`). Those GPU diagnostics do not
+provide a guest save format. An in-process copy-on-write snapshot would
+retain backend resources and depend on the same executable. This version
+uses disk snapshots so a new process can reconstruct those resources.
+
+Supported boundaries require a paused scoped Unicorn dispatcher with no
+outstanding native GPU work. No FEX, Rosetta, native block execution,
+external controller sources, asynchronous Metal queues or mid-instruction
+snapshots. Limits include 65 CPU contexts, 2 GiB of guest mappings, 131072
+mapping records and a 3 GiB file. Other launch modes keep their existing
+execution paths.

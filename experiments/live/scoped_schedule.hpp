@@ -9,6 +9,7 @@
 #include <thread>
 #include <deque>
 #include <map>
+#include <set>
 
 namespace ps5::runtime::live_profile {
 // A blocked service remains stopped immediately after INT3. Retry its saved
@@ -39,6 +40,62 @@ public:
         c.bridge.inherit_slots(initial);
         c.error_slot = error_slot;
     }
+    template<class A> void checkpoint(A& ar) {
+        const auto runnable = session.checkpoint_scoped_dispatch(ar);
+        const auto main = contexts.begin()->first;
+        size_t count = contexts.size();
+        ar(count);
+        if (!count || count > ScopedWorkers::max_workers + 1)
+            throw std::runtime_error("checkpoint_context_count");
+
+        // Contexts own non-copyable callback bridges. Rebind each one to
+        // fresh guest memory before restoring its active callback frames.
+        std::set<unsigned> active;
+        auto context = [&](Context& c) {
+            ar(c.worker, c.bridge, c.result, c.joining_fs, c.joined, c.error_slot);
+            if (!c.result) active.insert(c.worker.thread);
+        };
+        if (ar.loading()) {
+            ScopedCallbacks initial;
+            initial.inherit_slots(contexts.at(main).bridge);
+            contexts.clear();
+            for (size_t i = 0; i < count; ++i) {
+                unsigned id{};
+                ar(id);
+                auto [it, added] = contexts.try_emplace(id);
+                it->second.bridge.inherit_slots(initial);
+                context(it->second);
+                if (!added || it->second.worker.thread != id)
+                    throw std::runtime_error("checkpoint_thread_id");
+            }
+            if (!contexts.contains(main)) throw std::runtime_error("checkpoint_main_thread");
+        } else {
+            for (auto& [id, c] : contexts) {
+                auto thread = id;
+                ar(thread);
+                context(c);
+            }
+        }
+
+        ar(waiting, sleeping, queue_waits, timers, retries, saved_caller);
+        if (retries > waiting.size()) throw std::runtime_error("checkpoint_wait_count");
+
+        // Each unfinished worker is runnable or owns one pending import.
+        for (auto id : runnable)
+            if (!active.erase(id)) throw std::runtime_error("checkpoint_runnable_thread");
+        auto validate_pending = [&](const Pending& p) {
+            const auto& e = p.event;
+            if (!active.erase(e.thread) || contexts.at(e.thread).worker.fs != e.exit.state.fs ||
+                e.exit.reason != cpu::Reason::service || e.exit.detail != "int3" ||
+                e.exit.state.rip != e.exit.trap_pc + 1)
+                throw std::runtime_error("checkpoint_pending_import");
+        };
+        for (const auto* queue : {&waiting, &sleeping, &queue_waits})
+            for (const auto& p : *queue) validate_pending(p);
+        for (const auto& [when, p] : timers) validate_pending(p);
+        if (!active.empty()) throw std::runtime_error("checkpoint_missing_thread");
+    }
+
     void start(ScopedWorkers::Worker worker, const ScopedCallbacks& initial, uint64_t base) {
         kernel.register_thread(worker.fs, worker.policy, worker.priority);
         auto& c = contexts.try_emplace(worker.thread).first->second;

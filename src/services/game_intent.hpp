@@ -16,6 +16,8 @@ inline bool game_intent_binding(const loader::Binding& binding, uint64_t trap) {
 class GameIntent {
     bool initialized{};
 public:
+    template<class A> void checkpoint(A& ar) { ar(initialized); }
+
     uint32_t initialize(cpu::GuestMemory& memory, uint64_t parameter) {
         if (initialized) throw std::runtime_error("game_intent_already_initialized");
         if (!parameter) return 0x80553804;

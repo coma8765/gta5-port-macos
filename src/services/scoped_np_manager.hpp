@@ -45,6 +45,8 @@ class ScopedNpManager {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(live); }
+
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [check_callback, create, reachable, check_premium, signed_up, notify,
                      remove, user_by_account, online_id, account_id, register_callback] = scoped_np_manager_nids;

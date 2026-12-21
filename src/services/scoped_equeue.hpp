@@ -92,6 +92,8 @@ class ScopedEqueue {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(queues, next); }
+
     // A destroyed queue must wake the waiter so it can report EBADF.
     bool can_resume(uint64_t handle) const {
         const auto it = queues.find(handle);

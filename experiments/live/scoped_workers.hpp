@@ -43,6 +43,12 @@ private:
     }
 
 public:
+    // The relocated TLS template is frozen before restoring mutable guest pages.
+    template<class A> void checkpoint(A& ar) {
+        ar(created);
+        if (created > max_workers) throw std::runtime_error("checkpoint_worker_limit");
+    }
+
     ScopedWorkers(cpu::Engine& cpu, const loader::Mapping& main) : engine(cpu), image(main) {
         // As in scoped_entry, freeze relocated tdata, never a running
         // thread's mutable TLS. A fresh zeroed mapping supplies tbss.

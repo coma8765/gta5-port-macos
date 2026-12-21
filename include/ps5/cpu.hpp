@@ -9,6 +9,8 @@
 #include <span>
 #include <string>
 
+namespace ps5::checkpoint { class Archive; }
+
 namespace ps5::cpu {
 struct Registers {
     uint64_t rip{}, rsp{}, fs{}, rax{}, rdi{}, r11{}, rsi{}, rdx{}, rcx{}, r8{}, r9{}, rbp{};
@@ -37,6 +39,10 @@ struct GpuWriteRange {
 };
 struct Engine {
     virtual ~Engine() = default;
+    // Paused engine only. Load onto a freshly prepared guest and discard on error.
+    virtual void checkpoint_state(ps5::checkpoint::Archive&) {
+        throw std::runtime_error("unsupported_checkpoint_backend");
+    }
     virtual GuestMemory& memory() = 0;
     // Privileged loader and diagnostic access. Never pass Engine to services.
     // Page-aligned guest mappings. ELF PF_R=4, PF_W=2, PF_X=1.

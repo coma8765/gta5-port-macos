@@ -48,6 +48,13 @@ endfunction()
 include("${CMAKE_CURRENT_LIST_DIR}/train.cmake")
 
 if(BUILD_TESTING)
+    add_executable(cpu_checkpoint_test tests/cpu/checkpoint.cpp)
+    target_link_libraries(cpu_checkpoint_test PRIVATE ps5_cpu)
+    target_include_directories(cpu_checkpoint_test PRIVATE src)
+    ps5_sign_cpu(cpu_checkpoint_test)
+    add_test(NAME cpu.checkpoint COMMAND cpu_checkpoint_test)
+    set_tests_properties(cpu.checkpoint PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+
     add_executable(native_blocks_test tests/cpu/native_blocks.cpp)
     target_link_libraries(native_blocks_test PRIVATE ps5_cpu)
     ps5_sign_cpu(native_blocks_test)

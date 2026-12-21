@@ -49,6 +49,8 @@ class ScopedJson {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(initialized); }
+
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
                       uint64_t allocator_vptr) {
         const auto& [allocator_ctor, allocator_dtor, params_ctor, set_allocator, set_size,

@@ -42,6 +42,8 @@ class ScopedGameUpdate {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(initialized, requests, next); }
+
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
         const auto& [init, term, create, check, remove] = scoped_game_update_nids;

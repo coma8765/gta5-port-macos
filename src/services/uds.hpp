@@ -45,6 +45,13 @@ inline bool uds_register_context_binding(const loader::Binding& binding, uint64_
 // libSceNpUniversalDataSystem/include/Api.hpp:25-27,59-62 and src/System.cpp:23-43.
 class Uds {
 public:
+    template<class A> void checkpoint(A& ar) {
+        bool present = initialized();
+        ar(present);
+        if (ar.loading()) state_ = present ? std::make_unique<State>() : nullptr;
+        if (present) ar(*state_);
+    }
+
     // src/NpUniversalDataSystem.hpp:29-30 and src/{Context,Handle}.cpp.
     // Context and request handles occupy separate int32 namespaces.
     static constexpr uint32_t context_id = 1, handle_id = 1;

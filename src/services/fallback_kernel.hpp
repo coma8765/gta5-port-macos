@@ -45,7 +45,7 @@ class FallbackKernel {
     std::map<uint64_t, Thread> threads;
     uint32_t next_tid = 100001;
     const Sample sample;
-    const Counter::Time origin;
+    Counter::Time origin;
 
     // Pthread/src/Tsd.cpp: keys belong to the session, values to each FS.
     // Clearing a deleted key across all threads prevents stale values on reuse.
@@ -53,6 +53,12 @@ class FallbackKernel {
     std::array<Key, 512> keys{};
 
 public:
+    template<class A> void checkpoint(A& ar) {
+        ar(current_fs, threads, next_tid, origin, keys);
+        if (!threads.contains(main_fs) || !threads.contains(current_fs))
+            throw std::runtime_error("checkpoint_kernel_thread");
+    }
+
     // Construct once per session. An injected time source must be monotonic.
     explicit FallbackKernel(Sample now = nullptr, uint64_t thread_identity = 0)
         : main_fs(thread_identity), current_fs(thread_identity),

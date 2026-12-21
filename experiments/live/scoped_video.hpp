@@ -93,5 +93,7 @@ public:
         }
         throw std::runtime_error("invalid_scoped_video_call");
     }
+
+    template<class A> void checkpoint(A& ar) { ar(port, buffers); }
 };
 }

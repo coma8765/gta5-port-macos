@@ -27,6 +27,8 @@ class ScopedOptional {
                               stream_uninitialized = 0x80a00004;
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(stream_ready, error_ready, voice_ready, signaling_pool); }
+
     void reset(uint64_t module_id) {
         if (module_id == 0x1b) voice_ready = false;
         if (module_id == 0x81) stream_ready = false;

@@ -34,6 +34,8 @@ inline constexpr std::array<std::string_view, 14> scoped_posix_attr_nids{
 // qualify stack allocation, scheduling, inheritance and affinity support.
 class ScopedThreadAttrs {
 public:
+    template<class A> void checkpoint(A& ar) { ar(entries, next); }
+
     struct Attributes {
         uint64_t stack_size = 1u << 20, affinity = UINT64_MAX;
         uint32_t inherit = 4, policy = 1, detach = 0, solo = 0;

@@ -28,6 +28,8 @@ inline bool counter_binding(const loader::Binding& binding, uint64_t trap) {
 // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libkernel/Time/Time.cpp#L371-L379
 class Counter {
 public:
+    template<class A> void checkpoint(A& ar) { ar(origin, last); }
+
     using Clock = std::chrono::steady_clock;
     using Time = std::chrono::time_point<Clock, std::chrono::nanoseconds>;
 

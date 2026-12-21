@@ -60,6 +60,11 @@ inline bool pad_set_vibration_binding(const loader::Binding& binding, uint64_t t
 // lifecycle transitions stop here without claiming platform error codes.
 class Pad {
 public:
+    template<class A> void checkpoint(A& ar) {
+        if (source_) throw std::runtime_error("checkpoint_external_pad");
+        ar(input_, outputs_, state_);
+    }
+
     bool initialized() const { return state_ != State::fresh; }
 
     uint32_t initialize() {
