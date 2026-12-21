@@ -28,12 +28,12 @@ inline bool present(cpu::GuestMemory& memory, uint64_t self, uint64_t offset) {
 
 // Called with guest threads paused. Handle words are guest addresses only,
 // including the deleter and context. Neither is invoked or dereferenced.
-inline uint64_t copy_member(cpu::GuestMemory& memory, uint64_t out, uint64_t self, uint64_t offset) {
+inline uint64_t copy_member(cpu::GuestMemory& memory, uint64_t out, uint64_t self, uint64_t offset, bool trailing_flag = true) {
     static_assert(std::endian::native == std::endian::little);
     std::array<uint8_t, 24> handle{};
     constexpr auto width = sizeof(handle);
     const auto member = field(self, offset);
-    const auto flag = field(member, width);
+    const auto flag = field(member, width - (trailing_flag ? 0 : 1));
     if (!out || out > UINT64_MAX - (width - 1) || (out <= flag && out + width - 1 >= self))
         throw std::runtime_error("native_web_invalid_output");
     if (memory.read(member, handle) != cpu::CopyResult::ok)

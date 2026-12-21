@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_fallback.hpp"
+#include "scoped_web_models.hpp"
 #include "scoped_video.hpp"
 #include "services/scoped_event_flag.hpp"
 #include "offline_dependencies.hpp"
@@ -10,6 +11,7 @@
 #include "services/ampr_sync.hpp"
 #include "services/ampr_gather.hpp"
 #include "services/scoped_uds_properties.hpp"
+#include "services/scoped_peripherals.hpp"
 #include "services/scoped_audio.hpp"
 #include "services/scoped_ajm.hpp"
 #include "services/scoped_dialogs.hpp"
@@ -220,6 +222,13 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 offset += 2;
             }
         };
+        if (dep.dependency == web_model_module && dep.library == "libSceNpCppWebApi") {
+            uint64_t pc = web_model_first;
+            for (auto method : web_methods) {
+                dep.exports.push_back({std::string(method.nid), SymbolKind::function, pc});
+                pc += 2;
+            }
+        }
         if (dep.dependency == services::uds_module && dep.library == "libSceNpUniversalDataSystem")
             install_group(services::scoped_uds_nids, 0x700);
         if (objects && dep.dependency == "libc.prx") {
@@ -266,6 +275,9 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.startup = NativeStartup::stateless;
                 install_group(nids, offset);
             };
+            offline("libSceMouse", services::mouse_nids, 0x720);
+            offline("libSceAudioIn", services::audio_in_nids, 0x730);
+            offline("libSceWebBrowserDialog", services::browser_nids, 0x740);
             offline("libSceVoiceQoS", services::scoped_voice_nids, 0x5f0);
             offline("libSceGameUpdate", services::scoped_game_update_nids, 0x560);
             offline("libSceNpManager", services::scoped_np_manager_nids, 0x590);

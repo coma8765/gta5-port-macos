@@ -696,6 +696,20 @@ int main() try {
                   !scoped_ajm_call(entry->address, "other.prx", nid), "AJM trap identity");
         }
     }
+    {
+        const auto api = std::ranges::find(actual.native_dependencies, web_model_module, &NativeDependency::dependency);
+        check(api != actual.native_dependencies.end(), "missing web models");
+        for (size_t i = 0; i < web_methods.size(); ++i) {
+            const auto& method = web_methods[i];
+            const auto pc = web_model_first + 2 * i;
+            const auto e = std::ranges::find(api->exports, method.nid, &NativeExport::nid);
+            check(e != api->exports.end() && e->address == pc && e->kind == SymbolKind::function &&
+                  &web_method(pc, api->dependency, method.nid) == &method, "model identity");
+            stops("invalid_web_model_binding", [&] { web_method(pc + 1, api->dependency, method.nid); });
+            stops("invalid_web_model_binding", [&] { web_method(pc, "other.prx", method.nid); });
+            stops("invalid_web_model_binding", [&] { web_method(pc, api->dependency, "unknown"); });
+        }
+    }
     auto check_audio = [&](std::string_view name, const auto& ids) {
         const auto dep = std::ranges::find(actual.native_dependencies, name, &NativeDependency::library);
         check(dep != actual.native_dependencies.end() && dep->dependency == "libSceAudioOut.prx" &&

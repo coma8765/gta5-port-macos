@@ -168,6 +168,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedOptional optional;
     services::ScopedTrophy trophy;
     ScopedUds uds;
+    services::ScopedPeripherals peripherals;
     services::ScopedAgc agc;
     services::ScopedShader shaders;
     services::SystemStatus system;
@@ -248,7 +249,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, offline, additional, resolver, np, intent, json,
-           manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
+           manager, updates, modules, optional, trophy, uds, peripherals, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
     auto transfer = [&](bool load) {
@@ -606,6 +607,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = offline.save(nid);
             else if (b.required.module == "libSceNpUniversalDataSystem.prx")
                 value = uds.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libSceMouse.prx" || b.required.module == "libSceAudioIn.prx" ||
+                     b.required.module == "libSceWebBrowserDialog.prx")
+                value = peripherals.dispatch(nid, engine.memory(), regs);
+            else if (pc >= web_model_first && pc < web_model_end)
+                value = web_method(pc, b.required.module.value_or(""), nid).invoke(nid, engine.memory(), regs);
             else if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
                 value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
             else if (b.required.module == "libScePad.prx")
@@ -944,7 +950,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services20-ampr-uds/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services21-web-peripherals/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else
