@@ -5,6 +5,7 @@ using namespace ps5::runtime::live_profile;
 
 namespace {
 constexpr uint64_t base = 0x9000000000, page = 0x4000, gs = base + 0x100;
+constexpr uint64_t hs = base + 0x400, end = base + 2 * page;
 constexpr uint64_t cx = base + 0x800, uc = base + page + 0x100;
 constexpr uint64_t upper = 0xdeadbeef00000000;
 constexpr std::string_view create = "D9sr1xGUriE", update = "Y3ymLfZ1384";
@@ -59,12 +60,12 @@ int main() try {
     check(!call(create, {.rdi=cx, .rsi=uc, .rcx=gs, .r8=2}));
     check(read(cx, Context{}) == Context{0x2d5, 0x20, 0x29b, 7});
     check(read(uc, Primitive{}) == Primitive{0x25b, 0x123, 0x25c, 13, 0x242, 2});
-    reject(create, {.rdi=cx, .rsi=uc, .rdx=gs, .rcx=gs, .r8=2}, "unsupported_agc_prim_state");
-    reject(create, {.rdi=cx, .rcx=gs, .r8=4}, "unsupported_agc_prim_state");
-    reject(create, {.rdi=cx, .rsi=uc, .rcx=gs, .r8=9}, "unsupported_agc_prim_state");
+    // AnyPS5 7251c7a8 PrimState.cpp chooses by GS bit, then HS pointer.
+    // Setting HS enable alone with no HS pointer still uses the topology.
     specials[3] = 4;
     store(gs + 328, specials);
-    reject(create, setup, "unsupported_agc_prim_state");
+    check(!call(create, setup));
+    check(read(cx, Context{}) == Context{0x2d5, 4, 0x29b, 2});
     specials[3] = 0;
     specials[2] = 1;
     store(gs + 328, specials);
@@ -76,6 +77,67 @@ int main() try {
     constexpr Mapping mappings[]{
         {0,2}, {1,0}, {2,1}, {3,1}, {4,2}, {5,2}, {6,2}, {7,3}, {9,2},
         {10,1}, {11,1}, {12,2}, {13,2}, {17,4}, {18,1}, {19,2}, {20,2}, {21,2}};
+    specials[2] = 0x2d5;
+    specials[3] = 0x10;
+    specials[8] = 0; // Ignored unless GS owns the output.
+    store(gs + 328, specials);
+    for (auto [type, output] : mappings) {
+        check(!call(create, {.rdi=cx, .rsi=uc, .rcx=gs, .r8=upper | type}));
+        check(read(cx, Context{}) == Context{0x2d5, 0x10, 0x29b, output});
+        check(read(uc, Primitive{}) == Primitive{0x25b, 0x123, 0x25c, 13, 0x242, type});
+    }
+    store(cx, old_cx);
+    store(uc, old_uc);
+    check(!call(create, {.rdi=cx, .rcx=gs, .r8=7}));
+    check(read(cx, Context{}) == Context{0x2d5, 0x10, 0x29b, 3});
+    check(read(uc, Primitive{}) == old_uc);
+    check(!call(create, {.rsi=uc, .rcx=gs, .r8=17}));
+    check(read(cx, Context{}) == Context{0x2d5, 0x10, 0x29b, 3});
+    check(read(uc, Primitive{}) == Primitive{0x25b, 0x123, 0x25c, 13, 0x242, 17});
+
+    store(hs + 40, hs + 192);
+    store(hs + 90, uint8_t{3});
+    std::array<uint32_t, 12> hull{0, 0, 0x2d5, 4, 0, 0, 0, 0, 0x29b, 0xabc00001, 0x25c, 0x456};
+    store(hs + 192, hull);
+    const cpu::Registers patch{.rdi=cx, .rsi=uc, .rdx=hs, .rcx=gs, .r8=upper | 9};
+    check(!call(create, patch));
+    check(read(cx, Context{}) == Context{0x2d5, 0x14, 0x29b, 0xabc00001});
+    check(read(uc, Primitive{}) == Primitive{0x25b, 0x123, 0x25c, 0x456, 0x242, 9});
+    hull[8] = 0;
+    store(hs + 192, hull);
+    reject(create, patch, "invalid_agc_prim_register");
+    specials[3] = 0x20;
+    store(gs + 328, specials);
+    reject(create, patch, "invalid_agc_prim_register");
+    specials[8] = 0x29b;
+    store(gs + 328, specials);
+    check(!call(create, patch));
+    check(read(cx, Context{}) == Context{0x2d5, 0x24, 0x29b, 7});
+    check(read(uc, Primitive{}) == Primitive{0x25b, 0x123, 0x25c, 0x456, 0x242, 9});
+    reject(create, {.rsi=uc, .rcx=gs, .r8=8}, "invalid_agc_primitive_type");
+    reject(create, {.rdi=cx, .rcx=gs, .r8=0x10000004}, "invalid_agc_primitive_type");
+    reject(create, {.rdi=cx, .r8=2}, "invalid_agc_prim_shader");
+    reject(create, {.rdi=cx, .rcx=end - 88, .r8=2}, "invalid_agc_prim_shader");
+    reject(create, {.rdi=cx, .rdx=gs, .rcx=gs, .r8=2}, "invalid_agc_prim_shader");
+    reject(create, {.rdi=cx, .rcx=hs, .r8=2}, "invalid_agc_prim_shader");
+    for (const auto bad : std::array<uint64_t, 3>{0, end - 44, UINT64_MAX - 3}) {
+        store(hs + 40, bad);
+        reject(create, patch, "invalid_agc_prim_shader");
+    }
+    store(hs + 40, hs + 192);
+    store(hs + 192 + 8, 1u);
+    reject(create, patch, "invalid_agc_prim_register");
+    store(hs + 192, hull);
+    store(gs + 328, 1u);
+    reject(create, patch, "invalid_agc_prim_register");
+    store(gs + 328, specials);
+    for (const auto alias : {gs + 88, gs + 328, hs + 40, hs + 192 + 44}) {
+        auto bad = patch;
+        bad.rsi = alias;
+        reject(create, bad, "invalid_agc_prim_output");
+    }
+    reject(create, {.rdi=cx, .rsi=cx + 12, .rcx=gs, .r8=1}, "invalid_agc_prim_output");
+    reject(create, {.rdi=cx, .rsi=UINT64_MAX - 3, .rcx=gs, .r8=1}, "invalid_agc_prim_output");
     for (auto [type, output] : mappings) {
         store(cx, old_cx);
         store(uc, old_uc);
@@ -98,8 +160,6 @@ int main() try {
     reject(update, {.rdi=cx, .rsi=UINT64_MAX-3, .rdx=2}, "invalid_agc_prim_output");
     engine->protect_data(base + page, page, 4);
     reject(update, {.rdi=cx, .rsi=uc, .rdx=2}, "agc_prim_unwritable");
-    specials[2] = 0x2d5;
-    store(gs + 328, specials);
     reject(create, setup, "agc_prim_unwritable");
     check(!engine->began_execution());
     return 0;

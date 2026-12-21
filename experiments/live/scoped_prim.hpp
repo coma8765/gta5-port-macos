@@ -24,27 +24,80 @@ inline uint32_t gs_output(uint32_t type) {
     }
 }
 
-inline uint64_t create(cpu::Engine& engine, cpu::Registers args) {
-    if (!args.rdi && !args.rsi) return 0;
-    args.r8 = uint32_t(args.r8);
-    // Scoped recording covers the existing relocated GS-only line/triangle
-    // profile with both outputs. No hull linkage or driver shader preparation.
-    if (!args.rdi || !args.rsi || args.rdx || (args.r8 != 2 && args.r8 != 4))
-        throw std::runtime_error("unsupported_agc_prim_state");
-    const auto gs = args.rcx;
-    constexpr auto size = services::Shader::header_bytes;
-    std::array<uint8_t, 8> pointer{};
-    if (!gs || gs % 8 || gs > UINT64_MAX - size ||
-        engine.memory().read(gs + 40, pointer) != cpu::CopyResult::ok)
+// SceShaders.hpp: Shader::specials is a relocated pointer. Its target
+// can live separately from the 96-byte Shader object.
+struct Stage {
+    uint64_t header{}, specials{};
+    std::array<uint32_t, 12> regs{};
+};
+
+inline Stage read_stage(cpu::GuestMemory& memory, uint64_t at, uint8_t type) {
+    static_assert(std::endian::native == std::endian::little);
+    std::array<uint8_t, 96> header{};
+    if (!at || at % 8 || at > UINT64_MAX - header.size() ||
+        memory.read(at, header) != cpu::CopyResult::ok || header[90] != type)
         throw std::runtime_error("invalid_agc_prim_shader");
-    const auto specials = std::bit_cast<uint64_t>(pointer);
-    std::array<uint8_t, 4> stages{};
-    if (specials < gs + 96 || specials > gs + size - 48 || specials % 4 ||
-        engine.memory().read(specials + 12, stages) != cpu::CopyResult::ok)
+    Stage stage{};
+    stage.header = at;
+    std::memcpy(&stage.specials, header.data() + 40, sizeof(stage.specials));
+    std::array<uint8_t, 48> bytes{};
+    if (!stage.specials || stage.specials % 4 || stage.specials > UINT64_MAX - bytes.size() ||
+        memory.read(stage.specials, bytes) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_agc_prim_shader");
-    if (std::bit_cast<uint32_t>(stages) & 4)
-        throw std::runtime_error("unsupported_agc_prim_state");
-    return agc_prim(engine, args);
+    stage.regs = std::bit_cast<decltype(stage.regs)>(bytes);
+    return stage;
+}
+
+inline uint64_t create(cpu::Engine& engine, const cpu::Registers& args) {
+    const auto cx = args.rdi, uc = args.rsi;
+    if (!cx && !uc) return 0;
+    auto& memory = engine.memory();
+    const auto gs = read_stage(memory, args.rcx, 2);
+    const auto hs = args.rdx ? read_stage(memory, args.rdx, 3) : Stage{};
+    const auto type = uint32_t(args.r8);
+    const auto fallback = gs_output(type);
+    if (gs.regs[2] != 0x2d5 || (hs.header && hs.regs[2] != 0x2d5) || gs.regs[0] != 0x25b)
+        throw std::runtime_error("invalid_agc_prim_register");
+
+    // Hardware GS owns the output primitive first. Otherwise an attached
+    // hull shader supplies it, independently of the HS enable bit. Patch/HS
+    // agreement only controls the upstream host shader preparation hook.
+    const auto stages = gs.regs[3] | hs.regs[3];
+    const auto& topology = (stages & 0x20) ? gs : hs;
+    if (topology.header && topology.regs[8] != 0x29b)
+        throw std::runtime_error("invalid_agc_prim_register");
+    const auto& user = hs.header ? hs.regs : gs.regs;
+    const std::array<uint32_t, 4> context{0x2d5, stages, 0x29b, topology.header ? topology.regs[9] : fallback};
+    const std::array<uint32_t, 6> primitive{0x25b, gs.regs[1], user[10], user[11], 0x242, type};
+
+    // Preserve scoped output isolation. GuestMemory checks a whole write
+    // before copying, so only the first output can require rollback.
+    std::array<uint8_t, sizeof(context)> prior{};
+    std::array<uint8_t, sizeof(primitive)> target{};
+    auto output = [&](uint64_t address, auto& bytes) {
+        if (!address) return true;
+        if (address % 4 || address > UINT64_MAX - bytes.size()) return false;
+        auto aliases = [&](const Stage& stage) {
+            return (address < stage.header + 96 && stage.header < address + bytes.size()) ||
+                   (address < stage.specials + sizeof(stage.regs) && stage.specials < address + bytes.size());
+        };
+        return !aliases(gs) && (!hs.header || !aliases(hs)) &&
+               memory.read(address, bytes) == cpu::CopyResult::ok;
+    };
+    if (!output(cx, prior) || !output(uc, target) ||
+        (cx && uc && cx < uc + target.size() && uc < cx + prior.size()))
+        throw std::runtime_error("invalid_agc_prim_output");
+    if (cx && memory.write(cx, std::bit_cast<decltype(prior)>(context)) != cpu::CopyResult::ok)
+        throw std::runtime_error("agc_prim_unwritable");
+    try {
+        if (uc && memory.write(uc, std::bit_cast<decltype(target)>(primitive)) != cpu::CopyResult::ok)
+            throw std::runtime_error("agc_prim_unwritable");
+    } catch (...) {
+        if (cx && memory.write(cx, prior) != cpu::CopyResult::ok)
+            throw std::runtime_error("agc_prim_rollback_failed");
+        throw;
+    }
+    return 0;
 }
 
 inline uint64_t update(cpu::Engine& engine, const cpu::Registers& args) {
