@@ -36,7 +36,7 @@ inline bool scratch_wait_binding(const loader::Binding& b, uint64_t trap) {
 // Generic standalone sceAgcCbReleaseMem encoding, matching AnyPS5
 // 7251c7a862859da6026950850db2287ae027ba14, Cb/src/Sync.cpp:13-50.
 // The active scratch path below remains the verified guest template and patch sequence.
-inline uint64_t agc_release_standalone(cpu::Engine& engine, const cpu::Registers& args) {
+inline std::array<uint32_t, 8> agc_release_words(cpu::Engine& engine, const cpu::Registers& args) {
     if (!args.rsp || args.rsp > UINT64_MAX - 52)
         throw std::runtime_error("invalid_agc_release_stack");
     auto read = [&](auto address, auto value) {
@@ -69,15 +69,18 @@ inline uint64_t agc_release_standalone(cpu::Engine& engine, const cpu::Registers
     }
     auto control = static_cast<uint32_t>(args.rdx) & 0xfffu;
     if ((control & 0x300u) == 0x100u) control |= 0x200u;
-    using Packet = std::array<uint32_t, 8>;
-    return append_agc_packet(engine, args.rdi, Packet{
+    return {
         0xc0064900u,
         action | (event_index << 8) | (control << 12) |
             ((static_cast<uint32_t>(args.r8) & 3u) << 25),
         ((static_cast<uint32_t>(args.rcx) & 3u) << 16) | (static_cast<uint32_t>(interrupt) << 24) |
             (static_cast<uint32_t>(data_select) << 29),
         static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32),
-        static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32), interrupt_context});
+        static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32), interrupt_context};
+}
+
+inline uint64_t agc_release_standalone(cpu::Engine& engine, const cpu::Registers& args) {
+    return append_agc_packet(engine, args.rdi, agc_release_words(engine, args));
 }
 
 // This helper builds a template on the guest stack. It never submits it,

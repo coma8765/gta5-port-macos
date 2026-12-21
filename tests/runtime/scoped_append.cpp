@@ -1,0 +1,96 @@
+#include "scoped_packets.hpp"
+
+#include <string_view>
+
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("scoped_append_test_failed");
+}
+
+void reject(auto&& action, std::string_view reason) {
+    try { action(); }
+    catch (const std::runtime_error& error) {
+        check(error.what() == reason);
+        return;
+    }
+    throw std::runtime_error("unexpected_scoped_append_success");
+}
+}
+
+int main() try {
+    constexpr uint64_t page = 0x4000, base = 0x100000;
+    constexpr uint64_t dcb = base + page + 0x100, bottom = dcb + 56, top = bottom + 0x400;
+    constexpr ScopedStackBounds stack{base, base + 2 * page};
+    using Descriptor = std::array<uint64_t, 7>;
+    constexpr Descriptor initial{bottom, top, bottom, top, 0x401000, 0, UINT64_C(0xdeadbeef00000000)};
+    auto engine = cpu::unicorn();
+    engine->map(base, page * 2, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    auto get = [&]<class T>(uint64_t address, T) {
+        std::array<uint8_t, sizeof(T)> bytes{};
+        engine->read(address, bytes);
+        return std::bit_cast<T>(bytes);
+    };
+    cpu::Registers args{.rsp = dcb - 0x98, .rdi = dcb, .rsi = 10};
+    put(dcb, initial);
+    put(bottom, std::array<uint64_t, 2>{UINT64_MAX, UINT64_MAX});
+    check(scoped_nop(*engine, args, stack) == bottom);
+    check(get(bottom, std::array<uint32_t, 10>{}) == std::array<uint32_t, 10>{0xc0081000});
+    args.rsi = 0x14;
+    args.rcx = 1;
+    put(args.rsp + 8, std::array<uint64_t, 6>{1, 1, 0, 1, 0, 0});
+    check(scoped_release_mem(*engine, args, stack) == bottom + 40);
+    check(get(bottom + 40, std::array<uint32_t, 8>{}) ==
+          std::array<uint32_t, 8>{0xc0064900, 0x514, 0x20010000, 0, 0, 1, 0, 0});
+    auto advanced = initial;
+    advanced[2] += 72;
+    check(get(dcb, Descriptor{}) == advanced);
+
+    // Missing stack authority must not expand the ordinary GPU-only path.
+    reject([&] { scoped_release_mem(*engine, args); }, "invalid_agc_packet_range");
+    reject([&] { runtime::agc_release_standalone(*engine, args); }, "invalid_agc_packet_range");
+    const auto before = get(bottom, std::array<uint8_t, 0x400>{});
+    auto invalid = [&](Descriptor value, uint64_t rsp, ScopedStackBounds bounds, std::string_view reason) {
+        put(dcb, value);
+        auto call = args;
+        call.rsp = rsp;
+        reject([&] { scoped_nop(*engine, call, bounds); }, reason);
+        check(get(dcb, Descriptor{}) == value && get(bottom, before) == before);
+    };
+    constexpr auto bad = "invalid_agc_scratch_descriptor";
+    invalid(initial, base, stack, bad);
+    invalid(initial, dcb, stack, bad);
+    invalid(initial, args.rsp, {args.rsp + 8, stack.top}, bad);
+    invalid(initial, args.rsp, {base, top - 1}, bad);
+    for (auto i : {0, 1, 3, 4, 5, 6}) {
+        auto changed = initial;
+        changed[i] = i == 4 ? 0 : changed[i] ^ 4;
+        invalid(changed, args.rsp, stack, bad);
+    }
+    for (auto up : {bottom - 4, bottom + 1, top - 4, top + 4}) {
+        auto changed = initial;
+        changed[2] = up;
+        invalid(changed, args.rsp, stack, "invalid_agc_scratch_cursor");
+    }
+
+    // Force failed cursor publication with writable storage across a page boundary.
+    constexpr auto split = base + 4 * page;
+    engine->map(split - page, page, 4);
+    engine->map(split, page, 6);
+    put(split - 56, Descriptor{split, split + 0x400, split, split + 0x400, 0x401000});
+    put(split, before);
+    args.rdi = split - 56;
+    args.rsp = split - 256;
+    reject([&] { scoped_nop(*engine, args, {split - page, split + page}); }, "agc_cursor_unwritable");
+    check(get(split, before) == before && get(split - 40, uint64_t{}) == split);
+    check(!engine->began_execution());
+    return 0;
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}
