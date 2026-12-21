@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build only. Supply the prepared realtime bundle via REALTIME_ROOT or place
-# realtime-33ms alongside this checkout. No dependencies are downloaded.
+# realtime-33ms alongside this checkout. Set FEX_ROOT for offline use.
 set -euo pipefail
 unset CDPATH
 
@@ -13,6 +13,8 @@ Build local ps5_live in Release mode on Apple silicon (default build-live-window
 
 Environment overrides:
   REALTIME_ROOT               prepared bundle (default ../realtime-33ms)
+  PS5_FEXCORE                 ON (default) or OFF for a legacy build
+  FEX_ROOT                    existing pinned prefix (default fetch and build)
   UNICORN_ROOT                patched arm64 Unicorn prefix (bundle/deps)
   PS5_STB_VORBIS_FILE         pinned source (bundle/deps/stb_vorbis.c)
   PS5_PRIVATE_SMEM_COLLECTOR  prepared collector (bundle/collector)
@@ -60,6 +62,9 @@ case "$source_smem" in
         ;;
     *) fail "PS5_SOURCE_SMEM_COLLECTOR must be ON or OFF" ;;
 esac
+enable_fex=${PS5_FEXCORE:-ON}
+[[ $enable_fex == ON || $enable_fex == OFF ]] || fail "PS5_FEXCORE must be ON or OFF"
+if [[ -n ${FEX_ROOT:-} && $FEX_ROOT != /* ]]; then FEX_ROOT="$PWD/$FEX_ROOT"; fi
 jobs=${JOBS:-4}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail "JOBS must be a positive integer"
 
@@ -90,14 +95,17 @@ done
 # discovery results so an existing build cannot select a stock Unicorn.
 args=(-S "$root" -B "$build" -DCMAKE_BUILD_TYPE:STRING=Release)
 if [[ -n $fex ]]; then
+    [[ $enable_fex == ON ]] || fail "--fex conflicts with PS5_FEXCORE=OFF"
     args+=(-DPS5_FEXCORE:BOOL=ON "-DFEX_ROOT:PATH=$fex" -DPS5_FEX_CHECKED_IR:BOOL=ON
            -DPS5_FEX_REPLAY:BOOL=OFF -DPS5_CPU_AUTO_PGO:BOOL=ON -DPS5_OPTIMIZED_UNICORN:BOOL=ON)
+else
+    args+=("-DPS5_FEXCORE:BOOL=$enable_fex" "-DPS5_FEX_CHECKED_IR:BOOL=$enable_fex" "-DFEX_ROOT:PATH=${FEX_ROOT:-}")
 fi
 if [[ -n ${FIXTURE_LLVM:-} ]]; then
     FIXTURE_LLVM=$(cd "$FIXTURE_LLVM" && pwd -P) || fail "check FIXTURE_LLVM"
     args+=("-DFIXTURE_LLVM:PATH=$FIXTURE_LLVM" "-DCPU_OBJCOPY:FILEPATH=$FIXTURE_LLVM/llvm-objcopy")
 fi
-cmake "${args[@]}" \
+CMAKE_BUILD_PARALLEL_LEVEL="$jobs" cmake "${args[@]}" \
     -DBUILD_TESTING:BOOL=ON -DPS5_CPU:BOOL=ON -DPS5_SSH_BENCH:BOOL=OFF \
     -DPS5_CPU_PROFILE_GENERATE:BOOL=OFF -DPS5_CPU_PROFILE_USE:FILEPATH= \
     -DUNICORN_ROOT:PATH="$prefix" -DCPU_INCLUDE:PATH="$include" -DCPU_LIBRARY:FILEPATH="$archive" \

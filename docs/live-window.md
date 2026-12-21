@@ -5,6 +5,9 @@ bundle with the optimized, patched ARM64 Unicorn archive, collector and Vorbis
 sources. The default is ../realtime-33ms. The helper pins the include and
 library paths and checks required ARM64 symbols. Use a trusted Release bundle
 since symbol checks alone cannot establish how a prebuilt library was optimized.
+The helper builds pinned FEXCore by default. For offline use set `FEX_ROOT`
+to an existing prefix from `experiments/fex/build.sh`. To build without
+FEXCore set `PS5_FEXCORE=OFF`.
 
 ```sh
 JOBS=6 tools/build_live_window.sh
