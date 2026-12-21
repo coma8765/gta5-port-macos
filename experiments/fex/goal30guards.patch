@@ -2,7 +2,9 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
 index a74613a..b2fac02 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -80,2 +80,13 @@ $end_info$
+@@ -78,6 +78,17 @@ $end_info$
+ #include <utility>
+ #include <xxhash.h>
 
 +bool FEXCore::HLE::CheckedRun::CheckPageEnabled() {
 +  static const bool Enabled = [] {
@@ -16,7 +18,11 @@ index a74613a..b2fac02 100644
 +}
 +
  namespace FEXCore::Context {
-@@ -382,2 +393,10 @@ void ContextImpl::HandleCallback(FEXCore::Core::InternalThreadState* Thread, uin
+ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+   : HostFeatures {Features}
+@@ -380,6 +391,14 @@ void ContextImpl::HandleCallback(FEXCore::Core::InternalThreadState* Thread, uin
+ }
+
  void ContextImpl::ExecuteThread(FEXCore::Core::InternalThreadState* Thread) {
 +  // Stop and Service are fixed for this dispatch, unlike cancellation.
 +  // Refresh even on warm re-entry with the same compiled guest address.
@@ -27,11 +33,15 @@ index a74613a..b2fac02 100644
 +  }
 +
    // Anchor the trusted Thread for this host thread so Arm64JITCore::ExitFunctionLink (a static entry
+   // reached from JIT link thunks) can validate the Frame/Record it is handed without dereferencing a
+   // possibly-corrupt Frame. This always runs on the host thread that executes this guest thread's JIT.
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 index 02d0180..7951e77 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -114,3 +114,23 @@ void Dispatcher::EmitDispatcher() {
+@@ -112,13 +112,40 @@ void Dispatcher::EmitDispatcher() {
+   // Only the macOS checked adapter routes every synchronous exit through
+   // ThreadStopHandlerSpillSRA. Keep the ABI fixed for the context lifetime.
    HLE::CheckedRun* BudgetRun = nullptr;
 +  HLE::CheckedRun* CutRun = nullptr;
  #if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCHITECTURE_arm64ec)
@@ -55,7 +65,10 @@ index 02d0180..7951e77 100644
 +    }
 +  }
    const char* Option = std::getenv("PS5_FEX_BUDGETREG");
-@@ -121,2 +141,9 @@ void Dispatcher::EmitDispatcher() {
+   if (Option && std::strcmp(Option, "1") == 0 && CTX->Config.Is64BitMode() &&
+       CTX->SyscallHandler && CTX->SyscallHandler->GetOSABI() == HLE::SyscallOSABI::OS_GENERIC) {
+     BudgetRun = CTX->SyscallHandler->GetCheckedRun();
+     if (BudgetRun) {
        BudgetRun->BudgetRegister = true;
 +      const char* RegCut = std::getenv("PS5_FEX_REGCUT");
 +      if (CutRun == BudgetRun && RegCut && std::strcmp(RegCut, "1") == 0) {
@@ -65,7 +78,11 @@ index 02d0180..7951e77 100644
 +        std::fprintf(stderr, "FEX_REGCUT 1\n");
 +      }
        std::fprintf(stderr, "FEX_BUDGETREG 1\n");
-@@ -153,2 +180,11 @@ void Dispatcher::EmitDispatcher() {
+     }
+   }
+@@ -151,6 +178,15 @@ void Dispatcher::EmitDispatcher() {
+   if (BudgetRun) {
+     LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&BudgetRun->Remaining));
      ldr(REG_CHECKED_BUDGET, TMP1, 0);
 +    if (BudgetRun->RegisterCut) str(ARMEmitter::XReg::zr, TMP1, offsetof(HLE::CheckedRun, CutIndex));
 +  }
@@ -77,7 +94,11 @@ index 02d0180..7951e77 100644
 +    ldr(TMP1, TMP1, 0);
 +    str(TMP1, STATE_PTR(CpuStateFrame, State.CheckedCancel));
    }
-@@ -332,4 +368,11 @@ void Dispatcher::EmitDispatcher() {
+   ARMEmitter::ForwardLabel CompileSingleStep;
+   AbsoluteLoopTopAddressFillSRA = GetCursorAddress<uint64_t>();
+@@ -330,8 +366,15 @@ void Dispatcher::EmitDispatcher() {
+     SpillStaticRegs(TMP1);
+
      ThreadStopHandlerAddress = GetCursorAddress<uint64_t>();
 +    if (CutRun) str(ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.CheckedCancel));
      if (BudgetRun) {
@@ -89,31 +110,47 @@ index 02d0180..7951e77 100644
 +        add(ARMEmitter::Size::i64Bit, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, TMP2);
 +      }
        str(REG_CHECKED_BUDGET, TMP1, 0);
+     }
+
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 index 50704e4..a23a130 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -983,2 +983,3 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -981,6 +981,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   PendingRAMMisses.clear();
+   UnalignedAccesses.clear();
    PendingGuards.clear();
 +  GuardRunLiteral = {}; // Discard fixups from abandoned buffers.
    JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 index 149de9a..145e078 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-@@ -140,2 +140,3 @@ private:
+@@ -138,6 +138,7 @@ private:
+     const IR::IROp_CheckedGuard* Op;
+     ARMEmitter::ForwardLabel Label;
    };
 +  ARMEmitter::ForwardLabel GuardRunLiteral {};
    fextl::vector<PendingGuard> PendingGuards;
+   struct PendingRAMMiss {
+     const IR::IROp_CheckedTLB* Op;
 diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 index fcb7533..a561afb 100644
 --- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
-@@ -15,2 +15,3 @@ $end_info$
+@@ -13,6 +13,7 @@ $end_info$
+ #include "Interface/Core/JIT/JITClass.h"
+ #include "Interface/Core/JIT/DebugData.h"
  #include "Interface/IR/RegisterAllocationData.h"
 +#include <FEXCore/HLE/SyscallHandler.h>
  #include <FEXCore/Utils/CompilerDefs.h>
-@@ -162,2 +163,96 @@ DEF_OP(LoadRegister) {
+ #include <FEXCore/Utils/MathUtils.h>
+ #include <cstdio>
+@@ -160,10 +161,129 @@ DEF_OP(LoadRegister) {
+   }
+ }
 
 +DEF_OP(CheckedReserve) {
 +  using State = HLE::CheckedRun;
@@ -210,7 +247,8 @@ index fcb7533..a561afb 100644
 +}
 +
  DEF_OP(ReadCheckedBudget) {
-@@ -166,2 +261,27 @@ DEF_OP(ReadCheckedBudget) {
+   mov(GetReg(Node).X(), REG_CHECKED_BUDGET);
+ }
 
 +DEF_OP(BiasCheckedBudget) {
 +  constexpr auto X = ARMEmitter::Size::i64Bit;
@@ -238,25 +276,22 @@ index fcb7533..a561afb 100644
 +}
 +
  DEF_OP(AdjustCheckedBudget) {
+   // Never touch NZCV. Short prefix reservations intentionally wrap.
+   const uint64_t Delta = IROp->C<IR::IROp_AdjustCheckedBudget>()->Delta;
 diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
-index ee3861d..7a2d0c5 100644
+index ee3861d..de58cbc 100644
 --- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
-@@ -217,2 +217,8 @@ void Arm64JITCore::EmitRAMMisses(uint64_t EntryRIP) {
-   BindOrRestart(&Trap);
-+  if (Checked->GuardLiteral) {
-+    // All literal edges arrive with the same run pointer in TMP3.
-+    // Snapshot restores use only fixed guest registers, TMP1 and VTMP1.
-+    LoadConstant(X, TMP1, 2);
-+    str(TMP1, TMP3, offsetof(RunState, GuardExit));
-+  }
-   IR::IROp_Break Exit{};
-@@ -227,3 +233,3 @@ DEF_OP(CheckedGuard) {
+@@ -225,13 +225,59 @@ DEF_OP(CheckedGuard) {
+   static_assert(offsetof(RunState, CutIndex) == offsetof(RunState, Cancelled) + 8);
+   auto Op = IROp->C<IR::IROp_CheckedGuard>();
    // ForwardLabel owns code addresses, never references into this vector.
 -  // Both branches are emitted before another push can move the label.
 +  // All branches are emitted before another push can move the label.
    PendingGuards.push_back({Op, {}});
-@@ -233,3 +239,49 @@ DEF_OP(CheckedGuard) {
+   auto* Cold = &PendingGuards.back().Label;
+   // Never cache the cancellation byte, even when the run pointer lives
+   // in a register. Acquire keeps later guest memory operations after it.
    // No host NZCV writes: even a following ADC/Jcc sees the original flags.
 -  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, GetReg(Op->Run), offsetof(RunState, Cancelled));
 +  const auto* Run = CTX->SyscallHandler->GetCheckedRun();
@@ -307,7 +342,11 @@ index ee3861d..7a2d0c5 100644
 +  }
 +  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, GetReg(Op->RunOrValue), offsetof(RunState, Cancelled));
    ldarb(TMP1.W(), TMP1);
-@@ -253,2 +305,10 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+   if (CTX->SyscallHandler->GetCheckedRun()->UsesSuffixMask(Op->Index + Op->Suffix)) {
+     // The bit at Count - First shifts out before First and becomes 1
+@@ -251,21 +297,37 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+   using RunState = HLE::CheckedRun;
+   constexpr auto X = ARMEmitter::Size::i64Bit;
    constexpr auto SP = ARMEmitter::Reg::rsp;
 +  const auto* Checked = CTX->SyscallHandler->GetCheckedRun();
 +  if (Checked->GuardLiteral && !Checked->FastCut && !RequiresFarARM64Jumps) {
@@ -318,7 +357,8 @@ index ee3861d..7a2d0c5 100644
 +    dc64(reinterpret_cast<uint64_t>(Checked));
 +  }
    ARMEmitter::ForwardLabel Trap;
-@@ -257,5 +317,11 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+   for (auto& Pending : PendingGuards) {
+     BindOrRestart(&Pending.Label);
      const auto* Op = Pending.Op;
 -    const auto Run = GetReg(Op->Run);
 +    // FastCut needs the run address only for a taken edge. Preserve the
@@ -332,7 +372,10 @@ index ee3861d..7a2d0c5 100644
 -    if (CTX->SyscallHandler->GetCheckedRun()->BudgetRegister) {
 +    if (Checked->BudgetRegister) {
        add(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Op->Suffix);
-@@ -266,4 +332,6 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     } else {
+       ldr(TMP1, Run, offsetof(RunState, Remaining));
+       add(X, TMP1, TMP1, Op->Suffix);
+       str(TMP1, Run, offsetof(RunState, Remaining));
      }
 -    LoadConstant(X, TMP1, 2);
 -    str(TMP1, Run, offsetof(RunState, GuardExit));
@@ -341,12 +384,29 @@ index ee3861d..7a2d0c5 100644
 +      str(TMP1, Run, offsetof(RunState, GuardExit));
 +    }
      LoadConstant(X, TMP1, EntryRIP + Op->PCOffset);
-@@ -278,3 +346,3 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     str(TMP1, STATE, offsetof(Core::CpuStateFrame, State.rip));
+
+@@ -276,7 +338,7 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     if (Bytes) sub(X, SP, SP, Bytes);
+     unsigned I = 0;
      for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
 -      auto Src = Op->Header.Args[1 + I];
 +      auto Src = Op->Header.Args[I + (Checked->GuardLiteral ? 0 : 1)];
        if (std::countr_zero(Bits) < 32) str(GetReg(Src).X(), SP, I * 16);
-@@ -313,2 +381,7 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+       else str(GetVReg(Src).Q(), SP, I * 16);
+     }
+@@ -308,9 +370,20 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     b_OrRestart(&Trap);
+   }
+   BindOrRestart(&Trap);
++  if (Checked->GuardLiteral) {
++    // All literal edges arrive with the same run pointer in TMP3.
++    // Snapshot restores use only fixed guest registers, TMP1 and VTMP1.
++    LoadConstant(X, TMP1, 2);
++    str(TMP1, TMP3, offsetof(RunState, GuardExit));
++  }
+   IR::IROp_Break Exit{};
+   Exit.Reason = {.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0};
    Op_Break(&Exit.Header, nullptr); // resets the original spill stack and enters the normal dispatcher
 +  if (Checked->FastCut && Checked->GuardLiteral && !RequiresFarARM64Jumps) {
 +    Align(8);
@@ -354,11 +414,15 @@ index ee3861d..7a2d0c5 100644
 +    dc64(reinterpret_cast<uint64_t>(Checked));
 +  }
  }
+
+ DEF_OP(Break) {
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 index 6d9ee1a..2c064f3 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -213,26 +213,66 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+@@ -211,30 +211,70 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+     return _Or(Word, Inside(Pair.Low), Inside(Pair.High));
+   };
    Ref Base = Address();
 -  Ref CancelPtr = _LoadMemGPR(Word, Base, _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
 -  Ref Remaining;
@@ -448,33 +512,53 @@ index 6d9ee1a..2c064f3 100644
 +      else _StoreMemGPR(Word, Base, Sub(Word, Remaining, Constant(Count)), Word);
 +    }
    }
-@@ -266,2 +306,6 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+   auto Stop = CreateNewCodeBlockAfter(Body);
+@@ -264,6 +304,10 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+       if (Run->BudgetRegister) Budget = _ReadCheckedBudget(Word);
+       else Budget = _LoadMemGPR(Word, Address(), Word);
        Budget = Add(Word, Budget, Constant(Count));
 +    } else if (Run->RegisterCut) {
 +      Budget = Add(Word, _ReadCheckedBudget(Word), Constant(Count));
 +    } else if (Run->FastCut) {
 +      Budget = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
      } else {
-@@ -276,3 +320,5 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+       Budget = _LoadMemGPR(Word, Cut, Word);
+     }
+@@ -274,7 +318,9 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+       Ref Bit = _Bfe(Word, 6, 0, Sub(Word, Constant(Count), First));
+       Marker = _Lshl(Word, Constant(1), Bit);
      }
 -    _StoreMemGPR(Word, Cut, Marker, Word);
 +    if (Run->RegisterCut) _BiasCheckedBudget(Sub(Word, Budget, First), Run->MaskedPrefix(Count));
 +    else if (Run->FastCut) _StoreContextGPR(Word, First, offsetof(Core::CPUState, CheckedCut));
 +    else _StoreMemGPR(Word, Cut, Marker, Word);
      Ref Ptr = _LoadMemGPR(Word, Address(), _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
-@@ -287,2 +333,6 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+     Ref Cancel = _LoadMemGPR(OpSize::i8Bit, Ptr, OpSize::i8Bit);
+     auto Reject = CreateNewCodeBlockAfter(Stop);
+@@ -285,6 +331,10 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   }
+   // Empty precise blocks reserve nothing. CheckedRefund otherwise
    // refunds a single instruction in precise mode or the entire block.
 +  if (Precount) {
 +    Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));
 +    _StoreMemGPR(Word, Counter, Sub(Word, _LoadMemGPR(Word, Counter, Word), Constant(1)), Word);
 +  }
    if (Count) CheckedRefund(Count);
-@@ -294,3 +344,3 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   auto Checkpoint = Checkpoints(Address());
+   _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->GuardExit)), Add(Word, Checkpoint, Constant(1)), Word);
+@@ -292,7 +342,7 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0});
+   SetCurrentCodeBlock(Body);
    StartNewBlock();
 -  if (BlockEntry) {
 +  if (BlockEntry && !Precount) {
      Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));
-@@ -319,10 +369,12 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+     _StoreMemGPR(Word, Counter, Add(Word, _LoadMemGPR(Word, Counter, Word), Constant(1)), Word);
+   }
+@@ -317,31 +367,47 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+   const bool SharedAF = Run->RetainFlags && (Dirty & PairBits) == PairBits &&
+                         RegCache.Value[PFIndex] == RegCache.Value[AFIndex];
    const auto Snapshot = (Dirty & ~(SharedAF ? AFBit : 0)) | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
 +  // Five RA inputs including the optional run pointer. With x24 pinned,
 +  // keep one dynamic GPR free for fills, even on the literal path.
@@ -492,12 +576,17 @@ index 6d9ee1a..2c064f3 100644
      unsigned N = 0;
 +    if (PointerInputs) Values[N++] = Constant(reinterpret_cast<uint64_t>(Run));
      for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
-@@ -332,3 +384,3 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+       const auto Slot = std::countr_zero(Bits);
+       Values[N++] = Slot == 18 ? CachedNZCV : RegCache.Value[Slot];
+     }
      if (SharedAF) ++Run->SharedFlagGuards;
 -    _CheckedGuard(Constant(reinterpret_cast<uint64_t>(Run)), Values[0], Values[1], Values[2], Values[3],
 +    _CheckedGuard(Values[0], Values[1], Values[2], Values[3], Values[4],
                    Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI, SharedAF);
-@@ -339,7 +391,21 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+     // Only the fast guard's fallthrough dominates the next SSA use.
+     if (!Run->RAMInline || LastCheckedRAM.Block != GetCurrentBlock()) LastCheckedRAM = {};
+     return;
+   }
    LastCheckedRAM = {};
 -  auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
 -  auto Cancel = _LoadMemGPR(OpSize::i8Bit, Pair.Low, OpSize::i8Bit);
@@ -523,16 +612,24 @@ index 6d9ee1a..2c064f3 100644
 +  if (Run->UsesSuffixMask(Index + Suffix)) AtCut = _Bfe(Word, 1, Suffix, Cut);
 +  else AtCut = Select01(Word, CondClass::EQ, Cut, Constant(Index));
    auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+   auto Stop = CreateNewCodeBlockAfter(Body);
+   CondJump(_Or(Word, _Bfe(Word, 8, 0, Cancel), AtCut), Stop, Body, CondClass::NEQ);
 diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
 index 352829e..db104ff 100644
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
-@@ -322,3 +322,3 @@
+@@ -320,7 +320,7 @@
+         "DestSize": "Size",
+         "RAOverride": "2"
        },
 -      "CheckedGuard GPR:$Run, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry, i1:$SharedAF": {
 +      "CheckedGuard SSA:$RunOrValue, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry, i1:$SharedAF": {
          "HasSideEffects": true,
-@@ -3245,2 +3245,7 @@
+         "Desc": ["A precise cancellation or reservation cut, with materialization only on the exit edge."]
+       },
+@@ -3243,11 +3243,20 @@
+       }
+     },
      "Backend": {
 +      "GPR = CheckedReserve OpSize:#Size, GPR:$Run, u64:$GuestPC, u32:$Span, u32:$Count": {
 +        "Desc": ["Reserve a checked prefix and return nonzero for the precise cold path."],
@@ -540,23 +637,33 @@ index 352829e..db104ff 100644
 +        "HasSideEffects": true
 +      },
        "GPR = ReadCheckedBudget OpSize:#Size": {
-@@ -3250,2 +3255,6 @@
+         "Desc": ["Snapshot the private dispatch budget before reservation."],
+         "DestSize": "Size",
+         "HasSideEffects": true
        },
 +      "BiasCheckedBudget GPR:$Delta, i1:$Masked": {
 +        "Desc": ["Shorten a reservation at a dynamic checkpoint until dispatch returns."],
 +        "HasSideEffects": true
 +      },
        "AdjustCheckedBudget u64:$Delta": {
+         "Desc": ["Adjust the private dispatch budget modulo 2^64."],
+         "HasSideEffects": true
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
 index c1d38d1..71665fe 100644
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
-@@ -109,3 +109,3 @@ struct alignas(64) CPUState {
+@@ -107,7 +107,7 @@ struct alignas(64) CPUState {
+   uint64_t L1Pointer {};
+   uint64_t L1Mask {};
    uint64_t callret_sp {};
 -  uint64_t _pad1 {};
 +  uint64_t CheckedCut {}; // formerly _pad1, private to the active prefix
 
-@@ -250,3 +250,7 @@ struct alignas(64) CPUState {
+   // Cacheline: 1,2,3,4
+   // The high 128-bits of AVX registers when not being emulated by SVE256.
+@@ -248,7 +248,11 @@ struct alignas(64) CPUState {
+   constexpr static uint32_t SEGMENT_ARRAY_INDEX_GDT = 0;
+   constexpr static uint32_t SEGMENT_ARRAY_INDEX_LDT = 1;
    Core::CPUState::gdt_segment private_gdt[32] {};
 +  // Use the final padding word. Only valid inside checked dispatch.
 +  const uint8_t* CheckedCancel {};
@@ -564,3 +671,5 @@ index c1d38d1..71665fe 100644
 +static_assert(offsetof(CPUState, CheckedCut) == 184 && offsetof(CPUState, CheckedCancel) == 1464);
 +static_assert(sizeof(CPUState) == 1472);
  static_assert(std::is_trivially_copyable_v<CPUState>, "Needs to be trivial");
+ static_assert(std::is_standard_layout_v<CPUState>, "This needs to be standard layout");
+ static_assert(alignof(CPUState) == 64, "CPUState needs to be 64-byte aligned!");
