@@ -613,6 +613,7 @@ struct FexExecutor::Impl {
         uint32_t encoding{};
     };
     std::array<Slot, 131072> slots{};
+    bool jump_recovery{};
     uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
              fallback_ns{}, fallback_calls{}, fex_ticks{}, block_exits{};
     uint64_t used{}, hits{}, native{}, calls{}, total{}, dispatches{}, fallback{}, elapsed{},
@@ -1304,7 +1305,7 @@ struct FexExecutor::Impl {
             const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
             if (*next == 0xcc) continue;
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
-            if (run.GuardExit == 4) {
+            if (run.GuardExit == 4 && !jump_recovery) {
                 // Checked FF /4 completed its single ordered RAM read and
                 // refunded the jump. Commit that exact target only after
                 // proving immutable guest text. Noncanonical, mutable and
@@ -1478,6 +1479,19 @@ struct FexExecutor::Impl {
 
 FexExecutor::FexExecutor(FexMemory& mem, bool aot) : impl(std::make_unique<Impl>(mem, aot)) {}
 FexExecutor::~FexExecutor() = default;
+void FexExecutor::after_reference_resume(bool success) {
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+    if (!impl->hooks.run.EnableJumpPages) return;
+    // A rejected instruction can leave a private exception pending until
+    // the next TCG entry. Keep cross-region memory jumps on the reference
+    // path until a successful resume. Never modify the exception record.
+    if (!success && !impl->jump_recovery) invalidate_jump_pages();
+    impl->jump_recovery = !success;
+#else
+    (void)success;
+#endif
+}
+
 void FexExecutor::invalidate_jump_pages() {
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
     std::memset(impl->hooks.run.JumpPages, 0, sizeof(impl->hooks.run.JumpPages));

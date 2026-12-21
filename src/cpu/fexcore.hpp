@@ -35,6 +35,7 @@ public:
     void record_fallback(uint64_t instructions, uint64_t ns);
     void charge_invalid();
     void invalidate_jump_pages();
+    void after_reference_resume(bool success);
     void invalidate();
     void frame(uint64_t);
     bool primary_execution() const;
