@@ -58,6 +58,9 @@ int main() try {
 
         auto probe = [&](State input, uint64_t addr, bool c4 = false, uint32_t raised = 0,
                          bool check_finite = false) {
+            // A signaling NaN in the unused destination must neither
+            // reject the native path nor raise invalid on a VEX operation.
+            if (pd && !c4) input[0] = 0x7ff0000000000001ULL;
             const auto label = "packed arithmetic " + std::to_string(frame / 2);
             const auto start = pc + 64 * c4;
             const auto entry = start + sizeof(setup_bytes);

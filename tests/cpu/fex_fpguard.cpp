@@ -50,7 +50,8 @@ int main() try {
         const bool fused = form.opcode == 0xa9;
         const bool packed = !fused && form.pp != 2;
         const bool pd = packed && form.pp;
-        const bool corrected = !pd && !(memory && form.opcode == 0x5e);
+        // Only m32 VDIVSS still delegates to destructive SSE.
+        const bool corrected = !(memory && form.opcode == 0x5e);
         const unsigned width = packed ? 16 : 4;
         const bool fault = std::string_view(kind) == "fault";
         const auto address = fault ? end - width + 1 : data + 257;
@@ -67,7 +68,12 @@ int main() try {
             initial[0][0] |= 11ULL << 32;
             initial[0][1] = 10;
         }
-        if (corrected && packed) { initial[1][0] = a0[0]; initial[1][1] = a0[1]; }
+        if (packed) {
+            initial[1][0] = a0[0];
+            initial[1][1] = a0[1];
+            // The old destination is neither a guard input nor a source.
+            if (pd) initial[0][1] = 0x7ff0000000000001ULL;
+        }
         if (corrected && !packed) initial[1][0] = (21ULL << 32) | (fused ? right : left);
         if (!memory) initial[2] = {fused ? 0 : b0[0],b0[1],33,34};
         if (corrected && !packed && !memory && form.opcode != 0x5e) {
@@ -148,6 +154,8 @@ int main() try {
                 auto actual = std::bit_cast<State>(output);
                 if (actual[1] != initial[1] || actual[2] != initial[2])
                     throw std::runtime_error("FP source clobbered");
+                if (pd && (actual[0][2] || actual[0][3]))
+                    throw std::runtime_error("packed double YMMH not cleared");
                 if (std::string_view(kind) == "native") {
                     auto expected = initial;
                     if (corrected) {
@@ -180,8 +188,8 @@ int main() try {
             probe(form, memory, "high", hi, one);
             probe(form, memory, "nan", one, pd ? 0x7ff0000000000042 : 0x7f800042);
             if (memory) probe(form, true, "fault", lo, one);
-            else if ((form.pp == 2 && !sub) || form.opcode == 0xa9)
-                probe(form, false, "clear", lo, one);
+            if (pd || (!memory && ((form.pp == 2 && !sub) || form.opcode == 0xa9)))
+                probe(form, memory, "clear", lo, one);
         }
     }
 } catch (const std::runtime_error& error) {
