@@ -1,23 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(anyps5_metal_pack LANGUAGES CXX)
 
-set(SPIRV_CROSS_ROOT "" CACHE PATH "Pinned SPIRV-Cross source checkout")
-set(SPIRV_CROSS_BUILD "" CACHE PATH "Native build with the MSL, GLSL and core static libraries")
-execute_process(
-  COMMAND git -C "${SPIRV_CROSS_ROOT}" rev-parse HEAD
-  OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-if(NOT revision STREQUAL "d8e3e2b141b8c8a167b2e3984736a6baacff316c")
-  message(FATAL_ERROR "Wrong SPIRV-Cross revision")
-endif()
-execute_process(
-  COMMAND git -C "${SPIRV_CROSS_ROOT}" diff --quiet HEAD --
-  COMMAND_ERROR_IS_FATAL ANY)
-
-add_library(cross_msl INTERFACE)
-target_include_directories(cross_msl INTERFACE "${SPIRV_CROSS_ROOT}")
-foreach(component msl glsl core)
-  target_link_libraries(cross_msl INTERFACE "${SPIRV_CROSS_BUILD}/libspirv-cross-${component}.a")
-endforeach()
+include("${CMAKE_CURRENT_SOURCE_DIR}/cross.cmake")
 
 add_executable(translate_stage translate_stage.cpp)
 target_compile_features(translate_stage PRIVATE cxx_std_20)
@@ -25,14 +9,40 @@ target_link_libraries(translate_stage PRIVATE cross_msl)
 
 if(APPLE)
   enable_language(OBJCXX)
-  add_executable(compile_modules compile_modules.mm)
-  set_target_properties(compile_modules PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
-  target_compile_options(compile_modules PRIVATE -fobjc-arc)
-  target_link_libraries(compile_modules PRIVATE cross_msl "-framework Metal" "-framework Foundation")
   include(CTest)
+  set(tools compile_modules execute_draw wave_probe)
   if(BUILD_TESTING)
+    list(APPEND tools bridge_bindings_test)
+  endif()
+  foreach(tool IN LISTS tools)
+    add_executable(${tool} ${tool}.mm)
+    set_target_properties(${tool} PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+    target_compile_options(${tool} PRIVATE -fobjc-arc)
+    target_link_libraries(${tool} PRIVATE cross_msl "-framework Metal" "-framework Foundation")
+  endforeach()
+  if(BUILD_TESTING)
+    add_executable(uniform_vote_test uniform_vote_test.cpp)
+    target_compile_features(uniform_vote_test PRIVATE cxx_std_20)
+    target_link_libraries(uniform_vote_test PRIVATE cross_msl)
+    add_test(NAME metal.uniform_vote COMMAND uniform_vote_test)
     find_program(SPIRV_AS spirv-as)
     if(SPIRV_AS)
+      find_package(Python3 COMPONENTS Interpreter REQUIRED)
+      get_filename_component(spirv_bin "${SPIRV_AS}" DIRECTORY)
+      if(EXISTS "${spirv_bin}/spirv-val" AND EXISTS "${spirv_bin}/spirv-dis")
+        add_test(NAME metal.outputs COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/test_outputs.py" $<TARGET_FILE:execute_draw> "${spirv_bin}")
+        set_tests_properties(metal.outputs PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
+      add_test(NAME metal.draw COMMAND Python3::Interpreter
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_draw.py" $<TARGET_FILE:execute_draw> "${SPIRV_AS}")
+      set_tests_properties(metal.draw PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME metal.bindings COMMAND bridge_bindings_test "${CMAKE_CURRENT_BINARY_DIR}/size_table.spv")
+      set_tests_properties(metal.bindings PROPERTIES FIXTURES_REQUIRED size_table SKIP_RETURN_CODE 77)
+      add_test(NAME metal.wave_probe COMMAND Python3::Interpreter
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_wave_probe.py" $<TARGET_FILE:wave_probe>
+        "${CMAKE_CURRENT_BINARY_DIR}/vertex_lane.spv" "${CMAKE_CURRENT_BINARY_DIR}/size_table.spv")
+      set_tests_properties(metal.wave_probe PROPERTIES FIXTURES_REQUIRED "vertex_lane;size_table" SKIP_RETURN_CODE 77)
       foreach(case size_table vertex_lane)
         set(module "${CMAKE_CURRENT_BINARY_DIR}/${case}.spv")
         add_test(NAME metal.assemble_${case} COMMAND "${SPIRV_AS}" --target-env vulkan1.1

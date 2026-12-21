@@ -1,5 +1,7 @@
 # Offline archive SPIR-V diagnostic
 
+For checked Metal execution and compiler sidecars, see the [draw bridge](metal/execution.md).
+
 The optional `archive_spirv` target compiles unrelocated AGC graphics
 allocations with AnyPS5 revision `7251c7a862859da6026950850db2287ae027ba14`.
 Use a trusted local checkout, a matching private compiler build containing
@@ -40,3 +42,10 @@ interpolator routing using the header input count. The synthetic context
 does not recover actual draw state. Successful validation establishes
 SPIR-V structural compatibility for that context only. It cannot verify
 resource contents, linkage, Metal compilation, or rendered pixels.
+
+For an invocation, add `--depth` to enable pixel depth export and disable
+the default color target. Supply `--user FILE` for one module to initialize
+its 32 user words from exactly 128 little-endian bytes. Use the stage's
+user register base above. This controls descriptor specialization during
+compilation. Keep the resulting module, push block and runtime data together.
+These flags combine with `--position-xy`. Use only trusted local data.
