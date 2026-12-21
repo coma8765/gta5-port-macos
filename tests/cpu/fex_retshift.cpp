@@ -76,6 +76,8 @@ int main() try {
             for (auto* cpu : {ref.get(), trial.get()}) cpu->write(address, std::bit_cast<Word>(target));
             const auto after = address + (adjust ? 24 : 8);
             if (run(regs, target+5).state.rsp != after) throw std::runtime_error("RET pop");
+            // PUSHFQ in the flags observer reuses the popped slot. Restore it before replay.
+            for (auto* cpu : {ref.get(), trial.get()}) cpu->write(address, std::bit_cast<Word>(target));
             for (bool service : {false, true}) {
                 auto e = run(regs, 0, Reason::stopped, 128, target, service);
                 if (e.state.rsp != after || e.state.rip != target) throw std::runtime_error("RET checkpoint");
