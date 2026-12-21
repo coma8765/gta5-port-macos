@@ -7,6 +7,8 @@
 #include <span>
 
 namespace ps5::gpu {
+enum class AttributeMetadata { strict, scoped_padding };
+
 struct IndexedAttributes {
     Address uniform{}, table{}, metadata{}, stream{}, selected_address{};
     std::size_t selected_bytes{};
@@ -19,7 +21,8 @@ struct IndexedAttributes {
 // DrawDecode.cpp:127-132,188). A fetch may replace all earlier snapshots.
 template<class Fetch>
 IndexedAttributes resolve_indexed_attributes(std::span<const Word> user,
-                                             std::span<const Word> indices, Fetch&& fetch) {
+                                             std::span<const Word> indices, Fetch&& fetch,
+                                             AttributeMetadata policy = AttributeMetadata::strict) {
     static_assert(std::endian::native == std::endian::little);
     if (indices.empty() || indices.size() % 3 || indices.size() > generic_vertex_budget)
         throw Error{"invalid_attribute_indices", 0, 0, indices.size_bytes(), "resource"};
@@ -56,7 +59,9 @@ IndexedAttributes resolve_indexed_attributes(std::span<const Word> user,
     // Scalar loads select one V# per attribute via bits 0..4. Only the
     // shared, per-vertex stream is qualified. Bits 5..6 choose component
     // selectors, 7..13 the format, 14..25 the byte offset. Bit 26 would
-    // switch to per-instance indexing. Reject all remaining high bits.
+    // switch to per-instance indexing. The scoped vertex programs extract
+    // just one bit at 26 (S_BFE_U32 0x1001a), leaving 27..31 unused.
+    const Word forbidden = policy == AttributeMetadata::scoped_padding ? (1u << 26) : 0xfc000000u;
     const auto meta = quad(out.metadata);
     constexpr Word formats[]{77, 64, 64, 56}; // float4, float2, float2, unorm8x4
     constexpr Word selectors[]{3, 1, 1, 3};
@@ -65,7 +70,7 @@ IndexedAttributes resolve_indexed_attributes(std::span<const Word> user,
     for (std::size_t i = 0; i < meta.size(); ++i) {
         out.offsets[i] = (meta[i] >> 14) & 4095;
         if ((meta[i] & 31) != stream_id || ((meta[i] >> 5) & 3) != selectors[i] ||
-            ((meta[i] >> 7) & 127) != formats[i] || out.offsets[i] != offsets[i] || meta[i] >> 26)
+            ((meta[i] >> 7) & 127) != formats[i] || out.offsets[i] != offsets[i] || (meta[i] & forbidden))
             throw Error{"invalid_attribute_metadata", i, out.metadata, 16, "resource"};
     }
 

@@ -264,7 +264,8 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             std::memcpy(draw.indices.data(), raw.data(), raw.size());
             std::array<W,8> vs{};
             for (W j = 0; j < vs.size(); ++j) vs[j] = get(sh,0x8c+j);
-            const auto view = gpu::resolve_indexed_attributes(vs, draw.indices, fetch);
+            const auto view = gpu::resolve_indexed_attributes(vs, draw.indices, fetch,
+                                                               gpu::AttributeMetadata::scoped_padding);
             draw.vertices = fetch(view.selected_address, view.selected_bytes);
             draw.vertex_uniform = fetch(view.uniform, 64);
             for (auto& index : draw.indices) index -= view.first;

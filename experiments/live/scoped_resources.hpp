@@ -429,7 +429,7 @@ class Snapshotter {
         }
         try {
             gpu::resolve_indexed_attributes(*user, effective,
-                [&](Address a, size_t n) { return fetch(a, n); });
+                [&](Address a, size_t n) { return fetch(a, n); }, gpu::AttributeMetadata::scoped_padding);
         } catch (const gpu::Error& e) {
             // Other vertex layouts remain raw. Propagate capture budget errors.
             const std::string_view reason(e.reason);
