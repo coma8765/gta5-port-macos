@@ -228,3 +228,12 @@ Start a fresh scoped session when upgrading from services1 checkpoints.
 
 Set `PS5_TRACE_SERVICES=1` for interactive import identities, first calls and
 per-trap counts on stderr.
+
+### Paused capture experiment
+
+Set `PS5_CAPTURE_REUSE=1` for optimized live capture to borrow the current
+submission’s reduced commands during sampled backing capture and the
+fragment storage fallback. The fallback validates the immutable submission
+once per pass and resolves each draw’s current shader and descriptors.
+Guest bytes, ownership and visibility are checked again at each capture.
+Unset the variable or set it to `0` for the control path.

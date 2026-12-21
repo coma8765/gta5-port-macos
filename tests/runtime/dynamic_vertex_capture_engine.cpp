@@ -2,6 +2,7 @@
 #include "runtime/agc_attachment_capture.hpp"
 #include "runtime/agc_dynamic_capture.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
+#include "runtime/agc_fragment_storage.hpp"
 #include "runtime/bounded.hpp"
 #include "runtime/session.hpp"
 #include "gpu/primitive_views.hpp"
@@ -62,7 +63,8 @@ struct Fixture {
     std::vector<uint32_t> pre;
 
     explicit Fixture(bool modulated = false, bool visible_scalars = true,
-                     uint64_t phase_location = 0x6010, bool descriptor_load = false) {
+                     uint64_t phase_location = 0x6010, bool descriptor_load = false,
+                     bool fragment_storage = false) {
         engine.map(dcb, page, 6);
         engine.map(stack, page, 6);
         put(engine, stack + 0x100, uint64_t{});
@@ -223,6 +225,7 @@ struct Fixture {
                 0xc0047600, 0x14, 0x92, 0xfff000, 0x05000000, 0,
                 0xc0047600, 0x18, gpu::Word((phase - 0x570)), gpu::Word((phase - 0x570) >> 32) | 0x00100000, 91, 0x0004dfac,
                 0xc0047600, 0x1c, gpu::Word(parameters), gpu::Word(parameters >> 32) | 0x00100000, 1, 0x0004dfac});
+            if (fragment_storage) pre.insert(pre.end(), {0xc0017600, 0x0b, 20u << 1});
             if (descriptor_load) {
                 const auto address = base + 0x10100;
                 put(engine, address, std::array<gpu::Word, 4>{1, 2, 3, 4});
@@ -953,6 +956,58 @@ void test_retained_tiled_sample() {
     }
 }
 
+void test_resumed_linear_capture() {
+    Fixture f(true);
+    const auto address = f.input_base + 0x3000;
+    append_draw(f, std::array<gpu::Word, 10>{0xc0087600, 0x0c, gpu::Word(address >> 8),
+        0xc3800000, 15, 0xd0000fac, 0, 0x700000, 0, 0});
+    DynamicFrameCache cache;
+    for (uint8_t value : {17, 23}) {
+        std::array<uint8_t, 256> pixels;
+        pixels.fill(value);
+        put_bytes(f.engine, address, pixels);
+        auto capture = f.capture;
+        DrawInputRecording recording;
+        const auto status = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders, capture,
+            f.state, &recording, true, {}, nullptr, true, &cache);
+        require(status.verified && status.paused_frame && !recording.backing_error &&
+                recording.sampled_backings.size() == 1, "missing linear backing");
+        const auto& resource = recording.sampled_backings.front().resource;
+        require(resource.address == address && std::ranges::equal(resource.bytes, pixels),
+                "stale sampled bytes after guest update");
+    }
+}
+
+void test_fragment_storage_reuse() {
+    Fixture f(true, true, 0x6010, false, true);
+    append_draw(f);
+    DynamicVertexAuthority authority{};
+    require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+            "missing fragment storage authority");
+    std::optional<gpu::FrameCommands> frame;
+    const auto geometry = capture_agc_geometry_inputs(f.engine, f.direct, f.capture,
+                                                      authority.top, authority, true, &frame);
+    require(frame.has_value(), "missing geometry reduction");
+    const auto run = [&](const auto& capture, bool reuse) {
+        return capture_fragment_storage_prefixes(f.engine, f.direct, capture, f.state, authority,
+                                                 reuse ? &frame : nullptr);
+    };
+    const auto reference = run(geometry.capture, false);
+    require(reference && reference->resources.size() == geometry.capture.resources.size() + 2 &&
+            reference == run(geometry.capture, true), "fragment storage snapshots differ");
+    require(!run(*reference, true) && !run(*reference, false), "duplicate storage capture");
+
+    auto invalid = geometry.capture;
+    invalid.fragment.words.push_back(1);
+    for (bool reuse : {false, true}) {
+        try {
+            (void)run(invalid, reuse);
+            throw std::runtime_error("reused stale fragment submission validation");
+        } catch (const gpu::Error&) {
+        }
+    }
+}
+
 void test_paused_frame_reuse() {
     Fixture f(true);
     for (unsigned i = 0; i < 7; ++i) append_draw(f);
@@ -969,6 +1024,14 @@ void test_paused_frame_reuse() {
     require(checked == reused && checked_recording.enriched && !checked_recording.reason &&
             !reused_recording.reason && checked_recording.enriched == reused_recording.enriched,
             "optimized capture changed submission or enrichment");
+    auto resumed = f.capture;
+    DrawInputRecording resumed_recording;
+    const auto resumed_status = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders, resumed,
+        f.state, &resumed_recording, true, {}, nullptr, true);
+    require(resumed_status.verified && resumed_status.paused_frame && resumed == reused &&
+            resumed_recording.enriched == reused_recording.enriched && !resumed_recording.backing_error &&
+            resumed_recording.initial_attachments.empty() && resumed_recording.sampled_backings.empty(),
+            "resumed capture changed filled images or draw inputs");
     Result result;
     publish_dynamic_frame_metadata(result, reused, true, nullptr, nullptr, &*b.paused_frame);
     require(result.dynamic_frame && result.dynamic_frame->draws == 8,
@@ -1207,6 +1270,8 @@ int main() {
         test_cached_collector_uses_current_draw_words();
 #endif
         test_retained_tiled_sample();
+        test_resumed_linear_capture();
+        test_fragment_storage_reuse();
         test_paused_frame_reuse();
         test_frame_cache_uses_fresh_authority_and_resources();
         test_first_draw_scalar_zero_dimensions_and_transactional_guards();

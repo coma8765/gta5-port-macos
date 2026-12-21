@@ -288,21 +288,30 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         }
     }
 #endif
+    const auto* reuse_option = optimize_capture ? std::getenv("PS5_CAPTURE_REUSE") : nullptr;
+    auto* reuse_frame = reuse_option && std::string_view(reuse_option) == "1" && paused_frame && *paused_frame
+        ? paused_frame : nullptr;
     if (recording && (linear_upload || after_suspend)) {
         CaptureTimer timer(timing, &LiveCpuTiming::sampled_backings_us);
         try {
-            const auto frame = decode_dynamic_frame_metadata(
-                capture, paused_frame ? &**paused_frame : nullptr);
-            if (!frame.frame) throw gpu::Error{"missing_linear_upload_frame", 0};
+            // Sampling needs the event stream only. Keep the publication
+            // path independent and retain validation of the enriched capture.
+            std::optional<gpu::FrameCommands> owned;
+            if (reuse_frame)
+                gpu::validate_submission(capture, gpu::runtime_layout(capture.origin));
+            else
+                owned = decode_dynamic_frame_metadata(capture, paused_frame ? &**paused_frame : nullptr).frame;
+            const auto& frame = reuse_frame ? *reuse_frame : owned;
+            if (!frame) throw gpu::Error{"missing_linear_upload_frame", 0};
             if (after_suspend) {
                 if (optimize_capture)
                     recording->initial_attachments = capture_tiled_attachment_loads(
-                        engine, direct_memory, capture, *frame.frame, authority);
+                        engine, direct_memory, capture, *frame, authority);
                 recording->sampled_backings = capture_linear_sampled_backings(
-                    engine, direct_memory, capture, *frame.frame, linear_upload,
+                    engine, direct_memory, capture, *frame, linear_upload,
                     {authority.bottom, authority.top - authority.bottom});
             } else if (linear_upload) {
-                auto initial = capture_linear_upload(engine, direct_memory, capture, *frame.frame, *linear_upload);
+                auto initial = capture_linear_upload(engine, direct_memory, capture, *frame, *linear_upload);
                 if (initial) recording->sampled_backings.push_back(std::move(*initial));
             }
         } catch (const gpu::Error& error) {
@@ -344,7 +353,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         if (!recording->enriched && full_frame_capture) {
             try {
                 recording->enriched = capture_fragment_storage_prefixes(
-                    engine, direct_memory, capture, dynamic_agc_state, authority);
+                    engine, direct_memory, capture, dynamic_agc_state, authority, reuse_frame);
                 if (recording->enriched) recording->reason = nullptr;
             } catch (const gpu::Error& error) {
                 recording->reason = error.reason;
