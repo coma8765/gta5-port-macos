@@ -28,8 +28,11 @@ for enabled in ("0", "1"):
             cases[int(seq)] = name, int(helpers), int(refused)
     # Existing probes, three encodings per exceptional quotient, then
     # a linked divide pair, a fault on the second read and a mode rejection.
-    if set(cases) != set(range(0, 2 * (19 + 3 * 27 + 3), 2)):
+    if set(cases) != set(range(0, 2 * (20 + 3 * 27 + 3), 2)):
         raise RuntimeError("missing helper cases")
+    for encoding in ("packed_pd", "packed_then_sd"):
+        if sum(case[0] == encoding for case in cases.values()) != 1:
+            raise RuntimeError(f"incomplete {encoding} coverage")
     for encoding in ("div_base", "div_sib", "div_alias"):
         if sum(case[0] == encoding for case in cases.values()) != 27:
             raise RuntimeError(f"incomplete {encoding} coverage")

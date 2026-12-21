@@ -125,10 +125,14 @@ instructions, direct jump bookkeeping and runtime services are excluded
 from the FEX instruction numerator.
 
 Rebuild the checked FEX dependency in a fresh prefix for the corrected
-VEX.128 ADDPS, SUBPS and MULPS forms, VSUBSS and memory VMULSS. These
+VEX.128 ADDPS, SUBPS and MULPS forms, VSUBSS and memory VMULSS. The
+checked prefix must also define `FEXCORE_CHECKED_VEX_DOUBLE_V1` for
+VADDPD, VSUBPD, VMULPD, VADDSD, VSUBSD, VMULSD and VDIVSD. These
 use VEX.vvvv for the left operand, merge scalar lanes from that register
 and clear the destination YMM high half. Native lowering requires sticky
-precision and bounded inputs. A declined operation retains the original
+precision and bounded inputs. Double-precision guard exits can use the
+same arithmetic as the reference on resident operands, including a
+captured memory source. A declined operation retains the original
 MXCSR and fault checks on the compatibility path.
 
 ## Ahead-of-time experiment

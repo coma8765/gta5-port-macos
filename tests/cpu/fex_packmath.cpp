@@ -56,7 +56,11 @@ int main() try {
             for (auto* cpu : {ref.get(), trial.get()}) cpu->write(pc + 64 * c4, program);
         }
 
-        auto probe = [&](State input, uint64_t addr, bool c4 = false, uint32_t raised = 0) {
+        auto probe = [&](State input, uint64_t addr, bool c4 = false, uint32_t raised = 0,
+                         bool check_finite = false) {
+            // A signaling NaN in the unused destination must neither
+            // reject the native path nor raise invalid on a VEX operation.
+            if (pd && !c4) input[0] = 0x7ff0000000000001ULL;
             const auto label = "packed arithmetic " + std::to_string(frame / 2);
             const auto start = pc + 64 * c4;
             const auto entry = start + sizeof(setup_bytes);
@@ -82,6 +86,12 @@ int main() try {
                     throw std::runtime_error(label + " page fault");
                 return;
             }
+            if (pd && (input[12] & ~63ULL) != 0x1f80) {
+                if (x.reason != Reason::fault || x.state.rip != entry ||
+                    x.detail != "unsupported_double_mxcsr")
+                    throw std::runtime_error(label + " unsupported mode");
+                return;
+            }
             if (x.reason != Reason::service || x.trap_pc != entry + 4 + c4)
                 throw std::runtime_error(label + " service");
             auto saved = ref->run(a, 64, deadline), actual = trial->run(b, 64, deadline);
@@ -94,10 +104,21 @@ int main() try {
             const auto result = std::bit_cast<State>(right);
             // Only delegated SSE preserves YMMH. The corrected 128-bit
             // path clears it even when the high source lanes are nonzero.
-            const bool corrected = !pd && (input[12] & ~63ULL) == 0x1f80;
+            const bool corrected = (input[12] & ~63ULL) == 0x1f80;
             if (corrected && (result[2] || result[3])) throw std::runtime_error(label + " YMMH");
             for (unsigned i = corrected ? 4 : 2; i < 12; ++i)
                 if (result[i] != input[i]) throw std::runtime_error(label + " preserved lanes");
+            if (pd && check_finite) {
+                // First lane is (1 + 2^-52) op (2^-55 or 1 + 2^-52),
+                // or op 1 for the alias. The second lane is -0 op 1.
+                const bool alias = c4 && !mem;
+                const uint64_t low = op == 0x59 ? input[4] + !alias :
+                    !alias ? input[4] : op == 0x58 ? 0x4000000000000000ULL : 0x3cb0000000000000ULL;
+                const uint64_t high = op == 0x59 ? 1ULL << 63 :
+                    op == 0x58 ? 0x3ff0000000000000ULL : 0xbff0000000000000ULL;
+                if (result[0] != low || result[1] != high)
+                    throw std::runtime_error(label + " packed double result");
+            }
             if ((result[12] >> 32) != (input[12] | raised))
                 throw std::runtime_error(label + " visible MXCSR");
         };
@@ -105,49 +126,40 @@ int main() try {
         const uint64_t one = pd ? 0x3ff0000000000000ULL : 0x3f800000ULL;
         const uint64_t infinity = pd ? 0x7ff0000000000000ULL : 0x7f800000ULL;
         auto pair = [&](uint64_t low, uint64_t high) { return pd ? low : low | (high << 32); };
-        // Poison only the ignored source. Keep PS arithmetic eligible for
-        // the same sticky-precision native path as scalar VEX operations.
+        // Both packed precisions use vvvv. The distinct old destination
+        // is also the register RHS for the C4 alias case.
         const auto rhs = pd && op != 0x59 ? 0x3c80000000000000ULL : one + 1;
         State input{
-            pair(one + 1, one), pair(1ULL << (pd ? 63 : 31), 0x80000000), 11, 12,
-            infinity | 1, 21, 22, 23,
+            one, pair(one, one), 11, 12,
+            pair(one + 1, one), pair(1ULL << (pd ? 63 : 31), 0x80000000), 22, 23,
             pair(rhs, 0x33000000), pair(one, 0xbf800000), 31, 32,
-            0x1f80,
+            0x1fa0,
         };
-        if (!pd) {
-            input[4] = input[0];
-            input[5] = input[1];
-            input[0] = one;
-            input[1] = pair(one, one);
-            input[12] = 0x1fa0;
-        }
         const auto addr = data + 257;
-        probe(input, addr);
+        probe(input, addr, false, 0, true);
         auto sticky = input;
         sticky[12] = 0x1fa4;
-        probe(sticky, end - 16, true);
+        probe(sticky, end - 16, true, 0, true);
         auto bad = input;
         bad[9] = pd ? infinity | 1 : pair(one, infinity | 1);
-        probe(bad, addr, false, pd ? 0 : 1);
+        probe(bad, addr, false, 1);
         bad = input;
-        bad[pd ? 1 : 5] = 1;
-        probe(bad, addr, false, pd ? 0 : 2);
+        bad[5] = 1;
+        probe(bad, addr, false, 2);
         bad = input;
         bad[8] = infinity;
         probe(bad, addr);
         bad = input;
-        bad[pd ? 0 : 4] = infinity - 1;
-        probe(bad, addr, false, !pd && op == 0x59 ? 8 : 0);
+        bad[4] = infinity - 1;
+        probe(bad, addr, false, op == 0x59 ? 8 : 0);
         bad = input;
         bad[12] = 0x5f80;
         probe(bad, addr);
         bad[12] = 0x9f80;
         probe(bad, addr);
-        if (!pd) {
-            auto clear = input;
-            clear[12] = 0x1f80;
-            probe(clear, addr, false, 0x20);
-        }
+        auto clear = input;
+        clear[12] = 0x1f80;
+        probe(clear, addr, false, 0x20, true);
         if (mem) probe(input, end - 15);
     }
 } catch (const std::runtime_error& error) {

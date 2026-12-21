@@ -9,9 +9,15 @@
      const unsigned Merge = (~Ctrl >> 3) & 15;
 -    const bool AddSSMemory = Memory && Map == 1 && (Ctrl & 7) == 2 && Opcode == 0x58;
      const bool LegacyScalar = !Map2 && (Ctrl & 7) == 2 && !(C4 && (Ctrl & 128)) &&
-@@ -787,2 +786,4 @@
+@@ -783,6 +782,8 @@
+-    // The pinned SD arithmetic helpers read the old destination, ignore
+-    // vvvv and write only the low double, even for two-byte VEX.
++    // SD shares the legacy memory capture path, but uses VEX sources
++    // and clears the unused upper half, including for two-byte VEX.
+     const bool LegacySD = !MulSD && Map == 1 && (Ctrl & 7) == 3 && !(C4 && (Ctrl & 128)) &&
+                           (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c || Opcode == 0x5e);
      const bool Legacy = LegacyScalar || LegacySD || PackedMath;
-+    const bool VexFloat = (PackedMath && PP == 0) ||
++    const bool VexFloat = PackedMath || LegacySD ||
 +                          (LegacyScalar && Map == 1 && (Opcode == 0x5c || (Memory && (Opcode == 0x58 || Opcode == 0x59))));
      const unsigned LegacyWidth = PackedMath ? 16 : LegacySD ? 8 : 4;
 @@ -1016,5 +1017,5 @@
@@ -45,7 +51,8 @@
      }
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
-@@ -55,2 +55,3 @@
+@@ -55,2 +55,4 @@
  #define FEXCORE_CHECKED_VADDSS_MEM_V1 1
 +#define FEXCORE_CHECKED_VEX_FLOAT_V1 1
++#define FEXCORE_CHECKED_VEX_DOUBLE_V1 1
    uint64_t VectorLive{}, VectorDirty{}, VectorRequest{};

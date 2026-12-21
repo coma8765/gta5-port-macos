@@ -20,6 +20,9 @@
 #if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VADDSS_MEM_V1)
 #error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for memory VADDSS support"
 #endif
+#if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VEX_DOUBLE_V1)
+#error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for VEX double support"
+#endif
 #if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VEX_FLOAT_V1)
 #error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for VEX single arithmetic"
 #endif

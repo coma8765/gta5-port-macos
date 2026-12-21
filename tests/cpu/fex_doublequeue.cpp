@@ -47,9 +47,6 @@ int main() try {
         };
         const auto entry = pc + bytes.size();
         bytes.insert(bytes.end(), {0x83,0xc0,1}); // seed CF, AF, PF and ZF
-        // C5 register VMULSD uses the encoded LHS. Other forms still use
-        // the pinned scalar SSE helper's destructive destination.
-        const bool vex_multiply = form == 4;
         // XMM8,XMM9,XMM10 or [R8+R9*4-3], XMM0,XMM1,XMM2 or [RSI].
         if (high) bytes.insert(bytes.end(), {0xc4,uint8_t(memory ? 0x01 : 0x41),0x33});
         else bytes.insert(bytes.end(), {0xc5,0xf3});
@@ -66,14 +63,15 @@ int main() try {
             0x0f,0xae,0x5f,96,0xcc,
         });
         for (auto* cpu : {ref.get(), trial.get()}) cpu->write(pc, bytes);
-        auto probe = [&](std::string_view kind, uint64_t a, uint64_t b, uint64_t address = data + 257) {
+        auto probe = [&](std::string_view kind, uint64_t a, uint64_t b, uint64_t expected,
+                         uint64_t raised = 0, uint64_t address = data + 257) {
             // AVX arithmetic requires sticky precision for the native fast path.
-            const uint64_t mode = vex_multiply ? (kind == "mode" ? 0x1f84 : 0x1fa4)
-                                               : (kind == "mode" ? 0x3f80 : 0x1f84);
+            const uint64_t mode = kind == "mode" ? 0x1f80 : kind == "round" ? 0x3f80 : 0x1fa0;
             const bool fault = kind == "fault";
-            State seed{{{a,0x7ff0000000000001,3,4}, {0x7ff8000000000001,12,13,14},
+            // Poison the old destination. Scalar VEX takes the first source
+            // and retained upper qword from vvvv, clearing the upper YMM half.
+            State seed{{{0x7ff8000000000001,0x7ff0000000000001,3,4}, {a,12,13,14},
                         {memory ? 1 : b,22,23,24}, {mode}}};
-            if (vex_multiply) std::swap(seed[0][0], seed[1][0]);
             for (auto* cpu : {ref.get(), trial.get()}) {
                 cpu->write(data, std::bit_cast<Bytes>(seed));
                 if (memory && !fault) cpu->write(address, std::bit_cast<std::array<uint8_t,8>>(b));
@@ -93,9 +91,16 @@ int main() try {
             trial->profile_frame(seq++);
             auto result = compare();
             trial->profile_frame(seq++);
+            if (kind == "round") {
+                const auto detail = form == 4 ? "unsupported_vmulsd" : "unsupported_double_mxcsr";
+                if (result.reason != Reason::fault || result.detail != detail ||
+                    result.state.rip != entry + 3 || result.state.rax)
+                    throw std::runtime_error("double rounding mode");
+                return;
+            }
             if (fault) {
                 if (result.reason != Reason::fault || result.state.rip != entry + 3 || result.state.rax ||
-                    !result.fault_address) throw std::runtime_error("double fault");
+                    result.fault_address != address) throw std::runtime_error("double fault");
                 return;
             }
             if (result.reason != Reason::service || result.trap_pc != trap || result.state.rax)
@@ -106,39 +111,42 @@ int main() try {
             ref->read(data, left);
             trial->read(data, right);
             if (left != right) throw std::runtime_error("double lanes or MXCSR");
-            if (vex_multiply) {
-                seed[0] = {0, seed[1][1], 0, 0};
-                if (kind == "unsafe") seed[3][0] |= std::bit_cast<State>(left)[3][0] & 0x3f;
-            }
-            seed[0][0] = std::bit_cast<State>(left)[0][0];
-            if (kind == "native" && a == one && b == three) {
-                constexpr uint64_t expected[]{0x4010000000000000,0x4008000000000000,0xc000000000000000,0x3fd5555555555555};
-                seed[0][0] = expected[form / 4];
-            }
+            seed[0] = {expected, seed[1][1], 0, 0};
+            seed[3][0] |= raised;
             if (std::bit_cast<Bytes>(seed) != right) throw std::runtime_error("double result or preserved lanes");
         };
         const bool mul = opcode == 0x59, div = opcode == 0x5e;
         const uint64_t lo = uint64_t(1023 - (mul ? 511 : div ? 510 : 970)) << 52;
         const uint64_t hi = uint64_t(1023 + (mul || div ? 512 : 1023)) << 52;
-        probe("native", one, three);
-        probe("native", sign, one);
-        probe("native", lo, div ? hi - 1 : mul ? lo : ((lo + 1) | (opcode == 0x58 ? sign : 0)));
-        probe("native", hi - 1, div ? lo : (hi - 1) | (opcode == 0x5c ? sign : 0));
-        probe("native", one + 1, sign | (one + 1));
-        probe("mode", one, three);
-        probe("unsafe", lo - 1, one);
-        probe("unsafe", one, hi);
-        probe("unsafe", 1, one);
-        probe("unsafe", one, 0x7ff0000000000001);
-        probe("unsafe", 0xfff0000000000000, one);
+        // Independent binary64 oracles in ADD, MUL, SUB, DIV order. Even
+        // the edge-of-range and helper results must match bit for bit.
+        const auto op = form / 4;
+        constexpr uint64_t ordinary[]{0x4010000000000000,0x4008000000000000,0xc000000000000000,0x3fd5555555555555};
+        constexpr uint64_t zero[]{one, sign, sign | one, sign};
+        constexpr uint64_t minimum = 1ULL << 52;
+        constexpr uint64_t lower[]{sign | minimum, minimum, sign | minimum, minimum + 1};
+        constexpr uint64_t upper[]{0x7fefffffffffffff,0x7feffffffffffffe,0x7fefffffffffffff,0x7fcfffffffffffff};
+        constexpr uint64_t opposite[]{0,sign | (one + 2),0x4000000000000001,sign | one};
+        probe("native", one, three, ordinary[op]);
+        probe("native", sign, one, zero[op]);
+        probe("native", lo, div ? hi - 1 : mul ? lo : ((lo + 1) | (opcode == 0x58 ? sign : 0)), lower[op]);
+        probe("native", hi - 1, div ? lo : (hi - 1) | (opcode == 0x5c ? sign : 0), upper[op]);
+        probe("native", one + 1, sign | (one + 1), opposite[op]);
+        probe("mode", one, three, ordinary[op], div ? 0x20 : 0);
+        probe("round", one, three, 0);
+        probe("unsafe", lo - 1, one, mul || div ? lo - 1 : zero[op]);
+        probe("unsafe", one, hi, div ? 0x1ff0000000000000 : opcode == 0x5c ? sign | hi : hi);
+        probe("unsafe", 1, one, mul || div ? 1 : zero[op], 2);
+        probe("unsafe", one, 0x7ff0000000000001, 0x7ff8000000000001, 1);
+        probe("unsafe", 0xfff0000000000000, one, 0xfff0000000000000);
         if (div) {
-            probe("unsafe", one, 0);
-            probe("unsafe", one, sign);
+            probe("unsafe", one, 0, 0x7ff0000000000000, 4);
+            probe("unsafe", one, sign, 0xfff0000000000000, 4);
         }
         if (memory) {
-            probe("native", one, three, end - 8);
-            probe("fault", one, three, end - 7);
-            probe("fault", one, three, end);
+            probe("native", one, three, ordinary[op], 0, end - 8);
+            probe("fault", one, three, 0, 0, end - 7);
+            probe("fault", one, three, 0, 0, end);
         }
         pc += 64;
     }

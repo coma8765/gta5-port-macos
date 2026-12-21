@@ -28,7 +28,7 @@ for line in result.stderr.splitlines():
             raise RuntimeError(f"duplicate case {seq}")
         cases[int(seq)] = op, source, kind
 
-if "FEX_GUEST " not in result.stderr or set(cases) != set(range(0, 240, 2)):
+if "FEX_GUEST " not in result.stderr or set(cases) != set(range(0, 252, 2)):
     raise RuntimeError("missing continuous frontend or FP guard cases")
 for op in ("VADDSS", "VSUBSS", "VMULSS", "VDIVSS", "VFMADD213SS",
            "VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD"):
@@ -38,7 +38,7 @@ for op in ("VADDSS", "VSUBSS", "VMULSS", "VDIVSS", "VFMADD213SS",
         expected = Counter(native=2, low=1, high=1, nan=1)
         if source == "mem":
             expected.update(fault=1)
-        elif op.endswith("SS") and op != "VSUBSS":
+        if op.endswith("PD") or (source == "reg" and op.endswith("SS") and op != "VSUBSS"):
             expected.update(clear=1)
         if op == "VFMADD213SS":
             expected.update(addend=1)
@@ -57,7 +57,8 @@ for seq, (op, source, kind) in cases.items():
     direct = kind == "native" or (inline_div and (op, source) == ("VDIVSS", "mem") and not fault)
     if (calls < 1 or native != 1 + direct or
             (not fault and charged != 3) or
-            (direct and (fallback or resumes)) or (kind == "fault" and (fallback, resumes) != (1, 1))):
+            (direct and (fallback or resumes)) or
+            ((kind == "fault" or (op.endswith("PD") and kind == "clear")) and (fallback, resumes) != (1, 1))):
         raise RuntimeError(f"{op} {source} {kind} {charged=} {native=} {calls=} {fallback=} {resumes=}")
     print(f"{op} {source} {kind} frame {seq} {charged=} {native=} {fallback=}")
 

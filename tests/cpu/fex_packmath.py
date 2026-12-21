@@ -29,8 +29,7 @@ for mnemonic in ("VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD"):
     for source in ("xmm", "m128"):
         accepted = ["C5 distinct", "C4 page end" if source == "m128" else "C4 alias"]
         declined = ["last lane sNaN", "subnormal", "infinity", "large finite", "rounding", "FTZ"]
-        if mnemonic.endswith("PS"):
-            declined.append("clear precision")
+        declined.append("clear precision")
         if source == "m128":
             declined.append("page fault")
         for case in accepted + declined:
@@ -42,8 +41,12 @@ for mnemonic in ("VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD"):
                 if (charged, native, fallback, helpers) != (2, 1, 0, 0) or calls < 2:
                     raise RuntimeError(f"{name} expected native arithmetic, got {start} -> {end}")
             else:
-                helper = int(helper_enabled and case in ("subnormal", "large finite"))
-                expected = (1 if case == "page fault" else 2, 0, 1 - helper, helper)
+                pd = mnemonic.endswith("PD")
+                exceptional = ("subnormal", "large finite", "last lane sNaN", "infinity") if pd else (
+                    "subnormal", "large finite")
+                helper = int(helper_enabled and case in exceptional)
+                fault = case == "page fault" or (pd and case in ("rounding", "FTZ"))
+                expected = (1 if fault else 2, 0, 1 - helper, helper)
                 if (charged, native, fallback, helpers) != expected:
                     raise RuntimeError(f"{name} expected {expected}, got {start} -> {end}")
             print(f"{name} {charged=} {native=} {calls=} {fallback=} {helpers=}")
