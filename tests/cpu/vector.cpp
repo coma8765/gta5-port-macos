@@ -854,6 +854,137 @@ void integer_lanes() {
     arithmetic({0xc5, 0xf9, 0x70, 0xd1, 0xb1}, {31, 0, 33, 32}, "VPSHUFD pair swap");
 }
 
+void aligned_integer_moves() {
+    const auto bits = pattern(173);
+    for (bool guarded : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x0f,       // vmovdqu (%rdi), %ymm1
+            0xc5, 0xfd, 0x6f, 0xd1,       // vmovdqa %ymm1, %ymm2
+            0xc5, 0xfd, 0x7f, 0xd3,       // vmovdqa %ymm2, %ymm3
+            0xc5, 0xfd, 0x6f, 0xdb,       // vmovdqa %ymm3, %ymm3
+            0xc5, 0x7d, 0x6f, 0xcb,       // vmovdqa %ymm3, %ymm9
+            0xc4, 0x41, 0x7d, 0x7f, 0xca, // vmovdqa %ymm9, %ymm10
+            0xc5, 0x7e, 0x7f, 0x57, 0x20, // vmovdqu %ymm10, 32(%rdi)
+            0xc5, 0xfe, 0x7f, 0x4f, 0x40, // vmovdqu %ymm1, 64(%rdi)
+            0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, bits);
+        auto id = cpu->create({.rip = code, .rdi = data});
+        const auto before = run(*cpu, id, 6);
+        check(before.reason == Reason::budget && before.state.rip == code + 25,
+              "VMOVDQA register lengths");
+        check(run(*cpu, id).trap_pc == code + 35 && read(*cpu, data + 32) == bits &&
+              read(*cpu, data + 64) == bits, "VMOVDQA register directions, alias and high registers");
+    }
+    auto cpu = program({
+        0xc5, 0xfd, 0x6f, 0x4c, 0x8f, 0xe0, // vmovdqa -32(%rdi,%rcx,4), %ymm1
+        0xc5, 0xfd, 0x7f, 0x0a,             // vmovdqa %ymm1, (%rdx)
+        0xcc,
+    });
+    const auto last = data + page - 32;
+    cpu->write(last, bits);
+    auto move = [&](uint64_t from, uint64_t to) {
+        return run(*cpu, cpu->create({.rip = code, .rdi = from, .rdx = to, .rcx = 8}));
+    };
+    check(move(last, data).trap_pc == code + 10 && read(*cpu, data) == bits, "VMOVDQA aligned SIB");
+    const auto poison = pattern(57);
+    cpu->map(source, page, 4);
+    for (bool store : {false, true}) {
+        cpu->write(data + 16, poison);
+        const auto fault = store ? move(last, data + 16) : move(data + 16, data + 64);
+        check(fault.reason == Reason::fault && fault.detail == "unaligned_vmovdqa" &&
+              fault.fault_address == data + 16 && fault.state.rip == code + (store ? 6 : 0) &&
+              read(*cpu, data + 16) == poison && read(*cpu, data + 64) == Ymm{},
+              "VMOVDQA requires full 32-byte alignment");
+    }
+    const auto denied = move(last, source);
+    check(denied.reason == Reason::fault && denied.detail == "write_protected" &&
+          denied.state.rip == code + 6 && denied.fault_address == source && read(*cpu, source) == Ymm{},
+          "VMOVDQA protected store");
+}
+
+void immediate_integer_shifts() {
+    using Quads = std::array<uint64_t, 4>;
+    const Words seed{1, 0x80000000, 0x12345678, 0xabcdef01, 0x80000001, 0, UINT32_MAX, 3};
+    for (uint8_t n : {0, 1, 31, 32, 63, 64, 255}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x0f,              // vmovdqu (%rdi), %ymm1
+            0xc5, 0xad, 0x73, 0xd1, n,           // vpsrlq $n, %ymm1, %ymm10 (vvvv destination)
+            0xc5, 0xf5, 0x72, 0xf1, n,           // vpslld $n, %ymm1, %ymm1
+            0xc5, 0x7e, 0x7f, 0x57, 0x20,        // vmovdqu %ymm10, 32(%rdi)
+            0xc5, 0xfe, 0x7f, 0x4f, 0x40,        // vmovdqu %ymm1, 64(%rdi)
+            0xc5, 0x7e, 0x6f, 0x17,              // vmovdqu (%rdi), %ymm10
+            0xc4, 0xc1, 0x2d, 0x72, 0xf2, n,     // vpslld $n, %ymm10, %ymm10
+            0xc5, 0x7e, 0x7f, 0x57, 0x60,
+            0xc5, 0x7e, 0x6f, 0x17,
+            0xc4, 0xc1, 0x2d, 0x73, 0xd2, n,     // vpsrlq $n, %ymm10, %ymm10
+            0xc5, 0x7e, 0x7f, 0x17, 0xcc,
+        });
+        cpu->write(data, std::bit_cast<Ymm>(seed));
+        auto right = std::bit_cast<Quads>(seed);
+        auto left = seed;
+        for (auto& q : right) q = n < 64 ? q >> n : 0;
+        for (auto& d : left) d = n < 32 ? d << n : 0;
+        auto id = cpu->create({.rip = code, .rdi = data});
+        check(run(*cpu, id).trap_pc == code + 53 &&
+              read(*cpu, data) == std::bit_cast<Ymm>(right) &&
+              read(*cpu, data + 96) == std::bit_cast<Ymm>(left) &&
+              read(*cpu, data + 32) == std::bit_cast<Ymm>(right) &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(left), "VPSRLQ/VPSLLD width or destination");
+    }
+}
+
+void scalar_integer_transfers() {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x0f,             // vmovdqu (%rdi), %ymm1
+        0xc4, 0xe1, 0xf9, 0x7e, 0xc8,       // vmovq %xmm1, %rax
+        0xc4, 0xe3, 0xf9, 0x16, 0xc9, 0xff, // vpextrq $255, %xmm1, %rcx
+        0xc4, 0xe3, 0x71, 0x22, 0x0a, 0xfe, // vpinsrd $254, (%rdx), %xmm1, %xmm1
+        0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+        0xc5, 0xf9, 0x6e, 0x0a,             // vmovd (%rdx), %xmm1
+        0xc5, 0xfe, 0x7f, 0x4f, 0x40, 0xcc,
+    });
+    const auto last = data + page - 4;
+    cpu->write(data, std::bit_cast<Ymm>(Words{1, 0x81234567, 3, 0xfedcba98, 5, 6, 7, 8}));
+    cpu->write(last, std::array<uint8_t, 4>{0xef, 0xbe, 0xad, 0xde});
+    auto id = cpu->create({.rip = code, .rdi = data, .rdx = last});
+    auto result = run(*cpu, id);
+    check(result.trap_pc == code + 35 && result.state.rax == 0x8123456700000001ULL &&
+          result.state.rcx == 0xfedcba9800000003ULL, "VMOVQ/VPEXTRQ full-width GPR transfers");
+    check(read(*cpu, data + 32) == std::bit_cast<Ymm>(Words{1, 0x81234567, 0xdeadbeef, 0xfedcba98}) &&
+          read(*cpu, data + 64) == std::bit_cast<Ymm>(Words{0xdeadbeef}), "VPINSRD/VMOVD m32 and zero upper");
+    for (auto offset : {15u, 26u}) {
+        result = run(*cpu, cpu->create({.rip = code + offset, .rdi = data, .rdx = last + 1}));
+        check(result.reason == Reason::fault && result.detail == "read_unmapped" &&
+              result.state.rip == code + offset && result.fault_address == last + 1,
+              "VPINSRD/VMOVD short m32");
+    }
+}
+
+void integer_and_memory() {
+    for (bool wide : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x0f,
+            0xc5, uint8_t(wide ? 0xf5 : 0xf1), 0xdb, 0x0a, // vpand (%rdx), %xmm1/%ymm1, %xmm1/%ymm1
+            0xc5, 0xfe, 0x7f, 0x0f, 0xcc,
+        });
+        const unsigned width = wide ? 32 : 16;
+        const auto edge = data + page - width;
+        const auto lhs = pattern(9), rhs = pattern(91);
+        Ymm expected{};
+        for (unsigned i = 0; i < width; ++i) expected[i] = lhs[i] & rhs[i];
+        cpu->write(data, lhs);
+        cpu->write(edge, std::span(rhs).first(width));
+        auto result = run(*cpu, cpu->create({.rip = code, .rdi = data, .rdx = edge + 1}));
+        check(result.reason == Reason::fault && result.detail == "read_unmapped" &&
+              result.state.rip == code + 4 && result.fault_address == edge + 1 &&
+              read(*cpu, data) == lhs, "VPAND short operand");
+        result = run(*cpu, cpu->create({.rip = code, .rdi = data, .rdx = edge}));
+        check(result.trap_pc == code + 12 && read(*cpu, data) == expected, "VPAND operand width");
+    }
+}
+
 void avx2_integer_moves() {
     auto shuffle = program({
         0xc5, 0xfe, 0x6f, 0x07,
@@ -1952,6 +2083,10 @@ void unsupported() {
     };
     invalid({0xc4, 0xe2, 0x71, 0x31, 0x02, 0xcc}); // VPMOVZXBD reserved vvvv
     invalid({0xc5, 0xf6, 0x6f, 0x02, 0xcc});       // VMOVDQU reserved vvvv
+    invalid({0xc5, 0xf5, 0x6f, 0xc2, 0xcc});       // VMOVDQA load reserved vvvv
+    invalid({0xc5, 0xf5, 0x7f, 0xc2, 0xcc});       // VMOVDQA store reserved vvvv
+    invalid({0xc5, 0xf1, 0x6e, 0x02, 0xcc});       // VMOVD m32 reserved vvvv
+    invalid({0xc4, 0xe3, 0xf1, 0x16, 0xc1, 1, 0xcc}); // VPEXTRQ reserved vvvv
     invalid({0xc4, 0xe1, 0x72, 0x7e, 0x02, 0xcc}); // VMOVQ reserved vvvv
     invalid({0xc4, 0xe1, 0x7e, 0x7e, 0x02, 0xcc}); // VMOVQ reserved L
     invalid({0xc5, 0xfd, 0x7e, 0xc1, 0xcc});       // VMOVD reserved L
@@ -2001,6 +2136,10 @@ int main(int argc, char** argv) try {
         scalar_fma_double(guarded);
     }
     integer_lanes();
+    aligned_integer_moves();
+    immediate_integer_shifts();
+    scalar_integer_transfers();
+    integer_and_memory();
     avx2_integer_moves();
     blend_variable_pd();
     avx2_integer_registers();
