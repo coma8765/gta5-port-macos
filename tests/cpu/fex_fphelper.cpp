@@ -4,6 +4,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -33,10 +34,12 @@ int main() try {
     }
     unsigned seq = 0;
     auto probe = [&](const char* name, std::vector<uint8_t> op, uint64_t d, uint64_t a, uint64_t b,
-                     unsigned helpers, bool reject = false, bool fault = false) {
+                     unsigned helpers, bool reject = false, bool fault = false,
+                     std::optional<uint32_t> expected = {}) {
         const auto pc = code + 64 * (seq / 2);
         const auto addr = fault ? end - 6 : data + 257;
-        const uint32_t mode = std::string_view(name) == "mode" ? 0x3fa0 : 0x1fa0;
+        const uint32_t mode = std::string_view(name) == "mode" ? 0x3fa0 :
+                              std::string_view(name) == "div_sib" ? 0x1f80 : expected ? 0x1f9f : 0x1fa0;
         State initial{{{d,11,12,13}, {a,21,22,23}, {b,31,32,33}, {mode}}};
         std::vector<uint8_t> bytes{
             0x0f,0xae,0x57,96,
@@ -99,6 +102,12 @@ int main() try {
             ref->read(data, left);
             trial->read(data, right);
             if (left != right) throw std::runtime_error("helper lanes or MXCSR");
+            if (expected) {
+                auto want = initial;
+                want[0][0] = (d & 0xffffffff00000000ULL) | *expected;
+                if (left != std::bit_cast<Bytes>(want))
+                    throw std::runtime_error("unexpected SSE divide result, retained lanes or MXCSR");
+            }
             for (auto* cpu : {ref.get(), trial.get()}) cpu->write(data, std::bit_cast<Bytes>(initial));
         }
     };
@@ -119,6 +128,33 @@ int main() try {
     probe("packed_pd", {0xc5,0xf1,0x58,0xc2}, 0x3ff0000000000000,0,1,1);
     probe("legacy_nan", {0xc5,0xf2,0x5c,0xc2}, one,one,0x7f800123,0,true);
     probe("mode", {0xc5,0xf2,0x5c,0xc2}, one,one,tiny,0,true);
+    // Check exact SoftFloat results with clear precision and other sticky flags
+    // set. A different vvvv must not change the destructive SSE numerator.
+    struct Division { uint32_t numerator, divisor, result; };
+    constexpr uint32_t inf = 0x7f800000, neg = 0x80000000, indefinite = 0xffc00000;
+    constexpr Division divisions[]{
+        {one,0,inf}, {one,neg,neg|inf}, {neg|one,neg,inf}, {neg|tiny,0,neg|inf},
+        {0,0,indefinite}, {neg,0,indefinite}, {neg,neg,indefinite},
+        {inf,neg|inf,indefinite}, {neg|inf,neg|inf,indefinite},
+        {neg|inf,neg,inf}, {inf,neg|one,neg|inf}, {neg|one,inf,neg}, {neg,neg|inf,0},
+        {0xff801123,one,0xffc01123}, {one,0x7f801234,0x7fc01234},
+        {0x7fbfffff,0xffc00001,0xffc00001}, {0x7fc00001,0xffbfffff,0x7fc00001},
+        {0x7f800111,0xff800222,0xffc00222}, {0xffc00222,0x7fc00111,0xffc00222},
+        {0xff801234,0x7f801234,0x7fc01234}, {0x7fc01234,0xffc01234,0x7fc01234},
+        {0x7fc13579,neg,0x7fc13579}, {inf,0xffc02468,0xffc02468},
+    };
+    for (auto [num, den, result] : divisions) {
+        const uint64_t dest = 0x1234567800000000ULL | num;
+        probe("div_base", {0xc5,0xf2,0x5e,0x06}, dest,den,one,1,false,false,result);
+        probe("div_sib", {0xc4,0xe1,0x72,0x5e,0x44,0x26,0}, dest,den,one,1,false,false,result);
+        probe("div_alias", {0xc5,0xfa,0x5e,0x86,0,0,0,0}, dest,den,one,1,false,false,result);
+    }
+    // A second guard must use its own capture. A fault before that guard
+    // must never consume the previous zero divisor or charge another helper.
+    const std::vector<uint8_t> div_pair{0xc5,0xf2,0x5e,0x06, 0xc5,0xfa,0x5e,0x46,8};
+    probe("div_pair", div_pair, one,0,inf,2,false,false,indefinite);
+    probe("fault", div_pair, one,0,inf,1,false,true);
+    probe("mode", {0xc5,0xf2,0x5e,0x06}, one,0,one,0,true);
 } catch (const std::exception& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());

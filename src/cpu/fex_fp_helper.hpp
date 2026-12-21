@@ -26,7 +26,7 @@ struct FexFPHelper {
         auto xmm = cpu.xmm.sse.data;
         // FEX checks bit 16 before the corrected register arithmetic guard.
         // FexFloat stages the result and flags until every input qualifies.
-        if (const auto op = decode_float(bytes); op.length) {
+        if (const auto op = memory ? FexFloat{} : decode_float(bytes); op.length) {
             if (!(run.VectorLive & (1ULL << 16)) || (live & op.inputs) != op.inputs ||
                 (mxcsr & ~31u) != 0x1fa0) return 0;
             const auto before = mxcsr;
@@ -61,13 +61,43 @@ struct FexFPHelper {
                 source = &run.LegacyFPSource;
             } else return 0;
         } else if (!(live & (1u << rhs))) return 0;
-        if (!(pp & 1 ? legacy<double>(xmm[dest], source, packed, opcode)
-                     : legacy<float>(xmm[dest], source, packed, opcode))) return 0;
+        if (memory && pp == 2 && opcode == 0x5e) {
+            // The checked FEX read populated LegacyFPSource for this RIP.
+            // Unicorn delegates m32 to SSE even if VEX.vvvv differs from d.
+            divide_ss_memory(xmm[dest], source);
+        } else if (!(pp & 1 ? legacy<double>(xmm[dest], source, packed, opcode)
+                            : legacy<float>(xmm[dest], source, packed, opcode))) return 0;
         run.VectorDirty |= 1ULL << dest;
         return length;
     }
 
 private:
+    static void divide_ss_memory(void* dest, const void* source) {
+#pragma STDC FENV_ACCESS ON
+        constexpr uint32_t sign = 0x80000000, infinity = 0x7f800000, quiet = 0x00400000;
+        uint32_t a, b, result;
+        std::memcpy(&a, dest, sizeof(a));
+        std::memcpy(&b, source, sizeof(b));
+        const uint32_t x = a & ~sign, y = b & ~sign, s = (a ^ b) & sign;
+        if (x > infinity || y > infinity) {
+            // Pinned x86 SoftFloat pick_nan ranks quiet before signaling,
+            // then larger payload, then positive sign. The quiet bit is
+            // already the high significand bit, so compare before quieting.
+            result = ((x > y || (x == y && a < b)) ? a : b) | quiet;
+        } else if (x == y && (!x || x == infinity)) {
+            result = sign | infinity | quiet; // x86 indefinite for 0/0 and Inf/Inf
+        } else if (!y || x == infinity) {
+            result = s | infinity;
+        } else if (!x || y == infinity) {
+            result = s;
+        } else {
+            result = std::bit_cast<uint32_t>(std::bit_cast<float>(a) / std::bit_cast<float>(b));
+        }
+        // SSE exceptions (including a quieted sNaN) remain in Unicorn's
+        // private sse_status. STMXCSR sees the original guest status.
+        std::memcpy(dest, &result, sizeof(result));
+    }
+
     // The pinned SSE helper writes only d = op(d, s), even for VEX.
     // Exceptions go to its private SoftFloat status, leaving guest MXCSR
     // unchanged. The enclosing dispatch restores the host FP environment.
