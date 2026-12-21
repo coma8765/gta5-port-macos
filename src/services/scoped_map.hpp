@@ -25,6 +25,8 @@ class ScopedMap {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(mappings, used); }
+
     static constexpr uint64_t budget = 512ull << 20;
     static constexpr uint64_t fill_limit = 128ull << 20;
     uint64_t mapped_bytes() const { return used; }

@@ -23,6 +23,8 @@ class ScopedTrophy {
     uint32_t next_context = 1;
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(next_context); }
+
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
         const auto& [create_context, create_handle, register_context, destroy_handle,

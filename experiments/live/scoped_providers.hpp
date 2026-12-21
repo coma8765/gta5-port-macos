@@ -91,6 +91,7 @@ class ScopedUds {
     services::Sysmodule modules;
     services::Uds uds;
 public:
+    template<class A> void checkpoint(A& ar) { ar(modules, uds); }
     uint32_t load(uint64_t id) {
         if (id != services::uds_module_id) throw std::runtime_error("unsupported_sysmodule_id");
         return modules.load(id);

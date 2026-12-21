@@ -399,8 +399,17 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window* window) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    if ((argc == 3 || (argc == 5 && std::string_view(argv[3]) == "--capture-submission")) &&
-        std::string_view(argv[2]) == "--execute-scoped") {
+    if (argc >= 3 && std::string_view(argv[2]) == "--execute-scoped") {
+        ps5::runtime::live_profile::Checkpoints options;
+        if (!options.parse(argc, argv)) {
+            std::cerr << "usage: ps5_live IMAGE --execute-scoped [--capture-submission FILE] "
+                         "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
+                         "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
+                         "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "
+                         "--checkpoint-after-submission COUNT | --checkpoint-before-event NUMBER | "
+                         "--checkpoint-before-failure)]\n";
+            return 2;
+        }
         std::signal(SIGINT, interrupt);
         if (!qualify(false) || interrupted) {
             ps5::runtime::LiveReport blocked;
@@ -408,7 +417,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             print(blocked);
             return 1;
         }
-        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, argc == 5 ? argv[4] : nullptr);
+        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, options);
     }
     ps5::runtime::live_profile::GpuLaunch launch;
     ps5::runtime::live_profile::RealtimeOptions realtime_config;

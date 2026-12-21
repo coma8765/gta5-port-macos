@@ -20,6 +20,8 @@ class Random {
     uint64_t state_ = 1;
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(state_); }
+
     void seed(uint32_t value) { state_ = value; }
 
     uint64_t next() {

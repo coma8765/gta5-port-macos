@@ -1,4 +1,6 @@
 #include "ps5/cpu.hpp"
+#include "../checkpoint/archive.hpp"
+#include <cstring>
 #ifdef PS5_FEXCORE
 #include "fex_memory.hpp"
 #include "fexcore.hpp"
@@ -53,6 +55,7 @@ void check(uc_err status) {
 }
 
 class CheckedMemory final : public GuestMemory {
+    friend class CheckedEngine;
     Engine& engine;
     struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
@@ -828,6 +831,7 @@ public:
     explicit CheckedEngine(FexMemory& memory) : CheckedEngine() { shared_memory = &memory; }
 #endif
 
+    void checkpoint_state(ps5::checkpoint::Archive&) override;
     GuestMemory& memory() override { return checked; }
 
     // Check the original access before MMIO-style alignment or splitting.
@@ -1530,6 +1534,8 @@ public:
     }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
 };
+
+#include "unicorn_checkpoint.inc"
 
 class Unicorn final : public CheckedEngine {
 public:

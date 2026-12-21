@@ -55,6 +55,8 @@ class ScopedDialogs {
         throw std::runtime_error("unterminated_message_dialog");
     }
 public:
+    template<class A> void checkpoint(A& ar) { ar(common, loads, initialized, finished); }
+
     static constexpr uint16_t module_id = 164;
     uint32_t load() {
         if (loads == INT32_MAX) throw std::runtime_error("sysmodule_load_limit");

@@ -240,6 +240,29 @@ class FallbackFiles {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) {
+        ar(streams, files, next_fd, metadata);
+        if (!ar.loading()) return;
+        const auto check = [&](const File& file) {
+            content::detail::validate(file.path);
+            const auto entry = tree.stat(file.path);
+            if (!entry || entry->directory != file.directory || (!file.directory && entry->size != file.size))
+                throw std::runtime_error("checkpoint_file_changed");
+            if (!file.directory) return;
+            const auto children = tree.list(file.path);
+            if (children.size() > 65534 || children.size() != file.children.size())
+                throw std::runtime_error("checkpoint_directory_changed");
+            for (size_t i = 0; i < children.size(); ++i) {
+                const auto& a = children[i];
+                const auto& b = file.children[i];
+                if (a.name.size() > 255 || a.name != b.name || a.size != b.size || a.directory != b.directory)
+                    throw std::runtime_error("checkpoint_directory_changed");
+            }
+        };
+        for (const auto& item : files) check(item.second);
+        for (const auto& item : streams) check(item.second.file);
+    }
+
     ScopedFileMeta metadata;
 
     bool owns_stream(uint64_t token) const { return streams.contains(token); }

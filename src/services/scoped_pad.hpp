@@ -58,6 +58,8 @@ class ScopedPad {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(pad, closed, triggers, vibration_mode); }
+
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [close, state, reset, trigger, mode] = scoped_pad_nids;
         if (nid == pad_init_nid) return pad.initialize();

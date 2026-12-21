@@ -358,6 +358,8 @@ class ScopedPosix {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(entries, waits, reader_slots, next); }
+
     std::optional<Clock::time_point> condition_deadline(uint64_t self) const {
         const auto it = std::ranges::find(waits, self, &Waiter::self);
         return it == waits.end() ? std::nullopt : it->deadline;

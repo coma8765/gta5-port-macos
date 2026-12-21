@@ -40,6 +40,8 @@ class ScopedPlayGo {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(loads, speed, ready); }
+
     static constexpr uint16_t module_id = 131;
     explicit ScopedPlayGo(const content::Tree& source) : tree(source) {}
 

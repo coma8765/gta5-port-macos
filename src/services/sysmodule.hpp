@@ -27,6 +27,8 @@ class Sysmodule {
     uint32_t ngs2_loads_{}, dialog_loads_{}, uds_loads_{};
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(ngs2_loads_, dialog_loads_, uds_loads_); }
+
     bool uds_loaded() const { return uds_loads_ != 0; }
     bool save_dialog_loaded() const { return dialog_loads_ != 0; }
     bool ngs2_loaded() const { return ngs2_loads_ != 0; }

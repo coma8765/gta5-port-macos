@@ -45,6 +45,8 @@ inline bool operator_new_binding(const loader::Binding& binding, uint64_t trap) 
 // range RW before enabling heap services. Metadata stays outside guest RAM.
 class Heap {
 public:
+    template<class A> void checkpoint(A& ar) { ar(available_, live_, secondary_enabled_); }
+
     static constexpr uint64_t base = 0x50000000;
     static constexpr uint64_t capacity = 16 * 1024 * 1024;
     static constexpr uint64_t alignment = 16;

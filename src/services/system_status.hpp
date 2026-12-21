@@ -29,6 +29,8 @@ class SystemStatus {
     bool hidden_{};
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(hidden_); }
+
     // sceSystemServiceParamGetInt(int, int*). Offline locale is US English.
     // https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/_types/sys_service.h
     uint32_t language(cpu::GuestMemory& memory, uint64_t id, uint64_t output) const {

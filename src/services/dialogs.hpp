@@ -46,6 +46,8 @@ class Dialogs {
     bool save_data_{}, common_{}, save_dialog_{};
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(save_data_, common_, save_dialog_); }
+
     bool save_data_initialized() const { return save_data_; }
     bool common_initialized() const { return common_; }
     bool save_dialog_initialized() const { return save_dialog_; }

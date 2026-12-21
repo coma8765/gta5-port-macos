@@ -109,6 +109,8 @@ class ScopedShader {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(live, retained); }
+
     const Shader::Record* lookup(uint64_t header) const {
         const auto it = live.find(header);
         return it == live.end() ? nullptr : &it->second.record;

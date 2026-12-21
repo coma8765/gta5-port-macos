@@ -18,6 +18,11 @@ inline constexpr std::string_view munmap_nid = "cQke9UuBQOk";
 // disjoint from all engine mappings. No range here grants guest access.
 class ScopedVm {
 public:
+    template<class A> void checkpoint(A& ar) {
+        ar(ranges, count);
+        if (count > max_ranges) throw std::runtime_error("checkpoint_vm_limit");
+    }
+
     static constexpr uint64_t page = 0x4000;
     // AnyPS5 7251c7a8 core/libs/prx/libc/src/GuestArena.cpp:61-63.
     // Use only [SystemReservedEnd, ApplicationAreaEnd) in guest coordinates.

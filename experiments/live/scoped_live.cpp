@@ -1,3 +1,4 @@
+#include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
 #include "scoped_release.hpp"
 #include "scoped_packets.hpp"
@@ -41,6 +42,32 @@ struct Progress {
     std::string nid;
     bool executed{};
     uint64_t busiest_return{}, busiest_count{}, window_end{};
+
+    uint64_t events{}, prefix{}, previous_prefix{};
+    checkpoint::Hash sequence, commands;
+    uint64_t observed{}, buffers{};
+
+    void report_trace() {
+        auto print_digest = [](checkpoint::Digest digest) {
+            static constexpr char hex[] = "0123456789abcdef";
+            for (auto b : digest) std::cerr << hex[b >> 4] << hex[b & 15];
+        };
+        std::cerr << "checkpoint_observed=" << observed << " sequence_sha256=";
+        print_digest(sequence.finish());
+        std::cerr << " submissions=" << buffers << " commands_sha256=";
+        print_digest(commands.finish());
+        std::cerr << '\n';
+    }
+
+    void checkpoint(checkpoint::Archive& ar) {
+        ar(workers_started, worker_create_errors, workers_exited, worker_calls, fallback_calls,
+           calls, pc, trap, caller, fault, map_prot, map_bytes, map_result, mapped_bytes,
+           rejected_at_bytes, fill_bytes, batches, batch_result, serials, guest_queue, first_opcode,
+           retired_submissions, retired_releases, suspend_points, release_packets, acquire_packets,
+           command_words, agc_version, defaults_queries, shader_calls, nid, busiest_return,
+           busiest_count, window_end, events);
+        submission = retired_submissions ? "release_only" : "not_reached";
+    }
 
     void print(std::string_view reason) const {
         constexpr std::string_view safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-";
@@ -86,7 +113,7 @@ uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree, Progress& progress,
-             const std::atomic_bool& interrupted) {
+             const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
     using scoped_detail::check;
     services::ScopedVm vm;
     services::ScopedDirect direct;
@@ -176,8 +203,67 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // window. This bounds diagnostic storage regardless of session length.
     std::unordered_map<uint64_t, unsigned> recent;
     unsigned window = 0;
+    std::optional<Event> pending;
+    bool initialized = false;
+    // Only the loader and immutable callback targets are rebuilt. All mutable
+    // scoped providers live here, including the state behind file_stat.
+    auto state = [&](checkpoint::Archive& ar) {
+        engine.checkpoint_state(ar);
+        ar.resume_clock();
+        ar(progress, pending, initialized, workers, schedule, recent, window,
+           cxx, vm, direct, mappings, video, pad, users, web, offline, np, intent, json,
+           manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
+           posix, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
+    };
+    auto transfer = [&](bool load) {
+        auto start = std::chrono::steady_clock::now();
+        if (load) checkpoint::Archive{}.load(options.load, identity, state);
+        else checkpoint::Archive{}.save(options.save, identity, state);
+        std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start).count()
+                  << " calls=" << progress.calls << " events=" << progress.events << '\n';
+    };
+    if (options.load) {
+        transfer(true);
+        if ((options.calls && options.calls < progress.calls) ||
+            (options.submissions && options.submissions < progress.retired_submissions) ||
+            (options.before_event && options.before_event <= progress.events))
+            throw std::runtime_error("checkpoint_trigger_passed");
+    }
     while (!interrupted) {
-        const auto event = schedule.next(allowed, &interrupted);
+        if (options.save && !options.failure && ((options.calls && progress.calls == options.calls) ||
+            (options.submissions && progress.retired_submissions == options.submissions) ||
+            (options.initialized && initialized) || options.before_event == progress.events + 1)) {
+            if (options.expected_prefix && options.expected_prefix != progress.prefix)
+                throw std::runtime_error("checkpoint_replay_diverged");
+            transfer(false);
+            return;
+        }
+        if (options.enabled()) {
+            progress.previous_prefix = progress.prefix;
+            ++progress.events;
+        }
+        auto event = pending ? std::move(*pending) : schedule.next(allowed, &interrupted);
+        pending.reset();
+        if (!options.nid.empty() && event.exit.reason == cpu::Reason::service) {
+            auto it = startup.targets.find(event.exit.trap_pc);
+            if (it != startup.targets.end() && it->second->symbol.starts_with(options.nid)) {
+                --progress.events;
+                pending = std::move(event);
+                transfer(false);
+                return;
+            }
+        }
+        if (options.failure || options.expected_prefix)
+            progress.prefix = (progress.prefix ^ event.exit.trap_pc ^ (uint64_t(event.thread) << 48)
+                               ^ event.exit.state.rsp) * 1099511628211ull;
+        if (options.observe && progress.calls >= options.observe) {
+            ++progress.observed;
+            progress.sequence.scalar(event.thread);
+            progress.sequence.scalar(event.exit.trap_pc);
+            progress.sequence.scalar(event.exit.state.rip);
+        }
         const auto thread = event.thread;
         const auto& exit = event.exit;
         const auto& regs = exit.state;
@@ -200,8 +286,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         check(pc != json_pure_virtual, "json_allocator_pure_virtual");
         check(!objects.traps().contains(pc), "unsupported_virtual_call");
         if (bridge.finish(pc, regs, engine.memory())) {
-            if (init_trap && pc == init_trap + 14)
+            if (init_trap && pc == init_trap + 14) {
                 cxx.complete_initializer(process.initialize);
+                initialized = true;
+            }
             continue;
         }
         const auto& b = *startup.targets.at(pc);
@@ -268,6 +356,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 capture.sequence = serial + 1;
                 progress.submission = "captured";
                 progress.command_words = capture.commands.words.size();
+                if (options.observe && progress.calls >= options.observe) {
+                    ++progress.buffers;
+                    progress.commands.scalar(progress.guest_queue);
+                    progress.commands.scalar(progress.command_words);
+                    progress.commands.add(capture.commands.words.data(), progress.command_words * sizeof(uint32_t));
+                }
                 if (progress.capture_path) {
                     gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
                     progress.saved = true;
@@ -530,15 +624,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         engine.set_rax(thread, value);
         schedule.wake();
         if (thread != main_thread) ++progress.worker_calls;
+        if (!init_trap && !progress.calls) initialized = true;
         ++progress.calls;
     }
     throw std::runtime_error("cancelled");
 }
 }
 
-int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const char* capture_path) {
+int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options) {
     Progress progress;
-    progress.capture_path = capture_path;
+    progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
     try {
         auto tree = content::open_tree(source);
@@ -549,11 +644,42 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         const auto libc = read_planned_module(*tree, path, remaining);
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
+        checkpoint::Hash hash;
+        auto module = [&](std::string_view name, const auto& data) {
+            if (options.enabled() && data) {
+                hash.string(name);
+                hash.scalar(data->size());
+                hash.add(data->data(), data->size());
+            }
+        };
+        module(entry, image);
+        module(path, libc);
         auto plan = loader::plan_typed(entry, [&](std::string_view name) -> std::optional<content::Bytes> {
             if (name == entry) return image;
             if (name == path) return libc;
-            return read_planned_module(*tree, name, remaining);
+            auto data = read_planned_module(*tree, name, remaining);
+            module(name, data);
+            return data;
         }, scoped_profile(&objects));
+        if (options.enabled()) {
+            // These epochs are a compatibility contract. Bump the relevant
+            // one for wire, guest ABI or past service semantics changes.
+            hash.string("PS5STATE/1/scoped-abi1/services1/unicorn-2.1.4/x86_64");
+#if defined(__arm64__)
+            hash.string("arm64");
+#else
+            throw std::runtime_error("checkpoint_host_architecture");
+#endif
+            for (const auto& b : plan.bindings) {
+                hash.string(b.module);
+                hash.string(b.symbol);
+                hash.string(b.provider);
+                hash.scalar(b.target);
+                hash.scalar(b.value);
+                hash.scalar(b.deferred);
+                hash.scalar(bool(b.selected));
+            }
+        }
         engine = cpu::unicorn();
         const auto startup = prepare_scoped_entry(*engine, plan, *image, objects);
         services::ScopedProcess process;
@@ -564,7 +690,11 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         }
         auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
-        execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted);
+        execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish());
+        progress.executed = engine->began_execution();
+        if (options.observe) progress.report_trace();
+        progress.print("checkpoint_saved");
+        return 0;
     } catch (const gpu::Error& error) {
         progress.executed = engine && engine->began_execution();
         progress.print(error.reason);
@@ -572,6 +702,18 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         progress.executed = engine && engine->began_execution();
         progress.print(error.what());
     }
+    if (options.observe) progress.report_trace();
+    if (options.failure && progress.executed && progress.events && !interrupted) {
+        // Never serialize a provider that may already have partially mutated state.
+        // Replay to the dispatch boundary preceding the observed failure.
+        auto retry = options;
+        retry.failure = false;
+        retry.before_event = progress.events;
+        retry.expected_prefix = progress.previous_prefix;
+        engine.reset();
+        return run_scoped_live(source, interrupted, retry);
+    }
+    if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;
 }
 }

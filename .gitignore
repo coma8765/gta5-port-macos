@@ -19,3 +19,4 @@
 *.key
 __pycache__/
 .DS_Store
+*.ps5state

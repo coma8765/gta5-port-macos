@@ -192,6 +192,23 @@ class ScopedApr {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) {
+        // The tree, queue and metadata references are bound by the new session.
+        ar(files, error, issued, failures);
+        if (!ar.loading()) return;
+        ids.clear();
+        retained = 0;
+        for (const auto& file : files) {
+            content::detail::validate(file.name);
+            const auto entry = tree.stat(file.name);
+            if (!entry || entry->directory || entry->size != file.size || ids.size() >= 65536 ||
+                file.name.size() > (16u << 20) - retained ||
+                !ids.emplace(file.name, uint32_t(ids.size())).second)
+                throw std::runtime_error("checkpoint_apr_file");
+            retained += file.name.size();
+        }
+    }
+
     ScopedApr(const content::Tree& source, ScopedFileMeta& meta, ScopedEqueue* events = nullptr)
         : tree(source), queues(events), metadata(meta) {}
 

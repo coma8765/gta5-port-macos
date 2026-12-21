@@ -1,6 +1,44 @@
 #pragma once
 #include <atomic>
+#include <charconv>
+#include <cstdint>
+#include <string_view>
 
 namespace ps5::runtime::live_profile {
-int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const char* capture_path = nullptr);
+struct Checkpoints {
+    const char *load{}, *save{}, *capture{};
+    std::string_view nid;
+    uint64_t calls{}, submissions{}, before_event{};
+    bool initialized{}, failure{};
+    uint64_t observe{}, expected_prefix{};
+
+
+    bool enabled() const { return load || save || observe; }
+    bool parse(int argc, char** argv) {
+        for (int i = 3; i < argc; ++i) {
+            std::string_view flag(argv[i]);
+            if (flag == "--checkpoint-after-init" && !initialized) { initialized = true; continue; }
+            if (flag == "--checkpoint-before-failure" && !failure) { failure = true; continue; }
+            if (++i >= argc || !*argv[i]) return false;
+            std::string_view arg(argv[i]);
+            if (flag == "--checkpoint-save" && !save) save = argv[i];
+            else if (flag == "--checkpoint-load" && !load) load = argv[i];
+            else if (flag == "--capture-submission" && !capture) capture = argv[i];
+            else if (flag == "--checkpoint-before-import" && nid.empty() && arg.size() == 11) nid = arg;
+            else {
+                uint64_t value{};
+                auto end = arg.data() + arg.size();
+                auto result = std::from_chars(arg.data(), end, value);
+                if (result.ec != std::errc{} || result.ptr != end || !value) return false;
+                if (flag == "--checkpoint-after-calls" && !calls) calls = value;
+                else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
+                else if (flag == "--checkpoint-before-event" && !before_event) before_event = value;
+                else if (flag == "--checkpoint-observe-from" && !observe) observe = value;
+                else return false;
+            }
+        }
+        return !(failure && capture) && int(save != nullptr) == failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+    }
+};
+int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&);
 }

@@ -47,6 +47,8 @@ class NativeLibc {
         std::vector<uint8_t> bytes;
         size_t position{};
         bool closed{};
+        // The quota charge survives a restore even if vector capacity changes.
+        size_t charged{};
     };
     std::map<uint64_t, Stream> streams;
     size_t resident{};
@@ -77,13 +79,25 @@ class NativeLibc {
     }
 
 public:
+    template<class A> void checkpoint(A& ar) {
+        ar(streams);
+        if (!ar.loading()) return;
+        resident = 0;
+        for (const auto& [token, stream] : streams) {
+            if (!token || stream.position > stream.bytes.size() || stream.charged < stream.bytes.size() ||
+                stream.charged > (64u << 20) - resident)
+                throw std::runtime_error("checkpoint_libc_stream");
+            resident += stream.charged;
+        }
+    }
+
     void preopen(uint64_t token, std::vector<uint8_t> bytes) {
         constexpr size_t budget = 64u << 20;
         if (!token || streams.contains(token)) throw std::invalid_argument("native_libc_invalid_token");
         if (streams.size() >= 128 || bytes.capacity() > budget - resident)
             throw std::runtime_error("native_libc_stream_limit");
         const auto size = bytes.capacity();
-        streams.emplace(token, Stream{std::move(bytes)});
+        streams.emplace(token, Stream{std::move(bytes), 0, false, size});
         resident += size;
     }
 
@@ -95,7 +109,7 @@ public:
         if (nid == ftell_nid) return lookup(r.rdi).position;
         if (nid == fclose_nid) {
             auto& stream = lookup(r.rdi);
-            resident -= stream.bytes.capacity();
+            resident -= stream.charged;
             stream = Stream{{}, 0, true};
             return 0;
         }

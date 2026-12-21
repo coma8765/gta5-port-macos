@@ -163,6 +163,9 @@ static checks and both synthetic gains remain available.
 
 ## Reproduce the experiments
 
+For repeated debugging with `--execute-scoped`, see [saving and restoring
+guest checkpoints](docs/scoped-checkpoints.md).
+
 * **Fixtures** — `ctest --test-dir build -R fixture_digests -V` rebuilds in a fresh directory, checks ELF properties with llvm-readobj and compares every generated payload and manifest by SHA-256. See `build/fixtures/hashes.json`.
 * **Synthetic startup** — `ctest --test-dir build -R synthetic_startup -V` applies the C++ probe's segment plans and initial stack to fresh Unicorn instances in A → B → A order. A adds two integers. B uses a different load bias, a test wrapper, an initialized TLS word and a relocated pointer. INT3 marks a simulated import. B calls the resolved `fixture_error` export in `libfixture.so` and records the return value in the caller. The negative case replaces the export while leaving `service.bin` unchanged. Expected calls and register values are in [expected.json](tools/fixtures/expected.json). Test identifiers and the stack convention make no claim about the PS5 ABI.
 * **CPU comparison** — See [CPU experiment](experiments/cpu/README.md) for the full measurements. CTest covers smoke checks, TLS base switching and timeout reporting.

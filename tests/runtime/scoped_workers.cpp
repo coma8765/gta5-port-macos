@@ -1,4 +1,5 @@
 #include "scoped_schedule.hpp"
+#include "checkpoint/archive.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -120,6 +121,23 @@ int main() try {
     check(!schedule.delay(pending, 33, 0), "zero sleep parked");
     const auto before_sleep = std::chrono::steady_clock::now();
     check(schedule.delay(pending, 33, 1000) && !session.has_runnable(), "timer did not park");
+    // Consume a parked event, then restore only scheduler state. Neither
+    // scheduler retry executes guest code or writes guest memory.
+    auto check_retry = [&](uint64_t caller) {
+        char path[] = "scoped-workers-XXXXXX";
+        int fd = mkstemp(path);
+        check(fd >= 0, "test checkpoint path");
+        close(fd);
+        check(unlink(path) == 0, "reserve fresh checkpoint path");
+        struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
+        auto visit = [&](auto& ar) { ar(schedule, workers); };
+        checkpoint::Archive{}.save(path, {}, visit);
+        const auto first_try = schedule.next(traps);
+        check(first_try.thread == parent && first_try.exit.trap_pc == parent_pc, "wrong parked call");
+        schedule.validate(caller);
+        checkpoint::Archive{}.load(path, {}, visit);
+    };
+    check_retry(33);
     std::atomic_bool stop{true};
     bool cancelled = false;
     try { schedule.next(traps, &stop); }
@@ -162,6 +180,7 @@ int main() try {
     schedule.finish(child.thread, child.exit.state.rax);
     check(schedule.join(memory, fourth.fs, third.fs, result) == 45 && !read(result),
           "completed result stolen from parked joiner");
+    check_retry(42);
     const auto retry = schedule.next(traps);
     check(retry.thread == parent && retry.exit.trap_pc == parent_pc &&
           schedule.select(retry).error_slot == data + 320, "join retry");

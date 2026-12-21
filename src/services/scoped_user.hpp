@@ -27,6 +27,8 @@ class ScopedUser {
     bool initialized{}, login_pending{};
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(initialized, login_pending); }
+
     static constexpr uint32_t initial_user = 0x10000000;
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {

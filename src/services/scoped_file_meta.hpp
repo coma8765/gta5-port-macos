@@ -24,6 +24,8 @@ class ScopedFileMeta {
     static constexpr uint32_t error(unsigned n) { return 0x80020000u | n; }
 
 public:
+    template<class A> void checkpoint(A& ar) { ar(inodes); }
+
     uint32_t number(std::string_view path) {
         if (const auto it = inodes.find(path); it != inodes.end()) return it->second;
         if (inodes.size() >= 65536) return 0;

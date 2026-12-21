@@ -17,6 +17,8 @@ inline bool video_out_binding(const loader::Binding& binding, uint64_t trap) {
 // one-based index in this session, never a native display or window.
 class VideoOut {
 public:
+    template<class A> void checkpoint(A& ar) { ar(primary); }
+
     struct Port {
         uint32_t user, bus, index;
     };

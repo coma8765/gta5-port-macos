@@ -1,3 +1,6 @@
+#include "checkpoint/archive.hpp"
+#include "services/heap.hpp"
+#include "services/random.hpp"
 #include "services/fallback_files.hpp"
 
 using namespace ps5;
@@ -155,6 +158,25 @@ int main() {
     check(other.dispatch(cl, memory, {.rdi = fd}) == err + 9);
     check(call(rd, fd, 0, 0) == 0);
     check(call(rd, fd, out, 3) == 3 && memory.data[4098] == 2);
+    {
+        char path[] = "providers-XXXXXX";
+        int tmp = mkstemp(path);
+        check(tmp >= 0 && close(tmp) == 0 && unlink(path) == 0);
+        services::FallbackFiles resumed(tree);
+        services::Heap heap, restored;
+        services::Random random, next;
+        heap.enable_secondary_arena();
+        auto ptr = heap.malloc(73);
+        random.seed(456);
+        random.next();
+        checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(files, heap, random); });
+        checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(resumed, restored, next); });
+        check(unlink(path) == 0);
+        check(resumed.dispatch(rd, memory, {.rdi = fd, .rsi = out, .rdx = 1}) == 1 &&
+              memory.data[4096] == 3);
+        check(restored.owns(ptr, 73) && restored.malloc(123) == heap.malloc(123));
+        check(next.next() == random.next());
+    }
     check(call(pr, fd, out, 5, length - 2) == 2 && memory.data[4096] == (15 ^ 1));
     check(call(pr, fd, out, 1, UINT64_MAX) == io + 22);
     check(call(rd, fd, out, UINT64_MAX) == io + 22);

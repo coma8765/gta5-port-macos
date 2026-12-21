@@ -25,6 +25,8 @@ inline bool video_buffers_binding(const loader::Binding& binding, uint64_t trap)
 // https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/src/probe/display.c#L671-L691
 class VideoBuffers {
 public:
+    template<class A> void checkpoint(A& ar) { ar(group); }
+
     // Qualified 3840x2160 tiled footprint, including allocator padding.
     static constexpr uint64_t buffer_size = 33423360;
     static constexpr uint64_t alignment = 65536;
