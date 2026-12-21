@@ -257,6 +257,30 @@ void packed_differential() {
                       "VPSRLVD YMM aliases and overshifts");
             }
         }
+        // Compare signed qwords, including equality and a pair where the
+        // low dword order is opposite to the full qword order.
+        using Signed = std::array<int64_t, 4>;
+        initial[1] = std::bit_cast<Words>(Signed{INT64_MIN, -1, -9, 0x100000000});
+        memory.operand = initial[2] = std::bit_cast<Words>(Signed{INT64_MAX, -2, -9, 0xffffffff});
+        wide({0xc4, 0xe2, 0x71, 0x37}, -1, 16, {0, 0, m, m}, "VPCMPGTQ XMM aliases");
+        wide({0xc4, 0xe2, 0xf5, 0x37}, -1, 32, {0, 0, m, m, 0, 0, m, m}, "VPCMPGTQ YMM WIG");
+        const uint64_t base = data + page - 48, index = 5;
+        check(uc_reg_write(raw, UC_X86_REG_RSI, &base) == UC_ERR_OK &&
+              uc_reg_write(raw, UC_X86_REG_RCX, &index) == UC_ERR_OK, "VPCMPGTQ SIB seed");
+        for (bool ymm : {false, true}) {
+            // vpcmpgtq -24(%rsi,%rcx,8), %xmm1, %xmm1 (or YMM).
+            memory.bytes = {0xc4, 0xe2, uint8_t(ymm ? 0x75 : 0x71), 0x37, 0x4c, 0xce, 0xe8};
+            memory.expected_address = data + page - 32;
+            memory.expected_width = ymm ? 32 : 16;
+            for (bool accelerated : {false, true}) {
+                memory.denied = true;
+                execute(accelerated, 1, 7); // All seeded YMM registers and flags must survive.
+                check(memory.reads == 1, "VPCMPGTQ SIB fault read count");
+                memory.denied = false;
+                check(execute(accelerated, 1, 7) == (ymm ? Words{0, 0, m, m, 0, 0, m, m} : Words{0, 0, m, m}) &&
+                      memory.reads == 1, "VPCMPGTQ SIB width and upper clearing");
+            }
+        }
         initial[1] = {0x7fff8000, m, 0x00008000, 0x80000001, m, m, m, m};
         memory.operand = initial[2] = {0x80007fff, 0x0000ffff, 0xffff8000, 0xffff0000, m, m, m, m};
         wide({0xc5, 0xf1, 0x65}, -1, 16, {0xffff0000, 0, 0xffff0000, 0xffff}, "VPCMPGTW signed XMM");
@@ -269,9 +293,43 @@ void packed_differential() {
                 check(execute(accelerated, dst, 6) == Words{0x80008000, m, 0xffff8000, 0x80000001},
                       "VPBLENDVB byte mask and alias");
         }
+        initial[0] = {m, 0, 0, 0x80000000, m, m, 0x80000000, 0x7fffffff};
+        initial[1] = {1, 2, 3, 4, 5, 6, 7, 8};
+        memory.operand = initial[2] = {11, 12, 13, 14, 15, 16, 17, 18};
+        wide({0xc4, 0xe3, 0x75, 0x4b}, 0x0f, 32, {1, 2, 13, 14, 15, 16, 7, 8},
+             "VBLENDVPD YMM mask and source aliases");
+        wide({0xc4, 0xe3, 0x79, 0x04}, 0x1b, 16, {14, 13, 12, 11},
+             "VPERMILPS immediate XMM reverse and upper clearing");
         memory.expected_address = code + 9;
         memory.expected_width = 16;
     }
+}
+
+void signed_qword_compare(bool guarded) {
+    using Signed = std::array<int64_t, 4>;
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x27,       // vmovdqu (%rdi), %ymm4
+        0xc5, 0xfe, 0x6f, 0x47, 32,   // vmovdqu 32(%rdi), %ymm0
+        0xc4, 0x62, 0x5d, 0x37, 0xc0, // vpcmpgtq %ymm0, %ymm4, %ymm8
+        0xc5, 0x7e, 0x7f, 0x47, 64,
+        0xc4, 0x62, 0x59, 0x37, 0x44, 0xce, 0xe8, // vpcmpgtq -24(%rsi,%rcx,8), %xmm4, %xmm8
+        0xc5, 0x7e, 0x7f, 0x47, 96, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    constexpr auto tail = data + page - 16;
+    cpu->write(data, std::bit_cast<Ymm>(Signed{0, INT64_MIN, -2, INT64_MAX}));
+    cpu->write(data + 32, std::bit_cast<Ymm>(Signed{-1, 1, -2, INT64_MIN}));
+    cpu->write(tail, std::bit_cast<std::array<uint8_t, 16>>(std::array<int64_t, 2>{1, INT64_MIN}));
+    auto launch = [&](uint64_t address) {
+        return cpu->create({.rip = code, .rdi = data, .rsi = address - 16, .rcx = 5});
+    };
+    const auto ok = run(*cpu, launch(tail));
+    check(ok.reason == Reason::service && ok.trap_pc == code + 31 &&
+          read(*cpu, data + 64) == std::bit_cast<Ymm>(Signed{-1, 0, 0, -1}) &&
+          read(*cpu, data + 96) == Ymm{}, "VPCMPGTQ high register, signed lanes and upper clearing");
+    const auto fault = run(*cpu, launch(tail + 1));
+    check(fault.reason == Reason::fault && fault.state.rip == code + 19 &&
+          fault.detail == "read_unmapped" && fault.fault_address == tail + 1, "VPCMPGTQ SIB page fault");
 }
 
 void add_qwords_relative() {
@@ -1732,6 +1790,69 @@ void blend_variable_pd() {
     trial(0x00, {0x8000000000000000, 0x7fffffffffffffff, 1, 2}, {right[0], left[1]});
     trial(0x00, {0x0000000080000000, UINT64_MAX, 1, 2}, {left[0], right[1]});
     trial(0x30, {0x7fffffffffffffff, 0x8000000000000000, 1, 2}, {left[0], right[1]});
+    for (bool guarded : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x17,       // ymm2 = left
+            0xc5, 0xfe, 0x6f, 0x0e,       // ymm1 = right
+            0xc5, 0x7e, 0x6f, 0x57, 32,   // ymm10 = mask
+            0xc4, 0xe3, 0x6d, 0x4b, 0xc1, 0xa7, // vblendvpd %ymm10,%ymm1,%ymm2,%ymm0
+            0xc4, 0x63, 0x6d, 0x4b, 0x16, 0xa3, // vblendvpd %ymm10,(%rsi),%ymm2,%ymm10
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0x7e, 0x7f, 0x57, 32, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        const Lanes mask{0x80000000, UINT64_MAX, 0x8000000000000000, 0x7fffffffffffffff};
+        const auto expected = std::bit_cast<Ymm>(Lanes{left[0], right[1], right[2], left[3]});
+        cpu->write(data, std::bit_cast<Ymm>(left));
+        cpu->write(data + 32, std::bit_cast<Ymm>(mask));
+        cpu->write(data + page - 32, std::bit_cast<Ymm>(right));
+        const auto id = cpu->create({.rip = code, .rdi = data, .rsi = data + page - 32});
+        const auto result = run(*cpu, id);
+        check(result.reason == Reason::service && result.trap_pc == code + 34 &&
+              read(*cpu, data) == expected && read(*cpu, data + 32) == expected,
+              "VBLENDVPD YMM high mask register, m256 and NaN payloads");
+    }
+}
+
+void extract_float_half(bool guarded) {
+    constexpr auto edge = data + page;
+    const auto seed = std::bit_cast<Ymm>(Words{1, 2, 3, 4, 0x7f800123, 6, 7, 0x80000000});
+    const auto guard = pattern(33);
+    for (uint8_t imm : {0xfe, 0xff}) {
+        auto cpu = program({
+            0xc5, 0x7e, 0x6f, 0x0f,              // vmovdqu (%rdi), %ymm9
+            0xc4, 0x63, 0x7d, 0x19, 0x0a, imm,   // vextractf128 $imm, %ymm9, (%rdx)
+            0xc4, 0x43, 0x7d, 0x19, 0xc9, imm,   // vextractf128 $imm, %ymm9, %xmm9
+            0xc5, 0x7e, 0x7f, 0x4f, 0x20,        // vmovdqu %ymm9, 32(%rdi)
+            0xc5, 0x7e, 0x6f, 0x0f,
+            0xc4, 0x43, 0x79, 0x04, 0xc9, 0x72,  // vpermilps $114, %xmm9, %xmm9
+            0xc5, 0x7e, 0x7f, 0x4f, 0x40, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, seed);
+        cpu->write(edge - 32, guard);
+        Ymm half{};
+        std::copy_n(seed.begin() + 16 * (imm & 1), 16, half.begin());
+        auto stored = guard;
+        std::copy_n(half.begin(), 16, stored.begin() + 16);
+        const auto id = cpu->create({.rip = code, .rdi = data, .rdx = edge - 16});
+        const auto result = run(*cpu, id);
+        check(result.reason == Reason::service && result.trap_pc == code + 36 &&
+              read(*cpu, edge - 32) == stored && read(*cpu, data + 32) == half,
+              "VEXTRACTF128 lane selection, aliased destination and memory width");
+        check(read(*cpu, data + 64) == std::bit_cast<Ymm>(Words{3, 1, 4, 2}),
+              "VPERMILPS high XMM immediate and upper clearing");
+        cpu->write(edge - 32, guard);
+        const auto fault = run(*cpu, cpu->create({.rip = code, .rdi = data, .rdx = edge - 15}));
+        check(fault.reason == Reason::fault && fault.detail == "write_unmapped" &&
+              fault.state.rip == code + 4 && fault.fault_address == edge - 15 &&
+              read(*cpu, edge - 32) == guard, "VEXTRACTF128 partial store");
+    }
+    auto reserved = program({0xc4, 0xe3, 0x75, 0x19, 0xc1, 1, 0xcc});
+    if (guarded) enable_native_instruction_guard(*reserved);
+    const auto invalid = run(*reserved, reserved->create({.rip = code}));
+    check(invalid.reason == Reason::fault && invalid.detail == "invalid_instruction" &&
+          invalid.state.rip == code, "VEXTRACTF128 reserved vvvv");
 }
 
 void avx2_integer_registers() {
@@ -2721,6 +2842,8 @@ int main(int argc, char** argv) try {
         packed_byte_add_memory(guarded);
         stack_xor(guarded);
         variable_qword_shifts(guarded);
+        signed_qword_compare(guarded);
+        extract_float_half(guarded);
         immediate_xmm_shifts(guarded);
     }
     integer_lanes();

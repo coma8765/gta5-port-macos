@@ -257,9 +257,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0xfe || opcode == 0xfa || opcode == 0x70);
     const bool pack_unsigned = map == 1 && pp == 1 && opcode == 0x67;
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
-    const bool extract_lane = map == 3 && pp == 1 && wide && !w && opcode == 0x39;
+    // VEXTRACTF128 and VEXTRACTI128 copy the same 128 bits without conversion.
+    const bool extract_lane = map == 3 && pp == 1 && wide && !w && (opcode == 0x19 || opcode == 0x39);
     const bool compare_words = pp == 1 && ((map == 2 && opcode == 0x3e) ||
         (map == 1 && (opcode == 0x75 || (!wide && opcode == 0x65))));
+    const bool compare_qwords = map == 2 && pp == 1 && opcode == 0x37;
     // VPEXTRW 0F C5 reverses the ModRM operands and only accepts registers.
     const bool extract_small = pp == 1 && !wide && !lhs &&
         ((map == 3 && !w && (opcode == 0x14 || opcode == 0x15)) ||
@@ -287,13 +289,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool mix_ps = map == 1 && pp == 0 && opcode == 0xc6;
     const bool dup_high = map == 1 && pp == 2 && !lhs && opcode == 0x16;
     const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
+    const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b && (wide || direct);
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !scalar_add && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
-        !shuffle_bytes && !widen_words && !compare_words && !extract_small) return delegate;
+        !shuffle_bytes && !widen_words && !compare_words && !compare_qwords && !extract_small && !blend_vpd) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
@@ -375,6 +378,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs || wide) return {};
         kind = direct ? Kind::from_gpr : Kind::load;
         length = 4;
+    } else if (compare_qwords) {
+        kind = Kind::greater_signed;
     } else if (compare_words) {
         kind = opcode == 0x3e ? Kind::max_words : opcode == 0x65 ? Kind::greater_signed : Kind::equal_words;
     } else if (extract_small) {
@@ -421,7 +426,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         kind = Kind::expand_bytes; // VPMOVZXBD xmm, m32
         length = 4;
-    } else if (map == 3 && pp == 1 && !w && direct && (opcode == 0x4a || (!wide && opcode == 0x4b))) {
+    } else if (blend_vpd || (map == 3 && pp == 1 && !w && direct && opcode == 0x4a)) {
         kind = Kind::blend;
     } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4c) {
         kind = Kind::blend; // VPBLENDVB xmm, xmm, xmm, xmm
@@ -753,6 +758,17 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         }
         value = std::bit_cast<Vector>(words);
         if (!wide) std::fill(value.begin() + 4, value.end(), 0);
+    } else if (compare_qwords) {
+        // VPCMPGTQ (VEX.66.0F38.WIG 37) compares signed lanes, including
+        // their high dwords. Unused result lanes stay clear for VEX.128.
+        using Qwords = std::array<int64_t, 4>;
+        Qwords left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        const auto right = std::bit_cast<Qwords>(rhs);
+        std::array<uint64_t, 4> result{};
+        for (unsigned i = 0; i < length / 8; ++i)
+            result[i] = left[i] > right[i] ? UINT64_MAX : 0;
+        value = std::bit_cast<Vector>(result);
     } else if (compare_words || add_words) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
