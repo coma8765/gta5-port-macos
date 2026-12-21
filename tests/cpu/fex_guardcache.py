@@ -25,7 +25,7 @@ for banks in ("0", "1"):
         if line.startswith("FEX_FRAME "):
             seq, charged, native, calls, _, fallback, *_ = map(int, line.split()[1:])
             frames[seq] = charged, native, calls, fallback
-    expected = [i for size in (7, 4, 4, 4, 5) for i in range(1, size + 1) for _ in range(3)]
+    expected = [i for size in (7, 4, 4, 4, 5, 6) for i in range(1, size + 1) for _ in range(3)]
     if cases != {2 * j: n for j, n in enumerate(expected)}:
         raise RuntimeError("incomplete guard cases")
     for seq, count in cases.items():
