@@ -220,6 +220,16 @@ void packed_differential() {
         wide({0xc5, 0xf5, 0xd2}, -1, 16, {}, "VPSRLD high count bits");
         memory.operand = initial[2] = {32};
         wide({0xc5, 0xf5, 0xf2}, -1, 16, {}, "VPSLLD overshift");
+        // Variable qword counts are independent, unsigned and never masked.
+        // The second lane would shift by one if the count were narrowed.
+        initial[1].fill(m);
+        memory.operand = initial[2] = {63, 0, 1, 1, 64, 0, 1, 0};
+        wide({0xc4, 0xe2, 0xf1, 0x47}, -1, 16, {0, 0x80000000}, "VPSLLVQ XMM counts");
+        wide({0xc4, 0xe2, 0xf1, 0x45}, -1, 16, {1}, "VPSRLVQ XMM counts");
+        wide({0xc4, 0xe2, 0xf5, 0x47}, -1, 32, {0, 0x80000000, 0, 0, 0, 0, m - 1, m},
+             "VPSLLVQ YMM counts");
+        wide({0xc4, 0xe2, 0xf5, 0x45}, -1, 32, {1, 0, 0, 0, 0, 0, m, m >> 1},
+             "VPSRLVQ YMM counts");
         // Full unsigned counts, including values whose low byte would act
         // as an in-range count if the implementation truncated them.
         initial[1] = {m, 0x80000001, m, 0x80000001, m, m, m, 0x12345678};
@@ -1091,6 +1101,77 @@ void aligned_integer_moves() {
     check(denied.reason == Reason::fault && denied.detail == "write_protected" &&
           denied.state.rip == code + 6 && denied.fault_address == source && read(*cpu, source) == Ymm{},
           "VMOVDQA protected store");
+}
+
+void variable_qword_shifts(bool guarded) {
+    using Quads = std::array<uint64_t, 4>;
+    constexpr Quads values{0x8123456789abcdef, 3, UINT64_MAX, 5};
+    constexpr Quads counts{4, 0x100, 64, 0};
+    for (bool wide : {false, true}) {
+        const uint8_t vex = wide ? 0xf5 : 0xf1;
+        const size_t width = wide ? 32 : 16;
+        for (uint8_t op : {0x45, 0x47}) {
+            auto cpu = program({
+                0xc5, 0xfe, 0x6f, 0x0f,       // data in ymm1
+                0xc5, 0xfe, 0x6f, 0x57, 0x20, // counts in ymm2
+                0xc4, 0xe2, vex, op, 0xd2,     // destination aliases counts
+                0xc5, 0xfe, 0x7f, 0x57, 0x40,
+                // RIP after this instruction is code+28. Counts end at the page boundary.
+                0xc4, 0xe2, vex, op, 0x0d, uint8_t(wide ? 0xc4 : 0xd4), 0x1f, 0, 0,
+                0xc5, 0xfe, 0x7f, 0x0f, 0xcc,
+            });
+            if (guarded) enable_native_instruction_guard(*cpu);
+            const auto bytes = std::bit_cast<Ymm>(counts);
+            cpu->write(data, std::bit_cast<Ymm>(values));
+            cpu->write(data + 32, bytes);
+            cpu->write(data + page - width, {bytes.data(), width});
+            const auto id = cpu->create({.rip = code, .rdi = data});
+            const auto step = run(*cpu, id, 5);
+            check(step.reason == Reason::budget && step.state.rip == code + 28, "VPSLLVQ/VPSRLVQ RIP length");
+            const auto expected = std::bit_cast<Ymm>(Quads{
+                op == 0x47 ? values[0] << 4 : values[0] >> 4, 0, 0, wide ? values[3] : 0});
+            check(run(*cpu, id).reason == Reason::service && read(*cpu, data) == expected &&
+                  read(*cpu, data + 64) == expected, "VPSLLVQ/VPSRLVQ register and memory aliases");
+        }
+    }
+}
+
+void immediate_xmm_shifts(bool guarded) {
+    using Quads = std::array<uint64_t, 4>;
+    constexpr Words seed{1, 0x80000000, 0x12345678, 0xabcdef01, 4, 5, 6, 7};
+    for (uint8_t n : {0, 1, 31, 32, 63, 64, 255}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xf5, 0x76, 0xc9,    // dirty both halves of ymm1
+            0xc5, 0xf1, 0x72, 0xf0, n, // vpslld $n, %xmm0, %xmm1
+            0xc5, 0xfe, 0x7f, 0x4f, 32,
+            0xc5, 0xfe, 0x6f, 0x0f,
+            0xc5, 0xf1, 0x72, 0xd1, n, // vpsrld $n, %xmm1, %xmm1
+            0xc5, 0xfe, 0x7f, 0x4f, 64,
+            0xc5, 0xf5, 0x76, 0xc9,
+            0xc5, 0xf1, 0x73, 0xf0, n, // vpsllq $n, %xmm0, %xmm1
+            0xc5, 0xfe, 0x7f, 0x4f, 96,
+            0xc5, 0xf9, 0x73, 0xd0, n, // vpsrlq $n, %xmm0, %xmm0
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(seed));
+        Words dl{}, dr{};
+        Quads ql{}, qr{};
+        const auto q = std::bit_cast<Quads>(seed);
+        for (size_t i = 0; i < 4 && n < 32; ++i) {
+            dl[i] = seed[i] << n;
+            dr[i] = seed[i] >> n;
+        }
+        for (size_t i = 0; i < 2 && n < 64; ++i) {
+            ql[i] = q[i] << n;
+            qr[i] = q[i] >> n;
+        }
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        check(run(*cpu, id).reason == Reason::service && read(*cpu, data + 32) == std::bit_cast<Ymm>(dl) &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(dr) && read(*cpu, data + 96) == std::bit_cast<Ymm>(ql) &&
+              read(*cpu, data) == std::bit_cast<Ymm>(qr), "XMM immediate shifts and upper clearing");
+    }
 }
 
 void immediate_integer_shifts() {
@@ -2385,6 +2466,8 @@ int main(int argc, char** argv) try {
         scalar_fma(guarded);
         scalar_fma_double(guarded);
         scalar_fma_memory(guarded);
+        variable_qword_shifts(guarded);
+        immediate_xmm_shifts(guarded);
     }
     integer_lanes();
     packed_float_boundaries();

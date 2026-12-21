@@ -246,6 +246,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
     const bool add_qwords = map == 1 && pp == 1 && wide && opcode == 0xd4;
+    const bool variable_shift = map == 2 && pp == 1 && (opcode == 0x47 || opcode == 0x45);
     const bool shared_shift = map == 1 && pp == 1 && wide && (opcode == 0xd2 || opcode == 0xf2);
     const bool wide_dwords = map == 1 && pp == 1 && wide &&
         (opcode == 0xfe || opcode == 0xfa || opcode == 0x70);
@@ -276,7 +277,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((sib || extended_index) && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !load_dword && !insert_dword &&
         !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
-        !add_qwords && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
+        !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_words && !compare_words && !extract_byte) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
@@ -382,7 +383,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = opcode == 0x6b ? Kind::pack_dwords : Kind::pack_words;
     } else if (map == 1 && pp == 1 && direct &&
                ((opcode == 0x71 && ((reg & 7) == 6 || (reg & 7) == 2 || (!wide && (reg & 7) == 4))) ||
-                (wide && (opcode == 0x72 || opcode == 0x73) && ((reg & 7) == 6 || (reg & 7) == 2)))) {
+                ((opcode == 0x72 || opcode == 0x73) && ((reg & 7) == 6 || (reg & 7) == 2)))) {
         kind = Kind::shift_words; // Packed immediate shifts: VEX.vvvv is the destination.
     } else if (map == 1 && pp == 1 && wide && direct && opcode == 0xfc) {
         kind = Kind::add_bytes;
@@ -462,9 +463,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (shared_shift) {
         kind = opcode == 0xf2 ? Kind::shift_left : Kind::shift_right;
         length = 16; // XMM/m128 count operand even for a YMM result.
-    } else if (map == 2 && pp == 1 && !w && (wide ? direct : relative) &&
-               (opcode == 0x47 || opcode == 0x45)) {
-        kind = opcode == 0x47 ? Kind::shift_left : Kind::shift_right;
+    } else if (variable_shift) {
+        kind = w ? Kind::variable_qword_shift : opcode == 0x47 ? Kind::shift_left : Kind::shift_right;
     } else return delegate;
 
     if (sib && !fetch(prefix + 3)) return {};
@@ -662,13 +662,23 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         std::array<uint64_t, 4> out;
         for (unsigned i = 0; i < 4; ++i) out[i] = src[(selector >> (2 * i)) & 3];
         value = std::bit_cast<Vector>(out);
-    } else if (kind == Kind::shift_words && opcode == 0x73) {
-        auto lanes = std::bit_cast<std::array<uint64_t, 4>>(rhs);
-        for (auto& lane : lanes)
-            lane = selector >= 64 ? 0 : (reg & 7) == 6 ? lane << selector : lane >> selector;
-        value = std::bit_cast<Vector>(lanes);
+    } else if (kind == Kind::variable_qword_shift || (kind == Kind::shift_words && opcode == 0x73)) {
+        // VPSLLVQ/VPSRLVQ consume an unsigned count per qword. The immediate
+        // forms instead take the data from r/m and encode direction in ModRM.
+        const bool variable = kind == Kind::variable_qword_shift;
+        const bool left = variable ? opcode == 0x47 : (reg & 7) == 6;
+        using Qwords = std::array<uint64_t, 4>;
+        const auto operand = std::bit_cast<Qwords>(rhs);
+        auto source = operand;
+        if (variable && !read(UC_X86_REG_YMM0 + lhs, source)) return {};
+        Qwords result{};
+        for (unsigned i = 0; i < length / 8; ++i) {
+            const auto count = variable ? operand[i] : selector;
+            if (count < 64) result[i] = left ? source[i] << count : source[i] >> count;
+        }
+        value = std::bit_cast<Vector>(result);
     } else if (kind == Kind::shift_words && opcode == 0x72) {
-        for (unsigned i = 0; i < value.size(); ++i)
+        for (unsigned i = 0; i < length / 4; ++i)
             value[i] = selector >= 32 ? 0 : (reg & 7) == 6 ? rhs[i] << selector : rhs[i] >> selector;
     } else if (kind == Kind::shift_words) {
         auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);
