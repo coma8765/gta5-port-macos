@@ -426,7 +426,7 @@ This enables `PS5_FEX_MULTIBLOCK`, `PS5_FEX_PREFIX_POLLS` and the switches
 below except `PS5_FEX_LARGE_REGIONS`. It leaves the TCG configuration unchanged.
 
 Set any switch to `0` to disable it, or set `PS5_FEX_PRIMARY_DEFAULTS=0` to
-restore the previous opt-in configuration. Explicit settings take precedence.
+disable the launch preset. Explicit settings take precedence.
 Disabling prefix polls restores precise instruction polls and disables fast
 interior guards. Restart after changing translation settings. The preset does
 not apply to AOT, coverage, retained execution or standalone CPU tests.
@@ -441,6 +441,13 @@ not apply to AOT, coverage, retained execution or standalone CPU tests.
 | `PS5_FEX_VECTOR_HINTS`, `PS5_FEX_DIRTY_GPRS` | Predict vector imports from the paused context and export changed integer values. |
 | `PS5_FEX_FP_HELPER` | Handle eligible FP input exits on resident state. Count host completions separately from translated instructions. |
 | `PS5_FEX_JUMPMEM` | Cache immutable destination page proofs. Cold host completions share the historical direct_jumps counter. |
+
+While GPU writes are pending, primary execution evicts overlapping data
+pages and denies native refills until publication. Unrelated pages stay
+eligible for native execution. The existing Unicorn hooks still determine
+exact overlap, virtual ticket behavior and synchronization. This safety
+policy has a separate opt-out, `PS5_FEX_GPU_PAGES=0`, which returns the
+entire pending interval to the reference engine.
 
 Use `PS5_FEX_TIMING=0` to omit detailed clocks in primary execution.
 Deadline polling and aggregate counts remain active. The scoring harness
