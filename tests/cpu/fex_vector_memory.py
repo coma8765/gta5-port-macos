@@ -28,3 +28,7 @@ for size, mnemonic in ((4, "VMOVSS"), (8, "VMOVSD")):
             f"{mnemonic} expected four native moves and one service, "
             f"got {charged=} {native=} {calls=} {fallback=}"
         )
+
+moves = tuple(b - a for a, b in zip(rows[16], rows[17]))
+if moves[:2] != (11, 10) or moves[3]:
+    raise RuntimeError(f"expected 10 native moves without fallback, got {moves}")

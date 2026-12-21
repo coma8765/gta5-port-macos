@@ -1145,10 +1145,14 @@ struct FexExecutor::Impl {
             const auto trap = frame.SynchronousFaultData.TrapNo;
             if (trap == 14) {
                 const auto addr = run.FaultAddress, size = run.FaultWidth;
-                const bool store = run.FaultPermission == 6;
-                if (!std::has_single_bit(size) || size > 32 || (!store && run.FaultPermission != 4))
+                const auto access = run.FaultPermission & ~8ULL;
+                const bool store = access == 6;
+                const bool unaligned = run.FaultPermission & 8;
+                if (!std::has_single_bit(size) || size > 32 || (!store && access != 4))
                     throw std::runtime_error("fex_guest_fault");
-                if (addr & (size - 1)) {
+                // The opt-in bit applies only to IR which emits a checked
+                // unaligned operation. Every refill still fits one page.
+                if ((addr & 4095) > 4096 - size || (!unaligned && (addr & (size - 1)))) {
                     // Pointer alignment varies with guest inputs. Throttle
                     // only failed probes from live TCG after two misses at
                     // this entry. Never cache an address or a fault, and
