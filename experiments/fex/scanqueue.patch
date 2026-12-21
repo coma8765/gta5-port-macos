@@ -1,0 +1,49 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -313,2 +313,12 @@
+     Bytes = Split;
++  }
++  // 0F 1F /0 padding, optionally preceded by 66 and/or CS. ModRM,
++  // SIB and displacement consume code bytes but never access data.
++  if (Is64BitMode && Op->OPRaw == 0x1f && Op->TableInfo->OpcodeDispatcher.OpDispatch == &OpDispatchBuilder::NOPOp) {
++    unsigned N = Bytes[0] == 0x66;
++    if (N < Op->InstSize && Bytes[N] == 0x2e) ++N;
++    if (N + 3 > Op->InstSize || Bytes[N] != 0x0f || Bytes[N + 1] != 0x1f ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        Op->ModRM != Bytes[N + 2] || (Op->ModRM & 0x38)) return Stop();
++    return CheckedMode::Native;
+   }
+@@ -1070,2 +1080,33 @@
+   }
++  // Plain BSF/BSR with at most one REX. In particular, never take the
++  // F3 encodings of TZCNT or LZCNT through this path.
++  if (Is64BitMode && Opcode == 0x0f && I + 3 <= Op->InstSize && (Bytes[I + 1] & 0xfe) == 0xbc) {
++    const unsigned Width = I && (Bytes[0] & 8) ? 8 : 4;
++    const auto Size = IR::SizeToOpSize(Width);
++    const auto& Src = Op->Src[0];
++    if (Op->OPRaw != Bytes[I + 1] || Op->ModRM != Bytes[I + 2] ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR >= 16 || !Op->Src[1].IsNone() ||
++        !Op->Src[2].IsNone() || GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
++    Ref Value {};
++    if (Op->ModRM >= 0xc0) {
++      if (Op->InstSize != I + 3 || !Src.IsGPR() || Src.Data.GPR.GPR >= 16) return Stop();
++      Value = LoadSourceGPR(Op, Src, Op->Flags);
++    } else {
++      if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++          !(Src.IsGPRDirect() || Src.IsGPRIndirect() || Src.IsSIB() || Src.IsRIPRelative())) return Stop();
++      CheckedSuffix = Suffix;
++      Ref Host = CheckedRAM(Op, Src, Width, false, true);
++      Value = _LoadMemGPR(Size, Host, OpSize::i8Bit);
++      _Fence(FenceType::Load);
++    }
++    // Unicorn 2.1.4 uses CC_OP_LOGIC on the input. On zero it writes
++    // the old destination at operand width, including r32 zero extension.
++    Ref Old = LoadSourceGPR(Op, Op->Dest, Op->Flags);
++    Ref Index = Op->OPRaw == 0xbc ? _FindLSB(Size, Value) : _FindMSB(Size, Value);
++    SetNZP_ZeroCV(Size, Value);
++    SetAFAndFixup(Constant(0));
++    StoreResultGPR(Op, NZCVSelect(Size, CondClass::EQ, Old, Index));
++    return CheckedMode::Memory;
++  }
+   const bool TwoOperandIMUL = Opcode == 0x0f && I + 2 < Op->InstSize && Bytes[I + 1] == 0xaf;

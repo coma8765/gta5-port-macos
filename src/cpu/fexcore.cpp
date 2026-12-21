@@ -656,6 +656,7 @@ struct FexExecutor::Impl {
     // Only classify the instruction at the declined PC. For a high-lane
     // guard the guarded move itself can be later in that fragment.
     static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22, map_0f = 1u << 24;
+    static constexpr uint32_t input_guard = 1u << 25;
     static uint32_t leading_key(const uint8_t* src, unsigned span) {
         const unsigned end = std::min(span, 15u);
         unsigned mov_map = 1;
@@ -747,7 +748,8 @@ struct FexExecutor::Impl {
         std::fprintf(stderr, "FEX_VEX %s {%s}\n", label.c_str(), row.c_str());
         row.clear();
         for (const auto& [key, cost] : opcode_costs)
-            append(key, cost, key & high_guard ? ".vex_move.high_guard" :
+            append(key, cost, key & input_guard ? ".fp_input" :
+                   key & high_guard ? ".vex_move.high_guard" :
                    key & unhandled_move ? ".vex_move.unhandled" :
                    key & map_0f ? ".unsupported_0f" : ".unsupported");
         std::fprintf(stderr, "FEX_OPCODES %s {%s}\n", label.c_str(), row.c_str());
@@ -1212,7 +1214,16 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_VEX_V1
             if (run.VectorRequest) {
                 const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
-                if (missing == (1ULL << 17)) return decline(Decline::fp_input);
+                if (missing == (1ULL << 17)) {
+                    // The refusing instruction may be in a linked successor.
+                    // Attribute the live exit RIP, never the original entry.
+                    if (profile_vex) {
+                        const auto* bytes = memory.text(r.pc);
+                        const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+                        declined_key = bytes ? leading_key(bytes, span) : 0;
+                    }
+                    return decline(Decline::fp_input);
+                }
                 // Corrected operations require sticky precision. The
                 // reference delegates legacy SSE operations without writing
                 // MXCSR, so those require only the common control mode.
@@ -1504,6 +1515,9 @@ void FexExecutor::select_fallback(Decline why, Policy policy) {
     if (impl->profile_vex) {
         const auto key = impl->declined_key | (uint32_t(policy) << 20);
         impl->current_vex = why == Decline::unsupported_vex ? &impl->vex_costs[key] :
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+            why == Decline::fp_input && impl->hooks.guest ? &impl->opcode_costs[key | Impl::input_guard] :
+#endif
             why == Decline::unsupported_0f ? &impl->opcode_costs[key | Impl::map_0f] :
             (why == Decline::unsupported || why == Decline::vex_move) ? &impl->opcode_costs[key] : nullptr;
     }

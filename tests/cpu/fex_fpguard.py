@@ -1,10 +1,11 @@
 """Verify individual FP guard retirements and precise side exits."""
 from collections import Counter
+import json
 import os
 import subprocess
 import sys
 
-env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
+env = dict(os.environ, PS5_FEX_VEX_PROFILE="1", PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
            PS5_FEX_AOT_CACHE="", PS5_FEX_PROFIT="0")
 result = subprocess.run([sys.argv[1]], stderr=subprocess.PIPE, text=True, env=env)
 sys.stderr.write(result.stderr)
@@ -54,3 +55,18 @@ for seq, (op, source, kind) in cases.items():
             (kind == "native" and fallback) or (kind == "fault" and fallback != 1)):
         raise RuntimeError(f"{op} {source} {kind} {charged=} {native=} {calls=} {fallback=}")
     print(f"{op} {source} {kind} frame {seq} {charged=} {native=} {fallback=}")
+
+# Attribute calls, instructions and elapsed nanoseconds exactly once.
+def totals(label):
+    line, = (s for s in result.stderr.splitlines() if s.startswith(label + " total "))
+    rows = json.loads(line.split(" ", 2)[2])
+    return {k: v for k, v in rows.items() if "fp_input" in k.split(".")}
+
+
+guard = totals("FEX_FALLBACK")
+detail = totals("FEX_OPCODES")
+if not detail or any(".fp_input.m" not in k for k in detail):
+    raise RuntimeError(f"missing or invalid FP guard encodings {detail}")
+for field in range(3):
+    if sum(v[field] for v in guard.values()) != sum(v[field] for v in detail.values()):
+        raise RuntimeError(f"FP guard counter mismatch {field}")

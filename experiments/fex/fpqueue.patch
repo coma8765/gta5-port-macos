@@ -1,0 +1,117 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -448,5 +448,7 @@
+     const bool Divide = !C4 && (Ctrl & 7) == 2 && Opcode == 0x5e;
+     const bool BroadcastD = Map2 && Ctrl == 0x79 && Opcode == 0x58 && Bytes[N + 1] < 0xc0;
+-    const bool WidenSS = Map == 1 && (Ctrl & 7) == 2 && !(C4 && (Ctrl & 128)) && Opcode == 0x5a && Bytes[N + 1] >= 0xc0;
++    const bool ScalarReg = Map == 1 && PP >= 2 && !(Ctrl & 4) && !(C4 && (Ctrl & 128)) && Bytes[N + 1] >= 0xc0;
++    const bool ResizeFP = ScalarReg && Opcode == 0x5a;
++    const bool MaskFP = ScalarReg && Opcode == 0xc2;
+     if (Map2 && !BroadcastD && ((!Fused && !ShuffleB) || Bytes[N + 1] < 0xc0)) return Stop();
+     const bool Arithmetic = Fused || Divide || (!C4 && (Ctrl & 7) == 2 && (Opcode == 0x58 || Opcode == 0x59));
+@@ -486,5 +488,5 @@
+     const bool Compare = !Map2 && PP <= 1 && (Opcode == 0x2e || Opcode == 0x2f);
+     const bool ToFloat = Opcode == 0x2a;
+-    const bool Convert = !Map2 && (Ctrl & 7) == 2 && (ToFloat || Opcode == 0x2c);
++    const bool Convert = Map == 1 && !Wide && PP >= 2 && (ToFloat || Opcode == 0x2c || Opcode == 0x2d);
+     const bool Int64 = C4 && (Ctrl & 128);
+     const auto& Operand = Op->Src[ToFloat ? 1 : 0];
+@@ -517,10 +519,10 @@
+         Inputs |= 1ULL << R;
+       }
+-    } else if (WidenSS || BroadcastD) {
++    } else if (ResizeFP || MaskFP || BroadcastD) {
+       using namespace X86Tables::DecodeFlags;
+       if (!CTX->SyscallHandler->GetCheckedRun() || !(Op->Flags & FLAG_DECODED_MODRM) ||
+           (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
+           Op->ModRM != Bytes[N + 1] || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() ||
+-          VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) || !Op->Src[2].IsNone()) return Stop();
++          VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) || (!MaskFP && !Op->Src[2].IsNone())) return Stop();
+       Outputs = 1ULL << FPIndex;
+       if (BroadcastD) {
+@@ -530,9 +532,11 @@
+       } else {
+         const unsigned R = (Op->ModRM & 7) | (C4 ? (~Bytes[1] & 32) >> 2 : 0);
+-        if (Op->InstSize != N + 2 || GetSrcSize(Op) != 4 || (C4 && !(Bytes[1] & 64)) ||
++        if (Op->InstSize != N + 2 + MaskFP || GetSrcSize(Op) != (PP == 2 ? 4 : 8) || (C4 && !(Bytes[1] & 64)) ||
+             !Op->Src[0].IsGPR() || VectorBit(Op->Src[0].Data.GPR.GPR) != (1ULL << Merge) ||
+             !Op->Src[1].IsGPR() || VectorBit(Op->Src[1].Data.GPR.GPR) != (1ULL << R)) return Stop();
+-        // The pinned SSE helper reads only the low source float. It
+-        // preserves the old destination above bit 63, ignoring vvvv.
++        // The pinned SSE helpers ignore vvvv and preserve the old
++        // destination above the low result. Only predicates 0..7 decode.
++        if (MaskFP && (!Op->Src[2].IsLiteral() || Op->Src[2].Data.Literal.Size != 1 ||
++                       Op->Src[2].Literal() != Bytes[N + 2] || Bytes[N + 2] > 7)) return Stop();
+         Inputs = Outputs | (1ULL << R) | (1ULL << 18);
+       }
+@@ -887,13 +891,23 @@
+       AVX128_StoreXMMRegister(FPIndex, _VDupFromGPR(V, S, Bits), false);
+       AVX128_StoreXMMRegister(FPIndex, LoadZeroVector(V), true);
+-    } else if (WidenSS) {
++    } else if (ResizeFP || MaskFP) {
+       constexpr auto V = OpSize::i128Bit;
+       constexpr auto S = OpSize::i32Bit;
++      const bool FP64 = PP == 3;
++      const auto Element = FP64 ? Word : S;
++      auto Left = [&]() { return AVX128_LoadXMMRegister(FPIndex, false); };
+       auto Right = [&]() { return AVX128_LoadXMMRegister(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0, false); };
+-      // Finite normals and either zero widen exactly. Inspect only lane
+-      // zero and delegate exceptional values before any destination write.
+-      auto Mag = _Bfe(Word, 31, 0, _VExtractToGPR(V, S, Right(), 0));
+-      auto Outside = Select01(Word, CondClass::UGE, Sub(Word, Mag, Constant(0x00800000)), Constant(0x7f000000));
+-      auto Bad = _And(Word, Outside, Select01(Word, CondClass::NEQ, Mag, Constant(0)));
++      // Compare and widening admit normal finite inputs and signed zero.
++      // Narrowing additionally requires |x| in [FLT_MIN, FLT_MAX] or zero,
++      // so rounding cannot overflow or produce a subnormal.
++      auto Unsafe = [&](Ref Value) {
++        auto Mag = _Bfe(Word, FP64 ? 63 : 31, 0, _VExtractToGPR(V, Element, Value, 0));
++        const uint64_t Min = !FP64 ? 0x00800000 : MaskFP ? 0x0010000000000000ULL : 0x3810000000000000ULL;
++        const uint64_t Max = !FP64 ? 0x7f7fffff : MaskFP ? 0x7fefffffffffffffULL : 0x47efffffe0000000ULL;
++        auto Outside = Select01(Word, CondClass::UGT, Sub(Word, Mag, Constant(Min)), Constant(Max - Min));
++        return _And(Word, Outside, Select01(Word, CondClass::NEQ, Mag, Constant(0)));
++      };
++      Ref Bad = Unsafe(Right());
++      if (MaskFP) Bad = _Or(Word, Bad, Unsafe(Left()));
+       auto Accept = CreateNewCodeBlockAfter(GetCurrentBlock());
+       auto Reject = CreateNewCodeBlockAfter(Accept);
+@@ -905,14 +919,16 @@
+       SetCurrentCodeBlock(Accept);
+       StartNewBlock();
+-      Ref Old = AVX128_LoadXMMRegister(FPIndex, false);
+-      AVX128_StoreXMMRegister(FPIndex, _VFToFScalarInsert(V, Word, S, Old, Right(), false), false);
++      Ref Result = MaskFP ? InsertScalarFCMPOpImpl(V, V, Element, Left(), Right(), Bytes[N + 2], false)
++                          : _VFToFScalarInsert(V, FP64 ? S : Word, Element, Left(), Right(), false);
++      AVX128_StoreXMMRegister(FPIndex, Result, false);
+     } else if (Convert) {
+       constexpr auto Single = OpSize::i32Bit;
+       const auto Integer = Int64 ? Word : Single;
++      const auto FloatSize = PP == 3 ? Word : Single;
+       Ref Loaded {};
+       if (Memory) {
+         CheckedSuffix = Suffix;
+-        const auto Size = ToFloat ? Integer : Single;
+-        auto Ptr = CheckedRAM(Op, Operand, ToFloat && Int64 ? 8 : 4, false, true);
++        const auto Size = ToFloat ? Integer : FloatSize;
++        auto Ptr = CheckedRAM(Op, Operand, Size == Word ? 8 : 4, false, true);
+         Loaded = _LoadMemFPRAutoTSO(Size, Ptr);
+       }
+@@ -922,9 +938,9 @@
+         Ref Value = Memory ? _VExtractToGPR(OpSize::i128Bit, Integer, Loaded, 0) : LoadGPRRegister(Operand.Data.GPR.GPR);
+         Ref Old = AVX128_LoadXMMRegister(Index, false);
+-        AVX128_StoreXMMRegister(Index, _VSToFGPRInsert(OpSize::i128Bit, Single, Integer, Old, Value, false), false);
++        AVX128_StoreXMMRegister(Index, _VSToFGPRInsert(OpSize::i128Bit, FloatSize, Integer, Old, Value, false), false);
+       } else {
+-        // FEX's truncating conversion returns INT_MIN on invalid input,
++        // FEX's sized conversion returns INT_MIN on invalid input,
+         // including NaNs and positive overflow, just like the pinned helper.
+         Ref Value = Memory ? Loaded : AVX128_LoadXMMRegister(Operand.Data.GPR.GPR - X86State::REG_XMM_0, false);
+-        StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, Single, false));
++        StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, FloatSize, Opcode == 0x2d));
+       }
+@@ -1056,5 +1072,5 @@
+       _StoreMemGPR(Word, Address(&Run->VectorDirty), _Or(Word, Read(&Run->VectorDirty), Constant(Outputs)), Word);
+     }
+-    return MinMax || UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy || Logic ? CheckedMode::Memory : CheckedMode::Native;
++    return MinMax || UnaryFP || ResizeFP || MaskFP || Convert || Memory || RegisterMove || Legacy || Logic ? CheckedMode::Memory : CheckedMode::Native;
+   }
+   const unsigned I = (Bytes[0] & 0xf0) == 0x40;
