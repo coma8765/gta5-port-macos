@@ -1586,6 +1586,9 @@ void FexExecutor::invalidate_jump_pages() {
 }
 
 void FexExecutor::invalidate() {
+#ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
+    impl->hooks.edges.invalidate();
+#endif
     invalidate_jump_pages();
     // Content-interned private bytes stay valid. Both positive and negative
     // guest-PC lookups, including cached branch edges, must be discarded.

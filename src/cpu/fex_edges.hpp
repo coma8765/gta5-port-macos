@@ -99,10 +99,16 @@ public:
         if (!finished) incomplete = true;
         return nullptr;
     }
+    void invalidate() {
+        // An identical branch can now refer to a different loop body.
+        if (started && !finished) incomplete = true;
+    }
     void frame(uint64_t seq) {
         if (!train || start >= end_frame || end_frame == UINT64_MAX || finished) return;
         if (started && seq != last + 1) incomplete = true;
         last = seq;
+        // Counter addresses are embedded in generated code. Copy values
+        // only while execution is paused. New nodes have zero baselines.
         if (seq == start && !started) {
             started = true;
             for (auto& [pc, b] : samples)
