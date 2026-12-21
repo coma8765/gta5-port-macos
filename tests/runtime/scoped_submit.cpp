@@ -274,7 +274,7 @@ int main() try {
         std::array<uint32_t, 32> graphics{
             0xc0027600, 0x0c, 0, 11,
             0xc0027600, 0x8c, 20, 21,
-            0xc0027600, 0x1a, 14, 15,
+            0xc0027600, 0x1e, 18, 19,
             0xc0027600, 0x92, 26, 27};
         std::ranges::copy(release(timestamp, labels, 0), graphics.begin() + 16);
         std::ranges::copy(release(immediate, labels + 8, payload), graphics.begin() + 24);
@@ -285,10 +285,10 @@ int main() try {
         engine->read(labels - 8, result);
         check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, sentinel, sentinel});
         check(registers.words == expected && std::ranges::all_of(registers.present, [](bool b) { return b; }));
-        check(registers.pixel == std::array<uint32_t, 16>{0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 15} &&
+        check(registers.pixel == std::array<uint32_t, 20>{0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18, 19} &&
               registers.vertex == std::array<uint32_t, 8>{20, 21, 0, 0, 0, 0, 26, 27});
         for (size_t i = 0; i < registers.pixel_present.size(); ++i)
-            check(registers.pixel_present[i] == (i < 2 || i >= 14));
+            check(registers.pixel_present[i] == (i < 2 || i >= 18));
         for (size_t i = 0; i < registers.vertex_present.size(); ++i)
             check(registers.vertex_present[i] == (i < 2 || i >= 6));
 

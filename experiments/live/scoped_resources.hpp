@@ -1,4 +1,5 @@
 #pragma once
+#include "../gpu/scoped_mip.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/indexed_attributes.hpp"
@@ -301,6 +302,10 @@ class Snapshotter {
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
+                } else if (d[3] == 0x90990f2e && bank == 0xc && !i) {
+                    if (auto image = at<8>(state.sh, bank); image && gpu::scoped_mip_descriptor(*image))
+                        fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
+                    i += 4;
                 } else if (d[3] == 0x90100fac) {
                     if (auto image = at<8>(state.sh, bank + i)) standard_256_image(*image);
                 } else if (d[3] == 0x90000fac) {

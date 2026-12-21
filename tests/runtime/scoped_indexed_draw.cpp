@@ -16,6 +16,7 @@ constexpr Word cx = 0x10000, sh = 0x11000, uc = 0x12000;
 constexpr Word vs_header = 0x13000, ps_header = 0x14000, vs_code = 0x15000, ps_code = 0x16000;
 constexpr Word indices = 0x17000, vertices = 0x18000, matrix = 0x19000, controls = 0x1a000;
 constexpr Word table = 0x1b000, metadata = 0x1c000, texture = 0x1d000, predicate = 0x1e000;
+constexpr Word mip_texture = 0x40000, mask_controls = 0x22000, coverage = 0x23000;
 
 void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::runtime_error("indexed draw assertion at line " + std::to_string(line));
@@ -140,9 +141,57 @@ void reject(auto mutate, std::string_view expected = "unsupported_scoped_indexed
     catch (const std::runtime_error& e) { return check(e.what() == expected && before == f.capture, line); }
     throw std::runtime_error("invalid draw accepted at line " + std::to_string(line));
 }
+
+// Change only the second draw to the mask profile. Return the start of
+// its 20 pixel user words so mutations address the descriptor fields.
+size_t bind_mask_inputs(Fixture& f) {
+    f.add(0x20000, {0x1e0, 0x61070504});
+    f.add(0x21000, {0xb, 0x28});
+    f.add(mask_controls, Words(8, 0x12345678));
+    f.add(coverage, Words(16, 0x87654321));
+    f.add(mip_texture, Words(gpu::scoped_mip_bytes / 4, 0x01234567));
+    auto& w = f.capture.commands.words;
+    w.insert(w.begin() + f.second, {
+        0xc0039f00, 0x20000, 0, 0x80000000, 1,
+        0xc0036300, 0x21000, 0, 0x80000000, 1,
+        0xc0147600, 12,
+        mip_texture >> 8, 0xc8200000, 0x007fc07f, 0x90990f2e, 0, 0x00700090, 0, 0,
+        0x600, 0xfff000, 0x6f00000, 0,
+        mask_controls, 16 << 16, 2, 0x4dfac,
+        coverage, 16 << 16, 4, 0x4dfac});
+    return f.second + 12;
+}
+
+void test_mask_draw() {
+    Fixture f;
+    const auto user = bind_mask_inputs(f);
+    const auto before = f.capture;
+    const auto draws = f.bind();
+    check(f.capture == before && draws.size() == 2);
+    check(draws[0].coverage.empty() && draws[0].texture.size() == 4);
+    const auto& d = draws[1];
+    check(d.offset == user + 20 && d.indices == Words{2,1,0});
+    check(d.texture.data() == f.bytes(mip_texture).data() && d.texture.size() == gpu::scoped_mip_bytes);
+    check(std::ranges::equal(d.fragment_uniform, f.bytes(mask_controls)));
+    check(std::ranges::equal(d.coverage, f.bytes(coverage)));
+    // Format, tile mode, last mip, address mode, LOD, filter, border and both V# counts.
+    for (auto [field, bit] : std::array<std::pair<unsigned, unsigned>,9>{{
+             {1,20}, {3,20}, {5,4}, {8,0}, {9,12}, {10,20}, {11,0}, {14,0}, {18,0}}}) {
+        reject([&](Fixture& x) {
+            const auto at = bind_mask_inputs(x);
+            x.capture.commands.words[at + field] ^= 1u << bit;
+        });
+    }
+    for (auto address : {mip_texture, mask_controls, coverage})
+        reject([&](Fixture& x) {
+            bind_mask_inputs(x);
+            x.bytes(address).pop_back();
+        }, "missing_range");
+}
 }
 
 int main() try {
+    test_mask_draw();
     Fixture f;
     const auto before = f.capture;
     indexed_detail::Bank final_sh;

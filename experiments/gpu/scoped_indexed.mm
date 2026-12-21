@@ -1,4 +1,6 @@
 #include "scoped_indexed.hpp"
+#include "scoped_mip.hpp"
+#include <cmath>
 #include "gpu/metal/metal_blend.hpp"
 
 #import <Foundation/Foundation.h>
@@ -19,9 +21,22 @@ void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw
     require(!draws.empty() && draws.size() <= 4096, "invalid_indexed_draw_count");
     size_t remaining = 64u << 20;
     for (const auto& draw : draws) {
-        require(draw.matrix.size() == 64 && draw.controls.size() == 16 && draw.rgba.size() == 4 &&
+        const bool mask = !draw.coverage.empty();
+        require(draw.matrix.size() == 64 && draw.controls.size() == (mask ? 32 : 16) &&
+                draw.rgba.size() == (mask ? scoped_mip_bytes : 4) &&
                 !draw.vertices.empty() && draw.vertices.size() % 40 == 0 &&
                 !draw.indices.empty() && draw.indices.size() % 3 == 0, "invalid_indexed_inputs");
+        if (mask) {
+            require(&draw != &draws.front() && draw.coverage.size() == 64, "invalid_indexed_mask");
+            float effect;
+            std::memcpy(&effect, draw.controls.data() + 16, 4);
+            require(effect == 0, "unsupported_indexed_effect");
+            std::array<float,4> shape{};
+            std::memcpy(shape.data(), draw.coverage.data() + 8, 16);
+            for (float f : shape) require(std::isfinite(f), "invalid_indexed_mask");
+            require(shape[0] > 0 && draw.rgba.size() <= remaining, "invalid_indexed_mask");
+            remaining -= draw.rgba.size();
+        }
         require(draw.vertices.size() <= remaining &&
                 draw.indices.size() <= (remaining - draw.vertices.size()) / sizeof(uint32_t),
                 "indexed_input_budget");
@@ -112,12 +127,31 @@ fragment float4 modulate(Varyings v [[stage_in]], constant float4& control [[buf
     c.a += control.z * (1.0f - 2.0f * c.a);
     return float4(export_channel(c.r), export_channel(c.g), export_channel(c.b), export_channel(c.a));
 }
+
+fragment float4 coverage_mask(Varyings v [[stage_in]], constant float4& control [[buffer(0)]],
+                              constant float4& p [[buffer(1)]], texture2d<float> image [[texture(0)]],
+                              sampler filtering [[sampler(0)]]) {
+    #pragma clang fp contract(off)
+    float2 uv = v.uv.xy * v.uv.zw;
+    float sampleRed = image.sample(filtering, uv).r;
+    float mid = p.z + 0.5f * (p.y - p.z);
+    float lo = p.x - mid;
+    float coverage = uv.y <= p.w ? sampleRed : (sampleRed + lo) / ((p.x + mid) + lo);
+    float3 c = v.tint.rgb;
+    if (control.w != 1.0f) c = saturate(control.w * (c - 0.25f) + 0.25f);
+    if (control.y != 1.0f)
+        c = float3(encode_channel(c.r, control.x), encode_channel(c.g, control.x),
+                   encode_channel(c.b, control.x));
+    return float4(export_channel(c.r), export_channel(c.g), export_channel(c.b),
+                  export_channel(saturate(coverage) * v.tint.a));
+}
 )msl";
 
 struct Pipeline {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> state;
+    id<MTLRenderPipelineState> state, maskState;
+    id<MTLSamplerState> filtering;
 
     Pipeline() {
         require(device && device.hasUnifiedMemory, "indexed_uma_unavailable");
@@ -139,12 +173,25 @@ struct Pipeline {
         configure_blend(desc.colorAttachments[0], BlendMode::source_over);
         state = [device newRenderPipelineStateWithDescriptor:desc error:nil];
         require(state != nil, "indexed_pipeline_unavailable");
+        desc.fragmentFunction = [library newFunctionWithName:@"coverage_mask"];
+        require(desc.fragmentFunction != nil, "indexed_mask_shader_missing");
+        desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+        desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        maskState = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        auto sampler = [MTLSamplerDescriptor new];
+        sampler.sAddressMode = sampler.tAddressMode = MTLSamplerAddressModeRepeat;
+        sampler.magFilter = sampler.minFilter = MTLSamplerMinMagFilterLinear;
+        sampler.mipFilter = MTLSamplerMipFilterNearest;
+        sampler.maxAnisotropy = 8;
+        sampler.lodMaxClamp = 4095.f/256.f;
+        filtering = [device newSamplerStateWithDescriptor:sampler];
+        require(maskState && filtering, "indexed_mask_pipeline_unavailable");
     }
 
     id<MTLTexture> texture(MTLPixelFormat format, NSUInteger width, NSUInteger height,
                            MTLTextureUsage usage) const {
         auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                      width:width height:height mipmapped:NO];
+                                      width:width height:height mipmapped:format == MTLPixelFormatBGRA8Unorm_sRGB];
         desc.storageMode = MTLStorageModeShared;
         desc.usage = usage;
         auto image = [device newTextureWithDescriptor:desc];
@@ -158,9 +205,20 @@ struct Pipeline {
         auto vertices = [device newBufferWithBytes:draw.vertices.data() length:draw.vertices.size()
                                            options:MTLResourceStorageModeShared];
         require(indices && vertices, "indexed_buffer_unavailable");
-        auto image = texture(MTLPixelFormatRGBA8Unorm, 1, 1, MTLTextureUsageShaderRead);
-        [image replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0
-                   withBytes:draw.rgba.data() bytesPerRow:4];
+        const bool mask = !draw.coverage.empty();
+        auto image = mask ? texture(MTLPixelFormatBGRA8Unorm_sRGB, 512, 512, MTLTextureUsageShaderRead)
+                          : texture(MTLPixelFormatRGBA8Unorm, 1, 1, MTLTextureUsageShaderRead);
+        if (mask) {
+            for (unsigned level = 0; level < 10; ++level) {
+                auto bytes = scoped_mip_level(draw.rgba, level);
+                const auto edge = 512u >> level;
+                [image replaceRegion:MTLRegionMake2D(0, 0, edge, edge) mipmapLevel:level
+                           withBytes:bytes.data() bytesPerRow:4*edge];
+            }
+        } else {
+            [image replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0
+                       withBytes:draw.rgba.data() bytesPerRow:4];
+        }
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         auto color = pass.colorAttachments[0];
         color.texture = target;
@@ -170,7 +228,11 @@ struct Pipeline {
         auto command = [queue commandBuffer];
         auto encoder = [command renderCommandEncoderWithDescriptor:pass];
         require(encoder != nil, "indexed_encoder_unavailable");
-        [encoder setRenderPipelineState:state];
+        [encoder setRenderPipelineState:(mask ? maskState : state)];
+        if (mask) {
+            [encoder setFragmentSamplerState:filtering atIndex:0];
+            [encoder setFragmentBytes:draw.coverage.data()+8 length:16 atIndex:1];
+        }
         [encoder setViewport:MTLViewport{0, 0, double(target.width), double(target.height), 0, 1}];
         [encoder setScissorRect:MTLScissorRect{0, 0, target.width, target.height}];
         [encoder setCullMode:MTLCullModeNone];

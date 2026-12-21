@@ -71,6 +71,7 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
             require((p[1] || p[2]) && !(p[1] % 4) && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff);
             break;
         case 0xc0087600: require(p[1] == 0x8c); break;
+        case 0xc0147600: require(p[1] == 0xc); break;
         case 0xc0107600: require(p[1] == 0xc || p[1] == 0x240); break;
         case 0xc0002f00: {
             // One instance, explicit u32 index buffer, capacity, type and

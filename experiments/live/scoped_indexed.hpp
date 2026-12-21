@@ -13,7 +13,7 @@ namespace ps5::runtime::live_profile {
 // Any changed instruction, entry or allocation needs independent lowering.
 inline void check_indexed_stage(const gpu::SubmissionCapture& capture, cpu::Engine& engine,
                                 const services::ScopedShader& shaders, auto&& owned,
-                                std::span<const uint8_t> code, uint32_t slot) {
+                                std::span<const uint8_t> code, uint32_t slot, bool coverage) {
     auto it = std::ranges::find_if(capture.resources, [&](const auto& r) {
         return code.data() == r.bytes.data() && code.size() == r.bytes.size();
     });
@@ -34,7 +34,9 @@ inline void check_indexed_stage(const gpu::SubmissionCapture& capture, cpu::Engi
         key += hex[v >> 4];
         key += hex[v & 15];
     }
-    if (key != (slot == 0xc8 ? primitive : pixel))
+    constexpr std::string_view coverage_vs = "2d2e86d5a74aa23de56dfd91645953a6adc4580d1920d26c685eab7087368f5f";
+    constexpr std::string_view coverage_ps = "5a499d3bf0ca63b9bc31d89ae80df45ff3261227893cb0c1476ef1611477a480";
+    if (key != (slot == 0xc8 ? (coverage ? coverage_vs : primitive) : (coverage ? coverage_ps : pixel)))
         throw std::runtime_error("unsupported_indexed_program");
 }
 
@@ -69,9 +71,9 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
         if (draw.offset != plan.draws[inputs.size()] || draw.mask_address != mask ||
             draw.mask_bytes != mask_size)
             throw std::runtime_error("inconsistent_indexed_attachment");
-        check_indexed_stage(capture, engine, shaders, owned, draw.vertex_code, 0xc8);
-        check_indexed_stage(capture, engine, shaders, owned, draw.fragment_code, 8);
-        inputs.push_back({draw.indices, draw.vertices, draw.vertex_uniform, draw.fragment_uniform, draw.texture});
+        check_indexed_stage(capture, engine, shaders, owned, draw.vertex_code, 0xc8, !draw.coverage.empty());
+        check_indexed_stage(capture, engine, shaders, owned, draw.fragment_code, 8, !draw.coverage.empty());
+        inputs.push_back({draw.indices, draw.vertices, draw.vertex_uniform, draw.fragment_uniform, draw.texture, draw.coverage});
     }
     auto pending = registers;
     // The binder folds direct and indirect writes in issue order. Only

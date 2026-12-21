@@ -1,7 +1,9 @@
 #include "scoped_indexed.hpp"
+#include "scoped_mip.hpp"
 
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -69,6 +71,38 @@ int main() try {
             pixels[i*4+2] != rgba[0] || pixels[i*4+3] != 255)
             throw std::runtime_error("indexed_bgra_composite");
     }
+    // Green tint over opaque red. Only the stored BGRA red channel is
+    // nonzero, including in the mip tail. Sampling sRGB 128 gives ~0.216.
+    std::vector<uint8_t> mask(scoped_mip_bytes);
+    for (size_t i = 2; i < mask.size(); i += 4) mask[i] = 128;
+    constexpr uint32_t green = 0xff00ff00;
+    const auto quad = bytes(std::array{
+        Vertex{.uv={0,2,1,0.5f}, .x=-1, .y=-1, .color=green},
+        Vertex{.uv={1,2,1,0.5f}, .x= 1, .y=-1, .color=green},
+        Vertex{.uv={0,0,1,0.5f}, .x=-1, .y= 1, .color=green},
+        Vertex{.uv={1,0,1,0.5f}, .x= 1, .y= 1, .color=green}});
+    const auto coverage = bytes(std::array<float, 16>{0, 0, 0.5f, 0.5f, 0, 0.5f});
+    auto settings = bytes(std::array<float, 8>{1, 1, 0, 1});
+    const std::array masked{draws[0], ScopedIndexedDraw{indices, quad, identity, settings, mask, coverage}};
+    const auto blended = render_scoped_indexed(width, height, masked);
+    if (blended.size() != pixels.size()) throw std::runtime_error("indexed_mask_extent");
+    for (size_t i = 0; i < width * height; ++i) {
+        // Scaled UV.y <= 0.5 selects the sample. The other branch adds
+        // 0.25 before blending. Allow two codes for filtering and rounding.
+        const int alpha = i / width < height / 2 ? 55 : 119;
+        if (blended[i*4] > 2 || std::abs(blended[i*4+1] - alpha) > 2 ||
+            std::abs(blended[i*4+2] - (255 - alpha)) > 2 || blended[i*4+3] != 255)
+            throw std::runtime_error("indexed_mask_coverage");
+    }
+    settings = bytes(std::array<float, 8>{1, 1, 0, 1, 1});
+    bool rejected = false;
+    try {
+        (void)render_scoped_indexed(width, height, masked);
+    } catch (const std::runtime_error& e) {
+        rejected = std::string_view(e.what()) == "unsupported_indexed_effect";
+    }
+    if (!rejected) throw std::runtime_error("accepted_indexed_mask_effect");
+
     try {
         (void)render_scoped_indexed(width, height, std::span(draws).last(1));
     } catch (const std::runtime_error& e) {

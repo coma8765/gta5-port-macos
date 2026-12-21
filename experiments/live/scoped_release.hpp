@@ -120,8 +120,8 @@ struct ScopedQueueRegisters {
     std::array<uint32_t, 16> words{};
     std::array<bool, 16> present{};
 
-    std::array<uint32_t, 16> pixel{};
-    std::array<bool, 16> pixel_present{};
+    std::array<uint32_t, 20> pixel{};
+    std::array<bool, 20> pixel_present{};
     std::array<uint32_t, 8> vertex{};
     std::array<bool, 8> vertex_present{};
 

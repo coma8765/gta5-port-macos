@@ -10,6 +10,7 @@ namespace ps5::gpu {
 struct ScopedIndexedDraw {
     std::span<const uint32_t> indices;
     std::span<const uint8_t> vertices, matrix, controls, rgba;
+    std::span<const uint8_t> coverage{};
 };
 
 // Inspect only active BGRA pixels. Alpha changes and tile padding cannot

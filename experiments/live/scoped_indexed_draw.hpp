@@ -1,4 +1,5 @@
 #pragma once
+#include "../gpu/scoped_mip.hpp"
 #include "scoped_scissors.hpp"
 
 #include "gpu/indexed_attributes.hpp"
@@ -26,6 +27,7 @@ struct ScopedIndexedDraw {
     size_t offset{};
     uint64_t mask_address{};
     size_t mask_bytes{};
+    std::span<const uint8_t> coverage{};
 };
 
 namespace indexed_detail {
@@ -142,6 +144,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     };
     disjoint(target, surface.size);
     Bank cx, sh, uc;
+    W pixel_words = 0;
     cx.insert(initial_scissors.begin(), initial_scissors.end());
     auto c = [&](W i) { return get(cx, i); };
     auto address = [&](W lo, W hi) {
@@ -172,8 +175,9 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             }
             break;
         }
-        case 0xc0087600: case 0xc0107600:
-            require(!flipped && !child && (n == 10 ? p[1] == 0x8c : (p[1] == 12 || p[1] == 0x240)));
+        case 0xc0087600: case 0xc0107600: case 0xc0147600:
+            require(!flipped && !child && (n == 10 ? p[1] == 0x8c : (p[1] == 12 || (n == 18 && p[1] == 0x240))));
+            if (p[1] == 12) pixel_words = n - 2;
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
             break;
         case 0xc0002f00: instances = p[1]; break;
@@ -211,7 +215,9 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
                     c(0x31d) == 0 && c(0x31e) == 0x48 && c(0x3b8) == 0x4dc6c000 &&
                     c(0x3b0) == (((width-1) << 14) | (height-1)));
             require(address(0x321,0x3a0) == target && !c(0x323) && !c(0x324) && !c(0x325));
-            require(c(0x1e0) == 0x65010504 && c(0x8e) == 15 && c(0x8f) == 15 && c(0x1c5) == 4 &&
+            const bool coverage = pixel_words == 20;
+            require(pixel_words == 16 || coverage);
+            require(c(0x1e0) == (coverage ? 0x61070504 : 0x65010504) && c(0x8e) == 15 && c(0x8f) == 15 && c(0x1c5) == 4 &&
                     !c(0x200) && !c(0x201) && c(0x203) == 0x10 && c(0x204) == 0x1080000 &&
                     c(0x205) == 0x240 && c(0x292) == 2);
             require(c(0x191) == 0 && c(0x192) == 3 && c(0x1b6) == 2 &&
@@ -238,7 +244,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             disjoint(draw.mask_address, draw.mask_bytes);
             require(draw.mask_address >= target + surface.size || draw.mask_address + draw.mask_bytes <= target);
             require(draws.empty() || draws.front().mask_address == draw.mask_address);
-            require(get(sh,0x8b) == 0x30010 && get(sh,0xb) == 0x20);
+            require(get(sh,0x8b) == 0x30010 && get(sh,0xb) == (coverage ? 0x28 : 0x20));
             draw.vertex_code = program(capture, sh, true);
             draw.fragment_code = program(capture, sh, false);
             const auto raw = fetch(base + 4ull*p[2], 4ull*count);
@@ -251,14 +257,28 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             draw.vertex_uniform = fetch(view.uniform, 64);
             for (auto& index : draw.indices) index -= view.first;
 
-            // One 8x8 standard-256 block, 1x1 RGBA8 image and clamp sampler.
-            const std::array<W,11> image{0x03800000,0,0x90100fac,0,0x700000,0,0,
-                                         0x92,0xfff000,0x6500000,0};
-            for (W j = 0; j < image.size(); ++j) require(get(sh,13+j) == image[j]);
-            draw.texture = fetch(A(get(sh,12)) << 8, 256).first(4);
-            const W ctrl = get(sh,25);
-            require((ctrl >> 16) == 16 && get(sh,26) == 1 && get(sh,27) == 0x4dfac);
-            draw.fragment_uniform = fetch(get(sh,24) | (A(ctrl & 65535) << 32), 16);
+            auto uniform = [&](W slot, W records) {
+                const W ctrl = get(sh,slot+1);
+                require((ctrl >> 16) == 16 && get(sh,slot+2) == records && get(sh,slot+3) == 0x4dfac);
+                return fetch(get(sh,slot) | (A(ctrl & 65535) << 32), 16 * records);
+            };
+            if (coverage) {
+                std::array<W,8> image{};
+                for (W j = 0; j < image.size(); ++j) image[j] = get(sh,12+j);
+                require(gpu::scoped_mip_descriptor(image));
+                require(get(sh,20) == 0x600 && get(sh,21) == 0xfff000 &&
+                        get(sh,22) == 0x6f00000 && !get(sh,23));
+                draw.texture = fetch(A(image[0]) << 8, gpu::scoped_mip_bytes);
+                draw.coverage = uniform(28,4);
+                draw.fragment_uniform = uniform(24,2);
+            } else {
+                // One 8x8 standard-256 block, 1x1 RGBA8 image and clamp sampler.
+                const std::array<W,11> image{0x03800000,0,0x90100fac,0,0x700000,0,0,
+                                             0x92,0xfff000,0x6500000,0};
+                for (W j = 0; j < image.size(); ++j) require(get(sh,13+j) == image[j]);
+                draw.texture = fetch(A(get(sh,12)) << 8, 256).first(4);
+                draw.fragment_uniform = uniform(24,1);
+            }
             draws.push_back(std::move(draw));
             break;
         }
