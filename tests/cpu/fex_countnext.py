@@ -40,7 +40,8 @@ if ("FEX_GUEST " not in result.stderr or set(cases.values()) != expected or
 
 for seq, (form, kind) in cases.items():
     charged, native, calls, fallback = (b - a for a, b in zip(frames[seq], frames[seq + 1]))
-    # The seed ADD and the probe must both retire natively. INT3 is a service.
-    if (charged, native, fallback) != (3, 2, 0) or calls < 1:
+    # The seed ADD is native. PDEP32 stays on Unicorn for high-mask parity.
+    reference = form == "PDEP32"
+    if (charged, native, fallback) != (3, 2 - reference, int(reference)) or calls < 1:
         raise RuntimeError(f"{form} {kind} {charged=} {native=} {calls=} {fallback=}")
     print(f"{form} {kind} {charged=} {native=} {calls=} {fallback=}")

@@ -41,9 +41,12 @@
 +      return CheckedMode::Memory;
 +    }
    }
-@@ -507,2 +545,16 @@
+@@ -507,2 +545,19 @@
      const bool Map2 = C4 && (Bytes[1] & 31) == 2;
 +    // PEXT/PDEP read data from vvvv and the mask from r/m, preserving flags.
++    // Pinned Unicorn consumes a full 64-bit mask and writes a full GPR for
++    // PDEP32. Keep that form on the reference path pending backend parity.
++    if (Map2 && Opcode == 0xf5 && PP == 3 && !(Ctrl & 128)) return Stop();
 +    if (Map2 && Opcode == 0xf5 && (PP == 2 || PP == 3)) {
 +      const unsigned Width = Ctrl & 128 ? 8 : 4;
 +      const unsigned RM = Bytes[4];
@@ -58,3 +61,12 @@
 +      return CheckedMode::Native;
 +    }
      if (Map2 && Opcode == 0xf7) {
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -775,4 +775,5 @@
+     mov(EmitSize, Dest, 0);
+-    (void)cbz(EmitSize, OrigMask, &Done);
++    // Dest can alias OrigMask. Only its snapshot survives zeroing.
++    (void)cbz(EmitSize, Mask, &Done);
+
+     // Setup for first iteration
