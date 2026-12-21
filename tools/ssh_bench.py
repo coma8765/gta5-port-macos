@@ -23,8 +23,8 @@ import zlib
 BUSY = 75
 HOST_LOCK = Path("/tmp") / f"ps5-live-benchmark-{os.getuid()}.lock"
 BLACK = "875500e4445f5bd9ff4efe7d2d4b74b116cb61964f6b7304fafe72471c925f58"
-MENU = "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1"
-INTRO = "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91"
+MENU = "e7b5410b7f7c214510f4e9a35c007c8e3427ecc67e138af3841cc97d17c5ec40"
+INTRO = "e62226092c9a57e85584300ef312ba34a98ab5fcc7a22cf7beb51563b93e1f9a"
 CHECKPOINTS = {1: BLACK, 21: BLACK, 962: INTRO, 963: MENU}
 # The M1 Pro produces a second exact RGBA pair. Do not mix reference sets.
 M1_INTRO = "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2"

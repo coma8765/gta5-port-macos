@@ -192,7 +192,8 @@ inline FexFloat decode_float(std::span<const uint8_t> bytes) {
     if (fma) {
         if (bytes.size() < 5 || (bytes[1] & 31) != 2 || (bytes[2] & 7) != 1 ||
             (bytes[3] & 0xf9) != 0xa9) return {};
-    } else if (bytes[0] != 0xc5 || (bytes[1] & 7) != 2 ||
+    } else if (bytes[0] != 0xc5 || ((bytes[1] & 7) != 2 &&
+               !((bytes[1] & 7) == 3 && bytes[2] == 0x59)) ||
                (bytes[2] != 0x58 && bytes[2] != 0x59 && bytes[2] != 0x5e)) return {};
     const unsigned n = fma ? 5 : 4;
     const unsigned modrm = bytes[n - 1];
@@ -204,7 +205,7 @@ inline FexFloat decode_float(std::span<const uint8_t> bytes) {
     // which can retain high YMM lanes. Keep that case on the same path.
     if (!fma && bytes[2] == 0x5e && dest == lhs) return {};
     const auto inputs = (1u << lhs) | (1u << rhs) | (fma ? 1u << dest : 0u);
-    return {n, dest, uint16_t(inputs), lhs, rhs, bytes[n - 2], fma && (bytes[2] & 128)};
+    return {n, dest, uint16_t(inputs), lhs, rhs, bytes[n - 2], fma ? bool(bytes[2] & 128) : (bytes[1] & 7) == 3};
 }
 
 // Keep legacy SSE compatibility checks separate from folded VMOV pairs.

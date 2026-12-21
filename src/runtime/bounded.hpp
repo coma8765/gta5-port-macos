@@ -40,7 +40,9 @@ inline FrameCpuSlice frame_cpu_slice(FrameCpuSlice regular, std::optional<gpu::W
     return regular;
 }
 
+using ScalarTrace = std::function<void(unsigned, uint64_t, bool, float, float)>;
 struct Limits {
+    ScalarTrace scalar_trace{};
     unsigned max_dispatches{10000};
     std::chrono::milliseconds timeout{5000};
     std::stop_token cancel{};

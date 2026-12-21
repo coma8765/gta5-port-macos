@@ -771,6 +771,27 @@ void scalar_add_divide(bool guarded) {
     trial(0x80000000, 0x3f800000, 0x80000000, 0x1f81, true, true); // all alias, negative zero
 }
 
+void scalar_double_rhs_alias(bool guarded) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu ymm0,[rdi]
+        0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu ymm1,[rdi+32]
+        0xc5, 0xfb, 0x59, 0xc9,       // vmulsd xmm1,xmm0,xmm1
+        0xc5, 0xfe, 0x7f, 0x07,
+        0xc5, 0xfe, 0x7f, 0x4f, 0x20, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    using Lanes = std::array<uint64_t, 4>;
+    const Lanes lhs{std::bit_cast<uint64_t>(2.0), 11, 12, 13};
+    const Lanes rhs{std::bit_cast<uint64_t>(30.5), 21, 22, 23};
+    cpu->write(data, std::bit_cast<Ymm>(lhs));
+    cpu->write(data + 32, std::bit_cast<Ymm>(rhs));
+    const auto thread = cpu->create({.rip = code, .rdi = data});
+    check(run(*cpu, thread).reason == Reason::service, "VMULSD return");
+    check(read(*cpu, data) == std::bit_cast<Ymm>(lhs), "VMULSD changed lhs");
+    check(std::bit_cast<Lanes>(read(*cpu, data + 32)) ==
+          Lanes{std::bit_cast<uint64_t>(61.0), 11, 0, 0}, "VMULSD RHS alias and upper lanes");
+}
+
 void scalar_multiply_rhs_alias(bool guarded) {
     auto trial = [guarded](uint32_t a, uint32_t b, uint32_t expected, uint32_t flags) {
         auto cpu = program({
@@ -2490,6 +2511,7 @@ int main(int argc, char** argv) try {
     for (bool guarded : {false, true}) {
         packed_float_lanes(guarded);
         scalar_add_divide(guarded);
+        scalar_double_rhs_alias(guarded);
         scalar_multiply_rhs_alias(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);

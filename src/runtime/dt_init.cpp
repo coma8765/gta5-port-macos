@@ -686,6 +686,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool sine = service == Service::sinf;
             return run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
                 const auto value = engine.scalar_args(event.thread)[0];
+                if (scalar_trace && sine)
+                    scalar_trace(returned_dcbs + 1, stack_word(engine, event.exit.state.rsp), true, value, 0);
                 engine.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
                 return args.rax;
             });
@@ -695,6 +697,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const auto mod = service == Service::fmodf;
             return run(mod ? services::fmodf_binding : services::remainderf_binding, [&](const auto& args) {
                 const auto [value, divisor] = engine.scalar_args(event.thread);
+                if (scalar_trace && mod)
+                    scalar_trace(returned_dcbs + 1, stack_word(engine, event.exit.state.rsp), false, value, divisor);
                 engine.set_scalar_result(event.thread, mod ? services::guest_fmodf(value, divisor)
                                                            : services::guest_remainderf(value, divisor));
                 return args.rax;
