@@ -1,0 +1,169 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -85,2 +85,5 @@
+   bool GuardLiteral{}; // fixed at dispatcher creation, requires FastGuards
++#define FEXCORE_CHECKED_RAM_LIVE_V1 1
++  bool RAMLive{}; // immutable translation policy, requires RAMInline
++  uint64_t RAMLiveSites{}; // translations with deferred state on the miss edge
+ };
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -580,3 +580,3 @@
+
+-      "GPR = CheckedTLB OpSize:#Size, GPR:$Addr, GPR:$Table, u64:$PCOffset, u32:$Suffix, u8:$Width, u8:$Access": {
++      "GPR = CheckedTLB OpSize:#Size, GPR:$Addr, SSA:$TableOrValue, SSA:$V1, SSA:$V2, SSA:$V3, u64:$PCOffset, u32:$Suffix, u8:$Width, u8:$Access, u64:$Snapshot, i1:$FlipCarry, i1:$ScratchTable": {
+         "Desc": ["Return the checked host address or exit with the faulting guest state."],
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -6668,3 +6668,6 @@
+   };
+-  CalculateDeferredFlags();
++  const auto Refund = Run->PrecisePolls ? 1 : CheckedSuffix;
++  const bool Inline = Run->RAMInline && Is64BitMode && Refund <= 4095;
++  const bool Live = Inline && Run->RAMLive && GetGuestVectorLength() == OpSize::i128Bit;
++  if (!Live) CalculateDeferredFlags();
+   const auto Mode = Decode();
+@@ -6720,8 +6723,32 @@
+   Ref Addr = LoadEffectiveAddress(this, Mode, Word, false);
+-  const auto Refund = Run->PrecisePolls ? 1 : CheckedSuffix;
+-  if (Run->RAMInline && Is64BitMode && Refund <= 4095) {
+-    // The side exit observes the architectural state immediately before
+-    // this access. Commit dirty registers, lazy flags and ABI carry first.
+-    FlushRegisterCache();
+-    Ref Pointer = _CheckedTLB(Word, Addr, Constant(Table), Op->PC - Entry, Refund, Width, Permission | (Unaligned ? 8 : 0));
++  if (Inline) {
++    // Same slot numbering as CheckedGuard. NZCV stays in the host flags
++    // unless a cached word supersedes it. The hot probe never writes NZCV.
++    constexpr uint64_t Supported = 0xffffffff0003ffffULL;
++    const auto Dirty = RegCache.Written;
++    uint64_t Snapshot = Dirty | (NZCVDirty && CachedNZCV ? 1ULL << 18 : 0);
++    const auto GPRs = std::popcount(Snapshot & 0x7ffffULL);
++    // Five SSA inputs including Addr. Leave a dynamic GPR for the result
++    // even when every source survives, and account for the pinned budget.
++    const int Limit = Run->BudgetRegister ? 3 : 4;
++    bool ScratchTable = false;
++    bool FlipCarry = false;
++    if (Live && !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) &&
++        std::popcount(Snapshot) <= 4 && GPRs <= Limit) {
++      ScratchTable = std::popcount(Snapshot) == 4 || GPRs == Limit;
++      FlipCarry = CFInverted != CFInvertedABI;
++      if (Snapshot || FlipCarry) ++Run->RAMLiveSites;
++    } else {
++      FlushRegisterCache();
++      Snapshot = 0;
++    }
++    Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid()};
++    unsigned N = 0;
++    if (!ScratchTable) Values[N++] = Constant(Table);
++    for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
++      const auto Slot = std::countr_zero(Bits);
++      Values[N++] = Slot == 18 ? CachedNZCV : RegCache.Value[Slot];
++    }
++    Ref Pointer = _CheckedTLB(Word, Addr, Values[0], Values[1], Values[2], Values[3], Op->PC - Entry,
++                              Refund, Width, Permission | (Unaligned ? 8 : 0), Snapshot, FlipCarry, ScratchTable);
+     ++Run->RAMInlineSites;
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -147,2 +147,3 @@
+   fextl::vector<PendingRAMMiss> PendingRAMMisses;
++  void EmitCheckedSnapshot(const IR::IROp_Header& Header, unsigned First, uint64_t Snapshot, bool FlipCarry);
+   void EmitRAMMisses(uint64_t Entry);
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -60,2 +60,40 @@
+
++void Arm64JITCore::EmitCheckedSnapshot(const IR::IROp_Header& Header, unsigned First, uint64_t Snapshot, bool FlipCarry) {
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  constexpr auto SP = ARMEmitter::Reg::rsp;
++  // Register allocation can create cycles and repeated sources. Save all
++  // inputs before overwriting any fixed register. This stack space is
++  // separate from both the guest stack and the current RA spill slots.
++  const auto Bytes = 16 * std::popcount(Snapshot);
++  if (Bytes) sub(X, SP, SP, Bytes);
++  unsigned I = 0;
++  for (auto Bits = Snapshot; Bits; Bits &= Bits - 1, ++I) {
++    auto Src = Header.Args[First + I];
++    if (std::countr_zero(Bits) < 32) str(GetReg(Src).X(), SP, I * 16);
++    else str(GetVReg(Src).Q(), SP, I * 16);
++  }
++  I = 0;
++  for (auto Bits = Snapshot; Bits; Bits &= Bits - 1, ++I) {
++    const auto Slot = std::countr_zero(Bits);
++    if (Slot < 18) {
++      // 16 GPRs followed by raw PF and AF, matching x64::SRA.
++      ldr(StaticRegisters[Slot].X(), SP, I * 16);
++    } else if (Slot == 18) {
++      ldr(TMP1, SP, I * 16);
++      msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++    } else if (Slot < 48) {
++      ldr(StaticFPRegisters[Slot - 32].Q(), SP, I * 16);
++    } else {
++      ldr(VTMP1.Q(), SP, I * 16);
++      str(VTMP1.Q(), STATE, offsetof(Core::CpuStateFrame, State.avx_high) + (Slot - 48) * 16);
++    }
++  }
++  if (Bytes) add(X, SP, SP, Bytes);
++  if (FlipCarry) {
++    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++    eor(X, TMP1, TMP1, 1ULL << 29);
++    msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++  }
++}
++
+ DEF_OP(CheckedTLB) {
+@@ -70,3 +108,8 @@
+   ubfx(X, TMP1, Addr, 12, 8);
+-  add(X, TMP1, GetReg(Op->Table), TMP1, ARMEmitter::ShiftType::LSL, 4);
++  // Under pressure rematerialize the immutable table in reserved scratch.
++  // TMP2 is free until LDP. Addr and every snapshot input are RA sources
++  // until the last branch, so the destination can alias any killed input.
++  if (Op->ScratchTable) LoadConstant(X, TMP2, CTX->SyscallHandler->CheckedMemoryTable());
++  const auto Table = Op->ScratchTable ? TMP2.R() : GetReg(Op->TableOrValue);
++  add(X, TMP1, Table, TMP1, ARMEmitter::ShiftType::LSL, 4);
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
+@@ -116,2 +159,4 @@
+     str(TMP1, STATE, offsetof(Core::CpuStateFrame, State.rip));
++    // Capture the fault address above before restoring a possibly aliased GPR.
++    EmitCheckedSnapshot(Op->Header, Op->ScratchTable ? 1 : 2, Op->Snapshot, Op->FlipCarry);
+     b_OrRestart(&Trap);
+@@ -163,3 +208,2 @@
+   constexpr auto X = ARMEmitter::Size::i64Bit;
+-  constexpr auto SP = ARMEmitter::Reg::rsp;
+   const auto* Checked = CTX->SyscallHandler->GetCheckedRun();
+@@ -192,35 +236,3 @@
+
+-    // Register allocation can create cycles and repeated sources. Save all
+-    // inputs before overwriting any fixed register. This stack space is
+-    // separate from both the guest stack and the current RA spill slots.
+-    const auto Bytes = 16 * std::popcount(Op->Snapshot);
+-    if (Bytes) sub(X, SP, SP, Bytes);
+-    unsigned I = 0;
+-    for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
+-      auto Src = Op->Header.Args[I + (Checked->GuardLiteral ? 0 : 1)];
+-      if (std::countr_zero(Bits) < 32) str(GetReg(Src).X(), SP, I * 16);
+-      else str(GetVReg(Src).Q(), SP, I * 16);
+-    }
+-    I = 0;
+-    for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
+-      const auto Slot = std::countr_zero(Bits);
+-      if (Slot < 18) {
+-        // 16 GPRs followed by raw PF and AF, matching x64::SRA.
+-        ldr(StaticRegisters[Slot].X(), SP, I * 16);
+-      } else if (Slot == 18) {
+-        ldr(TMP1, SP, I * 16);
+-        msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+-      } else if (Slot < 48) {
+-        ldr(StaticFPRegisters[Slot - 32].Q(), SP, I * 16);
+-      } else {
+-        ldr(VTMP1.Q(), SP, I * 16);
+-        str(VTMP1.Q(), STATE, offsetof(Core::CpuStateFrame, State.avx_high) + (Slot - 48) * 16);
+-      }
+-    }
+-    if (Bytes) add(X, SP, SP, Bytes);
+-    if (Op->FlipCarry) {
+-      mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+-      eor(X, TMP1, TMP1, 1ULL << 29);
+-      msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+-    }
++    EmitCheckedSnapshot(Op->Header, Checked->GuardLiteral ? 0 : 1, Op->Snapshot, Op->FlipCarry);
+     b_OrRestart(&Trap);
