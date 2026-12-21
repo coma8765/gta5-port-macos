@@ -509,6 +509,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     else if (std::ranges::count(scoped_flow_nids, nid)) value = scoped_flow(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_agc_atomic_nids, nid)) value = scoped_agc_atomic(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_info_nids, nid)) value = scoped_info(engine, nid, regs, stack);
+                    else if (std::ranges::count(scoped_interp_nids, nid)) value = scoped_interp(engine, nid, regs, stack);
+                    else if (std::ranges::count(scoped_target_nids, nid)) value = scoped_targets(engine, nid, regs, stack);
                     else if (nid == scoped_prim_nids[1]) value = scoped_prim(engine, nid, regs, stack);
                     else if (nid == acb_flip_nid) value = video.record_flip(engine, regs, stack);
                     else if (offer.nid == context_state_nid) value = scoped_context_state(engine, regs);

@@ -1012,6 +1012,8 @@ int main() try {
     for (auto nid : scoped_info_nids) check_record_offer(nid);
     check_record_offer(acb_flip_nid);
     check_record_offer(scoped_prim_nids[1]);
+    for (auto nid : scoped_interp_nids) check_record_offer(nid);
+    for (auto nid : scoped_target_nids) check_record_offer(nid);
     const auto compute = std::ranges::find(driver->exports, submit_acb_nid, &NativeExport::nid);
     check(compute != driver->exports.end() && compute->kind == SymbolKind::function &&
           compute->address == submit_acb_trap && compute->address < fallback_end,
