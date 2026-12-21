@@ -1,0 +1,135 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -81,2 +81,3 @@
+   bool FastGuards{}; // immutable translation policy, requires PrefixPolls
++  bool GuardLiteral{}; // fixed at dispatcher creation, requires FastGuards
+ };
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -322,3 +322,3 @@
+       },
+-      "CheckedGuard GPR:$Run, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry": {
++      "CheckedGuard SSA:$RunOrValue, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry": {
+         "HasSideEffects": true,
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -115,2 +115,11 @@
+ #if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCHITECTURE_arm64ec)
++  const char* Literal = std::getenv("PS5_FEX_GUARDLIT");
++  if (Literal && std::strcmp(Literal, "1") == 0 && CTX->Config.Is64BitMode() &&
++      CTX->SyscallHandler && CTX->SyscallHandler->GetOSABI() == HLE::SyscallOSABI::OS_GENERIC) {
++    auto* Run = CTX->SyscallHandler->GetCheckedRun();
++    if (Run && Run->FastGuards && Run->PrefixPolls && !Run->PrecisePolls) {
++      Run->GuardLiteral = true;
++      std::fprintf(stderr, "FEX_GUARDLIT 1\n");
++    }
++  }
+   const char* Option = std::getenv("PS5_FEX_BUDGETREG");
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -274,10 +274,12 @@
+   const auto Snapshot = Dirty | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
++  // Five RA inputs including the optional run pointer. With x24 pinned,
++  // keep one dynamic GPR free for fills, even on the literal path.
++  const int PointerInputs = Run->GuardLiteral ? 0 : 1;
+   if (Run->FastGuards && Is64BitMode && GetGuestVectorLength() == OpSize::i128Bit &&
+-      !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) && std::popcount(Snapshot) <= 4 &&
+-      // With x24 reserved, leave one of five dynamic GPRs available
+-      // for spill fills. The run pointer consumes one guard input.
+-      (!Run->BudgetRegister || std::popcount(Snapshot & 0x7ffffULL) <= 3) &&
++      !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) && std::popcount(Snapshot) + PointerInputs <= 5 &&
++      (!Run->BudgetRegister || std::popcount(Snapshot & 0x7ffffULL) + PointerInputs <= 4) &&
+       Index <= 4095 && Suffix <= 4095) {
+-    Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid()};
++    Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid(), Invalid()};
+     unsigned N = 0;
++    if (PointerInputs) Values[N++] = Constant(reinterpret_cast<uint64_t>(Run));
+     for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
+@@ -286,3 +288,3 @@
+     }
+-    _CheckedGuard(Constant(reinterpret_cast<uint64_t>(Run)), Values[0], Values[1], Values[2], Values[3],
++    _CheckedGuard(Values[0], Values[1], Values[2], Values[3], Values[4],
+                   Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI);
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -141,2 +141,3 @@
+   fextl::vector<PendingGuard> PendingGuards;
++  ARMEmitter::ForwardLabel GuardRunLiteral {};
+   void EmitGuardExits(uint64_t Entry);
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -977,2 +977,3 @@
+   PendingGuards.clear();
++  GuardRunLiteral = {}; // discard fixups into any abandoned code buffer
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -65,3 +65,3 @@
+   // ForwardLabel owns code addresses, never references into this vector.
+-  // Both branches are emitted before another push can move the label.
++  // All branches are emitted before another push can move the label.
+   PendingGuards.push_back({Op, {}});
+@@ -71,3 +71,20 @@
+   // No host NZCV writes: even a following ADC/Jcc sees the original flags.
+-  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, GetReg(Op->Run), offsetof(RunState, Cancelled));
++  const auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  if (Run->GuardLiteral) {
++    // TMP3 is reserved JIT scratch, never an RA source. It remains live
++    // through the taken edge, including the shared trap epilogue.
++    constexpr auto X = ARMEmitter::Size::i64Bit;
++    if (RequiresFarARM64Jumps) LoadConstant(X, TMP3, reinterpret_cast<uint64_t>(Run));
++    else ldr(TMP3, &GuardRunLiteral);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, TMP3, offsetof(RunState, Cancelled));
++    ldarb(TMP1.W(), TMP1);
++    sub(X, TMP2, TMP2, Op->Index);
++    // Zero-extended byte minus one is negative only for zero. Masking
++    // the full-width difference yields zero on any cancellation or cut.
++    sub(X, TMP1, TMP1, 1);
++    and_(X, TMP2, TMP2, TMP1, ARMEmitter::ShiftType::ASR, 63);
++    cbz_OrRestart(X, TMP2, Cold);
++    return;
++  }
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, GetReg(Op->RunOrValue), offsetof(RunState, Cancelled));
+   ldarb(TMP1.W(), TMP1);
+@@ -83,2 +100,10 @@
+   constexpr auto SP = ARMEmitter::Reg::rsp;
++  const auto* Checked = CTX->SyscallHandler->GetCheckedRun();
++  if (Checked->GuardLiteral && !RequiresFarARM64Jumps) {
++    // One context-local literal outside the hot stream. An out-of-range
++    // LDR restarts emission with inline constants, just like far branches.
++    Align(8);
++    BindOrRestart(&GuardRunLiteral);
++    dc64(reinterpret_cast<uint64_t>(Checked));
++  }
+   ARMEmitter::ForwardLabel Trap;
+@@ -87,5 +112,5 @@
+     const auto* Op = Pending.Op;
+-    const auto Run = GetReg(Op->Run);
++    const auto Run = Checked->GuardLiteral ? TMP3.R() : GetReg(Op->RunOrValue);
+     // Refund the structural suffix modulo 2^64, just like CheckedRefund.
+-    if (CTX->SyscallHandler->GetCheckedRun()->BudgetRegister) {
++    if (Checked->BudgetRegister) {
+       add(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Op->Suffix);
+@@ -96,4 +121,6 @@
+     }
+-    LoadConstant(X, TMP1, 2);
+-    str(TMP1, Run, offsetof(RunState, GuardExit));
++    if (!Checked->GuardLiteral) {
++      LoadConstant(X, TMP1, 2);
++      str(TMP1, Run, offsetof(RunState, GuardExit));
++    }
+     LoadConstant(X, TMP1, EntryRIP + Op->PCOffset);
+@@ -108,3 +135,3 @@
+     for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
+-      auto Src = Op->Header.Args[1 + I];
++      auto Src = Op->Header.Args[I + (Checked->GuardLiteral ? 0 : 1)];
+       if (std::countr_zero(Bits) < 32) str(GetReg(Src).X(), SP, I * 16);
+@@ -137,2 +164,8 @@
+   BindOrRestart(&Trap);
++  if (Checked->GuardLiteral) {
++    // All literal edges arrive with the same run pointer in TMP3.
++    // Snapshot restores use only fixed guest registers, TMP1 and VTMP1.
++    LoadConstant(X, TMP1, 2);
++    str(TMP1, TMP3, offsetof(RunState, GuardExit));
++  }
+   IR::IROp_Break Exit{};
