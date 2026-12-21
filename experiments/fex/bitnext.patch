@@ -1,0 +1,27 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1368,2 +1368,24 @@
+   }
++  // BT/BTS/BTR/BTC. Memory indices can move the access outside the
++  // nominal operand. Leave all memory and prefixed LOCK forms to Stop.
++  if (Is64BitMode && Opcode == 0x0f && Op->InstSize >= I + 3) {
++    const unsigned Code = Bytes[I + 1];
++    const bool Immediate = Code == 0xba;
++    if (Immediate || Code == 0xa3 || Code == 0xab || Code == 0xb3 || Code == 0xbb) {
++      const unsigned Rex = I ? Bytes[0] : 0;
++      const unsigned Width = Rex & 8 ? 8 : 4;
++      const unsigned Mod = Bytes[I + 2];
++      const unsigned Reg = (Mod >> 3) & 7;
++      if (Mod < 0xc0 || Op->InstSize != I + 3 + Immediate || Op->OPRaw != Code ||
++          !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) || Op->ModRM != Mod ||
++          !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != ((Mod & 7) | ((Rex & 1) << 3)) ||
++          GetDstSize(Op) != Width || GetSrcSize(Op) != Width || !Op->Src[2].IsNone()) return Stop();
++      if (Immediate) {
++        if (Reg < 4 || !Op->Src[1].IsLiteral() || Op->Src[1].Literal() != Bytes[I + 3]) return Stop();
++      } else if (!Op->Src[0].IsGPR() || Op->Src[0].Data.GPR.GPR != (Reg | ((Rex & 4) << 1)) ||
++                 !Op->Src[1].IsNone()) return Stop();
++      // BTOp masks the index by width and replaces CF with the old bit.
++      return CheckedMode::Native;
++    }
++  }
+   // Plain BSF/BSR with at most one REX. In particular, never take the

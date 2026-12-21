@@ -1,0 +1,72 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -323,2 +323,40 @@
+     return CheckedMode::Native;
++  }
++  // Only 66 BSF/BSR and [66] F3 POPCNT/TZCNT/LZCNT. F3 must be
++  // the last mandatory prefix so the decoder selects its REP table.
++  if (Is64BitMode && Offset + Op->InstSize <= 4096 && (Bytes[0] == 0x66 || Bytes[0] == 0xf3)) {
++    const bool Partial = Bytes[0] == 0x66;
++    unsigned Pos = Partial;
++    const bool Count = Pos < Op->InstSize && Bytes[Pos] == 0xf3;
++    Pos += Count;
++    const unsigned Rex = Pos < Op->InstSize && (Bytes[Pos] & 0xf0) == 0x40 ? Bytes[Pos] : 0;
++    Pos += Rex != 0;
++    if (Pos + 3 == Op->InstSize && Bytes[Pos] == 0x0f &&
++        ((Bytes[Pos + 1] & 0xfe) == 0xbc || (Count && Bytes[Pos + 1] == 0xb8))) {
++      const unsigned Code = Bytes[Pos + 1];
++      const unsigned RM = Bytes[Pos + 2];
++      const unsigned Width = Partial ? 2 : (Rex & 8) ? 8 : 4;
++      if ((Partial && (Rex & 8)) || RM < 0xc0 || Op->OPRaw != Code || Op->ModRM != RM ||
++          !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++          !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != (((RM >> 3) & 7) | ((Rex & 4) << 1)) ||
++          !Op->Src[0].IsGPR() || Op->Src[0].Data.GPR.GPR != ((RM & 7) | ((Rex & 1) << 3)) ||
++          !Op->Src[1].IsNone() || !Op->Src[2].IsNone() ||
++          GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
++      if (!Count) {
++        // Capture before a possible alias. Unicorn uses logical input
++        // flags and preserves the old word when the source is zero.
++        Ref Value = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
++        if (Code == 0xbc) BSFOp(Op);
++        else BSROp(Op);
++        SetNZP_ZeroCV(OpSize::i16Bit, Value);
++        SetAFAndFixup(Constant(0));
++      } else if (Code == 0xb8) {
++        PopcountOp(Op);
++      } else {
++        if (Code == 0xbc) TZCNT(Op);
++        else LZCNT(Op);
++        ZeroPF_AF(); // Match Unicorn CC_OP_BMILG for undefined flags.
++      }
++      return CheckedMode::Memory;
++    }
+   }
+@@ -507,2 +545,19 @@
+     const bool Map2 = C4 && (Bytes[1] & 31) == 2;
++    // PEXT/PDEP read data from vvvv and the mask from r/m, preserving flags.
++    // Pinned Unicorn consumes a full 64-bit mask and writes a full GPR for
++    // PDEP32. Keep that form on the reference path pending backend parity.
++    if (Map2 && Opcode == 0xf5 && PP == 3 && !(Ctrl & 128)) return Stop();
++    if (Map2 && Opcode == 0xf5 && (PP == 2 || PP == 3)) {
++      const unsigned Width = Ctrl & 128 ? 8 : 4;
++      const unsigned RM = Bytes[4];
++      const unsigned Dest = ((RM >> 3) & 7) | ((~Bytes[1] & 128) >> 4);
++      const unsigned Mask = (RM & 7) | ((~Bytes[1] & 32) >> 2);
++      if (Op->InstSize != 5 || (Ctrl & 4) || RM < 0xc0 || Op->OP != (0x4f5 | (PP << 8)) ||
++          !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) || Op->ModRM != RM ||
++          !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != Dest ||
++          !Op->Src[0].IsGPR() || Op->Src[0].Data.GPR.GPR != ((~Ctrl >> 3) & 15) ||
++          !Op->Src[1].IsGPR() || Op->Src[1].Data.GPR.GPR != Mask || !Op->Src[2].IsNone() ||
++          GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
++      return CheckedMode::Native;
++    }
+     if (Map2 && Opcode == 0xf7) {
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -775,4 +775,5 @@
+     mov(EmitSize, Dest, 0);
+-    (void)cbz(EmitSize, OrigMask, &Done);
++    // Dest can alias OrigMask. Only its snapshot survives zeroing.
++    (void)cbz(EmitSize, Mask, &Done);
+
+     // Setup for first iteration

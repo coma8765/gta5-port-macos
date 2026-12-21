@@ -1,0 +1,108 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -97,4 +97,4 @@
+   virtual const uint8_t* CheckedCodePage(uint64_t Page) { return nullptr; }
+-  // Permit a second immutable page only to finish a canonical B8+rd or
+-  // 8B MOV. Each mapping has its own host allocation. No other decoder
++  // Permit a second immutable page only to finish a canonical B8+rd,
++  // 8B MOV or scalar VEX memory move. No other decoder
+   // gains access to continuation bytes, including on speculative paths.
+@@ -110,2 +110,10 @@
+     };
++    if (Byte(0) == 0xc4 || Byte(0) == 0xc5) {
++      const bool C4 = Byte(0) == 0xc4;
++      const unsigned N = C4 ? 3 : 2;
++      if ((C4 && (Byte(1) & 31) != 1) || Byte(N + 1) >= 0xc0) return nullptr;
++      const unsigned Ctrl = Byte(N - 1) & 127;
++      const bool Scalar = (Byte(N) == 0x10 || Byte(N) == 0x11) && (Ctrl == 0x7a || Ctrl == 0x7b);
++      return Scalar || (Byte(N) == 0x6e && Ctrl == 0x79) ? Tail : nullptr;
++    }
+     const bool Word = Byte(0) == 0x66;
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -308,3 +308,5 @@
+     const auto* Tail = CTX->SyscallHandler->CheckedMoveContinuation(Op->PC);
+-    if (!Tail || Suffix != 1 || (Op->OPRaw != 0x8b && (Op->OPRaw & 0xf8) != 0xb8)) return Stop();
++    const bool VexMove = (Bytes[0] == 0xc4 || Bytes[0] == 0xc5) &&
++                         (Op->OP == 0x210 || Op->OP == 0x211 || Op->OP == 0x310 || Op->OP == 0x311 || Op->OP == 0x16e);
++    if (!Tail || Suffix != 1 || (!VexMove && Op->OPRaw != 0x8b && (Op->OPRaw & 0xf8) != 0xb8)) return Stop();
+     const unsigned First = 4096 - Offset;
+@@ -607,3 +609,7 @@
+     const bool LowStore = Opcode == 0x13 && PP <= 1 && !(C4 && (Ctrl & 128));
+-    const bool Write = Opcode == 0x11 || Opcode == 0x29 || Opcode == 0x7f || LowStore;
++    const bool IntegerMove = Map == 1 && PP == 1 && (Opcode == 0x6e || Opcode == 0x7e);
++    const bool QuadMove = Map == 1 && ((PP == 2 && Opcode == 0x7e) || (PP == 1 && Opcode == 0xd6));
++    const bool ShortMemory = Memory && (IntegerMove || QuadMove);
++    const bool Write = Opcode == 0x11 || Opcode == 0x29 || Opcode == 0x7f || LowStore ||
++                       (IntegerMove && Opcode == 0x7e) || (QuadMove && Opcode == 0xd6);
+     const auto& Source = Op->Src[Scalar ? 1 : 0];
+@@ -612,3 +618,4 @@
+     const bool Wide = Ctrl & 4;
+-    const unsigned Width = LowStore ? 8 : Scalar ? (PP == 2 ? 4 : 8) : (Wide ? 32 : 16);
++    const unsigned Width = IntegerMove ? (C4 && (Ctrl & 128) ? 8 : 4) : (QuadMove || LowStore) ? 8 :
++                           Scalar ? (PP == 2 ? 4 : 8) : (Wide ? 32 : 16);
+     const bool Packed = (PP <= 1 && (Opcode == 0x10 || Opcode == 0x11)) ||
+@@ -620,3 +627,7 @@
+     const bool KeepHigh = !Wide && !(Memory && (Bytes[N + 1] & 7) == 4 && PP == 2 && Opcode == 0x6f);
+-    const bool RegisterMove = !Memory && (Scalar || Packed);
++    // vector_step clears YMMH on VMOVD loads and on VMOVQ loads
++    // without SIB or an extended index. The other qword loads use SSE.
++    const bool ClearHigh = ShortMemory && !Write &&
++                           (Width == 4 || ((Bytes[N + 1] & 7) != 4 && (!C4 || (Bytes[1] & 64))));
++    const bool RegisterMove = !Memory && (Scalar || Packed || QuadMove);
+     uint64_t Inputs = 0, Outputs = 0;
+@@ -847,3 +858,6 @@
+           !(Mem.IsGPRDirect() || Mem.IsGPRIndirect() || Mem.IsSIB() || Mem.IsRIPRelative()) || !Reg.IsGPR()) return Stop();
+-      if ((Scalar || LowStore) ? Wide : (!Packed || GetSrcSize(Op) != Width || GetDstSize(Op) != Width)) return Stop();
++      if (ShortMemory) {
++        if (Wide || bool(Op->Flags & FLAG_OPTION_AVX_W) != Int64 ||
++            (Write ? GetDstSize(Op) : GetSrcSize(Op)) != Width) return Stop();
++      } else if ((Scalar || LowStore) ? Wide : (!Packed || GetSrcSize(Op) != Width || GetDstSize(Op) != Width)) return Stop();
+       const auto Mask = VectorBit(Reg.Data.GPR.GPR);
+@@ -851,3 +865,3 @@
+       if (Mask != (1ULL << Index)) return Stop();
+-      if (Write || KeepHigh) Inputs = Mask;
++      if (Write || (KeepHigh && !ClearHigh)) Inputs = Mask;
+       if (!Write) Outputs = Mask;
+@@ -883,6 +897,10 @@
+         if (!VectorBit(Dst) || !VectorBit(From)) return Stop();
+-        if (Scalar) {
+-          // SSE merges with the old destination. Only admit VEX forms
+-          // whose explicit merge operand agrees with that behavior.
+-          if (Wide || Src != Dst) return Stop();
++        if (Scalar || QuadMove) {
++          // The reference merges scalar moves into the old destination
++          // even for a distinct encoded vvvv. Opcode 11 reverses reg/rm.
++          const unsigned RM = (Op->ModRM & 7) | (C4 ? ((~Bytes[1] & 32) >> 2) : 0);
++          if (Wide || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++              VectorBit(Dst) != (1ULL << (Write ? RM : FPIndex)) ||
++              VectorBit(From) != (1ULL << (Write ? FPIndex : RM))) return Stop();
++          if (Scalar ? VectorBit(Src) != (1ULL << Merge) : Merge || !Op->Src[1].IsNone()) return Stop();
+         } else if ((Ctrl & 0x78) != 0x78 || !Op->Src[1].IsNone() ||
+@@ -933,4 +951,7 @@
+         Outputs = VectorBit(Dst); // VMOVD/Q from GPR, zeroing all remaining lanes
+-      } else if ((Ctrl & 0x7f) == 0x79 && Opcode == 0x7e && !(C4 && (Ctrl & 128)) && Dst < 16 && VectorBit(Src)) {
+-        Inputs = VectorBit(Src); // VMOVD to r32. W=1 is delegated by Unicorn.
++      } else if (IntegerMove && (Ctrl & 0x7f) == 0x79 && Opcode == 0x7e) {
++        const unsigned RM = (Bytes[N + 1] & 7) | (C4 ? ((~Bytes[1] & 32) >> 2) : 0);
++        if (Dst != RM || VectorBit(Src) != (1ULL << FPIndex) || GetDstSize(Op) != Width ||
++            !Op->Src[1].IsNone() || !Op->Src[2].IsNone() || Op->ModRM != Bytes[N + 1]) return Stop();
++        Inputs = VectorBit(Src); // VMOVD/Q to a GPR
+       } else {
+@@ -1236,6 +1257,6 @@
+       CheckedSuffix = Suffix;
+-      const bool Unaligned = Scalar || LowStore || Opcode == 0x10 || Opcode == 0x11 ||
++      const bool Unaligned = ShortMemory || Scalar || LowStore || Opcode == 0x10 || Opcode == 0x11 ||
+                              (PP == 2 && (Opcode == 0x6f || Opcode == 0x7f));
+       CheckedMemoryPointer = CheckedRAM(Op, Mem, Width, Write, Unaligned);
+-      if (Scalar || LowStore || (KeepHigh && !Write)) {
++      if (ShortMemory || Scalar || LowStore || (KeepHigh && !Write)) {
+         const auto Index = Reg.Data.GPR.GPR - X86State::REG_XMM_0;
+@@ -1248,2 +1269,3 @@
+           AVX128_StoreXMMRegister(Index, _LoadMemFPRAutoTSO(Size, CheckedMemoryPointer), false);
++          if (ClearHigh) AVX128_StoreXMMRegister(Index, LoadZeroVector(OpSize::i128Bit), true);
+         }
+@@ -1257,2 +1279,3 @@
+       Ref Low = AVX128_LoadXMMRegister(Src, false);
++      if (QuadMove) Low = _VMov(OpSize::i64Bit, Low);
+       if (Scalar) {
