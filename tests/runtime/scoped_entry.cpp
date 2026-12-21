@@ -1,6 +1,7 @@
 #include "scoped_entry.hpp"
 #include "runtime/session.hpp"
 #include "services/defaults.hpp"
+#include "services/scoped_agc.hpp"
 #include "services/init_env.hpp"
 
 #include <iostream>
@@ -206,6 +207,137 @@ struct Application {
     }
 };
 
+void scoped_defaults() {
+    using services::ScopedAgc;
+    using services::Defaults;
+    using Result = cpu::CopyResult;
+    auto guest = cpu::unicorn();
+    auto& memory = guest->memory();
+    ScopedAgc::map(*guest);
+    ScopedAgc agc;
+    constexpr uint64_t state = 0x300000 + page - 32, mode = 0x310000;
+    guest->map(0x300000, page, 4);
+    guest->map(mode, page, 6);
+    std::array<uint8_t, 32> opaque;
+    opaque.fill(0xa5);
+    guest->write(state, opaque);
+    auto read = [&]<class T = uint64_t>(uint64_t addr, T = {}) {
+        std::array<uint8_t, sizeof(T)> bytes{};
+        check(memory.read(addr, bytes) == Result::ok, "AGC defaults unreadable");
+        return std::bit_cast<T>(bytes);
+    };
+    auto rejects = [](std::string_view reason, auto operation) {
+        try { operation(); }
+        catch (const std::runtime_error& error) {
+            if (error.what() == reason) return;
+            throw;
+        }
+        throw std::runtime_error("invalid AGC setup accepted");
+    };
+    rejects("agc_not_initialized", [&] { agc.trinity(memory, mode); });
+    rejects("unsupported_agc_version", [&] { agc.initialize(memory, 0, 8); });
+    rejects("unsupported_agc_version", [&] { agc.get(*guest, 8, false); });
+    rejects("invalid_agc_setup", [&] { agc.get(*guest, 7, false); });
+    // Commands.cpp:1346-55 verifies that the legacy entry ignores its first argument.
+    for (auto ignored : std::array<uint64_t, 4>{0, 1, state + 1, UINT64_MAX}) {
+        ScopedAgc fresh;
+        check(!fresh.initialize(memory, ignored, 7) &&
+              fresh.get(*guest, 7, false) == ScopedAgc::public_base, "AGC v7 inspected ignored argument");
+    }
+    rejects("invalid_agc_setup", [&] { agc.get(*guest, 7, true); });
+    check(!agc.initialize(memory, state, 0x100000007ULL) &&
+          agc.get(*guest, 0x100000007ULL, false) == ScopedAgc::public_base &&
+          !agc.initialize(memory, state, 7) &&
+          read(state, opaque) == opaque, "AGC v7 changed opaque state");
+    guest->write(mode, std::array<uint8_t, 2>{1, 0x55});
+    check(!agc.trinity(memory, mode) && read(mode, uint16_t{}) == 0x5500, "AGC v7 Trinity output");
+    rejects("invalid_agc_setup", [&] { agc.get(*guest, 13, true); });
+    rejects("agc_state_unreadable", [&] { agc.initialize(memory, 0, 13); });
+    rejects("unsupported_agc_state", [&] { agc.initialize(memory, state, 13); });
+    rejects("invalid_agc_setup", [&] { agc.get(*guest, 13, false); });
+
+    // Independent samples from AnyPS5 7251c7a8 Command/include/RegisterDefaultsData.hpp.
+    // For each populated bank check its last slot, compact record and final pair.
+    using Pair = std::array<uint32_t, 2>;
+    using Record = std::array<uint32_t, 3>;
+    struct Bank {
+        uint32_t count, slots, last_offset;
+        Record last_type;
+        Pair first, last;
+    };
+    constexpr Bank external[] = {
+        {489, 78, 487, {0x078d7060, 0x40934, 0}, {0x202, 0x00cc0010}, {0x82, 0x40004000}},
+        {159, 29, 127, {0xbdf02a4c, 0x800471, 0}, {0x212, 0}, {0x2b, 0}},
+        {55, 20, 52, {0x036ac8a6, 0xc044e, 0}, {0x41f, 0}, {0x25e, 0}},
+        {}
+    };
+    constexpr Bank local[] = {
+        {4, 4, 3, {0xf58fea31, 0x4040c, 0}, {0xe, 2}, {0x1b5, 1}},
+        {15, 15, 14, {0xd9e6d9f7, 0x40439, 0}, {0x216, UINT32_MAX}, {1, 3}},
+        {},
+        {6, 3, 3, {0x929fd95d, 0x40c0b, 0}, {0x26c, 0}, {0x262, 0}}
+    };
+    std::array<uint8_t, 1> byte{};
+    auto readonly = [&](uint64_t address) {
+        check(memory.write(address, byte) == Result::protected_access, "writable AGC v7 data");
+    };
+    for (bool internal : {false, true}) {
+        const auto base = agc.get(*guest, 7, internal);
+        check(base == (internal ? 0x51600000 : 0x51400000) && read(base + 48) == base + 64 &&
+              read(base + 56) == (internal ? 22u : 127u), "AGC v7 descriptor");
+        readonly(base);
+        readonly(base + 64);
+        for (size_t offset = 0x4000; offset < 0x8000; offset += page)
+            check(memory.read(base + offset, byte) == Result::unmapped, "AGC v7 descriptor guard");
+        size_t index = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            const auto& bank = internal ? local[i] : external[i];
+            const auto table = read(base + i * 8);
+            check(read(base + 32 + 4 * i, uint32_t{}) == bank.count, "AGC v7 bank count");
+            if (!bank.slots) {
+                check(!table, "AGC v7 empty bank");
+                continue;
+            }
+            const auto end = base + (3 + 2 * i) * 0x4000;
+            const auto first = end - 8 * bank.count;
+            check(table == base + 4096 + index * 8 && read(table) == first &&
+                  read(table + 8 * (bank.slots - 1)) == first + 8 * bank.last_offset,
+                  "AGC v7 slot offsets");
+            index += bank.slots;
+            check(read(base + 64 + 12 * (index - 1), Record{}) == bank.last_type &&
+                  read(first, Pair{}) == bank.first && read(end - 8, Pair{}) == bank.last,
+                  "AGC v7 compact record or register pair");
+            readonly(table);
+            readonly(first);
+            readonly(end - 1);
+            for (size_t j = 0; j < 0x4000; j += page)
+                check(memory.read(end + j, byte) == Result::unmapped, "AGC v7 missing guard");
+        }
+        check(agc.get(*guest, 7, internal) == base, "AGC v7 unstable address");
+    }
+    guest->write(state, std::array<uint8_t, 32>{0, 0, 0, 0, 1});
+    rejects("unsupported_agc_version", [&] { agc.initialize(memory, state, 0x10000000dULL); });
+    rejects("unsupported_agc_version", [&] { agc.get(*guest, 0x10000000dULL, false); });
+    check(!agc.initialize(memory, state, 13) &&
+          agc.get(*guest, 13, false) == Defaults::public_base &&
+          agc.get(*guest, 13, true) == Defaults::internal_base, "AGC v13 compatibility");
+    // Loader writes bypass guest permissions. Revalidate all exposed storage on lookup.
+    const auto base = ScopedAgc::public_base;
+    for (auto address : {base + 56, base + 64, base + 4096, base + 0xc000 - 8}) {
+        const auto saved = read(address, uint8_t{});
+        guest->write(address, std::array<uint8_t, 1>{uint8_t(saved ^ 1)});
+        rejects("invalid_agc_defaults", [&] { agc.get(*guest, 7, false); });
+        check(agc.get(*guest, 7, true) == ScopedAgc::internal_base &&
+              agc.get(*guest, 13, false) == Defaults::public_base, "AGC defaults share backing");
+        guest->write(address, std::array<uint8_t, 1>{saved});
+        check(agc.get(*guest, 7, false) == base, "AGC defaults restoration");
+    }
+    check(!guest->began_execution(), "AGC defaults executed guest code");
+    auto collision = cpu::unicorn();
+    collision->map(ScopedAgc::public_base + 0xf000, page, 4);
+    rejects("agc_defaults_guard_collision", [&] { ScopedAgc::map(*collision); });
+}
+
 auto registers(const cpu::Registers& r) {
     return std::array{r.rip, r.rsp, r.fs, r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp};
 }
@@ -253,6 +385,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 }
 
 int main() try {
+    scoped_defaults();
     const auto objects = backing();
     {
         Application sample(objects);
@@ -304,7 +437,11 @@ int main() try {
               "wrong AGC defaults relocation or trap");
         auto& memory = guest->memory();
         std::array<uint8_t, 1> marker{0xa5};
+        services::ScopedAgc agc;
+        check(!agc.initialize(memory, bias + data + 256, 7), "AGC v7 fixture state");
         for (bool local : {false, true}) {
+            check(agc.get(*guest, 7, local) == (local ? 0x51600000 : 0x51400000),
+                  "missing prepared v7 defaults");
             const auto base = services::Defaults::get(*guest, 13, local);
             check(base == (local ? 0x51200000 : 0x51000000) &&
                   memory.write(base, marker) == cpu::CopyResult::protected_access &&
@@ -378,7 +515,8 @@ int main() try {
           "missing tail or object relocation");
     std::array<uint8_t, 1> byte{};
     auto& mem = engine->memory();
-    for (auto base : {services::Defaults::public_base, services::Defaults::internal_base})
+    for (auto base : {services::Defaults::public_base, services::Defaults::internal_base,
+                      services::ScopedAgc::public_base, services::ScopedAgc::internal_base})
         check(mem.read(base, byte) == cpu::CopyResult::unmapped, "unrequested AGC defaults mapped");
     check(mem.read(bias + 0x5080, byte) != cpu::CopyResult::ok &&
           mem.write(guard, byte) == cpu::CopyResult::protected_access &&

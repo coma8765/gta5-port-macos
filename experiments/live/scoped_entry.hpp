@@ -2,6 +2,7 @@
 
 #include "scoped_providers.hpp"
 #include "services/protection.hpp"
+#include "services/scoped_agc.hpp"
 #include "loader/initializers.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/startup.hpp"
@@ -230,7 +231,8 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     if (needs_defaults) {
         // Defaults::map uses a descriptor, gap and five data/guard pairs.
         constexpr uint64_t extent = 12 * 0x4000;
-        for (auto base : {services::Defaults::public_base, services::Defaults::internal_base})
+        for (auto base : {services::Defaults::public_base, services::Defaults::internal_base,
+                          services::ScopedAgc::public_base, services::ScopedAgc::internal_base})
             reserve(base, base + extent);
     }
     for (const auto& s : m.segments) {
@@ -244,7 +246,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
 
     objects.map(engine);
     if (needs_locale) map_locale_tables(engine);
-    if (needs_defaults) services::Defaults::map(engine);
+    if (needs_defaults) services::ScopedAgc::map(engine);
     engine.map(scoped_errno_address, page, 6);
     engine.write(scoped_errno_address, std::array<uint8_t, 4>{});
     std::array<uint8_t, 8> canary;
