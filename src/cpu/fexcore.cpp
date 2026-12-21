@@ -1,6 +1,7 @@
 #include "fexcore.hpp"
 #include "fex_code.hpp"
 #include "fex_profile.hpp"
+#include "fex_checked_plan.hpp"
 #include "fex_state.hpp"
 #include "fex_address.hpp"
 #include "fex_fp_helper.hpp"
@@ -617,6 +618,7 @@ struct FexExecutor::Impl {
     uint64_t refills{};
     bool aot{}, prepared{};
     FexProfile profile;
+    FexCheckedPlan checked_plan;
     uint64_t compiled{}, precompiled_insns{};
     struct Cost { uint64_t calls{}, instructions{}, ns{}; };
     // The second half labels retained intervals with the historical probe
@@ -1196,6 +1198,7 @@ struct FexExecutor::Impl {
             if (run.Entered) chained += run.Entered - 1;
             if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
             const auto retired = limit - run.Remaining;
+            if (retired && checked_plan.recording) checked_plan.observe(r.pc);
             native += retired;
             r.remaining -= retired;
             r.pc = cpu.rip;
@@ -1411,6 +1414,7 @@ struct FexExecutor::Impl {
             std::fprintf(stderr, "FEX_AOT instructions=%llu\n", precompiled_insns);
         }
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
+        try { checked_plan.save(); } catch (...) { std::fprintf(stderr, "FEX_CHECKED_PLAN save_failed\n"); }
         if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
 #endif
         ctx->DestroyThread(thread);
@@ -1443,6 +1447,7 @@ void FexExecutor::invalidate() {
     // guest-PC lookups, including cached branch edges, must be discarded.
     impl->slots.fill({});
     if (impl->vector_hints) impl->vector_hints->fill(0);
+    impl->checked_plan.recording = false; // Text no longer matches the training digest.
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
 #endif
@@ -1495,10 +1500,29 @@ void FexExecutor::frame(uint64_t sequence) {
     );
 }
 bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
-    if (!impl->aot || impl->prepared) return false;
-    impl->precompile([&] {
+    auto stop = [&] {
         return std::atomic_ref(cancelled).load() || std::chrono::steady_clock::now() >= limit;
-    });
+    };
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    auto& x = *impl;
+    if (x.hooks.guest && x.checked_plan.pending && !x.coverage_after) {
+        const auto multi = FEXCore::Config::Get(FEXCore::Config::CONFIG_MULTIBLOCK);
+        unsigned settings = (multi && **multi == "1") | (x.primary_execution << 1) |
+                            (x.banks << 2) | (x.profit << 3);
+#ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
+        settings |= x.hooks.run.PrecisePolls << 4;
+#endif
+#ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
+        settings |= x.hooks.run.PrefixPolls << 5;
+#endif
+        return x.checked_plan.prepare(x.memory, settings, stop, [&](uint64_t pc) {
+            x.ctx->CompileRIP(x.thread, pc);
+            x.used = x.hooks.run.CompiledBlocks; // Include warmed code in invalidation.
+        });
+    }
+#endif
+    if (!impl->aot || impl->prepared) return false;
+    impl->precompile(stop);
     return true;
 }
 void FexExecutor::begin() {
