@@ -1426,6 +1426,11 @@ struct FexExecutor::Impl {
             const auto* range = std::getenv("PS5_FEX_RANGE_REUSE");
             hooks.run.RangeReuse = range && std::string_view(range) == "1";
 #endif
+#ifdef FEXCORE_CHECKED_RETAIN_FLAGS_V1
+            const auto* retain = std::getenv("PS5_FEX_RETAIN_FLAGS");
+            hooks.run.RetainFlags = retain && std::string_view(retain) == "1";
+            if (hooks.run.RetainFlags) std::fprintf(stderr, "FEX_RETAIN_FLAGS 1\n");
+#endif
             const auto* primary = std::getenv("PS5_FEX_PRIMARY");
             primary_execution = primary && std::string_view(primary) == "1";
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
@@ -1517,6 +1522,10 @@ struct FexExecutor::Impl {
 #endif
         if (lazy_state)
             std::fprintf(stderr, "FEX_LAZY_STATE resumes=%llu spills=%llu\n", resumes, spills);
+#ifdef FEXCORE_CHECKED_RETAIN_FLAGS_V1
+        if (hooks.guest && hooks.run.RetainFlags)
+            std::fprintf(stderr, "FEX_SHARED_FLAG_GUARDS %llu\n", hooks.run.SharedFlagGuards);
+#endif
         if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
 #endif
         ctx->DestroyThread(thread);
@@ -1683,7 +1692,8 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
         for (const char* name : {"PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
                                  "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
                                  "PS5_FEX_LINK_REGIONS", "PS5_FEX_JUMPMEM", "PS5_FEX_FP_HELPER",
-                                 "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS", "PS5_FEX_ADMIT", "PS5_FEX_FUSE_TEST"}) {
+                                 "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS", "PS5_FEX_ADMIT",
+                                 "PS5_FEX_FUSE_TEST", "PS5_FEX_RETAIN_FLAGS"}) {
             const auto* option = std::getenv(name);
             if (option && std::string_view(option) == "1") settings |= 1u << bit;
             ++bit;

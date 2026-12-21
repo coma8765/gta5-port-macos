@@ -1,0 +1,110 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 6d9f989..f0ea2f5 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -134,6 +134,9 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+         str(VTMP1.Q(), STATE, offsetof(Core::CpuStateFrame, State.avx_high) + (Slot - 48) * 16);
+       }
+     }
++    // All sources have been saved and PF has been restored. This copy
++    // cannot destroy another input or disturb the live NZCV bits.
++    if (Op->SharedAF) mov(X, StaticRegisters[17], StaticRegisters[16]);
+     if (Bytes) add(X, SP, SP, Bytes);
+     if (Op->FlipCarry) {
+       mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 56e74c3..fd30e38 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -308,7 +308,13 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+   constexpr uint64_t LazyNZCV = 1ULL << 18;
+   constexpr uint64_t Supported = 0xffffffff0003ffffULL;
+   const auto Dirty = RegCache.Written;
+-  const auto Snapshot = Dirty | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
++  // Count physical guard inputs. Only omit AF when both raw flags are
++  // dirty and backed by exactly the same SSA value at this cut.
++  constexpr uint64_t AFBit = 1ULL << AFIndex;
++  constexpr uint64_t PairBits = (1ULL << PFIndex) | AFBit;
++  const bool SharedAF = Run->RetainFlags && (Dirty & PairBits) == PairBits &&
++                        RegCache.Value[PFIndex] == RegCache.Value[AFIndex];
++  const auto Snapshot = (Dirty & ~(SharedAF ? AFBit : 0)) | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
+   if (Run->FastGuards && Is64BitMode && GetGuestVectorLength() == OpSize::i128Bit &&
+       !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) && std::popcount(Snapshot) <= 4 &&
+       // With x24 reserved, leave one of five dynamic GPRs available
+@@ -321,8 +327,9 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+       const auto Slot = std::countr_zero(Bits);
+       Values[N++] = Slot == 18 ? CachedNZCV : RegCache.Value[Slot];
+     }
++    if (SharedAF) ++Run->SharedFlagGuards;
+     _CheckedGuard(Constant(reinterpret_cast<uint64_t>(Run)), Values[0], Values[1], Values[2], Values[3],
+-                  Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI);
++                  Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI, SharedAF);
+     return;
+   }
+   auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+index b7737a1..3d9b20b 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+@@ -217,6 +217,15 @@ void OpDispatchBuilder::SetAFAndFixup(Ref AF) {
+
+   auto PFRaw = GetRFLAG(FEXCore::X86State::RFLAG_PF_RAW_LOC);
+
++  // AF is bit 4 of AFRaw ^ PFRaw. Share the original result when
++  // clearing AF instead of allocating another result for EOR with zero.
++  const auto Run = CTX->SyscallHandler ? CTX->SyscallHandler->GetCheckedRun() : nullptr;
++  uint64_t Value;
++  if (Run && Run->RetainFlags && IsValueConstant(WrapNode(AF), &Value) && Value == 0) {
++    SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(PFRaw);
++    return;
++  }
++
+   Ref XorRes = _XorShift(OpSize::i32Bit, PFRaw, AF, ShiftType::LSL, 4);
+   SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(XorRes);
+ }
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index f904983..e168772 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -320,7 +320,7 @@
+         "DestSize": "Size",
+         "RAOverride": "2"
+       },
+-      "CheckedGuard GPR:$Run, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry": {
++      "CheckedGuard GPR:$Run, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry, i1:$SharedAF": {
+         "HasSideEffects": true,
+         "Desc": ["A precise cancellation or reservation cut, with materialization only on the exit edge."]
+       },
+diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+index 214602d..8386b00 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -603,7 +603,13 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+         if (IROp->Op == OP_CHECKEDGUARD) {
+           for (auto Kind : {RegClass::GPRFixed, RegClass::FPRFixed}) {
+             auto& Class = Classes[FEXCore::ToUnderlying(Kind)];
+-            for (unsigned R = 0; R < Class.Count; ++R) Class.RegToSSA[R] = CodeNode;
++            for (unsigned R = 0; R < Class.Count; ++R) {
++              // Shared guards restore both raw flags from an explicit SSA
++              // operand. Allow their fixed registers as preferred destinations
++              // across this edge only. All other barriers still apply.
++              if (Kind == RegClass::GPRFixed && (R == 16 || R == 17) && IROp->C<IROp_CheckedGuard>()->SharedAF) continue;
++              Class.RegToSSA[R] = CodeNode;
++            }
+           }
+         }
+
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index b783fea..bc99620 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -84,6 +84,9 @@ struct CheckedRun {
+ #define FEXCORE_CHECKED_ADMISSION_V1 1
+   bool Admit{}; // immutable for the lifetime of compiled code
+   bool UsesSuffixMask(uint64_t Count) const { return Admit && PrefixPolls && Count > 1 && Count <= 64; }
++#define FEXCORE_CHECKED_RETAIN_FLAGS_V1 1
++  bool RetainFlags{};
++  uint64_t SharedFlagGuards{}; // translation count, not guest retirements
+ };
+
+ struct ExecutableRangeInfo {
