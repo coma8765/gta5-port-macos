@@ -15,7 +15,7 @@ using namespace std::chrono_literals;
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr uint64_t code = 0x1bf000, body = code + 32, loop = code + 128;
-constexpr uint64_t loads = code + 192, edge = code + 4096, data = edge + 4096;
+constexpr uint64_t loads = code + 192, edge = code + 4096, data = edge + 8192;
 constexpr uint64_t alias = 64 * 4096; // same mask bit on another page
 
 auto state(const Exit& e) {
@@ -42,7 +42,10 @@ int main() try {
         0x83,0xc2,1, 0x8b,0x37, 0x01,0xf2, 0x89,0x57,8, 0xcc,
     };
     for (auto* cpu : {ref.get(), trial.get()}) {
-        cpu->map(code, 8192, 5);
+        // Service checkpoints require executable mappings even for deliberate misses.
+        cpu->map(code, 3 * 4096, 5);
+        cpu->map(code - alias, 8192, 5);
+        cpu->map(code + alias, 8192, 5);
         cpu->map(data, 4096, 6);
         cpu->write(code, head);
         cpu->write(body, tail);
