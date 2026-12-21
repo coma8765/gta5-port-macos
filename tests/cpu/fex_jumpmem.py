@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
-           PS5_FEX_AOT_CACHE="", PS5_FEX_COVERAGE="0", PS5_FEX_PROFIT="0")
+           PS5_FEX_JUMPMEM="1", PS5_FEX_AOT_CACHE="", PS5_FEX_COVERAGE="0", PS5_FEX_PROFIT="0")
 run = subprocess.run([sys.argv[1]], stderr=subprocess.PIPE, text=True, env=env)
 if run.returncode == 77:
     sys.exit(77)

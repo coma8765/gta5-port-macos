@@ -1361,6 +1361,10 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+            const auto* jumps = std::getenv("PS5_FEX_JUMPMEM");
+            hooks.run.EnableJumpPages = jumps && std::string_view(jumps) == "1";
+#endif
 #ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
             const auto* range = std::getenv("PS5_FEX_RANGE_REUSE");
             hooks.run.RangeReuse = range && std::string_view(range) == "1";

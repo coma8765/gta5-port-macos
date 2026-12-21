@@ -1,10 +1,11 @@
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
-@@ -62,4 +62,7 @@
+@@ -62,4 +62,8 @@
    // One indirect operand across checked control-flow and stack guards.
    uint64_t BranchOperand{};
 +#define FEXCORE_CHECKED_JUMP_PAGES_V1 1
 +  // Positive immutable guest text page bases. Zero is never a hit.
++  bool EnableJumpPages{};
 +  uint64_t JumpPages[64]{};
  #define FEXCORE_CHECKED_PRECISE_POLLS_V1 1
    // Compile-time policy. Invalidate old code before changing it.
@@ -14,8 +15,8 @@
        auto Hit = CreateNewCodeBlockAfter(GetCurrentBlock());
        auto Miss = CreateNewCodeBlockAfter(Hit);
 -      CondJump(Bad, Miss, Hit, CondClass::NEQ);
-+      const bool MemoryJump = Group == 4 && !Src.IsGPR();
 +      auto* Run = CTX->SyscallHandler->GetCheckedRun();
++      const bool MemoryJump = Run->EnableJumpPages && Group == 4 && !Src.IsGPR();
 +      if (MemoryJump) {
 +        // Keep the local interval fast path. Outside it, compare the
 +        // freshly loaded guest target with a positive page proof. Index
