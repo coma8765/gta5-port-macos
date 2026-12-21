@@ -1,8 +1,9 @@
-"""Run a local lag-zero gameplay benchmark. Use a new private directory per run.
+"""Run a local gameplay benchmark (zero lag by default). Use a new private directory per run.
 
 Pass the same --marker, --skip, --frames and --dispatches as tools/cpu_bench.py.
 --frames counts steady frames. --load is the first frame of the marker.
 Use --backend unicorn first, then --backend fexcore --reference BASE_RUN.
+For normal one-frame CPU lead, pass --async-gameplay on both runs.
 The existing RT_FRAME unicorn_us field measures the entire CPU engine interval.
 """
 
@@ -209,6 +210,18 @@ def write_fallback_csv(path, steady):
                              100 * row["ns"] / steady["engine_ns"]))
 
 
+def gameplay_options(args):
+    return ["--benchmark-advance", "--long-frame-after", str(args.load - 1),
+            f"--experimental-frame-lag={int(args.async_gameplay)}"]
+
+
+def check_lag(records, lag):
+    require(all(type(f.get("frame_lag")) is int and f["frame_lag"] == lag for f in records),
+            "wrong frame lag")
+    if lag:
+        require(any(f.get("cross_frame") is True for f in records), "no cross-frame progress")
+
+
 def score(args, peers, rss):
     run = args.output
     log = run / "stderr.log"
@@ -231,7 +244,8 @@ def score(args, peers, rss):
     require(all(f["nonblack_pixels"] > 0 for f in records[args.warmup:]), "black gameplay frame")
     times = sorted(r["unicorn_us"] for r in sample[args.skip:])
     warm = result["windows"]["warm"]
-    report = dict(backend=args.backend, first=warm["first"], last=warm["last"],
+    report = dict(backend=args.backend, frame_lag=result["frame_lag"],
+                  cross_frame_count=result["cross_frame_count"], first=warm["first"], last=warm["last"],
                   cpu_median_ms=statistics.median(times) / 1000,
                   cpu_p95_ms=times[math.ceil(.95 * len(times)) - 1] / 1000,
                   cpu_p99_ms=times[math.ceil(.99 * len(times)) - 1] / 1000,
@@ -255,6 +269,7 @@ def score(args, peers, rss):
         base = ref / "stderr.log"
         cpu_bench.compare(base, log, *window_args)
         expected = frames(base)
+        check_lag(expected, result["frame_lag"])
         require(len(expected) == len(records), "frame count changed")
         for a, b in zip(expected, records):
             for key in FRAME_KEYS:
@@ -306,6 +321,8 @@ def coverage_report(args):
     base = ref / "stderr.log"
     cpu_bench.compare(base, log, args.marker, args.skip, args.count, *args.dispatches)
     expected, actual = frames(base), frames(log)
+    for records in (expected, actual):
+        check_lag(records, int(args.async_gameplay))
     require(len(expected) == len(actual) == args.frames, "frame count changed")
     for a, b in zip(expected, actual):
         for key in FRAME_KEYS:
@@ -398,6 +415,8 @@ def main():
     parser.add_argument("--skip", type=int, required=True)
     parser.add_argument("--frames", dest="count", type=int, default=120)
     parser.add_argument("--dispatches", type=int, nargs=2, required=True)
+    parser.add_argument("--async-gameplay", action="store_true",
+                        help="use normal one-frame CPU lead for both control and candidate")
     parser.add_argument("--coverage-only", action="store_true",
                         help="diagnostic single-instruction reentry after warmup, never score timing")
     args = parser.parse_args()
@@ -416,14 +435,26 @@ def main():
                           PS5_FEX_COVERAGE_AFTER=str(args.warmup))
     args.within_ms = 32
     args.capture_unique = False
-    args.custom_args = ["--benchmark-advance", "--long-frame-after", str(args.load - 1),
-                        "--experimental-frame-lag=0"]
+    args.custom_args = gameplay_options(args)
     os.umask(0o077)
     require(bench.output("uname", "-m") == "arm64", "requires Apple silicon")
     power_source = bench.output("pmset", "-g", "batt").splitlines()[0]
     require("lowpowermode 1" not in " ".join(bench.output("pmset", "-g").split()), "low power mode")
     with bench.host_lock() as lease:
         run_locked(args, power_source, lease)
+
+
+def save_inputs(args, run):
+    inputs = dict(image=bench.digest(args.image), shaders=bench.digest(args.shaders / "index.json"),
+                  load=args.load, frames=args.count, marker=args.marker, skip=args.skip,
+                  dispatches=args.dispatches)
+    # Keep existing zero-lag control manifests byte-identical.
+    if args.async_gameplay:
+        inputs["frame_lag"] = 1
+    bench.save(run / "inputs.json", inputs)
+    if args.reference:
+        require((args.reference / "inputs.json").read_bytes() == (run / "inputs.json").read_bytes(),
+                "inputs changed (check --async-gameplay on both runs)")
 
 
 def run_locked(args, power_source, lease):
@@ -441,9 +472,7 @@ def run_locked(args, power_source, lease):
     cmd += ["--experimental-realtime", args.shaders.resolve(), "--headless-audio",
             "--realtime-gameplay", run / "observations", "--realtime-frames", str(args.frames),
             "--realtime-samples", run / "samples", *args.custom_args]
-    bench.save(run / "inputs.json", dict(image=bench.digest(args.image),
-               shaders=bench.digest(args.shaders / "index.json"), load=args.load,
-               frames=args.count, marker=args.marker, skip=args.skip, dispatches=args.dispatches))
+    save_inputs(args, run)
     bench.save(run / "context.json", dict(binary=bench.digest(binary), command=list(map(str, cmd)),
                power_source=power_source, interactive_peer=bool(idle), model=bench.output("sysctl", "-n", "machdep.cpu.brand_string"), power=bench.output("pmset", "-g")))
     peers = 0

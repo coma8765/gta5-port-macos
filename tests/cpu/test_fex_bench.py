@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import fex_bench as bench
@@ -27,6 +28,47 @@ def sample(seq, a, b=None):
     if b is not None:
         buckets["repeat_pc.memory_gpu"] = b
     return f"FEX_FALLBACK {seq} " + json.dumps(buckets)
+
+
+class GameplayLagTests(unittest.TestCase):
+    def test_lag_manifest_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "image").write_bytes(b"test")
+            (root / "index.json").write_text("{}")
+            args = SimpleNamespace(image=root / "image", shaders=root, load=1804, count=120,
+                                   marker=[1, 2], skip=17, dispatches=[3, 4], reference=None,
+                                   async_gameplay=False)
+            control = root / "control"
+            control.mkdir()
+            bench.save_inputs(args, control)
+            original = dict(image=bench.bench.digest(args.image), shaders=bench.bench.digest(root / "index.json"),
+                            load=1804, frames=120, marker=[1, 2], skip=17, dispatches=[3, 4])
+            self.assertEqual((control / "inputs.json").read_text(), json.dumps(original, indent=2) + "\n")
+            prefix = ["--benchmark-advance", "--long-frame-after", "1803"]
+            self.assertEqual(bench.gameplay_options(args), prefix + ["--experimental-frame-lag=0"])
+            args.async_gameplay = True
+            args.reference = control
+            self.assertEqual(bench.gameplay_options(args), prefix + ["--experimental-frame-lag=1"])
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                bench.save_inputs(args, root)
+            args.reference = None
+            bench.save_inputs(args, control)
+            args.reference = control
+            bench.save_inputs(args, root)
+            args.async_gameplay = False
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                bench.save_inputs(args, root)
+
+    def test_reported_lag(self):
+        bench.check_lag([dict(frame_lag=0)], 0)
+        cross = dict(frame_lag=1, cross_frame=True)
+        bench.check_lag([cross, dict(frame_lag=1)], 1)
+        for bad in ({}, dict(frame_lag=0), dict(frame_lag=True)):
+            with self.assertRaisesRegex(ValueError, "wrong frame lag"):
+                bench.check_lag([cross, bad], 1)
+        with self.assertRaisesRegex(ValueError, "no cross-frame progress"):
+            bench.check_lag([dict(frame_lag=1)], 1)
 
 
 class FallbackTests(unittest.TestCase):
