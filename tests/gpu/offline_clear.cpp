@@ -48,24 +48,28 @@ SubmissionCapture fixture() {
     return c;
 }
 
-Resource run(const SubmissionCapture& c) {
-    const auto events = CommandReducer{}.reduce({c.commands.words, {}});
-    return offline_clear(c, events.at(0));
+CommandEvent dispatch(const SubmissionCapture& c) {
+    return CommandReducer{}.reduce({c.commands.words, {}}).at(0);
 }
 
 void reject(std::string_view reason, auto change) {
     auto c = fixture();
     change(c);
-    try { run(c); }
-    catch (const Error& e) {
-        if (reason == e.reason) return;
-        throw;
+    for (bool inspect : {true, false}) {
+        try {
+            if (inspect) inspect_clear(c, dispatch(c));
+            else offline_clear(c, dispatch(c));
+        } catch (const Error& e) {
+            if (reason == e.reason) continue;
+            throw;
+        }
+        throw std::runtime_error("malformed clear accepted");
     }
-    throw std::runtime_error("malformed clear accepted");
 }
 
 void verify(const SubmissionCapture& c, Pixel expected) {
-    auto result = run(c);
+    inspect_clear(c, dispatch(c));
+    auto result = offline_clear(c, dispatch(c));
     if (result.address != tile || result.bytes.size() != 65536 ||
         !std::ranges::equal(std::span(result.bytes).first(expected.size()), expected) ||
         !std::ranges::all_of(std::span(result.bytes).subspan(expected.size()), [](auto b) { return b == 0x5a; }))
@@ -73,7 +77,7 @@ void verify(const SubmissionCapture& c, Pixel expected) {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     reject("missing_range", [](auto& c) { c.resources.pop_back(); });
     reject("missing_range", [](auto& c) { c.resources[2].bytes.pop_back(); });
     reject("missing_clear_header", [](auto& c) { c.resources[0].bytes[90] = 1; });
@@ -87,7 +91,13 @@ int main() try {
     reject("invalid_clear_move", [](auto& c) { c.resources[1].bytes[32] ^= 8; });
     reject("invalid_clear_store", [](auto& c) { c.resources[1].bytes[52] ^= 1; });
     reject("missing_clear_end", [](auto& c) { c.resources[1].bytes[56] ^= 1; });
+    reject("nonfinite_clear_color", [](auto& c) { c.resources[2].bytes[3] = 0x7f; });
     auto c = fixture();
+    if (argc == 2 && std::string_view(argv[1]) == "--inspect") {
+        const auto before = c;
+        inspect_clear(c, dispatch(c));
+        return c == before ? 0 : 1;
+    }
     verify(c, {0,64,128,255});
     c.commands.words[18] = 0xd1b00f2e;
     verify(c, {128,64,0,255});

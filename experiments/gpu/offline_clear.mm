@@ -139,7 +139,6 @@ Pixel pack(const Channels& color, MTLPixelFormat format) {
             result[i] = std::min(color[i], 255u);
         } else {
             const auto value = std::bit_cast<float>(color[i]);
-            if (!std::isfinite(value)) throw Error{"nonfinite_clear_color", 0};
             const double scaled = std::clamp(double(value), 0., 1.) * 255.;
             const auto whole = static_cast<unsigned>(scaled);
             const auto fraction = scaled - whole;
@@ -224,9 +223,15 @@ kernel void clear_integer(constant uint4& src [[buffer(0)]], constant uint4& map
         return result;
     }
 }
-}
 
-Resource offline_clear(const SubmissionCapture& capture, const CommandEvent& cmd) {
+struct ClearPlan {
+    Address base;
+    std::span<const uint8_t> backing;
+    MTLPixelFormat format;
+    Channels color, routing;
+};
+
+ClearPlan prepare(const SubmissionCapture& capture, const CommandEvent& cmd) {
     // The caller reduces the selected dispatch's contiguous register setup.
     // Check the dispatch boundary in the original, unmodified capture as well.
     const auto& words = capture.commands.words;
@@ -265,7 +270,7 @@ Resource offline_clear(const SubmissionCapture& capture, const CommandEvent& cmd
         (capture.commands.address < base + tile_size &&
          base < capture.commands.address + words.size()*4))
         throw Error{"compute_alias", cmd.offset, base, tile_size, "resource"};
-    Channels color, expected{};
+    Channels color;
     std::memcpy(color.data(), input.data(), sizeof(color));
     // AnyPS5 7251c7a8 SpirvImageEmitter.cpp StoreTexel inverts DST_SEL
     // for stores. R32_UINT accepts X,0,0,1 only. RGBA requires a permutation.
@@ -278,8 +283,21 @@ Resource offline_clear(const SubmissionCapture& capture, const CommandEvent& cmd
         if (component > 3 || (used & (1u << component))) throw Error{"invalid_clear_swizzle", cmd.offset};
         used |= 1u << component;
         routing[component] = channels[i];
-        expected[component] = color[channels[i]];
+        if (format == MTLPixelFormatRGBA8Unorm && !std::isfinite(std::bit_cast<float>(color[channels[i]])))
+            throw Error{"nonfinite_clear_color", cmd.offset, src, 16, "resource"};
     }
+    return {base, backing, format, color, routing};
+}
+}
+
+void inspect_clear(const SubmissionCapture& capture, const CommandEvent& cmd) {
+    prepare(capture, cmd);
+}
+
+Resource offline_clear(const SubmissionCapture& capture, const CommandEvent& cmd) {
+    const auto [base, backing, format, color, routing] = prepare(capture, cmd);
+    Channels expected{};
+    for (size_t i = 0; i < routing.size(); ++i) expected[i] = color[routing[i]];
     const auto reference = pack(expected, format);
     const auto pixel = execute(color, routing, format, reference, cmd.offset);
     if (pixel != reference) throw Error{"clear_verification_failed", cmd.offset, base, reference.size(), "resource"};

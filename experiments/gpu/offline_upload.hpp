@@ -30,31 +30,28 @@ inline std::vector<Word> program(const SubmissionCapture& capture, const Command
     return code;
 }
 
-struct Image {
-    Word width, height, depth, pitch;
-    Resource result;
-    std::vector<bool> written;
+// Decode all reachable fallthrough instructions once. This step uses only
+// instruction words, register definitions and descriptor bounds. It never
+// reads constant values, evaluates lanes or creates an output surface.
+struct Instruction {
+    enum Kind { load, less, select, bit_and, save_exec, branch, scalar_mul,
+                shift_add, multiply, add_three, greater, add, byte_load, store };
+    Kind kind;
+    size_t pc;
+    Word dst{}, x{}, y{}, z{};
 };
 
-// Restricted GFX10 integer compute interpreter. One 8x8 wave per group.
-// EXEC may only shrink. Scalar loads and vector loads need their matching
-// wait before use. A branch may only leave the wave at S_ENDPGM.
-inline void execute(Words code, Bytes constants, Bytes bytes, Image& image,
-                    Word gx, Word gy, Word gz) {
-    using Mask = uint64_t;
-    using Lanes = std::array<Word, 64>;
-    std::array<std::optional<Word>, 128> s{};
-    std::array<Lanes, 16> v{};
-    std::array<bool, 16> defined{}, pending{};
-    std::array<bool, 128> loading{};
-    Mask exec = ~Mask{};
-    std::optional<bool> scc;
-    bool stored = false;
+inline std::vector<Instruction> decode(Words code, size_t constant_bytes) {
+    using enum Instruction::Kind;
+    std::vector<Instruction> ops;
+    enum State { undefined, pending, ready };
+    std::array<State, 108> s{};
+    std::array<State, 16> v{};
+    s[16] = s[17] = s[18] = ready;
+    v[0] = v[1] = ready;
+    bool scc = false, stored = false;
+    std::optional<size_t> exit;
     size_t cursor = 0, pc = 0;
-    s[16] = gx; s[17] = gy; s[18] = gz;
-    defined[0] = defined[1] = true;
-    for (Word i = 0; i < 64; ++i) { v[0][i] = i % 8; v[1][i] = i / 8; }
-
     auto check = [&](bool ok, const char* reason = "unsupported_upload_operand") {
         if (!ok) throw Error{reason, pc};
     };
@@ -62,93 +59,90 @@ inline void execute(Words code, Bytes constants, Bytes bytes, Image& image,
         check(cursor < code.size(), "truncated_upload_instruction");
         return code[cursor++];
     };
-    auto writable = [](Word reg) {
-        return (reg >= 16 && reg <= 101) || reg == 106 || reg == 107;
+    auto scalar = [&](Word reg) {
+        check((reg >= 128 && reg <= 192) || (reg < s.size() && s[reg] == ready),
+              "undefined_upload_sgpr");
     };
-    auto scalar = [&](Word reg) -> Word {
-        if (reg >= 128 && reg <= 192) return reg - 128;
-        check(reg < s.size() && s[reg].has_value() && !loading[reg], "undefined_upload_sgpr");
-        return *s[reg];
-    };
-    auto pair = [&](Word reg) -> Mask {
-        if (reg == 126) return exec;
+    auto pair = [&](Word reg) {
+        if (reg == 126) return;
         check(reg <= 106 && !(reg & 1));
-        return scalar(reg) | (Mask(scalar(reg+1)) << 32);
+        scalar(reg); scalar(reg+1);
     };
-    auto mask = [&](Word reg, Mask bits) {
-        check(writable(reg) && !(reg & 1) && !loading[reg] && !loading[reg+1]);
-        s[reg] = Word(bits); s[reg+1] = Word(bits >> 32);
+    auto set = [&](Word reg, Word count, State value = ready) {
+        check(!(reg % count) && reg >= 16 &&
+              (reg+count <= 102 || (reg >= 106 && reg+count <= 108)));
+        for (Word i = reg; i < reg+count; ++i) {
+            check(s[i] != pending);
+            s[i] = value;
+        }
     };
-    auto src = [&](Word reg, Word lane) -> Word {
+    auto src = [&](Word reg) {
         if (reg < 256) return scalar(reg);
-        reg -= 256;
-        check(reg < v.size() && defined[reg] && !pending[reg], "undefined_upload_vgpr");
-        return v[reg][lane];
+        check(reg-256 < v.size() && v[reg-256] == ready, "undefined_upload_vgpr");
     };
-    auto lanes = [&](auto apply) {
-        for (Word i = 0; i < 64; ++i) if (exec & (Mask{1} << i)) apply(i);
+    auto vector = [&](Word dst, State value = ready) {
+        check(dst < v.size() && v[dst] != pending);
+        v[dst] = value;
     };
-    auto vector = [&](Word dst, auto value) {
-        check(dst < v.size() && !pending[dst]);
-        lanes([&](Word i) { v[dst][i] = value(i); });
-        defined[dst] = true;
-    };
+
     while (cursor < code.size()) {
         pc = cursor;
         const Word op = next();
         const Word a = op & 255, b = (op >> 8) & 255, d = (op >> 16) & 127;
         if (op == 0xbf810000) {
-            check(stored || !exec, "missing_upload_store");
-            return;
+            check(!exit || *exit == pc, "unsupported_upload_branch");
+            check(stored, "missing_upload_store");
+            return ops;
         }
         check(!stored, "unexpected_upload_tail");
         if ((op & ~31u) == 0xbfa00000) continue; // S_INST_PREFETCH
-        if (op == 0xbf8cc07f) { loading.fill(false); continue; } // LGKMCNT(0)
-        if (op == 0xbf8c3f70) { pending.fill(false); continue; } // VMCNT(0)
+        if (op == 0xbf8cc07f) { std::ranges::replace(s, pending, ready); continue; } // LGKMCNT(0)
+        if (op == 0xbf8c3f70) { std::ranges::replace(v, pending, ready); continue; } // VMCNT(0)
         const auto smem = op & ~0x1fc0u;
         if (smem == 0xf4200006 || smem == 0xf4240006 || smem == 0xf4280006) {
-            // S_BUFFER_LOAD_DWORD{,X2,X4} with immediate offset, s[12:15].
+            // S_BUFFER_LOAD_DWORD{,X2,X4} immediate, s[12:15].
             const Word offset = next(), dst = (op >> 6) & 127;
             const Word count = 1u << ((op >> 18) & 3);
-            check((offset & 0xffe00003) == 0xfa000000 && writable(dst) && writable(dst+count-1) &&
-                  !(dst % count));
+            check((offset & 0xffe00003) == 0xfa000000);
             const Word pos = offset & 0x1fffff;
-            check(pos + count*4 <= constants.size(), "upload_constant_bounds");
-            for (Word k = 0; k < count; ++k) {
-                Word value;
-                std::memcpy(&value, constants.data()+pos+k*4, 4);
-                check(!loading[dst+k]);
-                s[dst+k] = value;
-                loading[dst+k] = true;
-            }
+            check(pos + count*4 <= constant_bytes, "upload_constant_bounds");
+            set(dst, count, pending);
+            ops.push_back({load, pc, dst, pos, count});
         } else if ((op >> 16) == 0xbf0a) { // S_CMP_LT_U32
-            scc = scalar(a) < scalar(b);
+            scalar(a); scalar(b);
+            scc = true;
+            ops.push_back({less, pc, 0, a, b});
         } else if ((op >> 23) == 0x10b && a == 126 && b == 128) { // S_CSELECT_B64 EXEC, 0
-            check(scc.has_value());
-            mask(d, *scc ? exec : 0);
+            check(scc);
+            set(d, 2);
+            ops.push_back({select, pc, d});
         } else if ((op >> 23) == 0x10f) { // S_AND_B64
-            auto bits = pair(a) & pair(b);
-            mask(d, bits); scc = bits != 0;
+            pair(a); pair(b); set(d, 2);
+            scc = true;
+            ops.push_back({bit_and, pc, d, a, b});
         } else if ((op >> 23) == 0x17d && b == 0x24) { // S_AND_SAVEEXEC_B64
-            const auto prior = exec;
-            exec &= pair(a);
-            mask(d, prior); scc = exec != 0;
-        } else if ((op >> 16) == 0xbf88) { // S_CBRANCH_EXECZ
+            pair(a); set(d, 2);
+            scc = true;
+            ops.push_back({save_exec, pc, d, a});
+        } else if ((op >> 16) == 0xbf88) { // S_CBRANCH_EXECZ to S_ENDPGM only
             const size_t target = cursor + (op & 65535);
-            check(target < code.size() && code[target] == 0xbf810000, "unsupported_upload_branch");
-            if (!exec) cursor = target;
+            check(target < code.size() && code[target] == 0xbf810000 &&
+                  (!exit || *exit == target), "unsupported_upload_branch");
+            exit = target;
+            ops.push_back({branch, pc});
         } else if ((op >> 23) == 0x126) { // S_MUL_I32
-            check(writable(d) && !loading[d]);
-            s[d] = scalar(a) * scalar(b);
+            scalar(a); scalar(b); set(d, 1);
+            ops.push_back({scalar_mul, pc, d, a, b});
         } else if ((op >> 16) == 0xd746 || (op >> 16) == 0xd569 || (op >> 16) == 0xd76d) {
             // V_LSHL_ADD_U32, V_MUL_LO_U32, V_ADD3_U32
             const Word args = next(), x = args & 511, y = (args >> 9) & 511, z = (args >> 18) & 511;
-            check(!b && !(args >> 27) && ((op >> 16) != 0xd569 || !z));
-            vector(a, [&](Word i) {
-                const auto left = src(x,i), right = src(y,i);
-                if ((op >> 16) == 0xd569) return left * right;
-                return ((op >> 16) == 0xd746 ? left << (right & 31) : left + right) + src(z,i);
-            });
+            const auto kind = (op >> 16) == 0xd569 ? multiply :
+                              (op >> 16) == 0xd746 ? shift_add : add_three;
+            check(!b && !(args >> 27) && (kind != multiply || !z));
+            src(x); src(y);
+            if (kind != multiply) src(z);
+            vector(a);
+            ops.push_back({kind, pc, a, x, y, z});
         } else if ((op >> 17) == (0x7d880000 >> 17) || (op >> 25) == 0x25) {
             // V_CMP_GT_U32 / V_ADD_NC_U32. Allow only whole-DWORD SDWA.
             const bool compare = (op >> 25) != 0x25;
@@ -165,46 +159,36 @@ inline void execute(Words code, Bytes constants, Bytes bytes, Image& image,
                 }
                 x = ext & 255;
             }
-            if (compare) {
-                Mask bits = 0;
-                lanes([&](Word i) { if (src(x,i) > src(y,i)) bits |= Mask{1} << i; });
-                mask(dst, bits);
-            } else vector(dst, [&](Word i) { return src(x,i) + src(y,i); });
+            src(x); src(y);
+            if (compare) set(dst, 2);
+            else vector(dst);
+            ops.push_back({compare ? greater : add, pc, dst, x, y});
         } else if (op == 0xe0002000) { // BUFFER_LOAD_FORMAT_X idxen s[8:11]
             const Word args = next(), dst = (args >> 8) & 255;
             check((args >> 16) == 0x8002);
-            vector(dst, [&](Word i) {
-                const Word index = src(256 + (args & 255),i);
-                check(index < bytes.size(), "upload_source_bounds");
-                return bytes[index];
-            });
-            pending[dst] = true;
+            src(256 + (args & 255));
+            vector(dst, pending);
+            ops.push_back({byte_load, pc, dst, args & 255});
         } else if (op == 0xf0200f10) { // IMAGE_STORE XYZW, 3D s[0:7]
-            const Word args = next(), coord = 256 + (args & 255), value = 256 + (args >> 8);
+            const Word args = next(), coord = args & 255, value = args >> 8;
             check(!(args >> 16));
-            lanes([&](Word i) {
-                const auto x = src(coord,i), y = src(coord+1,i), z = src(coord+2,i);
-                check(x < image.width && y < image.height && z < image.depth, "upload_destination_bounds");
-                const size_t pixel = (size_t(z)*image.height + y)*image.pitch + x;
-                check(!image.written[pixel], "ambiguous_upload_store");
-                image.written[pixel] = true;
-                for (Word c = 0; c < 4; ++c) {
-                    const auto channel = src(value+c,i);
-                    check(channel <= 255, "upload_format_conversion");
-                    image.result.bytes[pixel*4+c] = uint8_t(channel);
-                }
-            });
+            for (Word i = 0; i < 3; ++i) src(256+coord+i);
+            for (Word i = 0; i < 4; ++i) src(256+value+i);
+            ops.push_back({store, pc, 0, coord, value});
             stored = true;
         } else throw Error{"unsupported_upload_instruction", pc};
     }
     throw Error{"missing_upload_end", cursor};
 }
-}
 
-// Standalone reference for uncompressed 3D RGBA8_UINT uploads. The original
-// storage is copied, including all padding and texels untouched by the shader.
-inline Resource offline_upload(const SubmissionCapture& capture, const CommandEvent& cmd) {
-    using namespace upload_detail;
+struct Plan {
+    std::vector<Instruction> ops;
+    Address entry, target;
+    Word nx, ny, nz, width, height, depth, pitch;
+    Bytes constants, input, backing;
+};
+
+inline Plan prepare(const SubmissionCapture& capture, const CommandEvent& cmd) {
     const std::span<const Word> words = capture.commands.words;
     if (cmd.kind != CommandKind::dispatch || cmd.thread_dimensions || !cmd.state ||
         cmd.offset > words.size() || words.size()-cmd.offset < 5)
@@ -253,18 +237,116 @@ inline Resource offline_upload(const SubmissionCapture& capture, const CommandEv
     for (const auto& view : {input, constants})
         if (target < view.address + view.data.size() && view.address < target + extent)
             throw Error{"aliased_upload_input", cmd.offset};
-    Image image{width, height, depth, pitch, {target, {backing.begin(), backing.end()}},
-                std::vector<bool>(extent/4)};
     try {
-        for (Word z = 0; z < nz; ++z)
-            for (Word y = 0; y < ny; ++y)
-                for (Word x = 0; x < nx; ++x)
-                    execute(code, constants.data, input.data, image, x, y, z);
+        return {decode(code, constants.data.size()), entry, target, nx, ny, nz,
+                width, height, depth, pitch, constants.data, input.data, backing};
     } catch (Error& e) {
         e.at_word("compute", code);
         e.word_address = entry + 4*e.offset;
         throw;
     }
-    return std::move(image.result);
+}
+
+// One 8x8 wave. EXEC only shrinks, so every currently active lane has
+// all vector definitions proven by the straight-line decoder above.
+inline void execute(const Plan& plan, Resource& result, std::vector<bool>& written,
+                    Word gx, Word gy, Word gz) {
+    using enum Instruction::Kind;
+    using Mask = uint64_t;
+    std::array<Word, 108> s{};
+    std::array<std::array<Word, 64>, 16> v{};
+    Mask exec = ~Mask{};
+    bool scc = false;
+    s[16] = gx; s[17] = gy; s[18] = gz;
+    for (Word i = 0; i < 64; ++i) { v[0][i] = i % 8; v[1][i] = i / 8; }
+    auto scalar = [&](Word r) { return r >= 128 ? r-128 : s[r]; };
+    auto pair = [&](Word r) { return r == 126 ? exec : s[r] | (Mask(s[r+1]) << 32); };
+    auto mask = [&](Word r, Mask value) { s[r] = Word(value); s[r+1] = Word(value >> 32); };
+    auto src = [&](Word r, Word lane) { return r < 256 ? scalar(r) : v[r-256][lane]; };
+    auto lanes = [&](auto apply) {
+        for (Word i = 0; i < 64; ++i) if (exec & (Mask{1} << i)) apply(i);
+    };
+    for (const auto& [kind, pc, dst, x, y, z] : plan.ops) {
+        auto check = [&](bool ok, const char* reason) {
+            if (ok) return;
+            Error error{reason, pc, 0, 0, "compute"};
+            error.word_address = plan.entry + pc*4;
+            throw error;
+        };
+        switch (kind) {
+        case load: std::memcpy(s.data()+dst, plan.constants.data()+x, 4*y); break;
+        case less: scc = scalar(x) < scalar(y); break;
+        case select: mask(dst, scc ? exec : 0); break;
+        case bit_and: {
+            const auto bits = pair(x) & pair(y);
+            mask(dst, bits); scc = bits != 0;
+            break;
+        }
+        case save_exec: {
+            const auto prior = exec;
+            exec &= pair(x);
+            mask(dst, prior); scc = exec != 0;
+            break;
+        }
+        case branch: if (!exec) return; break;
+        case scalar_mul: s[dst] = scalar(x) * scalar(y); break;
+        case greater: {
+            Mask bits = 0;
+            lanes([&](Word i) { if (src(x,i) > src(y,i)) bits |= Mask{1} << i; });
+            mask(dst, bits);
+            break;
+        }
+        case shift_add: case multiply: case add_three: case add:
+            lanes([&](Word i) {
+                const auto left = src(x,i), right = src(y,i);
+                if (kind == multiply) v[dst][i] = left * right;
+                else if (kind == add) v[dst][i] = left + right;
+                else v[dst][i] = (kind == shift_add ? left << (right & 31) : left + right) + src(z,i);
+            });
+            break;
+        case byte_load:
+            lanes([&](Word i) {
+                const Word index = v[x][i];
+                check(index < plan.input.size(), "upload_source_bounds");
+                v[dst][i] = plan.input[index];
+            });
+            break;
+        case store:
+            lanes([&](Word i) {
+                const auto col = v[x][i], row = v[x+1][i], layer = v[x+2][i];
+                check(col < plan.width && row < plan.height && layer < plan.depth,
+                      "upload_destination_bounds");
+                const size_t pixel = (size_t(layer)*plan.height + row)*plan.pitch + col;
+                check(!written[pixel], "ambiguous_upload_store");
+                written[pixel] = true;
+                for (Word c = 0; c < 4; ++c) {
+                    const auto channel = v[y+c][i];
+                    check(channel <= 255, "upload_format_conversion");
+                    result.bytes[pixel*4+c] = uint8_t(channel);
+                }
+            });
+            break;
+        }
+    }
+}
+}
+
+// Static preflight only. Indices, coverage, duplicate writes and integer
+// conversions depend on guest data and are checked only during replay.
+inline void inspect_upload(const SubmissionCapture& capture, const CommandEvent& cmd) {
+    (void)upload_detail::prepare(capture, cmd);
+}
+
+// Standalone reference for uncompressed 3D RGBA8_UINT uploads. The original
+// storage is copied, including all padding and texels untouched by the shader.
+inline Resource offline_upload(const SubmissionCapture& capture, const CommandEvent& cmd) {
+    const auto plan = upload_detail::prepare(capture, cmd);
+    Resource result{plan.target, {plan.backing.begin(), plan.backing.end()}};
+    std::vector<bool> written(plan.backing.size()/4);
+    for (Word z = 0; z < plan.nz; ++z)
+        for (Word y = 0; y < plan.ny; ++y)
+            for (Word x = 0; x < plan.nx; ++x)
+                upload_detail::execute(plan, result, written, x, y, z);
+    return result;
 }
 }

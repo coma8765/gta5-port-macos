@@ -1,6 +1,6 @@
 #include "offline_analysis.hpp"
 #include "diagnostics.hpp"
-#include "offline_sync.hpp"
+#include "offline_compute.hpp"
 #include "gpu/image_view.hpp"
 #include "gpu/capture_draw_inputs.hpp"
 #include "gpu/draw_surfaces.hpp"
@@ -54,7 +54,10 @@ struct Inventory {
     std::set<std::pair<std::string, Address>> programs;
     std::set<std::pair<Address, size_t>> prior_writes;
     size_t findings{}, examined{};
-    bool scoped_sync{};
+    bool scoped_sync{}, mixed{};
+    CommandReducer compute_registers{};
+    size_t remaining_clocks{}, control_end{};
+    std::optional<std::pair<Word,Word>> waiting;
     bool pair() const {
         return capture.vertex.words.size() == 3 && capture.fragment.words.size() == 3;
     }
@@ -116,12 +119,26 @@ struct Inventory {
         }
         if (observed > 1) dispatches << ',';
         dispatches << R"({"packet_offset":)" << at;
+        bool inspected = false;
         probe("compute_shader", at, [&] {
             if (!sh[12] || !sh[13]) throw Error{"missing_compute_entry", at};
             const Address entry = (Address(*sh[12]) << 8) | (Address(*sh[13]) << 40);
             if (*sh[13] > 255 || !entry) throw Error{"invalid_compute_entry", at};
             dispatches << R"(,"entry":)" << entry;
-            if (!programs.emplace("compute", entry).second) return;
+            const bool first = programs.emplace("compute", entry).second;
+            if (mixed) {
+                const auto cmd = offline::direct_dispatch(compute_registers, capture.commands.words, at);
+                switch (cmd.require(0x2e12)) {
+                case 0x402c0081: inspect_clear(capture, cmd); break;
+                case 0x402c0040: case 0x402c0080: inspect_fill(capture, cmd); break;
+                case 0x402c00c1: inspect_upload(capture, cmd); break;
+                default: throw Error{"unsupported_compute_layout", at};
+                }
+                inspected = true;
+                dispatches << R"(,"static_inputs_validated":true)";
+                return;
+            }
+            if (!first) return;
             if (sh[0x12] == 0x402c0041) {
                 draw_detail::validated_fill_code(capture, entry, at);
                 return;
@@ -180,7 +197,13 @@ struct Inventory {
                     const bool seen = !find_resource_range(base, 1, memory).empty();
                     dispatches << R"(,"base_captured":)" << (seen ? "true" : "false");
                     if (have < 8) throw Error{"incomplete_compute_image", at, base, 0, "resource"};
-                    try { extent = tiled_image_geometry(d, TiledFormatPolicy::compiled).size; }
+                    if (inspected) {
+                        // The typed decoder already checked the complete image descriptor.
+                        if (d[3] == 0xa0000fac) {
+                            const auto width = 1 + ((d[1] >> 30) | ((d[2] & 4095) << 2));
+                            extent = size_t((width + 63) & ~63u) * (1+(d[2] >> 14)) * (1+d[4]) * 4;
+                        } else extent = 65536;
+                    } else try { extent = tiled_image_geometry(d, TiledFormatPolicy::compiled).size; }
                     catch (Error e) {
                         e.address = base;
                         e.stage = "resource";
@@ -191,6 +214,9 @@ struct Inventory {
                     if (!stride || stride >= 0x4000 || !d[2])
                         throw Error{"unsupported_buffer_extent", at, base, 0, "resource"};
                     extent = size_t(stride) * d[2];
+                    // Scalar fills load a single dword from a float4 descriptor.
+                    if (inspected && slot && (sh[0x12] == 0x402c0040 || sh[0x12] == 0x402c0080))
+                        extent = 4;
                 }
                 const bool present = !find_resource_range(base, extent, memory).empty();
                 dispatches << R"(,"bytes":)" << extent << R"(,"captured":)" << (present ? "true" : "false");
@@ -200,6 +226,47 @@ struct Inventory {
             if (image) slot += 4;
         }
         dispatches << "]}";
+    }
+
+    // Structural inspection only. Never choose an indirect branch or
+    // apply a write based on the pre-execution snapshot.
+    void mixed_control(std::span<const Word> w, size_t at) try {
+        using offline::ComputeStream;
+        if (offline::compute_acquire(w)) {
+            control_end = at+10;
+        } else if (w[0] == 0xc0004600 && w.size() >= 55) {
+            ComputeStream::scratch_effect(w.first(55), at, capture.commands.address+4*at);
+            control_end = at+55;
+        } else if (w[0] == 0xc0064900) {
+            auto step = offline::decode_scoped_sync(w.first(8)).front();
+            if (step.interrupt && w.size() != 8) throw Error{"early_interrupt", at};
+            if (!step.address) return;
+            if (step.timestamp) {
+                if (remaining_clocks) --remaining_clocks;
+                else issue("release", at, {"missing_release_timestamp", at, step.address, 8, "sync"});
+            }
+            resource_range(step.address, 8, memory);
+        } else if (w[0] == 0xc0022000) {
+            const auto call = ComputeStream::decode_call(w, at);
+            control_end = at+12;
+            compute_registers.reset();
+            sh = {};
+            probe("predicate", at, [&] { resource_range(call.predicate, 8, memory); });
+            probe("indirect", at+4, [&] { resource_range(call.target, call.count*4, memory); });
+        } else if (w[0] == 0xc0021018) {
+            if (waiting || !w[1] || w[3]) throw Error{"invalid_rendering_wait", at};
+            waiting.emplace(w[1],w[2]);
+        } else if (w[0] == 0xc004105c) {
+            if (!waiting || *waiting != std::pair{w[1],w[2]} || w[3] != 1)
+                throw Error{"unmatched_flip", at};
+            waiting.reset();
+        } else {
+            sh = {};
+            compute_registers.reset();
+            throw Error{"unsupported_compute_packet", at, 0, 0, "packet", w[0]};
+        }
+    } catch (const offline::SyncDecodeError& e) {
+        throw Error{"unsupported_sync_packet", at+e.offset, 0, 0, "packet"};
     }
 
     // Keep the full packet inventory even if strict reduction fails. Only
@@ -225,12 +292,17 @@ struct Inventory {
                 break;
             }
             const auto packet = words.subspan(at, n);
+            if (mixed && !offline::setter(header) && header != 0xc0031500) {
+                if (at >= control_end) probe("control", at, [&] { mixed_control(words.subspan(at), at); });
+                at += n;
+                continue;
+            }
             switch (op) {
             case 0x9f: case 0x63: case 0x64: case 0x76: case 0x49: case 0x2d: {
                 const bool table = op == 0x9f || op == 0x63 || op == 0x64;
                 if (table && n == 5 && packet[4] <= 0x3fff) {
                     if (packet[4] * 2 > budget) {
-                        if (op == 0x63) sh = {};
+                        if (op == 0x63) { sh = {}; compute_registers.reset(); }
                         problem("table_limit");
                         break;
                     }
@@ -238,10 +310,12 @@ struct Inventory {
                 }
                 try {
                     auto checked = inspect({packet, table ? table_memory(packet) : std::span<const Snapshot>{}});
+                    if (mixed && (op == 0x63 || op == 0x76))
+                        compute_registers.reduce({packet, table ? table_memory(packet) : std::span<const Snapshot>{}});
                     const auto& pairs = checked.front().pairs;
                     for (size_t i = 0; i < pairs.size(); i += 2) {
                         if (pairs[i] >= 0x400) {
-                            if (op == 0x63) sh = {};
+                            if (op == 0x63) { sh = {}; compute_registers.reset(); }
                             problem("unsupported_register");
                             break;
                         }
@@ -254,7 +328,7 @@ struct Inventory {
                     if (op == 0x2d && (!generic_draw_range(packet[1], 0) || packet[2] != 2))
                         problem("unsupported_draw");
                 } catch (Error e) {
-                    if (op == 0x63 || op == 0x76) sh = {};
+                    if (op == 0x63 || op == 0x76) { sh = {}; compute_registers.reset(); }
                     if (std::string_view(e.stage ? e.stage : "") == "packet") e.offset += at;
                     issue(table ? "register_table" : "packet", at, e);
                 }
@@ -262,6 +336,7 @@ struct Inventory {
             }
             case 0x15:
                 if (fallback && n == 5) observe_dispatch(at);
+                if (mixed) break; // static grid validation belongs to the typed decoder
                 if (n != 5 || !packet[1] || packet[2] != 1 || packet[3] != 1 ||
                     (packet[4] != 0x41 && packet[4] != 0x61)) problem("unsupported_dispatch");
                 break;
@@ -516,7 +591,12 @@ struct Inventory {
         const auto& b = capture.commands;
         const Submission stream{b.words, memory};
         const bool frame = !b.words.empty() && (b.words[0] == 0xc0001200 || b.words[0] == 0xc004105c);
-        if (!scoped_sync && !pair()) {
+        mixed = !scoped_sync && capture.vertex.words.empty() && capture.fragment.words.empty() &&
+                offline::compute_stream(b.words);
+        if (mixed) {
+            fallback = true;
+            remaining_clocks = samples;
+        } else if (!scoped_sync && !pair()) {
             probe("reduction", 0, [&] {
                 fallback = true;
                 auto events = frame ? CommandReducer{}.reduce_frame(stream, b.address, FramePolicy::generic).events :
@@ -533,6 +613,8 @@ struct Inventory {
         }
 
         packets(fallback);
+        if (remaining_clocks) issue("release", 0, {"extra_release_timestamp", 0, 0, 0, "sync"});
+        if (waiting) issue("control", b.words.size(), {"missing_flip", b.words.size()});
         explicit_programs();
         out << R"({"diagnostic_only":true,"executed":false,"decoder":"built_in","packets":[)";
         bool comma = false;

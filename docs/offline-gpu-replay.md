@@ -107,6 +107,12 @@ An observed backing range proves neither a completed write nor presentation.
 For an unsupported mixed stream, use the submission's one-based `index`
 and a zero-based dword `packet_offset` from `analysis.diagnostic_dispatches`.
 The descriptor candidates are observations and may depend on earlier GPU writes.
+For a recognized mixed dispatch, `static_inputs_validated` means the typed
+decoder accepted the observed program, grid, descriptor layout and input
+ranges. This check does not run the program, traverse a taken branch or
+guarantee data-dependent bounds. Upload index and collision checks still
+run during execution. A malformed program does not hide independent later
+packet findings.
 
 ```sh
 "$replay" "$PRIVATE/captures" --probe-dispatch 1 32

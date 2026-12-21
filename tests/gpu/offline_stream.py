@@ -147,6 +147,10 @@ with tempfile.TemporaryDirectory() as temp:
 
     compute = root / "compute"
     subprocess.run([fixture, compute, "compute"], check=True)
+    inventory = run(compute)[0]["analysis"]
+    assert inventory["finding_count"] == 0 and not inventory["executed"]
+    dispatches = inventory["diagnostic_dispatches"]
+    assert len(dispatches) == 2 and all(r["static_inputs_validated"] for r in dispatches)
     frame, summary = run(compute, root / "computed")
     assert summary["frames"] == 1 and frame["image"]["source"] == "display_memory"
     assert frame["image"]["registered_flip"]
@@ -167,3 +171,4 @@ with tempfile.TemporaryDirectory() as temp:
     index.write_bytes(body + f"end 1 {zlib.crc32(body)}\n".encode())
     assert run(compute, root / "missing-clock", 1)[0]["reason"] == "missing_release_timestamp"
     assert probe()["unavailable_timestamps"] == 1
+    assert run(compute)[0]["analysis"]["findings"][0]["reason"] == "missing_release_timestamp"

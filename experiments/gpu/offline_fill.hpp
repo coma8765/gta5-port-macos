@@ -99,11 +99,15 @@ inline void program(const SubmissionCapture& capture, const CommandEvent& cmd,
         throw;
     }
 }
-}
 
-// CPU reference for an isolated dispatch reduced from this capture. Return
-// the new allocation without publishing it or completing a guest queue.
-inline Resource offline_fill(const SubmissionCapture& capture, const CommandEvent& cmd) {
+// Both spans borrow bytes from the original, unmodified capture.
+struct Inputs {
+    bool image;
+    Address target;
+    std::span<const uint8_t> input, backing;
+};
+
+inline Inputs preflight(const SubmissionCapture& capture, const CommandEvent& cmd) {
     const std::span<const Word> words = capture.commands.words;
     const std::array<Word, 5> dispatch{0xc0031500, cmd.count, 1, 1, 0x41};
     if (cmd.kind != CommandKind::dispatch || !cmd.count || cmd.thread_dimensions ||
@@ -152,17 +156,30 @@ inline Resource offline_fill(const SubmissionCapture& capture, const CommandEven
 
     std::vector<Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
-    offline_fill_detail::program(capture, cmd, memory, image, target, size);
+    program(capture, cmd, memory, image, target, size);
     const auto input = resource_range(src, 4, memory);
     const auto backing = resource_range(target, size, memory);
+    // Avoid assuming a narrowing behavior outside the R8_UINT range.
+    if (image && (input[1] || input[2] || input[3])) throw Error{"scalar_fill_conversion", cmd.offset};
+    return {image, target, input, backing};
+}
+}
+
+// Static diagnostics only. No output allocation, stores or queue effects.
+inline void inspect_fill(const SubmissionCapture& capture, const CommandEvent& cmd) {
+    (void)offline_fill_detail::preflight(capture, cmd);
+}
+
+// CPU reference for an isolated dispatch reduced from this capture. Return
+// the new allocation without publishing it or completing a guest queue.
+inline Resource offline_fill(const SubmissionCapture& capture, const CommandEvent& cmd) {
+    const auto [image, target, input, backing] = offline_fill_detail::preflight(capture, cmd);
     Resource result{target, {backing.begin(), backing.end()}};
     if (image) {
-        // Only (0,0,0) is in bounds; its tile offset is zero. Avoid assuming
-        // a narrowing behavior for values outside the R8_UINT range.
-        if (input[1] || input[2] || input[3]) throw Error{"scalar_fill_conversion", cmd.offset};
+        // Only (0,0,0) is in bounds; its tile offset is zero.
         result.bytes[0] = input[0];
     } else {
-        for (size_t i = 0; i < size; i += 4) std::memcpy(result.bytes.data()+i, input.data(), 4);
+        for (size_t i = 0; i < backing.size(); i += 4) std::memcpy(result.bytes.data()+i, input.data(), 4);
     }
     return result;
 }

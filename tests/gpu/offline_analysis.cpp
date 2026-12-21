@@ -1,4 +1,5 @@
 #include "offline_analysis.hpp"
+#include "offline_fill_fixture.hpp"
 
 #include <iostream>
 #include <sstream>
@@ -140,6 +141,18 @@ int main() try {
     check(report.find(R"("opcode":21,"count":1025)") != report.npos);
     check(report.find(R"("diagnostic_dispatches_truncated":true)") != report.npos);
     check(report.find(R"("packet_offset":5122,"candidate_resources")") == report.npos);
+
+    // A broken kernel cannot hide an independent later unsupported packet.
+    auto mixed = fill_fixture::fixture(false);
+    auto& words = mixed.commands.words;
+    words.insert(words.begin(), {0xc0064900, 0x528, 0x40000000, 0, 0, 0, 0, 0});
+    check(analyze(mixed).find("static_inputs_validated") != report.npos);
+    mixed.resources[1].bytes[16] ^= 2;
+    words.insert(words.end(), {0xc000fe00, 0});
+    report = analyze(mixed);
+    check(report.find("unsupported_scalar_fill_instruction") != report.npos);
+    check(report.find("unsupported_compute_packet") != report.npos);
+    check(report.find("static_inputs_validated") == report.npos);
 
     c.commands.words.clear();
     for (unsigned i = 0; i < 1200; ++i)

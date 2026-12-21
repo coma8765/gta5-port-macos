@@ -90,8 +90,7 @@ struct ComputeStream {
         apply(std::move(result), at);
     }
 
-    void scratch(std::span<const Word> words, size_t at) {
-        const auto base = capture.commands.address+at*4;
+    static std::pair<Address,Word> scratch_effect(std::span<const Word> words, size_t at, Address base) {
         const auto steps = decode_scoped_sync(words, base);
         if (steps.size() != 9 || steps[4].kind != SyncStep::nop || steps[5].kind != SyncStep::dma ||
             steps[6].kind != SyncStep::release || steps[7].kind != SyncStep::wait ||
@@ -104,6 +103,11 @@ struct ComputeStream {
         const Word value = steps[6].value;
         if ((value & steps[7].mask) != steps[7].value)
             throw Error{"unsatisfied_wait", at+steps[7].offset, address, 4, "sync"};
+        return {address, value};
+    }
+
+    void scratch(std::span<const Word> words, size_t at) {
+        auto [address,value] = scratch_effect(words, at, capture.commands.address+at*4);
         Resource label{address, std::vector<uint8_t>(4)};
         std::memcpy(label.bytes.data(), &value, 4);
         writes.push_back(std::move(label));
@@ -112,7 +116,8 @@ struct ComputeStream {
 
     // Pinned AnyPS5 Pm4::PredicationPasses reads the value after outstanding
     // writes. Only the explicit 64-bit set / conditional IB / reset group.
-    void conditional(std::span<const Word> w, size_t at) {
+    struct PredicatedCall { Address predicate, target; size_t count; };
+    static PredicatedCall decode_call(std::span<const Word> w, size_t at) {
         if (w.size() < 12 || w[1] != 0x31100 || w[4] != 0xc0023f01 ||
             (w[7] & 0xfff00000) != 0x0f200000 || w[8] != 0xc0022000 ||
             w[9] != 0x1100 || w[10] || w[11])
@@ -123,6 +128,10 @@ struct ComputeStream {
         if (!predicate || predicate%16 || !target || target%4 || !count || count > max_submission_words ||
             target > (Address{1} << 48) - count*4)
             throw Error{"invalid_predication_range", at, target, count*4, "resource"};
+        return {predicate, target, count};
+    }
+    void conditional(std::span<const Word> w, size_t at) {
+        auto [predicate,target,count] = decode_call(w, at);
         const auto bytes = read(predicate, 8);
         ++branches;
         if (std::ranges::all_of(bytes, [](auto v){ return !v; })) {

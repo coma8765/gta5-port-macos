@@ -87,9 +87,22 @@ Resource run(const SubmissionCapture& c) {
     return offline_upload(c, offline::isolated_dispatch(c, c.commands.words.size()-5));
 }
 
-void reject(std::string_view reason, auto change) {
+void inspect(const SubmissionCapture& c) {
+    inspect_upload(c, offline::isolated_dispatch(c, c.commands.words.size()-5));
+}
+
+void reject(std::string_view reason, auto change, bool data_dependent = false) {
     auto c = fixture(false);
     change(c);
+    // The inspector must reject invalid encodings, without dispatching
+    // the shader even when the actual input values would fault.
+    bool rejected = false;
+    try { inspect(c); }
+    catch (const Error& e) {
+        if (reason != e.reason) throw;
+        rejected = true;
+    }
+    if (rejected == data_dependent) throw std::runtime_error("incorrect upload preflight");
     try { run(c); }
     catch (const Error& e) {
         if (reason == e.reason) return;
@@ -109,6 +122,7 @@ void replace(SubmissionCapture& c, Word op, Word replacement) {
 int main() try {
     for (bool tiled : {true, false}) {
         const auto c = fixture(tiled);
+        inspect(c);
         auto expected = c.resources.back();
         for (Word z=0; z<(tiled ? 1 : 2); ++z)
             for (Word y=0; y<(tiled ? 1 : 5); ++y)
@@ -122,8 +136,12 @@ int main() try {
     reject("unsupported_upload_instruction", [](auto& c) { replace(c,wait_vm,0xffffffff); });
     reject("undefined_upload_sgpr", [](auto& c) { replace(c,wait_lgkm,wait_vm); });
     reject("undefined_upload_vgpr", [](auto& c) { replace(c,wait_vm,wait_lgkm); });
-    reject("upload_source_bounds", [](auto& c) { c.commands.words[25] = 2; });
-    reject("upload_destination_bounds", [](auto& c) { c.commands.words[19] = 0; });
+    reject("unsupported_upload_buffer", [](auto& c) { c.commands.words[26] = 0; });
+    reject("unsupported_upload_image", [](auto& c) { c.commands.words[18] ^= 1; });
+    reject("upload_constant_bounds", [](auto& c) { replace(c,0xfa000000,0xfa000010); });
+    reject("unsupported_upload_operand", [](auto& c) { replace(c,0x8002000a,0x8003000a); });
+    reject("upload_source_bounds", [](auto& c) { c.commands.words[25] = 2; }, true);
+    reject("upload_destination_bounds", [](auto& c) { c.commands.words[19] = 0; }, true);
     reject("invalid_upload_grid", [](auto& c) { c.commands.words[c.commands.words.size()-2] = 8192; });
     return 0;
 } catch (const Error& e) {

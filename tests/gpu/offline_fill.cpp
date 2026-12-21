@@ -6,20 +6,26 @@
 using namespace ps5::gpu;
 namespace {
 using namespace ps5::gpu::fill_fixture;
-Resource run(const SubmissionCapture& c) {
-    return offline_fill(c, CommandReducer{}.reduce({c.commands.words, {}}).at(0));
+CommandEvent dispatch(const SubmissionCapture& c) {
+    return CommandReducer{}.reduce({c.commands.words, {}}).at(0);
 }
 
 void reject(bool image, std::string_view reason, auto change) {
     auto c = fixture(image);
     change(c);
-    try { run(c); }
-    catch (const Error& e) {
-        if (e.reason == reason) return;
-        std::cerr << "Expected " << reason << " image=" << image << "\n";
-        throw;
+    const auto cmd = dispatch(c);
+    const auto original = c;
+    for (bool inspect : {true, false}) {
+        try {
+            if (inspect) inspect_fill(c, cmd);
+            else (void)offline_fill(c, cmd);
+        } catch (const Error& e) {
+            if (e.reason == reason && c == original) continue;
+            std::cerr << "Expected " << reason << " image=" << image << " inspect=" << inspect << "\n";
+            throw;
+        }
+        throw std::runtime_error("unsupported scalar fill accepted");
     }
-    throw std::runtime_error("unsupported scalar fill accepted");
 }
 }
 
@@ -29,7 +35,10 @@ int main() try {
         auto expected = c.resources[3];
         for (size_t i = 0; i < (image ? 1 : expected.bytes.size()); ++i)
             expected.bytes[i] = c.resources[2].bytes[i%4];
-        if (run(c) != expected || c != fixture(image))
+        const auto cmd = dispatch(c);
+        inspect_fill(c, cmd);
+        if (c != fixture(image)) throw std::runtime_error("fill inspection changed capture");
+        if (offline_fill(c, cmd) != expected || c != fixture(image))
             throw std::runtime_error("incorrect scalar fill or modified capture");
         reject(image, "missing_fill_header", [](auto& c) { c.resources[0].bytes[90] = 1; });
         reject(image, "missing_range", [](auto& c) { c.resources[2].bytes.pop_back(); });
