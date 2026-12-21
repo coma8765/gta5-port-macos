@@ -12,6 +12,7 @@ using namespace std::chrono_literals;
 
 namespace {
 constexpr uint64_t code = 0x180000, data = 0x100004000, page = 4096, split = data + 4 * page;
+constexpr uint64_t collision = data + (1ULL << 20);
 constexpr uint64_t fresh = 0x8877665544332211ULL;
 using Word = std::array<uint8_t, 8>;
 
@@ -39,6 +40,7 @@ int main() try {
         0x48,0x89,7, 0x48,0x89,0x57,8,0xcc};   // adjacent qword stores
     for (auto* cpu : {ref.get(), trial.get()}) {
         cpu->map(code, page, 5);
+        cpu->map(collision, page, 6);
         cpu->map(data, 8 * page, 6);
         cpu->protect_data(data, 8 * page, 6);
         cpu->map(split + 4 * page, page, 6);
@@ -79,6 +81,9 @@ int main() try {
 
     // Invalidate a warmed translation and require a partial publication to
     // become visible before the dependent load reads the target.
+    for (auto* cpu : {ref.get(), trial.get()})
+        cpu->write(data, std::bit_cast<Word>(target));
+    check(run(32, data, Reason::service).state.rax == 123, "warm dependent load");
     unsigned joins = 0;
     for (auto* cpu : {ref.get(), trial.get()}) {
         check(cpu->defer_gpu_writes(std::array{GpuWriteRange{target, 8}}, [&, cpu] {
@@ -93,6 +98,12 @@ int main() try {
         cpu->write(split, std::bit_cast<Word>(fresh));
     }
     check(run(32, data, Reason::service).state.rax == fresh, "changed dependent page");
+    // The second load collides with the first in the 256-entry page TLB.
+    for (auto* cpu : {ref.get(), trial.get()}) {
+        cpu->write(data, std::bit_cast<Word>(collision));
+        cpu->write(collision, std::bit_cast<Word>(~fresh));
+    }
+    check(run(32, data, Reason::service).state.rax == ~fresh, "dependent slot collision");
     run(64, split - 8, Reason::service);
     for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(split, 4 * page, 4);
     check(run(64, split - 8, Reason::fault).state.rip == code + 67, "stale writable page");
