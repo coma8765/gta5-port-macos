@@ -136,7 +136,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     using scoped_detail::check;
     services::ScopedVm vm;
     services::ScopedDirect direct;
-    services::ScopedMap mappings;
+    services::ScopedMap mappings(options.extended_mappings);
     const auto map_direct = [&](const cpu::Registers& args) {
         const auto result = mappings.map(engine, args,
             [&](auto start, auto size) { return vm.contains(start, size); },
@@ -263,8 +263,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto transfer = [&](bool load) {
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
-        if (load) checkpoint::Archive{}.load(options.load, identity, state);
-        else checkpoint::Archive{}.save(options.save, identity, state);
+        checkpoint::Archive archive(options.extended_mappings);
+        if (load) archive.load(options.load, identity, state);
+        else archive.save(options.save, identity, state);
         std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")
                   << std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - start).count()

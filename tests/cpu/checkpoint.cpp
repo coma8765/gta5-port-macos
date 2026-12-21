@@ -90,6 +90,61 @@ int main() try {
     checkpoint::Archive{}.load(first.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
     checkpoint::Archive{}.save(second.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
     require(read_file(first) == read_file(second));
+    // Host limits do not change the checkpoint wire image. Both modes
+    // must restore ordinary archives without an ABI conversion.
+    const auto trial = std::string(dir) + "/trial";
+    checkpoint::Archive{true}.save(trial.c_str(), {}, [&](auto& ar) { cold->checkpoint_state(ar); });
+    require(read_file(first) == read_file(trial));
+    auto larger = prepare();
+    checkpoint::Archive{true}.load(first.c_str(), {}, [&](auto& ar) { larger->checkpoint_state(ar); });
+    check_split(*larger);
+    unlink(trial.c_str());
+
+    auto rejects = [](std::string_view reason, auto operation) {
+        try { operation(); }
+        catch (const std::runtime_error& e) { require(e.what() == reason); return; }
+        throw std::runtime_error("checkpoint_limit_not_enforced");
+    };
+    // Reuse the generated backend/version and tail fields. Stop parsing
+    // before restore so the size checks need no multi-GiB host allocation.
+    const auto valid = read_file(first);
+    std::array<uint8_t, sizeof(unsigned) + sizeof(uint64_t) + 1> cpu_header;
+    std::memcpy(cpu_header.data(), valid.data() + sizeof(checkpoint::Digest), cpu_header.size());
+    for (bool extended : {false, true}) {
+        const uint64_t file_cap = (extended ? 5ull : 3ull) << 30;
+        const uint64_t mapping_cap = (extended ? 4ull : 2ull) << 30;
+        const uint64_t count_cap = extended ? 262144 : 131072;
+        auto load = [&] {
+            auto target = prepare();
+            checkpoint::Archive{extended}.load(trial.c_str(), {}, [&](auto& ar) { target->checkpoint_state(ar); });
+        };
+        // Sparse oversized files must fail the stat check before allocation.
+        std::ofstream(trial, std::ios::binary).close();
+        require(truncate(trial.c_str(), static_cast<off_t>(file_cap + 1)) == 0);
+        rejects("checkpoint_invalid", load);
+        unlink(trial.c_str());
+        auto limits = [&](uint64_t count, uint64_t total, std::string_view error) {
+            checkpoint::Archive{}.save(trial.c_str(), {}, [&](auto& ar) {
+                ar(cpu_header, count);
+                if (!total) return;
+                // Charge an absent 64 KiB chunk, then a second mapping.
+                uint64_t start = 0x100000, end = start + 65536;
+                unsigned flags = 6;
+                bool gpu = false, present = false;
+                ar(start, end, flags, gpu, present);
+                start = end;
+                end += total - 65536;
+                ar(start, end, flags, gpu);
+                // Omit the next presence bit. An exact fit must get this far.
+            });
+            rejects(error, load);
+            unlink(trial.c_str());
+        };
+        limits(count_cap, 0, "checkpoint_invalid");
+        limits(count_cap + 1, 0, "checkpoint_mapping_count");
+        limits(2, mapping_cap, "checkpoint_invalid");
+        limits(2, mapping_cap + 4096, "checkpoint_mapping_range");
+    }
     check_split(*restored);
     restored->map(hole, page, 6);
     require(!restored->gpu_readable(hole, page) && !restored->gpu_writable(hole, page));

@@ -11,12 +11,17 @@ struct Checkpoints {
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
-
+    bool extended_mappings{};
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, char** argv) {
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
+            if (flag == "--extended-mappings") {
+                if (extended_mappings) return false;
+                extended_mappings = true;
+                continue;
+            }
             if (flag == "--checkpoint-on-varied-flip" && !varied) { varied = true; continue; }
             if (flag == "--checkpoint-after-init" && !initialized) { initialized = true; continue; }
             if (flag == "--checkpoint-before-failure" && !failure) { failure = true; continue; }

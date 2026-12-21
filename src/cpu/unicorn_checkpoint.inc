@@ -22,7 +22,7 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
     auto& layout = checked.mappings;
     uint64_t count = layout.size();
     ar(count);
-    if (count > 131072) throw std::runtime_error("checkpoint_mapping_count");
+    if (count > ar.mapping_count_limit()) throw std::runtime_error("checkpoint_mapping_count");
     struct Range { CheckedMemory::Mapping mapping; uint64_t end; };
     struct Chunk { uint64_t start, size; const uint8_t* data; bool executable; };
     std::vector<Range> ranges;
@@ -30,7 +30,7 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
     auto cursor = layout.begin();
     std::vector<uint8_t> block(65536);
     static constexpr std::array<uint8_t, 65536> zeros{};
-    uint64_t previous{}, budget = 2ull << 30;
+    uint64_t previous{}, budget = ar.mapping_limit();
     for (uint64_t i = 0; i < count; ++i) {
         uint64_t end{};
         CheckedMemory::Mapping m{};

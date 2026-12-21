@@ -4,6 +4,15 @@
 using namespace ps5;
 
 namespace {
+// Model a serialized count, one mapping and a byte total without backing pages.
+struct MapImage {
+    uint64_t count, size, total;
+    unsigned words{};
+    bool loading() const { return true; }
+    void operator()(uint64_t& value) { value = words++ ? total : count; }
+    void operator()(auto& record) { record = {0x100000000ull, 0, size, 2, 0x10}; }
+};
+
 void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_map_test_failed");
 }
@@ -93,6 +102,35 @@ int main() try {
         check(mapper.map(*engine, regs, [&](auto, auto) { verified = true; return false; }, all) == exhausted);
         check(verified && mapper.mapped_bytes() == 4 * page);
     }
+    // Extended mode is local to this instance and cannot come from a checkpoint.
+    constexpr uint64_t large = 3ull << 30;
+    services::ScopedMap extended(true);
+    MapImage image{1, services::ScopedMap::budget, services::ScopedMap::budget};
+    extended.checkpoint(image);
+    for (uint64_t total : {services::ScopedMap::budget + page, large, large + page}) {
+        regs.rsi = total - extended.mapped_bytes();
+        bool reached = false;
+        check(extended.map(*engine, regs, [&](auto, auto) { reached = true; return false; }, all) == exhausted);
+        check(reached == (total <= large) && extended.mapped_bytes() == services::ScopedMap::budget);
+    }
+    auto bad_image = [&](services::ScopedMap& target, MapImage input, std::string_view reason) {
+        const auto before = target.mapped_bytes();
+        try { target.checkpoint(input); }
+        catch (const std::runtime_error& e) {
+            check(e.what() == reason && target.mapped_bytes() == before);
+            return;
+        }
+        throw std::runtime_error("invalid_map_checkpoint_accepted");
+    };
+    bad_image(mapper, {1, large, large}, "checkpoint_map_limit");
+    bad_image(extended, {large / page + 1, page, large + page}, "checkpoint_map_limit");
+    bad_image(extended, {1, large + page, large + page}, "checkpoint_map_limit");
+    bad_image(extended, {1, large, large - page}, "checkpoint_map_accounting");
+    bad_image(extended, {1, page, UINT64_MAX}, "checkpoint_map_accounting");
+    MapImage full{1, large, large};
+    extended.checkpoint(full);
+    check(extended.mapped_bytes() == large && extended.query_mappings().size() == 1);
+
     auto reject_fill = [&](uint64_t start, uint64_t size, std::string_view reason) {
         try { mapper.fill(memory, start, 0, size); }
         catch (const std::runtime_error& e) { check(e.what() == reason); return; }

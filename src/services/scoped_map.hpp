@@ -20,17 +20,40 @@ class ScopedMap {
     struct Mapping { uint64_t address, physical, size; uint32_t protection, flags; };
     std::vector<Mapping> mappings;
     uint64_t used{};
+    uint64_t active_budget = budget;
 
     static bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
         return n && m && (a <= b ? b - a < n : a - b < m);
     }
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(mappings, used); }
-
-    // Leave 512 MiB of the checkpoint mapping budget for the
-    // executable, stacks, heap and other engine-owned regions.
     static constexpr uint64_t budget = 1536ull << 20;
+    static constexpr uint64_t extended_budget = 3ull << 30;
+    ScopedMap() = default;
+    explicit ScopedMap(bool extended) : active_budget(extended ? extended_budget : budget) {}
+
+    // Keep the vector wire format (count, records, used) while checking the
+    // host-selected limit before allocating any records on restore.
+    template<class A> void checkpoint(A& ar) {
+        uint64_t count = mappings.size(), total = 0, recorded = used;
+        ar(count);
+        if (count > active_budget / page) throw std::runtime_error("checkpoint_map_limit");
+        std::vector<Mapping> staged;
+        if (ar.loading()) staged.resize(count);
+        for (auto& m : ar.loading() ? staged : mappings) {
+            ar(m);
+            if (!m.size || m.size % page || m.size > active_budget - total)
+                throw std::runtime_error("checkpoint_map_limit");
+            total += m.size;
+        }
+        ar(recorded);
+        if (recorded != total) throw std::runtime_error("checkpoint_map_accounting");
+        if (ar.loading()) {
+            mappings.swap(staged);
+            used = recorded;
+        }
+    }
+
     static constexpr uint64_t fill_limit = 128ull << 20;
     uint64_t mapped_bytes() const { return used; }
     std::span<const Mapping> query_mappings() const { return mappings; }
@@ -145,7 +168,7 @@ public:
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
             return invalid;
-        if (used > budget || length > budget - used) return exhausted;
+        if (used > active_budget || length > active_budget - used) return exhausted;
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
@@ -162,7 +185,7 @@ public:
         // A split or checkpoint restore may have reduced spare capacity.
         if (mappings.size() == mappings.capacity()) {
             try {
-                mappings.reserve(std::min<size_t>(budget / page, 2 * mappings.size() + 1));
+                mappings.reserve(std::min<size_t>(active_budget / page, 2 * mappings.size() + 1));
             } catch (const std::bad_alloc&) {
                 return exhausted;
             }
