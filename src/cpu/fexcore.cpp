@@ -1586,6 +1586,9 @@ void FexExecutor::invalidate_jump_pages() {
 }
 
 void FexExecutor::invalidate() {
+#ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
+    impl->hooks.edges.invalidate();
+#endif
     invalidate_jump_pages();
     // Content-interned private bytes stay valid. Both positive and negative
     // guest-PC lookups, including cached branch edges, must be discarded.
@@ -1659,6 +1662,9 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
+#ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
+    x.hooks.edges.frame(sequence);
+#endif
     x.report(std::to_string(sequence));
     if (x.profile_refills)
         std::fprintf(stderr, "FEX_LOOKUP %llu %llu %llu\n", sequence, x.lookup_probes, ticks_to_ns(x.lookup_ticks));

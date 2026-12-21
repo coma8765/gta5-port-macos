@@ -288,6 +288,10 @@ if(PS5_FEXCORE)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" hot_regions
                 REGEX "^#define FEXCORE_CHECKED_HOT_REGIONS_V1 ")
             if(hot_regions)
+                add_test(NAME cpu.fex_loop_window COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tools/test_fex_loops.py"
+                    "$<TARGET_FILE:fex_frontend_chain_test>" "$<TARGET_FILE:fex_regionsopt_test>")
+                set_tests_properties(cpu.fex_loop_window PROPERTIES TIMEOUT 30)
                 add_test(NAME cpu.continuous_fex_hotregions COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regionsopt.py" "$<TARGET_FILE:fex_regionsopt_test>" --hot)
                 set_tests_properties(cpu.continuous_fex_hotregions PROPERTIES TIMEOUT 30)
