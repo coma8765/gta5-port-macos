@@ -62,6 +62,15 @@ public:
     bool handle_created() const { return state_ && state_->handle.has_value(); }
     bool registered() const { return handle_created() && state_->handle->context.has_value(); }
 
+    void release(bool context, uint32_t id) {
+        if (context && context_created() && id == state_->context->id) {
+            state_->context.reset();
+            if (handle_created()) state_->handle->context.reset();
+        } else if (!context && handle_created() && id == state_->handle->id) {
+            state_->handle.reset();
+        }
+    }
+
     enum class PoolPolicy { profiled, offline };
     uint32_t initialize(cpu::GuestMemory& memory, uint64_t parameter,
                         PoolPolicy policy = PoolPolicy::profiled) {

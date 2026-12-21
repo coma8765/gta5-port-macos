@@ -168,6 +168,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedOptional optional;
     services::ScopedTrophy trophy;
     ScopedUds uds;
+    services::ScopedPeripherals peripherals;
+    services::ScopedAv av;
+    services::ScopedGuestDialogs guest_dialogs;
     services::ScopedAgc agc;
     services::ScopedShader shaders;
     services::SystemStatus system;
@@ -248,7 +251,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, offline, additional, resolver, np, intent, json,
-           manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
+           manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
     auto transfer = [&](bool load) {
@@ -571,14 +574,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libSceNpManager.prx")
                 value = manager.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
-                const bool loaded = regs.rdi == ScopedUpdateModule::id ? updates.count != 0 : modules.loaded(regs.rdi);
+                const bool loaded = regs.rdi == ScopedUpdateModule::id ? updates.count != 0 :
+                                    regs.rdi == services::uds_module_id ? uds.loaded() : modules.loaded(regs.rdi);
                 value = loaded ? 0 : 0x805a1001;
             } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
                 if (regs.rdi == ScopedUpdateModule::id) value = updates.unload(regs.rdi);
+                else if (regs.rdi == services::uds_module_id) value = uds.unload();
                 else {
                     value = modules.unload(regs.rdi);
                     if (!value && !modules.loaded(regs.rdi)) {
                         optional.reset(regs.rdi);
+                        peripherals.reset(regs.rdi);
+                        if (regs.rdi == 0xa5) av.reset();
+                        guest_dialogs.reset(uint32_t(regs.rdi));
                         if (regs.rdi == 0x110) trophy = {};
                     }
                 }
@@ -606,6 +614,24 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = offline.save(nid);
             else if (b.required.module == "libSceNpUniversalDataSystem.prx")
                 value = uds.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libSceAvPlayer.native.prx") {
+                check(modules.loaded(0xa5), "av_module_not_loaded");
+                value = av.dispatch(nid, engine.memory(), regs);
+            }
+            else if (b.required.module == "libSceImeDialog.prx" || b.required.module == "libSceNpCommerce.prx" ||
+                     b.required.module == "libScePlayerInvitationDialog.prx") {
+                const auto id = b.required.module == "libSceImeDialog.prx" ? 0x96 :
+                                b.required.module == "libSceNpCommerce.prx" ? 0xa8 : 0x10d;
+                check(modules.loaded(id), "dialog_module_not_loaded");
+                value = guest_dialogs.dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libSceMouse.prx" || b.required.module == "libSceAudioIn.prx" ||
+                       b.required.module == "libSceWebBrowserDialog.prx") {
+                if (b.required.module != "libSceAudioIn.prx")
+                    check(modules.loaded(b.required.module == "libSceMouse.prx" ? 0xa9 : 0xab),
+                          "peripheral_module_not_loaded");
+                value = peripherals.dispatch(nid, engine.memory(), regs);
+            } else if (pc >= web_model_first && pc < web_model_end)
+                value = web_method(pc, b.required.module.value_or(""), nid).invoke(nid, engine.memory(), regs);
             else if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
                 value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
             else if (b.required.module == "libScePad.prx")
@@ -944,7 +970,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services19-indexed-mask-clock/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services23-scoped-providers/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

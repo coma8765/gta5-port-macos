@@ -1,12 +1,20 @@
 #pragma once
 
 #include "scoped_fallback.hpp"
+#include "scoped_web_models.hpp"
 #include "scoped_video.hpp"
 #include "services/scoped_event_flag.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_app_content.hpp"
 #include "services/scoped_playgo.hpp"
-#include "services/scoped_ampr.hpp"
+#include "services/ampr_markers.hpp"
+#include "services/ampr_sync.hpp"
+#include "services/ampr_gather.hpp"
+#include "services/scoped_uds_properties.hpp"
+#include "services/scoped_peripherals.hpp"
+#include "services/scoped_libc_extra.hpp"
+#include "services/scoped_guest_dialogs.hpp"
+#include "services/scoped_av.hpp"
 #include "services/scoped_audio.hpp"
 #include "services/scoped_ajm.hpp"
 #include "services/scoped_dialogs.hpp"
@@ -95,7 +103,10 @@ constexpr uint32_t scoped_worker_result(std::string_view nid, uint32_t error) {
 inline constexpr auto scoped_calls = [] {
     using namespace services;
     std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
-                           native_web_nids.size() + scoped_app_content_nids.size() + scoped_playgo_nids.size() + scoped_msg_nids.size() + scoped_ampr_nids.size() + 1> calls{};
+                           native_web_nids.size() + scoped_app_content_nids.size() + scoped_playgo_nids.size() + scoped_msg_nids.size() + scoped_ampr_nids.size() +
+                           scoped_ampr_marker_nids.size() + ampr_sync_nids.size() + ampr_gather_nids.size() +
+                           libc_stop_nids.size() + libc_extra_nids.size() + 1> calls{};
+    static_assert(2 * calls.size() <= 0x100); // Next range starts at the VM traps.
     size_t i = 0;
     auto add = [&](std::string_view dep, std::string_view nid, bool terminal) {
         calls[i] = {dep, nid, scoped_services + 2 * i, terminal};
@@ -109,6 +120,11 @@ inline constexpr auto scoped_calls = [] {
     for (auto nid : scoped_msg_nids) add("libSceMsgDialog.native.prx", nid, false);
     add("libSceCommonDialog.prx", common_used_nid, false);
     for (auto nid : scoped_ampr_nids) add("libSceAmpr.prx", nid, false);
+    for (auto nid : scoped_ampr_marker_nids) add("libSceAmpr.prx", nid, false);
+    for (auto nid : ampr_sync_nids) add("libSceAmpr.prx", nid, false);
+    for (auto nid : ampr_gather_nids) add("libSceAmpr.prx", nid, false);
+    for (auto nid : libc_stop_nids) add("libc.prx", nid, true);
+    for (auto nid : libc_extra_nids) add("libc.prx", nid, false);
     return calls;
 }();
 
@@ -130,11 +146,18 @@ class ScopedUds {
     services::Sysmodule modules;
     services::Uds uds;
     services::OfflineUdsEvents events;
+    services::ScopedUdsProperties properties;
 public:
-    template<class A> void checkpoint(A& ar) { ar(modules, uds, events); }
+    template<class A> void checkpoint(A& ar) { ar(modules, uds, events, properties); }
     uint32_t load(uint64_t id) {
         if (id != services::uds_module_id) throw std::runtime_error("unsupported_sysmodule_id");
         return modules.load(id);
+    }
+    bool loaded() const { return modules.uds_loaded(); }
+    uint32_t unload() {
+        const auto status = modules.unload_uds();
+        if (!status && !loaded()) properties.terminate_session(uds, events);
+        return status;
     }
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& mem, const cpu::Registers& r) {
         if (!modules.uds_loaded()) throw std::runtime_error("uds_not_loaded");
@@ -147,9 +170,7 @@ public:
         if (nid == services::uds_register_context_nid)
             return uds.register_context(uint32_t(r.rdi), uint32_t(r.rsi), r.rdx,
                                         services::Uds::ContextPolicy::scoped);
-        for (auto [id, op] : services::uds_events)
-            if (nid == id) return events.call(uds, mem, op, r);
-        throw std::runtime_error("unsupported_scoped_service");
+        return properties.call(uds, events, nid, mem, r);
     }
 };
 
@@ -213,6 +234,15 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 offset += 2;
             }
         };
+        if (dep.dependency == web_model_module && dep.library == "libSceNpCppWebApi") {
+            uint64_t pc = web_model_first;
+            for (auto method : web_methods) {
+                dep.exports.push_back({std::string(method.nid), SymbolKind::function, pc});
+                pc += 2;
+            }
+        }
+        if (dep.dependency == services::uds_module && dep.library == "libSceNpUniversalDataSystem")
+            install_group(services::scoped_uds_nids, 0x700);
         if (objects && dep.dependency == "libc.prx") {
             std::erase_if(dep.exports, [](const auto& e) { return e.kind == SymbolKind::data; });
             dep.exports.insert(dep.exports.end(), objects->exports().begin(), objects->exports().end());
@@ -232,6 +262,11 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
+        }
+        if (dep.dependency == "libSceAvPlayer.native.prx" && dep.module == "libSceAvPlayer" &&
+            dep.library == "libSceAvPlayer" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
+            dep.startup = NativeStartup::stateless;
+            install_group(services::scoped_av_nids, 0x7b0);
         }
         if (dep.dependency == "libSceAjm.native.prx" && dep.module == "libSceAjm" &&
             dep.library == "libSceAjm" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
@@ -257,6 +292,15 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.startup = NativeStartup::stateless;
                 install_group(nids, offset);
             };
+            offline("libSceVoiceQoS", services::scoped_voice_extra_nids, 0x780);
+            offline("libSceNpSessionSignaling", services::scoped_signaling_extra_nids, 0x798);
+            offline("libSceErrorDialog", services::scoped_error_extra_nids, 0x7a8);
+            offline("libSceImeDialog", services::guest_ime_nids, 0x750);
+            offline("libSceNpCommerce", services::guest_commerce_nids, 0x760);
+            offline("libScePlayerInvitationDialog", services::guest_invitation_nids, 0x770);
+            offline("libSceMouse", services::mouse_nids, 0x720);
+            offline("libSceAudioIn", services::audio_in_nids, 0x730);
+            offline("libSceWebBrowserDialog", services::browser_nids, 0x740);
             offline("libSceVoiceQoS", services::scoped_voice_nids, 0x5f0);
             offline("libSceGameUpdate", services::scoped_game_update_nids, 0x560);
             offline("libSceNpManager", services::scoped_np_manager_nids, 0x590);
@@ -435,6 +479,9 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
             b.required.abi != id.abi || b.required.version != id.version || b.required.kind != id.kind)
             break;
         if (call.dependency == "libc.prx") {
+            if (std::ranges::count(services::libc_stop_nids, call.nid) ||
+                std::ranges::count(services::libc_extra_nids, call.nid))
+                return services::scoped_libc_extra(call.nid, engine.memory(), regs);
             // Primary fread/ftell/fclose select the stream owner before I/O.
             // Preopened streams retain their original NativeLibc implementation.
             if (files && std::ranges::count(services::native_libc_nids, call.nid) &&
@@ -442,8 +489,15 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
                 return files->dispatch(call.nid, engine.memory(), regs);
             return libc.dispatch(call.nid, engine.memory(), regs);
         }
-        if (call.dependency == "libSceAmpr.prx")
+        if (call.dependency == "libSceAmpr.prx") {
+            if (std::ranges::count(services::ampr_sync_nids, call.nid))
+                return services::ampr_sync(call.nid, engine.memory(), regs);
+            if (std::ranges::count(services::ampr_gather_nids, call.nid))
+                return services::ampr_gather(call.nid, engine.memory(), regs);
+            if (std::ranges::count(services::scoped_ampr_marker_nids, call.nid))
+                return services::scoped_ampr_marker(call.nid, engine.memory(), regs);
             return services::scoped_ampr(call.nid, engine.memory(), regs);
+        }
         if (call.dependency == "libSceMsgDialog.native.prx" || call.dependency == "libSceCommonDialog.prx") {
             if (!dialogs) throw std::runtime_error("missing_dialogs");
             return dialogs->dispatch(call.nid, engine.memory(), regs.rdi);
