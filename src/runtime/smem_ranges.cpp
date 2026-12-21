@@ -10,6 +10,7 @@
 namespace ps5::runtime::smem {
 namespace {
 constexpr std::size_t max_requests = 8192;
+constexpr std::size_t max_root_bytes = 128;
 constexpr uint64_t address_limit = uint64_t{1} << 48;
 
 [[noreturn]] void fail(const char* reason, Range range = {}) {
@@ -29,6 +30,11 @@ struct Protection {
     void check(Range range) const {
         for (const auto& other : forbidden)
             if (intersects(range, other)) fail("smem_protected_overlap", range);
+        // A descriptor consumer looks up its own exact root. A partial
+        // overlap with an older snapshot cannot relocate or widen it.
+        for (const auto root : roots)
+            if (intersects(range, {root, 1}) && (range.address != root || range.bytes > max_root_bytes))
+                fail("smem_protected_overlap", range);
         writes.require_unchanged(range.address, range.bytes, std::numeric_limits<std::size_t>::max());
     }
 };
@@ -62,7 +68,8 @@ Protection protect(cpu::Engine& engine, const services::DirectMemory& direct,
             if ((((count >> 1) & 31) | ((count >> 22) & 32)) == 30) {
                 const auto lo = cmd.require(0x2c0c + 28);
                 const auto hi = cmd.require(0x2c0c + 29);
-                result.roots.push_back(lo | (uint64_t(hi) << 32));
+                const auto root = lo | (uint64_t(hi) << 32);
+                if (root && root % 16 == 0) result.roots.push_back(root);
             }
             continue;
         }
@@ -126,7 +133,7 @@ std::vector<Group> group_ranges(const gpu::SubmissionCapture& capture, std::size
         if (!merged.empty() && item.requested && merged.back().requested) {
             auto& prior = merged.back();
             const auto size = prior.span.bytes + item.span.bytes;
-            if (prior.span.address + prior.span.bytes == item.span.address && size <= 128 &&
+            if (prior.span.address + prior.span.bytes == item.span.address && size <= max_root_bytes &&
                 std::ranges::find(protection.roots, item.span.address) == protection.roots.end() &&
                 direct.gpu_contains(prior.span.address, size)) {
                 prior.span.bytes = size;
