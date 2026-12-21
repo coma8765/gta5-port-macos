@@ -115,6 +115,41 @@ void exercise(cpu::Engine& engine) {
     put({0xfffe1000});
     reject(scoped_payload, {.rdi = out, .rsi = packet});
 
+    // Direct register data follows the offset. AnyPS5 Cb/src/Registers.cpp
+    // emits the offset alone for an empty SH or UC range.
+    constexpr uint64_t type = 0xabcdef0100000007ull;
+    for (auto header : {0xc0016900u, 0xc0027600u, 0xc0027900u, 0xc0007600u, 0xc0007900u}) {
+        const Words direct{header, 0x8c, 0x12345678, 0x87654321};
+        put(direct);
+        engine.write(out, std::array<uint8_t, 8>{});
+        check(!scoped_payload(engine, {.rdi = out, .rsi = packet, .rdx = type}));
+        std::array<uint8_t, 8> bytes{};
+        check(engine.memory().read(out, bytes) == cpu::CopyResult::ok);
+        check(std::bit_cast<uint64_t>(bytes) == packet + 8 && snapshot(engine) == direct);
+    }
+    auto reject_payload = [&](Words words, uint64_t output, std::string_view reason) {
+        put(words);
+        constexpr std::array<uint8_t, 8> sentinel{1, 2, 3, 4, 5, 6, 7, 8};
+        engine.write(out, sentinel);
+        try {
+            scoped_payload(engine, {.rdi = output, .rsi = packet, .rdx = type});
+        } catch (const std::runtime_error& e) {
+            std::array<uint8_t, 8> bytes{};
+            check(e.what() == reason && snapshot(engine) == words);
+            check(engine.memory().read(out, bytes) == cpu::CopyResult::ok && bytes == sentinel);
+            return;
+        }
+        throw std::runtime_error("invalid payload accepted");
+    };
+    reject_payload({0xc0081000}, out, "unsupported_agc_payload_type");
+    reject_payload({0xc0017602, 0x8c, 42}, out, "unsupported_agc_payload_type");
+    reject_payload({0xc0006900, 0x8c}, out, "invalid_agc_payload_packet");
+    reject_payload({0xc0026900, 0x8c}, out, "invalid_agc_payload_packet");
+    reject_payload({0xc0017600, 0x10000, 42}, out, "invalid_agc_payload_packet");
+    reject_payload({0xc0027900, 0xffff}, out, "invalid_agc_payload_packet");
+    reject_payload({0xcfff7600, 0x8c}, out, "invalid_agc_payload_packet");
+    reject_payload({0xc0017600, 0x8c, 42}, packet + 8, "invalid_agc_payload_output");
+
     Words wait{0xc0027904, 0x342, 0xc801ffff, 0, 0xc0053c00, 0x13, 3, 0xabcfffff,
                1, UINT32_MAX, 0x19, 0xc0017904, 0x342, 0xc8000000};
     put(wait);
