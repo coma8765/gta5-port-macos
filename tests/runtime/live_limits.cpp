@@ -6,6 +6,7 @@
 #include "progression.hpp"
 #include "macos/pad_channel.hpp"
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -261,6 +262,27 @@ void primary_fex_defaults() {
                                 "VECTOR_HINTS", "DIRTY_GPRS", "FP_HELPER", "JUMPMEM"})
         expected[std::string("PS5_FEX_") + feature] = "1";
     if (run(jit, primary) != expected) throw std::logic_error("unexpected primary FEX feature set");
+    auto automatic = jit;
+    automatic.automatic_fex = true;
+    if (run(automatic, {}) != expected || run(automatic, expected) != expected ||
+        run(automatic, {{"PS5_FEX_PRIMARY", "1"}}) != expected ||
+        run(automatic, {{"PS5_FEX_CONTINUOUS", "1"}}) != expected)
+        throw std::logic_error("unexpected automatic FEX feature set");
+    for (const Env& user : {Env{{"PS5_FEX_CONTINUOUS", "0"}},
+                            Env{{"PS5_FEX_CONTINUOUS", ""}}, Env{{"PS5_FEX_CONTINUOUS", "true"}}})
+        if (run(automatic, user) != user) throw std::logic_error("ignored automatic FEX opt-out");
+    if (run(automatic, {{"PS5_FEX_COVERAGE", "1"}}) !=
+        Env{{"PS5_FEX_COVERAGE", "1"}, {"PS5_FEX_CONTINUOUS", "1"}})
+        throw std::logic_error("enabled primary dispatch during coverage");
+    if (run(automatic, {{"PS5_FEX_PRIMARY_DEFAULTS", "0"}}) !=
+        Env{{"PS5_FEX_PRIMARY_DEFAULTS", "0"}, {"PS5_FEX_CONTINUOUS", "1"}, {"PS5_FEX_PRIMARY", "1"}})
+        throw std::logic_error("ignored primary preset opt-out");
+    if (run(automatic, {{"PS5_FEX_PRIMARY", "0"}}) !=
+        Env{{"PS5_FEX_PRIMARY", "0"}, {"PS5_FEX_CONTINUOUS", "1"}})
+        throw std::logic_error("overrode explicit primary opt-out");
+    if (live_profile::configure_primary_fex(automatic, [](const char*) -> const char* { return nullptr; },
+                                            [](const char*) { return false; }))
+        throw std::logic_error("ignored automatic FEX setter failure");
     auto preset = primary;
     preset["PS5_FEX_GOAL30"] = "1";
     auto enabled = expected;
@@ -306,7 +328,8 @@ void primary_fex_defaults() {
     auto env = primary;
     env["PS5_FEX_FAST_GUARDS"] = expected["PS5_FEX_FAST_GUARDS"] = "0";
     env["PS5_FEX_LINK_REGIONS"] = expected["PS5_FEX_LINK_REGIONS"] = "";
-    if (run(jit, env) != expected) throw std::logic_error("overrode individual FEX opt-out");
+    if (run(jit, env) != expected || run(automatic, env) != expected)
+        throw std::logic_error("overrode individual FEX opt-out");
 }
 
 void cpu_gpu_selection() {
@@ -322,6 +345,29 @@ void cpu_gpu_selection() {
             launch.native_blocks != (action == mode) || argc != 3)
             throw std::logic_error("incorrect CPU default");
     }
+    auto absent = [](const char*) -> const char* { return nullptr; };
+    auto disabled = [](const char* key) -> const char* {
+        return std::string_view(key) == "PS5_FEX_AUTO" ? "0" : nullptr;
+    };
+    if (live_profile::automatic_fex_enabled(false, absent) ||
+        live_profile::automatic_fex_enabled(true, disabled) ||
+        !live_profile::automatic_fex_enabled(true, absent))
+        throw std::logic_error("automatic FEX capability or opt-out ignored");
+    char runtime[] = "--runtime-stdin", unicorn[] = "--unicorn";
+    // The macOS Automatic launch appends the runtime channel to the CLI.
+    for (char* protocol : std::array<char*, 2>{nullptr, runtime}) {
+        for (char* action : {mode, prepare}) {
+            if (action == prepare && protocol) continue;
+            char* args[]{bin, image, action, protocol, nullptr};
+            int argc = protocol ? 4 : 3;
+            const auto launch = live_profile::select_launch(argc, args, "/local/build", true);
+            if (launch.fexcore != (action == mode) || launch.automatic_fex != launch.fexcore ||
+                launch.realtime != (action == mode && !protocol) || launch.fexcore_aot ||
+                launch.arm64_batches || launch.native_blocks || launch.rosetta ||
+                argc != (protocol ? 4 : 3) || args[3] != protocol || args[argc])
+                throw std::logic_error("automatic FEX changed the launch protocol");
+        }
+    }
     using live_profile::shader_preparation;
     if (!shader_preparation(true, true, false, {}) ||
         !shader_preparation(true, false, true, {}) ||
@@ -336,25 +382,28 @@ void cpu_gpu_selection() {
     } catch (const std::invalid_argument&) {}
     char legacy[] = "--legacy-gpu-support";
     char agc[] = "--dynamic-agc", library[] = "--shader-library", dir[] = "cache";
-    auto check = [&](int count, char* first, char* second, bool realtime, bool old) {
-        for (char* cpu : {rosetta, native, off, blocks, fex, aot}) {
+    auto check = [&](int count, char* first, char* second, bool realtime, bool old, bool automatic) {
+        for (char* cpu : {rosetta, native, off, blocks, fex, aot, unicorn}) {
             char* args[]{bin, image, mode, cpu, first, second, nullptr};
             auto argc = count;
-            const auto launch = live_profile::select_launch(argc, args, "/local/build");
+            const auto launch = live_profile::select_launch(argc, args, "/local/build", automatic);
             if (launch.fexcore != (cpu == fex || cpu == aot) || launch.fexcore_aot != (cpu == aot) ||
                 launch.rosetta != (cpu == rosetta) ||
-                launch.arm64_batches != (cpu == native || cpu == blocks) ||
-                launch.native_blocks != (cpu == blocks) ||
+                launch.automatic_fex || launch.arm64_batches != (cpu == native || cpu == blocks || cpu == unicorn) ||
+                launch.native_blocks != (cpu == blocks || (cpu == unicorn && realtime)) ||
                 launch.realtime != realtime || launch.legacy != old ||
                 argc != count - 1 || args[argc] || args[3] != first ||
                 (first == library && (launch.first_option != 5 || launch.library != dir)))
                 throw std::logic_error("CPU selector changed the GPU protocol");
         }
     };
-    check(4, nullptr, nullptr, true, false);
-    check(5, legacy, nullptr, false, true);
-    check(5, agc, nullptr, false, false);
-    check(6, library, dir, true, false);
+    for (bool automatic : {false, true}) {
+        check(4, nullptr, nullptr, true, false, automatic);
+        check(5, legacy, nullptr, false, true, automatic);
+        check(5, agc, nullptr, false, false, automatic);
+        check(5, runtime, nullptr, false, false, automatic);
+        check(6, library, dir, true, false, automatic);
+    }
     auto reject = [&](char* action, char* first, char* second, std::string_view reason) {
         char* args[]{bin, image, action, first, second, nullptr};
         int argc = second ? 5 : 4;
@@ -366,9 +415,11 @@ void cpu_gpu_selection() {
         }
         throw std::logic_error("accepted invalid FEXCore selector");
     };
+    reject(prepare, unicorn, nullptr, "unicorn_requires_execute_launch");
+    reject(mode, unicorn, unicorn, "multiple_cpu_selectors");
     for (char* backend : {fex, aot}) {
         reject(prepare, backend, nullptr, "fexcore_requires_execute_launch");
-        for (char* cpu : {rosetta, native, off, blocks, fex, aot}) {
+        for (char* cpu : {rosetta, native, off, blocks, fex, aot, unicorn}) {
             reject(mode, backend, cpu, "multiple_cpu_selectors");
             reject(mode, cpu, backend, "multiple_cpu_selectors");
         }

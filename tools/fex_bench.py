@@ -473,6 +473,11 @@ def contention(pid, idle):
     return bool(peers)
 
 
+def backend_selector(backend):
+    # Pin the original optimized reference even on pre-automatic runners.
+    return "--experimental-native-blocks" if backend == "unicorn" else "--experimental-" + backend
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "image", "shaders", "output"):
@@ -543,8 +548,7 @@ def run_locked(args, power_source, lease):
             "need a Release build")
     run.mkdir(parents=True)
     cmd = [binary, args.image.resolve(), "--execute-launch"]
-    if args.backend != "unicorn":
-        cmd.append("--experimental-" + args.backend)
+    cmd.append(backend_selector(args.backend))
     if args.plan:
         os.environ["PS5_FEX_AOT_CACHE"] = str(args.plan.absolute())
     cmd += ["--experimental-realtime", args.shaders.resolve(), "--headless-audio",

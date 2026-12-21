@@ -1694,6 +1694,7 @@ bool fexcore_available() { return true; }
 std::unique_ptr<Engine> fexcore(bool aot) { return std::make_unique<FexEngine>(aot); }
 #else
 bool fexcore_available() { return false; }
+bool fexcore_primary_available() { return false; }
 std::unique_ptr<Engine> fexcore(bool) { throw std::runtime_error("fexcore_unavailable"); }
 #endif
 

@@ -23,7 +23,7 @@ ctest --test-dir build --output-on-failure
 
 The Python package supplies the independent synthetic startup test. On Apple silicon, the Release setup above builds the [checked Unicorn backend](experiments/jit-lock/README.md) from the pinned archive. It trains the ARM64 adapter on four generated CPU controls during the first build. Real-time execution selects native blocks, batching and the checked vector paths automatically. No extra runtime flags are required. Supply `-DPS5_UNICORN_ARCHIVE=/absolute/path/to/unicorn-2.1.4.tar.gz` for an existing archive. A build that only has prebuilt Unicorn headers and a library keeps using that external dependency.
 
-The [experimental FEXCore adapter](docs/fexcore.md) offers opt-in JIT and launch-time AOT modes on Apple Silicon. Unicorn remains the default.
+On Apple Silicon, Automatic and `ps5_live IMAGE --execute-launch` use the [FEXCore ARM64 JIT](docs/fexcore.md) when the checked frontend is available. Unicorn handles fallback and remains available as a legacy backend.
 
 To disable automatic training use `-DPS5_CPU_AUTO_PGO=OFF`. To compare an externally installed Unicorn, use `-DPS5_OPTIMIZED_UNICORN=OFF -DUNICORN_ROOT=/path/to/prefix`. Check the selected library path in the CMake output. See [CPU profiling](docs/cpu-pgo.md) for manual training and [gameplay timing](docs/native-arm64-batching.md#gameplay-comparisons) for workload selection.
 
@@ -181,7 +181,7 @@ baseline. It reports zero dispatches even when all imports are available.
 The separate Release experiment requires a complete build with tests, Unicorn
 and the exact image in the plan. Keep its reports local.
 
-For live rendering, `--execute-launch` defaults to real-time Metal with Unicorn and native ARM64 loop batching.
+For live rendering, `--execute-launch` defaults to real-time Metal. CPU selection is independent of the GPU protocol.
 Prepare the [shader library](docs/plan/animal-well-mvp/EXECUTION.md#default-metal-launch-and-legacy-verification)
 in `optimized/` beside the build directory or pass `--shader-library DIR`.
 The realtime Metal worker shares validated shader modules, reuses admitted
@@ -193,7 +193,9 @@ unchanged. Each `RT_FRAME` reports `worker_optimizations`.
 
 For the original verification flow use `--legacy-gpu-support`.
 For either GPU mode, put at most one CPU flag immediately after `--execute-launch`.
-The real-time default uses [ARM64 batching](docs/native-arm64-batching.md)
+Use `--unicorn` for the former default, or set `PS5_FEX_AUTO=0` before
+opening the app. Builds without the checked FEX frontend keep this path.
+In real time it uses [ARM64 batching](docs/native-arm64-batching.md)
 with instruction caching, register loops and string operations. Use
 `--experimental-arm64-batching` for the two checked byte loops alone,
 `--unset-experimental-arm64-batching` for the Unicorn control, or

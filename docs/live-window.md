@@ -23,7 +23,9 @@ build-live-window/ps5_live --window "$IMAGE" --execute-launch \
 ```
 
 The window prefers the built-in display. It starts with manual input, stereo audio,
-ARM64 batching, asynchronous GPU execution and one frame of lag. The normal
+the checked FEXCore ARM64 JIT when available, asynchronous GPU execution
+and one frame of lag. For legacy Unicorn, put `--unicorn` immediately after
+`--execute-launch`. The normal
 build qualification runs at launch and can take several minutes. The first
 WINDOW first_presented line in stderr confirms a displayed drawable. For a
 bounded measurement append `--realtime-frames 1050`. The interactive default

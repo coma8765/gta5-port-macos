@@ -6,7 +6,13 @@
 
 namespace ps5::runtime::live_profile {
 
-// Resolve the opt-in primary launch once before any JIT policy is cached.
+template<class Get>
+bool automatic_fex_enabled(bool capable, Get get) {
+    const auto* value = get("PS5_FEX_AUTO");
+    return capable && (!value || std::string_view(value) != "0");
+}
+
+// Resolve primary launch once before any JIT policy is cached.
 // The CPU library and standalone reference tests keep their own defaults.
 template<class Get, class Enable>
 bool configure_primary_fex(const GpuLaunch& launch, Get get, Enable enable) {
@@ -14,6 +20,11 @@ bool configure_primary_fex(const GpuLaunch& launch, Get get, Enable enable) {
         const auto* current = get(name);
         return current && value == current;
     };
+    if (launch.automatic_fex) {
+        if (!get("PS5_FEX_CONTINUOUS") && !enable("PS5_FEX_CONTINUOUS")) return false;
+        if (is("PS5_FEX_CONTINUOUS", "1") && !is("PS5_FEX_COVERAGE", "1") &&
+            !get("PS5_FEX_PRIMARY") && !enable("PS5_FEX_PRIMARY")) return false;
+    }
     if (!launch.fexcore || launch.fexcore_aot || !is("PS5_FEX_CONTINUOUS", "1") ||
         !is("PS5_FEX_PRIMARY", "1") || is("PS5_FEX_COVERAGE", "1") ||
         is("PS5_FEX_PRIMARY_DEFAULTS", "0"))
