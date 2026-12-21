@@ -2234,6 +2234,32 @@ void blend_variable_pd() {
     }
 }
 
+void duplicate_registers(bool guarded) {
+    constexpr Words input{0x7f800001, 1, 0x80000000, 3, 4, 5, 6, 7};
+    constexpr Words dup{input[0], input[0], input[2], input[2]};
+    constexpr Words broadcast{input[0], 1, input[0], 1, input[0], 1, input[0], 1};
+    auto cpu = program({
+        0xc5, 0x7e, 0x6f, 0x0f,          // vmovdqu ymm9, [rdi]
+        0xc4, 0xc2, 0x7d, 0x19, 0xc1,    // vbroadcastsd ymm0, xmm9
+        0xc5, 0xfe, 0x7f, 0x47, 32,
+        0xc4, 0x41, 0x7a, 0x12, 0xc9,    // vmovsldup xmm9, xmm9
+        0xc5, 0x7e, 0x7f, 0x4f, 64,
+        0xc5, 0x7e, 0x6f, 0x0f,
+        0xc4, 0x42, 0x7d, 0x19, 0xc9,    // vbroadcastsd ymm9, xmm9
+        0xc5, 0x7e, 0x7f, 0x4f, 96,
+        0xc5, 0xfe, 0x6f, 0x07,
+        0xc5, 0xfa, 0x12, 0xc0,          // vmovsldup xmm0, xmm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc});
+    if (guarded) enable_native_instruction_guard(*cpu);
+    cpu->write(data, std::bit_cast<Ymm>(input));
+    const auto id = cpu->create({.rip=code, .rdi=data});
+    check(run(*cpu, id).reason == Reason::service, "register duplicate decode");
+    check(read(*cpu, data) == std::bit_cast<Ymm>(dup) &&
+          read(*cpu, data + 64) == std::bit_cast<Ymm>(dup), "VMOVSLDUP alias and YMMH clearing");
+    check(read(*cpu, data + 32) == std::bit_cast<Ymm>(broadcast) &&
+          read(*cpu, data + 96) == std::bit_cast<Ymm>(broadcast), "VBROADCASTSD high register and alias");
+}
+
 void permute_dwords(bool guarded) {
     constexpr Words input{0x7f800001, 1, 2, 3, 4, 5, 6, 0x80000000};
     constexpr Words indices{0xffffffff, 12, 5, 0, 1, 0x80000000, 3, 6};
@@ -3383,6 +3409,7 @@ int main(int argc, char** argv) try {
         stack_xor(guarded);
         variable_qword_shifts(guarded);
         signed_qword_compare(guarded);
+        duplicate_registers(guarded);
         permute_dwords(guarded);
         widen_unsigned_bytes(guarded);
         blend_dwords(guarded);

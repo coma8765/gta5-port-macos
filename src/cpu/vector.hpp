@@ -297,7 +297,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool signed_bytes = map == 2 && pp == 1 && wide && (opcode == 0x20 || opcode == 0x21);
     const bool broadcast_scalar = map == 2 && pp == 1 && !w &&
         (opcode == 0x18 || opcode == 0x58 || opcode == 0x78 || opcode == 0x79);
-    const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && !direct && opcode == 0x19));
+    const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && opcode == 0x19));
     const bool unpack_q = map == 1 && pp == 1 && opcode == 0x6c;
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
     const bool widen_bytes = map == 2 && pp == 1 && wide && opcode == 0x30;
@@ -316,7 +316,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VINSERTF128 and VINSERTI128 copy the same 128 bits without conversion.
     const bool insert_half = map == 3 && pp == 1 && !w && wide && (opcode == 0x18 || opcode == 0x38);
     const bool mix_ps = map == 1 && pp == 0 && opcode == 0xc6;
-    const bool dup_high = map == 1 && pp == 2 && !lhs && opcode == 0x16;
+    const bool duplicate_float = map == 1 && pp == 2 && !lhs &&
+        (opcode == 0x16 || (opcode == 0x12 && !wide && direct));
     // VPBLENDD and VBLENDPS select identical 32-bit lanes without conversion.
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
     const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b;
@@ -325,7 +326,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
-        !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
+        !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_vpd) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
@@ -492,8 +493,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 16;
     } else if (mix_ps) {
         kind = Kind::mix;
-    } else if (dup_high) {
-        kind = Kind::duplicate_high;
+    } else if (duplicate_float) {
+        kind = Kind::duplicate_float;
     } else if (blend_dwords) {
         kind = Kind::blend_immediate;
     } else if (shuffle_ps) {
@@ -990,8 +991,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned lane = 0; lane < length / 4; lane += 4)
             for (unsigned i = 0; i < 4; ++i)
                 value[lane + i] = (i < 2 ? left : rhs)[lane + ((selector >> (2 * i)) & 3)];
-    } else if (kind == Kind::duplicate_high) {
-        for (unsigned i = 0; i < length / 4; ++i) value[i] = rhs[i | 1];
+    } else if (kind == Kind::duplicate_float) {
+        // VMOVSLDUP repeats even dwords; VMOVSHDUP repeats odd dwords.
+        const unsigned select = opcode == 0x16 ? 1 : 0;
+        for (unsigned i = 0; i < length / 4; ++i) value[i] = rhs[(i & ~1u) | select];
     } else if (kind == Kind::blend_immediate) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
