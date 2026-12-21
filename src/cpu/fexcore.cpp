@@ -1487,6 +1487,10 @@ struct FexExecutor::Impl {
             if (const char* value = std::getenv("PS5_FEX_LAZY_FLAGS"))
                 hooks.run.LazyFlags = std::string_view(value) == "1";
 #endif
+#ifdef FEXCORE_CHECKED_REGION_REGS_V1
+            if (const char* value = std::getenv("PS5_FEX_REGION_REGS"))
+                hooks.run.RegionRegs = std::string_view(value) == "1";
+#endif
             hooks.guest = &m;
 #ifdef FEXCORE_CHECKED_DIVSS_V1
             const auto* divss = std::getenv("PS5_FEX_INLINE_DIVSS");
@@ -1637,6 +1641,10 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_LAZY_FLAGS_V1
         if (hooks.guest && hooks.run.LazyFlags)
             std::fprintf(stderr, "FEX_LAZY_FLAGS %llu\n", hooks.run.LazyFlagsSites);
+#endif
+#ifdef FEXCORE_CHECKED_REGION_REGS_V1
+        if (hooks.guest && hooks.run.RegionRegs)
+            std::fprintf(stderr, "FEX_REGION_REGS %llu\n", hooks.run.RegionRegsSites);
 #endif
         if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING_SKIPPED_RUNS %llu\n", dispatches);
         if (byte_sums) std::fprintf(stderr, "FEX_BYTE_ADD chunks=%llu\n", sum_chunks);
@@ -1876,6 +1884,9 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #endif
 #ifdef FEXCORE_CHECKED_LAZY_FLAGS_V1
         if (x.hooks.run.LazyFlags) settings |= uint64_t{1} << 44;
+#endif
+#ifdef FEXCORE_CHECKED_REGION_REGS_V1
+        if (x.hooks.run.RegionRegs) settings |= uint64_t{1} << 45;
 #endif
         unsigned bit = 6;
         auto add_option = [&](const char* name) {

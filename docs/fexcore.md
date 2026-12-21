@@ -889,3 +889,6 @@ Each switch has its own checked-plan key bit.
 * `LAZY_FLAGS` (44) lets eligible guard and memory exits recover raw
   parity and auxiliary carry inputs from restored guest registers. The
   snapshot retains ordinary values where the source cannot be proven.
+* `REGION_REGS` (45) preserves proven fixed GPR mappings on fallthrough
+  through eligible checked guards and TLB probes. The site count tracks
+  reuse of the selected destination when several stores share a value.

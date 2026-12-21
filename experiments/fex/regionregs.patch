@@ -1,0 +1,119 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -107,2 +107,3 @@ struct CheckedRun {
+   bool RegionRegs{};
++#define FEXCORE_CHECKED_REGION_REGS_V1 1
+   uint64_t RegionRegsSites{};
+diff --git a/FEXCore/Source/Interface/IR/PassManager.h b/FEXCore/Source/Interface/IR/PassManager.h
+index 13b6787..4417e0c 100644
+--- a/FEXCore/Source/Interface/IR/PassManager.h
++++ b/FEXCore/Source/Interface/IR/PassManager.h
+@@ -76,6 +76,10 @@ public:
+     SyscallHandler = Handler;
+   }
+
++  FEXCore::HLE::SyscallHandler* GetSyscallHandler() const {
++    return SyscallHandler;
++  }
++
+   void Finalize();
+
+ protected:
+diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+index 1bd1c43..507eb57 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -12,6 +12,7 @@ $end_info$
+ #include "Interface/IR/Passes.h"
+ #include "Interface/Core/CPUID.h"
+ #include <FEXCore/IR/IR.h>
++#include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Profiler.h>
+@@ -571,6 +572,12 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+   auto IR_ = IREmit->ViewIR();
+   IR = &IR_;
+
++  auto* Handler = Manager ? Manager->GetSyscallHandler() : nullptr;
++  auto* Checked = Handler ? Handler->GetCheckedRun() : nullptr;
++  const bool RegionRegs = Checked && Checked->RegionRegs;
++  fextl::vector<uint8_t> Crossed;
++  if (RegionRegs) Crossed.resize(IR->GetSSACount());
++
+   PreferredReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
+   SSAToReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
+   Seen.resize(IR->GetSSACount(), false);
+@@ -586,6 +593,9 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+
+     auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
+
++    // Never forward SSA across CFG joins or externally reachable entries.
++    // The proof below applies only to the native fallthrough of a side exit.
++    Ref NextStore[16] {};
+     // Backwards pass: analyze kill bits and SRA affinities
+     {
+       // Reverse iteration is not yet working with the iterators
+@@ -601,9 +611,37 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+         // coalesce a later SRA write into a producer before this guard.
+         // DecodeSRANode returns nullptr for the guard, blocking hoisting.
+         if (IROp->Op == OP_CHECKEDGUARD || IROp->Op == OP_CHECKEDTLB) {
++          uint16_t Keep = 0;
++          if (RegionRegs) {
++            // GPRs occupy the low 16 snapshot bits in ascending operand
++            // order. Cold exits stage all sources before writing any GPR.
++            // A store may cross the guard only when that same full value
++            // is already the explicit exit value for this fixed register.
++            const bool Guard = IROp->Op == OP_CHECKEDGUARD;
++            const auto* TLB = Guard ? nullptr : IROp->C<IROp_CheckedTLB>();
++            unsigned First = Guard ? !Checked->GuardLiteral : (TLB->ScratchTable ? 1 : 2);
++            uint16_t Bits = Guard ? IROp->C<IROp_CheckedGuard>()->Snapshot : TLB->Snapshot;
++            for (; Bits; Bits &= Bits - 1, ++First) {
++              const unsigned R = std::countr_zero(Bits);
++              auto Value = IROp->Args[First];
++              Value.ClearKill();
++              if (NextStore[R] && IsValidArg(Value) && IR->GetNode(Value) == NextStore[R]) {
++                Keep |= 1u << R;
++                // Multiple guest destinations may share an SSA value.
++                // Only its current preferred destination can coalesce.
++                const auto Preferred = PreferredReg[Value.ID().Value];
++                if (!Preferred.IsInvalid() && Preferred.AsRegClass() == RegClass::GPRFixed && Preferred.Reg == R)
++                  Crossed[Value.ID().Value] = R + 1;
++              }
++            }
++          }
+           for (auto Kind : {RegClass::GPRFixed, RegClass::FPRFixed}) {
+             auto& Class = Classes[FEXCore::ToUnderlying(Kind)];
+             for (unsigned R = 0; R < Class.Count; ++R) {
++              if (Kind == RegClass::GPRFixed && R < 16 && RegionRegs) {
++                if (Keep & (1u << R)) continue;
++                NextStore[R] = nullptr;
++              }
+               // Shared guards restore both raw flags from an explicit SSA
+               // operand. Allow their fixed registers as preferred destinations
+               // across this edge only. All other barriers still apply.
+@@ -620,6 +658,10 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+         if (auto Node = DecodeSRANode(IROp, CodeNode); Node != nullptr) {
+           auto Reg = DecodeSRAReg(IROp, CodeNode);
+
++          if (RegionRegs && Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 16)
++            NextStore[Reg.Reg] = IROp->Op == OP_STOREREGISTER ? Node : nullptr;
++          // A nearer store replaces the preference and its proof.
++          if (RegionRegs) Crossed[IR->GetID(Node).Value] = 0;
+           PreferredReg[IR->GetID(Node).Value] = Reg;
+           GetClass(Reg)->RegToSSA[Reg.Reg] = CodeNode;
+         }
+@@ -770,6 +812,13 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
+       // Assign destinations.
+       if (GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid()) {
+         AssignReg(IROp, BlockIROp, CodeNode, IROp);
++        if (RegionRegs) {
++          const auto ID = IR->GetID(CodeNode).Value;
++          const auto Reg = PhysicalRegister(CodeNode);
++          if (Reg.AsRegClass() == RegClass::GPRFixed && Crossed[ID] == Reg.Reg + 1 &&
++              PreferredReg[ID] == Reg && IROp->Op != OP_LOADREGISTER)
++            ++Checked->RegionRegsSites;
++        }
+       }
+
+       if (IsTrivial(CodeNode, IROp)) {
