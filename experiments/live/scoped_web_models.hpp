@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_fallback.hpp"
 #include "services/scoped_web_ptr.hpp"
+#include "services/scoped_web_owned.hpp"
 #include "services/scoped_web_params.hpp"
 #include "services/scoped_web_members.hpp"
 #include "services/scoped_web_setters.hpp"
@@ -22,7 +23,7 @@ inline constexpr auto web_methods = [] {
         web_transaction_nids.size() + web_parameter_nids.size() +
         web_member_nids.size() + web_address_nids.size() + web_setter_nids.size() +
         web_extra_nids.size() + web_query_nids.size() +
-        web_constant_nids.size() + web_noop_nids.size()> methods{};
+        web_constant_nids.size() + web_noop_nids.size() + web_owned_nids.size()> methods{};
     size_t i = 0;
     auto append = [&](const auto& group, auto handler) {
         for (auto nid : group) methods[i++] = {nid, handler};
@@ -38,6 +39,7 @@ inline constexpr auto web_methods = [] {
     append(web_query_nids, scoped_web_offline<c_locale + 1>);
     append(web_constant_nids, scoped_web_offline<c_locale + 1>);
     append(web_noop_nids, scoped_web_offline<c_locale + 1>);
+    append(web_owned_nids, scoped_web_owned);
     return methods;
 }();
 inline constexpr auto web_model_first = fallback_end;

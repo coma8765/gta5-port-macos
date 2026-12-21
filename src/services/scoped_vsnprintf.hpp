@@ -19,7 +19,7 @@ inline constexpr std::string_view scoped_vsnprintf_nid = "Q2V+iqvjgC0";
 // include/WindowsFormatting.hpp::FormatPointer. As in fallback_format.hpp,
 // consume a private SysV cursor. Guest addresses and format strings never
 // enter a host printf call. Stage the complete bounded result before copying.
-enum class FormatSource { va_list, secure_va_list, direct };
+enum class FormatSource { va_list, secure_va_list, direct, discard };
 struct GuestFormatConstraint {};
 inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
                               FormatSource source) {
@@ -47,7 +47,7 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
     size_t spilled = 0;
     size_t direct_index = 0;
     auto next = [&](bool fp = false) {
-        if (source == FormatSource::direct) {
+        if (source == FormatSource::direct || source == FormatSource::discard) {
             // sprintf takes two fixed arguments. XMM lanes aren't in Registers.
             require(!fp);
             const std::array gp{r.rdx, r.rcx, r.r8, r.r9};
@@ -79,7 +79,7 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
     auto take = [&] {
         check(pos < limit);
         char c{};
-        read(source == FormatSource::direct ? r.rsi : r.rdx, pos++, c);
+        read((source == FormatSource::direct || source == FormatSource::discard) ? r.rsi : r.rdx, pos++, c);
         return c;
     };
     std::string out;
@@ -218,7 +218,7 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
         if (left) out.append(padded - length, ' ');
     }
     const auto length = out.size();
-    const auto capacity = source == FormatSource::direct ? limit + 1 : r.rsi;
+    const auto capacity = source == FormatSource::direct ? limit + 1 : source == FormatSource::discard ? 0 : r.rsi;
     if (capacity) {
         out.resize(std::min<uint64_t>(length, capacity - 1));
         if (out.size() >= overlap) throw std::runtime_error("snprintf_overlap");

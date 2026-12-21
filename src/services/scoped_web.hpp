@@ -24,6 +24,7 @@ inline constexpr std::array<std::string_view, 24> scoped_web_nids{
 // libSceNet:677,1578; libSceSsl:748; libSceHttp:226,247,287,415.
 // Offline lifetime tracking only. No pool storage, transport or callbacks.
 class ScopedWeb {
+    friend class ScopedNetwork;
     struct Parents { uint32_t pool, ssl; };
     struct Library {
         uint32_t next_user = 1;

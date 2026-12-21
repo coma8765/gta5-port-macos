@@ -22,6 +22,7 @@ class ScopedAjm {
     uint32_t next_context = 1;
 
 public:
+    bool valid_context(uint32_t id) const { return id && id < next_context; }
     template<class A> void checkpoint(A& ar) { ar(next_context); }
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
