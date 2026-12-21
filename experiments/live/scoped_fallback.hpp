@@ -1,5 +1,6 @@
 #pragma once
 #include "profile.hpp"
+#include "scoped_submit.hpp"
 #include "services/scoped_console.hpp"
 #include "services/scoped_numbers.hpp"
 #include "services/scoped_math.hpp"
@@ -121,7 +122,7 @@ inline constexpr std::array<std::string_view, 3> scoped_double_nids{
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + readonly_mutation_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + 9> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + 10> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -155,8 +156,11 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : scoped_integer_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_double_nids) out[i++] = {"libc.prx", "libc", nid};
     out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", scoped_agc_add_eq_event_nid};
+    out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", submit_acb_nid};
     return out;
 }();
+inline constexpr uint64_t submit_acb_trap = fallback_base + 2 *
+    (std::ranges::find(fallback_offers, submit_acb_nid, &FallbackOffer::nid) - fallback_offers.begin());
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
 inline constexpr uint64_t locale_first_trap = fallback_base + 2 *
     (std::ranges::find(fallback_offers, locale_nids.front(), &FallbackOffer::nid) - fallback_offers.begin());

@@ -205,6 +205,54 @@ int main() try {
         engine->read(labels - 8, restored);
         check(rejected && calls == 4 && std::bit_cast<Labels>(restored) == initial);
     }
+    auto acb = b;
+    acb.symbol = "gSRnr79F8tQ#a#+";
+    acb.required.identifier = acb.selected->identity.identifier = acb.symbol;
+    auto submit_acb = [&](const loader::Binding& site, uint64_t queue, uint64_t packet) {
+        return runtime::live_profile::scoped_submit_acb(
+            *engine, mappings, site, pc, caller, {.rdi = queue, .rsi = packet});
+    };
+    store(dcb, packets);
+    store(desc, Packet{dcb, 32, 0});
+    for (uint64_t queue : {0x20ull, 0x58ull, 0xdeadbeef00000020ull}) {
+        const auto capture = submit_acb(acb, queue, desc);
+        check(capture.origin == gpu::Origin::live && capture.submit_pc == pc &&
+              capture.queue_id == uint32_t(queue) + 1 && capture.sequence == 1 &&
+              capture.commands.address == dcb && capture.commands.words == submit(mappings).commands.words);
+        store(labels - 8, initial);
+        samples = 0;
+        check(execute(capture) == packets.size() && samples == 2);
+        engine->read(labels - 8, result);
+        check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, tick + 1, sentinel});
+    }
+    bool wrong_nid = false;
+    try { submit_acb(b, 0x20, desc); }
+    catch (const std::invalid_argument& e) {
+        wrong_nid = std::string_view(e.what()) == "invalid_submit_acb_site";
+    }
+    check(wrong_nid);
+    for (uint64_t queue : {0ull, 0x1full, 0x59ull, 0x100000059ull, 0xffffffffull}) {
+        bool invalid = false;
+        try { submit_acb(acb, queue, desc); }
+        catch (const std::runtime_error& e) {
+            invalid = std::string_view(e.what()) == "invalid_acb_queue";
+        }
+        check(invalid);
+    }
+    auto reject_acb = [&](uint64_t packet, std::string_view reason) {
+        try { submit_acb(acb, 0x58, packet); }
+        catch (const gpu::Error& e) {
+            check(e.reason == reason && e.queue_id == 0x59 && e.submit_pc == pc);
+            return;
+        }
+        throw std::runtime_error("accepted invalid ACB packet");
+    };
+    reject_acb(0, "invalid_dcb_descriptor");
+    reject_acb(desc + 1, "invalid_dcb_descriptor");
+    store(desc, Packet{cpu_only, 8, 0});
+    reject_acb(desc, "invalid_dcb_range");
+    store(desc, Packet{foreign, 8, 0});
+    reject_acb(desc, "unowned_dcb_range");
     check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& e) {

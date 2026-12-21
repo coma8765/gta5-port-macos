@@ -41,7 +41,7 @@ inline void publish_releases(std::span<const ReleaseWrite> writes, auto&& store)
 }
 
 // AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp, ReleaseMemValue
-// and DecodeLabelWrite. Scoped queue zero has no outstanding work. Only
+// and DecodeLabelWrite. Scoped queues have no outstanding work. Only
 // timestamp and immediate releases without interrupts can retire inline.
 inline size_t execute_scoped_releases(cpu::Engine& engine, const services::ScopedMap& mappings,
                                       const gpu::SubmissionCapture& capture, auto&& clock_ticks,
@@ -49,7 +49,8 @@ inline size_t execute_scoped_releases(cpu::Engine& engine, const services::Scope
     const auto& words = capture.commands.words;
     const auto base = capture.commands.address;
     const auto bytes = words.size() * sizeof(uint32_t);
-    if (capture.origin != gpu::Origin::live || capture.queue_id != 1 || !capture.sequence ||
+    const bool compute = capture.queue_id > compute_begin && capture.queue_id <= compute_end;
+    if (capture.origin != gpu::Origin::live || (capture.queue_id != 1 && !compute) || !capture.sequence ||
         words.empty() || words.size() > gpu::max_submission_words || words.size() % 8 ||
         base % 4 || !mappings.owns_virtual(base, bytes) || !engine.gpu_readable(base, bytes))
         throw std::runtime_error("unsupported_scoped_submission");
