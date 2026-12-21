@@ -272,6 +272,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 protected:
     bool checked_gpu_pages{};
     FexExecutor* executor{};
+    FexExecutor* lazy{};
     bool reenter{}, mixed_loop{}, single_fallback{}, time_fallback{true};
     uint64_t fallback_start{}, reentry_pc{};
     std::array<uint64_t, 16> recent_exits{};
@@ -344,6 +345,9 @@ private:
 
     void spill_resident() {
         if (!resident) return;
+#ifdef PS5_FEXCORE
+        if (lazy) lazy->materialize(engine.get());
+#endif
         check(uc_context_save(engine.get(), resident));
         resident = nullptr;
     }
@@ -356,11 +360,25 @@ private:
     }
 
     void read_register(uc_context* context, int reg, void* value) const {
+#ifdef PS5_FEXCORE
+        if (lazy && resident == context && reg != UC_X86_REG_RIP && reg != UC_X86_REG_RSP)
+            lazy->materialize(engine.get());
+#endif
         check(resident == context ? uc_reg_read(engine.get(), reg, value)
                                   : uc_context_reg_read(context, reg, value));
     }
 
     void write_register(uc_context* context, int reg, const void* value) {
+#ifdef PS5_FEXCORE
+        if (lazy && resident == context && reg != UC_X86_REG_RIP) {
+            if (reg == UC_X86_REG_RAX || reg == UC_X86_REG_R11) {
+                uint64_t bits;
+                std::memcpy(&bits, value, sizeof(bits));
+                if (lazy->write_pending(reg, bits)) return;
+            }
+            lazy->materialize(engine.get());
+        }
+#endif
         check(resident == context ? uc_reg_write(engine.get(), reg, value)
                                   : uc_context_reg_write(context, reg, value));
     }
@@ -790,7 +808,11 @@ private:
         if (resident) {
             std::array<uint64_t, 12> result;
             uc_x86_read_resident_dispatch_regs(engine.get(), result.data());
-            return std::bit_cast<Registers>(result);
+            auto regs = std::bit_cast<Registers>(result);
+#ifdef PS5_FEXCORE
+            if (lazy) lazy->overlay(regs);
+#endif
+            return regs;
         }
 #endif
         static constexpr std::array<int, 12> registers{
@@ -1093,6 +1115,9 @@ public:
         auto* context = threads.at(thread).saved.get();
 #ifdef UC_X86_RESIDENT_RAX
         if (resident == context) {
+#ifdef PS5_FEXCORE
+            if (lazy && lazy->write_pending(UC_X86_REG_RAX, value)) return;
+#endif
             uc_x86_write_resident_rax(engine.get(), value);
             return;
         }
@@ -1224,7 +1249,11 @@ public:
         rejected_tail_write = false;
         reason = Reason::stopped;
         detail = "";
-        return Exit{Reason::stopped, std::bit_cast<Registers>(result), {}};
+        auto regs = std::bit_cast<Registers>(result);
+#ifdef PS5_FEXCORE
+        if (lazy && resident == t.saved.get()) lazy->overlay(regs, true);
+#endif
+        return Exit{Reason::stopped, regs, {}};
     }
 #endif
 
@@ -1295,6 +1324,8 @@ public:
                     }
                     break;
                 }
+                // Includes retained entries and declines before any instruction retired.
+                if (lazy) lazy->materialize(engine.get());
                 using Policy = FexExecutor::Policy;
                 auto policy = Policy::normal;
                 if (!single_fallback) {
@@ -1543,6 +1574,9 @@ public:
         uc_x86_enable_owned_code_ram(engine.get());
 #endif
         resident_dispatch = true;
+#ifdef PS5_FEXCORE
+        if (executor && executor->enable_lazy_state()) lazy = executor;
+#endif
 #endif
 #endif
     }

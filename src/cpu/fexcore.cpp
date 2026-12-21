@@ -1,4 +1,5 @@
 #include "fexcore.hpp"
+#include "ps5/cpu.hpp"
 #include "fex_code.hpp"
 #include "fex_profile.hpp"
 #include "fex_checked_plan.hpp"
@@ -639,6 +640,10 @@ struct FexExecutor::Impl {
     size_t retained_bucket = size_t(Decline::profit); // private adapter has no guest probe
     Cost* current{};
     std::optional<uint64_t> coverage_after;
+    // Only the single resident context may own deferred register banks.
+    bool lazy_state{}, pending{};
+    uint16_t live_vectors{}, dirty_vectors{};
+    unsigned long long resumes{}, spills{};
     bool primary_execution{}, banks{}, detailed_timing{true};
     bool fp_helper = [] {
         const auto* option = std::getenv("PS5_FEX_FP_HELPER");
@@ -1112,6 +1117,24 @@ struct FexExecutor::Impl {
                     outputs.vwrite = static_cast<uint16_t>(run.VectorDirty);
                     if (fp.changed) out.mxcsr = &fp.mxcsr;
 #endif
+                    if (lazy_state && boundary != Boundary::fallback) {
+                        // The checked RET validator observes RSP, RIP and flags.
+                        // Keep these and MXCSR current even during a service.
+                        pending = true;
+                        dirty_vectors |= outputs.vwrite;
+#ifdef FEXCORE_CHECKED_VEX_V1
+                        // Higher bits approve FP modes for this dispatch only.
+                        live_vectors = static_cast<uint16_t>(run.VectorLive) | dirty_vectors;
+#endif
+                        outputs.write = 1u << 4;
+                        outputs.vwrite = 0;
+                    } else if (pending) {
+                        outputs.write = 0xffff;
+                        outputs.vwrite |= dirty_vectors;
+                        pending = false;
+                        dirty_vectors = live_vectors = 0;
+                        ++spills;
+                    }
                     if (!transfer(uc, *ctx, thread, outputs, &out))
                         throw std::runtime_error("fex_guest_export");
                 }
@@ -1177,7 +1200,10 @@ struct FexExecutor::Impl {
                 if (vector_hint) inputs.vread = *vector_hint;
                 else if (banks) inputs.vread = 0xffff;
 #endif
-                if (!transfer(uc, *ctx, thread, inputs, nullptr))
+                if (pending) {
+                    ++resumes;
+                    inputs.vread = live_vectors;
+                } else if (!transfer(uc, *ctx, thread, inputs, nullptr))
                     throw std::runtime_error("fex_guest_import");
 #ifdef FEXCORE_CHECKED_VEX_V1
                 run.VectorLive = inputs.vread;
@@ -1474,6 +1500,8 @@ struct FexExecutor::Impl {
         if (hooks.guest && hooks.run.RangeReuse)
             std::fprintf(stderr, "FEX_RANGE_REUSE %llu\n", hooks.run.RangeElisions);
 #endif
+        if (lazy_state)
+            std::fprintf(stderr, "FEX_LAZY_STATE resumes=%llu spills=%llu\n", resumes, spills);
         if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
 #endif
         ctx->DestroyThread(thread);
@@ -1530,6 +1558,45 @@ void FexExecutor::invalidate() {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
 #endif
+}
+
+bool FexExecutor::enable_lazy_state() {
+    const auto* mode = std::getenv("PS5_FEX_LAZY_STATE");
+    impl->lazy_state = impl->primary_execution && mode && std::string_view(mode) == "1";
+    return impl->lazy_state;
+}
+
+void FexExecutor::materialize(uc_engine* uc) {
+    auto& x = *impl;
+    if (!x.pending) return;
+    FexExit out{0, 0, nullptr, false};
+    FexRegs regs{.write = 0xffff, .vwrite = x.dirty_vectors, .banks = x.banks};
+    if (!transfer(uc, *x.ctx, x.thread, regs, &out))
+        throw std::runtime_error("fex_guest_spill");
+    ++x.spills;
+    x.pending = false;
+    x.dirty_vectors = x.live_vectors = 0;
+}
+
+void FexExecutor::overlay(Registers& regs, bool committed_ret) {
+    if (!impl->pending) return;
+    auto& g = impl->thread->CurrentFrame->State.gregs;
+    if (committed_ret) g[4] = regs.rsp;
+    regs.rax = g[0];
+    regs.rcx = g[1];
+    regs.rdx = g[2];
+    regs.rbp = g[5];
+    regs.rsi = g[6];
+    regs.rdi = g[7];
+    regs.r8 = g[8];
+    regs.r9 = g[9];
+    regs.r11 = g[11];
+}
+
+bool FexExecutor::write_pending(int reg, uint64_t value) {
+    if (!impl->pending || (reg != UC_X86_REG_RAX && reg != UC_X86_REG_R11)) return false;
+    impl->thread->CurrentFrame->State.gregs[reg == UC_X86_REG_RAX ? 0 : 11] = value;
+    return true;
 }
 
 bool FexExecutor::detailed_timing() const { return impl->detailed_timing; }

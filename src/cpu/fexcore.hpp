@@ -5,6 +5,7 @@
 #include <unicorn/unicorn.h>
 
 namespace ps5::cpu {
+struct Registers;
 class FexMemory;
 class FexExecutor {
     struct Impl;
@@ -28,6 +29,10 @@ public:
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
     };
+    bool enable_lazy_state();
+    void materialize(uc_engine*);
+    void overlay(Registers&, bool committed_ret = false);
+    bool write_pending(int reg, uint64_t value);
     Boundary dispatch(uc_engine*, Run&);
     bool entry(uint64_t pc);
     void observe_reentry(uint64_t pc, uint64_t instructions);
