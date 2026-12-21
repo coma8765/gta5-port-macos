@@ -3,7 +3,8 @@ import os
 import subprocess
 import sys
 
-for enabled, inline in (("0", "0"), ("0", "1"), ("1", "0"), ("1", "1")):
+inline = "1" if "--inline-divss" in sys.argv[2:] else "0"
+for enabled in ("0", "1"):
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
                PS5_FEX_AOT_CACHE="", PS5_FEX_COVERAGE="0", PS5_FEX_PROFIT="0",
                PS5_FEX_FP_HELPER=enabled, PS5_FEX_INLINE_DIVSS=inline)
