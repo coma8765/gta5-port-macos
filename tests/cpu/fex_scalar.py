@@ -23,16 +23,17 @@ accepted = (
     "VFMADD213SS baseline", "SD rhs alias", "SD signed zero",
     "SD bounds", "VDIVSS rhs alias",
 )
-declined = (
+guard_cases = (
     "SD sNaN", "SD qNaN", "SD denormal", "SD below bound", "SD above bound",
     "SS invalid", "SD precision clear", "VDIVSS destructive",
     "VDIVSS outside bound", "VDIVSS negative zero divisor",
 )
-for i, name in enumerate(accepted + declined):
+for i, name in enumerate(accepted + guard_cases):
     start, end = rows[2 * i], rows[2 * i + 1]
     charged, native, calls, fallback = (b - a for a, b in zip(start, end))
     # INT3 is a service. The zero divisor faults before reaching it.
-    if i < len(accepted):
+    # Destructive division uses the guarded legacy SSE path.
+    if i < len(accepted) or name == "VDIVSS destructive":
         if (charged, native, fallback) != (2, 1, 0) or calls < 1:
             raise RuntimeError(f"{name} expected one native instruction, got {start} -> {end}")
     elif native != 0:
