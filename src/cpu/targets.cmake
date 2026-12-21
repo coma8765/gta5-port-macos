@@ -340,6 +340,11 @@ if(PS5_FEXCORE)
                 if(fex_lazyflags)
                     ps5_continuous_case(fex_lazyflags)
                 endif()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_regionregs
+                    REGEX "^#define FEXCORE_CHECKED_REGION_REGS_V1 ")
+                if(fex_regionregs)
+                    ps5_continuous_case(fex_regionregs)
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
                     REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
                 if(poll_share)
