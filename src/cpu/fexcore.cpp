@@ -1471,6 +1471,10 @@ struct FexExecutor::Impl {
             hooks.run.ShortEntry = short_entry && std::string_view(short_entry) == "1";
             hooks.run.PairEntry = pair_entry && std::string_view(pair_entry) == "1";
 #endif
+#ifdef FEXCORE_CHECKED_BLOCK_BUDGET_V1
+            if (const char* value = std::getenv("PS5_FEX_BLOCK_BUDGET"))
+                hooks.run.BlockBudget = std::string_view(value) == "1";
+#endif
             hooks.guest = &m;
 #ifdef FEXCORE_CHECKED_DIVSS_V1
             const auto* divss = std::getenv("PS5_FEX_INLINE_DIVSS");
@@ -1606,6 +1610,10 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+#ifdef FEXCORE_CHECKED_BLOCK_BUDGET_V1
+        if (hooks.guest && hooks.run.PackedBudget())
+            std::fprintf(stderr, "FEX_BLOCK_BUDGET %llu\n", hooks.run.BlockBudgetSites);
+#endif
         if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING_SKIPPED_RUNS %llu\n", dispatches);
         if (byte_sums) std::fprintf(stderr, "FEX_BYTE_ADD chunks=%llu\n", sum_chunks);
         const auto fex_ns = ticks_to_ns(fex_ticks);
@@ -1832,6 +1840,9 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef FEXCORE_CHECKED_ENTRYPAIR30_V1
         if (x.hooks.run.ShortEntry) settings |= uint64_t{1} << 37;
         if (x.hooks.run.PairEntry) settings |= uint64_t{1} << 38;
+#endif
+#ifdef FEXCORE_CHECKED_BLOCK_BUDGET_V1
+        if (x.hooks.run.PackedBudget()) settings |= uint64_t{1} << 41;
 #endif
         unsigned bit = 6;
         auto add_option = [&](const char* name) {

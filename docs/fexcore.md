@@ -861,3 +861,22 @@ LDARB. Branches, block entries and high register pressure end reuse.
 No host register is reserved. At teardown, `FEX_POLL_SHARE N` counts
 translated guards that reused an address, excluding each initial load.
 The count does not measure dynamic executions or allocator spills.
+
+### Optional checked block optimizations
+
+For each switch below, build a fresh prefix with the corresponding
+`PS5_FEX_BUILD_<NAME>=1` and set `PS5_FEX_<NAME>=1` at launch. The primary
+continuous JIT with `PS5_FEX_GOAL30=1` supplies the underlying guard and
+memory settings. These switches remain off unless explicitly selected.
+Compare with runtime value `0` on the same binary. A positive teardown
+`FEX_<NAME> N` counts eligible translated sites, not dynamic executions.
+Each switch has its own checked-plan key bit.
+
+* `BLOCK_BUDGET` (41) requires REGCUT and BUDGETREG. Checked blocks
+  already reserve their whole charge. This folds the entered-block count
+  into that reservation in x24 as 4096 × entries + remaining. The signed
+  12-bit remainder covers a 1024-instruction run and a short reservation
+  down to −128. The upper 32 bits remain available for CUTMASK. Rejected
+  entries undo both changes. Admitted faults and guard exits refund only
+  the unused suffix. The dispatcher unpacks after restoring the mask bias.
+  Cancellation still uses a fresh acquire at every instruction.

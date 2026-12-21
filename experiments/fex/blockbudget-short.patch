@@ -1,0 +1,23 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index b9240f3..0dd3737 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -258,10 +258,16 @@ DEF_OP(CheckedReserve) {
+     }();
+     (void)Reported;
+-    sub(X, Remaining, Remaining, Op->Count);
++    if (Run->PackedBudget()) add(X, Remaining, Remaining, 4096 - Op->Count);
++    else sub(X, Remaining, Remaining, Op->Count);
+     CheckpointProbes.push_back({Base, Bad, Op->GuestPC, Op->Span, {}, {}});
+     auto& Pending = CheckpointProbes.back();
+     tbnz_OrRestart(TMP4, State::PageBit(Op->GuestPC), &Pending.Probe);
+     (void)Bind(&Pending.Finish);
+-    orr(X, Bad, TMP3, Remaining, ARMEmitter::ShiftType::LSR, 63);
++    if (Run->PackedBudget()) {
++      lsl(X, TMP2, Remaining, 52);
++      orr(X, Bad, TMP3, TMP2, ARMEmitter::ShiftType::LSR, 63);
++    } else {
++      orr(X, Bad, TMP3, Remaining, ARMEmitter::ShiftType::LSR, 63);
++    }
+     return;
+   }

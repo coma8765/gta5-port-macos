@@ -1,0 +1,15 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -98,2 +98,12 @@ struct CheckedRun {
+   bool DirectPage {};
++  bool BlockBudget{};
++  uint64_t BlockBudgetSites{};
++  bool RegionPoll{};
++  uint64_t RegionPollSites{};
++  bool ValidatedRange{};
++  uint64_t ValidatedRangeSites{};
++  bool LazyFlags{};
++  uint64_t LazyFlagsSites{};
++  bool RegionRegs{};
++  uint64_t RegionRegsSites{};
+ };
