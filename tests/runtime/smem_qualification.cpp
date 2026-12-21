@@ -1,5 +1,5 @@
 // Offline evidence only. A serialized submission grants no live read authority.
-#include "runtime/smem_contract.hpp"
+#include "runtime/smem_plan.hpp"
 #include "../gpu/mixed_sequence.hpp"
 
 #include <algorithm>
@@ -8,6 +8,7 @@
 #include <string_view>
 #include <utility>
 #include <iostream>
+#include <sstream>
 #include <set>
 #include <stdexcept>
 
@@ -19,12 +20,13 @@ void require(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
 }
 
-Plan reads(const SubmissionCapture& capture) {
+Plan reads(const SubmissionCapture& capture, bool direct = false) {
     validate_submission(capture);
     std::vector<Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
     const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
                                                     capture.commands.address, FramePolicy::generic);
+    if (direct) return ps5::runtime::smem::roots(capture, frame);
     return ps5::runtime::smem::plan(capture, frame);
 }
 
@@ -34,7 +36,7 @@ std::size_t owners(const SubmissionCapture& capture, const Plan& plan) {
     std::set<Address> roots;
     for (auto [address, bytes, root] : plan) {
         const auto it = std::ranges::find_if(capture.resources, [&](const Resource& r) {
-            return bytes && bytes <= r.bytes.size() && address >= r.address &&
+            return (!root || root == r.address) && bytes && bytes <= r.bytes.size() && address >= r.address &&
                    address - r.address <= r.bytes.size() - bytes;
         });
         require(it != capture.resources.end(), "unbacked scalar read");
@@ -42,6 +44,8 @@ std::size_t owners(const SubmissionCapture& capture, const Plan& plan) {
     }
     return roots.size();
 }
+
+void required(const SubmissionCapture&, const Plan&, std::istream&);
 
 void controls() {
     using namespace mixed_sequence;
@@ -79,9 +83,23 @@ void controls() {
     auto restored = decode_submission(saved);
     require(restored == c, "resource identity changed on round trip");
     const auto plan = reads(restored);
+    require(reads(restored, true) == expected, "wrong first pass");
     require(plan == expected, "wrong draw order, address, width or multiplicity");
     require(owners(restored, plan) == 4, "wrong number of backing snapshots");
     require(restored == c, "planner changed the submission");
+    const auto inventory = std::to_string(restored.resources.size() - 1) + " 128";
+    std::istringstream complete(inventory);
+    required(restored, plan, complete);
+    auto partial = plan;
+    partial.pop_back();
+    bool rejected = false;
+    try {
+        std::istringstream gap(inventory);
+        required(restored, partial, gap);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "accepted missing interior bytes");
     // Keep a valid PS5S but split one dword across two resources.
     auto& tail = restored.resources.back();
     auto last = tail.bytes.back();
@@ -96,7 +114,29 @@ void controls() {
     throw std::runtime_error("accepted a read crossing resource identities");
 }
 
-void qualify(const char* path) {
+// A separate trusted inventory names required roots by zero-based resource
+// index and exact byte count. Only reads in this capture can cover them.
+void required(const SubmissionCapture& c, const Plan& plan, std::istream& input) {
+    std::set<std::size_t> indices;
+    while (input >> std::ws && !input.eof()) {
+        std::size_t index, size;
+        require(bool(input >> index >> size) && index < c.resources.size() &&
+                indices.insert(index).second, "invalid expected root");
+        const auto& r = c.resources[index];
+        require(size && size == r.bytes.size(), "wrong resource extent");
+        std::vector<bool> covered(size);
+        for (auto [address, bytes, root] : plan) {
+            if (root != r.address || address < r.address || address - r.address >= size) continue;
+            const auto start = address - r.address;
+            require(bytes <= size - start, "cross-resource request");
+            std::fill_n(covered.begin() + start, bytes, true);
+        }
+        require(std::ranges::find(covered, false) == covered.end(), "missing required scalar bytes");
+    }
+    require(input.eof() && !input.bad() && !indices.empty(), "invalid expected inventory");
+}
+
+void qualify(const char* path, const char* inventory = nullptr) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto size = file.tellg();
     require(size > 0 && size <= std::streamoff(max_submission_bytes), "invalid submission size");
@@ -105,17 +145,31 @@ void qualify(const char* path) {
     require(bool(file.read(reinterpret_cast<char*>(bytes.data()), bytes.size())), "short submission");
     const auto c = decode_submission(bytes);
     require(c.origin == Origin::live, "expected archived live submission");
+    const auto direct = reads(c, true);
+    owners(c, direct);
+    if (inventory) {
+        std::ifstream input(inventory);
+        required(c, direct, input);
+    }
     const auto plan = reads(c);
     const auto count = owners(c, plan);
+    auto tagged = plan;
+    std::erase_if(tagged, [](const auto& r) { return !r.root; });
+    require(tagged == direct, "direct reads changed between passes");
     require(encode_submission(c) == bytes, "submission changed");
-    std::cout << "sequence=" << c.sequence << " resources=" << c.resources.size()
+    std::cout << (inventory ? "checked " : "inventory ") << "sequence=" << c.sequence << " resources=" << c.resources.size()
               << " reads=" << plan.size() << " roots=" << count << '\n';
 }
 }
 
 int main(int argc, char** argv) try {
     controls();
-    for (int i = 1; i < argc; ++i) qualify(argv[i]);
+    if (argc > 1 && std::string_view(argv[1]) == "--require") {
+        require(argc == 4, "usage: --require expected.txt frame.ps5s");
+        qualify(argv[3], argv[2]);
+    } else {
+        for (int i = 1; i < argc; ++i) qualify(argv[i]);
+    }
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';
     return 1;
