@@ -1,5 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
+#include "scoped_stream.hpp"
 #include "scoped_release.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_dma.hpp"
@@ -31,6 +32,7 @@ struct Progress {
     uint64_t fallback_calls{}, calls{}, pc{}, trap{}, caller{}, fault{};
     uint64_t map_prot{}, map_bytes{}, map_result{}, mapped_bytes{}, rejected_at_bytes{};
     uint64_t fill_bytes{}, batches{}, batch_result{};
+    std::optional<ScopedCapture> stream;
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
@@ -231,6 +233,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
+    if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted) {
         if (options.save && !options.failure && ((options.calls && progress.calls == options.calls) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
@@ -362,18 +365,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.commands.scalar(progress.command_words);
                     progress.commands.add(capture.commands.words.data(), progress.command_words * sizeof(uint32_t));
                 }
+                if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture, video.registration(1));
                 if (progress.capture_path) {
                     gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
                     progress.saved = true;
                     throw std::runtime_error("scoped_submission_pending_execution");
                 }
-                progress.retired_releases += execute_scoped_releases(engine, mappings, capture, [] {
+                progress.retired_releases += execute_scoped_releases(engine, mappings, capture, [&] {
                     const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
-                    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+                    const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+                    if (progress.stream) progress.stream->clock(tick);
+                    return tick;
                 }, compute ? regs.rsi : regs.rdi);
                 ++serial;
                 if (compute) ++progress.fallback_calls;
                 ++progress.retired_submissions;
+                if (progress.stream) progress.stream->retire();
                 progress.submission = "release_only";
                 value = 0;
             } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
@@ -383,6 +390,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 // retired synchronously, so no worker wait or interrupt is due.
                 check(agc.initialized(), "invalid_agc_setup");
                 ++progress.serials[0];
+                if (progress.stream) progress.stream->suspend(progress.serials[0]);
                 ++progress.suspend_points;
                 value = 0;
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
@@ -690,7 +698,13 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         }
         auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
-        execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish());
+        try {
+            execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish());
+        } catch (...) {
+            if (progress.stream) progress.stream->finish();
+            throw;
+        }
+        if (progress.stream) progress.stream->finish();
         progress.executed = engine->began_execution();
         if (options.observe) progress.report_trace();
         progress.print("checkpoint_saved");

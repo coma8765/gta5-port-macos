@@ -1,3 +1,4 @@
+#include "offline_stream.hpp"
 #include "gpu/bridge.hpp"
 #include "gpu/capture.hpp"
 #include "gpu/vertex_views.hpp"
@@ -61,8 +62,8 @@ int play(const char* path, Mode mode, Report& report, Address descriptors) {
     }
     if (mode == Mode::rdna || mode == Mode::pixel) {
         std::vector<uint8_t> output;
-        const auto replay_stage = mode == Mode::rdna ? replay_rdna : replay_pixel;
-        if (int rc = replay_stage(decode_submission(bytes), output)) return rc;
+        const auto capture = decode_submission(bytes);
+        if (int rc = mode == Mode::rdna ? replay_rdna(capture, output) : replay_pixel(capture, output)) return rc;
         return publish(output);
     }
     if (mode == Mode::mixed) {
@@ -96,6 +97,14 @@ int play(const char* path, Mode mode, Report& report, Address descriptors) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[2]) == "--analyze-all")
+        return offline_stream(argv[1], nullptr);
+    if (argc == 5 && std::string_view(argv[2]) == "--render" && std::string_view(argv[3]) == "--output")
+        return offline_stream(argv[1], argv[4]);
+    if (argc == 4 && std::string_view(argv[2]) == "--probe-compute")
+        return offline_stream(argv[1], nullptr, argv[3]);
+    if (argc == 5 && std::string_view(argv[2]) == "--probe-dispatch")
+        return offline_stream(argv[1], nullptr, argv[3], argv[4]);
     Mode mode = Mode::frames;
     Address descriptors{};
     const std::string_view option = argc == 3 ? argv[2] : "";
@@ -115,7 +124,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     } else if (argc != 2) {
-        std::cerr << "usage: gpu_replay CAPTURE [--diagnose | --compute-draw | --rdna-compute | "
+        std::cerr << "usage: gpu_replay FILE_OR_DIRECTORY (--analyze-all | --render --output NEW_DIRECTORY | --probe-compute INDEX | --probe-dispatch INDEX WORD_OFFSET)\n"
+                     "       gpu_replay CAPTURE [--diagnose | --compute-draw | --rdna-compute | "
                      "--rdna-pixel | --vertex-attributes ADDRESS]\n";
         return 2;
     }

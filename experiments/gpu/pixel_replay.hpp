@@ -8,10 +8,13 @@
 #include "gpu/vertex_views.hpp"
 
 #include <algorithm>
+#include <functional>
 
 // One self-contained generated PS5S. Only the exact control words select
 // the built-in triangle. Other vertex streams require a validated RDNA pair.
-inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<uint8_t>& output) {
+inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<uint8_t>& output,
+                         ps5::gpu::ImageView* final_layout = nullptr,
+                         std::function<void(ps5::gpu::Address, std::vector<uint8_t>)> publish = {}) {
     using namespace ps5::gpu;
     validate_submission(capture);
     if (capture.origin != Origin::generated) throw Error{"generated_only", 8};
@@ -166,12 +169,14 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
         std::vector<uint8_t> pixels;
         if (int rc = renderer.draw(code, texture, target, raster, pixels, vertex, records)) return rc;
         versions.complete(token, pixels);
+        if (publish) publish(target.address, std::move(pixels));
     }
     versions.finish();
     const auto& target = draws.back().target;
     const auto final = versions.readback(target.address, target.bytes.size());
     const auto bytes = final.bytes();
     std::vector<uint8_t> result(bytes.begin(), bytes.end());
+    if (final_layout) *final_layout = {target.address, target.width, target.height, target.row_bytes, {}};
     output.swap(result);
     return 0;
 }

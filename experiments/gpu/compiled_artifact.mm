@@ -2212,7 +2212,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
 int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8_t> bytes,
                          const char* manifest_path, const char* registration_path, bool plan_only, size_t diagnostic_prefix,
                          const char* metal_pack_path, const char* storage_proof_path, bool validate_storage_only,
-                         const char* completion_dir) {
+                         const char* completion_dir, OfflineReadback* readback) {
     @autoreleasepool {
         const auto root = std::filesystem::path(manifest_path).parent_path();
         const auto manifest_bytes = read(manifest_path);
@@ -2428,6 +2428,10 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         }
         const size_t expected_bytes = size_t(plan.flip_target.width) * plan.flip_target.height * 4;
         if (rgba.size() != expected_bytes) fail("invalid_ordered_readback_size");
+        if (readback) {
+            *readback = {plan.flip_target.width, plan.flip_target.height, std::move(rgba)};
+            return 0;
+        }
         std::cout.write(reinterpret_cast<const char*>(rgba.data()), rgba.size());
         if (!std::cout.flush()) fail("ordered_readback_output_failed");
         std::cerr << "ordered_frame completed=true draws=" << plan.draws.size()

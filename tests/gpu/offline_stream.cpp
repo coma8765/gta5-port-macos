@@ -1,0 +1,71 @@
+#include "capture_stream.hpp"
+#include "offline_fill_fixture.hpp"
+#include "gpu/guest_surface_write.hpp"
+#include <array>
+#include "observed_fixture.hpp"
+
+using namespace ps5::gpu;
+
+// Supply an actual RELEASE_MEM timestamp, then require the written label in a
+// different queue. No first-frame data is assumed.
+int main(int argc, char** argv) try {
+    const bool restored = argc == 3 && std::string_view(argv[2]) == "restored";
+    if (restored || (argc == 3 && std::string_view(argv[2]) == "compute")) {
+        using namespace fill_fixture;
+        stream::Writer writer(argv[1]);
+        auto c = fixture(false);
+        c.sequence = restored ? 18 : 1;
+        const OfflineDisplay d{1, 129, 3, {0x200300000, 0x200400000}, 0, 0, 0};
+        auto& w = c.commands.words;
+        w.insert(w.begin(), {0xc0064900, 0x528, 0x60000000, 0x4000, 0, 0, 0, 0});
+        c.resources.push_back({0x4000, std::vector<uint8_t>(8)});
+        // The second fill consumes the first output as its constant. The
+        // intervening acquire preserves the bound program and thread grid.
+        constexpr Address next = target + 0x10000;
+        c.resources.push_back({next, std::vector<uint8_t>(768)});
+        w.insert(w.end(), {
+            0xc0087600, 0x240, Word(next), (4u << 16) | Word(next >> 32), 192, 0x14204,
+            Word(target), (16u << 16) | Word(target >> 32), 1, 0x4dfac,
+            0xc0004600, 0x407, 0xc0065800, 0, UINT32_MAX, 255, 0, 0, 0x19, 0x103c0,
+            0xc0031500, 3, 1, 1, 0x41,
+            0xc0021018, 1, 0, 0, 0xc004105c, 1, 0, 1, 1, 0});
+        auto tile = rgba_tiles(d.addresses[0], d.width, d.height);
+        std::vector<uint8_t> bgra(129*3*4);
+        for (size_t i=0; i<bgra.size(); ++i) bgra[i] = uint8_t(i);
+        Resource surface{tile.address, std::vector<uint8_t>(tile.size, 0xee)};
+        write_guest_surface(tile, bgra, surface.bytes);
+        c.resources.push_back(std::move(surface));
+        writer.submit(c, {}, {}, &d, restored);
+        writer.clock(77);
+        writer.retire();
+        writer.finish();
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "display") {
+        stream::Writer writer(argv[1]);
+        const OfflineDisplay display{1, 320, 180, {0x200300000, 0x200400000}};
+        writer.submit(observed_fixture(), {}, {}, &display);
+        writer.retire();
+        writer.finish();
+        return 0;
+    }
+    if (argc != 2) return 2;
+    stream::Writer writer(argv[1]);
+    SubmissionCapture release{Origin::generated, 33, 4, 0x100001040};
+    release.commands = {0x4000, {0xc0064900, 0x528, 0x60000000, 0x2000, 1, 0, 0, 0}};
+    std::array<Resource, 1> label{{{0x100002000, std::vector<uint8_t>(8)}}};
+    writer.submit(release, label);
+    writer.clock(0x803cf014803c28dc);
+    writer.retire();
+    writer.suspend(1, 1);
+    release.queue_id = 1;
+    release.sequence = 2;
+    release.commands.words[2] = 0x40000000;
+    writer.submit(release); // prior label is the sole observation of this address
+    writer.retire();
+    release.sequence = 3;
+    release.commands.words[0] = 0xc006fe00;
+    writer.submit(release); // captured but not retired
+    writer.finish();
+    return 0;
+} catch (const Error&) { return 1; }

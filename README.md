@@ -6,6 +6,8 @@ See [interactive Metal playback](docs/live-window.md) for the window controls,
 trusted shader library setup and optional persistent store. Optimized windows
 prepare shaders by default. Use `--no-shader-prep` for the previous path.
 
+See [offline GPU replay](docs/offline-gpu-replay.md) to capture submissions after a guest checkpoint, inspect dependencies and export Metal readbacks.
+
 ## Build and test
 
 Use an Apple silicon Mac with Rosetta, Xcode 26.5 (Apple Clang 21.0.0 build 2100.1.1.101), CMake 3.22 or newer and native Python 3.9 or newer. The guest assembler targets freestanding x86-64 ELF. The build uses LLD, llvm-readobj and llvm-objcopy from Android NDK 23.1.7779620 (LLVM 12.0.8). Install that side-by-side NDK through Android Studio or point `-DFIXTURE_LLVM=/path/to/bin` at its host tools. No Android runtime or target libraries are linked.
