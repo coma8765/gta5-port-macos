@@ -60,6 +60,9 @@ if(BUILD_TESTING)
         add_test(NAME cpu.register_spans COMMAND native_blocks_test --register-reuse)
         set_tests_properties(cpu.register_spans PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             ENVIRONMENT "PS5_TCG_REGISTER_REUSE=1;PS5_FEX_TCG_SPANS=1")
+        add_test(NAME cpu.memory_reuse COMMAND native_blocks_test --memory-reuse)
+        set_tests_properties(cpu.memory_reuse PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "PS5_TCG_MEMORY_REUSE=1;PS5_FEX_TCG_SPANS=1;PS5_TCG_REGISTER_REUSE=1")
     endif()
     add_executable(shifts_test tests/cpu/shifts.cpp)
     target_link_libraries(shifts_test PRIVATE ps5_cpu)
