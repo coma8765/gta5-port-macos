@@ -10,7 +10,7 @@ using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
 namespace {
-constexpr uint64_t text = 0x400000, slots = 0x410000, output = slots + 0x200;
+constexpr uint64_t text = 0x400000, slots = 0x410000, output = slots + 0x380;
 constexpr uint64_t model = slots + 0x400, token = 0x100000100;
 
 void check(bool ok, const char* reason) {
@@ -683,6 +683,20 @@ int main() try {
               scoped_worker_operation("3kg7rT0NQIs") == "FJrT5LuUBAU" &&
               scoped_worker_operation("YvmY5Jf0VYU") == "YvmY5Jf0VYU", "worker aliases");
     }
+    auto check_optional_exports = [&](std::string_view module, const auto& ids, uint64_t offset) {
+        const auto dep = std::ranges::find(actual.native_dependencies, module, &NativeDependency::dependency);
+        check(dep != actual.native_dependencies.end() && dep->startup == NativeStartup::stateless,
+              "missing offline dependency");
+        for (auto nid : ids) {
+            const auto e = std::ranges::find(dep->exports, nid, &NativeExport::nid);
+            check(e != dep->exports.end() && e->address == scoped_services + offset, "offline slot identity");
+            offset += 2;
+        }
+    };
+    check_optional_exports("libSceVoiceQoS.prx", services::scoped_voice_extra_nids, 0x780);
+    check_optional_exports("libSceNpSessionSignaling.prx", services::scoped_signaling_extra_nids, 0x798);
+    check_optional_exports("libSceErrorDialog.prx", services::scoped_error_extra_nids, 0x7a8);
+    check_optional_exports("libSceAvPlayer.native.prx", services::scoped_av_nids, 0x7b0);
     {
         const auto ajm = std::ranges::find(actual.native_dependencies, "libSceAjm", &NativeDependency::library);
         check(ajm != actual.native_dependencies.end() && ajm->dependency == "libSceAjm.native.prx" &&
@@ -821,6 +835,12 @@ int main() try {
               !load<uint64_t>(*engine, stats + 8) && !load<uint64_t>(*engine, stats + 16),
               "scoped UDS memory stat");
         stops("unsupported_scoped_service", [&] { call("unknown", 0); });
+        check(!uds.load(0x105) && !uds.unload() && uds.loaded() &&
+              !call("su7jW3VDDb4", stats), "UDS nested load");
+        check(!uds.unload() && !uds.loaded() && uds.unload() == 0x805a1001u, "UDS final unload");
+        stops("uds_not_loaded", [&] { call(services::uds_initialize_nid, params); });
+        check(!uds.load(0x105) && !call(services::uds_initialize_nid, params) &&
+              !call(services::uds_create_context_nid, params + 16, 1), "UDS fresh context after reload");
         ScopedUds initial;
         constexpr uint64_t high = 0xdeadbeef00000000ULL;
         constexpr auto context_out = params + 24, handle_out = params + 28;
@@ -1325,6 +1345,7 @@ int main() try {
         stops(reason, [&] { call(nid, read); });
         unchanged();
     };
+    terminal("L1SBTkC+Cvw", "guest_libc_abort");
     terminal("zr094EQ39Ww", "unsupported_libc_cxa_pure_virtual");
     terminal("tyHd3P7oDrU", "unsupported_libc_exception_doraise");
     terminal("XwLA5cTHjt4", "unsupported_libc_gxx_personality_v0");

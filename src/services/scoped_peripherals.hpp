@@ -158,6 +158,11 @@ class ScopedPeripherals {
         return 0;
     }
 public:
+    void reset(uint64_t id) {
+        if (id == 0xa9) initialized = opened = pending = false;
+        if (id == 0xab) { status = 0; dialog_open = false; }
+    }
+
     template<class A> void checkpoint(A& ar) { ar(initialized,opened,pending,ports,status,dialog_open); }
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& mem, const cpu::Registers& r) {
         if (std::ranges::count(mouse_nids,nid)) return mouse(nid,mem,r);

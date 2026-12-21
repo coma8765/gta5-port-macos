@@ -189,6 +189,10 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     reserve(scoped_fs - tls_pages, scoped_fs + page);
     reserve(guard, guard + page);
     const bool needs_locale = std::ranges::any_of(plan.bindings, [](const auto& binding) {
+        // Optional Web API fields can return the NUL byte of the immutable guest locale.
+        if (binding.value >= web_model_first && binding.value < web_model_end &&
+            std::ranges::count(services::web_query_nids, std::string_view(binding.symbol).substr(0, 11)))
+            return true;
         return binding.value >= locale_first_trap && binding.value < locale_first_trap + 2 * locale_nids.size();
     });
     if (needs_locale) reserve(locale_base, locale_base + page);

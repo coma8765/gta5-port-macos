@@ -12,6 +12,9 @@
 #include "services/ampr_gather.hpp"
 #include "services/scoped_uds_properties.hpp"
 #include "services/scoped_peripherals.hpp"
+#include "services/scoped_libc_extra.hpp"
+#include "services/scoped_guest_dialogs.hpp"
+#include "services/scoped_av.hpp"
 #include "services/scoped_audio.hpp"
 #include "services/scoped_ajm.hpp"
 #include "services/scoped_dialogs.hpp"
@@ -101,7 +104,8 @@ inline constexpr auto scoped_calls = [] {
     using namespace services;
     std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
                            native_web_nids.size() + scoped_app_content_nids.size() + scoped_playgo_nids.size() + scoped_msg_nids.size() + scoped_ampr_nids.size() +
-                           scoped_ampr_marker_nids.size() + ampr_sync_nids.size() + ampr_gather_nids.size() + 1> calls{};
+                           scoped_ampr_marker_nids.size() + ampr_sync_nids.size() + ampr_gather_nids.size() +
+                           libc_stop_nids.size() + libc_extra_nids.size() + 1> calls{};
     static_assert(2 * calls.size() <= 0x100); // Next range starts at the VM traps.
     size_t i = 0;
     auto add = [&](std::string_view dep, std::string_view nid, bool terminal) {
@@ -119,6 +123,8 @@ inline constexpr auto scoped_calls = [] {
     for (auto nid : scoped_ampr_marker_nids) add("libSceAmpr.prx", nid, false);
     for (auto nid : ampr_sync_nids) add("libSceAmpr.prx", nid, false);
     for (auto nid : ampr_gather_nids) add("libSceAmpr.prx", nid, false);
+    for (auto nid : libc_stop_nids) add("libc.prx", nid, true);
+    for (auto nid : libc_extra_nids) add("libc.prx", nid, false);
     return calls;
 }();
 
@@ -146,6 +152,12 @@ public:
     uint32_t load(uint64_t id) {
         if (id != services::uds_module_id) throw std::runtime_error("unsupported_sysmodule_id");
         return modules.load(id);
+    }
+    bool loaded() const { return modules.uds_loaded(); }
+    uint32_t unload() {
+        const auto status = modules.unload_uds();
+        if (!status && !loaded()) properties.terminate_session(uds, events);
+        return status;
     }
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& mem, const cpu::Registers& r) {
         if (!modules.uds_loaded()) throw std::runtime_error("uds_not_loaded");
@@ -251,6 +263,11 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
         }
+        if (dep.dependency == "libSceAvPlayer.native.prx" && dep.module == "libSceAvPlayer" &&
+            dep.library == "libSceAvPlayer" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
+            dep.startup = NativeStartup::stateless;
+            install_group(services::scoped_av_nids, 0x7b0);
+        }
         if (dep.dependency == "libSceAjm.native.prx" && dep.module == "libSceAjm" &&
             dep.library == "libSceAjm" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
             dep.startup = NativeStartup::stateless;
@@ -275,6 +292,12 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.startup = NativeStartup::stateless;
                 install_group(nids, offset);
             };
+            offline("libSceVoiceQoS", services::scoped_voice_extra_nids, 0x780);
+            offline("libSceNpSessionSignaling", services::scoped_signaling_extra_nids, 0x798);
+            offline("libSceErrorDialog", services::scoped_error_extra_nids, 0x7a8);
+            offline("libSceImeDialog", services::guest_ime_nids, 0x750);
+            offline("libSceNpCommerce", services::guest_commerce_nids, 0x760);
+            offline("libScePlayerInvitationDialog", services::guest_invitation_nids, 0x770);
             offline("libSceMouse", services::mouse_nids, 0x720);
             offline("libSceAudioIn", services::audio_in_nids, 0x730);
             offline("libSceWebBrowserDialog", services::browser_nids, 0x740);
@@ -456,6 +479,9 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
             b.required.abi != id.abi || b.required.version != id.version || b.required.kind != id.kind)
             break;
         if (call.dependency == "libc.prx") {
+            if (std::ranges::count(services::libc_stop_nids, call.nid) ||
+                std::ranges::count(services::libc_extra_nids, call.nid))
+                return services::scoped_libc_extra(call.nid, engine.memory(), regs);
             // Primary fread/ftell/fclose select the stream owner before I/O.
             // Preopened streams retain their original NativeLibc implementation.
             if (files && std::ranges::count(services::native_libc_nids, call.nid) &&

@@ -4,6 +4,8 @@
 #include "services/scoped_web_params.hpp"
 #include "services/scoped_web_members.hpp"
 #include "services/scoped_web_setters.hpp"
+#include "services/scoped_web_extras.hpp"
+#include "services/scoped_web_offline.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr std::string_view web_model_module = "libSceNpCppWebApi.prx";
@@ -18,7 +20,9 @@ inline constexpr auto web_methods = [] {
     using namespace services;
     std::array<WebMethod, web_ptr_a_nids.size() + web_ptr_b_nids.size() +
         web_transaction_nids.size() + web_parameter_nids.size() +
-        web_member_nids.size() + web_address_nids.size() + web_setter_nids.size()> methods{};
+        web_member_nids.size() + web_address_nids.size() + web_setter_nids.size() +
+        web_extra_nids.size() + web_query_nids.size() +
+        web_constant_nids.size() + web_noop_nids.size()> methods{};
     size_t i = 0;
     auto append = [&](const auto& group, auto handler) {
         for (auto nid : group) methods[i++] = {nid, handler};
@@ -30,6 +34,10 @@ inline constexpr auto web_methods = [] {
     append(web_member_nids, scoped_web_members);
     append(web_address_nids, scoped_web_members);
     append(web_setter_nids, scoped_web_setters);
+    append(web_extra_nids, scoped_web_extras);
+    append(web_query_nids, scoped_web_offline<c_locale + 1>);
+    append(web_constant_nids, scoped_web_offline<c_locale + 1>);
+    append(web_noop_nids, scoped_web_offline<c_locale + 1>);
     return methods;
 }();
 inline constexpr auto web_model_first = fallback_end;

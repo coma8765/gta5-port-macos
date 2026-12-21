@@ -71,15 +71,18 @@ class ScopedUdsProperties {
     }
 public:
     template<class A> void checkpoint(A& ar) { ar(nodes, next); }
+    void terminate_session(Uds& uds, OfflineUdsEvents& events) {
+        nodes.clear();
+        events.retire();
+        uds = Uds{};
+    }
 
     uint32_t call(Uds& uds, OfflineUdsEvents& events, std::string_view nid,
                   cpu::GuestMemory& mem, const cpu::Registers& r) {
         const auto& [create_array, create_object, destroy_context, destroy_handle, terminate,
             aa, ab, af, ao, ob, of, od, oi, oo, ou, ou64] = scoped_uds_nids;
         if (nid == terminate) {
-            nodes.clear();
-            events.retire();
-            uds = Uds{};
+            terminate_session(uds, events);
             return 0;
         }
         if (nid == destroy_context || nid == destroy_handle) {

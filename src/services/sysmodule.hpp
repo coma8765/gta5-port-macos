@@ -30,6 +30,11 @@ public:
     template<class A> void checkpoint(A& ar) { ar(ngs2_loads_, dialog_loads_, uds_loads_); }
 
     bool uds_loaded() const { return uds_loads_ != 0; }
+    uint32_t unload_uds() {
+        if (!uds_loads_) return 0x805a1001u;
+        --uds_loads_;
+        return 0;
+    }
     bool save_dialog_loaded() const { return dialog_loads_ != 0; }
     bool ngs2_loaded() const { return ngs2_loads_ != 0; }
     uint32_t ngs2_load_count() const { return ngs2_loads_; }
