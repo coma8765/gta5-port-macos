@@ -4,6 +4,8 @@ Pass the same --marker, --skip, --frames and --dispatches as tools/cpu_bench.py.
 --frames counts steady frames. --load is the first frame of the marker.
 Use --backend unicorn first, then --backend fexcore --reference BASE_RUN.
 For normal one-frame CPU lead, pass --async-gameplay on both runs.
+For an extended prewarmed shader index, pass the same trusted --shader-exporter
+directory on all runs. Shader preparation stays disabled and misses fail scoring.
 The existing RT_FRAME unicorn_us field measures the entire CPU engine interval.
 For FEX runs, gameplay.json also reports fex_elapsed from steady fex_ns
 deltas, including first-use calls and any compilation inside the timer.
@@ -271,8 +273,13 @@ def write_fallback_csv(path, steady):
 
 
 def gameplay_options(args):
-    return ["--benchmark-advance", "--long-frame-after", str(args.load - 1),
-            f"--experimental-frame-lag={int(args.async_gameplay)}"]
+    options = ["--benchmark-advance", "--long-frame-after", str(args.load - 1),
+               f"--experimental-frame-lag={int(args.async_gameplay)}"]
+    if getattr(args, "shader_exporter", None):
+        options += ["--shader-exporter", str(args.shader_exporter.resolve(strict=True)),
+                    "--shader-requests", str(args.output.resolve() / "observations" / "shader-requests"),
+                    "--no-shader-prep"]
+    return options
 
 
 def check_lag(records, lag):
@@ -471,6 +478,7 @@ def main():
     for name in ("build", "image", "shaders", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--shader-exporter", type=Path, help="trusted local exporter for extended shader indices")
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--backend", choices=("unicorn", "fexcore", "fexcore-aot"), required=True)
     parser.add_argument("--load", type=int, required=True)
@@ -514,6 +522,13 @@ def save_inputs(args, run):
     # Keep existing zero-lag control manifests byte-identical.
     if args.async_gameplay:
         inputs["frame_lag"] = 1
+    if getattr(args, "shader_exporter", None):
+        exporter = args.shader_exporter.resolve(strict=True)
+        inputs["shader_exporter"] = dict(
+            directory=str(exporter), prepare_shaders=False,
+            files={name: bench.digest(exporter / name) for name in (
+                "metal-cache.conf", "prepare_live_shader_handoff.py",
+                "inspect_continuation_export.py", "regenerate_frame_pack.sh")})
     bench.save(run / "inputs.json", inputs)
     if args.reference:
         require((args.reference / "inputs.json").read_bytes() == (run / "inputs.json").read_bytes(),
