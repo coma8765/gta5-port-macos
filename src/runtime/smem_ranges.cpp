@@ -138,7 +138,9 @@ std::vector<Group> group_ranges(const gpu::SubmissionCapture& capture, std::size
         if (!merged.empty() && item.requested && merged.back().requested) {
             auto& prior = merged.back();
             const auto size = prior.span.bytes + item.span.bytes;
-            if (prior.span.root == item.span.root && prior.span.address + prior.span.bytes == item.span.address &&
+            if (prior.span.root == item.span.root &&
+                (prior.span.root || (prior.snapshots.empty() && item.snapshots.empty())) &&
+                prior.span.address + prior.span.bytes == item.span.address &&
                 size <= max_root_bytes &&
                 std::ranges::find(protection.roots, item.span.address) == protection.roots.end() &&
                 direct.gpu_contains(prior.span.address, size)) {
@@ -160,10 +162,20 @@ gpu::SubmissionCapture materialize(cpu::Engine& engine, const services::DirectMe
     first_draw_capture_detail::validate_authority(engine, direct, capture, state, authority);
     if (!prefix || prefix > capture.resources.size()) fail("smem_invalid_authority");
     if (ranges.size() > max_requests) fail("smem_budget");
-    if (ranges.empty()) return capture;
 
     const auto protection = protect(engine, direct, capture, authority, prefix, frame);
-    const auto groups = group_ranges(capture, prefix, ranges, direct, protection);
+    auto groups = group_ranges(capture, prefix, ranges, direct, protection);
+    // The renderer can match an indirect binding against any small snapshot
+    // at the final user pair. Never let unrelated geometry or registration
+    // bytes become an implicit table, even with an empty direct-read plan.
+    for (auto root : protection.roots) {
+        const auto old = std::ranges::find(capture.resources, root, &gpu::Resource::address);
+        if (old == capture.resources.end() || old->bytes.size() > max_root_bytes) continue;
+        if (std::ranges::none_of(groups, [root](const Group& group) {
+                return group.requested && group.span.address == root && group.span.root == root;
+            }))
+            fail("smem_protected_overlap", {root, old->bytes.size()});
+    }
     if (groups.size() > gpu::max_submission_resources - prefix) fail("smem_budget");
     // An old snapshot must not widen a descriptor table or bridge a gap
     // between unrelated loads. Prove every byte from the same pointer.
@@ -203,6 +215,9 @@ gpu::SubmissionCapture materialize(cpu::Engine& engine, const services::DirectMe
         throw;
     }
 
+    // Preserve the pre-existing snapshot order, then append descriptor
+    // tables before new storage views, as in the two-pass discovery order.
+    std::stable_partition(groups.begin(), groups.end(), [](const Group& g) { return g.span.root != 0; });
     auto staged = capture;
     std::vector<bool> retired(capture.resources.size());
     for (const auto& g : groups) {
