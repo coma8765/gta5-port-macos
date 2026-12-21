@@ -491,3 +491,51 @@ executable mappings, host and translation settings. Keep profiles out of
 source control. Generated code embeds process-local addresses for run
 state, memory and the dispatcher. Reusing those bytes would require
 relocation records and validation for every binding.
+
+## ARM64 code attribution on Apple silicon
+
+Use a fresh diagnostic prefix. The default build omits the patch. Switching
+between patched trees requires separate prefixes. Configure the application
+as above with this FEX_ROOT. Use checked guest execution for guest addresses.
+The private transformed-x86 adapter reports its own compiler inputs.
+
+```sh
+PS5_FEX_BUILD_CODE_MAP=1 experiments/fex/build.sh "$PREFIX"
+# After linking the diagnostic application, use a new private directory.
+umask 077
+mkdir "$RUN"
+xcrun xctrace record --template 'CPU Counters' --no-prompt \
+  --env "PS5_FEX_CODE_MAP=$RUN/map.tsv" --output "$RUN/cpu.trace" \
+  --launch -- "$APP" "$@"
+for table in time-profile CounterMetricAggregatedForProcess; do
+  xcrun xctrace export --input "$RUN/cpu.trace" \
+    --xpath "/trace-toc/run[1]/data/table[@schema='$table']" > "$RUN/$table.xml"
+done
+python3 tools/fex_attribution.py "$RUN/map.tsv" "$RUN/time-profile.xml" \
+  --counters "$RUN/CounterMetricAggregatedForProcess.xml" > "$RUN/hot.json"
+```
+
+Use absolute paths and the same invocation for both exports and the map.
+PID matching alone cannot detect a reused PID. Keep all outputs private.
+A missing or empty environment variable disables recording. An existing
+file is never replaced. Discard runs with open or incomplete-output warnings.
+File output and Instruments perturb execution. Keep these diagnostics
+separate from timing comparisons and follow the shared host lease.
+
+The first TSV line is `fex-map-v1` and the decimal PID. Following rows give
+hex executable start, exclusive end, guest compilation entry and emitter name.
+One entry can cover multiple guest blocks. The map omits the JIT header,
+tail and link records. The report counts leaf samples across the process.
+Unmapped and missing PCs remain in the denominator. Multiple matching ranges
+count as ambiguous. Sort by region for hot loops and inspect the exact IR
+names in `hot`. Categories group emitter names heuristically. For example,
+memory operations can access runtime metadata. Samples do not count taken
+edges or guest instructions.
+
+The M3 Pro CPU Counters template supplies statistical time samples and
+separate process metrics. The optional counters argument reports unweighted
+means in export column order over precise buckets only. Consult the trace
+in Instruments for the selected configuration, units and labels. These
+process metrics cannot be assigned to individual sampled instructions.
+For time-only analysis omit the counters argument and use a time-profile
+export. No Processor Trace support is required.

@@ -1,0 +1,126 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 69bebfe..7994a7f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -39,7 +39,48 @@ $end_info$
+ #include <cstring>
+ #include <unistd.h>
+
++#include <FEXCore/fextl/vector.h>
++#include <cstdio>
++#include <cstdlib>
++#include <fcntl.h>
++#include <unistd.h>
++
+ namespace {
++struct Emission {
++  size_t Begin, End;
++  std::string_view Name;
++};
++
++FILE* OpenCodeMap() {
++  const char* Path = std::getenv("PS5_FEX_CODE_MAP");
++  if (!Path || !*Path) return nullptr;
++  int FD = open(Path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
++  if (FD >= 0) {
++    if (auto* File = fdopen(FD, "w")) {
++      fprintf(File, "fex-map-v1\t%d\n", getpid());
++      return File;
++    }
++    close(FD);
++  }
++  perror("PS5_FEX_CODE_MAP");
++  return nullptr;
++}
++
++void PublishCodeMap(FILE* File, uintptr_t Base, uint64_t Entry, const fextl::vector<Emission>& Rows) {
++  flockfile(File);
++  for (const auto& Row : Rows) {
++    fprintf(File, "%llx\t%llx\t%llx\t%.*s\n",
++            (unsigned long long)(Base + Row.Begin), (unsigned long long)(Base + Row.End),
++            (unsigned long long)Entry, (int)Row.Name.size(), Row.Name.data());
++  }
++  if (fflush(File) || ferror(File)) {
++    static bool Warned {};
++    if (!Warned) fprintf(stderr, "PS5_FEX_CODE_MAP incomplete output\n");
++    Warned = true;
++  }
++  funlockfile(File);
++}
++
+ struct DivRem {
+   uint64_t Quotient;
+   uint64_t Remainder;
+@@ -975,6 +1016,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
+   PendingGuards.clear();
++  // Discard speculative output on every long-jump retry.
++  static FILE* const Map = OpenCodeMap();
++  static thread_local fextl::vector<Emission> Rows;
++  if (Map) Rows.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+
+@@ -1018,6 +1063,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   CursorIncrement(sizeof(JITCodeHeader));
+
+   auto CodeBegin = GetCursorAddress<uint8_t*>();
++  size_t Mark = GetCursorOffset();
++  auto Record = [&](std::string_view Name) {
++    const size_t End = GetCursorOffset();
++    if (End > Mark) Rows.push_back({Mark, End, Name});
++    Mark = End;
++  };
+
+   // AAPCS64
+   // r30      = LR
+@@ -1107,6 +1158,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+       BindOrRestart(Target);
+     }
+
++    if (Map) Record("BlockEntry");
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+@@ -1118,6 +1170,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+
+       default: Op_Unhandled(IROp, CodeNode); break;
+       }
++      if (Map) Record(FEXCore::IR::GetName(IROp->Op));
+     }
+
+     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+@@ -1140,13 +1193,16 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+
++  if (Map) Record("PendingBranch");
+   EmitGuardExits(Entry);
++  if (Map) Record("GuardExits");
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+     Align(8);
+
+     ARMEmitter::ForwardLabel l_DoLink;
++    Mark = GetCursorOffset();
+     uint64_t ThunkAddress = GetCursorAddress<uint64_t>();
+     BindOrRestart(&PendingJumpThunk.Label);
+     b_OrRestart(&l_DoLink);
+@@ -1155,6 +1211,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     ldr(TMP1, &l_ExitLink);
+     blr(TMP1);
+
++    if (Map) Record("LinkThunk");
+     // This is a ExitFunctionLinkData struct
+     BindOrRestart(&l_ExitLink);
+     dc64(0);                                                                   // HostCode
+@@ -1322,6 +1379,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   }
+ #endif
+
++  if (Map) PublishCodeMap(Map, reinterpret_cast<uintptr_t>(CodeData.BlockBegin), Entry, Rows);
+   DebugData->HostCodeSize = CodeData.Size;
+   DebugData->Relocations = &Relocations;
+
