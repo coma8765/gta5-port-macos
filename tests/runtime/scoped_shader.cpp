@@ -1,4 +1,5 @@
 #include "scoped_image_store.hpp"
+#include "scoped_extra_inputs.hpp"
 #include "scoped_shader_image.hpp"
 #include "services/heap.hpp"
 #include "services/protection.hpp"
@@ -23,6 +24,93 @@ using Image = std::array<uint8_t, 512>;
 
 void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+void extra_input_plans() {
+    using namespace ps5::runtime::live_profile;
+    using W = uint32_t;
+    using K = ScopedExtraKernel;
+    // Generate GFX1010 instructions by field. The synthetic V# below is
+    // deliberately outside the 32-bit address space and varies by stage.
+    const auto coord = [](W s, W shift, W v) {
+        return s | ((128 + shift) << 9) | ((256 + v) << 18);
+    };
+    const auto scalar = [](W n, W dst, W base) {
+        return (0x3du << 26) | ((8 + n) << 18) | (dst << 6) | (base / 2);
+    };
+    const auto mov = [](W dst, W src) { return (63u << 25) | (dst << 17) | (1u << 9) | src; };
+    constexpr W shl = 0xd746u << 16, null = 125u << 25, vcc = 106, wait = 0xbf8cc07fu;
+    constexpr W end = 0xbf810000u, store = 0xf0000000u | (8u << 18);
+    const std::array<W, 9> buffer{
+        shl, coord(8, 6, 0), scalar(0, vcc, 4), null, wait, mov(1, vcc),
+        0xe0000000u | (4u << 18) | (1u << 13), (128u << 24) | (1u << 8), end};
+    const std::array<W, 12> image{
+        shl, coord(12, 3, 0), scalar(0, vcc, 8), null, wait, mov(3, vcc),
+        shl | 1, coord(13, 3, 1), mov(2, 14), store | (1u << 8) | (5u << 3), 3u << 8, end};
+    const auto pair = [](W op, W dst, W a, W b) { return op | (dst << 16) | (b << 8) | a; };
+    const auto add = [](W dst, W a, W b) { return (37u << 25) | (dst << 17) | (b << 9) | a; };
+    const auto mul = [](W a, W b) { return a | ((256 + b) << 9) | (128u << 18); };
+    const auto indexed = [](W i) { return (128u << 24) | (2u << 16) | (i << 8) | i; };
+    constexpr W mask = 0x87800000u, load = 0xe0000000u | (1u << 13);
+    const std::array<W, 52> volume{
+        0xbfa00000u | 3, shl | 1, coord(17, 3, 1), shl | 3, coord(16, 3, 0),
+        scalar(2, 20, 12), null | 32, wait, pair(0xbf000000u, 10, 18, 22),
+        0x7d880000u | (1 << 9) | 21, 0x7d880000u | (3 << 9) | 249, 0x06869000u | 20,
+        pair(0x85800000u, 20, 126, 128), pair(mask, vcc, vcc, 20), pair(mask, vcc, 16, vcc),
+        pair(0xbe800000u, vcc, vcc, 36), 0xbf880000u | 34, scalar(1, vcc, 12), null, wait,
+        0xd5690000u, mul(vcc, 1), 0xd5690000u | 2, mul(vcc + 1, 3),
+        scalar(0, vcc, 12), null | 8, wait, pair(0x93000000u, vcc, vcc, 18),
+        scalar(2, 20, 12), null | 16, wait, add(4, 20, 3),
+        0xd76d0000u, vcc | (258u << 9) | (256u << 18), add(5, 21, 1),
+        add(6, 249, 22), 0x86860600u | 18, add(1, 129, 0), add(2, 130, 0), add(3, 131, 0),
+        load, indexed(0), load, indexed(1), load, indexed(2), load, indexed(3),
+        0xbf8c3f70u, store | (15u << 8) | (2u << 3), 4, end};
+    auto verify = [](auto kernel, K kind, size_t first, W count, size_t offset, size_t width) {
+        std::array<W, 16> user{};
+        const uint64_t address = 0x123480001000ull + first * 1024;
+        user[first] = W(address);
+        user[first + 1] = (16u << 16) | W(address >> 32);
+        user[first + 2] = count;
+        user[first + 3] = (77u << 12) | 0xfac;
+        const auto range = scoped_extra_input(kernel, user);
+        check(decode_scoped_extra(kernel) == kind && range &&
+              range->address == address + offset && range->bytes == width, "extra compute input");
+        for (size_t i = 0; i < kernel.size(); ++i) {
+            check(!scoped_extra_input(std::span(kernel).first(i), user), "truncated compute kernel");
+            kernel[i] ^= 1;
+            check(!scoped_extra_input(kernel, user), "mutated compute kernel");
+            kernel[i] ^= 1;
+        }
+        auto expect = [&](size_t length, std::string_view why) {
+            try { (void)scoped_extra_input(kernel, std::span(user).first(length)); }
+            catch (const gpu::Error& e) {
+                check(why == e.reason, "wrong extra compute failure");
+                return;
+            }
+            throw std::runtime_error("invalid extra compute input accepted");
+        };
+        expect(first + 3, "missing_compute_user_data");
+        user[first + 2] = count - 1;
+        expect(user.size(), "buffer_bounds");
+    };
+    verify(buffer, K::buffer_x, 4, 1, 0, 4);
+    verify(image, K::image_x, 8, 1, 0, 4);
+    verify(volume, K::volume, 12, 3, 32, 16);
+    const std::array<W, 4> input{0x1000, 0x10001, 96, 0x5004};
+    const std::array<W, 3> stride{12, 4, 24}, extent{3, 2, 4};
+    const auto data = scoped_volume_bytes(input, stride, extent);
+    check(data.address == 0x100001000ull && data.bytes == 96, "volume bytes");
+    for (auto invalid : {std::array<W, 3>{3, 2, 5}, {3, 2, 0}, {4, 2, 1}, {3, 2, UINT32_MAX}}) {
+        bool rejected = false;
+        try { (void)scoped_volume_bytes(input, stride, invalid); }
+        catch (const std::runtime_error&) { rejected = true; }
+        check(rejected, "invalid volume accepted");
+    }
+    auto cleared = volume;
+    for (auto index : {21, 23}) cleared[index] &= ~(511u << 18);
+    verify(cleared, K::volume, 12, 3, 32, 16);
+    cleared[21] |= 1u << 18;
+    check(decode_scoped_extra(cleared) == K::unknown, "unexpected multiply SRC2");
 }
 
 void image_store_plan() {
@@ -216,6 +304,7 @@ void protected_compute_image(cpu::Engine& engine) {
 }
 
 int main() try {
+    extra_input_plans();
     image_store_plan();
     auto guest = cpu::unicorn();
     auto& memory = guest->memory();

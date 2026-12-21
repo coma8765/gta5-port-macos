@@ -3,6 +3,7 @@
 #include "gpu/submission.hpp"
 #include "scoped_indirect.hpp"
 #include "scoped_image_store.hpp"
+#include "scoped_extra_inputs.hpp"
 #include <map>
 #include "services/scoped_map.hpp"
 #include "services/scoped_shader.hpp"
@@ -53,11 +54,13 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         return result;
     };
     // The guest is paused. Repeated bindings can share a proof for this scan only.
-    std::map<Shader::ProgramPair, std::array<uint32_t, 15>> verified;
-    const std::array<uint32_t, 15>* kernel = nullptr;
-    std::array<uint32_t, 12> user{};
-    std::array<bool, 12> present{};
+    std::map<Shader::ProgramPair, std::array<uint32_t, scoped_extra_words>> verified;
+    const std::array<uint32_t, scoped_extra_words>* kernel = nullptr;
+    std::array<uint32_t, 16> user{};
+    std::array<bool, 16> present{};
+    std::array<uint32_t, 3> threads{};
     auto write_sh = [&](uint32_t reg, uint32_t value) {
+        if (reg >= 0x207 && reg <= 0x209) threads[reg - 0x207] = value;
         if (reg >= 0x240 && reg < 0x240 + user.size()) {
             user[reg - 0x240] = value;
             present[reg - 0x240] = true;
@@ -78,8 +81,8 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
         if (pair[0] == 0x20c) {
             const auto offset = ((uint64_t(pair[3] & 255) << 40) | (uint64_t(pair[1]) << 8))
                                 - program->record.code;
-            if (offset < bytes.size() && bytes.size() - offset >= sizeof(prefix))
-                std::memcpy(prefix.data(), bytes.data() + offset, sizeof(prefix));
+            if (offset < bytes.size())
+                std::memcpy(prefix.data(), bytes.data() + offset, std::min<size_t>(bytes.size() - offset, sizeof(prefix)));
             kernel = &prefix;
         }
     };
@@ -103,6 +106,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 // The child may or may not change the compute state.
                 kernel = nullptr;
                 present.fill(false);
+                threads.fill(0);
                 stream = stream.subspan(12);
                 continue;
             }
@@ -110,11 +114,39 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 throw std::runtime_error("unsupported_scoped_jump");
             const auto p = stream.first(size);
             stream = stream.subspan(size);
-            if (op == 0x15 && kernel && decode_scoped_image_store(*kernel)) {
-                if (!std::ranges::all_of(present, [](bool v) { return v; }))
-                    throw std::runtime_error("missing_compute_user_data");
-                const auto input = scoped_image_store_input(*kernel, user);
-                snapshot(input->address, input->bytes, Kind::constant);
+            if (op == 0x15 && kernel) {
+                // Snapshot only unconditional loads. Predicate-dependent volume
+                // reads require the executor's ordered view of earlier writes.
+                using K = ScopedExtraKernel;
+                const auto extra = decode_scoped_extra(*kernel);
+                const bool rgba = decode_scoped_image_store(*kernel);
+                if (rgba || extra != K::unknown) {
+                    const size_t first = extra == K::volume ? 12 : extra == K::buffer_x ? 4 : 8;
+                    for (size_t i = first; i < first + 4; ++i)
+                        if (!present[i]) throw std::runtime_error("missing_compute_user_data");
+                    const auto input = rgba ? scoped_image_store_input(*kernel, user)
+                                            : scoped_extra_input(*kernel, user);
+                    if (!input) throw std::runtime_error("invalid_compute_input");
+                    if (extra != K::volume) {
+                        snapshot(input->address, input->bytes, Kind::constant);
+                    } else {
+                        const auto limit = words(input->address, 4, Kind::constant);
+                        if (limit[0] && limit[1] && limit[2]) {
+                            if (threads != std::array<uint32_t, 3>{8, 8, 1} ||
+                                h != 0xc0031500 || p[4] != 0x41 || !p[1] || !p[2] ||
+                                (limit[0] + 7ull) / 8 != p[1] || (limit[1] + 7ull) / 8 != p[2] ||
+                                limit[2] != p[3])
+                                throw std::runtime_error("invalid_scoped_volume_grid");
+                            for (size_t i = 8; i < 12; ++i)
+                                if (!present[i]) throw std::runtime_error("missing_compute_user_data");
+                            const auto strides = words(input->address - 32, 3, Kind::constant);
+                            snapshot(input->address - 16, 16, Kind::constant);
+                            const auto data = scoped_volume_bytes(Words(user).subspan(8, 4),
+                                                                  strides, Words(limit).first(3));
+                            snapshot(data.address, data.bytes, Kind::constant);
+                        }
+                    }
+                }
             }
             if (op == 0x76) {
                 if (size < 3 || p[1] >= 0x400 || size - 2 > 0x400 - p[1])
