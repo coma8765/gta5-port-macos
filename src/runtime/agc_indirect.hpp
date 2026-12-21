@@ -29,19 +29,24 @@ inline bool binding(const loader::Binding& b, uint64_t trap, const char* nid) {
 inline constexpr uint32_t cx = 0xc0039f00, sh = 0xc0036300, uc = 0xc0036400;
 using Packet = std::array<uint32_t, 5>;
 
-inline uint64_t emit(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
+inline Packet encode(const cpu::Registers& args, uint32_t header) {
     // The list may still be a placeholder. Only encode its address here.
     if (args.rdx > UINT32_MAX) throw std::runtime_error("unsupported_agc_indirect_count");
     if (!args.rsi && args.rdx) throw std::runtime_error("unsupported_agc_indirect_address");
-    return append_agc_packet(engine, args.rdi, Packet{
+    return Packet{
         header, uint32_t(args.rsi) & ~3u, uint32_t(args.rsi >> 32),
-        0x80000000u, uint32_t(args.rdx) & 0x3fffu});
+        0x80000000u, uint32_t(args.rdx) & 0x3fffu};
 }
 
-inline Packet checked_packet(cpu::Engine& engine, uint64_t command, uint32_t header) {
+inline uint64_t emit(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
+    return append_agc_packet(engine, args.rdi, encode(args, header));
+}
+
+inline Packet checked_packet(cpu::Engine& engine, uint64_t command, uint32_t header,
+                             agc_queue_detail::Destination destination = agc_queue_detail::Destination::gpu) {
     std::array<uint8_t, sizeof(Packet)> bytes{};
     if (!command || command % 4 || command > UINT64_MAX - bytes.size() ||
-        !engine.gpu_readable(command, bytes.size()) ||
+        (destination != agc_queue_detail::Destination::guest_recording && !engine.gpu_readable(command, bytes.size())) ||
         engine.memory().read(command, bytes) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_agc_indirect_packet");
     const auto words = std::bit_cast<Packet>(bytes);
@@ -67,8 +72,9 @@ inline void verify_copy(cpu::Engine& engine, uint64_t packet, uint32_t header,
     verify_list(engine, packet, header, table, count);
 }
 
-inline uint64_t address(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
-    checked_packet(engine, args.rdi, header);
+inline uint64_t address(cpu::Engine& engine, const cpu::Registers& args, uint32_t header,
+                        agc_queue_detail::Destination destination = agc_queue_detail::Destination::gpu) {
+    checked_packet(engine, args.rdi, header, destination);
     if (!args.rsi || args.rsi % 4) throw std::runtime_error("unsupported_agc_indirect_address");
     const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(args.rsi);
     if (engine.memory().write(args.rdi + 4, bytes) != cpu::CopyResult::ok)
@@ -76,8 +82,9 @@ inline uint64_t address(cpu::Engine& engine, const cpu::Registers& args, uint32_
     return 0;
 }
 
-inline uint64_t add(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
-    const auto words = checked_packet(engine, args.rdi, header);
+inline uint64_t add(cpu::Engine& engine, const cpu::Registers& args, uint32_t header,
+                    agc_queue_detail::Destination destination = agc_queue_detail::Destination::gpu) {
+    const auto words = checked_packet(engine, args.rdi, header, destination);
     if (args.rsi > 0x3fff - words[4]) throw std::runtime_error("unsupported_agc_indirect_count");
     const auto bytes = std::bit_cast<std::array<uint8_t, 4>>(words[4] + uint32_t(args.rsi));
     if (engine.memory().write(args.rdi + 16, bytes) != cpu::CopyResult::ok)

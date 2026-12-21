@@ -33,6 +33,58 @@ template<class T> T load(cpu::Engine& engine, uint64_t address) {
     return std::bit_cast<T>(bytes);
 }
 
+void sincos_outputs(cpu::Engine& engine, unsigned thread, uint64_t pc) {
+    constexpr auto s = output + 64, c = s + 16;
+    constexpr uint32_t marker = 0xa5a5a5a5;
+    using Region = std::array<uint32_t, 5>;
+    const auto original = load<Region>(engine, s);
+    const Region poison{marker, marker, marker, marker, marker};
+    auto store = [&](Region values) {
+        engine.write(s, std::bit_cast<std::array<uint8_t, sizeof(Region)>>(values));
+    };
+    auto invoke = [&](uint32_t bits, uint64_t sine, uint64_t cosine) {
+        engine.set_scalar_result(thread, std::bit_cast<float>(bits));
+        check(primary_scalar(engine, thread, pc, services::sincosf_nid, {.rdi=sine, .rsi=cosine}),
+              "scoped sincosf dispatch");
+    };
+    store(poison);
+    check(!primary_scalar(engine, thread, pc + 1, services::sincosf_nid, {.rdi=s, .rsi=c}) &&
+          load<Region>(engine, s) == poison, "sincosf trap mismatch");
+    for (auto bits : {0u, 0x80000000u}) {
+        invoke(bits, s + 4, s);
+        check(load<Region>(engine, s) == Region{0x3f800000, bits, marker, marker, marker},
+              "sincosf reversed pair signed zero");
+    }
+    store(poison);
+    invoke(0x3f800000, c, s);
+    check(load<float>(engine, s) == std::cos(1.f) && load<float>(engine, c) == std::sin(1.f) &&
+          load<uint32_t>(engine, s + 4) == marker, "sincosf split finite outputs");
+    for (auto bits : {0x7f800000u, 0xff800000u, 0x7fc12345u, 0xff801234u}) {
+        const auto quiet = (bits & 0x7fffff) ? bits | 0x400000u : 0xffc00000u;
+        store(poison);
+        invoke(bits, s, c);
+        check(load<Region>(engine, s) == Region{quiet, marker, marker, marker, quiet},
+              "sincosf split quiet NaN outputs");
+        invoke(bits, s, s + 4);
+        check(load<uint32_t>(engine, s) == quiet && load<uint32_t>(engine, s + 4) == quiet,
+              "sincosf adjacent quiet NaN outputs");
+        stops("unsupported_sincosf_argument", [&] {
+            services::guest_sincosf(engine.memory(), std::bit_cast<float>(bits), s, s + 4);
+        });
+    }
+    store(poison);
+    const auto protected_word = load<uint32_t>(engine, text);
+    stops("sincosf_write_denied", [&] { invoke(0x7f800000, s, text); });
+    stops("sincosf_write_denied", [&] { invoke(0, text, s); });
+    stops("sincosf_write_denied", [&] { invoke(0, s, slots + 4096); });
+    for (auto bad : {uint64_t{0}, s, s + 2, uint64_t{UINT64_MAX - 1}})
+        stops("unsupported_sincosf_outputs", [&] { invoke(0, s, bad); });
+    stops("unsupported_sincosf_outputs", [&] { services::guest_sincosf(engine.memory(), 1.f, s, c); });
+    check(load<Region>(engine, s) == poison && load<uint32_t>(engine, text) == protected_word,
+          "sincosf invalid outputs published");
+    store(original);
+}
+
 void json_lifecycle(cpu::Engine& engine) {
     constexpr std::array<std::string_view, 9> expected{
         "-hJRce8wn1U", "OcAgPxcq5Vk", "WSOuge5IsCg", "I2QC8PYhJWY", "Eu95jmqn5Rw",
@@ -578,7 +630,8 @@ int main() try {
     check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + services::scoped_position_nids.size() +
               services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() +
               services::scoped_math_nids.size() + services::scoped_atomic_nids.size() +
-              services::scoped_time_nids.size() + services::scoped_integer_nids.size() + scoped_double_nids.size() + 4 &&
+              services::scoped_time_nids.size() + services::scoped_integer_nids.size() + scoped_double_nids.size() + 5 &&
+          std::ranges::count(dep.exports, scoped_setjmp_nid, &NativeExport::nid) == 1 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -587,15 +640,78 @@ int main() try {
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
     stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
     const auto actual = scoped_profile(nullptr);
+    {
+        const auto dep = std::ranges::find_if(actual.native_dependencies, [](const auto& item) {
+            return item.library == "libkernel" && item.dependency == "libkernel.prx";
+        });
+        check(dep != actual.native_dependencies.end(), "kernel aliases unavailable");
+        std::set<uint64_t> locations;
+        auto check_trap = [&](std::string_view nid) {
+            const auto it = std::ranges::find(dep->exports, nid, &NativeExport::nid);
+            check(it != dep->exports.end() && it->address && locations.insert(it->address).second,
+                  "missing or overlapping pthread trap");
+        };
+        for (const auto& alias : services::scoped_posix::aliases) {
+            check_trap(alias.kernel);
+            check(services::scoped_posix::operation(alias.kernel) == alias.posix, "kernel pthread alias");
+        }
+        check_trap(scoped_usleep_nid);
+        const auto posix = std::ranges::find(actual.native_dependencies, "libScePosix", &NativeDependency::library);
+        check(posix != actual.native_dependencies.end() && posix->dependency == "libkernel.prx", "POSIX worker library");
+        auto binding = [&](bool kernel, std::string_view nid, uint64_t address) {
+            const auto& entries = (kernel ? dep : posix)->exports;
+            const auto& other = (kernel ? posix : dep)->exports;
+            const auto it = std::ranges::find(entries, nid, &NativeExport::nid);
+            check(it != entries.end() && it->address == address && std::ranges::count(entries, nid, &NativeExport::nid) == 1 &&
+                  !std::ranges::count(other, nid, &NativeExport::nid) && locations.insert(address).second,
+                  "worker trap identity");
+        };
+        for (size_t i = 0; i < services::scoped_event_flag_nids.size(); ++i)
+            binding(true, services::scoped_event_flag_nids[i], scoped_services + 0x360 + 2 * i);
+        binding(true, "6UgtwV+0zb4", user_trap + 36);
+        binding(true, "onNY9Byn-W8", scoped_services + 0x350);
+        binding(true, "3kg7rT0NQIs", scoped_services + 0x352);
+        binding(false, "QcteRwbsnV0", scoped_services + 0x2d2);
+        for (size_t i = 0; i < scoped_worker_nids.size(); ++i) {
+            const auto nid = scoped_worker_nids[i];
+            binding(false, nid, scoped_services + 0x2a0 + 2 * i);
+            check(scoped_worker_operation(nid) == nid && scoped_worker_result(nid, 22) == 22,
+                  "POSIX worker ABI changed");
+        }
+        check(scoped_worker_operation("6UgtwV+0zb4") == "Jmi+9w9u0E4" &&
+              scoped_worker_operation("onNY9Byn-W8") == "h9CcP3J0oVM" &&
+              scoped_worker_operation("3kg7rT0NQIs") == "FJrT5LuUBAU" &&
+              scoped_worker_operation("YvmY5Jf0VYU") == "YvmY5Jf0VYU", "worker aliases");
+    }
+    auto check_audio = [&](std::string_view name, const auto& ids) {
+        const auto dep = std::ranges::find(actual.native_dependencies, name, &NativeDependency::library);
+        check(dep != actual.native_dependencies.end() && dep->dependency == "libSceAudioOut.prx" &&
+              dep->module == "libSceAudioOut", "audio library identity");
+        for (auto nid : ids) {
+            const auto entry = std::ranges::find(dep->exports, nid, &NativeExport::nid);
+            check(entry != dep->exports.end() && scoped_audio_call(entry->address, dep->dependency, nid) &&
+                  !scoped_audio_call(entry->address + 1, dep->dependency, nid) &&
+                  !scoped_audio_call(entry->address, "other.prx", nid), "audio trap identity");
+        }
+    };
+    check_audio("libSceAudioOut", services::scoped_audio_nids);
+    check_audio("libSceAudioOut2", services::scoped_audio2_nids);
     for (size_t i = 0; i < web_modules.size(); ++i) {
         const auto d = std::ranges::find(actual.native_dependencies, web_modules[i], &NativeDependency::dependency);
         check(d != actual.native_dependencies.end() && d->startup == NativeStartup::stateless &&
-              d->exports.size() == std::ranges::count(web_modules, web_modules[i]), "offline web dependency");
+              d->exports.size() == size_t(std::ranges::count(web_modules, web_modules[i])) +
+                  (web_modules[i] == "libSceNet.prx" ? services::scoped_resolver_nids.size() : 0), "offline web dependency");
         const auto nid = services::scoped_web_nids[i];
         const auto it = std::ranges::find_if(d->exports, [&](const auto& e) { return e.nid == nid; });
         check(it != d->exports.end() && scoped_web_call(it->address, d->dependency, nid) &&
               !scoped_web_call(it->address, "other.prx", nid) &&
               !scoped_web_call(it->address + 1, d->dependency, nid), "web export mismatch");
+    }
+    for (auto nid : services::scoped_resolver_nids) {
+        const auto dep = std::ranges::find(actual.native_dependencies, "libSceNet.prx", &NativeDependency::dependency);
+        const auto it = std::ranges::find_if(dep->exports, [&](const auto& e) { return e.nid == nid; });
+        check(it != dep->exports.end() && it->address >= fallback_base && it->address < fallback_end &&
+              !scoped_web_call(it->address, dep->dependency, nid), "missing resolver fallback");
     }
     services::ScopedOffline offline, other_offline;
     stops("share_not_loaded", [&] { offline.share("nBDD66kiFW8"); });
@@ -671,8 +787,35 @@ int main() try {
               !call(services::uds_create_handle_nid, params + 20) &&
               !call(services::uds_register_context_nid, load<uint32_t>(*engine, params + 16),
                     load<uint32_t>(*engine, params + 20)), "scoped UDS lifecycle");
-        check(!call("su7jW3VDDb4", params) && !load<uint64_t>(*engine, params), "scoped UDS memory stat");
+        constexpr auto stats = params + 32;
+        engine->write(stats, std::bit_cast<std::array<uint8_t, 24>>(
+            std::array<uint64_t, 3>{1, 2, 3}));
+        check(!call("su7jW3VDDb4", stats) && !load<uint64_t>(*engine, stats) &&
+              !load<uint64_t>(*engine, stats + 8) && !load<uint64_t>(*engine, stats + 16),
+              "scoped UDS memory stat");
         stops("unsupported_scoped_service", [&] { call("unknown", 0); });
+        ScopedUds initial;
+        constexpr uint64_t high = 0xdeadbeef00000000ULL;
+        constexpr auto context_out = params + 24, handle_out = params + 28;
+        engine->write(context_out, std::array<uint8_t, 8>{});
+        auto invoke = [&](auto nid, cpu::Registers regs) {
+            return initial.dispatch(nid, engine->memory(), regs);
+        };
+        check(!initial.load(0x105) && !invoke(services::uds_initialize_nid, {.rdi = params}) &&
+              !invoke(services::uds_create_context_nid, {.rdi = context_out, .rsi = high | 0x10000000,
+                                                        .rdx = high | 7, .rcx = params}) &&
+              !invoke(services::uds_create_handle_nid, {.rdi = handle_out}), "initial user UDS context");
+        const auto context = load<uint32_t>(*engine, context_out);
+        const auto handle = load<uint32_t>(*engine, handle_out);
+        check(context == services::Uds::context_id && handle == services::Uds::handle_id, "UDS issued IDs");
+        auto associate = [&](uint32_t ctx, uint32_t request) {
+            return invoke(services::uds_register_context_nid,
+                          {.rdi = high | ctx, .rsi = high | request, .rdx = params});
+        };
+        stops("invalid_uds_registration", [&] { associate(context + 1, handle); });
+        stops("invalid_uds_registration", [&] { associate(context, handle + 1); });
+        check(!associate(context, handle), "UDS low 32-bit registration");
+        stops("uds_already_registered", [&] { associate(context, handle); });
     }
     {
         services::ScopedNp np;
@@ -700,13 +843,15 @@ int main() try {
         if (d.dependency != "libc.prx") continue;
         for (const auto& e : d.exports) {
             using namespace services;
-            constexpr std::array<std::string_view, 8> ids{
-                sinf_nid, cosf_nid, fmodf_nid, log2f_nid, exp2f_nid, atan2f_nid, asinf_nid, atanf_nid};
+            constexpr std::array<std::string_view, 9> ids{
+                sinf_nid, cosf_nid, fmodf_nid, log2f_nid, exp2f_nid, atan2f_nid, asinf_nid, atanf_nid, sincosf_nid};
             if (!std::ranges::count(ids, e.nid)) continue;
             check(e.address < fallback_base || e.address >= fallback_end, "primary math shadowed");
             engine->set_scalar_result(math_thread, 1.f);
             check(!primary_scalar(*engine, math_thread, e.address + 1, e.nid, {}), "wrong primary trap");
-            if (e.nid == fmodf_nid) {
+            if (e.nid == sincosf_nid) {
+                sincos_outputs(*engine, math_thread, e.address);
+            } else if (e.nid == fmodf_nid) {
                 stops("unsupported_fmodf_arguments", [&] { primary_scalar(*engine, math_thread, e.address, e.nid, {}); });
             } else {
                 check(primary_scalar(*engine, math_thread, e.address, e.nid, {}), "primary math missing");
@@ -715,7 +860,7 @@ int main() try {
             ++primary_count;
         }
     }
-    check(primary_count == 8, "primary math coverage");
+    check(primary_count == 9, "primary math coverage");
     // Only this isolated engine runs instructions to seed XMM1.
     auto math_cpu = cpu::unicorn();
     math_cpu->map(text, 4096, 5);
@@ -732,6 +877,7 @@ int main() try {
         constexpr std::array cases{
             Case{ldexp_nid, 0x1.0000000000001p0, 0x1.0000000000001p-2},
             Case{log_nid, 1., 0.}, Case{exp_nid, 0., 1.}, Case{pow_nid, 2., 8.},
+            Case{pow_nid, -2., -8.}, Case{pow_nid, -0., -0.}, Case{pow_nid, 0., 0.},
             Case{cos_nid, 0., 1.}, Case{sin_nid, -0., -0.}
         };
         const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
@@ -754,6 +900,11 @@ int main() try {
             }
         }
     }
+    check(scoped_pow(0., 0.) == 1. && scoped_pow(0., .5) == 0. &&
+          scoped_pow(-2., -2.) == .25, "finite scoped pow");
+    stops("unsupported_math_argument", [] { scoped_pow(-2., .5); });
+    stops("unsupported_math_argument", [] { scoped_pow(-0., -1.); });
+    stops("unsupported_math_result", [] { scoped_pow(2., 1024.); });
     check(!scoped_system_param(engine->memory(), 400, output) && load<uint32_t>(*engine, output) == 1, "locale");
     check(scoped_system_param(engine->memory(), 1000, output) == 0x80a10003 &&
           load<uint32_t>(*engine, output) == 1, "PS4 setting mutated output");
@@ -782,6 +933,12 @@ int main() try {
           formatter->address % 16 == 0 &&
           std::ranges::count(libc_dep->exports, formatter->address, &NativeExport::address) == 1,
           "vsnprintf needs a unique primary libc slot");
+    for (const auto& [nid, trap] : std::array{std::pair{services::wcscpy_nid, wcscpy_trap},
+                                              std::pair{services::swprintf_nid, swprintf_trap}}) {
+        const auto wide = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(wide != libc_dep->exports.end() && wide->address == trap &&
+              std::ranges::count(libc_dep->exports, nid, &NativeExport::nid) == 1, "wide libc primary trap");
+    }
     const auto primary_seed = std::ranges::find(libc_dep->exports, services::srand_nid, &NativeExport::nid);
     check(primary_seed != libc_dep->exports.end() && primary_seed->address == srand_trap,
           "primary srand binding");
@@ -987,20 +1144,32 @@ int main() try {
     const auto agc_module = std::ranges::find(actual.native_dependencies, "libSceAgc.prx",
                                               &NativeDependency::dependency);
     check(agc_module != actual.native_dependencies.end(), "missing scoped AGC");
-    for (auto nid : scoped_dma_nids) {
+    auto check_record_offer = [&](std::string_view nid) {
         const auto symbol = std::ranges::find(agc_module->exports, nid, &NativeExport::nid);
         check(symbol != agc_module->exports.end() && symbol->kind == SymbolKind::function &&
               std::ranges::count(agc_module->exports, nid, &NativeExport::nid) == 1,
-              "DMA export must be unique");
+              "AGC record export must be unique");
         auto binding = seed;
         binding.symbol = std::string(nid) + "#A#B";
         binding.required = {"libSceAgc.prx", 0x209, "257/1", SymbolKind::function, binding.symbol};
         binding.value = symbol->address;
         binding.selected = Provider{binding.required, ProviderSource::runtime, binding.value};
-        check(checked_fallback_offer(binding.value, binding).nid == nid, "DMA binding");
+        check(checked_fallback_offer(binding.value, binding).nid == nid, "AGC record binding");
         binding.selected->identity.module = "libSceAgcDriver.prx";
         stops("invalid_fallback_binding", [&] { checked_fallback_offer(binding.value, binding); });
-    }
+    };
+    for (auto nid : scoped_dma_nids) check_record_offer(nid);
+    for (auto nid : scoped_record_nids) check_record_offer(nid);
+    for (auto nid : scoped_index_nids) check_record_offer(nid);
+    for (auto nid : std::span(scoped_register_nids).subspan(1)) check_record_offer(nid);
+    for (auto nid : scoped_copy_nids) check_record_offer(nid);
+    for (auto nid : scoped_flow_nids) check_record_offer(nid);
+    for (auto nid : scoped_agc_atomic_nids) check_record_offer(nid);
+    for (auto nid : scoped_info_nids) check_record_offer(nid);
+    check_record_offer(acb_flip_nid);
+    check_record_offer(scoped_prim_nids[1]);
+    for (auto nid : scoped_interp_nids) check_record_offer(nid);
+    for (auto nid : scoped_target_nids) check_record_offer(nid);
     const auto compute = std::ranges::find(driver->exports, submit_acb_nid, &NativeExport::nid);
     check(compute != driver->exports.end() && compute->kind == SymbolKind::function &&
           compute->address == submit_acb_trap && compute->address < fallback_end,

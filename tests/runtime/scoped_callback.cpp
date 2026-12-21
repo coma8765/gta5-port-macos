@@ -1,4 +1,5 @@
 #include "scoped_callback.hpp"
+#include "scoped_growth.hpp"
 #include "runtime/session.hpp"
 
 #include <chrono>
@@ -7,6 +8,7 @@
 
 using namespace ps5;
 using runtime::live_profile::ScopedCallbacks;
+using runtime::live_profile::ScopedGrowth;
 
 namespace {
 constexpr uint64_t entry = 0x400000, outer = entry + 0x100, inner = 0x71000000;
@@ -56,6 +58,64 @@ void limits() {
     reject("invalid_scoped_callback_nesting", [&] { enter(1, 0); });
     for (unsigned i = 1; i < 16; ++i) enter(i, i);
     reject("scoped_callback_depth", [&] { enter(16, 16); });
+}
+
+void growth(bool success) {
+    constexpr uint64_t trampoline = first + 0x100, stop = ScopedGrowth::stop(trampoline);
+    constexpr uint64_t dcb = 0x9000000000, user = 0x123456789abcdef0;
+    constexpr uint32_t requested = 0x80000005;
+    auto engine = cpu::unicorn();
+    engine->map(entry, 4096, 5);
+    engine->map(first, 4096, 5);
+    engine->map(stack, 4096, 6);
+    engine->map(dcb, 4096, 6);
+    stub(*engine, first);
+    ScopedGrowth::install(*engine, trampoline);
+    engine->write(entry, std::array<uint8_t, 1>{0xe8});
+    engine->write(entry + 1, std::bit_cast<std::array<uint8_t, 4>>(int32_t(first - (entry + 5))));
+    engine->write(entry + 5, std::array<uint8_t, 1>{0xcc});
+    // Pause inside the guest callback to inspect its ABI. Return a dirty
+    // upper byte in both cases so the bool result depends only on AL.
+    engine->write(outer, std::array<uint8_t, 7>{0xcc, 0xb8, uint8_t(success), 0xff, 0, 0, 0xc3});
+    const auto thread = engine->create({entry, top, stack});
+    runtime::Session session(*engine, std::array{thread}, 4, 64,
+                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    const runtime::Trap traps[]{{first, first + 1}, {outer, outer + 1},
+                                {stop, stop + 1}, {entry + 5, entry + 6}};
+    auto run = [&](uint64_t pc) {
+        const auto event = session.dispatch(traps);
+        check(event.thread == thread && event.exit.reason == cpu::Reason::service &&
+              event.exit.trap_pc == pc && event.exit.state.rip == pc + 1, "wrong growth trap");
+        return event.exit.state;
+    };
+    ScopedGrowth frame;
+    const auto start = run(first);
+    reject("invalid_agc_growth_entry", [&] {
+        frame.enter(*engine, thread, start, entry + 5, start.rsp - 24, top,
+                    trampoline, outer, dcb, requested, user);
+    });
+    frame.enter(*engine, thread, start, entry + 5, stack, top, trampoline, outer, dcb, requested, user);
+    check(frame.active(), "growth frame missing");
+    const auto call = run(outer);
+    check(call.rsp == start.rsp - 32 && call.fs == stack && call.rdi == dcb &&
+          call.rsi == requested && call.rdx == user, "wrong growth callback arguments");
+    const auto result = run(stop);
+    check(result.rsp == start.rsp && result.rax == 0xff00u + success, "bad growth return");
+    auto stale = result;
+    ++stale.fs;
+    reject("invalid_agc_growth_return", [&] { frame.finish(engine->memory(), stale); });
+    auto finish = [&] { frame.finish(engine->memory(), result); };
+    if (success) finish();
+    else reject("agc_growth_failed", finish);
+    check(!frame.active(), "growth frame still active");
+    reject("invalid_agc_growth_return", finish);
+    std::array<uint8_t, 8> link{};
+    engine->read(start.rsp, link);
+    check(std::bit_cast<uint64_t>(link) == entry + 5, "growth caller link lost");
+    if (!success) return;
+    engine->set_rax(thread, dcb + 64);
+    const auto after = run(entry + 5);
+    check(after.rsp == top && after.fs == stack && after.rax == dcb + 64, "growth caller state lost");
 }
 
 void execute(bool tail) {
@@ -195,6 +255,8 @@ int main() try {
     limits();
     execute(false);
     execute(true);
+    growth(false);
+    growth(true);
 } catch (const std::runtime_error& e) {
     std::cerr << e.what() << '\n';
     return std::string_view(e.what()) == "unicorn_host_cache_unavailable" ? 77 : 1;

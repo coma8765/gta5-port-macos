@@ -1,7 +1,9 @@
 #pragma once
 
 #include "profile.hpp"
+#include "scoped_append.hpp"
 #include "services/scoped_map.hpp"
+#include "services/counter.hpp"
 
 #include <array>
 #include <bit>
@@ -10,13 +12,16 @@
 
 namespace ps5::runtime::live_profile {
 // ps5rs data/stubs/by_library/libSceVideoOut.txt.
-inline constexpr std::array<std::string_view, 3> scoped_video_nids{
-    "utPrVdxio-8", "uquVH4-Du78", "SbU3dwp80lQ"
+inline constexpr std::array<std::string_view, 5> scoped_video_nids{
+    "utPrVdxio-8", "uquVH4-Du78", "SbU3dwp80lQ", "N5KDtkIjjJ4", "j6RaAUlaLv0"
 };
 
 class ScopedVideo {
     services::VideoOut port;
     services::VideoBuffers buffers;
+    uint64_t flip_count{}, last_counter{}, last_argument{};
+    uint32_t current_index{UINT32_MAX};
+    bool graphics_started{};
 
     static std::array<uint64_t, 2> stack_args(cpu::GuestMemory& memory, uint64_t rsp) {
         std::array<uint8_t, 16> bytes{};
@@ -26,6 +31,58 @@ class ScopedVideo {
     }
 
 public:
+    // Output.cpp:403-412. The scheduler owns the wait after validation.
+    uint32_t validate_wait_vblank(uint64_t handle) const {
+        return port.lookup(uint32_t(handle)) ? 0u : 0x8029000bu;
+    }
+
+    // VideoOutDriver.cpp:824-841. A blank flip has no image or buffer
+    // ticket. The synchronous scoped queue uses its retirement timestamp.
+    uint32_t blank_handle() const {
+        return port.lookup(1) && flip_count != UINT64_MAX ? 1 : 0;
+    }
+    void retire_blank(uint64_t ticks) {
+        if (!blank_handle()) throw std::runtime_error("invalid_blank_flip");
+        current_index = UINT32_MAX;
+        last_argument = 0;
+        ++flip_count;
+        last_counter = ticks;
+    }
+
+    // The first graphics submission starts from known empty shader state.
+    // Do not assume a reset for later submissions.
+    bool fresh_graphics() const { return !graphics_started; }
+    void validate_first_flip(cpu::Engine& engine, const services::ScopedMap& mappings,
+                             uint32_t handle, uint32_t index) const {
+        const auto* group = registration(handle);
+        if (graphics_started || !handle || blank_handle() != handle || !group || index >= group->addresses.size())
+            throw std::runtime_error("invalid_scoped_surface_flip");
+        const auto attr = std::bit_cast<std::array<uint32_t,20>>(group->attribute);
+        const uint64_t width = attr[3], height = attr[4];
+        const uint64_t size = attr[1] ? (attr[5] ? attr[5] : width) * height * 4
+                                     : ((width + 127) / 128) * ((height + 127) / 128) * 65536;
+        const auto address = group->addresses[index];
+        if (!size || !mappings.owns_virtual(address, size) || !engine.gpu_readable(address, size))
+            throw std::runtime_error("unowned_scoped_surface");
+    }
+    void retire_validated_flip(uint32_t index, uint64_t argument, uint64_t ticks) noexcept {
+        graphics_started = true;
+        current_index = index;
+        last_argument = argument;
+        last_counter = ticks;
+        ++flip_count;
+    }
+
+    // AnyPS5 DcbState/src/Display.cpp and Acb/src/Control.cpp share this packet.
+    uint64_t record_flip(cpu::Engine& engine, const cpu::Registers& r, ScopedStackBounds stack) const {
+        if (r.rdi && !port.lookup(uint32_t(r.rsi))) return 0;
+        return scoped_append(engine, r, std::array<uint32_t, 6>{0xc004105c, uint32_t(r.rsi),
+            uint32_t(r.rdx), uint32_t(r.rcx), uint32_t(r.r8), uint32_t(r.r8 >> 32)}, stack);
+    }
+    uint64_t record_wait(cpu::Engine& engine, const cpu::Registers& r) const {
+        return agc_wait_safe(engine, r, port);
+    }
+
     bool handles(uint64_t pc, std::string_view nid) const {
         if (nid == services::video_out_open_nid) return pc == video_trap;
         for (size_t i = 0; i < scoped_video_nids.size(); ++i)
@@ -46,7 +103,20 @@ public:
         if (nid == services::video_out_open_nid) return port.open(r.rdi, r.rsi, r.rdx, r.rcx);
         // AnyPS5 7251c7a8 libSceVideoOut/src/{Output,VideoOutDriver}.cpp
         // and core/libs/SceTypes.hpp. Only the virtual primary port exists.
-        const auto& [output_status, close, flip_status] = scoped_video_nids;
+        const auto& [output_status, close, flip_status, unregister_buffers, wait_vblank] = scoped_video_nids;
+        if (nid == wait_vblank) return validate_wait_vblank(r.rdi);
+        if (nid == unregister_buffers) {
+            // Buffer.cpp:371-403. Only group zero can be registered. Our
+            // synchronous blank flips never show or queue a color surface.
+            const auto handle = uint32_t(r.rdi);
+            const auto index = std::bit_cast<int32_t>(uint32_t(r.rsi));
+            if (!port.lookup(handle)) return 0x8029000bu;
+            if (index >= 4) throw std::runtime_error("invalid_video_buffer_index");
+            if (index != 0 || !buffers.lookup(handle)) return 0x80290001u;
+            if (current_index != UINT32_MAX) return 0x80290009u;
+            buffers = {};
+            return 0;
+        }
         if (nid == output_status || nid == flip_status || nid == close) {
             constexpr uint32_t invalid_address = 0x80290002, busy = 0x80290009,
                                invalid_handle = 0x8029000b;
@@ -54,8 +124,9 @@ public:
             if (nid != close && !r.rsi) return invalid_address;
             if (!port.lookup(handle)) return invalid_handle;
             if (nid == close) {
-                // No retirement path owns registered buffers in this profile.
+                // A port cannot close while a group is registered.
                 if (buffers.lookup(handle)) return busy;
+                flip_count = last_counter = last_argument = 0;
                 port = {};
                 return 0;
             }
@@ -70,30 +141,47 @@ public:
                 // Fixed 2160p SDR output at 59.94 Hz for the 3840x2160 profile.
                 return write(std::array<uint32_t, 12>{2, 1, 3});
             }
-            // Scoped execution stops on the first submission. The initial PS5
-            // flip state has no flip argument or current buffer, and no ticks.
-            std::array<uint32_t, 32> initial{};
-            initial[6] = initial[7] = UINT32_MAX; // int64_t flipArg = -1
-            initial[14] = UINT32_MAX;             // int32_t currentBuffer = -1
-            return write(initial);
+            std::array<uint64_t, 16> status{};
+            status[0] = flip_count;
+            constexpr auto hz = services::Counter::frequency();
+            status[1] = (last_counter / hz) * 1000000 + (last_counter % hz) * 1000000 / hz;
+            status[3] = flip_count ? last_argument : UINT64_MAX;
+            status[5] = last_counter;
+            status[7] = current_index;
+            return write(status);
         }
         if (nid == services::video_attribute_nid) {
             if (!port.lookup(1)) throw std::runtime_error("invalid_video_attribute");
             const auto [dcc, clear] = stack_args(memory, r.rsp);
-            services::video_attribute(memory, r.rdi, r.rsi, uint32_t(r.rdx), uint32_t(r.rcx),
-                                      uint32_t(r.r8), r.r9, uint32_t(dcc), clear);
+            // AnyPS5 7251c7a8 libSceVideoOut/src/Buffer.cpp:136-152 and
+            // SceTypes.hpp:2305-2318. This void setter only serializes the
+            // guest attribute. Registration validates supported surfaces.
+            struct Attribute {
+                uint32_t reserved, tiling, aspect, width, height, pitch;
+                uint64_t option, format, clear_color;
+                uint32_t dcc_control, pad;
+                uint64_t tail[3];
+            };
+            static_assert(std::endian::native == std::endian::little && sizeof(Attribute) == 80);
+            const Attribute value{0, uint32_t(r.rdx), 0, uint32_t(r.rcx), uint32_t(r.r8), 0,
+                                  r.r9, r.rsi, clear, uint32_t(dcc), 0, {}};
+            const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(value)>>(value);
+            if (!r.rdi || r.rdi % 8 || r.rdi > UINT64_MAX - (bytes.size() - 1) ||
+                memory.write(r.rdi, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("video_attribute_unwritable");
             return r.rax;
         }
         if (nid == services::video_buffers_nid) {
             const auto [category, option] = stack_args(memory, r.rsp);
-            return buffers.register_buffers(memory, port, r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9,
+            return buffers.register_buffers(memory, port, uint32_t(r.rdi), uint32_t(r.rsi), uint32_t(r.rdx),
+                                            r.rcx, uint32_t(r.r8), r.r9,
                                             uint32_t(category), option, [&](uint64_t address, uint64_t size) {
                 return mappings.owns_virtual(address, size) && engine.gpu_readable(address, size);
-            });
+            }, services::VideoBuffers::Policy::scoped);
         }
         throw std::runtime_error("invalid_scoped_video_call");
     }
 
-    template<class A> void checkpoint(A& ar) { ar(port, buffers); }
+    template<class A> void checkpoint(A& ar) { ar(port, buffers, flip_count, last_counter, last_argument, current_index, graphics_started); }
 };
 }

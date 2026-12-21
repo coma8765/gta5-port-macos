@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 namespace ps5::runtime::live_profile {
 // AnyPS5 7251c7a8, libSceAgc/{Misc/src/PacketInfo,Patch/src/{Dma,
@@ -38,17 +39,33 @@ inline uint64_t dma(cpu::Engine& engine, const cpu::Registers& args, size_t word
 }
 
 inline uint64_t scoped_payload(cpu::Engine& engine, const cpu::Registers& args) {
-    if (uint32_t(args.rdx)) throw std::runtime_error("unsupported_agc_payload_type");
+    const bool registers = uint32_t(args.rdx) != 0;
     const auto out = args.rdi, packet = args.rsi;
     const auto header = patch_detail::read<1>(engine, packet)[0];
-    if ((header & 0xc000ffffu) != 0xc0001000u)
-        throw std::runtime_error("unsupported_agc_payload_packet");
+    const auto kind = header & 0xc000ffffu;
     const auto count = (header >> 16) & 0x3fff;
-    const uint64_t bytes = count == 0x3fff ? 4 : (count + 2) * 4;
+    // Cb and DcbState src/Registers.cpp. Compute SH uses the same
+    // unflagged opcode. Only SH and UC have empty direct range producers.
+    if (registers) {
+        if (kind != 0xc0007600u && kind != 0xc0006900u && kind != 0xc0007900u)
+            throw std::runtime_error("unsupported_agc_payload_type");
+        if (kind == 0xc0006900u && count != 1)
+            throw std::runtime_error("invalid_agc_payload_packet");
+    } else if (kind != 0xc0001000u) {
+        throw std::runtime_error("unsupported_agc_payload_packet");
+    }
+    const uint64_t bytes = !registers && count == 0x3fff ? 4 : (count + 2) * 4;
     if (packet > UINT64_MAX - bytes || !engine.gpu_readable(packet, bytes))
         throw std::runtime_error("invalid_agc_payload_packet");
     if (!out || out % 8 || out > UINT64_MAX - 8 || (out < packet + bytes && packet < out + 8))
         throw std::runtime_error("invalid_agc_payload_output");
+    if (registers) {
+        std::vector<uint32_t> words(count + 2);
+        if (engine.memory().read(packet, {reinterpret_cast<uint8_t*>(words.data()), bytes}) != cpu::CopyResult::ok ||
+            words[1] > 0xffff || count > 0x10000u - words[1])
+            throw std::runtime_error("invalid_agc_payload_packet");
+        return patch_detail::store(engine, out, packet + 8);
+    }
     return patch_detail::store(engine, out, bytes == 4 ? uint64_t{} : packet + 4);
 }
 

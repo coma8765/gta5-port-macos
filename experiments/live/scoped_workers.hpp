@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "services/fallback_kernel.hpp"
 #include "services/scoped_posix.hpp"
 #include "services/scoped_thread_attrs.hpp"
 #include "services/scoped_vm.hpp"
@@ -69,13 +70,16 @@ public:
     // AnyPS5 7251c7a8 Pthread/src/Thread.cpp:73,302-319,1424-1455.
     // Return POSIX errno. Only the named interfaces consume the fifth arg.
     uint32_t create(const services::ScopedThreadAttrs& attrs, const cpu::Registers& r,
-                    bool named, Worker& out) {
+                    bool named, Worker& out, uint64_t* selected = nullptr) {
         auto& memory = engine.memory();
         if (!r.rdi || !executable(r.rdx)) return 22;
         if (r.rsi && (r.rsi < r.rdi ? r.rdi - r.rsi : r.rsi - r.rdi) < 8) return 22;
         services::ScopedThreadAttrs::Attributes a;
         if (auto error = attrs.for_create(memory, r.rsi, a)) return error;
-        if (a.affinity_explicit || a.solo || (!a.inherit && ((a.policy != 1 && a.policy != 3) ||
+        // AnyPS5 Pthread/src/Thread.cpp:681-699. This is guest state only.
+        const auto mask = a.affinity_explicit ? services::FallbackKernel::clip_affinity(a.affinity) : 0;
+        if (a.affinity_explicit && selected && !mask) return 22;
+        if ((a.affinity_explicit && !selected) || a.solo || (!a.inherit && ((a.policy != 1 && a.policy != 3) ||
             a.priority < 256 || a.priority > 767)))
             return 45;
         if (a.stack_size < guard_size || a.stack_size > max_stack) return 22;
@@ -120,6 +124,7 @@ public:
         if (memory.write(r.rdi, handle) != cpu::CopyResult::ok)
             throw std::runtime_error("worker_handle_publication_failed");
         ++created;
+        if (selected) *selected = mask;
         out = {thread, fs, bottom, end, a.detach != 0, a.inherit ? 0 : int32_t(a.policy), a.priority};
         return 0;
     }

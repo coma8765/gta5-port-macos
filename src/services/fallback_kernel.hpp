@@ -59,6 +59,8 @@ public:
             throw std::runtime_error("checkpoint_kernel_thread");
     }
 
+    static constexpr uint64_t clip_affinity(uint64_t mask) { return mask & process_mask; }
+
     // Construct once per session. An injected time source must be monotonic.
     explicit FallbackKernel(Sample now = nullptr, uint64_t thread_identity = 0)
         : main_fs(thread_identity), current_fs(thread_identity),
@@ -69,11 +71,11 @@ public:
 
     // Pthread/include/Pthread.hpp:136 and Pthread/src/Thread.cpp:681-699.
     // Without explicit attributes, copy the creating thread's mask and scheduling state.
-    void register_thread(uint64_t fs, int32_t policy = 0, int32_t priority = 0) {
+    void register_thread(uint64_t fs, int32_t policy = 0, int32_t priority = 0, uint64_t selected = 0) {
         if (!fs || threads.contains(fs)) throw std::runtime_error("invalid_kernel_thread");
         if (next_tid > INT32_MAX) throw std::runtime_error("kernel_tid_exhausted");
         const auto& parent = threads.at(current_fs);
-        threads.emplace(fs, Thread{next_tid, parent.affinity, policy ? policy : parent.policy,
+        threads.emplace(fs, Thread{next_tid, selected ? selected : parent.affinity, policy ? policy : parent.policy,
                                    policy ? priority : parent.priority});
         ++next_tid;
     }
@@ -180,7 +182,7 @@ public:
             if (it == threads.end()) return 0x80020003;
             auto& affinity = it->second.affinity;
             if (nid == scoped_set_affinity) {
-                const auto mask = r.rsi & process_mask;
+                const auto mask = clip_affinity(r.rsi);
                 if (!mask) return 0x80020016;
                 affinity = mask;
                 return 0;

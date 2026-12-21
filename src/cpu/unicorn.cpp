@@ -290,6 +290,7 @@ private:
     // threads own their saved context, and the allocation survives switches.
     uc_context* resident{};
     bool resident_dispatch{};
+    bool scoped_vdivss{};
 #ifdef PS5_NATIVE_CHECKED_RET
     const bool ret_diagnostics = [] {
         const char* value = std::getenv("PS5_RET_DIAGNOSTICS");
@@ -485,24 +486,24 @@ private:
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
             case 0x10: case 0x11: case 0x13: case 0x16: case 0x28: case 0x29:
             case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:
-            case 0x71: case 0x72: case 0x73: case 0x75: case 0x76: case 0x77:
+            case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
             case 0x7e: case 0x7f: case 0xc5: case 0xc6: case 0xd2: case 0xf2: case 0xd4: case 0xd6: case 0xd7: case 0xdb: case 0xdf:
-            case 0xeb: case 0xef: case 0xfa: case 0xfc: case 0xfd: case 0xfe:
+            case 0xeb: case 0xef: case 0xf4: case 0xfa: case 0xfc: case 0xfd: case 0xfe:
                 return true;
             default:
                 return false;
             }
         case 2:
             switch (opcode) {
-            case 0x00: case 0x18: case 0x19: case 0x1a: case 0x20: case 0x21: case 0x2b: case 0x31: case 0x33: case 0x35: case 0x3b: case 0x3e: case 0x3f: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x78: case 0x79:
+            case 0x00: case 0x18: case 0x19: case 0x1a: case 0x20: case 0x21: case 0x2b: case 0x31: case 0x33: case 0x35: case 0x37: case 0x3b: case 0x3e: case 0x3f: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x78: case 0x79:
             case 0xa9: case 0xab: case 0xad: case 0xaf:
                 return true;
             default:
                 return false;
             }
         case 3:
-            return opcode == 0x00 || opcode == 0x01 || opcode == 0x04 || opcode == 0x05 ||
-                   opcode == 0x18 || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
+            return opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
+                   opcode == 0x18 || opcode == 0x19 || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
                    opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
         default:
             return false;
@@ -635,7 +636,7 @@ private:
             return;
         }
         case Correction::vex:
-            const auto step = correct_vex(uc, self.checked, pc, size, self.resident_dispatch);
+            const auto step = correct_vex(uc, self.checked, pc, size, self.resident_dispatch, self.scoped_vdivss);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
                     self.halt(Reason::fault, "invalid_instruction");
@@ -1099,6 +1100,19 @@ public:
         write_register(context, UC_X86_REG_RAX, &value);
     }
 
+    JumpState jump_state(unsigned thread) override {
+        auto* context = threads.at(thread).saved.get();
+        JumpState state{};
+        read_register(context, UC_X86_REG_RBX, &state.rbx);
+        read_register(context, UC_X86_REG_R12, &state.r12);
+        read_register(context, UC_X86_REG_R13, &state.r13);
+        read_register(context, UC_X86_REG_R14, &state.r14);
+        read_register(context, UC_X86_REG_R15, &state.r15);
+        read_register(context, UC_X86_REG_FPCW, &state.fpcw);
+        read_register(context, UC_X86_REG_MXCSR, &state.mxcsr);
+        return state;
+    }
+
     std::array<float, 2> scalar_args(unsigned thread) override {
         auto* context = threads.at(thread).saved.get();
         std::array<float, 4> x{}, y{};
@@ -1402,6 +1416,11 @@ public:
 
     void enable_loop_batching() { batch_complement_copy = true; }
 
+    void enable_scoped_vdivss() {
+        if (began_execution()) throw std::logic_error("late_scoped_vdivss");
+        scoped_vdivss = true;
+    }
+
     void enable_native_blocks() {
         if (blocks) return;
         checked.enable_decision_cache();
@@ -1535,6 +1554,34 @@ public:
         return started;
     }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
+
+protected:
+    void unmap_unicorn_data(uint64_t address, uint64_t size) {
+        finish_gpu_writes();
+        // Only ordinary data may be removed. GPU-visible fragments must
+        // remain aligned for protect_data during checkpoint restoration.
+        if (!size || (address | size) % 4096 || !checked.ordinary_data(address, size, false))
+            throw std::invalid_argument("invalid_data_unmap");
+        auto& layout = checked.mappings;
+        const auto region = layout.upper_bound(address);
+        const auto original = region->second;
+        if (original.gpu && (address | size) % (16 * 1024))
+            throw std::invalid_argument("invalid_data_unmap");
+
+        // Prepare both surviving records before changing the backend. The
+        // checkpoint visitor serializes this same exclusive-end map.
+        const auto end = address + size;
+        decltype(checked.mappings) fragments;
+        if (original.start < address) fragments.emplace(address, original);
+        if (end < region->first)
+            fragments.emplace(region->first, CheckedMemory::Mapping{end, original.flags, original.gpu});
+        check(uc_mem_unmap(engine.get(), address, size));
+        layout.erase(region);
+        layout.merge(fragments);
+        checked.invalidate_text();
+        check(uc_ctl_flush_tlb(engine.get()));
+        check(uc_ctl_flush_tb(engine.get()));
+    }
 };
 
 #include "unicorn_checkpoint.inc"
@@ -1542,6 +1589,9 @@ public:
 class Unicorn final : public CheckedEngine {
 public:
     using CheckedEngine::CheckedEngine;
+    void unmap_data(uint64_t address, uint64_t size) override {
+        unmap_unicorn_data(address, size);
+    }
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
         return run_quantum<false>(thread, budget, limit, stop);
     }
@@ -1633,6 +1683,10 @@ void enable_loop_batching(Engine& engine) {
 
 void enable_native_instruction_guard(Engine& engine) {
     if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) backend->enable_native_instruction_guard();
+}
+
+void enable_scoped_vdivss(Engine& engine) {
+    dynamic_cast<Unicorn&>(engine).enable_scoped_vdivss();
 }
 
 #ifdef PS5_FEXCORE

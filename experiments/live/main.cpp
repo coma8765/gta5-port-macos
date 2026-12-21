@@ -44,7 +44,7 @@ void interrupt(int) { interrupted = 1; }
 
 // Keep qualification outside the guest deadline. Local Release launches may
 // reuse an exact verified qualification. Reserve stdout for the local report.
-bool qualify(bool pad) {
+bool qualify(bool pad, bool correctness_only = false) {
     if (std::string_view(LIVE_CONFIG) != "Release" ||
         (uc_version(nullptr, nullptr) >> 8) != 0x020104) return false;
     std::string id = live_build_id, controls = LIVE_CONTROLS;
@@ -58,7 +58,9 @@ bool qualify(bool pad) {
 #else
     std::string python = LIVE_PYTHON, script = LIVE_SCRIPT, build = LIVE_BUILD;
 #endif
-    char* args[] = {python.data(), script.data(), build.data(), id.data(), controls.data(), nullptr};
+    char correctness[] = "--correctness-only";
+    char* args[] = {python.data(), script.data(), build.data(), id.data(), controls.data(),
+                    correctness_only ? correctness : nullptr, nullptr};
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions)) return false;
     pid_t child{};
@@ -418,7 +420,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             return 2;
         }
         std::signal(SIGINT, interrupt);
-        if (!qualify(false) || interrupted) {
+        if (!qualify(false, true) || interrupted) {
             ps5::runtime::LiveReport blocked;
             blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
             print(blocked);

@@ -59,7 +59,10 @@ saved service count. Compare the following stderr fields and the final JSON.
 `checkpoint_save_ms` measures encoding through publication.
 `checkpoint_load_ms` includes file read, checksum, CPU and provider restore.
 Both exclude the normal launcher's build qualification, module planning and
-fresh loader setup. A rebuild can invalidate the launcher's qualification
+fresh loader setup. Scoped startup uses a separate correctness-only qualification receipt.
+It runs the required controls, launch checks, cancellations and scheduler
+seeds without running throughput measurements. Other launch modes still
+require their own full qualification. A rebuild can invalidate the launcher's qualification
 receipt and incur its full control run even when the snapshot is compatible.
 
 ## State and compatibility
@@ -108,3 +111,27 @@ external controller sources, asynchronous Metal queues or mid-instruction
 snapshots. Limits include 65 CPU contexts, 2 GiB of guest mappings, 131072
 mapping records and a 3 GiB file. Other launch modes keep their existing
 execution paths.
+
+A context or packet allocator callback must return before saving. A save
+requested inside such a callback fails with `checkpoint_pending_agc_growth`.
+Select the import that requested growth or a later completed submission.
+The archive records guest packet counts and the last retirement kind.
+The `retired_dma` counter counts guest `DMA_DATA` immediate scratch writes.
+On Apple Silicon the CPU publishes the checked dword directly into the
+guest mapping. This path uses no host DMA engine or GPU copy queue.
+
+Recapture earlier archives after changes to the allocator callback ABI
+or to the mapping records used by `sceKernelVirtualQuery`. The query
+provider covers scoped VM reservations and their installed direct mappings.
+
+The scoped graphics epoch records the active display slot, flip argument,
+timestamp and whether the initial graphics state has been consumed. Recreate
+older archives from startup. A submission checkpoint follows publication of
+all validated stores and the virtual flip. It does not prove that any visible
+pixel changed. The synchronous executor rejects further mixed work that
+would require reconstructing inherited graphics state.
+
+An explicit submission capture stops before publication. Resource collection
+and write planning are diagnostic in that mode. A raw command buffer can
+still be saved when a dependency is missing. Check the capture diagnostics
+before using a snapshot for offline analysis.

@@ -76,6 +76,24 @@ inline uint64_t agc_acquire(cpu::Engine& engine, const cpu::Registers& args, uin
         1, 0, 0x19, mask});
 }
 
+inline std::array<uint32_t, 8> acquire_mem_packet(uint32_t engine, uint32_t cb_db_op,
+        uint32_t gcr_control, uint64_t requested, uint64_t size, uint32_t poll_cycles) {
+    using Packet = std::array<uint32_t, 8>;
+    constexpr uint64_t last_page = (1ull << 40) - 1;
+    const bool whole_range = (cb_db_op & 0x04004000u) != 0;
+    const auto page = whole_range ? uint64_t{1} : requested >> 8;
+    const auto low = requested & 0xff;
+    const auto blocks = !whole_range && size <= (last_page << 8) - low
+        ? (size + low + 0xff) >> 8
+        : page < last_page ? last_page - page : 0;
+    const auto control = (engine & 1u) << 31 | (cb_db_op & 0x06007fc0u);
+    const auto gcr = (gcr_control & 0x7ffffu) | ((gcr_control & 0x4000u) << 1);
+    return Packet{0xc0065800, control,
+        static_cast<uint32_t>(blocks), static_cast<uint32_t>(blocks >> 32) & 0xffu,
+        static_cast<uint32_t>(page), static_cast<uint32_t>(page >> 32) & 0xffffffu,
+        std::min(poll_cycles >> 4, 0xffffu), gcr};
+}
+
 // The standalone command path is the generic WriteAcquireMem ABI and has no
 // scratch transaction ownership.
 inline uint64_t agc_acquire_standalone(cpu::Engine& engine, const cpu::Registers& args) {
@@ -83,23 +101,7 @@ inline uint64_t agc_acquire_standalone(cpu::Engine& engine, const cpu::Registers
     if (!args.rsp || args.rsp > UINT64_MAX - 12 ||
         engine.memory().read(args.rsp + 8, poll) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_agc_acquire_poll");
-    using Packet = std::array<uint32_t, 8>;
-    constexpr uint64_t last_page = (1ull << 40) - 1;
-    const auto requested = args.r8;
-    const auto cb_db_op = static_cast<uint32_t>(args.rdx);
-    const auto gcr_control = static_cast<uint32_t>(args.rcx);
-    const bool whole_range = (cb_db_op & 0x04004000u) != 0;
-    const auto page = whole_range ? uint64_t{1} : requested >> 8;
-    const auto low = requested & 0xff;
-    const auto blocks = !whole_range && args.r9 <= (last_page << 8) - low
-        ? (args.r9 + low + 0xff) >> 8
-        : page < last_page ? last_page - page : 0;
-    const auto control = (static_cast<uint32_t>(args.rsi) & 1u) << 31 | (cb_db_op & 0x06007fc0u);
-    const auto gcr = (gcr_control & 0x7ffffu) | ((gcr_control & 0x4000u) << 1);
-    const auto poll_cycles = std::bit_cast<uint32_t>(poll);
-    return append_agc_packet(engine, args.rdi, Packet{0xc0065800, control,
-        static_cast<uint32_t>(blocks), static_cast<uint32_t>(blocks >> 32) & 0xffu,
-        static_cast<uint32_t>(page), static_cast<uint32_t>(page >> 32) & 0xffffffu,
-        std::min(poll_cycles >> 4, 0xffffu), gcr});
+    return append_agc_packet(engine, args.rdi, acquire_mem_packet(uint32_t(args.rsi), uint32_t(args.rdx),
+        uint32_t(args.rcx), args.r8, args.r9, std::bit_cast<uint32_t>(poll)));
 }
 }

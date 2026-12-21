@@ -31,6 +31,18 @@ public:
     static constexpr uint64_t capacity = end - base;
     static constexpr size_t max_ranges = 256;
 
+    bool query_range(uint64_t address, bool next, uint64_t& start, uint64_t& stop) const {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& range = ranges[i];
+            if (address >= range.end) continue;
+            if (!next && address < range.start) return false;
+            start = range.start;
+            stop = range.end;
+            return true;
+        }
+        return false;
+    }
+
     uint32_t reserve(cpu::GuestMemory& memory, uint64_t slot, uint64_t length,
                      uint32_t flags, uint64_t alignment) {
         static_assert(std::endian::native == std::endian::little);

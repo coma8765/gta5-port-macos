@@ -1,4 +1,5 @@
 #include "scoped_video.hpp"
+#include "services/video_attribute.hpp"
 
 #include <algorithm>
 
@@ -16,9 +17,10 @@ int main() try {
     constexpr auto attr = services::video_attribute_nid;
     constexpr auto group = services::video_buffers_nid;
     live::ScopedVideo video;
-    constexpr std::array<std::string_view, 3> nids{"utPrVdxio-8", "uquVH4-Du78", "SbU3dwp80lQ"};
+    constexpr std::array<std::string_view, 5> nids{"utPrVdxio-8", "uquVH4-Du78", "SbU3dwp80lQ",
+                                                   "N5KDtkIjjJ4", "j6RaAUlaLv0"};
     check(live::scoped_video_nids == nids);
-    const auto& [output_status, close_port, flip_status] = nids;
+    const auto& [output_status, close_port, flip_status, unregister, wait_vblank] = nids;
     for (size_t i = 0; i < nids.size(); ++i) {
         const auto pc = live::traps + 2 * live::page + 0x600 + 2 * i;
         check(video.handles(pc, nids[i]) && !video.handles(pc + 1, nids[i]) &&
@@ -58,14 +60,27 @@ int main() try {
     engine->map(read_only, 4096, 4);
     auto closed = [&] {
         check(call(close_port, {.rdi = 1}) == handle_error);
+        check(call(unregister, {.rdi = 1}) == handle_error);
+        check(video.validate_wait_vblank(1) == handle_error && call(wait_vblank, {.rdi=1}) == handle_error);
         for (auto nid : {output_status, flip_status}) {
             check(call(nid, {.rdi = 1}) == address_error);
             check(call(nid, {.rdi = 1, .rsi = end - 128}) == handle_error);
         }
     };
     closed();
+    engine->protect_data(slot, 0x4000, 6);
+    constexpr uint64_t buffer = slot + 512, words = slot + 768;
+    store(buffer, std::array<uint64_t, 7>{words, words + 512, words, words + 512});
+    const cpu::Registers flip{.rdi = buffer, .rsi = 1, .rdx = 2, .rcx = 3, .r8 = 0x123456789abcdef0};
+    check(!video.record_flip(*engine, flip, {}) && !video.record_wait(*engine, flip));
     const auto handle = call(open, {.rdi = 255});
     check(handle == 1);
+    check(video.record_flip(*engine, flip, {}) == words && video.record_wait(*engine, flip) == words + 24);
+    const std::array<uint32_t, 10> packets{0xc004105c, 1, 2, 3, 0x9abcdef0, 0x12345678,
+                                           0xc0021018, 1, 2, 0};
+    std::array<uint8_t, sizeof(packets)> raw{};
+    check(engine->memory().read(words, raw) == cpu::CopyResult::ok &&
+          std::bit_cast<decltype(packets)>(raw) == packets);
     reject(open, {.rdi = 255}, "video_out_already_open");
     auto status = [&](std::string_view nid, auto expected) {
         constexpr auto bytes = sizeof(expected);
@@ -92,7 +107,16 @@ int main() try {
     status(output_status, display);
     status(flip_status, idle);
     check(call(close_port, {.rdi = 2}) == handle_error);
+    check(video.blank_handle() == handle);
+    video.retire_blank(services::Counter::frequency());
+    auto blank = idle;
+    blank[0] = 1;
+    blank[2] = 1000000;
+    blank[6] = blank[7] = 0;
+    blank[10] = services::Counter::frequency();
+    status(flip_status, blank);
     check(!call(close_port, {.rdi = handle}));
+    check(!video.blank_handle());
     closed();
     reject(attr, set, "invalid_video_attribute");
     check(call(open, {.rdi = 255}) == handle && !video.registration(1));
@@ -103,13 +127,46 @@ int main() try {
     reject(attr, bad, "init_stack_unreadable");
     bad.rsp = slot + 0x4000 - 16;
     reject(attr, bad, "init_stack_unreadable");
-    store(stack + 16, uint64_t{1});
-    reject(attr, set, "unsupported_video_attribute");
-    store(stack + 16, uint64_t{0});
-    check(call(attr, set) == set.rax);
-
+    // AnyPS5 Buffer.cpp SetBufferAttribute2 copies an 80-byte value.
+    // Only tiling, width, height and DCC control use the low 32 bits.
+    constexpr cpu::Registers generic{.rsp=stack, .rax=0x1337, .rdi=attribute,
+        .rsi=0xfedcba9876543210, .rdx=0xaaaaaaaa00000002,
+        .rcx=0xbbbbbbbb00000780, .r8=0xcccccccc00000438, .r9=0x123456789abcdef0};
+    store(stack + 8, std::array<uint64_t, 2>{0xdddddddd11223344, 0x8877665544332211});
+    using Guarded = std::array<uint32_t, 24>;
+    Guarded poison{}, observed{};
+    poison.fill(0xa5a5a5a5);
+    store(attribute - 8, poison);
+    check(call(attr, generic) == generic.rax);
+    auto read_attribute = [&] {
+        std::array<uint8_t, sizeof(Guarded)> data{};
+        engine->read(attribute - 8, data);
+        return std::bit_cast<Guarded>(data);
+    };
+    observed = read_attribute();
+    check(observed == Guarded{
+        0xa5a5a5a5, 0xa5a5a5a5,
+        0, 2, 0, 1920, 1080, 0, 0x9abcdef0, 0x12345678, 0x76543210, 0xfedcba98,
+        0x44332211, 0x88776655, 0x11223344, 0, 0, 0, 0, 0, 0, 0,
+        0xa5a5a5a5, 0xa5a5a5a5});
+    for (auto dest : std::array<uint64_t, 5>{0, attribute + 1, read_only, end - 72, UINT64_MAX - 7}) {
+        bad = generic;
+        bad.rdi = dest;
+        reject(attr, bad, "video_attribute_unwritable");
+    }
+    bool strict_rejected = false;
+    try {
+        services::video_attribute(engine->memory(), attribute, set.rsi, 0, 3840, 2160, 0, 0, 1);
+    } catch (const std::runtime_error& e) {
+        strict_rejected = std::string_view(e.what()) == "unsupported_video_attribute";
+    }
+    check(strict_rejected && read_attribute() == observed);
+    store(stack + 8, std::array<uint64_t, 2>{});
     cpu::Registers reg{.rsp = stack, .rdi = handle, .rcx = entries, .r8 = 2, .r9 = attribute};
     store(entries, std::array<uint64_t, 8>{base, 0, 0, 0, base + size});
+    reject(group, reg, "unsupported_video_buffer_attribute");
+    check(!video.registration(1) && read_attribute() == observed);
+    check(call(attr, set) == set.rax);
     bad = reg;
     bad.rdi = 2;
     reject(group, bad, "invalid_video_port");
@@ -140,6 +197,105 @@ int main() try {
     check(call(close_port, {.rdi = handle}) == 0x80290009 && video.registration(1) == registered);
     status(flip_status, idle);
     reject(open, {.rdi = 255}, "video_out_already_open");
+
+    // An 8x8 tiled BGRA8 image still occupies one 128x128 tile. Give each
+    // image its own exact 64 KiB mapping, independent of the 4K port above.
+    live::ScopedVideo small;
+    constexpr uint64_t tile = 65536, start = base + 3 * size;
+    auto small_call = [&](std::string_view nid, const cpu::Registers& args) {
+        return small.dispatch(*engine, mappings, nid, args);
+    };
+    check(small_call(open, {.rdi=255}) == handle);
+    auto bgra = set;
+    bgra.rsi = 0x8000000000000000ULL;
+    auto configure = [&](uint64_t width, uint64_t height, uint64_t second) {
+        bgra.rcx = width;
+        bgra.r8 = height;
+        check(small_call(attr, bgra) == bgra.rax);
+        store(entries, std::array<uint64_t, 8>{start, 0, 0, 0, second});
+    };
+    auto reject_small = [&](std::string_view reason) {
+        try { small_call(group, reg); }
+        catch (const std::runtime_error& e) {
+            check(reason == e.what() && !small.registration(handle));
+            return;
+        }
+        throw std::runtime_error("accepted_invalid_tiled_group");
+    };
+    auto map_tile = [&](uint64_t address, uint64_t bytes) {
+        store(slot, address);
+        check(!mappings.map(*engine, {.rdi=slot, .rsi=bytes, .rdx=0x32, .rcx=0x10, .r8=address-base},
+                            all, all));
+    };
+    map_tile(start, tile);
+    map_tile(start + tile, tile);
+    map_tile(start + 2 * tile, 0x4000);
+    configure(0, 8, start + tile);
+    reject_small("unsupported_video_buffer_attribute");
+    configure(8, 0, start + tile);
+    reject_small("unsupported_video_buffer_attribute");
+    configure(8, 8, start + 2 * tile);
+    reject_small("video_buffer_unmapped");
+    configure(8, 8, start);
+    reject_small("overlapping_video_buffers");
+    configure(129, 8, start + tile);
+    reject_small("overlapping_video_buffers");
+    configure(8, 8, start + tile);
+    auto wide = reg;
+    for (auto field : {&wide.rdi, &wide.rsi, &wide.rdx, &wide.r8})
+        *field |= 0xfedcba9800000000ULL;
+    check(!small_call(group, wide));
+    const auto* tiled = small.registration(handle);
+    check(tiled && tiled->addresses == std::array<uint64_t, 2>{start, start + tile});
+    using Attribute = std::array<uint32_t, 20>;
+    check(std::bit_cast<Attribute>(tiled->attribute) == Attribute{0, 0, 0, 8, 8, 0, 0, 0, 0, 0x80000000});
+    check(video.registration(handle) == registered && registered->addresses ==
+          std::array<uint64_t, 2>{base, base + size});
+
+    // A retired blank has no displayed surface or pending buffer. Removing
+    // the group preserves both the output status and the guest's mappings.
+    video.retire_blank(services::Counter::frequency());
+    constexpr uint32_t invalid_value = 0x80290001;
+    constexpr uint64_t high = 0x9876543200000000ULL;
+    check(video.validate_wait_vblank(high | handle) == 0);
+    check(call(wait_vblank, {.rdi=high | handle}) == 0);
+    check(video.validate_wait_vblank(2) == handle_error && call(wait_vblank, {.rdi=2}) == handle_error);
+    check(call(unregister, {.rdi=2, .rsi=UINT32_MAX}) == handle_error);
+    for (auto index : {1u, 3u, UINT32_MAX, 0x80000000u})
+        check(call(unregister, {.rdi=handle, .rsi=high | index}) == invalid_value);
+    reject(unregister, {.rdi=handle, .rsi=high | 4}, "invalid_video_buffer_index");
+    check(video.registration(handle) == registered &&
+          registered->addresses == std::array<uint64_t, 2>{base, base + size});
+    status(flip_status, blank);
+    check(!call(unregister, {.rdi=high | handle, .rsi=high}));
+    check(!video.registration(handle) && small.registration(handle) == tiled);
+    check(call(unregister, {.rdi=handle}) == invalid_value);
+    status(flip_status, blank);
+    status(output_status, display);
+    check(mappings.owns_virtual(base, size) && mappings.owns_virtual(base + size, size));
+    check(!call(group, reg));
+    const auto* replacement = video.registration(handle);
+    check(replacement && replacement->addresses == tiled->addresses && replacement->attribute == tiled->attribute);
+    status(flip_status, blank);
+    for (const uint32_t bad : {2u, UINT32_MAX}) {
+        bool rejected = false;
+        try { video.validate_first_flip(*engine, mappings, handle, bad); }
+        catch (const std::runtime_error& e) { rejected = std::string_view(e.what()) == "invalid_scoped_surface_flip"; }
+        check(rejected && video.fresh_graphics());
+    }
+    video.validate_first_flip(*engine, mappings, handle, 1);
+    video.retire_validated_flip(1, high | 7, services::Counter::frequency());
+    auto active = blank;
+    active[0] = 2;
+    active[6] = 7;
+    active[7] = high >> 32;
+    active[14] = 1;
+    status(flip_status, active);
+    check(!video.fresh_graphics() && call(unregister, {.rdi=handle}) == 0x80290009u);
+    video.retire_blank(services::Counter::frequency());
+    blank[0] = 3;
+    status(flip_status, blank);
+    check(!call(unregister, {.rdi=handle}));
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

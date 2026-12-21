@@ -21,8 +21,12 @@ inline bool reset_queue_binding(const loader::Binding& binding, uint64_t trap) {
 // prx/libSceAgc/Command/src/Packet.cpp:101-113,195-217,238-246.
 // Only the in-place allocation path. No invocation of guest growth callbacks.
 namespace agc_queue_detail {
+// Packet.cpp writes guest memory. A guest allocator can return CPU staging
+// storage, which is never sufficient evidence for a GPU submission.
+enum class Destination { gpu, guest_recording };
 inline uint64_t append(cpu::Engine& engine, uint64_t buffer, std::span<const uint32_t> words,
-                       std::span<uint8_t> prior, std::span<uint8_t> packet) {
+                       std::span<uint8_t> prior, std::span<uint8_t> packet,
+                       Destination destination = Destination::gpu) {
     static_assert(std::endian::native == std::endian::little);
     struct Buffer {
         uint64_t bottom, top, up, down, callback, user_data;
@@ -44,7 +48,8 @@ inline uint64_t append(cpu::Engine& engine, uint64_t buffer, std::span<const uin
         throw std::runtime_error("unsupported_agc_command_capacity");
 
     const uint64_t next = b.up + prior.size(); // Bounded by down.
-    if ((b.up < buffer + bytes.size() && buffer < next) || !engine.gpu_readable(b.up, prior.size()) ||
+    if ((b.up < buffer + bytes.size() && buffer < next) ||
+        (destination == Destination::gpu && !engine.gpu_readable(b.up, prior.size())) ||
         memory.read(b.up, prior) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_agc_packet_range");
     // A reserved payload keeps its original bytes. One checked write validates

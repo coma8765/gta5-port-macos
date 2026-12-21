@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -40,7 +41,7 @@ class ScopedShader {
         return value;
     }
 
-    static void relocate(Image& image, uint64_t header, uint64_t code, uint64_t previous) {
+    static Shader::ProgramPair relocate(Image& image, uint64_t header, uint64_t code, uint64_t previous) {
         auto put = [&](size_t pos, auto value) {
             std::memcpy(image.data() + pos, &value, sizeof(value));
         };
@@ -86,7 +87,7 @@ class ScopedShader {
 
         put(16, code);
         // GS front, HS front and fetch shaders have no program pair.
-        if (type == 4 || type == 5 || type == 8) return;
+        if (type == 4 || type == 5 || type == 8) return {};
         const auto lo = Shader::program_registers[type];
         size_t pair = 0;
         for (size_t i = 0; i < image[92]; ++i) {
@@ -106,6 +107,7 @@ class ScopedShader {
         const auto entry = code + (old - previous);
         put(pair + 4, uint32_t(entry >> 8));
         put(pair + 12, (hi & 0xffffff00u) | uint32_t(entry >> 40));
+        return {lo, word(pair + 4), lo + 1, word(pair + 12)};
     }
 
 public:
@@ -121,6 +123,46 @@ public:
     const Shader::Record* lookup(uint64_t header) const {
         const auto it = live.find(header);
         return it == live.end() ? nullptr : &it->second.record;
+    }
+
+    // Different registered headers can share code. Resolve the full relocated
+    // pair, including HI flags, before consulting guest memory. The caller
+    // snapshots the code itself while the same submission remains paused.
+    std::optional<Shader::Program> verified_program(cpu::GuestMemory& memory, Shader::ProgramPair pair,
+                                                     auto&& owned) const {
+        if (!pair[0] || pair[2] != pair[0] + 1) return std::nullopt;
+        const auto entry = (uint64_t(pair[3] & 255) << 40) | (uint64_t(pair[1]) << 8);
+        const Entry* match = nullptr;
+        for (const auto& [header, item] : live) {
+            const auto [base, code, type] = item.record;
+            if (type >= Shader::program_registers.size() || Shader::program_registers[type] != pair[0] ||
+                entry < code || entry - code >= item.code_size) continue;
+            const auto& image = item.image;
+            const auto size = image.size();
+            if (size < fixed || size > max_header || item.code_size > max_code || item.code_size % 4 ||
+                !header || header != base || header % 8 || header > end - size ||
+                !code || code % 256 || code > end - item.code_size ||
+                overlaps(header, size, code, item.code_size) || image[90] != type ||
+                get<uint32_t>(image, 0) != 0x34333231 || get<uint32_t>(image, 4) != 0x18 ||
+                get<uint32_t>(image, 64) != size || get<uint32_t>(image, 68) != item.code_size)
+                return std::nullopt;
+            // Revalidate the stored section bounds and program offset without
+            // rebasing or extending the checkpoint's registry representation.
+            Image checked = image;
+            try {
+                if (relocate(checked, header, code, code) != pair) continue;
+            } catch (const std::runtime_error&) {
+                return std::nullopt;
+            }
+            if (checked != image || match) return std::nullopt;
+            match = &item;
+        }
+        if (!match || !owned(match->record.header, match->image.size(), false) ||
+            !owned(match->record.code, match->code_size, true)) return std::nullopt;
+        Image current(match->image.size());
+        if (memory.read(match->record.header, current) != cpu::CopyResult::ok || current != match->image)
+            return std::nullopt;
+        return Shader::Program{match->record, {current.size(), match->code_size}};
     }
 
     uint32_t create(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,

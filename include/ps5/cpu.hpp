@@ -15,6 +15,13 @@ namespace ps5::cpu {
 struct Registers {
     uint64_t rip{}, rsp{}, fs{}, rax{}, rdi{}, r11{}, rsi{}, rdx{}, rcx{}, r8{}, r9{}, rbp{};
 };
+// Additional SysV state for a paused guest's setjmp service. RBP and
+// the stack pointer are already part of the ordinary service exit.
+struct JumpState {
+    uint64_t rbx{}, r12{}, r13{}, r14{}, r15{};
+    uint16_t fpcw{};
+    uint32_t mxcsr{};
+};
 enum class Reason { service, fault, cancelled, budget, stopped };
 struct Exit {
     Reason reason;
@@ -91,6 +98,11 @@ struct Engine {
     virtual void checkpoint_state(ps5::checkpoint::Archive&) {
         throw std::runtime_error("unsupported_checkpoint_backend");
     }
+    virtual JumpState jump_state(unsigned) { throw std::runtime_error("unsupported_jump_state"); }
+    // Paused owner only. Remove a page-aligned subrange of one data mapping.
+    virtual void unmap_data(uint64_t, uint64_t) {
+        throw std::runtime_error("unsupported_data_unmap");
+    }
 };
 std::unique_ptr<Engine> unicorn();
 std::unique_ptr<Engine> fexcore(bool aot = false);
@@ -102,4 +114,6 @@ NativeBlockStats native_block_stats(const Engine&);
 void enable_native_blocks(Engine&);
 void enable_loop_batching(Engine&);
 void enable_native_instruction_guard(Engine&);
+// Opt in before starting scoped Unicorn execution. Leaves FEX unchanged.
+void enable_scoped_vdivss(Engine&);
 }

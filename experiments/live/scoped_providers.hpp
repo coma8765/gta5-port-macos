@@ -2,10 +2,12 @@
 
 #include "scoped_fallback.hpp"
 #include "scoped_video.hpp"
+#include "services/scoped_event_flag.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_app_content.hpp"
 #include "services/scoped_playgo.hpp"
 #include "services/scoped_ampr.hpp"
+#include "services/scoped_audio.hpp"
 #include "services/scoped_dialogs.hpp"
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
@@ -38,7 +40,19 @@ namespace ps5::runtime::live_profile {
 // An independent catalog for applications with scoped module/library IDs.
 // Leave the existing launcher and its fixed object and trap layout untouched.
 inline constexpr uint64_t object_base = 0x62000000;
+inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
+inline constexpr uint64_t audio_offset = 0x680, audio2_offset = 0x6a0;
+
+inline bool scoped_audio_call(uint64_t pc, std::string_view module, std::string_view nid) {
+    if (module != "libSceAudioOut.prx") return false;
+    const auto matches = [&](uint64_t offset, const auto& ids) {
+        const auto delta = pc - (scoped_services + offset);
+        return !(delta % 2) && delta / 2 < ids.size() && ids[delta / 2] == nid;
+    };
+    return matches(audio_offset, services::scoped_audio_nids) ||
+           matches(audio2_offset, services::scoped_audio2_nids);
+}
 
 struct ScopedCall {
     std::string_view dependency, nid;
@@ -52,6 +66,22 @@ inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
 };
 
 inline constexpr std::string_view scoped_usleep_nid = "1jfXLRVzisc";
+
+inline constexpr std::string_view scoped_posix_usleep_nid = "QcteRwbsnV0";
+inline constexpr std::string_view scoped_kernel_join_nid = "onNY9Byn-W8";
+inline constexpr std::string_view scoped_kernel_exit_nid = "3kg7rT0NQIs";
+
+// scePthreadCreate already has a primary trap and takes the optional name in R8.
+constexpr std::string_view scoped_worker_operation(std::string_view nid) {
+    if (nid == services::thread_create_nid) return scoped_worker_nids[0];
+    if (nid == scoped_kernel_join_nid) return scoped_worker_nids[2];
+    if (nid == scoped_kernel_exit_nid) return scoped_worker_nids[3];
+    return nid;
+}
+
+constexpr uint32_t scoped_worker_result(std::string_view nid, uint32_t error) {
+    return error && scoped_worker_operation(nid) != nid ? 0x80020000u | error : error;
+}
 
 inline constexpr auto scoped_calls = [] {
     using namespace services;
@@ -102,9 +132,12 @@ public:
         if (nid == services::uds_initialize_nid)
             return uds.initialize(mem, r.rdi, services::Uds::PoolPolicy::offline);
         if (nid == services::uds_create_context_nid)
-            return uds.create_context(mem, r.rdi, r.rsi, r.rdx, r.rcx);
+            return uds.create_context(mem, r.rdi, uint32_t(r.rsi), uint32_t(r.rdx), r.rcx,
+                                      services::Uds::ContextPolicy::scoped);
         if (nid == services::uds_create_handle_nid) return uds.create_handle(mem, r.rdi);
-        if (nid == services::uds_register_context_nid) return uds.register_context(r.rdi, r.rsi, r.rdx);
+        if (nid == services::uds_register_context_nid)
+            return uds.register_context(uint32_t(r.rdi), uint32_t(r.rsi), r.rdx,
+                                        services::Uds::ContextPolicy::scoped);
         for (auto [id, op] : services::uds_events)
             if (nid == id) return events.call(uds, mem, op, r);
         throw std::runtime_error("unsupported_scoped_service");
@@ -161,6 +194,8 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
     catalog.push_back({"libkernel.prx", "libkernel", "libScePosix",
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
+    catalog.push_back({"libSceAudioOut.prx", "libSceAudioOut", "libSceAudioOut2",
+                       0x101, 1, 0x209, NativeStartup::stateless, {}});
     for (auto& dep : catalog) {
         auto install_group = [&](const auto& nids, uint64_t offset) {
             for (auto nid : nids) {
@@ -188,6 +223,10 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
+        }
+        if (dep.dependency == "libSceAudioOut.prx" && dep.module == "libSceAudioOut") {
+            if (dep.library == "libSceAudioOut") install_group(services::scoped_audio_nids, audio_offset);
+            if (dep.library == "libSceAudioOut2") install_group(services::scoped_audio2_nids, audio2_offset);
         }
         if (dep.dependency == "libScePad.prx" && dep.module == "libScePad" &&
             dep.library == "libScePad")
@@ -256,13 +295,16 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             install_group(scoped_worker_nids, 0x2a0);
             install_group(services::scoped_posix_sched_nids, 0x2b0);
             install_group(services::scoped_scheduler_nids, 0x2c0);
-            install_group(std::array{services::scoped_gettimeofday_nid}, 0x2d0);
+            install_group(std::array{services::scoped_gettimeofday_nid, scoped_posix_usleep_nid}, 0x2d0);
         }
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);
-            install_group(std::array{scoped_usleep_nid}, 0x320);
+            static_assert(0x300 + 2 * services::scoped_pthread_nids.size() <= 0x340);
+            install_group(std::array{scoped_usleep_nid}, 0x340);
+            install_group(std::array{scoped_kernel_join_nid, scoped_kernel_exit_nid}, 0x350);
+            install_group(services::scoped_event_flag_nids, 0x360);
             install_group(services::scoped_direct_nids, 0x400);
-            install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid}, 0x410);
+            install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid, scoped_query_nid}, 0x410);
             dep.exports.push_back({std::string(services::reserve_virtual_range_nid),
                                    SymbolKind::function, scoped_services + 0x100});
             dep.exports.push_back({std::string(services::munmap_nid),
@@ -275,6 +317,18 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     offer_missing_calls(options);
     offer_progression(options);
     return options;
+}
+
+// Keep the profiled launcher's positive-base restriction separate. A
+// scoped caller can also raise a signed zero to a nonnegative exponent
+// or a finite negative number to an integral exponent.
+inline double scoped_pow(double base, double exponent) {
+    if (!std::isfinite(base) || !std::isfinite(exponent) ||
+        (base == 0 && exponent < 0) || (base < 0 && std::trunc(exponent) != exponent))
+        throw std::runtime_error("unsupported_math_argument");
+    const double result = std::pow(base, exponent);
+    if (!std::isfinite(result)) throw std::runtime_error("unsupported_math_result");
+    return result;
 }
 
 // The startup catalog and live slot checks have already qualified the
@@ -303,8 +357,9 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
     };
     for (auto [id, operation] : doubles) {
         if (nid != id) continue;
-        const auto exponent = operation == MathOp::pow ? engine.double_arg(thread, 1) : 0.;
-        engine.set_double_result(thread, guest_math(operation, engine.double_arg(thread), exponent));
+        const auto base = engine.double_arg(thread);
+        engine.set_double_result(thread, operation == MathOp::pow
+            ? scoped_pow(base, engine.double_arg(thread, 1)) : guest_math(operation, base));
         return true;
     }
     auto op = std::ranges::find(float_math_imports, nid, &FloatMathImport::nid);
@@ -312,7 +367,7 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         nid != fmodf_nid && nid != remainderf_nid) return false;
     const auto [x, y] = engine.scalar_args(thread);
     if (nid == sincosf_nid) {
-        guest_sincosf(engine.memory(), x, regs.rdi, regs.rsi);
+        scoped_sincosf(engine.memory(), x, regs.rdi, regs.rsi);
         return true;
     }
     float result;

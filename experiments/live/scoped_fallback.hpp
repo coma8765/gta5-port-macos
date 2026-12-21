@@ -1,5 +1,17 @@
 #pragma once
+#include "services/scoped_resolver.hpp"
 #include "profile.hpp"
+#include "scoped_index.hpp"
+#include "scoped_registers.hpp"
+#include "scoped_copy.hpp"
+#include "scoped_flow.hpp"
+#include "scoped_agc_atomic.hpp"
+#include "scoped_info.hpp"
+#include "scoped_jump.hpp"
+#include "scoped_prim.hpp"
+#include "scoped_interp.hpp"
+#include "scoped_targets.hpp"
+
 #include "scoped_submit.hpp"
 #include "services/scoped_console.hpp"
 #include "services/scoped_numbers.hpp"
@@ -124,10 +136,20 @@ inline constexpr std::array<std::string_view, 3> scoped_double_nids{
 inline constexpr std::array<std::string_view, 3> scoped_dma_nids{
     "WmAc2MEj6Io", "IxYiarKlXxM", "cdDRpqcFGbU"
 };
+// AnyPS5 libSceAgc Acb/{Memory,Sync}, DcbState/ContextState
+// and DcbDraw/Instancing. Append only, preserving all earlier trap indices.
+inline constexpr std::string_view acb_acquire_nid = "KT-hTp-Ch14", acb_write_nid = "eZ4+17OQz4Q",
+    acb_dma_nid = "-RnpfpxIhec", acb_wait_nid = "htn36gPnBk4",
+    context_state_nid = "qj7QZpgr9Uw", instances_nid = "tSBxhAPyytQ";
+inline constexpr std::array scoped_record_nids{acb_acquire_nid, acb_write_nid, acb_dma_nid,
+    acb_wait_nid, context_state_nid, instances_nid};
+inline constexpr std::string_view acb_flip_nid = "ebixW91gpPw";
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + readonly_mutation_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + scoped_dma_nids.size() + 10> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + scoped_dma_nids.size() + scoped_record_nids.size() +
+        scoped_index_nids.size() + std::span(scoped_register_nids).subspan(1).size() + scoped_copy_nids.size() + scoped_flow_nids.size() + scoped_agc_atomic_nids.size() + scoped_info_nids.size() +
+        scoped_driver_nids.size() + scoped_interp_nids.size() + scoped_target_nids.size() + scoped_resolver_nids.size() + 14> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -163,6 +185,21 @@ inline constexpr auto fallback_offers = [] {
     out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", scoped_agc_add_eq_event_nid};
     out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", submit_acb_nid};
     for (auto nid : scoped_dma_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : scoped_record_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : scoped_index_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : std::span(scoped_register_nids).subspan(1)) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : scoped_copy_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : scoped_flow_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : scoped_agc_atomic_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : scoped_info_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    out[i++] = {"libSceAgc.prx", "libSceAgc", acb_flip_nid};
+    for (auto nid : scoped_driver_nids) out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", nid};
+    out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", submit_agr_nid};
+    out[i++] = {"libSceAgc.prx", "libSceAgc", scoped_prim_nids[1]};
+    out[i++] = {"libc.prx", "libc", scoped_setjmp_nid};
+    for (auto nid : scoped_interp_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : scoped_target_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : scoped_resolver_nids) out[i++] = {"libSceNet.prx", "libSceNet", nid};
     return out;
 }();
 inline constexpr uint64_t submit_acb_trap = fallback_base + 2 *
@@ -223,7 +260,7 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     using namespace loader;
     const auto& f = checked_fallback_offer(pc, b);
     if (f.library == "libSceSystemService") return scoped_system(f.nid, memory, regs);
-    if (f.nid == services::scoped_agc_add_eq_event_nid ||
+    if (f.nid == services::scoped_agc_add_eq_event_nid || std::ranges::count(services::scoped_driver_nids, f.nid) ||
         std::ranges::count(services::scoped_equeue_nids, f.nid)) {
         if (!queues) throw std::runtime_error("missing_fallback_context");
         return queues->dispatch(f.nid, memory, regs);

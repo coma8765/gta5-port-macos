@@ -186,4 +186,40 @@ inline void guest_sincosf(cpu::GuestMemory& memory, float value, uint64_t sin_ou
     if (memory.write(first, result) != cpu::CopyResult::ok)
         throw std::runtime_error("sincosf_write_denied");
 }
+
+// AnyPS5 7251c7a8 libc/src/Math.cpp:2723,2758,2827. The two stores
+// have independent destinations. Model x - x for nonfinite inputs by
+// quieting NaNs in place and using x86's indefinite result for infinity.
+inline void scoped_sincosf(cpu::GuestMemory& memory, float value, uint64_t sin_out, uint64_t cos_out) {
+    const bool sine_first = sin_out < cos_out;
+    const auto first = sine_first ? sin_out : cos_out;
+    const auto second = sine_first ? cos_out : sin_out;
+    if (!first || second > UINT64_MAX - 3 || second - first < sizeof(float))
+        throw std::runtime_error("unsupported_sincosf_outputs");
+    const auto bits = std::bit_cast<uint32_t>(value);
+    const auto magnitude = bits & 0x7fffffffu;
+    uint32_t sine = bits, cosine = 0x3f800000u;
+    if (magnitude >= 0x7f800000u) {
+        sine = cosine = magnitude == 0x7f800000u ? 0xffc00000u : bits | 0x00400000u;
+    } else if (magnitude) {
+        sine = std::bit_cast<uint32_t>(std::sin(value));
+        cosine = std::bit_cast<uint32_t>(std::cos(value));
+    }
+    using Bytes = std::array<uint8_t, 4>;
+    if (second - first == sizeof(float)) {
+        const auto pair = sine_first ? std::array{sine, cosine} : std::array{cosine, sine};
+        if (memory.write(first, std::bit_cast<std::array<uint8_t, 8>>(pair)) != cpu::CopyResult::ok)
+            throw std::runtime_error("sincosf_write_denied");
+        return;
+    }
+    Bytes prior{};
+    if (memory.read(sin_out, prior) != cpu::CopyResult::ok ||
+        memory.write(sin_out, std::bit_cast<Bytes>(sine)) != cpu::CopyResult::ok)
+        throw std::runtime_error("sincosf_write_denied");
+    if (memory.write(cos_out, std::bit_cast<Bytes>(cosine)) != cpu::CopyResult::ok) {
+        if (memory.write(sin_out, prior) != cpu::CopyResult::ok)
+            throw std::runtime_error("sincosf_rollback_failed");
+        throw std::runtime_error("sincosf_write_denied");
+    }
+}
 }

@@ -1,0 +1,204 @@
+#pragma once
+
+#include "gpu/submission.hpp"
+#include "scoped_indirect.hpp"
+#include "scoped_image_store.hpp"
+#include "scoped_extra_inputs.hpp"
+#include <map>
+#include "services/scoped_map.hpp"
+#include "services/scoped_shader.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace ps5::runtime::live_profile {
+struct ScopedDispatchState {
+    size_t offset;
+    std::array<uint32_t, scoped_extra_words> code;
+    std::array<uint32_t, 16> user;
+    std::array<bool, 16> present;
+    std::array<uint32_t, 3> threads;
+    uint32_t resource2;
+};
+
+// Capture the paused input state, never the result of a predicate or a dispatch.
+// A consumer must account for all earlier writes before using these snapshots.
+inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap& mappings,
+                                 const services::ScopedShader& shaders, uint64_t descriptor,
+                                 gpu::SubmissionCapture& capture, auto&& owned,
+                                 std::vector<ScopedDispatchState>* dispatches = nullptr) {
+    using Words = std::span<const uint32_t>;
+    using Shader = services::Shader;
+    enum class Kind { table, child, predicate, header, code, constant };
+    const Words root = capture.commands.words;
+    if (!capture.resources.empty() || root.empty() || root.size() > gpu::max_submission_words)
+        throw std::runtime_error("invalid_scoped_capture");
+    std::vector<gpu::BufferRange> ranges;
+    std::vector<Kind> kinds;
+    std::vector<gpu::Resource> staged;
+    auto snapshot = [&](uint64_t at, size_t n, Kind kind) -> const std::vector<uint8_t>& {
+        if (!at || at % 4 || !n || at > UINT64_MAX - n ||
+            (descriptor && (at >= descriptor ? at - descriptor < 16 : descriptor - at < n)))
+            throw std::runtime_error("invalid_scoped_resource");
+        for (size_t i = 0; i < staged.size(); ++i)
+            if (ranges[i].address == at && ranges[i].bytes == n && kinds[i] == kind)
+                return staged[i].bytes;
+        if (kind != Kind::header && kind != Kind::code &&
+            (!mappings.owns_virtual(at, n) || !engine.gpu_readable(at, n)))
+            throw std::runtime_error("unowned_scoped_resource");
+        ranges.push_back({at, n});
+        gpu::validate_ranges({capture.commands.address, root.size_bytes()}, {}, {}, ranges);
+        kinds.push_back(kind);
+        staged.push_back({at, std::vector<uint8_t>(n)});
+        if (engine.memory().read(at, staged.back().bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("unreadable_scoped_resource");
+        return staged.back().bytes;
+    };
+    size_t remaining = gpu::max_submission_bytes / 4;
+    auto words = [&](uint64_t at, size_t count, Kind kind) {
+        if (count > remaining) throw std::runtime_error("scoped_capture_work_limit");
+        remaining -= count;
+        const auto& bytes = snapshot(at, count * 4, kind);
+        std::vector<uint32_t> result(count);
+        std::memcpy(result.data(), bytes.data(), bytes.size());
+        return result;
+    };
+    // The guest is paused. Repeated bindings can share a proof for this scan only.
+    std::map<Shader::ProgramPair, std::array<uint32_t, scoped_extra_words>> verified;
+    const std::array<uint32_t, scoped_extra_words>* kernel = nullptr;
+    std::array<uint32_t, 16> user{};
+    std::array<bool, 16> present{};
+    std::array<uint32_t, 3> threads{};
+    uint32_t resource2{};
+    std::vector<ScopedDispatchState> states;
+    auto write_sh = [&](uint32_t reg, uint32_t value) {
+        if (reg == 0x213) resource2 = value;
+        if (reg >= 0x207 && reg <= 0x209) threads[reg - 0x207] = value;
+        if (reg >= 0x240 && reg < 0x240 + user.size()) {
+            user[reg - 0x240] = value;
+            present[reg - 0x240] = true;
+        }
+    };
+    auto bind = [&](Shader::ProgramPair pair) {
+        if (auto it = verified.find(pair); it != verified.end()) {
+            if (pair[0] == 0x20c) kernel = &it->second;
+            return;
+        }
+        if (verified.size() >= gpu::max_submission_resources)
+            throw std::runtime_error("scoped_capture_work_limit");
+        const auto program = shaders.verified_program(engine.memory(), pair, owned);
+        if (!program) throw std::runtime_error("unverified_scoped_shader");
+        snapshot(program->record.header, program->sizes.header, Kind::header);
+        const auto& bytes = snapshot(program->record.code, program->sizes.code, Kind::code);
+        auto& prefix = verified[pair];
+        if (pair[0] == 0x20c) {
+            const auto offset = ((uint64_t(pair[3] & 255) << 40) | (uint64_t(pair[1]) << 8))
+                                - program->record.code;
+            if (offset < bytes.size())
+                std::memcpy(prefix.data(), bytes.data() + offset, std::min<size_t>(bytes.size() - offset, sizeof(prefix)));
+            kernel = &prefix;
+        }
+    };
+    auto scan = [&](auto&& self, Words stream, bool child) -> void {
+        while (!stream.empty()) {
+            const auto h = stream[0];
+            if (h == 0xffff1000u || (h >> 30) == 2) {
+                stream = stream.subspan(1);
+                continue;
+            }
+            const auto size = ((h >> 16) & 0x3fffu) + 2;
+            if (h >> 30 != 3 || size > stream.size())
+                throw std::runtime_error("invalid_scoped_packet");
+            const auto op = (h >> 8) & 255;
+            if (op == 0x20 && !child && stream.size() >= 12) {
+                const auto jump = scoped_predicated_jump(stream.first(12));
+                snapshot(jump.predicate, 8, Kind::predicate);
+                auto body = words(jump.child, jump.count, Kind::child);
+                validate_scoped_jump_child(body);
+                self(self, body, true);
+                // The child may or may not change the compute state.
+                kernel = nullptr;
+                present.fill(false);
+                threads.fill(0);
+                resource2 = 0;
+                stream = stream.subspan(12);
+                continue;
+            }
+            if (op == 0x20 || op == 0x3f || op == 0x33)
+                throw std::runtime_error("unsupported_scoped_jump");
+            const auto p = stream.first(size);
+            stream = stream.subspan(size);
+            if (op == 0x15 && kernel) {
+                // These snapshots may feed execution only if no write aliases them.
+                if (!child && dispatches) {
+                    if (states.size() >= gpu::max_submission_resources)
+                        throw std::runtime_error("scoped_capture_work_limit");
+                    states.push_back({size_t(p.data() - root.data()), *kernel, user, present, threads, resource2});
+                }
+                using K = ScopedExtraKernel;
+                const auto extra = decode_scoped_extra(*kernel);
+                const bool rgba = decode_scoped_image_store(*kernel);
+                if (rgba || extra != K::unknown) {
+                    const size_t first = extra == K::volume ? 12 : extra == K::buffer_x ? 4 : 8;
+                    for (size_t i = first; i < first + 4; ++i)
+                        if (!present[i]) throw std::runtime_error("missing_compute_user_data");
+                    const auto input = rgba ? scoped_image_store_input(*kernel, user)
+                                            : scoped_extra_input(*kernel, user);
+                    if (!input) throw std::runtime_error("invalid_compute_input");
+                    if (extra != K::volume) {
+                        snapshot(input->address, input->bytes, Kind::constant);
+                    } else {
+                        const auto limit = words(input->address, 4, Kind::constant);
+                        if (limit[0] && limit[1] && limit[2]) {
+                            if (threads != std::array<uint32_t, 3>{8, 8, 1} ||
+                                h != 0xc0031500 || p[4] != 0x41 || !p[1] || !p[2] ||
+                                (limit[0] + 7ull) / 8 != p[1] || (limit[1] + 7ull) / 8 != p[2] ||
+                                limit[2] != p[3])
+                                throw std::runtime_error("invalid_scoped_volume_grid");
+                            for (size_t i = 8; i < 12; ++i)
+                                if (!present[i]) throw std::runtime_error("missing_compute_user_data");
+                            const auto strides = words(input->address - 32, 3, Kind::constant);
+                            snapshot(input->address - 16, 16, Kind::constant);
+                            const auto data = scoped_volume_bytes(Words(user).subspan(8, 4),
+                                                                  strides, Words(limit).first(3));
+                            snapshot(data.address, data.bytes, Kind::constant);
+                        }
+                    }
+                }
+            }
+            if (op == 0x76) {
+                if (size < 3 || p[1] >= 0x400 || size - 2 > 0x400 - p[1])
+                    throw std::runtime_error("invalid_scoped_shader_range");
+                for (size_t i = 2; i < size; ++i) write_sh(p[1] + i - 2, p[i]);
+                for (auto reg : Shader::program_registers) {
+                    if (!reg || reg + 1 < p[1] || reg >= p[1] + size - 2) continue;
+                    if (reg < p[1] || reg + 1 >= p[1] + size - 2)
+                        throw std::runtime_error("invalid_scoped_shader_pair");
+                    const size_t i = 2 + reg - p[1];
+                    bind({reg, p[i], reg + 1, p[i + 1]});
+                }
+                continue;
+            }
+            if (op != 0x9f && op != 0x63 && op != 0x64) continue;
+            if (size != 5 || (h & 255) || p[3] != 0x80000000 || !p[4] || p[4] > 0x3fff)
+                throw std::runtime_error("invalid_scoped_table");
+            const auto pairs = words(p[1] | (uint64_t(p[2]) << 32), 2 * p[4], Kind::table);
+            if (op != 0x63) continue;
+            for (size_t i = 0; i < pairs.size(); i += 2) {
+                const auto reg = pairs[i];
+                write_sh(reg, pairs[i + 1]);
+                if (reg > 1 && std::ranges::count(Shader::program_registers, reg - 1))
+                    throw std::runtime_error("invalid_scoped_shader_pair");
+                if (!reg || !std::ranges::count(Shader::program_registers, reg)) continue;
+                if (pairs.size() - i < 4 || pairs[i + 2] != reg + 1)
+                    throw std::runtime_error("invalid_scoped_shader_pair");
+                bind({reg, pairs[i + 1], reg + 1, pairs[i + 3]});
+                i += 2;
+            }
+        }
+    };
+    scan(scan, root, false);
+    capture.resources.swap(staged);
+    if (dispatches) dispatches->swap(states);
+}
+}

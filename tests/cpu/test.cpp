@@ -391,6 +391,49 @@ static void partial_page(uint64_t size, bool guarded) {
     }
 }
 
+static void paused_jump_state() {
+    auto cpu = unicorn();
+    constexpr uint64_t data = 0x500000;
+    cpu->map(code, 4096, 5);
+    cpu->map(data, 4096, 6);
+    constexpr uint8_t program[]{
+        0x48, 0x8b, 0x1f,             // mov rbx, [rdi]
+        0x4c, 0x8b, 0x67, 8,          // mov r12, [rdi+8]
+        0x4c, 0x8b, 0x6f, 16,         // mov r13, [rdi+16]
+        0x4c, 0x8b, 0x77, 24,         // mov r14, [rdi+24]
+        0x4c, 0x8b, 0x7f, 32,         // mov r15, [rdi+32]
+        0xd9, 0x6f, 40,               // fldcw [rdi+40]
+        0x0f, 0xae, 0x57, 44,         // ldmxcsr [rdi+44]
+        0xcc, 0x48, 0x89, 0xd8, 0xcc  // int3, mov rax, rbx, int3
+    };
+    cpu->write(code, program);
+    using Input = std::array<uint64_t, 6>;
+    constexpr Input a{0x1111111100000001, 0x2222222200000002, 0x3333333300000003,
+                      0x4444444400000004, 0x5555555500000005, 0x00003f800000077f};
+    constexpr Input b{0xfedcba9876543210, 12, 13, 14, 15, 0x00005f8000000b7f};
+    auto pause = [&](const Input& values) {
+        cpu->write(data, std::bit_cast<std::array<uint8_t, sizeof(Input)>>(values));
+        auto id = cpu->create({.rip=code, .rdi=data});
+        const auto result = cpu->run(id, 16, Clock::now() + 1s);
+        expect(result.reason == Reason::service && result.trap_pc == code + 26, "jump_state_pause");
+        return id;
+    };
+    auto verify = [&](unsigned id, const Input& values) {
+        const auto s = cpu->jump_state(id);
+        expect(s.rbx == values[0] && s.r12 == values[1] && s.r13 == values[2] &&
+               s.r14 == values[3] && s.r15 == values[4], "jump_state_gprs");
+        expect(s.fpcw == uint16_t(values[5]) && s.mxcsr == values[5] >> 32, "jump_state_control");
+    };
+    const auto first = pause(a);
+    verify(first, a);
+    const auto second = pause(b);
+    verify(first, a);
+    verify(second, b);
+    const auto resumed = cpu->run(first, 4, Clock::now() + 1s);
+    expect(resumed.reason == Reason::service && resumed.state.rax == a[0], "jump_state_resume");
+    verify(second, b);
+}
+
 static void replace_translated_text() {
     auto cpu = unicorn();
     cpu->map(code, 4096, 5);
@@ -405,6 +448,7 @@ static void replace_translated_text() {
 }
 
 int main() try {
+    paused_jump_state();
     replace_translated_text();
     vectors();
     for (bool guarded : {false, true}) {

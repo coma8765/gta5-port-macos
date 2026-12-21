@@ -106,6 +106,26 @@ class SerializedReport(unittest.TestCase):
                     measure.assert_not_called()
                     self.assertNotIn("real_time", report)
 
+    def test_correctness_only(self):
+        def controls(command, **kwargs):
+            self.assertIn(serialized.PATTERN, command)
+            rows = "".join(f'<testcase name="{name}" status="run"/>' for name in serialized.CONTROLS)
+            command[-1].write_text(f"<testsuite>{rows}</testsuite>")
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch("platform.machine", return_value="arm64"), \
+                patch("platform.mac_ver", return_value=("26", (), "")), \
+                patch("serialized.configuration", return_value=dict(version="2.1.4", build="Release")), \
+                patch("subprocess.run", side_effect=controls), \
+                patch("subprocess.check_output", side_effect=worker) as calls:
+            result = serialized.qualify(Path("build"), correctness_only=True)
+        self.assertEqual(len(result["controls"]), 14)
+        for key, value in serialized.CORRECTNESS.items():
+            self.assertEqual(result[key], value)
+        self.assertTrue({"benchmark", "baseline", "real_time", "timing"}.isdisjoint(result))
+        self.assertEqual([call.args[0][-1] for call in calls.call_args_list],
+                         ["smoke"] * 20 + [Path("build/cpu_test")] * 100 + list(map(str, range(100))))
+
     def test_invalid_timing(self):
         for value in (-1, float("nan"), float("inf"), False):
             for field in ("p50_ms", "p95_ms", "service_batch_us"):
@@ -196,6 +216,29 @@ class QualificationCache(unittest.TestCase):
         (self.build / "CMakeCache.txt").unlink()
         serialized.run(self.args)
         self.assertEqual(self.qualify.call_count, 3)
+
+    def test_correctness_only_receipt(self):
+        args = self.args + ["--correctness-only"]
+        self.qualify.return_value = dict(serialized.CORRECTNESS)
+        serialized.run(args)
+        self.qualify.assert_called_once_with(self.build, correctness_only=True)
+        self.assertFalse(self.path.exists())
+        hit = serialized.run(args)
+        self.assertEqual(hit["qualification_cache"], "hit")
+        self.assertEqual(hit["last_stage"], "scheduling_complete")
+        # Even if copied to the full gate's path the scoped receipt must miss.
+        self.path.write_bytes(self.path.with_name("correctness-only").read_bytes())
+        self.path.chmod(0o600)
+        self.qualify.return_value = dict(serialized.SUCCESS)
+        self.assertNotIn("qualification_cache", serialized.run(self.args))
+        self.assertEqual(serialized.run(self.args)["qualification_cache"], "hit")
+        self.assertEqual(serialized.run(args)["qualification_cache"], "hit")
+        self.assertEqual(self.qualify.call_count, 2)
+        (self.build / "dependency.dylib").write_bytes(b"changed")
+        self.qualify.return_value = dict(serialized.CORRECTNESS)
+        self.assertNotIn("qualification_cache", serialized.run(args))
+        with self.assertRaises(SystemExit):
+            serialized.run([self.build, "--correctness-only"])
 
     def test_exact_inputs(self):
         serialized.run(self.args)
