@@ -38,7 +38,7 @@ class FexCheckedPlan {
     }
 
     template<class Stop>
-    bool identify(const FexMemory& memory, unsigned settings, Stop stop) {
+    bool identify(const FexMemory& memory, uint64_t settings, Stop stop) {
         // Bind to the linked executable (including the patched static FEX),
         // host model, checked configuration and all immutable text mappings.
         const auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
@@ -55,7 +55,7 @@ class FexCheckedPlan {
         size_t length = sizeof(model);
         if (sysctlbyname("machdep.cpu.brand_string", model, &length, nullptr, 0)) return false;
         CC_SHA256_Init(&image);
-        constexpr char version[] = "checked-pcs-v1";
+        constexpr char version[] = "checked-pcs-v2";
         CC_SHA256_Update(&image, version, sizeof(version));
         CC_SHA256_Update(&image, command, sizeof(uuid_command));
         CC_SHA256_Update(&image, model, sizeof(model));
@@ -110,7 +110,7 @@ public:
     bool recording = false;
 
     template<class Stop, class Compile>
-    bool prepare(const FexMemory& memory, unsigned settings, Stop stop, Compile compile) {
+    bool prepare(const FexMemory& memory, uint64_t settings, Stop stop, Compile compile) {
         pending = false;
         const char* name = std::getenv("PS5_FEX_CHECKED_PLAN");
         if (!name || !*name) return false;
