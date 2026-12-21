@@ -954,6 +954,34 @@ void scalar_multiply_indexed(bool guarded) {
           read(*cpu, data + 64) == std::bit_cast<Ymm>(rhs), "indexed VMULSS changed operands");
 }
 
+void scalar_binary_page_edge(bool guarded) {
+    constexpr uint64_t edge = data + page;
+    for (uint8_t opcode : {0x59, 0x5c}) for (bool crosses : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20,
+            // VEX3.W1, first source xmm1, destination xmm0, last float via RIP.
+            0xc4, 0xe1, 0xf2, opcode, 0x05, uint8_t(crosses ? 0xeb : 0xea), 0x1f, 0, 0,
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Words{0x40000000}));
+        cpu->write(data + 32, std::bit_cast<Ymm>(Words{0x40400000, 1, 2, 3, 4, 5, 6, 7}));
+        cpu->write(edge - 4, std::bit_cast<std::array<uint8_t, 4>>(5.f));
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        const auto step = run(*cpu, id);
+        if (crosses) {
+            check(step.reason == Reason::fault && step.state.rip == code + 9 &&
+                  step.detail == "read_unmapped" && step.fault_address == edge - 3 &&
+                  cpu->scalar_args(id) == std::array<float, 2>{2.f, 3.f}, "scalar m32 fault");
+        } else {
+            const auto expected = std::bit_cast<uint32_t>(opcode == 0x59 ? 15.f : -2.f);
+            check(step.reason == Reason::service &&
+                  read(*cpu, data) == std::bit_cast<Ymm>(Words{expected, 1, 2, 3}), "scalar m32 edge");
+        }
+    }
+}
+
 void scalar_subtract_alias(bool guarded) {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x27,       // vmovdqu (%rdi),%ymm4
@@ -2969,6 +2997,7 @@ int main(int argc, char** argv) try {
         scoped_divide(guarded);
         scalar_multiply_indexed(guarded);
         scalar_subtract_alias(guarded);
+        scalar_binary_page_edge(guarded);
         scalar_multiply_rhs_alias(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);
