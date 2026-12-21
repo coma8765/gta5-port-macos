@@ -409,7 +409,9 @@ def measure(root, build, run, mode, args, lock, lease):
     return score(run, mode, args, peak_peers=peak_peers)
 
 
-def host_lock():
+def host_lock(*, shared=False, wait=0):
+    """Exclusive, fail-fast benchmark lease or a shared background job lease."""
+    require(math.isfinite(wait) and wait >= 0, "invalid host lock wait")
     # A fixed local namespace also covers SSH sessions with a different TMPDIR.
     # Never unlink or replace this inode. Closing the last inherited descriptor
     # releases the lease even after an interrupted or detached launcher.
@@ -419,11 +421,22 @@ def host_lock():
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                 and not info.st_mode & 0o077 and info.st_nlink == 1,
                 "expected a private owned benchmark lock file")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("BUSY: another benchmark holds the host lock", file=sys.stderr, flush=True)
-            raise SystemExit(BUSY)
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(remaining, wait / 4, 0.25))
+                    if time.monotonic() < deadline:
+                        continue
+                print("BUSY: incompatible host benchmark lease", file=sys.stderr, flush=True)
+                raise SystemExit(BUSY)
+        # A queued peer must never launch on a stale or replaced inode.
+        require(os.path.samestat(info, os.lstat(HOST_LOCK)), "benchmark lock replaced")
         return os.fdopen(fd, "r+b", buffering=0)
     except BaseException:
         os.close(fd)
