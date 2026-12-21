@@ -49,3 +49,21 @@ its 32 user words from exactly 128 little-endian bytes. Use the stage's
 user register base above. This controls descriptor specialization during
 compilation. Keep the resulting module, push block and runtime data together.
 These flags combine with `--position-xy`. Use only trusted local data.
+
+Use `--position-xyz` when the fragment inputs include position Z. This
+sets the input address mask to 0x702. For indirect descriptor specialization,
+add one or more `--region HEX FILE` arguments after `--user FILE`. HEX is a
+guest base address in hexadecimal, with an optional 0x prefix. Each file is
+a nonempty, disjoint contiguous region of at most 16 MiB. The compiler sees
+these bytes through GuestContext.memory for one invocation. Recompile when
+descriptor layout or specialization inputs change. Missing descriptors can
+specialize to constant-return helpers even in structurally valid modules.
+
+[Physical read lowering](metal/physical-reads.md) describes supplying the
+corresponding runtime resources and verifying fault flags on Metal.
+
+For a logical 64-lane wave dispatch, `--invocation --subgroup64` sets the
+compiler target subgroup size to 64 so that saved EXEC includes both halves
+of the ballot. Use it with a backend that reconstructs a full logical wave.
+The default target uses 32 lanes. `--wave32` instead selects a 32-lane guest
+profile and cannot be combined with `--subgroup64`.

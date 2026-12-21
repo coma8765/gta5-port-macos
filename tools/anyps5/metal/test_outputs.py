@@ -109,6 +109,40 @@ def main(exe, tools):
             except ValueError:
                 continue
             raise AssertionError("unexpected sample lowering")
+        mixed = DEPTH.replace('"main" %depth', '"main" %depth %color').replace(
+            'OpDecorate %depth', 'OpDecorate %color Location 0\nOpDecorate %depth').replace(
+            '%one =', '%ptr = OpTypePointer Output %vec\n%color = OpVariable %ptr Output\n%one =').replace(
+            'OpStore %depth', 'OpStore %color %value\nOpStore %depth')
+        build(ps, mixed)
+        both = root/"both"
+        both.mkdir()
+        convert(ps, both, tools)
+        texture.write_bytes(bytes([0,255,0,255])*512)
+        values = struct.unpack("<320f", draw(both/ps.name))
+        for i in range(64):
+            covered = i%8+i//8 < 7
+            assert values[i*4:i*4+4] == ((0,1,0,1) if covered else (0,)*4)
+            assert values[256+i] == (0 if covered else 1)
+        # A lookup table may be wider than the render target.
+        table = DEPTH.replace("2D 0 0 1 1", "2D 0 0 0 1").replace(
+            "%uint 7", "%uint 15").replace("%pair %one %one", "%pair %last %one").replace(
+            "Sample %last", "Lod %level").replace("%main = OpFunction",
+                "%level = OpConstant %uint 0\n%main = OpFunction")
+        build(ps, table)
+        texture.write_bytes(bytes([255])*31*4 + bytes(4))
+        shape = root/"fragment.texture.0.size"
+        shape.write_bytes(struct.pack("<2I",16,2))
+        values = struct.unpack("<64f", draw(ps))
+        assert all(v == (0 if i%8+i//8 < 7 else 1) for i, v in enumerate(values))
+        for width in [0,4097]:
+            shape.write_bytes(struct.pack("<2I",width,2))
+            try:
+                draw(ps)
+            except RuntimeError as e:
+                assert b"invalid 2D texture dimensions" in e.args[0]
+                continue
+            raise AssertionError("accepted invalid dimensions")
+        shape.unlink()
         build(ps, STORE)
         values = list(struct.iter_unpack("<4f", draw(ps)))
         assert len(values) == 64

@@ -2,6 +2,7 @@
 // No guest addresses are dereferenced. The context is a generated fixture.
 #include "capture_request.hpp"
 
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -49,8 +50,8 @@ bool validate(const std::vector<std::uint8_t>& h, std::size_t bytes) {
     return h[90] == 1;
 }
 
-void emit(const fs::path& path, const fs::path& directory, bool invocation, bool wave32, bool position,
-          bool depth, const char* userFile) {
+void emit(const fs::path& path, const fs::path& directory, bool invocation, bool wave32, bool subgroup64, bool position, bool posZ,
+          bool depth, const char* userFile, const std::vector<std::pair<std::string_view,const char*>>& regions) {
     auto header = path;
     header.replace_extension(".header");
     auto output = directory / path.filename();
@@ -72,7 +73,27 @@ void emit(const fs::path& path, const fs::path& directory, bool invocation, bool
         std::memcpy(user.data(), bytes.data(), sizeof(user));
     }
     if (depth && !pixel) throw std::runtime_error("depth profile requires fragment stage");
+    // Specialize indirect descriptors from caller-owned immutable regions.
+    // Addresses are guest values. Never cast one to a host pointer.
+    std::vector<std::vector<uint8_t>> backing;
+    std::vector<MemoryRegion> memory;
+    for (auto [address, file] : regions) {
+        if (address.starts_with("0x")) address.remove_prefix(2);
+        uint64_t start = 0;
+        auto end = address.data()+address.size();
+        auto parsed = std::from_chars(address.data(),end,start,16);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            throw std::runtime_error("expected hexadecimal guest address");
+        auto& bytes = backing.emplace_back(read_file(file));
+        if (bytes.empty() || start > UINT64_MAX-bytes.size())
+            throw std::runtime_error("invalid guest region");
+        for (const auto& old : memory)
+            if (start < old.guestAddress+old.bytes.size() && old.guestAddress < start+bytes.size())
+                throw std::runtime_error("overlapping guest regions");
+        memory.push_back({start,std::as_bytes(std::span(bytes))});
+    }
     GuestContext ctx{};
+    ctx.memory = memory;
     // Optional diagnostic override only. A host SIMD width does not establish
     // the original guest wave size. Replay must use the captured stage state.
     ctx.waveSize = wave32 ? 32 : 64;
@@ -84,7 +105,8 @@ void emit(const fs::path& path, const fs::path& directory, bool invocation, bool
         p.depthExportEnable = depth;
         if (!depth) p.targetOutputMode[0] = 4;
         if (invocation) p.targetExportMapping.fill(0xe4); // identity RGBA
-        p.inputAddr = position ? 0x302 : 2;
+        p.inputAddr = posZ ? 0x702 : position ? 0x302 : 2;
+        p.posZ = posZ;
         p.posX = p.posY = position;
         p.hasPerspectiveCenterVgpr = true;
         p.interpolatorCount = h[80];
@@ -95,6 +117,9 @@ void emit(const fs::path& path, const fs::path& directory, bool invocation, bool
     GraphicsCompileContext graphics{base, links, std::nullopt, std::nullopt,
                                     GraphicsDrawParameters{0,3,0,1}, std::nullopt, false};
     auto target = Target();
+    // A logical wave64 dispatch can preserve both halves of saved EXEC
+    // even when the underlying Metal SIMD groups are 32 lanes wide.
+    if (subgroup64) target.subgroupSize = 64;
     target.registrationModules = true;
     const unsigned budget = pixel ? 128u : 124u;
     auto module = Recompile({binary, ctx, target, {0,0,0,budget}, graphics, false});
@@ -163,7 +188,7 @@ void emit(const fs::path& path, const fs::path& directory, bool invocation, bool
             if (wrotePush) fs::remove(push);
             throw;
         }
-        if (position && pixel) std::cout << "pixel_inputs=0x302 ";
+        if (position && pixel) std::cout << (posZ ? "pixel_inputs=0x702 " : "pixel_inputs=0x302 ");
         if (wave32) std::cout << "diagnostic_wave_override=32 ";
         std::cout << "push=" << data.size() << " specialization=" << module.specialization.size()
                   << " bindings=" << module.bindings.size() << " ";
@@ -175,26 +200,33 @@ void emit(const fs::path& path, const fs::path& directory, bool invocation, bool
 int main(int argc, char** argv) {
     const bool invocation = argc > 1 && std::string_view(argv[1]) == "--invocation";
     int directory = invocation ? 2 : 1;
-    bool wave32 = false, position = false, depth = false;
+    bool wave32 = false, subgroup64 = false, position = false, posZ = false, depth = false;
     const char* userFile = nullptr;
+    std::vector<std::pair<std::string_view,const char*>> regions;
     while (invocation && directory < argc) {
         const std::string_view arg = argv[directory];
         if (arg == "--wave32") wave32 = true;
+        else if (arg == "--subgroup64") subgroup64 = true;
         else if (arg == "--position-xy") position = true;
+        else if (arg == "--position-xyz") position = posZ = true;
         else if (arg == "--depth") depth = true;
         else if (arg == "--user" && directory+1 < argc) userFile = argv[++directory];
+        else if (arg == "--region" && directory+2 < argc) {
+            regions.emplace_back(argv[directory+1],argv[directory+2]);
+            directory += 2;
+        }
         else break;
         ++directory;
     }
-    if ((userFile && argc != directory+2) || argc < directory+2 || !fs::is_directory(argv[directory])) {
-        std::cerr << "usage: archive_spirv [--invocation [--wave32] [--position-xy] [--depth] [--user FILE]] EXISTING_OUTPUT_DIR SHADER.bin ...\n";
+    if ((wave32 && subgroup64) || (!regions.empty() && !userFile) || (userFile && argc != directory+2) || argc < directory+2 || !fs::is_directory(argv[directory])) {
+        std::cerr << "usage: archive_spirv [--invocation [--wave32|--subgroup64] [--position-xy|--position-xyz] [--depth] [--user FILE [--region HEX FILE]...]] EXISTING_OUTPUT_DIR SHADER.bin ...\n";
         return 2;
     }
     if (setenv("ANYPS5_NO_SHADER_CACHE", "1", 1)) return 2;
     bool failed = false;
     for (int i = directory+1; i < argc; ++i) {
         try {
-            emit(argv[i], argv[directory], invocation, wave32, position, depth, userFile);
+            emit(argv[i], argv[directory], invocation, wave32, subgroup64, position, posZ, depth, userFile, regions);
         } catch (const std::exception& e) {
             // Recompiler exceptions may append the entire private request.
             const std::string_view message(e.what());
