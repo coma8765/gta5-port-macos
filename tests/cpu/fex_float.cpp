@@ -29,9 +29,93 @@ void differential(bool aot) {
     }
 
     uint64_t pc = code;
+    auto memory_op = [&](const char* name, std::initializer_list<uint8_t> op, Vector dst,
+                      Vector src, uint32_t mode, Vector expected = {}, unsigned offset = 0) {
+        std::vector<uint8_t> program{
+            0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
+            0xc5,0xfe,0x6f,0x4f,0x20,  // vmovdqu ymm1,[rdi+32]
+            0x0f,0xae,0x57,0x60,       // ldmxcsr [rdi+96]
+        };
+        const auto entry = pc + program.size();
+        program.insert(program.end(), op);
+        program.insert(program.end(), {
+            0xc5,0xfe,0x7f,0x07,
+            0xc5,0xfe,0x7f,0x4f,0x20,
+            0x0f,0xae,0x5f,0x60,0xcc,
+        });
+        State initial{{dst, {0x3f800000, 0, 12, 13}, src, {mode}}};
+        State reference{};
+        for (auto* cpu : {ref.get(), fex.get()}) {
+            cpu->write(pc, program);
+            cpu->write(data + offset, std::bit_cast<Bytes>(initial));
+            auto id = cpu->create({.rip = pc, .rdi = data + offset});
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            auto before = cpu->run(id, 3, deadline);
+            check(before.reason == Reason::budget && before.state.rip == entry, "before arithmetic");
+            auto after = cpu->run(id, 1, deadline);
+            check(after.reason == Reason::budget && after.state.rip == entry + op.size(), name);
+            auto end = cpu->run(id, 4, deadline);
+            check(end.reason == Reason::service && end.state.rip == pc + program.size(), "arithmetic return");
+            Bytes saved;
+            cpu->read(data + offset, saved);
+            auto result = std::bit_cast<State>(saved);
+            if (cpu == ref.get()) reference = result;
+            else check(reference == result, name);
+            if (expected != Vector{}) {
+                auto exact = initial;
+                exact[0] = expected;
+                check(result == exact, name);
+            }
+        }
+        pc += program.size();
+    };
+    const std::initializer_list<uint8_t> add{0xc5,0xf8,0x58,0x47,0x40};
+    const std::initializer_list<uint8_t> mul{0xc5,0xf8,0x59,0x47,0x40};
+    const Vector a{0xbf80000040000000, 0x8000000000000000}; // 2, -1, +0, -0
+    const Vector b{0x3f800000c0000000, 0x80000000bf800000}; // -2, 1, -1, -0
+    memory_op("VADDPS exact", add, a, b, 0x1f84, {0, 0x80000000bf800000});
+    memory_op("VADDPS unaligned", add, a, b, 0x1f84, {0, 0x80000000bf800000}, 1);
+    memory_op("VMULPS exact", mul, a, b, 0x1f84, {0xbf800000c0800000, 0x80000000});
+    memory_op("VADDPS C4", {0xc4,0xe1,0x78,0x58,0x47,0x40}, a, b, 0x1f84, {0, 0x80000000bf800000});
+    memory_op("VMULPS different lhs", {0xc5,0xf0,0x59,0x47,0x40}, a, b, 0x1f80);
+    memory_op("VADDPS dirty high", add, {1ULL << 30, 0, 1, 2}, b, 0x1f80);
+    memory_op("VADDPS rounding", add, a, {0x33000000}, 0x5f80);
+    memory_op("VADDPS inexact", add, a, {0x33000000}, 0x1f80);
+    memory_op("VADDPS sticky precision", add, a, {0x33000000}, 0x1fa0);
+    memory_op("VADDPS last lane sNaN", add, a, {0, 0x7f81234500000000}, 0x1f80);
+    memory_op("VMULPS infinity by zero", mul, a, {0, 0x7f800000}, 0x1f80);
+    memory_op("VMULPS denormal", mul, a, {1}, 0x1f80);
+    memory_op("VMULPS overflow", mul, a, {0x7f7fffff}, 0x1fa0);
+    memory_op("VMULPS exact tiny", mul, {0x00800000}, {0x3f000000}, 0x1fa0);
+    memory_op("VMULPS rounded tiny", mul, {0x00800001}, {0x3f000000}, 0x1fa0);
+
+    // Unicorn delegates these VEX memory operands to SSE_HELPER_S. Pin the
+    // destructive result, all preserved lanes and visible MXCSR, including
+    // inexact arithmetic with a clear precision flag and a distinct vvvv.
+    const Vector dirty{0xbeefbeef3f800001, 0x42, 0x43, 0x44};
+    memory_op("VMULSS destructive inexact", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1f80,
+              {0xbeefbeef3f800002, 0x42, 0x43, 0x44});
+    memory_op("VMULSS destructive sticky C4", {0xc4,0xe1,0x72,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1fa4,
+              {0xbeefbeef3f800002, 0x42, 0x43, 0x44});
+    memory_op("VADDSS destructive", {0xc5,0xf2,0x58,0x47,0x40}, dirty, {0xbf800000}, 0x1f80,
+              {0xbeefbeef34000000, 0x42, 0x43, 0x44});
+    memory_op("VSUBSS destructive", {0xc5,0xf2,0x5c,0x47,0x40}, dirty, {0x3f800000}, 0x1f84,
+              {0xbeefbeef34000000, 0x42, 0x43, 0x44});
+    memory_op("VDIVSS destructive", {0xc5,0xf2,0x5e,0x47,0x40}, dirty, {0x40000000}, 0x1f84,
+              {0xbeefbeef3f000001, 0x42, 0x43, 0x44});
+    memory_op("VMULSS dirty high sNaN", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x7f812345}, 0x1f80);
+    memory_op("VMULSS dirty high rounding", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x5f80);
+    memory_op("VMULPS destructive inexact", {0xc5,0xf0,0x59,0x47,0x40},
+              {0xbf8000003f800001, 0x8000000000000000, 12, 13},
+              {0x3f8000003f800001, 0x80000000bf800000}, 0x1f80,
+              {0xbf8000003f800002, 0x80000000, 12, 13});
+    memory_op("VADDPS destructive high", {0xc5,0xf0,0x58,0x47,0x40},
+              {a[0], a[1], 12, 13}, b, 0x1f80, {0, 0x80000000bf800000, 12, 13});
+
     auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
                      uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,
-                     bool fp64 = false, bool div_alias = false) {
+                     bool fp64 = false, bool legacy_alias = false, bool memory = false, bool pair = false,
+                     uint32_t mode = 0x1f84, bool reference_only = false) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,        // vmovdqu ymm0,[rdi]
             0xc5,0xfe,0x6f,0x4f,0x20,   // vmovdqu ymm1,[rdi+32]
@@ -46,10 +130,14 @@ void differential(bool aot) {
             0xc5,0xfe,0x7f,0x57,0x40,
             0x0f,0xae,0x5f,0x60,0xcc,   // stmxcsr [rdi+96], int3
         });
-        State initial{{{dst, 11, 12, 13}, {lhs, 21, 22, 23}, {rhs, 31, 32, 33}, {0x1f84}}};
+        State initial{{{dst, 11, 12, 13}, {lhs, 21, 22, 23}, {rhs, 31, 32, 33}, {mode}}};
         if (!fp64)
             for (uint64_t i = 0; i < 3; ++i) initial[i][0] |= (100 + i) << 32;
+        if (memory && !pair) initial[0][2] = initial[0][3] = 0;
         State expected = initial;
+        // A scalar memory move paired with arithmetic still preserves
+        // the reference engine's upper 128 bits of the loaded register.
+        if (pair) expected[2] = {rhs, 0, initial[2][2], initial[2][3]};
         if (!fp64) value |= initial[merge][0] & 0xffffffff00000000ULL;
         expected[0] = {value, initial[merge][1], 0, 0};
         expected[3][0] |= sticky;
@@ -57,33 +145,83 @@ void differential(bool aot) {
         for (auto* cpu : {ref.get(), fex.get()}) {
             cpu->write(pc, program);
             cpu->write(data, std::bit_cast<Bytes>(initial));
-            auto id = cpu->create({.rip = pc, .rdi = data});
+            auto id = cpu->create({.rip = pc, .rax = rhs, .rdi = data, .r9 = rhs});
             const auto deadline = std::chrono::steady_clock::now() + 3s;
             auto before = cpu->run(id, 4, deadline);
             check(before.reason == Reason::budget && before.state.rip == entry, "before scalar");
-            auto after = cpu->run(id, 1, deadline);
+            auto after = cpu->run(id, pair ? 2 : 1, deadline);
             check(after.reason == Reason::budget && after.state.rip == entry + op.size(), "after scalar");
             auto end = cpu->run(id, 5, deadline);
             check(end.reason == Reason::service && end.state.rip == pc + program.size(), "scalar return");
             Bytes saved;
             cpu->read(data, saved);
             auto result = std::bit_cast<State>(saved);
-            // The legacy destructive SSE divide may retain both high words
+            // Legacy SSE conversions and divides may retain both high words
             // in the reference. Require an exact compatibility match.
             if (cpu == ref.get()) reference = result;
             else check(reference == result, name);
-            if (cpu == ref.get() && div_alias && result[0][2] == 12 && result[0][3] == 13) {
+            if (cpu == ref.get() && legacy_alias && result[0][2] == 12 && result[0][3] == 13) {
                 expected[0][2] = 12;
                 expected[0][3] = 13;
             }
-            check(result == expected, name);
+            if (!reference_only) check(result == expected, name);
         }
         pc += program.size();
     };
+    trial("VCVTSI2SS negative dword", {0xc5,0xfa,0x2a,0x47,0x40}, 0, 0, 0xfffffffd,
+          0xc0400000, 0, 0, false, false, true);
+    trial("VCVTSI2SS signed minimum", {0xc5,0xfa,0x2a,0xc0}, 0, 0, 0x80000000,
+          0xcf000000, 0, 0, false, false, true);
+    trial("VCVTSI2SS R9D", {0xc4,0xc1,0x7a,0x2a,0xc1}, 0, 0, 0x01000002,
+          0x4b800001, 0, 0, false, false, true);
+    trial("VCVTSI2SS inexact fallback", {0xc5,0xfa,0x2a,0xc0}, 0, 0, 0x01000001,
+          0x4b800000, 0, 0, false, false, true);
+    trial("VCVTSI2SS merge fallback", {0xc5,0xf2,0x2a,0xc0}, 0, 1, 1,
+          0x3f800000, 0, 0, false, true);
+    trial("VSUBSS register", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0, 0x3f800000,
+          0x40000000, 0, 0, false, false, true);
+    trial("VSUBSS signed zero", {0xc5,0xfa,0x5c,0xc2}, 0x80000000, 0, 0,
+          0x80000000, 0, 0, false, false, true);
+    trial("VSUBSS all alias", {0xc5,0xfa,0x5c,0xc0}, 0x40000000, 0, 0,
+          0, 0, 0, false, false, true);
+    trial("VSUBSS memory", {0xc5,0xfa,0x5c,0x47,0x40}, 0x40000000, 0, 0x40400000,
+          0xbf800000, 0, 0, false, false, true);
+    trial("VSUBSS unmasked invalid with exact inputs", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0,
+          0x3f800000, 0x40000000, 0, 0, false, false, true, false, 0x1f04);
+    // Legacy SUBSS can retain YMMH, use the old destination as lhs or
+    // select a different NaN payload. Compare the full state after fallback.
+    trial("VSUBSS alias rhs", {0xc5,0xf2,0x5c,0xc0}, 0x40000000, 0x40400000, 0,
+          0, 0, 0, false, false, true, false, 0x1f84, true);
+    trial("VSUBSS dirty upper", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0, 0x3f800000,
+          0x40000000, 0, 0, false, true);
+    trial("VSUBSS sNaN", {0xc5,0xfa,0x5c,0xc2}, 0xff812345, 0, 0x7fc54321,
+          0, 0, 0, false, false, true, false, 0x1f84, true);
+    trial("VSUBSS infinite memory", {0xc5,0xfa,0x5c,0x47,0x40}, 0x7f800000, 0, 0x7f800000,
+          0, 0, 0, false, false, true, false, 0x1f84, true);
+    trial("VSUBSS inexact", {0xc5,0xfa,0x5c,0xc2}, 0x3f800000, 0, 0x33000000,
+          0, 0, 0, false, false, true, false, 0x1f84, true);
+    trial("VADDSS memory", {0xc5,0xfa,0x58,0x47,0x40}, 0x3f800000, 0, 0x40400000,
+          0x40800000, 0, 0, false, false, true);
+    trial("VMULSS memory", {0xc5,0xfa,0x59,0x47,0x40}, 0x40000000, 0, 0x40400000,
+          0x40c00000, 0, 0, false, false, true);
+    trial("VDIVSS memory", {0xc5,0xfa,0x5e,0x47,0x40}, 0x40c00000, 0, 0x40400000,
+          0x40000000, 0, 0, false, false, true);
+    trial("VMOVSS + fused FMA213SS", {0xc5,0xfa,0x10,0x57,0x40, 0xc4,0xe2,0x71,0xa9,0xc2},
+          0x3f800001, 0x3f7ffffe, 0xbf800000, 0xa8800000, 0, 0, false, false, true, true);
+    trial("VMOVSD + fused FMA213SD", {0xc5,0xfb,0x10,0x57,0x40, 0xc4,0xe2,0xf1,0xa9,0xc2},
+          0x4000000000000000, 0x4000000000000000, 0x4000000000000000,
+          0x4018000000000000, 0, 0, true, false, true, true);
     trial("VADDSS alias rhs", {0xc5,0xf2,0x58,0xc0}, 0x3f800000, 0x40400000, 0, 0x40800000, 0, 1);
     trial("VADDSS sNaN", {0xc5,0xf2,0x58,0xc2}, 0, 0xff812345, 0x7fc54321, 0xffc12345, 1, 1);
     trial("VADDSS denormal", {0xc5,0xf2,0x58,0xc2}, 0, 1, 2, 3, 2, 1);
     trial("VMULSS alias lhs", {0xc5,0xfa,0x59,0xc2}, 0, 0, 0xc0000000, 0x80000000, 0);
+    // The finite probe sees a denormal only when it precedes the NaN.
+    trial("VMULSS denormal then qNaN", {0xc5,0xf2,0x59,0xc2}, 0, 1, 0xffc54321, 0xffc54321, 2, 1);
+    trial("VMULSS qNaN then denormal", {0xc5,0xf2,0x59,0xc2}, 0, 0xffc54321, 1, 0xffc54321, 0, 1);
+    trial("VMULSS qNaN then sNaN", {0xc5,0xf2,0x59,0xc2}, 0, 0x7fc13579, 0xff812345, 0x7fc13579, 1, 1);
+    trial("VMULSS infinity times zero", {0xc5,0xf2,0x59,0xc2}, 0, 0x7f800000, 0, 0xffc00000, 1, 1);
+    trial("VMOVSS + VMULSS denormal then sNaN", {0xc5,0xfa,0x10,0x57,0x40, 0xc5,0xf2,0x59,0xc2},
+          0, 1, 0xff812345, 0xffc12345, 3, 1, false, false, true, true);
     trial("VMULSS overflow", {0xc5,0xf2,0x59,0xc2}, 0, 0x7f7fffff, 0x40000000, 0x7f800000, 0x28, 1);
     trial("VMULSS underflow", {0xc5,0xf2,0x59,0xc2}, 0, 0x00800001, 0x3f000000, 0x00400000, 0x30, 1);
     trial("VDIVSS alias lhs", {0xc5,0xfa,0x5e,0xc2}, 0x40c00000, 0, 0x40400000, 0x40000000, 0, 0, false, true);

@@ -1,0 +1,208 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index e66f737..7b7be55 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -554,2 +554,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+
++    auto* Checked = SyscallHandler->GetCheckedRun();
++    if (Checked) {
++      ++Checked->CompiledBlocks;
++      MaxInst = MaxInst ? std::min<uint64_t>(MaxInst, 64) : 64;
++    }
+     Thread->FrontendDecoder->DecodeInstructionsAtEntry(Thread, GuestCode, GuestRIP, MaxInst);
+@@ -601,2 +606,5 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+
++      if (Checked) {
++        Thread->OpDispatcher->CheckedStart(Block.Entry, Block.Size, InstsInBlock);
++      }
+       if (InstsInBlock == 0) {
+@@ -613,2 +621,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         DecodedInfo = &Block.DecodedInstructions[i];
++        using Mode = FEXCore::IR::OpDispatchBuilder::CheckedMode;
++        auto Admission = Mode::Native;
++        if (Checked) {
++          Admission = Thread->OpDispatcher->CheckedFrontendOp(DecodedInfo, InstsInBlock - i);
++          if (Admission == Mode::Stop) {
++            // Count the emitted boundary as code for cache management, but
++            // never as an executed guest instruction.
++            ++TotalInstructions;
++            TotalInstructionsLength += std::max<uint64_t>(1, DecodedInfo->InstSize);
++            break;
++          }
++        }
+
+@@ -616,3 +636,4 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+-          const uint8_t* InstBytes = reinterpret_cast<const uint8_t*>(InstAddress);
++          const uint8_t* InstBytes = Checked ? SyscallHandler->CheckedCodePage(InstAddress & ~4095ULL) + (InstAddress & 4095) :
++                                              reinterpret_cast<const uint8_t*>(InstAddress);
+           ZydisDisassembledInstruction ZydisInst;
+@@ -646,3 +667,3 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+
+-        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
++        if (!Checked && (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection)) {
+           // See FEXCore::IR::WOW64_GUEST_REBASE's doc comment (Addressing.h) - Block.Entry is a
+@@ -698,3 +719,5 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           Thread->OpDispatcher->SetForceTSO(ForceTSO);
+-          std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
++          if (Admission == Mode::Native) {
++            std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
++          }
+           if (Thread->OpDispatcher->HadDecodeFailure()) {
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 37dc692..3ede74a 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -128,2 +128,8 @@ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
++  if (CTX->SyscallHandler->GetCheckedRun()) {
++    const auto Base = EntryPoint & ~4095ULL;
++    const auto* Page = CTX->SyscallHandler->CheckedCodePage(Base);
++    if (!Page || ByteAddress - Base >= 4096) return std::nullopt;
++    return Page[ByteAddress - Base];
++  }
+   if (CheckRangeExecutable(ByteAddress, 1)) {
+@@ -140,3 +146,11 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
+-  if (CheckRangeExecutable(Address, Size)) {
++  if (CTX->SyscallHandler->GetCheckedRun()) {
++    const auto Base = EntryPoint & ~4095ULL;
++    const auto* Page = CTX->SyscallHandler->CheckedCodePage(Base);
++    if (Page && Address - Base <= 4096U - Size) {
++      std::memcpy(&Res, Page + (Address - Base), Size);
++    } else {
++      HitNonExecutableRange = true;
++    }
++  } else if (CheckRangeExecutable(Address, Size)) {
+     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+@@ -1126,3 +1140,3 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+ void Decoder::BranchTargetInMultiblockRange() {
+-  if (!CTX->Config.Multiblock) {
++  if (CTX->SyscallHandler->GetCheckedRun() || !CTX->Config.Multiblock) {
+     return;
+@@ -1552,2 +1566,3 @@ void Decoder::DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thre
+       FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DefaultDecodedBufferSize || TotalInstructions >= MaxInst;
++      if (CTX->SyscallHandler->GetCheckedRun() && (OpEndAddress & 4095) == 0) break;
+       if (FinalInstruction) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index da68c3f..7671b4b 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -170,2 +170,82 @@ void OpDispatchBuilder::LEAOp(OpcodeArgs) {
+
++// Reserve once per basic block, including branches reached from the native
++// linker. No caller-provided code address is a host pointer.
++void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count) {
++  constexpr auto Word = OpSize::i64Bit;
++  const auto Run = CTX->SyscallHandler->GetCheckedRun();
++  auto Read = [&](const auto* Field) { return _LoadMemGPR(Word, Constant(reinterpret_cast<uint64_t>(Field)), Word); };
++  auto Inside = [&](const auto* Field) {
++    return Select01(Word, CondClass::ULT, Sub(Word, Read(Field), Constant(PC)), Constant(Size));
++  };
++  auto Short = Select01(Word, CondClass::ULT, Read(&Run->Remaining), Constant(Count));
++  auto Cancelled = _LoadMemGPR(OpSize::i8Bit, Read(&Run->Cancelled), OpSize::i8Bit);
++  auto Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
++  Bad = _Or(Word, Bad, _Or(Word, Inside(&Run->Stop), Inside(&Run->Service)));
++  auto Stop = CreateNewCodeBlockAfter(GetCurrentBlock());
++  auto Body = CreateNewCodeBlockAfter(Stop);
++  CondJump(Bad, Stop, Body, CondClass::NEQ);
++  SetCurrentCodeBlock(Stop);
++  StartNewBlock();
++  _StoreContextGPR(Word, _EntrypointOffset(Word, PC - Entry), offsetof(Core::CPUState, rip));
++  Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0});
++  SetCurrentCodeBlock(Body);
++  StartNewBlock();
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Remaining)), Sub(Word, Read(&Run->Remaining), Constant(Count)), Word);
++}
++
++void OpDispatchBuilder::CheckedRefund(uint64_t Count) {
++  constexpr auto Word = OpSize::i64Bit;
++  auto Address = Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->Remaining));
++  _StoreMemGPR(Word, Address, Add(Word, _LoadMemGPR(Word, Address, Word), Constant(Count)), Word);
++}
++
++OpDispatchBuilder::CheckedMode OpDispatchBuilder::CheckedFrontendOp(OpcodeArgs, uint64_t Suffix) {
++  auto Stop = [&]() {
++    CalculateDeferredFlags();
++    CheckedRefund(Suffix);
++    _StoreContextGPR(OpSize::i64Bit, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));
++    Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0});
++    return CheckedMode::Stop;
++  };
++  auto* Page = CTX->SyscallHandler->CheckedCodePage(Op->PC & ~4095ULL);
++  const auto Offset = Op->PC & 4095;
++  if (!Page || !Op->InstSize || !Op->TableInfo || !Op->TableInfo->OpcodeDispatcher.OpDispatch ||
++      Offset + Op->InstSize > 4096 || Op->PC + Op->InstSize < Op->PC) return Stop();
++  const auto* Bytes = Page + Offset;
++  const unsigned I = (Bytes[0] & 0xf0) == 0x40;
++  if (I >= Op->InstSize) return Stop();
++  const unsigned Opcode = Bytes[I];
++  if (!I && (Opcode == 0x90 || Opcode == 0xeb || Opcode == 0xe9 ||
++             (Opcode >= 0x70 && Opcode <= 0x7f) ||
++             (Opcode == 0x0f && Op->InstSize == 6 && (Bytes[1] & 0xf0) == 0x80))) {
++    if (Opcode != 0x90) {
++      const auto Target = Op->PC + Op->InstSize + Op->Src[0].Literal();
++      if (!Target || !CTX->SyscallHandler->CheckedCodePage(Target & ~4095ULL)) return Stop();
++    }
++    return CheckedMode::Native;
++  }
++  if (Opcode != Op->OPRaw) return Stop();
++  if ((Opcode & 0xf8) == 0xb8) return CheckedMode::Native;
++  if (I + 1 >= Op->InstSize) return Stop();
++  const uint8_t ModRM = Bytes[I + 1];
++  const unsigned Group = (ModRM >> 3) & 7;
++  switch (Opcode) {
++  case 0x81: case 0x83:
++    return ModRM >= 0xc0 && Group != 2 && Group != 3 ? CheckedMode::Native : Stop();
++  case 0xc7: return ModRM >= 0xc0 && Group == 0 ? CheckedMode::Native : Stop();
++  case 0x8d: return ModRM < 0xc0 ? CheckedMode::Native : Stop();
++  case 0x01: case 0x03: case 0x09: case 0x0b: case 0x21: case 0x23: case 0x29: case 0x2b:
++  case 0x31: case 0x33: case 0x39: case 0x3b: case 0x85: case 0x89: case 0x8b:
++    if (ModRM >= 0xc0) return CheckedMode::Native;
++    [[fallthrough]];
++  case 0x88: case 0x8a: case 0x63:
++#ifdef FEXCORE_CHECKED_MEMORY_V1
++    CheckedSuffix = Suffix;
++    if (ModRM < 0xc0 && CheckedMemoryOp(Op, Opcode)) return CheckedMode::Memory;
++#endif
++    break;
++  }
++  return Stop();
++}
++
+ void OpDispatchBuilder::NOPOp(OpcodeArgs) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 435e025..ff66fdd 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -124,2 +124,8 @@ class OpDispatchBuilder final : public IREmitter {
+ public:
++  enum class CheckedMode { Native, Memory, Stop };
++  uint64_t CheckedSuffix {};
++  void CheckedRefund(uint64_t Count);
++  void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count);
++  CheckedMode CheckedFrontendOp(FEXCore::X86Tables::DecodedOp Op, uint64_t Suffix);
++
+   Ref GetNewJumpBlock(uint64_t RIP) {
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index 6035ee7..08a694c 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -42,2 +42,11 @@ enum class SyscallOSABI {
+
++#define FEXCORE_CHECKED_FRONTEND_V1 1
++// Stable per-context storage. The embedding adapter bounds Remaining
++// by its next deadline poll and invalidates cached code after text writes.
++struct CheckedRun {
++  uint64_t Remaining, Stop, Service;
++  const uint8_t* Cancelled;
++  uint64_t FaultAddress{}, FaultWidth{}, FaultPermission{}, CompiledBlocks{};
++};
++
+ struct ExecutableRangeInfo {
+@@ -65,3 +74,5 @@ public:
+   virtual ~SyscallHandler() = default;
++  virtual CheckedRun* GetCheckedRun() { return nullptr; }
++  virtual const uint8_t* CheckedCodePage(uint64_t Page) { return nullptr; }
+
+   virtual uint64_t HandleSyscall(FEXCore::Core::CpuStateFrame* Frame, FEXCore::HLE::SyscallArguments* Args) = 0;

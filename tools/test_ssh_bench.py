@@ -6,6 +6,8 @@ import io
 import json
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -82,6 +84,36 @@ class BenchTests(unittest.TestCase):
                        "--custom-args=--experimental-native-blocks", "--custom-args=--flag 'open"]:
             with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 bench.parse(["host", option])
+
+    def test_shared_host_lease(self):
+        other = self.root / "other-worktree"
+        other.mkdir()
+        path = self.root / "host.lock"
+        probe = [sys.executable, "-B", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import ssh_bench as b; "
+                 "b.HOST_LOCK=sys.argv[2]; b.host_lock().close()",
+                 str(Path(bench.__file__).resolve().parent), str(path)]
+        with patch.object(bench, "HOST_LOCK", path):
+            with bench.host_lock() as lease:
+                child = subprocess.Popen([sys.executable, "-B", "-c", "input()"],
+                                         stdin=subprocess.PIPE, cwd=other, pass_fds=(lease.fileno(),))
+            with child:
+                try:
+                    result = subprocess.run(probe, cwd=other, capture_output=True)
+                    self.assertEqual(result.returncode, 75, result.stderr)
+                    self.assertIn(b"BUSY", result.stderr)
+                finally:
+                    child.communicate(b"done\n", timeout=5)
+            subprocess.run(probe, cwd=other, check=True)
+
+    def test_lock_rejects_symlink(self):
+        path = self.root / "host.lock"
+        target = self.root / "elsewhere"
+        target.write_text("untouched")
+        path.symlink_to(target)
+        with patch.object(bench, "HOST_LOCK", path), self.assertRaises(OSError):
+            bench.host_lock()
+        self.assertEqual(target.read_text(), "untouched")
 
     def test_busy(self):
         with bench.acquire(self.root) as lock:

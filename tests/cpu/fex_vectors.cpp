@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <iostream>
@@ -31,6 +32,10 @@ void compare(Engine& reference, Engine& candidate, Registers start, uint64_t bud
     auto step = [&](uint64_t count, uint64_t breakpoint, Reason reason) {
         auto x = reference.run(a, count, deadline, breakpoint);
         auto y = candidate.run(b, count, deadline, breakpoint);
+        if (x.reason != reason || x.reason != y.reason)
+            std::cerr << "entry=" << start.rip << " expected=" << int(reason)
+                      << " ref=" << int(x.reason) << " " << x.detail
+                      << " trial=" << int(y.reason) << " " << y.detail << '\n';
         check(x.reason == reason && x.reason == y.reason, "exit reason");
         check(x.detail == y.detail && x.trap_pc == y.trap_pc && x.fault_address == y.fault_address,
               "trap or fault mismatch");
@@ -57,6 +62,158 @@ void compare(Engine& reference, Engine& candidate, Registers start, uint64_t bud
     };
     step(budget, stop, expected);
     if (expected == Reason::budget || expected == Reason::stopped) step(64, 0, Reason::service);
+}
+
+// A writable page followed by a protected page in the same host allocation.
+// Make the boundary visible to both the FEX TLB and the reference engine.
+void vector_boundaries(Engine& reference, Engine& candidate) {
+    constexpr uint64_t extent = 4 * page, boundary = 0x204000;
+    constexpr uint64_t entry = code + 2048;
+    std::array<uint8_t, 64> pattern{};
+    for (unsigned i = 0; i < pattern.size(); ++i) pattern[i] = 0xff ^ (11 * i);
+    for (auto* e : {&reference, &candidate}) {
+        e->map(boundary - extent, 2 * extent, 6);
+        e->write(boundary - 32, pattern);
+        e->protect_data(boundary, extent, 4);
+    }
+    auto install = [&](const Bytes& bytes) {
+        for (auto* e : {&reference, &candidate}) e->write(entry, bytes);
+    };
+    auto run = [&](uint64_t address, unsigned budget, Reason reason) {
+        Registers start{.rip = entry, .rdi = data, .rsi = address};
+        compare(reference, candidate, start, budget, reason);
+        std::array<uint8_t, 64> a{}, b{};
+        reference.read(boundary - 32, a);
+        candidate.read(boundary - 32, b);
+        check(a == b, "vector page boundary mismatch");
+    };
+
+    // The checked reference supports aligned VMOVDQA. Check the entire
+    // result after uninterrupted execution and after a one-op budget cut.
+    install({
+        0xc5,0xfd,0x6f,0x06,        // vmovdqa ymm0,[rsi]
+        0xc5,0xfe,0x7f,0x47,0x40,   // vmovdqu [rdi+64],ymm0
+        0xcc,
+    });
+    std::array<uint8_t, 32> aligned{};
+    reference.read(data, aligned);
+    for (unsigned budget : {3u, 1u}) {
+        for (auto* e : {&reference, &candidate}) e->write(data + 64, std::span(pattern).first(32));
+        run(data, budget, budget == 1 ? Reason::budget : Reason::service);
+        std::array<uint8_t, 32> actual{};
+        candidate.read(data + 64, actual);
+        check(actual == aligned, "aligned VMOVDQA payload");
+        run(data + 1, budget, Reason::fault);
+    }
+
+    // The aligned packed-double encoding remains unsupported.
+    install({
+        0xc5,0xfd,0x28,0x07,        // vmovapd ymm0,[rdi]
+        0xc5,0xfe,0x7f,0x47,0x40,   // compare seeded high lanes via vmovdqu
+        0xcc,
+    });
+    run(boundary, 3, Reason::fault);
+    run(boundary, 1, Reason::fault);
+
+    install({
+        0xc5,0xfe,0x6f,0x06,           // vmovdqu ymm0,[rsi] across RW/R
+        0xc5,0xfe,0x7f,0x47,0x40,      // observe all 32 bytes
+        0xc5,0xf8,0x28,0xc0,           // vmovaps xmm0,xmm0 with nonzero upper lanes
+        0xc5,0xfe,0x7f,0x47,0x60,
+        0xc5,0xf8,0x57,0xc0,           // clear lanes before reusing the same destination
+        0xc5,0xfa,0x10,0xc0,           // vmovss xmm0,xmm0,xmm0
+        0xc5,0xfe,0x7f,0x87,0x80,0,0,0,
+        0xcc,
+    });
+    for (unsigned n = 1; n <= 8; ++n)
+        run(boundary - 13, n, n == 8 ? Reason::service : Reason::budget);
+    std::array<uint8_t, 32> packed{};
+    candidate.read(data + 64, packed);
+    check(std::equal(packed.begin(), packed.end(), pattern.begin() + 19), "unaligned packed load");
+
+    // The checked engine delegates VMOVSS/SD memory to legacy SSE.
+    // Seed dirty YMMH in XMM8's parent, cross a linkable branch and
+    // observe the complete register in the same block as the load.
+    for (uint8_t prefix : {0x7a, 0x7b}) {
+        const unsigned width = prefix == 0x7a ? 4 : 8;
+        install({
+            0xc5,0x7e,0x6f,0x07,        // vmovdqu ymm8,[rdi]
+            0xeb,0x00,                  // jump to scalar block
+            0xc5,prefix,0x10,0x06,      // vmovss/sd xmm8,[rsi]
+            0xc5,0x7e,0x7f,0x47,0x40,   // vmovdqu [rdi+64],ymm8
+            0xcc,
+        });
+        std::array<uint8_t, 32> expected{};
+        candidate.read(data, expected);
+        check(std::any_of(expected.begin() + 16, expected.end(), [](uint8_t v) { return v; }),
+              "missing dirty YMMH seed");
+        std::fill_n(expected.begin(), 16, 0);
+        std::copy_n(pattern.begin() + 32, width, expected.begin());
+        for (unsigned n = 0; n < 12; ++n) {
+            run(boundary, 5, Reason::service);
+            candidate.read(data + 64, packed);
+            check(packed == expected, "scalar load lost YMMH or merged stale XMM bits");
+        }
+        for (unsigned n = 1; n < 5; ++n) run(boundary, n, Reason::budget);
+        run(boundary + extent, 5, Reason::fault);
+        run(boundary + extent - width + 1, 5, Reason::fault);
+    }
+
+    for (uint8_t prefix : {0xf8, 0xf9}) {
+        install({
+            0xc5,0xfe,0x6f,0x37,          // vmovdqu ymm6,[rdi]
+            0xc5,prefix,0x13,0x36,        // vmovlps/lpd [rsi],xmm6
+            0xc5,0xfe,0x7f,0x77,0x40,     // observe the unchanged source
+            0xcc,
+        });
+        std::array<uint8_t, 32> source{};
+        candidate.read(data, source);
+        // The store aliases lane 1 of the original guest load. XMM6
+        // and RSI also use the same index in distinct register files.
+        run(data + 8, 4, Reason::service);
+        candidate.read(data + 64, packed);
+        check(packed == source, "low move corrupted its source");
+        for (auto* e : {&reference, &candidate}) e->write(data, source);
+        for (unsigned n = 1; n <= 4; ++n) {
+            for (auto* e : {&reference, &candidate}) e->write(boundary - 32, pattern);
+            run(boundary - 8, n, n == 4 ? Reason::service : Reason::budget);
+            auto expected = pattern;
+            std::copy_n(source.begin(), 8, expected.begin() + 24);
+            std::array<uint8_t, 64> actual{};
+            candidate.read(boundary - 32, actual);
+            check(actual == expected, "incorrect low move extent");
+        }
+        run(boundary - 4, 4, Reason::fault);
+        run(boundary, 4, Reason::fault);
+    }
+    for (uint8_t prefix : {0xfa, 0xfb}) {
+        const unsigned width = prefix == 0xfa ? 4 : 8;
+        install({
+            0xc5,0xf8,0x57,0xc0,
+            0xc5,prefix,0x10,0x06,       // vmovss/sd xmm0,[rsi]
+            0xc5,0xfe,0x7f,0x47,0x40,    // expose any accidental wide read
+            0xc5,0xfe,0x6f,0x0f,
+            0xc5,prefix,0x11,0x0e,       // store exactly to the page end
+            0xcc,
+        });
+        for (unsigned n = 1; n <= 6; ++n) {
+            for (auto* e : {&reference, &candidate}) e->write(boundary - 32, pattern);
+            run(boundary - width, n, n == 6 ? Reason::service : Reason::budget);
+            candidate.read(data + 64, packed);
+            check(std::equal(packed.begin(), packed.begin() + width, pattern.begin() + 32 - width),
+                  "narrow load payload");
+        }
+    }
+    install({
+        0xc5,0xfe,0x6f,0x07,
+        0xc5,0xfe,0x7f,0x06, // vmovdqu [rsi],ymm0
+        0xcc,
+    });
+    run(boundary - 32, 3, Reason::service);
+    run(boundary - 16, 3, Reason::fault);
+    run(boundary, 3, Reason::fault);
+    for (auto* e : {&reference, &candidate}) e->protect_data(boundary, extent, 6);
+    run(boundary - 16, 3, Reason::service);
 }
 
 void differential(bool aot) {
@@ -92,6 +249,28 @@ void differential(bool aot) {
         0x48,0x39,0xc8, 0x48,0x85,0xd2, // only the last flags survive
         0xc5,0xf8,0x57,0xc0, 0x9c,0x59,0xcc,
     });
+    const auto moves = code + program.size();
+    program.insert(program.end(), {
+        0xc5,0xfe,0x6f,0x07,            // vmovdqu ymm0,[rdi]
+        0xc5,0xfc,0x29,0xc2,            // vmovaps ymm2,ymm0
+        0xc5,0xfc,0x11,0x57,0x41,       // vmovups [rdi+65],ymm2
+        0xc5,0xf0,0x57,0xc9,            // vxorps xmm1,xmm1,xmm1
+        0xc5,0xf8,0x10,0x4f,0x20,       // vmovups xmm1,[rdi+32]
+        0xc5,0xf2,0x10,0xca,            // vmovss xmm1,xmm1,xmm2
+        0xc5,0xfe,0x7f,0x4f,0x60,       // inspect merge and cleared YMMH
+        0xc5,0xfb,0x10,0x4f,0x10,       // vmovsd xmm1,[rdi+16]
+        0xc5,0xfe,0x7f,0x8f,0x80,0,0,0,
+        0xc5,0xfa,0x11,0x87,0xa0,0,0,0, // vmovss [rdi+160],xmm0
+        0xc5,0xfa,0x10,0x07,            // narrow load with nonzero prior YMMH
+        0xc5,0xfe,0x7f,0x87,0xc0,0,0,0,
+        0xcc,
+    });
+    const auto indexed = code + program.size();
+    program.insert(program.end(), {
+        0xc4,0x21,0x7c,0x10,0x04,0x0f, // vmovups ymm8,[rdi+r9]
+        0xc5,0x7c,0x11,0x87,0x00,1,0,0, // vmovups [rdi+256],ymm8
+        0xcc,
+    });
     std::array<uint8_t, 64> seed{};
     for (unsigned i = 0; i < seed.size(); ++i) seed[i] = 3 + 7 * i;
     for (auto* engine : {reference.get(), candidate.get()}) {
@@ -121,9 +300,23 @@ void differential(bool aot) {
     for (auto* engine : {reference.get(), candidate.get()})
         engine->write(overwrite + 5, Bytes{0xd0});
     compare(*reference, *candidate, start, 32, Reason::service);
+    start.rip = moves;
+    compare(*reference, *candidate, start, 32, Reason::service);
+    for (unsigned n = 1; n <= 12; ++n) compare(*reference, *candidate, start, n, Reason::budget);
+    start.rip = indexed;
+    start.r9 = 13;
+    compare(*reference, *candidate, start, 32, Reason::service);
+    start.r9 = page - 16;
+    compare(*reference, *candidate, start, 32, Reason::fault);
     start.rip = fault;
     start.rax = 0x200000;
     for (unsigned i = 0; i < 8; ++i) compare(*reference, *candidate, start, 16, Reason::fault);
+    vector_boundaries(*reference, *candidate);
+    // The replacement tests invalidate every PC slot. Revisit unchanged
+    // launch code so the persisted entry plan has a reusable seed.
+    start.rip = code;
+    start.rax = 0x7fffffffffffffff;
+    compare(*reference, *candidate, start, 32, Reason::service);
 }
 }
 

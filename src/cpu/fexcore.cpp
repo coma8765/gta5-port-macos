@@ -1,18 +1,26 @@
 #include "fexcore.hpp"
+#include "fex_code.hpp"
 #include "fex_profile.hpp"
 #include "fex_state.hpp"
-#include "fex_operand.hpp"
+#include "fex_address.hpp"
 #include "fex_fp.hpp"
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <charconv>
 #include <chrono>
+#include <mach/mach_time.h>
+#include <algorithm>
+#include <atomic>
 #include <cfenv>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <string_view>
 #include <string>
@@ -24,22 +32,70 @@ uint64_t now() {
     using namespace std::chrono;
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
+// Keep both samples around every FEX entry, including private trap exits.
+// Convert cumulative ticks only at reporting boundaries so the hot path
+// need not scale a monotonic timestamp twice for each short fragment.
+uint64_t ticks_to_ns(uint64_t ticks) {
+    static const auto scale = [] {
+        mach_timebase_info_data_t ratio{};
+        if (mach_timebase_info(&ratio) != KERN_SUCCESS || !ratio.denom) std::terminate();
+        return ratio;
+    }();
+    return static_cast<unsigned __int128>(ticks) * scale.numer / scale.denom;
+}
+bool continuous_requested() {
+    const char* v = std::getenv("PS5_FEX_CONTINUOUS");
+    return v && std::string_view(v) == "1";
+}
 struct ConfigLifetime {
     ConfigLifetime() {
         Config::Initialize();
         Config::Load();
         Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
+        if (continuous_requested()) {
+            const auto* multi = std::getenv("PS5_FEX_MULTIBLOCK");
+            Config::Set(Config::CONFIG_MULTIBLOCK, multi && std::string_view(multi) == "1" ? "1" : "0");
+        }
     }
     ~ConfigLifetime() { Config::Shutdown(); }
 };
 
 struct Hooks final : HLE::SyscallHandler {
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    FexMemory* guest{};
+    HLE::CheckedRun run{};
+    HLE::CheckedRun* GetCheckedRun() override { return guest ? &run : nullptr; }
+    uint64_t CheckedMemoryTable() const override { return guest ? guest->checked_table() : 0; }
+    const uint8_t* CheckedCodePage(uint64_t page) override {
+        return guest && !(page & 4095) ? guest->text(page) : nullptr;
+    }
+#endif
+#ifdef PS5_FEX_CHECKED_IR
+#if !defined(FEXCORE_INLINE_MOVE_V2) || FEXCORE_INLINE_MOVE_V2 != 1
+#error PS5_FEX_CHECKED_IR requires the FEX build with experiments/fex/runtime.patch
+#endif
+    // Compile-time only. A private RIP always names one immutable recipe.
+    std::unordered_map<uint64_t, HLE::CheckedMove> moves;
+    bool UsesInlineCheckedMoves() const override {
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+        if (guest) return false;
+#endif
+        return true;
+    }
+    const HLE::CheckedMove* QueryCheckedMove(uint64_t pc) override {
+        auto it = moves.find(pc);
+        return it == moves.end() ? nullptr : &it->second;
+    }
+#endif
     uint64_t base{}, length{};
     Hooks() { OSABI = HLE::SyscallOSABI::OS_GENERIC; }
     uint64_t HandleSyscall(Core::CpuStateFrame*, HLE::SyscallArguments*) override {
         std::terminate(); // Unreachable in the admitted grammar.
     }
-    HLE::ExecutableRangeInfo QueryGuestExecutableRange(Core::InternalThreadState*, uint64_t) override {
+    HLE::ExecutableRangeInfo QueryGuestExecutableRange(Core::InternalThreadState*, uint64_t address) override {
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+        if (guest) return {address & ~4095ULL, 4096, false};
+#endif
         return {base, length, false};
     }
     std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(
@@ -47,30 +103,57 @@ struct Hooks final : HLE::SyscallHandler {
 };
 
 struct Fragment {
-    alignas(64) uint8_t bytes[128]{};
+    // Points into the local emission buffer until the fragment is interned.
+    uint8_t* bytes{};
     FexRegs regs{};
     uint8_t source[64]{};
     unsigned size{}, emitted{}, count{};
-    struct Access { FexOperand op; unsigned offset{}, scratch{}; };
+    unsigned wide_moves{};
+    struct Access { FexOperand op; unsigned offset{}, scratch{}; bool forwarded{}; unsigned output{}; };
     std::array<Access, 4> accesses{};
     unsigned nmem{}, terminal{};
     int32_t displacement{};
     bool entered{}, precompiled{}, conditional{}, call{}, ret{};
     FexFloat fp{};
+    uint16_t zero_high{};
+#ifdef PS5_FEX_CHECKED_IR
+    // A miss commits exactly the prefix preceding this private marker.
+    struct Marker {
+        HLE::CheckedMove move;
+        FexRegs prefix;
+        unsigned offset, guest_bytes, count, accesses, wide;
+    };
+    std::vector<Marker> ir;
+#endif
     // Optional private chain of eight copies with a precise exit per copy.
     std::vector<uint8_t> loop;
     bool loop_entered{};
+    uint8_t prefix[4 + 16]{};
+    bool prefix_entered{};
 };
 
 // A positive length proves a complete instruction with no guest memory,
 // segment, trap, PC-relative or control-flow operand. Never pass unchecked
 // trailing bytes to FEX, including at the end of a guest page.
-unsigned decode(const uint8_t* p, FexRegs& r) {
+unsigned decode(const uint8_t* p, FexRegs& r, uint16_t* zero_high = nullptr) {
     unsigned i = 0;
+    const bool word = p[0] == 0x66;
+    if (word) ++i;
     const bool vex = p[0] == 0xc4 || p[0] == 0xc5;
     unsigned ext = 0, control = 0;
     if (vex) {
         if (p[0] == 0xc4) {
+            if ((p[1] & 31) == 3 && (p[2] & 0x87) == 1 && p[3] == 0x21 && p[4] >= 0xc0) {
+                // VINSERTPS xmm,xmm,xmm,imm8. Include the immediate in the
+                // span check and the emitted stream. FEX applies the mask
+                // after insertion and clears the high half of the full YMM.
+                const unsigned lhs = (~p[2] >> 3) & 15;
+                const unsigned rhs = (p[4] & 7) | ((~p[1] & 0x20) >> 2);
+                const unsigned dst = ((p[4] >> 3) & 7) | ((~p[1] & 0x80) >> 4);
+                r.vread |= ((1u << lhs) | (1u << rhs)) & ~r.vwrite;
+                r.vwrite |= 1u << dst;
+                return 6;
+            }
             if ((p[1] & 31) != 1) return 0;
             ext = (~p[1] >> 5) & 7;
             control = p[2];
@@ -80,8 +163,27 @@ unsigned decode(const uint8_t* p, FexRegs& r) {
             control = p[1];
             i = 2;
         }
-    } else if ((p[0] & 0xf0) == 0x40) ext = p[i++];
+    } else if ((p[i] & 0xf0) == 0x40) ext = p[i++];
     const auto op = p[i++];
+    if (!vex) {
+        // Accumulator forms have no ModRM. AL/AX preserve the upper
+        // bits through the full RAX input. REX.W uses sign-extended imm32.
+        // ADC/SBB consume CF and cannot enter this flag-independent path.
+        const unsigned family = op & 0xfe;
+        switch (family) {
+        case 0x04: case 0x0c: case 0x24: case 0x2c: // ADD, OR, AND, SUB
+        case 0x34: case 0x3c: case 0xa8:           // XOR, CMP, TEST
+            // Keep redundant and mixed prefixes on the reference decoder.
+            if ((ext && (word || ext != 0x48)) || (!(op & 1) && (word || ext))) return 0;
+            r.read |= 1u & ~r.write;
+            if (family != 0x3c && family != 0xa8) r.write |= 1u;
+            r.flags = true;
+            r.logical = family == 0x0c || family == 0x24 || family == 0x34 || family == 0xa8;
+            return i + (!(op & 1) ? 1 : word ? 2 : 4);
+        default:
+            if (word && ((ext & 8) || (op != 0x89 && op != 0x8b))) return 0;
+        }
+    }
     if (!vex && op >= 0xb8 && op <= 0xbf) {
         r.write |= 1u << ((op & 7) | ((ext & 1) << 3));
         return i + (ext & 8 ? 8 : 4);
@@ -101,7 +203,20 @@ unsigned decode(const uint8_t* p, FexRegs& r) {
         } else if ((control & 127) == 0x79 && op == 0x7e) {
             r.vread |= reg & ~r.vwrite;
             r.write |= rm;
-        } else return 0;
+        } else {
+            const unsigned dst = (op == 0x11 || op == 0x29 || op == 0x7f) ? rm : reg;
+            const auto move = vex_move(op, control, true, std::countr_zero(dst));
+            if (!move.width) return 0;
+            if (move.width < 32) {
+                // Unicorn may decode a narrow move as SSE and retain YMMH.
+                // Check the original destination before any side effects.
+                if (!zero_high || (r.vwrite & dst)) return 0;
+                *zero_high |= dst;
+                r.vread |= dst;
+            }
+            r.vread |= (move.store ? reg : rm) & ~r.vwrite;
+            r.vwrite |= dst;
+        }
     } else {
         if (op == 0x81 || op == 0x83 || op == 0xc7) {
             const auto sub = (modrm >> 3) & 7;
@@ -119,7 +234,8 @@ unsigned decode(const uint8_t* p, FexRegs& r) {
         }
         switch (op) {
         case 0x89: case 0x8b:
-            r.read |= (op == 0x89 ? reg : rm) & ~r.write;
+            // A word move merges the low 16 bits with the old destination.
+            r.read |= (word ? (reg | rm) : (op == 0x89 ? reg : rm)) & ~r.write;
             r.write |= op == 0x89 ? rm : reg;
             break;
         case 0x01: case 0x03: case 0x09: case 0x0b: case 0x21: case 0x23:
@@ -184,43 +300,70 @@ void optimize(Fragment& b) {
     }
 }
 
-// Lower a stack operation without giving FEX the guest RSP as a pointer.
-// The only data address in the generated code is a checked scratch GPR.
-// A return target is just a guest value until the next dispatch preflight.
+// Preflight every slot relative to the original RSP. Only pointers are
+// prepared here. FEX performs the actual loads and stores in program order,
+// including a POP that reads a just-pushed value. A failed preflight falls
+// back at the original PC before any changes have been made.
 bool stack_op(Fragment& b, const uint8_t* p, unsigned span) {
-    const bool call = p[0] == 0xe8, ret = p[0] == 0xc3;
-    const unsigned prefix = p[0] == 0x41;
-    if (span <= prefix) return false;
-    const uint8_t op = p[prefix];
-    if (!call && !ret && (op & 0xf0) != 0x50) return false;
-    const unsigned reg = call || ret ? 14 : (op & 7) + prefix * 8;
-    if (reg == 4 || (call && span < 5)) return false;
-    const bool push = call || (!ret && op < 0x58);
-    const unsigned scratch = reg == 15 ? 11 : 15;
-    b.size = call ? 5 : 1 + prefix;
-    b.count = 1;
-    b.call = call;
-    b.ret = ret;
-    if (call) std::memcpy(&b.displacement, p + 1, 4);
-    if (call || ret) b.terminal = b.size;
-    b.regs.read = b.regs.write = 1u << 4;
-    if (!call && !ret) (push ? b.regs.read : b.regs.write) |= 1u << reg;
-    FexOperand m;
-    m.base = 4;
-    m.width = 8;
-    m.store = push;
-    m.displacement = push ? -8 : 0;
-    b.accesses[b.nmem++] = {m, 0, scratch};
-    b.bytes[0] = 0x49 | ((reg & 8) >> 1);
-    b.bytes[1] = push ? 0x89 : 0x8b;
-    b.bytes[2] = ((reg & 7) << 3) | (scratch & 7);
-    // lea rsp,[rsp +/- 8] leaves condition codes unchanged.
-    b.bytes[3] = 0x48;
-    b.bytes[4] = 0x8d;
-    b.bytes[5] = 0x64;
-    b.bytes[6] = 0x24;
-    b.bytes[7] = push ? 0xf8 : 8;
-    b.emitted = 8;
+    int delta = 0;
+    FexRegs regs{};
+    regs.read = regs.write = 1u << 4;
+    while (b.size < span && b.nmem < b.accesses.size()) {
+        const auto* q = p + b.size;
+        const unsigned prefix = q[0] == 0x41;
+        if (span - b.size <= prefix) break;
+        const bool call = q[0] == 0xe8, ret = q[0] == 0xc3;
+        const uint8_t op = q[prefix];
+        if (!call && !ret && (op & 0xf0) != 0x50) break;
+        // Calls use a temporary return address in R14. Dispatch restores
+        // R14 after a return as well, so never alias a preceding stack op.
+        if ((call || ret) && ((regs.read | regs.write) & (1u << 14))) break;
+        const unsigned reg = call || ret ? 14 : (op & 7) + prefix * 8;
+        if (reg == 4 || (call && span - b.size < 5)) break;
+        const bool push = call || (!ret && op < 0x58);
+        if (!call && !ret) {
+            if (push) regs.read |= (1u << reg) & ~regs.write;
+            else regs.write |= 1u << reg;
+        }
+        FexOperand m;
+        m.reg = reg;
+        m.base = 4;
+        m.width = 8;
+        m.store = push;
+        m.displacement = delta - (push ? 8 : 0);
+        delta += push ? -8 : 8;
+        b.accesses[b.nmem++] = {m, b.size};
+        b.size += call ? 5 : 1 + prefix;
+        ++b.count;
+        if (call || ret) {
+            b.call = call;
+            b.ret = ret;
+            if (call) std::memcpy(&b.displacement, q + 1, 4);
+            b.terminal = call ? 5 : 1;
+            break;
+        }
+    }
+    if (!b.count) return false;
+    b.regs = regs;
+    // At most four guest operands leave at least eight encodable scratch
+    // registers. Exclude RSP/R12 and RBP/R13 to avoid SIB and disp32.
+    unsigned free = 0xcfcf & ~(regs.read | regs.write);
+    if (b.call || b.ret) free &= ~(1u << 14);
+    for (unsigned i = 0; i < b.nmem; ++i) {
+        auto& a = b.accesses[i];
+        a.scratch = std::bit_width(free) - 1;
+        free &= ~(1u << a.scratch);
+        a.output = b.emitted;
+        b.bytes[b.emitted++] = 0x48 | ((a.op.reg & 8) >> 1) | (a.scratch >> 3);
+        b.bytes[b.emitted++] = a.op.store ? 0x89 : 0x8b;
+        b.bytes[b.emitted++] = ((a.op.reg & 7) << 3) | (a.scratch & 7);
+    }
+    if (delta) {
+        // One flag-preserving RSP adjustment for the whole sequence.
+        const uint8_t lea[]{0x48, 0x8d, 0x64, 0x24, static_cast<uint8_t>(delta)};
+        std::memcpy(b.bytes + b.emitted, lea, sizeof(lea));
+        b.emitted += sizeof(lea);
+    }
     b.bytes[b.emitted] = 0xcc;
     std::memcpy(b.source, p, b.size);
     return true;
@@ -256,27 +399,90 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             break;
         }
         auto regs = b.regs;
-        n = decode(p, regs);
+        auto zero_high = b.zero_high;
+        n = decode(p, regs, &zero_high);
         if (n) {
             if (n > left || ((regs.read | regs.write) & reserved)) break;
             std::memcpy(b.bytes + b.emitted, p, n);
             b.emitted += n;
             b.regs = regs;
+            b.zero_high = zero_high;
         } else if (auto m = decode_operand({p, left}); m.length) {
-            // An address produced here must be checked after its producer
-            // executes, never against stale inputs.
-            const unsigned addresses = (1u << m.base) | (1u << m.index);
-            if ((addresses & b.regs.write) || b.nmem == b.accesses.size()) break;
-            const unsigned occupied = m.inputs | (1u << m.reg);
+            if (!b.count && m.legacy_scalar_load()) {
+                // Reference memory FMA is unsupported. Combine an explicit
+                // scalar load and its register consumer, never a guest mFMA.
+                const auto fp = decode_float({p + m.length, left - m.length});
+                if (fp.length && fp.rhs == m.reg && fp.dest != m.reg && fp.lhs != m.reg &&
+                    m.width == (fp.fp64 ? 8u : 4u)) {
+                    b.fp = fp;
+                    b.size = m.length + fp.length;
+                    b.count = 2;
+                    b.regs.read = m.inputs;
+                    b.regs.vread = fp.inputs;
+                    b.regs.vwrite = (1u << fp.dest) | (1u << m.reg);
+                    // The helper updates only the loaded XMM. Its YMMH
+                    // remains an input, also on a partial VMOV commit.
+                    b.regs.vread |= 1u << m.reg;
+                    b.accesses[b.nmem++].op = m;
+                    break;
+                }
+            }
+            if (b.nmem == b.accesses.size()) break;
+            const unsigned dependencies = ((1u << m.base) | (1u << m.index)) & b.regs.write;
+#ifdef PS5_FEX_CHECKED_IR
+            // Only checked IR may dereference these dependent operands.
+            // Emit private FWAIT markers, never the guest memory op itself.
+            if (dependencies && !m.vex && (m.opcode == 0x89 || m.opcode == 0x8b) &&
+                !m.relative && !((m.inputs | (1u << m.reg)) & reserved) &&
+                (m.width == 4 || m.width == 8) && !b.prefix[0]) {
+                if (b.ir.size() == 4) break;
+                b.ir.push_back({{0, m.displacement, m.base, m.index, m.shift,
+                                 uint8_t(m.reg), uint8_t(m.width), m.store},
+                                b.regs, b.emitted, b.size, b.count, b.nmem, b.wide_moves});
+                b.regs.read |= m.inputs & ~b.regs.write;
+                if (!m.store) b.regs.write |= 1u << m.reg;
+                b.bytes[b.emitted++] = 0x9b;
+                b.size += m.length;
+                ++b.count;
+                continue;
+            }
+#endif
+            if (dependencies) {
+                if (!b.nmem) break;
+                const auto& prior = b.accesses[b.nmem - 1];
+                // The capture path only reads full 32/64-bit MOV results.
+                if (prior.op.word_move || !FexAddress::can_forward(prior.op, prior.offset, b.size, dependencies)) break;
+            }
+            const unsigned bit = 1u << m.reg;
+            const unsigned occupied = m.inputs | (m.vex ? 0 : bit);
+            const bool guard = m.vex && !m.store && m.width < 32 && !m.legacy_scalar_load();
+            if (guard && (b.regs.vwrite & bit)) break;
             if (occupied & reserved) break;
             // Exclude RSP/R12 (SIB) and RBP/R13 (displacement escape).
             const uint16_t free = 0xcfcf & ~(occupied | reserved | b.regs.read | b.regs.write);
             if (!free) break;
             const unsigned scratch = std::bit_width(free) - 1;
             reserved |= 1u << scratch;
-            b.accesses[b.nmem++] = {m, b.size, scratch};
+            if (dependencies && !b.accesses[b.nmem - 1].op.lea) {
+                // The first instruction is REX MOV reg,[scratch]. Give it
+                // the captured guest value instead of a host pointer.
+                b.bytes[2] |= 0xc0;
+                std::memcpy(b.prefix, b.bytes, 3);
+                b.prefix[3] = 0xcc;
+            }
+            // Keep output pointing at REX for linked scratch relocation.
+            if (m.word_move) b.bytes[b.emitted++] = 0x66;
+            b.accesses[b.nmem++] = {m, b.size, scratch, dependencies != 0, b.emitted};
             b.regs.read |= m.inputs & ~b.regs.write;
-            if (!m.store && !m.compare) b.regs.write |= 1u << m.reg;
+            if (m.vex) {
+                b.wide_moves += m.width == 32;
+                if (guard) {
+                    b.zero_high |= bit;
+                    b.regs.vread |= bit;
+                }
+                if (m.store || m.legacy_scalar_load()) b.regs.vread |= bit & ~b.regs.vwrite;
+                if (!m.store) b.regs.vwrite |= bit;
+            } else if (!m.store && !m.compare) b.regs.write |= bit;
             if (m.arithmetic) {
                 b.regs.flags = true;
                 b.regs.logical = m.opcode == 0x0b || m.opcode == 0x23 ||
@@ -284,15 +490,37 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             }
             // Only this compiler-created ModRM can access host data.
             // LEA moves a guest value, never a host pointer.
-            b.bytes[b.emitted++] = 0x40 | (m.wide ? 8 : 0) |
-                                   ((m.reg & 8) >> 1) | (scratch >> 3);
-            if (m.extended) b.bytes[b.emitted++] = 0x0f;
+            if (m.legacy_scalar_load()) {
+                // FEX's legacy encoding clears the rest of XMM and retains
+                // YMMH, even when a later op uses the full YMM in this block.
+                b.bytes[b.emitted++] = m.width == 4 ? 0xf3 : 0xf2;
+                b.bytes[b.emitted++] = 0x40 | ((m.reg & 8) >> 1) | (scratch >> 3);
+                b.bytes[b.emitted++] = 0x0f;
+            } else if (m.vex) {
+                // Canonical C4 map 0F, inverted R/X/B, no SIB or displacement.
+                b.bytes[b.emitted++] = 0xc4;
+                b.bytes[b.emitted++] = 0xe1 ^ ((m.reg & 8) << 4) ^ ((scratch & 8) << 2);
+                b.bytes[b.emitted++] = m.vex;
+            } else {
+                b.bytes[b.emitted++] = 0x40 | (m.wide ? 8 : 0) |
+                                       ((m.reg & 8) >> 1) | (scratch >> 3);
+                if (m.extended) b.bytes[b.emitted++] = 0x0f;
+            }
             b.bytes[b.emitted++] = m.lea ? 0x8b : m.opcode;
             b.bytes[b.emitted++] = (m.lea ? 0xc0 : 0) | ((m.reg & 7) << 3) | (scratch & 7);
             n = m.length;
         } else {
             if (!b.count) {
                 b.fp = decode_float({p, left});
+                if (!b.fp.length) {
+                    FexOperand access;
+                    b.fp = decode_legacy_float({p, left}, access);
+                    if (b.fp.length) {
+                        b.regs.read = access.inputs;
+                        if (!b.fp.legacy_arithmetic) b.zero_high = 1u << b.fp.dest;
+                        if (access.length) b.accesses[b.nmem++].op = access;
+                    }
+                }
                 if (b.fp.length) {
                     b.size = b.fp.length;
                     b.regs.vread = b.fp.inputs;
@@ -307,9 +535,17 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
     }
     if (!b.count) return false;
     std::memcpy(b.source, src, b.size);
-    if (aot && !b.nmem && !b.terminal && !b.fp.length) optimize(b);
+#ifdef PS5_FEX_CHECKED_IR
+    // Marker RIP and prefix metadata must stay one-to-one. Neither
+    // replicate the stream nor eliminate writes observable on a miss.
+    if (!b.ir.empty()) {
+        b.bytes[b.emitted] = 0xcc;
+        return true;
+    }
+#endif
+    if (aot && !b.zero_high && !b.nmem && !b.terminal && !b.fp.length) optimize(b);
     b.bytes[b.emitted] = 0xcc;
-    bool stable = b.conditional && b.displacement == -int(b.size) && b.count > 1;
+    bool stable = !b.zero_high && b.conditional && b.displacement == -int(b.size) && b.count > 1;
     for (unsigned i = 0; i < b.nmem; ++i) {
         const auto& m = b.accesses[i].op;
         if (((1u << m.base) | (1u << m.index)) & b.regs.write) stable = false;
@@ -331,29 +567,119 @@ struct FexExecutor::Impl {
     FexMemory& memory;
     SignalDelegator signals;
     Hooks hooks;
+    FexCode code;
     fextl::unique_ptr<Context::Context> ctx;
     Core::InternalThreadState* thread{};
     std::vector<std::unique_ptr<Fragment>> pool;
     std::unordered_map<std::string_view, Fragment*> intern;
+    // Private code stays at one address for the lifetime of the FEX context.
+    // An evicted PC slot can discard its link but must never recycle JIT bytes.
+    struct Pair {
+        uint8_t* bytes{};
+        Fragment* tail{};
+        const uint8_t* tail_text{};
+        std::array<uint8_t, 8> scratch{};
+        unsigned from_head{};
+        uint64_t pc{};
+        bool taken{}, entered{};
+        const Fragment* third{};
+        const uint8_t* third_text{};
+        uint64_t third_pc{};
+        unsigned emitted{};
+        bool tail_taken{};
+    };
+    std::vector<std::unique_ptr<Pair>> pairs;
+    uint64_t fused{}, triples{}, packed_ops{}, side_exits{}, memory_links{}, fallthrough_links{};
+#ifdef PS5_FEX_CHECKED_IR
+    uint64_t ir_hits{}, ir_misses{}, ir_continued{}, ir_late_miss{}, ir_linked{}, ir_tail_misses{};
+#endif
     struct Slot {
         uint64_t pc{};
         Fragment* block{};
+        // Positive slots only. Executable mappings are permanent, protect()
+        // can only change data pages, and privileged code writes invalidate
+        // every slot and link. Compare the entire live span before running.
+        const uint8_t* text{};
         unsigned visits{};
+        uint8_t primary_skip{}, hook_skip{};
         Slot* edges[2]{};
+        Pair* pair{};
         bool known{};
         Decline decline{Decline::unsupported};
+        uint8_t short_runs{}, skip{};
+        uint32_t encoding{};
     };
     std::array<Slot, 131072> slots{};
     uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
-             fallback_ns{}, fallback_calls{}, fex_ns{}, block_exits{};
+             fallback_ns{}, fallback_calls{}, fex_ticks{}, block_exits{};
     uint64_t used{}, hits{}, native{}, calls{}, total{}, dispatches{}, fallback{}, elapsed{},
-             start{}, before{}, native_ns{}, cold_ns{}, budgets{}, callbacks{}, rejected{}, short_span{};
+             start{}, before{}, native_ns{}, cold_ticks{}, budgets{}, callbacks{}, rejected{}, short_span{};
+    uint64_t refills{};
     bool aot{}, prepared{};
     FexProfile profile;
     uint64_t compiled{}, precompiled_insns{};
     struct Cost { uint64_t calls{}, instructions{}, ns{}; };
-    std::array<std::array<Cost, size_t(Decline::count)>, size_t(Policy::count)> costs{};
+    // The second half labels retained intervals with the historical probe
+    // boundary. These are exclusive buckets, never extra charges to profit
+    // or a claim that the skipped interval executed that particular opcode.
+    static constexpr size_t reason_count = size_t(Decline::count);
+    std::array<std::array<Cost, 2 * reason_count>, size_t(Policy::count)> costs{};
+    size_t retained_bucket = size_t(Decline::profit); // private adapter has no guest probe
     Cost* current{};
+    std::optional<uint64_t> coverage_after;
+    bool profit = [] {
+        const auto* option = std::getenv("PS5_FEX_PROFIT");
+        return option && std::string_view(option) == "1";
+    }();
+    uint64_t skipped_primary{}, skipped_hook{}, samples{};
+    const bool profile_vex = [] {
+        const auto* option = std::getenv("PS5_FEX_VEX_PROFILE");
+        return option && std::string_view(option) == "1";
+    }();
+    uint32_t declined_key{};
+    std::unordered_map<uint32_t, Cost> vex_costs, opcode_costs;
+    Cost* current_vex{};
+
+    // Diagnostic only. Never inspect a ModRM across the validated source span.
+    static uint32_t vex_key(const uint8_t* src, unsigned span) {
+        const unsigned n = src[0] == 0xc4 ? 3 : 2;
+        if (span <= n) return 0;
+        const unsigned map = n == 3 ? src[1] & 31 : 1;
+        const unsigned ctrl = src[n - 1];
+        const unsigned w = n == 3 && (ctrl & 128);
+        const unsigned form = map == 1 && src[n] == 0x77 ? 3 :
+                              span == n + 1 ? 0 : src[n + 1] >= 0xc0 ? 1 : 2;
+        return (1u << 19) | (map << 14) | (src[n] << 6) | ((ctrl & 7) << 3) | (w << 2) | form;
+    }
+
+    // Only classify the instruction at the declined PC. For a high-lane
+    // guard the guarded move itself can be later in that fragment.
+    static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22, map_0f = 1u << 24;
+    static uint32_t leading_key(const uint8_t* src, unsigned span) {
+        const unsigned end = std::min(span, 15u);
+        unsigned mov_map = 1;
+        for (unsigned i = 0; i < end; ++i) {
+            const unsigned op = src[i];
+            if ((op & 0xf0) == 0x40) continue;
+            switch (op) {
+            case 0x64: mov_map = 5; continue;
+            case 0x65: mov_map = 6; continue;
+            case 0x66: if (mov_map == 1) mov_map = 7; continue;
+            case 0x89: case 0x8b: return (mov_map << 8) | op;
+            case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x67: case 0xf0: case 0xf2: case 0xf3: continue;
+            case 0xc4: case 0xc5: return vex_key(src + i, end - i);
+            case 0x0f:
+                if (++i == end) return 0;
+                if (src[i] == 0x38 || src[i] == 0x3a) {
+                    if (i + 1 == end) return 0;
+                    return (src[i] == 0x38 ? 0x300u : 0x400u) | src[i + 1];
+                }
+                return 0x200u | src[i];
+            default: return 0x100u | op;
+            }
+        }
+        return 0;
+    }
 
     void report(const std::string& label) const {
         static constexpr const char* policies[]{"normal", "repeat_pc", "exit_limit"};
@@ -361,7 +687,7 @@ struct FexExecutor::Impl {
             "unsupported", "unsupported_vex", "unsupported_0f", "unsupported_lock", "code_fetch",
             "mutable_code", "changed_code", "cache_full", "single_step", "checkpoint", "budget", "poll",
             "memory_read", "memory_write", "memory_gpu", "memory_alignment", "fp_mode", "fp_input",
-            "vex_addss", "vex_mulss", "vex_divss", "vex_fma213", "vex_move", "vex_xorps"};
+            "vex_addss", "vex_mulss", "vex_divss", "vex_fma213", "vex_move", "vex_xorps", "profit"};
         static_assert(std::size(policies) == size_t(Policy::count));
         static_assert(std::size(reasons) == size_t(Decline::count));
         std::string row;
@@ -373,13 +699,44 @@ struct FexExecutor::Impl {
                 row += '"';
                 row += policies[i];
                 row += '.';
-                row += reasons[j];
+                if (j >= reason_count) row += "profit.";
+                row += reasons[j % reason_count];
                 row += "\":[";
                 row += std::to_string(c.calls) + "," + std::to_string(c.instructions) +
                        "," + std::to_string(c.ns) + "]";
             }
         }
         std::fprintf(stderr, "FEX_FALLBACK %s {%s}\n", label.c_str(), row.c_str());
+        if (!profile_vex) return;
+        row.clear();
+        static constexpr const char* forms[]{"partial", "reg", "mem", "none"};
+        auto append = [&](uint32_t key, const Cost& cost, const char* reason) {
+            char encoding[64] = "partial";
+            if (key & (1u << 19))
+                std::snprintf(encoding, sizeof(encoding), "m%u.op%02x.pp%u.w%u.l%u.%s",
+                    (key >> 14) & 31, (key >> 6) & 255, (key >> 3) & 3,
+                    (key >> 2) & 1, (key >> 5) & 1, forms[key & 3]);
+            else if (key & 0xfff) {
+                static constexpr const char* maps[]{"", "", "0f", "0f38", "0f3a", "64", "65", "66"};
+                std::snprintf(encoding, sizeof(encoding), "op%s%02x", maps[(key >> 8) & 7], key & 255);
+            }
+            if (!row.empty()) row += ',';
+            row += '"';
+            row += policies[(key >> 20) & 3];
+            row += reason;
+            row += '.';
+            row += encoding;
+            row += "\":[" + std::to_string(cost.calls) + "," + std::to_string(cost.instructions) +
+                   "," + std::to_string(cost.ns) + "]";
+        };
+        for (const auto& [key, cost] : vex_costs) append(key, cost, "");
+        std::fprintf(stderr, "FEX_VEX %s {%s}\n", label.c_str(), row.c_str());
+        row.clear();
+        for (const auto& [key, cost] : opcode_costs)
+            append(key, cost, key & high_guard ? ".vex_move.high_guard" :
+                   key & unhandled_move ? ".vex_move.unhandled" :
+                   key & map_0f ? ".unsupported_0f" : ".unsupported");
+        std::fprintf(stderr, "FEX_OPCODES %s {%s}\n", label.c_str(), row.c_str());
     }
 
     // Diagnostic encoding families only. Never use this to admit an instruction.
@@ -401,9 +758,11 @@ struct FexExecutor::Impl {
         return Decline::unsupported_vex;
     }
 
-    Fragment* plan(uint64_t pc, Decline& decline) {
+    Fragment* plan(uint64_t pc, Decline& decline, Slot* slot = nullptr) {
         Fragment* block{};
+        uint8_t emitted[128]{};
         Fragment b{};
+        b.bytes = emitted;
         const unsigned span = std::min<uint64_t>(64, 4096 - (pc & 4095));
         auto* src = memory.lookup(pc, span, 1);
         if (!src || !memory.immutable(pc, span)) {
@@ -413,10 +772,20 @@ struct FexExecutor::Impl {
         if (!translate(b, src, span, aot)) {
             // Classify the leading encoding only, without extra guest fetches.
             switch (*src) {
-            case 0xc4: case 0xc5: decline = vex_reason(src, span); break;
-            case 0x0f: decline = Decline::unsupported_0f; break;
+            case 0xc4: case 0xc5:
+                decline = vex_reason(src, span);
+                if (profile_vex && slot)
+                    slot->encoding = vex_key(src, span) | (decline == Decline::vex_move ? unhandled_move : 0);
+                break;
+            case 0x0f:
+                decline = Decline::unsupported_0f;
+                if (profile_vex && slot) slot->encoding = leading_key(src, span);
+                break;
             case 0xf0: decline = Decline::unsupported_lock; break;
-            default: decline = Decline::unsupported; break;
+            default:
+                decline = Decline::unsupported;
+                if (profile_vex && slot) slot->encoding = leading_key(src, span);
+                break;
             }
             return nullptr;
         }
@@ -426,21 +795,138 @@ struct FexExecutor::Impl {
         if (auto it = intern.find(key(b)); it != intern.end()) block = it->second;
         else {
             if (used >= 65536) { decline = Decline::cache_full; return nullptr; }
-            block = pool.emplace_back(std::make_unique<Fragment>(b)).get();
+            b.bytes = code.allocate(b.emitted + 1);
+            std::memcpy(b.bytes, emitted, b.emitted + 1);
+            block = pool.emplace_back(std::make_unique<Fragment>(std::move(b))).get();
+#ifdef PS5_FEX_CHECKED_IR
+            register_moves(*block, block->bytes);
+#endif
             ++used;
             intern.emplace(key(*block), block);
         }
+        if (slot) slot->text = src;
         return block;
     }
+    Slot& indexed(uint64_t pc) {
+        return slots[(pc ^ (pc >> 16)) % slots.size()];
+    }
     Slot& lookup(uint64_t pc) {
-        auto& slot = slots[(pc ^ (pc >> 16)) % slots.size()];
+        auto& slot = indexed(pc);
         if (!slot.known || slot.pc != pc) {
             slot = {pc};
-            slot.block = plan(pc, slot.decline);
+            slot.block = plan(pc, slot.decline, &slot);
             slot.known = true;
         }
         return slot;
     }
+#ifdef PS5_FEX_CHECKED_IR
+    // FEX queries by private RIP. Every copy needs its own recipes even
+    // though the checked MOVs use the same guest registers after relocation.
+    void register_moves(const Fragment& block, const uint8_t* bytes) {
+        for (const auto& op : block.ir) {
+            auto recipe = op.move;
+            recipe.Table = memory.checked_table();
+            const auto marker = reinterpret_cast<uint64_t>(bytes + op.offset);
+            if (!hooks.moves.emplace(marker, recipe).second)
+                throw std::logic_error("fex_ir_marker_alias");
+        }
+    }
+#endif
+    void link(Slot& slot, const Slot& next, bool taken) {
+        if (!next.block || &slot == &next || pairs.size() == 4096) return;
+        const auto& head = *slot.block;
+        const auto& tail = *next.block;
+        // A tail can use ordinary checked pointers, but cannot capture a
+        // speculative MOV or depend on a register whose value isn't known.
+        if (head.fp.length || head.call || head.ret || !head.loop.empty() ||
+            tail.fp.length || tail.call || tail.ret || !tail.emitted || !tail.loop.empty() ||
+            tail.prefix[0] || (head.regs.vwrite & tail.zero_high)) return;
+        unsigned from_head = 0;
+        for (unsigned i = 0; i < tail.nmem; ++i) {
+            const auto& a = tail.accesses[i];
+            if (!a.op.length) return; // stack operation
+            const unsigned dep = ((1u << a.op.base) | (1u << a.op.index)) & head.regs.write;
+            if (!dep) continue;
+            // LEA produces a guest value during preflight, even when the
+            // intervening branch is still unresolved. Never read host RAM here.
+            if (!head.nmem || a.forwarded) return;
+            const auto& last = head.accesses[head.nmem - 1];
+            if (!last.op.lea || last.offset + last.op.length + head.terminal != head.size ||
+                dep != (1u << last.op.reg)) return;
+            from_head |= 1u << i;
+        }
+        // All scratch pointers are injected before either fragment runs.
+        // Reallocate them as one set, excluding both fragments' guest GPRs.
+        unsigned free = 0xcfcf & ~(head.regs.read | head.regs.write | tail.regs.read | tail.regs.write);
+        if (unsigned(std::popcount(free)) < head.nmem + tail.nmem) return;
+        // A slot edge is only a hint: collisions may already have changed
+        // its tag. Require one observed edge and rederive its exact PC.
+        const bool onward = next.edges[1] != nullptr;
+        const Slot* third = next.edges[onward];
+        const uint64_t expected = next.pc + tail.size + (onward ? tail.displacement : 0);
+        if (third && !next.edges[!onward] && third->known && third->pc == expected &&
+            third->block && third->visits >= 2 && (tail.conditional || onward == bool(tail.terminal))) {
+            const auto& f = *third->block;
+            unsigned spare = free & ~(f.regs.read | f.regs.write);
+            // No speculative data reads, additional address guards or
+            // internal exits in the final register-only successor.
+            if (f.emitted && !f.nmem && !f.fp.length && !f.terminal && !f.zero_high &&
+#ifdef PS5_FEX_CHECKED_IR
+                f.ir.empty() &&
+#endif
+                unsigned(std::popcount(spare)) >= head.nmem + tail.nmem) free = spare;
+            else third = nullptr;
+        } else third = nullptr;
+        auto& pair = *pairs.emplace_back(std::make_unique<Pair>());
+        pair.from_head = from_head;
+        pair.pc = next.pc;
+        pair.tail = next.block;
+        pair.tail_text = next.text;
+        pair.taken = taken;
+        pair.emitted = head.emitted + tail.emitted;
+        if (third) {
+            pair.third = third->block;
+            pair.third_pc = third->pc;
+            pair.third_text = third->text;
+            pair.tail_taken = onward;
+            pair.emitted += pair.third->emitted;
+        }
+        pair.bytes = code.allocate(pair.emitted + 1);
+        std::memcpy(pair.bytes, head.bytes, head.emitted);
+        // Jcc +1 skips the private side exit. Invert Jcc when the observed
+        // hot successor was fall-through. The opposite arm still traps.
+        if (head.conditional && !taken) pair.bytes[head.emitted - 3] ^= 1;
+        std::memcpy(pair.bytes + head.emitted, tail.bytes, tail.emitted + 1);
+        if (third) {
+            auto* suffix = pair.bytes + head.emitted + tail.emitted;
+            if (tail.conditional && !onward) suffix[-3] ^= 1;
+            std::memcpy(suffix, pair.third->bytes, pair.third->emitted + 1);
+        }
+        // Only patch compiler-generated REX.B / inverted VEX.B and ModRM.rm.
+        // No register encoding selected here can introduce SIB or disp32.
+        auto relocate = [&](const Fragment& f, uint8_t* bytes, unsigned base) {
+            for (unsigned i = 0; i < f.nmem; ++i) {
+                const auto& a = f.accesses[i];
+                const unsigned reg = std::bit_width(free) - 1;
+                free &= ~(1u << reg);
+                pair.scratch[base + i] = reg;
+                auto* p = bytes + a.output;
+                if (a.op.legacy_scalar_load()) p[1] = (p[1] & ~1) | (reg >> 3);
+                else if (a.op.vex) p[1] = (p[1] & ~0x20) | ((~reg & 8) << 2);
+                else p[0] = (p[0] & ~1) | (reg >> 3);
+                auto& modrm = p[a.op.vex ? 4 : a.op.extended ? 3 : 2];
+                modrm = (modrm & ~7) | (reg & 7);
+            }
+        };
+        relocate(head, pair.bytes, 0);
+        relocate(tail, pair.bytes + head.emitted, head.nmem);
+#ifdef PS5_FEX_CHECKED_IR
+        register_moves(head, pair.bytes);
+        register_moves(tail, pair.bytes + head.emitted);
+#endif
+        slot.pair = &pair;
+    }
+
     template<class Stop> void precompile(Stop stop) {
         prepared = true;
         const auto start_time = now();
@@ -490,8 +976,295 @@ struct FexExecutor::Impl {
         for (auto [visits, pc] : ranked) entries.push_back(pc);
         profile.save(entries);
     }
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    // Older dependencies reject every VEX prefix. For a VEX-capable
+    // frontend let the decoder decide which forms are safe.
+    static bool guest_vex_exit(uint8_t first) {
+#ifdef FEXCORE_CHECKED_VEX_V1
+        return false;
+#else
+        return first == 0xc4 || first == 0xc5;
+#endif
+    }
+
+    // Refuse only the backend transition. The untouched Unicorn context
+    // still performs its original fetch, stop, budget, cancellation, service
+    // and fault checks. No guest state or instruction charge is cached.
+    bool retained_primary(uc_engine* uc, Run& r) {
+        if (uc_reg_read(uc, UC_X86_REG_RIP, &r.pc) != UC_ERR_OK)
+            throw std::runtime_error("fex_guest_rip");
+        auto& slot = indexed(r.pc);
+        if (!slot.known || slot.pc != r.pc || !slot.primary_skip) return false;
+        --slot.primary_skip;
+        retained_bucket = reason_count + size_t(slot.decline);
+        ++skipped_primary;
+        r.decline = Decline::profit;
+        return true;
+    }
+
+    void train_guest_span(Run& r, uint64_t pc, uint64_t retired, uint64_t elapsed) {
+        // Same cost model as the private adapter. Charge the additional
+        // crossing for probes from live TCG. Only retry repeated exit PCs
+        // when the measured span paid for the next crossing as well.
+        ++samples;
+        const uint64_t work = retired * 4;
+        r.profitable_reentry = work > elapsed + 200;
+        auto& slot = indexed(pc);
+        if (!slot.known || slot.pc != pc) {
+            slot = {pc};
+            slot.known = true;
+        }
+        if (work > elapsed + (r.primary ? 0 : 200)) {
+            slot.short_runs = slot.hook_skip = slot.primary_skip = 0;
+            return;
+        }
+        // Require two short observations to avoid learning compilation
+        // cost. A zero-length unsupported probe can be skipped immediately.
+        if (!retired || slot.short_runs) {
+            // Exponentially back off persistently short spans, but keep
+            // probing periodically. A profitable sample resets both timers.
+            if (slot.short_runs < 3) ++slot.short_runs;
+            slot.hook_skip = 255;
+            if (r.primary) {
+                // The probe may have retired a prefix at this entry and
+                // declined at a different PC. Keep its cause with the
+                // primary timer, independent of later hook observations.
+                slot.decline = r.decline;
+                slot.primary_skip = !retired ? 255 : (32u << slot.short_runs) - 1;
+            }
+        } else ++slot.short_runs;
+    }
+
+    // The checked frontend uses guest RIP throughout. The engine owner
+    // serializes publication of mappings, code writes, and guest execution.
+    // Never dispatch a private fragment through the guest-address context.
+    Boundary continuous(uc_engine* uc, Run& r, uint32_t flags) {
+        auto& run = hooks.run;
+        auto& frame = *thread->CurrentFrame;
+        auto& cpu = frame.State;
+        const auto initial = r.remaining;
+        const auto entry = r.pc;
+        bool train = false;
+        const auto start = now();
+        bool imported = false;
+#ifdef FEXCORE_CHECKED_VEX_V1
+        // Keep full YMM values across linked blocks, deadline polls and
+        // checked refills. A fresh Unicorn handoff invalidates that residency.
+        run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
+#endif
+        fenv_t env;
+        auto leave = [&](Boundary boundary) {
+            if (imported) {
+                fesetenv(&env);
+                if (r.remaining != initial) {
+                    FexExit out{r.pc, flags, nullptr};
+                    FexRegs outputs{.write = 0xffff, .flags = true};
+#ifdef FEXCORE_CHECKED_VEX_V1
+                    outputs.vwrite = static_cast<uint16_t>(run.VectorDirty);
+#endif
+                    if (!transfer(uc, *ctx, thread, outputs, &out))
+                        throw std::runtime_error("fex_guest_export");
+                }
+            }
+            const auto elapsed = now() - start;
+            native_ns += elapsed;
+            if (profit && train) train_guest_span(r, entry, initial - r.remaining, elapsed);
+            return boundary;
+        };
+        auto decline = [&](Decline why) {
+            r.decline = why;
+            return leave(Boundary::fallback);
+        };
+        unsigned retries = 0;
+        for (;;) {
+            const auto* code = r.pc ? memory.text(r.pc) : nullptr;
+            if (!code) return decline(Decline::code_fetch);
+            if (r.pc == r.stop || r.pc == r.service) return leave(Boundary::stop);
+            if (!r.remaining) return leave(Boundary::budget);
+            if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
+                return leave(Boundary::cancelled);
+            const uint64_t until_poll = (r.remaining - 1) & 1023;
+            // Unicorn charges the instruction before testing the deadline,
+            // without retiring it. Hand off at the unchanged RIP and budget
+            // so its poll owns both the charge and the fallback counters.
+            if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
+                return decline(Decline::poll);
+            if (r.gpu_pending) return decline(Decline::memory_gpu);
+            if (*code == 0xcc) {
+                // A service needs the guest RIP advanced even on first entry.
+                if (!imported) {
+                    const uint64_t next = r.pc + 1;
+                    if (uc_reg_write(uc, UC_X86_REG_RIP, &next) != UC_ERR_OK)
+                        throw std::runtime_error("fex_guest_service");
+                }
+                ++r.pc;
+                --r.remaining;
+                ++services;
+                return leave(Boundary::service);
+            }
+            if (!imported) {
+                if (profit) {
+                    if (guest_vex_exit(*code)) {
+                        // No guest state has been imported or charged yet.
+                        // Attribute the resume to the actual rejected opcode.
+                        const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+                        const auto* bytes = code;
+                        const auto why = vex_reason(bytes, span);
+                        if (profile_vex) declined_key = vex_key(bytes, span) |
+                            (why == Decline::vex_move ? unhandled_move : 0);
+                        ++skipped_primary;
+                        return decline(why);
+                    }
+                }
+                fegetenv(&env);
+                if (!transfer(uc, *ctx, thread, {.read = 0xffff}, nullptr))
+                    throw std::runtime_error("fex_guest_import");
+                ctx->SetFlagsFromCompactedEFLAGS(thread, flags);
+                imported = true;
+            }
+            // The current deadline poll just succeeded. The next one
+            // precedes the instruction 1024 charges from here.
+            const uint64_t limit = until_poll ? until_poll : std::min<uint64_t>(1024, r.remaining);
+            run.Remaining = limit;
+            run.Stop = r.stop;
+            run.Service = r.service;
+            run.Cancelled = &r.cancelled;
+            run.FaultWidth = run.GuardExit = run.Entered = 0;
+            frame.SynchronousFaultData = {};
+            cpu.rip = r.pc;
+            const auto compiled = run.CompiledBlocks;
+            const auto t = mach_absolute_time();
+            ctx->ExecuteThread(thread);
+            const auto ticks = mach_absolute_time() - t;
+            fex_ticks += ticks;
+            ++calls;
+            if (compiled == run.CompiledBlocks) ++hits;
+            else cold_ticks += ticks;
+            used = run.CompiledBlocks;
+            block_exits += run.Entered;
+            if (run.Entered) chained += run.Entered - 1;
+            if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
+            const auto retired = limit - run.Remaining;
+            native += retired;
+            r.remaining -= retired;
+            r.pc = cpu.rip;
+            if (retired) retries = 0;
+
+            const auto trap = frame.SynchronousFaultData.TrapNo;
+            if (trap == 14) {
+                const auto addr = run.FaultAddress, size = run.FaultWidth;
+                const auto access = run.FaultPermission & ~8ULL;
+                const bool store = access == 6;
+                const bool unaligned = run.FaultPermission & 8;
+                if (!std::has_single_bit(size) || size > 32 || (!store && access != 4))
+                    throw std::runtime_error("fex_guest_fault");
+                // The opt-in bit applies only to IR which emits a checked
+                // unaligned operation. Every refill still fits one page.
+                if ((addr & 4095) > 4096 - size || (!unaligned && (addr & (size - 1)))) {
+                    // Pointer alignment varies with guest inputs. Throttle
+                    // only failed probes from live TCG after two misses at
+                    // this entry. Never cache an address or a fault, and
+                    // leave primary and linked executions unconditional.
+                    if (profit && !r.primary && initial == r.remaining) {
+                        auto& slot = indexed(entry);
+                        if (slot.known && slot.pc == entry && ++slot.skip >= 2) {
+                            slot.skip = 0;
+                            slot.hook_skip = 7;
+                        }
+                    }
+                    return decline(Decline::memory_alignment);
+                }
+                // Refill only ordinary memory. Never replay a committed
+                // prefix or continue after a second miss without progress.
+                ++refused;
+                if (++retries > 1 || !(store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size)))
+                    return decline(store ? Decline::memory_write : Decline::memory_read);
+                ++refills;
+                continue;
+            }
+            if (trap != 3) throw std::runtime_error("fex_guest_exit");
+#ifdef FEXCORE_CHECKED_VEX_V1
+            if (run.VectorRequest) {
+                const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
+                if (missing == (1ULL << 17)) return decline(Decline::fp_input);
+                // Corrected operations require sticky precision. The
+                // reference delegates legacy SSE operations without writing
+                // MXCSR, so those require only the common control mode.
+                constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
+                if (missing & (sticky | legacy)) {
+                    uint32_t mxcsr{};
+                    uint64_t fpcr{};
+                    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+                    if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
+                        throw std::runtime_error("fex_guest_mxcsr");
+                    if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
+                        return decline(Decline::fp_mode);
+                }
+                if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
+                    !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
+                    throw std::runtime_error("fex_guest_vector_import");
+                run.VectorLive |= missing;
+                run.VectorRequest = 0;
+                continue;
+            }
+#endif
+            if (!run.Remaining || (r.pc && (r.pc == r.stop || r.pc == r.service)) ||
+                std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) continue;
+            const auto* next = r.pc ? memory.text(r.pc) : nullptr;
+            if (!next) return decline(Decline::code_fetch);
+            const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+            if (*next == 0xcc) continue;
+            if (run.GuardExit) {
+                ++short_span;
+                if (run.GuardExit == 2)
+                    return decline(Decline::checkpoint);
+                return decline(run.Remaining == r.remaining ? Decline::budget : Decline::poll);
+            }
+            ++rejected;
+            // Only permanent decoder boundaries train the cost model.
+            // Never learn from stops, short budgets, or faulting RAM.
+            train = true;
+            auto& hint = indexed(r.pc);
+            if (!hint.known || hint.pc != r.pc) {
+                hint = {r.pc};
+                hint.known = true;
+            }
+            hint.skip = profit ? 0 : 63;
+            // This exact entry reached the decoder's unsupported exit.
+            // Avoid probing it from every correction callback. Never use
+            // a rejection to suppress execution inside a linked FEX block.
+            hint.hook_skip = 255;
+            declined_key = profile_vex ? leading_key(next, span) : 0;
+            if (*next == 0xc4 || *next == 0xc5) {
+                const auto why = vex_reason(next, span);
+                if (why == Decline::vex_move) declined_key |= unhandled_move;
+                return decline(why);
+            }
+            return decline(*next == 0x0f ? Decline::unsupported_0f :
+                           *next == 0xf0 ? Decline::unsupported_lock : Decline::unsupported);
+        }
+    }
+#endif
     explicit Impl(FexMemory& m, bool ahead) : memory(m), aot(ahead) {
         static ConfigLifetime config;
+        if (continuous_requested() && !ahead) {
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+            hooks.guest = &m;
+            const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
+            if (coverage && std::string_view(coverage) == "1") {
+                uint64_t after = 0;
+                if (const auto* value = std::getenv("PS5_FEX_COVERAGE_AFTER")) {
+                    const auto* end = value + std::strlen(value);
+                    const auto result = std::from_chars(value, end, after);
+                    if (result.ec != std::errc{} || result.ptr != end)
+                        throw std::invalid_argument("invalid_fex_coverage_after");
+                }
+                coverage_after = after;
+            }
+#else
+            throw std::runtime_error("fex_checked_frontend_unavailable");
+#endif
+        }
         HostFeatures features{};
         features.SupportsAVX = true;
         ctx = Context::Context::CreateNewContext(features);
@@ -510,14 +1283,28 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+        const auto fex_ns = ticks_to_ns(fex_ticks);
+        const auto cold_ns = ticks_to_ns(cold_ticks);
         if (prepared) {
             try { persist(); } catch (...) { std::fprintf(stderr, "FEX_PROFILE save_failed\n"); }
             std::fprintf(stderr, "FEX_AOT instructions=%llu\n", precompiled_insns);
         }
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+        if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
+#endif
         ctx->DestroyThread(thread);
         std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
-            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu\n",
-            loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained);
+            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu memory_links=%llu fallthrough_links=%llu triples=%llu packed_ops=%llu\n",
+            loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained, fused, side_exits,
+            memory_links, fallthrough_links, triples, packed_ops);
+        std::fprintf(stderr, "FEX_CODE pages=%zu\n", code.pages());
+#ifdef PS5_FEX_CHECKED_IR
+        std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu continued=%llu late_misses=%llu linked=%llu tail_misses=%llu\n",
+                     ir_hits, ir_misses, ir_continued, ir_late_miss, ir_linked, ir_tail_misses);
+#endif
+        if (profit)
+            std::fprintf(stderr, "FEX_PROFIT samples=%llu primary_skips=%llu hook_skips=%llu\n",
+                         samples, skipped_primary, skipped_hook);
         report("total");
         std::fprintf(stderr, "FEX_STATS {\"native_instructions\":%llu,\"fallback_instructions\":%llu,"
             "\"fallback_calls\":%llu,\"fallback_ns\":%llu,\"dispatches\":%llu,\"native_calls\":%llu,"
@@ -534,17 +1321,52 @@ void FexExecutor::invalidate() {
     // Content-interned private bytes stay valid. Both positive and negative
     // guest-PC lookups, including cached branch edges, must be discarded.
     impl->slots.fill({});
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
+#endif
+}
+
+bool FexExecutor::enable_coverage(uint64_t sequence) {
+    if (!impl->coverage_after || sequence < *impl->coverage_after) return false;
+    // A diagnostic sample must probe even historically unprofitable PCs.
+    impl->profit = false;
+#ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
+    const auto* precise = std::getenv("PS5_FEX_PRECISE_POLLS");
+    if (!precise || std::string_view(precise) != "0") {
+        // Reservations are baked into the generated code. At delayed
+        // activation discard every old link before compiling precise guards.
+        if (impl->used) impl->ctx->ClearCodeCache(impl->thread);
+        impl->hooks.run.PrecisePolls = true;
+    }
+#endif
+    std::fprintf(stderr, "FEX_COVERAGE after=%llu timing=excluded\n", sequence);
+    return true;
 }
 
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
     x.report(std::to_string(sequence));
-    std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+#ifdef FEXCORE_CHECKED_METRICS_V1
+    if (x.hooks.guest) {
+        const auto& run = x.hooks.run;
+        std::fprintf(stderr, "FEX_COMPILE %llu %llu %llu %llu %llu\n",
+                     sequence, run.CompiledBlocks, run.CompileNS, run.EmittedBytes, x.refills);
+    }
+#endif
+    std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu"
+#ifdef PS5_FEX_CHECKED_IR
+        " %llu %llu %llu %llu"
+#endif
+        "\n",
         sequence, x.total, x.native, x.calls, x.native_ns, x.fallback, x.elapsed - x.native_ns,
-        x.dispatches, x.budgets, x.callbacks, x.used, x.hits, x.cold_ns, x.rejected, x.short_span,
+        x.dispatches, x.budgets, x.callbacks, x.used, x.hits, ticks_to_ns(x.cold_ticks), x.rejected, x.short_span,
         clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), x.precompiled_insns,
-        x.fex_ns, x.fallback_ns, x.fallback_calls, x.elapsed, x.fp_insns, x.services, x.jumps,
-        x.loads, x.stores, x.branches, x.links, x.refused);
+        ticks_to_ns(x.fex_ticks), x.fallback_ns, x.fallback_calls, x.elapsed, x.fp_insns, x.services, x.jumps,
+        x.loads, x.stores, x.branches, x.links, x.refused, x.block_exits, x.chained, x.fused, x.side_exits
+#ifdef PS5_FEX_CHECKED_IR
+        , x.ir_hits, x.ir_misses, x.ir_continued, x.ir_late_miss
+#endif
+    );
 }
 bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     if (!impl->aot || impl->prepared) return false;
@@ -569,17 +1391,76 @@ void FexExecutor::end(uint64_t charged, bool budget) {
 bool FexExecutor::entry(uint64_t pc) {
     auto& x = *impl;
     ++x.callbacks;
-    auto* code = x.memory.lookup(pc, 1, 1);
-    return code && (*code == 0xcc || x.lookup(pc).block);
+    auto& indexed = x.indexed(pc);
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    if (x.hooks.guest) {
+        if (indexed.known && indexed.pc == pc) {
+            auto& cooldown = x.profit ? indexed.hook_skip : indexed.skip;
+            if (cooldown) {
+                --cooldown;
+                if (x.profit) ++x.skipped_hook;
+                return false;
+            }
+        }
+        const auto* text = pc ? x.memory.text(pc) : nullptr;
+        if (!text) return false;
+        const auto first = *text;
+        if (x.profit && Impl::guest_vex_exit(first)) {
+            ++x.skipped_hook;
+            return false;
+        }
+        if (!indexed.known || indexed.pc != pc) {
+            indexed = {pc};
+            indexed.known = true;
+        }
+        return first != 0xcc;
+    }
+#endif
+    const bool cached = indexed.known && indexed.pc == pc;
+    const auto* code = cached && indexed.text ? indexed.text : x.memory.lookup(pc, 1, 1);
+    // Unicorn already has a checked service exit. Avoid paying for an
+    // engine switch simply to recognize the same single-byte trap.
+    if (!code || *code == 0xcc) return false;
+    auto& slot = cached ? indexed : x.lookup(pc);
+    if (!slot.block) return false;
+    if (x.profit) {
+        if (!slot.hook_skip) return true;
+        --slot.hook_skip;
+        ++x.skipped_hook;
+        return false;
+    }
+    if (!slot.skip) return true;
+    --slot.skip;
+    return false;
+}
+
+void FexExecutor::observe_reentry(uint64_t pc, uint64_t instructions) {
+    // Keep the first dispatch of every quantum independent of this hint.
+    // Sample the whole native span, including linked blocks. After two
+    // short spans, periodically retry in case the path or inputs changed.
+    if (impl->profit) return;
+    auto& slot = impl->indexed(pc);
+    if (!slot.known || slot.pc != pc) return; // evicted during the span
+    if (instructions >= 8) slot.short_runs = 0;
+    else if (slot.short_runs) slot.skip = 15;
+    else ++slot.short_runs;
 }
 
 void FexExecutor::select_fallback(Decline why, Policy policy) {
-    impl->current = &impl->costs[size_t(policy)][size_t(why)];
+    const auto bucket = why == Decline::profit ? impl->retained_bucket : size_t(why);
+    impl->current = &impl->costs[size_t(policy)][bucket];
+    if (impl->profile_vex) {
+        const auto key = impl->declined_key | (uint32_t(policy) << 20);
+        impl->current_vex = why == Decline::unsupported_vex ? &impl->vex_costs[key] :
+            why == Decline::unsupported_0f ? &impl->opcode_costs[key | Impl::map_0f] :
+            (why == Decline::unsupported || why == Decline::vex_move) ? &impl->opcode_costs[key] : nullptr;
+    }
 }
 
 void FexExecutor::charge_invalid() {
     // An invalid instruction can bypass UC_HOOK_CODE and be charged after resume.
     ++impl->current->instructions;
+    if (impl->current_vex) ++impl->current_vex->instructions;
 }
 
 void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
@@ -587,6 +1468,11 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
     ++c.calls;
     c.instructions += instructions;
     c.ns += ns;
+    if (auto* v = impl->current_vex) {
+        ++v->calls;
+        v->instructions += instructions;
+        v->ns += ns;
+    }
     impl->fallback_ns += ns;
     ++impl->fallback_calls;
 }
@@ -598,51 +1484,121 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     uint32_t flags{}, mxcsr{};
     FexRegs live{}, dirty{};
     bool have_mxcsr = false, changed_fp = false;
-    if (uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK)
-        throw std::runtime_error("fex_flags");
+    constexpr int ids[]{UC_X86_REG_RIP, UC_X86_REG_EFLAGS};
+    void* inputs[]{&r.pc, &flags};
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    if (x.hooks.guest && x.profit && r.primary) {
+        // Most measured entries are retained. Decide before reconstructing
+        // lazy flags, reading code, starting timers or touching FEX state.
+        if (x.retained_primary(uc, r)) return Boundary::fallback;
+        if (uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK)
+            throw std::runtime_error("fex_guest_flags");
+    } else
+#endif
+    if (uc_reg_read_batch(uc, ids, inputs, 2) != UC_ERR_OK)
+        throw std::runtime_error("fex_entry");
+    const auto entry_budget = r.remaining;
     if (flags & 0x100) { r.decline = Decline::single_step; return Boundary::fallback; }
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    if (x.hooks.guest) return x.continuous(uc, r, flags);
+#endif
+    const auto entry_pc = r.pc;
+    const auto entry_calls = x.calls;
+    const auto entry_fp = x.fp_insns;
+    uint64_t wide_moves = 0;
+    // A hint may route a whole mixed quantum to the checked reference.
+    // Nothing has been charged or imported, so Unicorn checks the first
+    // fetch, stop, deadline and cancellation itself from the original RIP.
+    if (x.profit && r.primary) {
+        auto& hint = x.indexed(entry_pc);
+        if (hint.known && hint.pc == entry_pc && hint.primary_skip) {
+            --hint.primary_skip;
+            ++x.skipped_primary;
+            r.decline = Decline::profit;
+            return Boundary::fallback;
+        }
+    }
     const auto start = now();
     fenv_t env;
     fegetenv(&env);
     auto finish = [&](Boundary result) {
         fesetenv(&env);
-        if (!transfer(uc, *x.ctx, x.thread, dirty, false) ||
-            (changed_fp && uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK) ||
-            uc_reg_write(uc, UC_X86_REG_RIP, &r.pc) != UC_ERR_OK)
+        // A declined first instruction has left Unicorn untouched. Rewriting
+        // even an unchanged RIP would request a translation-loop break.
+        FexExit out{r.pc, flags, changed_fp ? &mxcsr : nullptr};
+        if (r.remaining != entry_budget && !transfer(uc, *x.ctx, x.thread, dirty, &out))
             throw std::runtime_error("fex_export");
-        x.native_ns += now() - start;
+        const auto elapsed = now() - start;
+        x.native_ns += elapsed;
+        // Short budgets, debugger stops, transient memory conditions and
+        // FP inputs are not evidence of a persistently expensive region.
+        const bool unsupported = r.decline == Decline::unsupported ||
+            r.decline == Decline::unsupported_vex || r.decline == Decline::unsupported_0f ||
+            r.decline == Decline::unsupported_lock || r.decline == Decline::vex_move;
+        if (x.profit && result == Boundary::fallback && unsupported) {
+            // Compare the measured span with an estimated checked TCG
+            // cost, in ns. Weight wide moves and scalar helpers as likely
+            // correction callbacks. Bound the per-call cost from below
+            // for short timer samples, and charge an extra reentry crossing
+            // when leaving a running translation to probe this span.
+            auto& hint = x.indexed(entry_pc);
+            if (hint.known && hint.pc == entry_pc) {
+                ++x.samples;
+                const auto work = 4 * (entry_budget - r.remaining) +
+                                  64 * (wide_moves + x.fp_insns - entry_fp);
+                const auto cost = std::max(elapsed, 40 * (x.calls - entry_calls)) +
+                                  (r.primary ? 0 : 200);
+                auto& skip = r.primary ? hint.primary_skip : hint.hook_skip;
+                // Revisit even expensive entries as input and path change.
+                skip = work > cost ? 0 : 127;
+            }
+        }
         return result;
     };
     auto decline = [&](Decline why) {
         r.decline = why;
         return finish(Boundary::fallback);
     };
+    auto commit = [&](const FexRegs& regs) {
+        if (regs.flags) {
+            dirty.flags = true;
+            dirty.logical = regs.logical;
+        }
+        live.read |= regs.write;
+        live.vread |= regs.vwrite;
+        dirty.write |= regs.write;
+        dirty.vwrite |= regs.vwrite;
+    };
     Impl::Slot* slot{};
     bool have_flags = false;
     for (;;) {
-        auto* code = x.memory.lookup(r.pc, 1, 1);
+        if (!slot) slot = &x.indexed(r.pc);
+        const bool cached = slot->known && slot->pc == r.pc;
+        const auto* code = cached && slot->text ? slot->text : x.memory.lookup(r.pc, 1, 1);
         if (!code) return decline(Decline::code_fetch);
         if (r.pc && (r.pc == r.stop || r.pc == r.service)) return finish(Boundary::stop);
         if (!r.remaining) return finish(Boundary::budget);
         if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
             return finish(Boundary::cancelled);
         const uint64_t until_poll = (r.remaining - 1) & 1023;
+        // As in continuous(), let the reference charge the expired poll.
         if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
-            return finish(Boundary::deadline);
+            return decline(Decline::poll);
         if (*code == 0xcc) {
             ++x.services;
             --r.remaining;
             ++r.pc;
             return finish(Boundary::service);
         }
-        if (!slot || slot->pc != r.pc || !slot->known) slot = &x.lookup(r.pc);
+        if (!cached) slot = &x.lookup(r.pc);
         auto* block = slot->block;
         if (!block) {
             ++x.rejected;
+            x.declined_key = slot->encoding;
             return decline(slot->decline);
         }
         auto& b = *block;
-        if (!x.memory.immutable(r.pc, b.size) || std::memcmp(code, b.source, b.size)) {
+        if (std::memcmp(code, b.source, b.size)) {
             slot->known = false;
             return decline(Decline::changed_code);
         }
@@ -653,68 +1609,317 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             return decline(checkpoint ? Decline::checkpoint :
                            b.count > r.remaining ? Decline::budget : Decline::poll);
         }
+#ifdef PS5_FEX_CHECKED_IR
+        if (!b.ir.empty() && r.gpu_pending) return decline(Decline::memory_gpu);
+#endif
         FexRegs need;
         need.read = b.regs.read & ~live.read;
         need.vread = b.regs.vread & ~live.vread;
-        if ((need.read || need.vread) && !transfer(uc, *x.ctx, x.thread, need, true))
+        auto* pair = slot->pair;
+        if (pair) {
+            const auto& tail = *pair->tail;
+            const auto pc = pair->pc;
+            if (b.count + tail.count > until_poll ||
+#ifdef PS5_FEX_CHECKED_IR
+                (r.gpu_pending && !tail.ir.empty()) ||
+#endif
+                (r.stop && r.stop - pc < tail.size) || (r.service && r.service - pc < tail.size) ||
+                std::memcmp(pair->tail_text, tail.source, tail.size) ||
+                (pair->third && (b.count + tail.count + pair->third->count > until_poll ||
+                    (r.stop && r.stop - pair->third_pc < pair->third->size) ||
+                    (r.service && r.service - pair->third_pc < pair->third->size) ||
+                    std::memcmp(pair->third_text, pair->third->source, pair->third->size)))) {
+                pair = nullptr;
+            } else {
+                need.read |= tail.regs.read & ~(live.read | b.regs.write);
+                need.vread |= tail.regs.vread & ~(live.vread | b.regs.vwrite);
+                if (pair->third) {
+                    const auto& regs = pair->third->regs;
+                    need.read |= regs.read & ~(live.read | b.regs.write | tail.regs.write);
+                    need.vread |= regs.vread & ~(live.vread | b.regs.vwrite | tail.regs.vwrite);
+                }
+            }
+        }
+        if ((need.read || need.vread) && !transfer(uc, *x.ctx, x.thread, need, nullptr))
             throw std::runtime_error("fex_import");
         live.read |= need.read;
         live.vread |= need.vread;
-        uint64_t values[4], saved[4];
+        // A compatibility SSE decode may retain YMMH. Only enter a
+        // clearing VEX move when both interpretations have the same result.
+        for (unsigned bits = b.zero_high; bits; bits &= bits - 1) {
+            const auto& high = s.avx_high[std::countr_zero(bits)];
+            if (high[0] || high[1]) {
+                if (x.profile_vex) x.declined_key = Impl::high_guard | Impl::leading_key(b.source, b.size);
+                return decline(Decline::vex_move);
+            }
+        }
+        uint64_t staged_read;
+        auto checked_pointer = [&](const FexOperand& op, uint64_t address,
+                                   bool ordinary, Decline& failure) -> const uint8_t* {
+            const auto* host = ordinary && !op.store
+                ? x.memory.ordinary_read(address, op.width)
+                : x.memory.lookup(address, op.width, op.store ? (ordinary ? 6 : 2) : 4);
+            // Scalar TSO lowering may use LDAR/STLR, which require
+            // natural alignment. Packed unaligned moves use SIMD loads/stores.
+            if (!host) failure = op.store ? Decline::memory_write : Decline::memory_read;
+            else if (r.gpu_pending) failure = Decline::memory_gpu;
+            else if ((address & (op.width - 1)) && !(op.unaligned && op.width >= 16)) {
+                // Only stage a single leading, unconditional guest read.
+                // No speculative successor, later preflight failure, loop
+                // replay or scalar correction can repeat the original read.
+                if (!op.store && (op.width == 4 || op.width == 8) && op.length &&
+                    (op.vex ? op.unaligned : op.opcode == 0x8b) &&
+                    !pair && b.nmem == 1 && !b.accesses[0].offset &&
+                    !b.fp.length && b.loop.empty() &&
+#ifdef PS5_FEX_CHECKED_IR
+                    b.ir.empty() &&
+#endif
+                    x.memory.read_only_data(address, op.width)) {
+                    // Preserve acquire ordering without issuing a misaligned
+                    // LDAR. The private FEX load sees aligned local storage.
+                    if (op.width == 4)
+                        asm volatile("ldr %w0, [%1]\n\tdmb ishld"
+                                     : "=r"(staged_read) : "r"(host) : "memory");
+                    else
+                        asm volatile("ldr %0, [%1]\n\tdmb ishld"
+                                     : "=r"(staged_read) : "r"(host) : "memory");
+                    return reinterpret_cast<const uint8_t*>(&staged_read);
+                }
+                failure = Decline::memory_alignment;
+            } else return host;
+            return nullptr;
+        };
+        uint64_t values[8], saved[8];
         for (unsigned i = 0; i < b.nmem; ++i) {
             auto& a = b.accesses[i];
-            auto address = a.op.address(s.gregs, r.pc + a.offset);
+            const auto address = a.forwarded
+                ? FexAddress::forwarded(a.op, b.accesses[i - 1].op, values[i - 1], s.gregs)
+                : a.op.address(s.gregs, r.pc + a.offset);
             values[i] = address;
             if (!a.op.lea) {
-                auto* host = x.memory.lookup(address, a.op.width, a.op.store ? 2 : 4);
-                if (!host || r.gpu_pending || (address & (a.op.width - 1))) {
+                const bool capture = !i && b.prefix[0];
+                Decline failure{};
+                const auto* host = checked_pointer(a.op, address, capture || a.forwarded || b.fp.length, failure);
+                if (!host) {
+                    if (i && b.prefix[0]) {
+                        // Commit just the captured MOV. A fallback at the
+                        // original PC would incorrectly reread its source.
+                        const auto& first = b.accesses[0];
+                        const auto saved_reg = s.gregs[first.scratch];
+                        s.gregs[first.scratch] = values[0];
+                        x.hooks.base = s.rip = reinterpret_cast<uint64_t>(b.prefix);
+                        x.hooks.length = 4;
+                        frame.SynchronousFaultData = {};
+                        const auto t = mach_absolute_time();
+                        x.ctx->ExecuteThread(x.thread);
+                        const auto ticks = mach_absolute_time() - t;
+                        x.fex_ticks += ticks;
+                        s.gregs[first.scratch] = saved_reg;
+                        if (frame.SynchronousFaultData.TrapNo != 3 || s.rip != x.hooks.base + x.hooks.length)
+                            throw std::runtime_error("fex_prefix_exit");
+                        if (b.prefix_entered) ++x.hits;
+                        else { b.prefix_entered = true; x.cold_ticks += ticks; }
+                        ++x.calls;
+                        ++x.native;
+                        ++x.loads;
+                        dirty.write |= 1u << first.op.reg;
+                        --r.remaining;
+                        r.pc += first.op.length;
+                    }
                     ++x.refused;
-                    if (!host) return decline(a.op.store ? Decline::memory_write : Decline::memory_read);
-                    return decline(r.gpu_pending ? Decline::memory_gpu : Decline::memory_alignment);
+                    return decline(failure);
                 }
-                values[i] = reinterpret_cast<uint64_t>(host);
+                values[i] = capture ? FexAddress::capture(host, a.op.wide)
+                                    : reinterpret_cast<uint64_t>(host);
+            }
+        }
+        // Speculate only on translations, never on data. A declined tail
+        // simply runs the original head, preserving its exact branch and
+        // effects before any fault or compatibility fallback at the tail.
+        if (pair) {
+            const auto& tail = *pair->tail;
+            for (unsigned bits = tail.zero_high; bits; bits &= bits - 1) {
+                const auto& high = s.avx_high[std::countr_zero(bits)];
+                if (high[0] || high[1]) { pair = nullptr; break; }
+            }
+            for (unsigned i = 0; pair && i < tail.nmem; ++i) {
+                const auto& a = tail.accesses[i];
+                const unsigned j = b.nmem + i;
+                const bool from_head = pair->from_head & (1u << i);
+                const auto address = from_head
+                    ? FexAddress::forwarded(a.op, b.accesses[b.nmem - 1].op, values[b.nmem - 1], s.gregs)
+                    : a.forwarded
+                    ? FexAddress::forwarded(a.op, tail.accesses[i - 1].op, values[j - 1], s.gregs)
+                    : a.op.address(s.gregs, pair->pc + a.offset);
+                values[j] = address;
+                if (a.op.lea) continue;
+                Decline ignored{};
+                const auto* host = checked_pointer(a.op, address, from_head || a.forwarded, ignored);
+                if (!host) {
+                    pair = nullptr;
+                    break;
+                }
+                values[j] = reinterpret_cast<uint64_t>(host);
             }
         }
         uint64_t return_pc{};
         bool taken = false;
         unsigned runs = 1;
-        if (b.fp.length) {
+        if (!b.emitted && b.terminal && !pair) {
+            // A standalone relative JMP has no flags or register effects.
+            ++x.jumps;
+            taken = true;
+        } else if (b.fp.length) {
             if (!have_mxcsr && uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
                 throw std::runtime_error("fex_mxcsr");
             have_mxcsr = true;
-            if (!b.fp.execute(s.xmm.sse.data, mxcsr))
-                return decline((mxcsr & ~63u) != 0x1f80 ? Decline::fp_mode : Decline::fp_input);
-            std::memset(s.avx_high[b.fp.dest], 0, 16);
-            changed_fp = true;
-            ++x.fp_insns;
+            if ((mxcsr & ~63u) != 0x1f80) return decline(Decline::fp_mode);
+            if (b.fp.packed) {
+                const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
+                if (!b.fp.packed_memory(s.xmm.sse.data, host)) return decline(Decline::fp_input);
+                ++x.packed_ops;
+                ++x.loads;
+            } else if (b.fp.legacy_arithmetic) {
+                const uint32_t word = b.nmem
+                    ? FexAddress::capture(reinterpret_cast<const uint8_t*>(values[0]), false)
+                    : s.xmm.sse.data[b.fp.rhs][0];
+                if (!b.fp.legacy_scalar(s.xmm.sse.data, word)) return decline(Decline::fp_input);
+                x.loads += b.nmem;
+            } else if (b.fp.opcode == 0x2a) {
+                const uint32_t word = b.nmem
+                    ? FexAddress::capture(reinterpret_cast<const uint8_t*>(values[0]), false)
+                    : s.gregs[b.fp.rhs];
+                if (!b.fp.convert_i32(s.xmm.sse.data, word)) return decline(Decline::fp_input);
+                x.loads += b.nmem;
+            } else if (b.nmem) {
+                // A register operation folded with a preceding VMOVSS/SD.
+                const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
+                const auto loaded = FexAddress::capture(host, b.accesses[0].op.width == 8);
+                const bool completed = b.fp.execute(s.xmm.sse.data, mxcsr, &loaded);
+                auto& lane = s.xmm.sse.data[b.fp.rhs];
+                lane[0] = loaded;
+                lane[1] = 0;
+                ++x.loads;
+                if (!completed) {
+                    // Commit the captured move once and resume at arithmetic.
+                    dirty.vwrite |= 1u << b.fp.rhs;
+                    ++x.fp_insns;
+                    --r.remaining;
+                    r.pc += b.accesses[0].op.length;
+                    return decline(Decline::fp_input);
+                }
+            } else if (!b.fp.execute(s.xmm.sse.data, mxcsr)) return decline(Decline::fp_input);
+            if (!b.fp.legacy_arithmetic) {
+                std::memset(s.avx_high[b.fp.dest], 0, 16);
+                changed_fp = true;
+            }
+            x.fp_insns += b.count;
         } else {
-            if (b.conditional && !have_flags && !b.regs.flags)
+            const bool conditional = b.conditional || (pair && pair->tail->conditional);
+            if (conditional && !have_flags && !b.regs.flags)
                 x.ctx->SetFlagsFromCompactedEFLAGS(x.thread, flags);
-            have_flags |= b.conditional || b.regs.flags;
-            for (unsigned i = 0; i < b.nmem; ++i) {
-                auto& a = b.accesses[i];
-                saved[i] = s.gregs[a.scratch];
-                s.gregs[a.scratch] = values[i];
+#ifdef PS5_FEX_CHECKED_IR
+            const bool previous_flags = have_flags;
+#endif
+            have_flags |= conditional || b.regs.flags;
+            const unsigned nmem = b.nmem + (pair ? pair->tail->nmem : 0);
+            auto scratch = [&](unsigned i) { return pair ? pair->scratch[i] : b.accesses[i].scratch; };
+            for (unsigned i = 0; i < nmem; ++i) {
+                saved[i] = s.gregs[scratch(i)];
+                s.gregs[scratch(i)] = values[i];
             }
             const uint64_t saved_r14 = s.gregs[14];
             if (b.call) s.gregs[14] = r.pc + b.size;
             const bool chain = !b.loop.empty() && until_poll >= 8 * b.count;
-            x.hooks.base = s.rip = reinterpret_cast<uint64_t>(chain ? b.loop.data() : b.bytes);
-            x.hooks.length = (chain ? 8 : 1) * b.emitted + 1;
+            x.hooks.base = s.rip = reinterpret_cast<uint64_t>(pair ? pair->bytes : chain ? b.loop.data() : b.bytes);
+            x.hooks.length = (pair ? pair->emitted : (chain ? 8 : 1) * b.emitted) + 1;
             frame.SynchronousFaultData = {};
-            auto t = now();
+            const auto t = mach_absolute_time();
             x.ctx->ExecuteThread(x.thread);
-            auto ns = now() - t;
-            x.fex_ns += ns;
-            for (unsigned i = 0; i < b.nmem; ++i) s.gregs[b.accesses[i].scratch] = saved[i];
+            const auto ticks = mach_absolute_time() - t;
+            x.fex_ticks += ticks;
+            for (unsigned i = 0; i < nmem; ++i) s.gregs[scratch(i)] = saved[i];
             if (b.ret) return_pc = s.gregs[14];
             if (b.call || b.ret) s.gregs[14] = saved_r14;
             const auto offset = s.rip - x.hooks.base;
-            if (frame.SynchronousFaultData.TrapNo != 3 ||
-                (offset != x.hooks.length && !(b.conditional && offset &&
-                    offset < x.hooks.length && offset % b.emitted == 0)))
+            const bool full = offset == x.hooks.length;
+            const bool head_exit = b.conditional && offset && offset < x.hooks.length &&
+                                   (chain ? offset % b.emitted == 0 : offset == b.emitted);
+            const bool tail_exit = pair && pair->tail->conditional && offset == b.emitted + pair->tail->emitted;
+#ifdef PS5_FEX_CHECKED_IR
+            if (!b.ir.empty() || (pair && !pair->tail->ir.empty())) {
+                const bool miss = frame.SynchronousFaultData.TrapNo == 14;
+                const Fragment::Marker* fault{};
+                bool prior_hit = false;
+                auto markers = [&](const Fragment& region, unsigned base, bool onward) {
+                    for (const auto& op : region.ir) {
+                        if (miss && base + op.offset == offset) {
+                            fault = &op;
+                            return;
+                        }
+                        prior_hit = true;
+                        ++x.ir_hits;
+                        ++(op.move.Store ? x.stores : x.loads);
+                        x.ir_continued += onward || op.count + 1 < region.count;
+                    }
+                };
+                const bool in_tail = pair && !head_exit && offset > b.emitted;
+                markers(b, 0, in_tail);
+                if (in_tail) {
+                    ++x.ir_linked;
+                    markers(*pair->tail, b.emitted, pair->third && full);
+                }
+                if (miss) {
+                    if (!fault) throw std::runtime_error("fex_ir_unknown_exit");
+                    // A tail miss commits the entire head exactly once.
+                    // No tail effects exist past the faulting marker.
+                    ++x.ir_misses;
+                    x.ir_late_miss += prior_hit;
+                    ++x.calls;
+                    auto& entered = pair ? pair->entered : b.entered;
+                    if (entered) ++x.hits;
+                    else { entered = true; x.cold_ticks += ticks; }
+                    auto accesses = [&](const Fragment& f, unsigned count) {
+                        for (unsigned i = 0; i < count; ++i) {
+                            const auto& op = f.accesses[i].op;
+                            if (!op.lea) ++(op.store ? x.stores : x.loads);
+                        }
+                    };
+                    if (in_tail) {
+                        commit(b.regs);
+                        accesses(b, b.nmem);
+                        const unsigned jump = b.terminal && !b.conditional;
+                        x.jumps += jump;
+                        x.native += b.count - jump;
+                        x.branches += bool(b.terminal);
+                        if (x.profit) wide_moves += b.wide_moves;
+                        r.remaining -= b.count;
+                        r.pc = pair->pc;
+                        ++x.block_exits;
+                        ++x.fused;
+                        ++x.chained;
+                        ++x.ir_tail_misses;
+                        x.memory_links += pair->tail->nmem != 0;
+                        x.fallthrough_links += !b.terminal;
+                    }
+                    accesses(in_tail ? *pair->tail : b, fault->accesses);
+                    commit(fault->prefix);
+                    have_flags = previous_flags || (in_tail && b.regs.flags) || fault->prefix.flags;
+                    r.remaining -= fault->count;
+                    x.native += fault->count;
+                    if (x.profit) wide_moves += fault->wide;
+                    if (!pair && b.precompiled) x.precompiled_insns += fault->count;
+                    r.pc += fault->guest_bytes;
+                    ++x.block_exits;
+                    ++slot->visits;
+                    slot = nullptr;
+                    continue;
+                }
+            }
+#endif
+            if (frame.SynchronousFaultData.TrapNo != 3 || !(full || head_exit || tail_exit))
                 throw std::runtime_error("fex_unexpected_exit");
-            taken = b.terminal && offset == x.hooks.length;
+            taken = pair ? pair->taken != head_exit : b.terminal && full;
             if (chain) {
                 runs = taken ? 8 : offset / b.emitted;
                 x.chained += runs - 1;
@@ -726,23 +1931,58 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const unsigned jump = b.terminal && !b.conditional && !b.call && !b.ret;
             x.jumps += jump;
             x.native += b.count * runs - jump;
+            if (x.profit) wide_moves += b.wide_moves * runs;
             ++x.calls;
-            auto& entered = chain ? b.loop_entered : b.entered;
+            auto& entered = pair ? pair->entered : chain ? b.loop_entered : b.entered;
             if (entered) ++x.hits;
             else {
                 entered = true;
-                x.cold_ns += ns;
+                x.cold_ticks += ticks;
             }
-            if (b.precompiled) x.precompiled_insns += b.count * runs - jump;
+            if (!pair && b.precompiled) x.precompiled_insns += b.count * runs - jump;
+            if (pair && head_exit) ++x.side_exits;
+            if (pair && !head_exit) {
+                const auto& tail = *pair->tail;
+                commit(b.regs);
+                commit(tail.regs);
+                have_flags |= tail.regs.flags;
+                const unsigned tail_jump = tail.terminal && !tail.conditional;
+                x.jumps += tail_jump;
+                x.native += tail.count - tail_jump;
+                if (x.profit) wide_moves += tail.wide_moves;
+                r.remaining -= b.count + tail.count;
+                r.pc = pair->pc + tail.size;
+                if (pair->third && full) {
+                    const auto& third = *pair->third;
+                    commit(third.regs);
+                    have_flags |= third.regs.flags;
+                    x.native += third.count;
+                    if (x.profit) wide_moves += third.wide_moves;
+                    r.remaining -= third.count;
+                    r.pc = pair->third_pc + third.size;
+                    ++x.block_exits;
+                    ++x.chained;
+                    ++x.triples;
+                } else if (tail.terminal && (pair->third ? !pair->tail_taken : full)) {
+                    r.pc += tail.displacement;
+                }
+                if (pair->third && tail_exit) ++x.side_exits;
+                for (unsigned i = 0; i < tail.nmem; ++i) {
+                    const auto& op = tail.accesses[i].op;
+                    if (!op.lea) ++(op.store ? x.stores : x.loads);
+                }
+                x.branches += bool(b.terminal) + bool(tail.terminal);
+                x.block_exits += 2;
+                ++slot->visits;
+                x.memory_links += tail.nmem != 0;
+                x.fallthrough_links += !b.terminal;
+                ++x.fused;
+                ++x.chained;
+                slot = nullptr;
+                continue;
+            }
         }
-        if (b.regs.flags) {
-            dirty.flags = true;
-            dirty.logical = b.regs.logical;
-        }
-        live.read |= b.regs.write;
-        live.vread |= b.regs.vwrite;
-        dirty.write |= b.regs.write;
-        dirty.vwrite |= b.regs.vwrite;
+        commit(b.regs);
         r.remaining -= b.count * runs;
         r.pc += b.size;
         if (b.ret) r.pc = return_pc;
@@ -753,10 +1993,12 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         auto*& edge = slot->edges[taken];
         if (!edge || !edge->known || edge->pc != r.pc) {
             auto* next = &x.lookup(r.pc);
+            if (next != slot && slot->visits == 8) x.link(*slot, *next, taken);
             if (next != slot || next->block == block) edge = next;
             slot = next;
         } else {
             ++x.links;
+            if (slot->visits == 8) x.link(*slot, *edge, taken);
             slot = edge;
         }
     }

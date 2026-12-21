@@ -1,0 +1,27 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -493,2 +493,18 @@
+   switch (Opcode) {
++  case 0x00: case 0x02: case 0x28: case 0x2a: // ADD, SUB
++  case 0x08: case 0x0a: case 0x20: case 0x22: // OR, AND
++  case 0x30: case 0x32: case 0x38: case 0x3a: // XOR, CMP
++  case 0x84: case 0x80: { // TEST, group 1 with imm8
++    // Only ModRM register operands, optionally with one REX prefix.
++    // Keep the decoder's HighBits for AH..BH distinct from SPL..DIL.
++    if (!Is64BitMode || ModRM < 0xc0 || Op->ModRM != ModRM ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() || !Op->Src[2].IsNone() ||
++        GetDstSize(Op) != 1 || GetSrcSize(Op) != 1) return Stop();
++    if (Opcode == 0x80) {
++      if ((Group != 0 && Group != 5 && Group != 7) || Op->InstSize != I + 3 ||
++          !Op->Src[1].IsLiteral()) return Stop();
++    } else if (Op->InstSize != I + 2 || !Op->Src[1].IsNone()) return Stop();
++    return CheckedMode::Native;
++  }
+   case 0x8d: return ModRM < 0xc0 ? CheckedMode::Native : Stop();
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -142,2 +142,3 @@
+     }
++    case 0x08: case 0x0a: case 0x20: case 0x22: case 0x30: case 0x32: case 0x84:
+     case 0x09: case 0x0b: case 0x21: case 0x23: case 0x31: case 0x33: case 0x85:

@@ -7,16 +7,21 @@
 
 namespace ps5::cpu {
 bool transfer(uc_engine* uc, FEXCore::Context::Context& ctx, FEXCore::Core::InternalThreadState* thread,
-              FexRegs regs, bool to_fex) {
+              FexRegs regs, FexExit* out) {
     constexpr int gpr[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
                         UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
                         UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                         UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
     auto& state = thread->CurrentFrame->State;
-    int ids[33];
-    void* values[33];
+    if (!out && !regs.vread && std::has_single_bit(regs.read)) {
+        const auto i = std::countr_zero(regs.read);
+        return uc_reg_read(uc, gpr[i], &state.gregs[i]) == UC_ERR_OK;
+    }
+    // Up to 16 GPRs, 16 YMMs, EFLAGS, MXCSR and RIP.
+    int ids[35];
+    void* values[35];
     int count = 0;
-    for (unsigned bits = to_fex ? regs.read : regs.write; bits; bits &= bits - 1) {
+    for (unsigned bits = !out ? regs.read : regs.write; bits; bits &= bits - 1) {
         const int i = std::countr_zero(bits);
         ids[count] = gpr[i];
         values[count++] = &state.gregs[i];
@@ -25,16 +30,16 @@ bool transfer(uc_engine* uc, FEXCore::Context::Context& ctx, FEXCore::Core::Inte
     // The Darwin NEON backend uses split AVX storage (SupportsAVX,
     // !SupportsSVE256). Marshal just the YMMs touched by this fragment.
     alignas(16) uint64_t ymm[16][4];
-    for (unsigned bits = to_fex ? regs.vread : regs.vwrite; bits; bits &= bits - 1) {
+    for (unsigned bits = !out ? regs.vread : regs.vwrite; bits; bits &= bits - 1) {
         const int i = std::countr_zero(bits);
         ids[count] = UC_X86_REG_YMM0 + i;
         values[count++] = ymm[i];
-        if (!to_fex) {
+        if (out) {
             std::memcpy(ymm[i], state.xmm.sse.data[i], 16);
             std::memcpy(ymm[i] + 2, state.avx_high[i], 16);
         }
     }
-    if (to_fex) {
+    if (!out) {
         if (count && uc_reg_read_batch(uc, ids, values, count) != UC_ERR_OK) return false;
         for (unsigned bits = regs.vread; bits; bits &= bits - 1) {
             const int i = std::countr_zero(bits);
@@ -44,10 +49,9 @@ bool transfer(uc_engine* uc, FEXCore::Context::Context& ctx, FEXCore::Core::Inte
         return true;
     }
 
-    uint32_t flags{};
+    uint32_t flags = out->flags;
     if (regs.flags) {
         constexpr uint32_t arithmetic = 0x8d5; // CF PF AF ZF SF OF
-        if (uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK) return false;
         const auto result = ctx.ReconstructCompactedEFLAGS(thread, false, nullptr, 0);
         flags = (flags & ~arithmetic) | (result & arithmetic);
         // AF is architecturally undefined for logical instructions. Match Unicorn.
@@ -55,6 +59,14 @@ bool transfer(uc_engine* uc, FEXCore::Context::Context& ctx, FEXCore::Core::Inte
         ids[count] = UC_X86_REG_EFLAGS;
         values[count++] = &flags;
     }
-    return !count || uc_reg_write_batch(uc, ids, values, count) == UC_ERR_OK;
+    if (out->mxcsr) {
+        ids[count] = UC_X86_REG_MXCSR;
+        values[count++] = out->mxcsr;
+    }
+    // Keep the control transfer last, including when emitting a single update.
+    if (!count) return uc_reg_write(uc, UC_X86_REG_RIP, &out->pc) == UC_ERR_OK;
+    ids[count] = UC_X86_REG_RIP;
+    values[count++] = &out->pc;
+    return uc_reg_write_batch(uc, ids, values, count) == UC_ERR_OK;
 }
 }

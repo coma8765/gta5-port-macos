@@ -257,14 +257,17 @@ struct CheckedInstructionState {
 
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
 class CheckedEngine : public Engine, private CheckedInstructionState {
+#ifdef PS5_FEX_REPLAY
+    friend class FexReplay;
+#endif
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
     CheckedMemory checked{*this};
 #ifdef PS5_FEXCORE
     FexMemory* shared_memory{};
 protected:
     FexExecutor* executor{};
-    bool reenter{}, mixed_loop{};
-    uint64_t fallback_start{};
+    bool reenter{}, mixed_loop{}, coverage{};
+    uint64_t fallback_start{}, reentry_pc{};
     std::array<uint64_t, 16> recent_exits{};
     unsigned exits_seen{};
     uint64_t unspent() const { return remaining; }
@@ -375,6 +378,52 @@ private:
     enum class Correction { none, vex, rounds, paeth, fill, copy, complement };
 
 #ifdef PS5_NATIVE_CHECKED_GUARD
+#ifdef UC_X86_CHECKED_REGISTER_REUSE
+    // Translation-time filter for the sole code hook. These forms cannot
+    // trigger execute_instruction's substitutions, even on a deadline poll.
+    // TCG separately checks the final IR for helpers, exits and side effects
+    // before it defers any PC or budget store across an instruction.
+    static bool register_instruction(const uint8_t* bytes, size_t size, bool spans) {
+        if (size < 2) return false;
+        const bool rex = (bytes[0] & 0xf0) == 0x40;
+        const auto* op = bytes + rex;
+        const auto length = size - rex;
+        if (length < 2) return false;
+        const bool direct = op[1] >= 0xc0;
+        switch (op[0]) {
+        case 0x01: case 0x03: case 0x09: case 0x0b:
+        case 0x21: case 0x23: case 0x29: case 0x2b:
+        case 0x31: case 0x33: case 0x39: case 0x3b:
+        case 0x85: case 0x89: case 0x8b:
+            return length == 2 && direct;
+        }
+        if (!spans) return false;
+        const auto group = (op[1] >> 3) & 7;
+        switch (op[0]) {
+        case 0x81: case 0x83: // ADD, OR, AND, SUB, XOR, CMP
+            return direct && group != 2 && group != 3 && length == (op[0] == 0x81 ? 6u : 3u);
+        case 0x05: case 0x0d: case 0x25: case 0x2d:
+        case 0x35: case 0x3d: case 0xa9: // accumulator, imm32
+            return length == 5;
+        case 0xc7: case 0xf7: // MOV or TEST r/m, imm32
+            return direct && group == 0 && length == 6;
+        case 0x8d: {
+            // LEA computes an address without accessing it. No segment
+            // or address-size prefixes are admitted, only an optional REX.
+            if (direct) return false;
+            const bool sib = (op[1] & 7) == 4;
+            if (sib && length < 3) return false;
+            const auto base = op[1 + sib] & 7;
+            const auto mod = op[1] >> 6;
+            const unsigned displacement = mod == 1 ? 1 : (mod == 2 || base == 5 ? 4 : 0);
+            return length == 2u + sib + displacement;
+        }
+        default: // MOV r32/64, imm32/64
+            return (op[0] & 0xf8) == 0xb8 && length == (rex && (bytes[0] & 8) ? 9u : 5u);
+        }
+    }
+#endif
+
     // Keep this conservative alongside correct_vex(), vector_step(), and
     // bmi_step(). Only classify opcodes after Unicorn decoded their full
     // prefix, opcode and ModRM. Operand-level rejections still use the hook.
@@ -613,8 +662,19 @@ private:
         if (!self.remaining) return self.halt(Reason::budget);
         if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
 #ifdef PS5_FEXCORE
+        if (self.coverage) {
+            // One unit was lent to the fallback. Keep the real quantum's
+            // deadline cadence, even though every slice ends at zero.
+            --self.remaining;
+            if (!((self.fallback_start - 1) & 1023)) return poll_and_execute(uc, self, pc, size);
+            return execute_instruction(uc, self, pc, size);
+        }
         if (self.executor) {
-            if (self.remaining != self.fallback_start && !self.mixed_loop && self.executor->entry(pc)) {
+            // A checked TCG guard can call us at a deadline poll with its
+            // GPR assignments live. Finish that poll in the owning engine.
+            if (!self.mixed_loop && self.remaining != self.fallback_start &&
+                ((self.remaining - 1) & 1023) && self.executor->entry(pc)) {
+                self.reentry_pc = pc;
                 self.reenter = true;
                 return self.halt(Reason::stopped);
             }
@@ -1133,10 +1193,11 @@ public:
                 executor->record_fallback(before - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now() - start).count());
             } else if constexpr (PrimaryFex) {
-                uint64_t pc{};
-                check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
-                FexExecutor::Run run{pc, remaining, checkpoint, service_stop, cancelled, deadline, bool(retire)};
+                FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline,
+                                     bool(retire), exits_seen == 0};
                 auto boundary = executor->dispatch(engine.get(), run);
+                if (exits_seen && reenter && boundary == FexExecutor::Boundary::fallback)
+                    executor->observe_reentry(reentry_pc, remaining - run.remaining);
                 if (remaining != run.remaining) mark_started();
                 remaining = run.remaining;
                 using B = FexExecutor::Boundary;
@@ -1149,27 +1210,44 @@ public:
                     } else if (boundary == B::budget) reason = Reason::budget;
                     else if (boundary != B::stop) {
                         reason = Reason::cancelled;
-                        detail = boundary == B::deadline ? "deadline" : "cancelled";
+                        detail = "cancelled";
                     }
                     break;
                 }
-                // A repeated unsupported PC or a full exit history bounds
-                // handoffs for a mixed region until the next quantum.
-                for (unsigned i = 0; i < exits_seen; ++i)
-                    if (recent_exits[i] == run.pc) mixed_loop = true;
-                recent_exits[exits_seen++] = run.pc;
                 using Policy = FexExecutor::Policy;
-                const auto policy = mixed_loop ? Policy::repeat_pc :
-                    exits_seen == recent_exits.size() ? Policy::exit_limit : Policy::normal;
-                mixed_loop = policy != Policy::normal;
+                auto policy = Policy::normal;
+                if (!coverage) {
+                    // Profitable loops still obey the hard handoff limit.
+                    if (!run.profitable_reentry)
+                        for (unsigned i = 0; i < exits_seen; ++i)
+                            if (recent_exits[i] == run.pc) mixed_loop = true;
+                    recent_exits[exits_seen++] = run.pc;
+                    policy = mixed_loop ? Policy::repeat_pc :
+                        exits_seen == recent_exits.size() ? Policy::exit_limit : Policy::normal;
+                    mixed_loop = policy != Policy::normal || run.decline == FexExecutor::Decline::profit;
+                }
                 executor->select_fallback(run.decline, policy);
                 fallback_start = remaining;
                 reenter = false;
                 auto start = Clock::now();
-                result = resume_execution(run.pc);
+                // dispatch has already materialized RIP, including at a
+                // rejected preflight. Reuse the current context directly.
+                // The existing TCG guard and ordinary hook both stop on
+                // zero. Keep the rest of the quantum out of reach of batch
+                // helpers without installing a second Unicorn count hook.
+                const auto reserved = coverage && remaining ? remaining - 1 : 0;
+                remaining -= reserved;
+                result = resume_execution(std::nullopt);
+                remaining += reserved;
                 executor->record_fallback(fallback_start - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now() - start).count());
                 if (gpu_failure) std::rethrow_exception(gpu_failure);
+                if (reserved && remaining == reserved && result == UC_ERR_OK && reason == Reason::budget) {
+                    // Only a consumed slice can restart the dispatcher.
+                    // REP and loop backedges may legitimately repeat RIP.
+                    reason = Reason::stopped;
+                    continue;
+                }
                 if (reenter && result == UC_ERR_OK) continue;
             } else
 #endif
@@ -1186,6 +1264,13 @@ public:
             if (at_stop(pc)) { result = UC_ERR_OK; break; }
             if (instruction_pc != pc) {
                 if (!remaining) { reason = Reason::budget; result = UC_ERR_OK; break; }
+#ifdef PS5_FEXCORE
+                // The following translation may fail before its first hook.
+                // If our slice was spent, offer that new PC to FEX before
+                // charging or correcting a second instruction.
+                if constexpr (PrimaryFex)
+                    if (coverage && remaining < fallback_start) continue;
+#endif
                 --remaining;
 #ifdef PS5_FEXCORE
                 if constexpr (PrimaryFex) executor->charge_invalid();
@@ -1264,7 +1349,18 @@ public:
     NativeBlockStats block_stats() const {
         return blocks ? NativeBlockStats{blocks->iterations, blocks->bytes, blocks->plain_hits} : NativeBlockStats{};
     }
+    unsigned translated_span_edges() const {
+#ifdef UC_X86_CHECKED_SPANS
+        return span_edges;
+#else
+        return 0;
+#endif
+    }
     ~CheckedEngine() override {
+#ifdef UC_X86_CHECKED_SPANS
+        if (register_spans)
+            std::fprintf(stderr, "TCG_SPANS edges=%u\n", unsigned(span_edges));
+#endif
         if (blocks)
             std::fprintf(stderr, "native_block_iterations=%llu native_string_bytes=%llu plain_instruction_hits=%llu\n",
                          blocks->iterations, blocks->bytes, blocks->plain_hits);
@@ -1277,43 +1373,34 @@ public:
         const char* classic = std::getenv("PS5_CLASSIC_GUARD_STORES");
         pending = !started;
         paired_stores = !classic || std::string_view(classic) != "1";
+#ifdef UC_X86_CHECKED_SPANS
+        const char* spans = std::getenv("PS5_FEX_TCG_SPANS");
+        register_spans = paired_stores && spans && std::string_view(spans) == "1";
+#endif
 #endif
         eligible = blocks ? block_guard_eligible : native_guard_eligible;
-        // Compatibility regions retain checked TCG guards. A full hook
-        // may hand back to the primary dispatcher, so it must spill GPRs.
+        // Guard slow paths only stop or poll. FEX re-entry occurs on
+        // ordinary full hooks, outside the preserved assignment set.
 #ifdef UC_X86_CHECKED_REGISTER_REUSE
         if (const char* value = std::getenv("PS5_TCG_REGISTER_REUSE");
             !value || std::string_view(value) != "0") {
             preserves_globals = [](CheckedInstructionState* state, uint64_t pc,
                                     const uint8_t* bytes, size_t size) {
-                // Only unprefixed or REX register-register arithmetic and moves.
-                // No branch, REP, VEX or memory pattern in execute_instruction
-                // can match, even when a deadline poll takes the regular hook.
-                if (size != 2 && !(size == 3 && (bytes[0] & 0xf0) == 0x40)) return false;
-                if (bytes[size-1] < 0xc0) return false;
-                switch (bytes[size-2]) {
-                case 0x01: case 0x03: case 0x09: case 0x0b:
-                case 0x21: case 0x23: case 0x29: case 0x2b:
-                case 0x31: case 0x33: case 0x39: case 0x3b:
-                case 0x85: case 0x89: case 0x8b:
-                    return static_cast<CheckedEngine*>(state)->checked.immutable_exec_range(pc, size);
-                default: return false;
-                }
+                bool spans = false;
+#ifdef UC_X86_CHECKED_SPANS
+                spans = state->register_spans;
+#endif
+                return register_instruction(bytes, size, spans) &&
+                       static_cast<CheckedEngine*>(state)->checked.immutable_exec_range(pc, size);
             };
         }
-#endif
-#if defined(PS5_FEXCORE) && defined(UC_X86_CHECKED_REGISTER_REUSE)
-        if (executor) preserves_globals = nullptr;
 #endif
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         // Stops are checked in the adapter. An empty Unicorn exit set avoids
         // invalidating and resolving a dummy exit address after every run.
         check(uc_ctl_exits_enable(engine.get()));
 #ifdef UC_X86_CHECKED_INT3_EXIT
-#ifdef PS5_FEXCORE
-        if (!executor)
-#endif
-            direct_int3 = 1;
+        direct_int3 = 1;
 #endif
 #endif
         check(uc_ctl_flush_tb(engine.get()));
@@ -1352,20 +1439,39 @@ public:
 // The backing must outlive uc_close. Keep one architectural context per
 // guest thread and one scratch FEX frame per single-owner engine.
 struct Backing { FexMemory pages; };
+#ifdef PS5_FEX_REPLAY
+#include "fex_replay.hpp"
+#endif
 class FexEngine final : private Backing, public CheckedEngine {
     FexExecutor native;
 public:
-    void profile_frame(uint64_t sequence) override { native.frame(sequence); }
+#ifdef PS5_FEX_REPLAY
+    FexReplay replay;
+#endif
+    void profile_frame(uint64_t sequence) override {
+        native.frame(sequence);
+        if (!coverage) coverage = native.enable_coverage(sequence);
+#ifdef PS5_FEX_REPLAY
+        replay.boundary(sequence);
+#endif
+    }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
+        coverage = native.enable_coverage(0);
         enable_batches(rosetta::Backend::arm64);
         enable_native_blocks();
         std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");
     }
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+#ifdef PS5_FEX_REPLAY
+        const auto pc = replay.before(*this, thread, budget, stop);
+#endif
         native.begin();
         auto result = run_quantum<true>(thread, budget, limit, stop);
         native.end(budget - unspent(), result.reason == Reason::budget);
+#ifdef PS5_FEX_REPLAY
+        replay.finish(pc, result.reason, budget);
+#endif
         return result;
     }
 };
@@ -1386,6 +1492,11 @@ void enable_rosetta(Engine& engine) {
 
 NativeBlockStats native_block_stats(const Engine& engine) {
     return dynamic_cast<const CheckedEngine&>(engine).block_stats();
+}
+
+// Test diagnostic only. No per-instruction runtime counter in the hot path.
+unsigned translated_span_edges_for_test(const Engine& engine) {
+    return dynamic_cast<const CheckedEngine&>(engine).translated_span_edges();
 }
 
 void enable_native_blocks(Engine& engine) {

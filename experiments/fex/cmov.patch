@@ -1,0 +1,17 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -365,2 +365,14 @@
+   const unsigned Opcode = Bytes[I];
++  // CMOVcc reads the old destination and flags. Leave both paths to CMOVOp,
++  // including zero extension on a false 32-bit move. Never admit a memory
++  // source here, even when the condition is false.
++  if (Is64BitMode && Opcode == 0x0f && Op->InstSize == I + 3 && (Bytes[I + 1] & 0xf0) == 0x40) {
++    const unsigned Width = I && (Bytes[0] & 8) ? 8 : 4;
++    const auto Mod = Bytes[I + 2];
++    if (Mod < 0xc0 || Op->OP != Bytes[I + 1] || Op->ModRM != Mod ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
++        GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
++    return CheckedMode::Native;
++  }
+   if (!I && (Opcode == 0x90 || Opcode == 0xeb || Opcode == 0xe9 ||

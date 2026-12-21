@@ -1,0 +1,68 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -508,4 +508,39 @@
+   if (I >= Op->InstSize) return Stop();
+   const unsigned Opcode = Bytes[I];
++  // Only a single optional REX precedes these 32/64-bit forms.
++  if (Is64BitMode && Opcode == 0x99) {
++    const unsigned Width = I && (Bytes[0] & 8) ? 8 : 4;
++    if (Op->InstSize != I + 1 || Op->OPRaw != 0x99 || GetSrcSize(Op) != Width || GetDstSize(Op) != Width ||
++        !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != X86State::REG_RDX ||
++        !Op->Src[0].IsGPR() || Op->Src[0].Data.GPR.GPR != X86State::REG_RAX) return Stop();
++    return CheckedMode::Native; // CDQ/CQO preserve flags
++  }
++  const bool TwoOperandIMUL = Opcode == 0x0f && I + 2 < Op->InstSize && Bytes[I + 1] == 0xaf;
++  if (Is64BitMode && (Opcode == 0x69 || Opcode == 0x6b || TwoOperandIMUL)) {
++    const unsigned Width = I && (Bytes[0] & 8) ? 8 : 4;
++    const unsigned RMIndex = I + (TwoOperandIMUL ? 2 : 1);
++    const unsigned Immediate = TwoOperandIMUL ? 0 : Opcode == 0x69 ? 4 : 1;
++    const auto& Src = Op->Src[0];
++    if (RMIndex + Immediate >= Op->InstSize || Op->OPRaw != Bytes[RMIndex - 1] ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) || Op->ModRM != Bytes[RMIndex] ||
++        !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR >= 16 || !Op->Src[2].IsNone() ||
++        GetDstSize(Op) != Width || GetSrcSize(Op) != Width ||
++        (TwoOperandIMUL ? !Op->Src[1].IsNone() : !Op->Src[1].IsLiteral())) return Stop();
++    if (Op->ModRM >= 0xc0) {
++      if (Op->InstSize != RMIndex + 1 + Immediate || !Src.IsGPR() || Src.Data.GPR.GPR >= 16) return Stop();
++      return CheckedMode::Native;
++    }
++
++    // Unicorn 2.1.4 adds a byte to the RIP base even for 0F AF, which
++    // has no immediate. Delegate that addressing mode to the reference.
++    if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++        !(Src.IsGPRDirect() || Src.IsGPRIndirect() || Src.IsSIB() || (!TwoOperandIMUL && Src.IsRIPRelative()))) return Stop();
++    CheckedSuffix = Suffix;
++    CheckedMemoryPointer = CheckedRAM(Op, Src, Width, false);
++    if (TwoOperandIMUL) IMUL1SrcOp(Op);
++    else IMUL2SrcOp(Op);
++    CheckedMemoryPointer = {};
++    return CheckedMode::Memory;
++  }
+   // CMOVOp handles selection and zero extension even on a false r32 move.
+   if (Is64BitMode && Opcode == 0x0f && Op->InstSize >= I + 3 && (Bytes[I + 1] & 0xf0) == 0x40) {
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+@@ -7,5 +7,7 @@
+ */
+
++#include "Interface/Context/Context.h"
+ #include "Interface/Core/OpcodeDispatcher.h"
++#include <FEXCore/HLE/SyscallHandler.h>
+ #include "Interface/Core/X86Tables/X86Tables.h"
+
+@@ -396,4 +398,15 @@
+
+ void OpDispatchBuilder::CalculateFlags_MUL(IR::OpSize SrcSize, Ref Res, Ref High) {
++  if (SrcSize >= OpSize::i32Bit && CTX->SyscallHandler && CTX->SyscallHandler->GetCheckedRun()) {
++    // Match Unicorn 2.1.4 compute_all_mul, including its choices for
++    // architecturally undefined flags. High is already sign-extended.
++    Ref Sign = _Sbfe(OpSize::i64Bit, 1, IR::OpSizeAsBits(SrcSize) - 1, Res);
++    Ref Overflow = Select01(OpSize::i64Bit, CondClass::NEQ, High, Sign);
++    SetNZP_ZeroCV(SrcSize, Res);
++    SetAFAndFixup(Constant(0));
++    SetCFDirect(Overflow);
++    SetRFLAG<X86State::RFLAG_OF_RAW_LOC>(Overflow);
++    return;
++  }
+   HandleNZCVWrite();
+   InvalidatePF_AF();

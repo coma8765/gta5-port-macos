@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import tempfile
 from pathlib import Path
 import subprocess
@@ -16,7 +17,7 @@ REGIONS = Path(sys.argv.pop()) if len(sys.argv) == 2 and Path(sys.argv[1]).is_fi
 
 
 def frame(seq):
-    values = [15, 6, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    values = [15, 6, 3, 15, 0, 25, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0,
               10, 20, 2, 40, 1, 1, 1, 0, 0, 0, 0, 0]
     return f"FEX_FRAME {seq} " + " ".join(str(seq * x) for x in values)
 
@@ -37,9 +38,51 @@ class FallbackTests(unittest.TestCase):
                         sample(3, [4, 9, 40], [2, 9, 20]),
                         sample("total", [4, 9, 40], [2, 9, 20])]
 
+    def check_opcodes(self, lines):
+        buckets = bench.fallback_rows([line.replace("FEX_OPCODES ", "FEX_FALLBACK ", 1)
+                                       for line in lines if line.startswith("FEX_OPCODES ")])
+        totals = bench.fallback_rows(lines)
+        self.assertEqual(buckets.keys(), totals.keys())
+        for seq, row in buckets.items():
+            sums = {}
+            for key, values in row.items():
+                policy, reason, encoding = key.split(".", 2)
+                self.assertIn(reason, ("unsupported", "unsupported_0f", "vex_move"))
+                if reason == "vex_move":
+                    kind, encoding = encoding.split(".", 1)
+                    self.assertIn(kind, ("high_guard", "unhandled"))
+                self.assertRegex(encoding, r"^(?:partial|op(?:0f(?:38|3a)?)?[0-9a-f]{2}|m[0-9]+[.]op[0-9a-f]{2}[.]pp[0-3][.]w[01][.]l[01][.](?:reg|mem|none|partial))$")
+                target = sums.setdefault(policy + "." + reason, [0, 0, 0])
+                for i, value in enumerate(values):
+                    target[i] += value
+            self.assertEqual(sums, {k: v for k, v in totals[seq].items()
+                                    if k.partition(".")[2] in ("unsupported", "unsupported_0f", "vex_move")})
+        return buckets["total"]
+
+    def test_opcode_accounting(self):
+        lines = ['FEX_FALLBACK total {"normal.vex_move":[3,8,10],"repeat_pc.unsupported":[1,2,3],'
+                 '"repeat_pc.unsupported_0f":[2,5,6]}',
+                 'FEX_OPCODES total {"normal.vex_move.high_guard.op89":[1,2,3],'
+                 '"repeat_pc.unsupported_0f.op0fc8":[1,3,4],"repeat_pc.unsupported_0f.partial":[1,2,2],'
+                 '"normal.vex_move.unhandled.m1.op10.pp3.w0.l1.mem":[2,6,7],'
+                 '"repeat_pc.unsupported.op0fc8":[1,2,3]}']
+        self.check_opcodes(lines)
+        with self.assertRaises(AssertionError):
+            self.check_opcodes([lines[0], lines[1].replace("[2,6,7]", "[2,6,8]")])
+
+    @unittest.skipUnless(os.getenv("PS5_TEST_FEX_FLOAT"), "requires the FEX float test executable")
+    def test_packed_execution(self):
+        run = subprocess.run([os.environ["PS5_TEST_FEX_FLOAT"]], capture_output=True, check=True, text=True)
+        rows = [dict(item.split("=") for item in line.split()[1:])
+                for line in run.stderr.splitlines() if line.startswith("FEX_REGIONS ")]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertGreaterEqual(int(row["packed_ops"]), 4)
+
     @unittest.skipUnless(REGIONS, "requires the FEX region test executable")
     def test_region_counters(self):
-        run = subprocess.run([REGIONS], capture_output=True, check=True, text=True)
+        run = subprocess.run([REGIONS], capture_output=True, check=True, text=True,
+                             env={**os.environ, "PS5_FEX_VEX_PROFILE": "1"})
         start = None
         seen = []
         for line in run.stderr.splitlines():
@@ -47,7 +90,26 @@ class FallbackTests(unittest.TestCase):
                 start = [line]
             elif start is not None:
                 start.append(line)
+                if line.startswith("FEX_REGIONS "):
+                    regions = dict(field.split("=") for field in line.split()[1:])
+                    self.assertGreater(int(regions["fused"]), 0)
+                    self.assertGreaterEqual(int(regions["triples"]), 8)
+                    self.assertGreater(int(regions["side_exits"]), 0)
+                    self.assertGreater(int(regions["memory_links"]), 0)
+                    self.assertGreater(int(regions["fallthrough_links"]), 0)
+                if line.startswith("FEX_IR "):
+                    ir = dict(field.split("=") for field in line.split()[1:])
+                    self.assertGreater(int(ir["hits"]), 0)
+                    self.assertGreater(int(ir["misses"]), 0)
+                    self.assertGreater(int(ir["continued"]), 0)
+                    self.assertGreater(int(ir["late_misses"]), 0)
+                    self.assertGreater(int(ir["linked"]), 0)
+                    self.assertGreaterEqual(int(ir["tail_misses"]), 2)
                 if line.startswith("FEX_STATS "):
+                    if os.getenv("PS5_TEST_EXPECT_FEX_IR") == "1":
+                        self.assertEqual(sum(row.startswith("FEX_IR ") for row in start), 1)
+                    opcodes = self.check_opcodes(start)
+                    self.assertTrue(any(k.endswith(".unsupported.op0fc8") for k in opcodes))
                     backend = start[0].split()[1]
                     stats = bench.check_backend(start, backend)["fallback_reasons"]
                     for reason in ("memory_gpu", "memory_alignment", "memory_read", "memory_write",
@@ -59,6 +121,24 @@ class FallbackTests(unittest.TestCase):
                     start = None
         self.assertEqual(seen, ["fexcore", "fexcore-aot"])
 
+    def test_retained_probe_attribution(self):
+        # A historical trigger is exclusive of both the old profit bucket
+        # and the optional opcode breakdown of actual decoder exits.
+        data = {"normal.profit.unsupported": [2, 6, 20],
+                "repeat_pc.profit.vex_move": [1, 2, 10],
+                "exit_limit.profit.unsupported_0f": [1, 3, 15],
+                "normal.profit": [1, 4, 12],
+                "normal.unsupported": [1, 3, 3]}
+        lines = ["FEX_FALLBACK total " + json.dumps(data),
+                 'FEX_OPCODES total {"normal.unsupported.op9f":[1,3,3]}']
+        self.check_opcodes(lines)
+        report = bench.check_backend(self.legacy + lines, "fexcore")["fallback_reasons"]
+        self.assertEqual(set(report), set(data))
+        self.assertEqual(report["normal.profit.unsupported"]["time_fraction"], 1 / 3)
+        data["normal.profit"] = [3, 10, 32]
+        with self.assertRaises(ValueError):
+            bench.check_backend(self.legacy + ["FEX_FALLBACK total " + json.dumps(data)], "fexcore")
+
     def test_shares(self):
         lines = self.legacy + self.samples
         totals = bench.check_backend(lines, "fexcore")["fallback_reasons"]
@@ -68,6 +148,55 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(stats["fallback_reasons"]["repeat_pc.memory_gpu"],
                          dict(calls=1, instructions=4.5, ns=10, instruction_fraction=.75,
                               time_fraction=.5))
+
+    def test_coverage_metrics(self):
+        stats = bench.steady(self.legacy + self.samples, 1, 3)
+        rows = [[2, 15, 6, .4], [3, 15, 6, .4]]
+        report = bench.coverage_metrics(stats, rows)
+        self.assertEqual(report["timing"], "excluded")
+        self.assertEqual(report["native_fraction"], .4)
+        self.assertEqual(report["diagnostic_fex_time_fraction"], .25)
+        self.assertEqual(report["diagnostic_fallback_time_fraction"], .5)
+        self.assertEqual(report["per_frame"]["charged"], 15)
+        self.assertEqual(report["frames_at_95"], 0)
+        self.assertEqual(bench.coverage_metrics(stats, [[2, 20, 19, .95]])["frames_at_95"], 1)
+        with self.assertRaises(ValueError):
+            bench.coverage_metrics(stats, [[2, 0, 0, 0]])
+        with self.assertRaises(ValueError):
+            bench.coverage_metrics(bench.steady(self.legacy, 1, 3), rows)
+
+    def test_dispatch(self):
+        legacy = bench.steady(self.legacy, 1, 3)
+        self.assertNotIn("chained", legacy)
+        self.assertEqual(legacy["dispatcher_overhead_ms"], 5 / 1e6)
+        self.assertEqual(legacy["engine_residual_ms"], 10 / 1e6)
+        self.assertEqual(legacy["instructions_per_fex_call"], 2)
+        lines = [frame(i) + f" {6*i} {3*i} {2*i} {i}" for i in range(1, 4)]
+        stats = bench.steady(lines, 1, 3)
+        self.assertEqual([stats[k] for k in ("block_exits", "chained", "fused", "side_exits")],
+                         [6, 3, 2, 1])
+        for bad in [frame(3), frame(3) + " 18 6 9 3"]:
+            with self.assertRaises(ValueError):
+                bench.steady(lines[:2] + [bad], 1, 3)
+
+    def test_checked_moves(self):
+        def linked(i):
+            fields = frame(i).split()
+            fields[25] = str(5 * i)  # cumulative loads
+            return " ".join(fields) + f" {6*i} {3*i} {2*i} {i}"
+        lines = [linked(i) for i in range(1, 4)]
+        self.assertNotIn("ir_hits", bench.steady(lines, 1, 3))
+        empty = [line + " 0 0 0 0" for line in lines]
+        self.assertIsNone(bench.steady(empty, 1, 3)["ir_hit_fraction"])
+        checked = [line + suffix for line, suffix in zip(lines,
+                   [" 4 2 3 1", " 7 3 5 2", " 10 4 7 3"])]
+        stats = bench.steady(checked, 1, 3)
+        self.assertEqual([stats[k] for k in ("ir_hits", "ir_misses", "ir_continued",
+                         "ir_late_misses", "ir_hit_fraction")], [3, 1, 2, 1, .75])
+        for suffix in ("", " 7", " 3 3 3 1", " 7 3 7 2", " 7 3 5 3",
+                       " 7 3 3 2", " 10 3 5 2", " 7 6 5 2", " 7 3 5 2 1"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                bench.steady([checked[0], lines[1] + suffix, checked[2]], 1, 3)
 
     def test_csv(self):
         stats = bench.steady(self.legacy + self.samples, 1, 2)

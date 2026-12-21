@@ -1,0 +1,20 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -230,5 +230,15 @@
+     const unsigned RM = Bytes[Index + 1];
+-    if (Code != Op->OPRaw || RM < 0xc0 || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++    if (Code != Op->OPRaw || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
+         RM != Op->ModRM) return Stop();
++    if (RM < 0xc0) {
++      if (GetDstSize(Op) != 2) return Stop();
++      switch (Code) {
++      case 0x89: case 0x8b: case 0x39: case 0x3b: // MOV, CMP
++      case 0x01: case 0x03: case 0x29: case 0x2b: // ADD, SUB
++      case 0x21: case 0x23: case 0x31: case 0x33: // AND, XOR
++        CheckedSuffix = Suffix;
++        return CheckedMemoryOp(Op, Code) ? CheckedMode::Memory : Stop();
++      default: return Stop();
++      }
++    }
+-
+     const unsigned Ext = (RM >> 3) & 7;

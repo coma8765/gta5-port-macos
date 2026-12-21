@@ -4,10 +4,14 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 #include <vector>
 
 using namespace ps5::cpu;
+namespace ps5::cpu {
+unsigned translated_span_edges_for_test(const Engine&);
+}
 using Clock = std::chrono::steady_clock;
 constexpr uint64_t code = 0x100000, data = 0x200000;
 using Bytes = std::vector<uint8_t>;
@@ -153,7 +157,84 @@ void decision_cache() {
         throw std::runtime_error("near checkpoint was cached");
 }
 
+void register_span_service() {
+    // Exercise a long register span ending in a service with a stop at
+    // every boundary, then resume from the same materialized state.
+    Bytes program;
+    for (unsigned i = 0; i < 32; ++i)
+        program.insert(program.end(), {0x01,0xd0,0x31,0xc2});
+    program.push_back(0xcc);
+    Machine ref(false,false), checked(true,true);
+    ref.cpu->write(code,program);
+    checked.cpu->write(code,program);
+    for (unsigned i = 0; i <= 64; ++i) {
+        auto a = ref.prepare({},1,data), b = checked.prepare({},1,data);
+        ref.cpu->set_service_stop(a,code + 2*i);
+        checked.cpu->set_service_stop(b,code + 2*i);
+        auto x = ref.step(a,1025+i), y = checked.step(b,1025+i);
+        if (x != y || x.reason != Reason::stopped)
+            throw std::runtime_error("register span stop diverged");
+        ref.cpu->set_service_stop(a,0);
+        checked.cpu->set_service_stop(b,0);
+        x = ref.step(a,65-i);
+        y = checked.step(b,65-i);
+        if (x != y || x.reason != Reason::service)
+            throw std::runtime_error("register span service diverged");
+    }
+}
+
+void immediate_span_boundaries() {
+    // Fresh engine, single straight-line block. Only the extended register
+    // forms can generate span edges, and the warm run traverses all of them.
+    const Bytes program{
+        0x48,0x83,0xc0,0xff,             // add rax,-1
+        0x48,0x8d,0x4c,0x50,0x20,        // lea rcx,[rax+rdx*2+32]
+        0x48,0x81,0xf1,1,2,3,4,          // xor rcx,imm32
+        0x48,0x8d,0x15,4,0,0,0,          // lea rdx,[rip+4]
+        0x48,0x35,1,2,3,4,               // xor rax,imm32
+        0x41,0xb8,1,2,3,4,               // mov r8d,imm32
+        0x49,0xb9,1,2,3,4,5,6,7,8,       // mov r9,imm64
+        0x48,0xc7,0xc6,0xff,0xff,0xff,0xff, // mov rsi,-1
+        0x48,0xf7,0xc1,1,2,3,4,          // test rcx,imm32
+        0x9c,0x5f,0xcc,                  // pushfq; pop rdi; int3
+    };
+    Machine ref(false,false), checked(true,true);
+    auto a = ref.prepare(program,1,data), b = checked.prepare(program,1,data);
+    const auto warm = checked.step(b,512);
+    if (warm != ref.step(a,512) || warm.reason != Reason::service)
+        throw std::runtime_error("immediate span warm run");
+    const auto* spans = std::getenv("PS5_FEX_TCG_SPANS");
+    if (spans && std::string_view(spans) == "1" && !translated_span_edges_for_test(*checked.cpu))
+        throw std::runtime_error("no immediate span was emitted");
+
+    unsigned index = 0;
+    for (unsigned offset : {0,4,9,16,23,29,35,45,52,59,60,61}) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            a = ref.prepare({},1,data);
+            b = checked.prepare({},1,data);
+            if (mode == 0) {
+                ref.cpu->set_service_stop(a,code+offset);
+                checked.cpu->set_service_stop(b,code+offset);
+            }
+            const auto stop = mode == 1 ? code+offset : 0;
+            const auto budget = mode == 2 ? index : mode == 3 ? 1025+index : 512;
+            auto x = ref.step(a,budget,stop), y = checked.step(b,budget,stop);
+            const auto expected = mode < 2 ? Reason::stopped : mode == 2 ? Reason::budget : Reason::service;
+            if (x != y || x.reason != expected || (mode != 3 && x.regs[0] != code+offset))
+                throw std::runtime_error("immediate span boundary");
+            if (mode == 3) continue;
+            ref.cpu->set_service_stop(a,0);
+            checked.cpu->set_service_stop(b,0);
+            if (ref.step(a,512) != warm || checked.step(b,512) != warm)
+                throw std::runtime_error("immediate span resume");
+        }
+        ++index;
+    }
+}
+
 void register_boundaries() {
+    immediate_span_boundaries();
+    register_span_service();
     // Chain dependent register operations, observe flags and fault after
     // materializing the result. Force a deadline poll on each successive op.
     const Bytes program{0x01,0xd0, 0x48,0x89,0xc1, 0x31,0xca, 0x48,0x29,0xd1,

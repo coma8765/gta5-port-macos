@@ -29,13 +29,18 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     cd "$src"
     export GIT_INDEX_FILE="$prefix/expected-index"
     git read-tree "$revision"
-    if [[ -f "$here/runtime.patch" ]]; then
-        if git diff --quiet; then
-            git apply "$here/runtime.patch"
-        fi
-        git apply --cached "$here/runtime.patch"
+    patches=("$here/runtime.patch" "$here/dispatch.patch" "$here/frontend.patch" "$here/memory.patch" "$here/flags.patch" "$here/chaining.patch" "$here/accounting.patch" "$here/group-memory.patch" "$here/vex.patch" "$here/vector-memory.patch" "$here/scalar.patch" "$here/metrics.patch" "$here/jit-scope.patch" "$here/more-moves.patch" "$here/stack.patch" "$here/cmov.patch" "$here/setcc.patch" "$here/word.patch" "$here/packed.patch" "$here/widen.patch" "$here/byte.patch" "$here/accum.patch" "$here/cmovram.patch" "$here/unary.patch" "$here/vecshift.patch" "$here/movword.patch" "$here/imul.patch" "$here/legacyfp.patch" "$here/lowbyte.patch" "$here/shift.patch" "$here/ucom.patch" "$here/convert.patch" "$here/insert.patch" "$here/precise-poll.patch")
+    for patch in "${patches[@]}"; do git apply --cached "$patch"; done
+    if ! git diff --quiet; then
+        # Only patch a clean pinned checkout. In particular, reject stale
+        # SyscallHandler vtables before modifying any source or headers.
+        git diff --quiet "$revision" -- || {
+            echo "Unexpected FEX edits. Use a fresh prefix." >&2
+            exit 1
+        }
+        git diff --cached --binary "$revision" | git apply
+        git diff --quiet
     fi
-    git diff --quiet || { echo "Unexpected FEX edits. Use a fresh prefix." >&2; exit 1; }
 )
 
 cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \

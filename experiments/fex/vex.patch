@@ -1,0 +1,69 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -50,2 +50,4 @@
+   uint64_t Entered{}, GuardExit{};
++#define FEXCORE_CHECKED_VEX_V1 1
++  uint64_t VectorLive{}, VectorDirty{}, VectorRequest{};
+ };
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -220,2 +220,59 @@
+   const auto* Bytes = Page + Offset;
++  if (Bytes[0] == 0xc4 || Bytes[0] == 0xc5) {
++    // Admit only register-direct forms corrected by the reference. No
++    // addressing, FP environment, partial destinations or implicit reads.
++    const bool C4 = Bytes[0] == 0xc4;
++    const unsigned N = C4 ? 3 : 2;
++    if (!Is64BitMode || Op->InstSize != N + 2 || (C4 && (Bytes[1] & 0x5f) != 0x41) ||
++        Bytes[N + 1] < 0xc0 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR()) return Stop();
++    const unsigned Ctrl = Bytes[N - 1];
++    const unsigned PP = Ctrl & 3;
++    const unsigned Opcode = Bytes[N];
++    if (Op->OP != ((PP << 8) | Opcode)) return Stop();
++    auto VectorBit = [](unsigned R) -> uint64_t {
++      const unsigned Index = R - X86State::REG_XMM_0;
++      return Index < 16 ? 1ULL << Index : 0;
++    };
++    const auto Dst = Op->Dest.Data.GPR.GPR;
++    const auto Src = Op->Src[0].Data.GPR.GPR;
++    uint64_t Inputs = 0, Outputs = 0;
++    if ((Opcode == 0x57 && PP <= 1) || (Opcode == 0xef && PP == 1)) {
++      // VXORPS/PD and VPXOR. FEX handles both halves of 256-bit values.
++      if (!Op->Src[1].IsGPR()) return Stop();
++      const auto Rhs = Op->Src[1].Data.GPR.GPR;
++      if (!VectorBit(Dst) || !VectorBit(Src) || !VectorBit(Rhs)) return Stop();
++      if (Src != Rhs) Inputs = VectorBit(Src) | VectorBit(Rhs);
++      Outputs = VectorBit(Dst);
++    } else if ((Ctrl & 0x7f) == 0x79 && Opcode == 0x6e && Src < 16 && VectorBit(Dst)) {
++      Outputs = VectorBit(Dst); // VMOVD/Q from GPR, zeroing all remaining lanes
++    } else if ((Ctrl & 0x7f) == 0x79 && Opcode == 0x7e && !(C4 && (Ctrl & 128)) && Dst < 16 && VectorBit(Src)) {
++      Inputs = VectorBit(Src); // VMOVD to r32. W=1 is delegated by Unicorn.
++    } else {
++      return Stop();
++    }
++
++    constexpr auto Word = OpSize::i64Bit;
++    const auto Run = CTX->SyscallHandler->GetCheckedRun();
++    auto Address = [&](const auto* Field) { return Constant(reinterpret_cast<uint64_t>(Field)); };
++    auto Read = [&](const auto* Field) { return _LoadMemGPR(Word, Address(Field), Word); };
++    if (Inputs) {
++      CalculateDeferredFlags();
++      Ref Valid = _Or(Word, Read(&Run->VectorLive), Read(&Run->VectorDirty));
++      Ref Missing = _Xor(Word, _And(Word, Valid, Constant(Inputs)), Constant(Inputs));
++      auto Miss = CreateNewCodeBlockAfter(GetCurrentBlock());
++      auto Hit = CreateNewCodeBlockAfter(Miss);
++      CondJump(Missing, Miss, Hit, CondClass::NEQ);
++      SetCurrentCodeBlock(Miss);
++      StartNewBlock();
++      // The adapter subtracts live and dirty sources before importing.
++      _StoreMemGPR(Word, Address(&Run->VectorRequest), Constant(Inputs), Word);
++      Stop();
++      SetCurrentCodeBlock(Hit);
++      StartNewBlock();
++    }
++    if (Outputs) {
++      _StoreMemGPR(Word, Address(&Run->VectorDirty), _Or(Word, Read(&Run->VectorDirty), Constant(Outputs)), Word);
++    }
++    return CheckedMode::Native;
++  }
+   const unsigned I = (Bytes[0] & 0xf0) == 0x40;

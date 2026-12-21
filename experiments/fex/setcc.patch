@@ -1,0 +1,13 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -365,2 +365,10 @@
+   }
++  // SETcc r8. Leave high-byte selection and partial writes to SETccOp.
++  if (Is64BitMode && Opcode == 0x0f && Op->InstSize == I + 3 && (Bytes[I + 1] & 0xf0) == 0x90 &&
++      Bytes[I + 2] >= 0xc0) {
++    if (Op->OPRaw != Bytes[I + 1] || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        Op->ModRM != Bytes[I + 2] || !Op->Dest.IsGPR()) return Stop();
++    // ModRM.reg is ignored, including REX.R.
++    return CheckedMode::Native;
++  }
+   if (!I && (Opcode == 0x90 || Opcode == 0xeb || Opcode == 0xe9 ||

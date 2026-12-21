@@ -29,6 +29,7 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
     auto it = regions.find(address + size);
     if (it == regions.end() || it->second.start != address)
         throw std::logic_error("invalid_mapping_rollback");
+    tlb.fill({});
     cache.fill(nullptr);
     regions.erase(it);
 }
@@ -40,6 +41,9 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
     const auto first = regions.upper_bound(address);
     // Validate before changing any fragment. No allocations on commit.
     for (bool commit : {false, true}) {
+        // No negative translations are cached. Mapping disjoint new
+        // storage needs no invalidation, but permissions are in the tag.
+        if (commit) tlb.fill({});
         auto pos = address;
         for (auto it = first; pos < end; ++it) {
             if (it == regions.end() || it->second.start > pos)
@@ -56,9 +60,8 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
     }
 }
 
-const FexMemory::Region* FexMemory::resolve(uint64_t address, uint64_t size,
-                                           unsigned required, unsigned forbidden) const {
-    if (!size || !required || required > 7 || size > UINT64_MAX - address) return nullptr;
+uint8_t* FexMemory::fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
+    if (size > UINT64_MAX - address) return nullptr;
     auto& region = cache[address / page % cache.size()];
     if (!region || address < region->start || address - region->start >= region->permissions.size() * page) {
         auto it = regions.upper_bound(address);
@@ -72,16 +75,9 @@ const FexMemory::Region* FexMemory::resolve(uint64_t address, uint64_t size,
         const auto flags = region->permissions[i];
         if ((flags & required) != required || (flags & forbidden)) return nullptr;
     }
-    return region;
-}
-
-uint8_t* FexMemory::lookup(uint64_t address, uint64_t size, unsigned elf) const {
-    // Executable writes must take the invalidating backend path.
-    const auto* region = resolve(address, size, elf, elf & 2 ? 1 : 0);
-    return region ? region->bytes + (address - region->start) : nullptr;
-}
-
-bool FexMemory::immutable(uint64_t address, uint64_t size) const {
-    return resolve(address, size, 1, 2) != nullptr;
+    const auto base = address - address % page;
+    tlb[address / page % tlb.size()] = {
+        base | region->permissions[offset / page], region->bytes + (base - region->start)};
+    return region->bytes + offset;
 }
 }

@@ -22,6 +22,10 @@ patch -s -l -F0 -d "$src" -p1 < "$here/runtime.patch"
 if [[ ${4:-OFF} == ON ]]; then
     patch -s -l -F0 -d "$src" -p1 < "$here/ro-tlb.patch"
 fi
+if [[ ${5:-OFF} == ON ]]; then
+    [[ ${4:-OFF} == ON ]] || { echo "paired TLB requires ro-tlb" >&2; exit 2; }
+    patch -s -l -F0 -d "$src" -p1 < "$here/paired-tlb.patch"
+fi
 probe_flags=(-O3 -Wall -arch arm64)
 if [[ $mode == counts ]]; then
     # Diagnostic builds only. Count actual calls in this thread, including
