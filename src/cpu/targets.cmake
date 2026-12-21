@@ -312,7 +312,9 @@ if(PS5_FEXCORE)
                 endforeach()
                 add_test(NAME cpu.continuous_fex_coldmem COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/cpu/fex_coldmem.py" "$<TARGET_FILE:fex_alignpath_test>")
-                set_tests_properties(cpu.continuous_fex_coldmem PROPERTIES TIMEOUT 30)
+                add_test(NAME cpu.continuous_fex_divss COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/fex_fphelper.py" "$<TARGET_FILE:fex_fphelper_test>" --inline-divss)
+                set_tests_properties(cpu.continuous_fex_coldmem cpu.continuous_fex_divss PROPERTIES TIMEOUT 30)
             endif()
             if(admission)
                 ps5_continuous_case(fex_admit)
