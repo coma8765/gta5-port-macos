@@ -1,0 +1,90 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -566,3 +566,4 @@
+     }
+-    const bool LaneOp = Map == 3 || (Map == 1 && !PP && Opcode == 0xc6);
++    const bool RoundFP = Map == 3 && PP == 1 && Opcode >= 0x08 && Opcode <= 0x0b;
++    const bool LaneOp = (Map == 3 && !RoundFP) || (Map == 1 && !PP && Opcode == 0xc6);
+     const bool WordShift = Map == 1 && PP == 1 && Opcode == 0x71;
+@@ -630,6 +631,7 @@
+     const bool RoundDword = Map == 1 && Opcode == 0x5b && PP == 1 && !Memory;
+-    const bool UnaryFP = Sqrt || RoundDword || (Map == 1 && Opcode == 0x5b && !PP);
+-    const bool ScalarRoot = Sqrt && PP >= 2;
+-    const auto& UnarySource = Op->Src[ScalarRoot ? 1 : 0];
+-    const unsigned UnaryWidth = ScalarRoot ? (PP == 2 ? 4 : 8) : 16;
++    const bool UnaryFP = RoundFP || Sqrt || RoundDword || (Map == 1 && Opcode == 0x5b && !PP);
++    const bool ScalarUnary = RoundFP ? Opcode >= 0x0a : Sqrt && PP >= 2;
++    const bool UnaryDouble = RoundFP ? (Opcode & 1) : Sqrt && (PP & 1);
++    const auto& UnarySource = Op->Src[ScalarUnary ? 1 : 0];
++    const unsigned UnaryWidth = ScalarUnary ? (UnaryDouble ? 8 : 4) : 16;
+     // Admit only memory widths covered by the pinned vector corrections.
+@@ -656,6 +658,11 @@
+           Op->ModRM != Bytes[N + 1] || GetDstSize(Op) != 16 || GetSrcSize(Op) != UnaryWidth ||
+-          !Op->Dest.IsGPR() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) || !Op->Src[2].IsNone()) return Stop();
+-      if (ScalarRoot) {
++          !Op->Dest.IsGPR() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex)) return Stop();
++      if (RoundFP) {
++        const auto& Imm = Op->Src[ScalarUnary ? 2 : 1];
++        if (Op->InstSize < N + 3 || !Imm.IsLiteral() || Imm.Data.Literal.Size != 1 ||
++            Imm.Literal() != Bytes[Op->InstSize - 1] || (!ScalarUnary && !Op->Src[2].IsNone())) return Stop();
++      } else if (!Op->Src[2].IsNone()) return Stop();
++      if (ScalarUnary) {
+         if (!Op->Src[0].IsGPR() || VectorBit(Op->Src[0].Data.GPR.GPR) != (1ULL << Merge)) return Stop();
+-      } else if (Merge || !Op->Src[1].IsNone()) return Stop();
++      } else if (Merge || (!RoundFP && !Op->Src[1].IsNone())) return Stop();
+       // Legacy SSE keeps YMMH and the old destination's unused scalar lanes.
+@@ -669,3 +676,3 @@
+         const unsigned R = (Op->ModRM & 7) | (C4 ? (~Bytes[1] & 32) >> 2 : 0);
+-        if (Op->InstSize != N + 2 || (C4 && !(Bytes[1] & 64)) || !UnarySource.IsGPR() ||
++        if (Op->InstSize != N + 2 + RoundFP || (C4 && !(Bytes[1] & 64)) || !UnarySource.IsGPR() ||
+             VectorBit(UnarySource.Data.GPR.GPR) != (1ULL << R)) return Stop();
+@@ -972,5 +979,5 @@
+       constexpr auto V = OpSize::i128Bit;
+-      const bool FP64 = Sqrt && (PP & 1);
++      const bool FP64 = UnaryDouble;
+       const auto Element = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+-      const auto Size = ScalarRoot ? Element : V;
++      const auto Size = ScalarUnary ? Element : V;
+       auto Register = [&]() { return AVX128_LoadXMMRegister(UnarySource.Data.GPR.GPR - X86State::REG_XMM_0, false); };
+@@ -979,4 +986,6 @@
+         CheckedSuffix = Suffix;
+-        auto Ptr = CheckedRAM(Op, UnarySource, UnaryWidth, false, true);
+-        Value = _LoadMemFPRAutoTSO(Size, Ptr);
++        // Pinned 0F 3A SSE helpers read a full XMM even for ROUNDSS/SD.
++        // Match the reference's fault boundary before inspecting lane zero.
++        auto Ptr = CheckedRAM(Op, UnarySource, RoundFP ? 16 : UnaryWidth, false, true);
++        Value = _LoadMemFPRAutoTSO(RoundFP ? V : Size, Ptr);
+       } else {
+@@ -985,6 +994,6 @@
+       Ref Result {};
+-      if (Sqrt) {
++      if (Sqrt || RoundFP) {
+         if (Memory) _StoreMemFPR(Size, Address(&Run->RootOperand), Value, Size);
+-        // Only positive normals and either signed zero are safe. Test raw
+-        // bits in every consumed lane before doing any floating-point work.
++        // ROUND also accepts negative normals. Inspect only consumed lanes
++        // and admit either zero sign before any floating-point operation.
+         const uint64_t MinNormal = FP64 ? 0x0010000000000000ULL : 0x00800000;
+@@ -993,5 +1002,5 @@
+         for (unsigned i = 0; i < UnaryWidth / (FP64 ? 8 : 4); ++i) {
+-          auto Bits = _VExtractToGPR(V, Element, Value, i);
+-          auto Mag = _Bfe(Word, FP64 ? 63 : 31, 0, Bits);
++          Ref Bits = _VExtractToGPR(V, Element, Value, i);
++          Ref Mag = _Bfe(Word, FP64 ? 63 : 31, 0, Bits);
+-          auto Outside = Select01(Word, CondClass::UGE, Sub(Word, Bits, Constant(MinNormal)), Constant(Infinity - MinNormal));
++          auto Outside = Select01(Word, CondClass::UGE, Sub(Word, RoundFP ? Mag : Bits, Constant(MinNormal)), Constant(Infinity - MinNormal));
+           Ref Unsafe = _And(Word, Outside, Select01(Word, CondClass::NEQ, Mag, Constant(0)));
+@@ -1009,3 +1018,12 @@
+         Value = Memory ? _LoadMemFPR(Size, Address(&Run->RootOperand), Size) : Register();
+-        if (ScalarRoot) {
++        if (RoundFP) {
++          // Bit 18 qualifies MXCSR-directed rounding as nearest-even.
++          // Bit 3 affects only softfloat status, never the pinned STMXCSR.
++          const auto Mode = Bytes[Op->InstSize - 1];
++          if (ScalarUnary) {
++            Result = _VFToIScalarInsert(V, Element, AVX128_LoadXMMRegister(FPIndex, false), Value, TranslateRoundType(Mode), false);
++          } else {
++            Result = VectorRoundImpl(V, Element, Value, Mode);
++          }
++        } else if (ScalarUnary) {
+           Result = _VFSqrtScalarInsert(V, Element, AVX128_LoadXMMRegister(FPIndex, false), Value, false);

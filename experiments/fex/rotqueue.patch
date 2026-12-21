@@ -1,0 +1,35 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -361,3 +361,3 @@
+     const auto& Amount = Op->Src[1];
+-    if (!Is64BitMode || Group < 4 || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++    if (!Is64BitMode || Group == 2 || Group == 3 || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
+         Op->OPRaw != Code || Op->ModRM != RM || GetDstSize(Op) != Width || GetSrcSize(Op) != Width ||
+@@ -377,2 +377,3 @@
+           Operand.Data.GPR.HighBits != High) return Stop();
++      if (Group <= 1) return CheckedMode::Native; // RotateOp reads CL before an aliased write
+       if (Width >= 4) Dest = LoadGPRRegister(Reg);
+@@ -387,3 +388,11 @@
+       Dest = CheckedALUValue = _LoadMemGPR(Size, CheckedMemoryPointer, OpSize::i8Bit);
+       _Fence(FenceType::Load);
++    }
++    if (Group <= 1) {
++      // RotateOp consumes CheckedALUValue and stores through the guarded
++      // pointer even for a masked zero count, as required by pinned TCG.
++      RotateOp(Op, Group == 0, !Variable, !Immediate && !Variable);
++      CheckedMemoryPointer = {};
++      CheckedALUValue = {};
++      return CheckedMode::Memory;
+     }
+@@ -1492,3 +1501,3 @@
+   if (Opcode == 0xc0 || Opcode == 0xd0 || Opcode == 0xd2) return CheckedShift(I, 1, I != 0);
+-  if ((Opcode == 0xd3 && Group >= 4) || ((Opcode == 0xc1 || Opcode == 0xd1) && ModRM < 0xc0))
++  if ((Opcode == 0xd3 && (Group >= 4 || ModRM < 0xc0)) || ((Opcode == 0xc1 || Opcode == 0xd1) && ModRM < 0xc0))
+     return CheckedShift(I, I && (Bytes[0] & 8) ? 8 : 4, I != 0);
+@@ -3531,3 +3540,5 @@
+       // OF is architecturally only defined for 1-bit rotate.
+-      if (UnmaskedSrc.C == 1) {
++      // Pinned Unicorn derives OF from the result for every nonzero
++      // masked count, including full turns of an 8- or 16-bit operand.
++      if (UnmaskedSrc.C == 1 || CTX->SyscallHandler->GetCheckedRun()) {
+         auto NewOF = _XorShift(OpSize, Res, Res, ShiftType::LSR, Left ? Size - 1 : 1);
