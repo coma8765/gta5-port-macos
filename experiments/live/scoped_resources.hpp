@@ -1,6 +1,8 @@
 #pragma once
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
+#include "gpu/indexed_attributes.hpp"
+#include <string_view>
 #include "gpu/tiled.hpp"
 #include "gpu/vertex_range.hpp"
 #include "services/scoped_map.hpp"
@@ -59,6 +61,8 @@ class Snapshotter {
     std::map<Address, std::vector<uint8_t>> data;
     std::set<std::pair<Address, size_t>> absent;
     std::set<std::pair<Word, Address>> programs;
+    std::set<Address> verified_primitives;
+    size_t index_budget = gpu::generic_vertex_budget;
     size_t read_budget = 128ull << 20;
     size_t table_budget = 1ull << 20;
 
@@ -160,7 +164,7 @@ class Snapshotter {
                 return;
             }
             if (!engine.gpu_readable(r.code, n)) missing(r.code, n);
-            else fetch(r.code, n, true);
+            else if (fetch(r.code, n, true).size() == n && slot == 0xc8) verified_primitives.insert(entry);
         });
         if (!found) missing(entry, 4);
     }
@@ -177,6 +181,21 @@ class Snapshotter {
         } catch (const gpu::Error&) {
             // The exact descriptor remains available for diagnostics.
         }
+    }
+
+    // AnyPS5 7251c7a8 GuestTextureResource.cpp and TextureTiling.cpp:
+    // kStandard256B uses 8x8 blocks for single-level RGBA8. This is a
+    // capture extent only, separate from the 64 KiB renderer layout.
+    void standard_256_image(Words image) {
+        const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
+        if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) ||
+            image[4] || image[5] != 0x700000 || image[6] || image[7]) {
+            missing(base, 4);
+            return;
+        }
+        const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
+        const Word height = 1 + (image[2] >> 14);
+        fetch(base, Address((width + 7) / 8) * ((height + 7) / 8) * 256);
     }
 
     void linear_image(Words image) {
@@ -281,6 +300,8 @@ class Snapshotter {
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
+                } else if (d[3] == 0x90100fac) {
+                    if (auto image = at<8>(state.sh, bank + i)) standard_256_image(*image);
                 } else if (d[3] == 0x90000fac) {
                     if (auto image = at<8>(state.sh, bank + i)) linear_image(*image);
                 } else if (d[3] == 0x01014fac) {
@@ -356,12 +377,42 @@ class Snapshotter {
         }
     }
 
-    void indices(const Registers& state, Address base, Word first, Word count) {
+    void indices(const Registers& state, Address base, Word first, Word count, bool direct = false) {
         if (!count) return;
         if (state.index_type > 2) { missing(base, 1); return; }
         const Address width = std::array{2u, 4u, 1u}[state.index_type];
         if (!base || base > UINT64_MAX - first * width) { missing(base, 1); return; }
-        fetch(base + first * width, count * width);
+        if (direct) program(state, 0xc8);
+        auto bytes = fetch(base + first * width, count * width);
+        // Indirect packet bounds do not establish a draw. Follow attribute
+        // references only for a registered primitive and a direct triangle list.
+        if (!direct || base % width || count % 3 || bytes.size() != count * width) return;
+        auto primitive = at<2>(state.sh, 0xc8);
+        auto resource = at<1>(state.sh, 0x8b);
+        auto topology = at<1>(state.uc, 0x242);
+        auto offset = at<1>(state.uc, 0x24a);
+        auto user = at<8>(state.sh, 0x8c);
+        if (!primitive || !resource || !topology || topology->front() != 4 || !offset || !user ||
+            !verified_primitives.contains((pointer(*primitive) & 0xffffffffffull) << 8)) return;
+        const Word r = resource->front();
+        if (((r >> 1) & 31) != 8 || (r & (1u << 27))) return;
+        if (count > index_budget) throw gpu::Error{"capture_index_limit", 0, base, bytes.size()};
+        index_budget -= count;
+        std::vector<Word> effective(count);
+        for (size_t i = 0; i < count; ++i) {
+            std::memcpy(&effective[i], bytes.data() + i * width, width);
+            if (effective[i] > UINT32_MAX - offset->front()) return;
+            effective[i] += offset->front();
+        }
+        try {
+            gpu::resolve_indexed_attributes(*user, effective,
+                [&](Address a, size_t n) { return fetch(a, n); });
+        } catch (const gpu::Error& e) {
+            // Other vertex layouts remain raw. Propagate capture budget errors.
+            const std::string_view reason(e.reason);
+            if (!reason.starts_with("invalid_attribute_") && reason != "missing_range" &&
+                reason != "buffer_overflow") throw;
+        }
     }
 
     // Pinned AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp,
@@ -400,7 +451,11 @@ class Snapshotter {
             }
             break;
         case 0x69: case 0x76: case 0x79: case 0x7a:
-            if (p[1] < 0x400)
+            // Pm4.cpp validates these two singleton indexed UC selectors.
+            // Other banks must not be mistaken for a low register offset.
+            if (op == 0x7a && n == 3 && (p[1] == 0x20000243u || p[1] == 0x10000242u))
+                write(p[1] & 0xffff, p[2]);
+            else if (p[1] < 0x400)
                 for (size_t i = 2; i < n; ++i) write(p[1] + i - 2, p[i]);
             break;
         case 0x10: case 0x12:
@@ -440,11 +495,11 @@ class Snapshotter {
             }
             break;
         case 0x27:
-            if (n == 6) indices(state, addr(2), 0, p[4]);
+            if (n == 6) indices(state, addr(2), 0, p[4], true);
             bindings(state, false);
             break;
         case 0x35:
-            if (n == 5) indices(state, state.index_base, p[2], p[3]);
+            if (n == 5) indices(state, state.index_base, p[2], p[3], true);
             bindings(state, false);
             break;
         case 0x2d: bindings(state, false, p[1]); break;
