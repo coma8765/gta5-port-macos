@@ -1,6 +1,6 @@
 #include "scoped_submit.hpp"
 #include "scoped_release.hpp"
-#include "scoped_event.hpp"
+#include "scoped_packets.hpp"
 
 using namespace ps5;
 
@@ -40,6 +40,24 @@ int main() try {
         check(std::bit_cast<std::array<uint32_t, 16>>(bytes) == std::array<uint32_t, 16>{
             0xc0004600, 0x407, 0xc0004600, 0x40f, 0xc0004600, 0x410, 0xc0004600, 46,
             0xc0024600, 0x138, 0, 0x90, 0xc0024600, 0x139, 8, 0x90});
+
+        auto nop = [&](uint64_t count) {
+            return runtime::live_profile::scoped_nop(*engine, {.rdi = dcb, .rsi = count});
+        };
+        store(cursor + 64, std::array<uint64_t, 3>{UINT64_MAX, UINT64_MAX, UINT64_MAX});
+        for (auto count : {0u, 0x4002u}) {
+            bool rejected = false;
+            try { nop(count); }
+            catch (const std::runtime_error& err) {
+                rejected = std::string_view(err.what()) == "invalid_agc_nop_count";
+            }
+            check(rejected);
+        }
+        check(nop(0x100000001ull) == cursor + 64 && nop(4) == cursor + 68);
+        std::array<uint8_t, 24> padding{};
+        engine->read(cursor + 64, padding);
+        check(std::bit_cast<std::array<uint32_t, 6>>(padding) ==
+              std::array<uint32_t, 6>{0xffff1000, 0xc0021000, 0, 0, 0, UINT32_MAX});
     }
     services::ScopedMap mappings;
     auto all = [](uint64_t, uint64_t) { return true; };
