@@ -1,5 +1,6 @@
 #include "scoped_live.hpp"
 #include "scoped_release.hpp"
+#include "scoped_event.hpp"
 #include "scoped_video.hpp"
 #include "scoped_shader_image.hpp"
 #include "../gpu/save.hpp"
@@ -358,12 +359,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     });
                 if (!value) ++progress.shader_calls;
             } else if (b.required.module == "libSceAgc.prx" &&
-                       ((pc == user_trap + 204 && nid == scratch_release_nid) ||
+                       ((pc == user_trap + 198 && nid == event_write_nid) ||
+                        (pc == user_trap + 204 && nid == scratch_release_nid) ||
                         (pc == user_trap + 214 && nid == acquire_nid))) {
                 // Scoped startup has no active scratch transaction. Encode into
                 // the guest DCB only. Execution and label writes belong to submit.
                 check(agc.initialized(), "invalid_agc_setup");
-                if (nid == scratch_release_nid) {
+                if (nid == event_write_nid) {
+                    value = scoped_event_write(engine, regs);
+                } else if (nid == scratch_release_nid) {
                     value = agc_release_standalone(engine, regs);
                     ++progress.release_packets;
                 } else {

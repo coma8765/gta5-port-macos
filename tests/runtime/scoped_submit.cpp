@@ -1,5 +1,6 @@
 #include "scoped_submit.hpp"
 #include "scoped_release.hpp"
+#include "scoped_event.hpp"
 
 using namespace ps5;
 
@@ -18,6 +19,28 @@ int main() try {
     auto store = [&](uint64_t address, auto value) {
         engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
     };
+    {
+        constexpr auto dcb = slot + 128, cursor = slot + 256;
+        engine->protect_data(slot, page, 6);
+        store(dcb, std::array<uint64_t, 7>{cursor, slot + page, cursor, slot + page});
+        auto event = [&](uint64_t kind, uint64_t address) {
+            return runtime::live_profile::scoped_event_write(*engine, {.rdi=dcb, .rsi=kind, .rdx=address});
+        };
+        for (auto [kind, address] : {std::pair{0x40, 0}, {0x38, 0}, {0x39, 4}}) {
+            bool rejected = false;
+            try { event(kind, address); }
+            catch (const std::runtime_error&) { rejected = true; }
+            check(rejected);
+        }
+        check(event(0x107, 3) == cursor && event(15, 0) == cursor + 8 &&
+              event(16, 0) == cursor + 16 && event(46, 0) == cursor + 24 &&
+              event(0x38, base) == cursor + 32 && event(0x39, base + 8) == cursor + 48);
+        std::array<uint8_t, 64> bytes{};
+        engine->read(cursor, bytes);
+        check(std::bit_cast<std::array<uint32_t, 16>>(bytes) == std::array<uint32_t, 16>{
+            0xc0004600, 0x407, 0xc0004600, 0x40f, 0xc0004600, 0x410, 0xc0004600, 46,
+            0xc0024600, 0x138, 0, 0x90, 0xc0024600, 0x139, 8, 0x90});
+    }
     services::ScopedMap mappings;
     auto all = [](uint64_t, uint64_t) { return true; };
     cpu::Registers map{.rdi = slot, .rsi = page, .rdx = 0x32, .rcx = 0x10};
