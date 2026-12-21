@@ -1,0 +1,121 @@
+// Offline evidence only. A serialized submission grants no live read authority.
+#include "runtime/smem_contract.hpp"
+#include "../gpu/mixed_sequence.hpp"
+
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <stdexcept>
+
+namespace {
+using namespace ps5::gpu;
+using ps5::runtime::smem::Plan;
+
+void require(bool ok, const char* why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+Plan reads(const SubmissionCapture& capture) {
+    validate_submission(capture);
+    std::vector<Snapshot> memory;
+    for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
+                                                    capture.commands.address, FramePolicy::generic);
+    return ps5::runtime::smem::plan(capture, frame);
+}
+
+// The file validator already requires disjoint resources. Each request
+// must fit one actual snapshot, not a concatenation of unrelated neighbors.
+std::size_t owners(const SubmissionCapture& capture, const Plan& plan) {
+    std::set<Address> roots;
+    for (auto [address, bytes] : plan) {
+        const auto it = std::ranges::find_if(capture.resources, [&](const Resource& r) {
+            return bytes && bytes <= r.bytes.size() && address >= r.address &&
+                   address - r.address <= r.bytes.size() - bytes;
+        });
+        require(it != capture.resources.end(), "unbacked scalar read");
+        roots.insert(it->address);
+    }
+    return roots.size();
+}
+
+void controls() {
+    using namespace mixed_sequence;
+    auto c = fixture(false, 1, false, true);
+    c.commands.words.resize(8); // Generated reset and flip prefix only.
+    std::erase_if(c.resources, [](const Resource& r) {
+        return r.address >= 0x40000 && r.address < 0x50000;
+    });
+    Plan expected;
+    Word ordinal = 0;
+    auto append = [&](Word size, std::initializer_list<std::pair<Word, Word>> loads) {
+        const Address pc = 0x500000000ULL + 0x20000 * ++ordinal;
+        const Address root = 0x600000000ULL + 0x1000 * ordinal;
+        Words shader;
+        for (auto [offset, width] : loads) {
+            // s_load_dwordx4/x8 s[32:...], s[20:21], immediate
+            const Word op = width == 32 ? 3 : 2;
+            shader.insert(shader.end(), {(0x3du << 26) | (op << 18) | (32u << 6) | 10u,
+                                         (125u << 25) | offset});
+            expected.push_back({root + offset, width});
+        }
+        shader.push_back(0xbf810000);
+        program(c, pc, shader);
+        draw(c, ordinal, pc, 0, 1);
+        auto& w = c.commands.words;
+        w.insert(w.end()-3, {0xc0017600, 0x0b, 22u << 1, 0xc0027600, 0x20,
+                            Word(root), Word(root >> 32)});
+        c.resources.push_back(bytes(root, Words(size / 4, ordinal)));
+    };
+    append(32, {{0,16},{16,16}});
+    append(48, {{32,16},{0,32},{32,16}});
+    append(64, {{0,32},{48,16},{32,16}});
+    append(128, {{112,16},{64,32},{0,32},{96,16},{32,32}});
+    const auto saved = encode_submission(c);
+    auto restored = decode_submission(saved);
+    require(restored == c, "resource identity changed on round trip");
+    const auto plan = reads(restored);
+    require(plan == expected, "wrong draw order, address, width or multiplicity");
+    require(owners(restored, plan) == 4, "wrong number of backing snapshots");
+    require(restored == c, "planner changed the submission");
+    // Keep a valid PS5S but split one dword across two resources.
+    auto& tail = restored.resources.back();
+    auto last = tail.bytes.back();
+    tail.bytes.pop_back();
+    restored.resources.push_back({tail.address + tail.bytes.size(), {last}});
+    validate_submission(restored);
+    try {
+        (void)owners(restored, plan);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("accepted a read crossing resource identities");
+}
+
+void qualify(const char* path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    require(size > 0 && size <= std::streamoff(max_submission_bytes), "invalid submission size");
+    std::vector<uint8_t> bytes(static_cast<std::size_t>(size));
+    file.seekg(0);
+    require(bool(file.read(reinterpret_cast<char*>(bytes.data()), bytes.size())), "short submission");
+    const auto c = decode_submission(bytes);
+    require(c.origin == Origin::live, "expected archived live submission");
+    const auto plan = reads(c);
+    const auto count = owners(c, plan);
+    require(encode_submission(c) == bytes, "submission changed");
+    std::cout << "sequence=" << c.sequence << " resources=" << c.resources.size()
+              << " reads=" << plan.size() << " roots=" << count << '\n';
+}
+}
+
+int main(int argc, char** argv) try {
+    controls();
+    for (int i = 1; i < argc; ++i) qualify(argv[i]);
+} catch (const ps5::gpu::Error& e) {
+    std::cerr << e.reason << " at " << e.offset << '\n';
+    return 1;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}
