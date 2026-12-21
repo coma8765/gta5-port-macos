@@ -29,8 +29,8 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     cd "$src"
     export GIT_INDEX_FILE="$prefix/expected-index"
     git read-tree "$revision"
-    patches=("$here/runtime.patch" "$here/dispatch.patch")
-    git apply --cached "${patches[@]}"
+    patches=("$here/runtime.patch" "$here/dispatch.patch" "$here/frontend.patch" "$here/memory.patch" "$here/flags.patch" "$here/chaining.patch" "$here/accounting.patch" "$here/group-memory.patch" "$here/vex.patch" "$here/vector-memory.patch" "$here/scalar.patch" "$here/metrics.patch" "$here/jit-scope.patch")
+    for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then
         # Only patch a clean pinned checkout. In particular, reject stale
         # SyscallHandler vtables before modifying any source or headers.
@@ -38,7 +38,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
             echo "Unexpected FEX edits. Use a fresh prefix." >&2
             exit 1
         }
-        git apply "${patches[@]}"
+        git diff --cached --binary "$revision" | git apply
         git diff --quiet
     fi
 )

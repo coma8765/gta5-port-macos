@@ -257,6 +257,9 @@ struct CheckedInstructionState {
 
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
 class CheckedEngine : public Engine, private CheckedInstructionState {
+#ifdef PS5_FEX_REPLAY
+    friend class FexReplay;
+#endif
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
     CheckedMemory checked{*this};
 #ifdef PS5_FEXCORE
@@ -1153,10 +1156,12 @@ public:
                     }
                     break;
                 }
-                // A repeated unsupported PC or a full exit history bounds
-                // handoffs for a mixed region until the next quantum.
-                for (unsigned i = 0; i < exits_seen; ++i)
-                    if (recent_exits[i] == run.pc) mixed_loop = true;
+                // A profitable native loop body may end at the same
+                // unsupported instruction every iteration. Keep the hard
+                // handoff limit even for such loops.
+                if (!run.profitable_reentry)
+                    for (unsigned i = 0; i < exits_seen; ++i)
+                        if (recent_exits[i] == run.pc) mixed_loop = true;
                 recent_exits[exits_seen++] = run.pc;
                 using Policy = FexExecutor::Policy;
                 const auto policy = mixed_loop ? Policy::repeat_pc :
@@ -1356,10 +1361,21 @@ public:
 // The backing must outlive uc_close. Keep one architectural context per
 // guest thread and one scratch FEX frame per single-owner engine.
 struct Backing { FexMemory pages; };
+#ifdef PS5_FEX_REPLAY
+#include "fex_replay.hpp"
+#endif
 class FexEngine final : private Backing, public CheckedEngine {
     FexExecutor native;
 public:
-    void profile_frame(uint64_t sequence) override { native.frame(sequence); }
+#ifdef PS5_FEX_REPLAY
+    FexReplay replay;
+#endif
+    void profile_frame(uint64_t sequence) override {
+        native.frame(sequence);
+#ifdef PS5_FEX_REPLAY
+        replay.boundary(sequence);
+#endif
+    }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
         enable_batches(rosetta::Backend::arm64);
@@ -1367,9 +1383,15 @@ public:
         std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");
     }
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+#ifdef PS5_FEX_REPLAY
+        const auto pc = replay.before(*this, thread, budget, stop);
+#endif
         native.begin();
         auto result = run_quantum<true>(thread, budget, limit, stop);
         native.end(budget - unspent(), result.reason == Reason::budget);
+#ifdef PS5_FEX_REPLAY
+        replay.finish(pc, result.reason, budget);
+#endif
         return result;
     }
 };

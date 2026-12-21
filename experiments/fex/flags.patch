@@ -1,0 +1,31 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -721,3 +721,6 @@
+             std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+           }
++          if (Checked) {
++            Thread->OpDispatcher->CheckedLogicalFlags(DecodedInfo);
++          }
+           if (Thread->OpDispatcher->HadDecodeFailure()) {
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -128,2 +128,19 @@
+   void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count);
++  void CheckedLogicalFlags(FEXCore::X86Tables::DecodedOp Op) {
++    // OPRaw also holds the second byte of near Jcc. In particular,
++    // 0F 85 is JNE, not TEST. All admitted logical forms have ModRM.
++    if (!(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM)) return;
++    // FEX leaves AF undefined on logical instructions. Unicorn clears
++    // it. Normalize after the handler has updated the lazy PF value, so
++    // any subsequent branch, memory fault or unsupported op sees it.
++    switch (Op->OPRaw) {
++    case 0x81: case 0x83: {
++      const auto Group = (Op->ModRM >> 3) & 7;
++      if (Group != 1 && Group != 4 && Group != 6) return;
++      [[fallthrough]];
++    }
++    case 0x09: case 0x0b: case 0x21: case 0x23: case 0x31: case 0x33: case 0x85:
++      SetAFAndFixup(Constant(0));
++    }
++  }
+   CheckedMode CheckedFrontendOp(FEXCore::X86Tables::DecodedOp Op, uint64_t Suffix);

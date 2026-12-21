@@ -369,3 +369,20 @@ production choice.
 6. **Coverage and cost.** Rank changes by reduced fallback time per frame.
    Report the FEX instruction share and timed engine share separately.
    A high cache hit rate alone says little about either measure.
+
+### In-memory region diagnostic
+
+For an isolated diagnostic build, add `-DPS5_FEX_REPLAY=ON`. Set
+`PS5_FEX_REPLAY_AFTER` to the sequence immediately preceding a representative
+steady frame and launch the FEX JIT workload. The diagnostic ranks quantum
+entry PCs by instructions in budget-exhausting runs during that frame. On
+the next frame it tries the hottest matching entry using up to 1,024 guest
+instructions and 32 ordinary mapped pages, skipping pending GPU writes.
+A missing, faulting or service-crossing region may yield no measurement.
+
+The `FEX_REPLAY` summary covers a warmup and 21 alternating samples in
+private engines, with GPR, YMM, flags, MXCSR, FS/GS bases and all copied
+writable pages compared after every pair. Timings exclude register and page
+reset. No guest bytes are persisted by the replay. This does not reproduce
+x87 state or OS scheduling. Diagnostic logs cannot qualify as gameplay
+timings. Use a separate build with replay disabled for acceptance runs.

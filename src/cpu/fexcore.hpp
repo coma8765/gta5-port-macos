@@ -26,6 +26,7 @@ public:
         std::chrono::steady_clock::time_point deadline;
         bool gpu_pending, primary;
         Decline decline{Decline::unsupported};
+        bool profitable_reentry{};
     };
     Boundary dispatch(uc_engine*, Run&);
     bool entry(uint64_t pc);

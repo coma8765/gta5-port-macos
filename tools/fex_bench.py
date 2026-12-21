@@ -163,6 +163,20 @@ def steady(lines, first, last):
     # Includes adapter work, register transfers and scalar helpers inside dispatch.
     result["dispatcher_overhead_ms"] = (result["primary_dispatch_ns"] - result["fex_ns"]) / 1e6
     result["engine_residual_ms"] = (result["engine_ns"] - result["fallback_ns"] - result["fex_ns"]) / 1e6
+    compilation = {}
+    for line in lines:
+        if line.startswith("FEX_COMPILE "):
+            seq, *values = map(int, line.split()[1:])
+            require(seq not in compilation and len(values) == 4, "bad FEX compile sample")
+            compilation[seq] = values
+    if compilation:
+        require(compilation.keys() == rows.keys(), "compile frame set differs")
+        names = ("compiled_regions", "compile_ns", "emitted_bytes", "checked_refills")
+        for seq in range(first + 1, last + 1):
+            require(all(a <= b for a, b in zip(compilation[seq - 1], compilation[seq])),
+                    f"decreasing compilation counters at {seq}")
+        for name, a, b in zip(names, compilation[first], compilation[last]):
+            result[name] = (b - a) / (last - first)
     result["instructions_per_fex_call"] = delta["native"] / delta["calls"]
     result["fex_time_fraction"] = delta["fex_ns"] / delta["engine_ns"]
     result["fallback_time_fraction"] = delta["fallback_ns"] / delta["engine_ns"]
@@ -199,6 +213,7 @@ def score(args, peers, rss):
     run = args.output
     log = run / "stderr.log"
     lines = log.read_text().splitlines()
+    require(not any(x.startswith("FEX_REPLAY ") for x in lines), "diagnostic replay is unscored")
     records = frames(log)
     require(len(records) == args.frames, "incomplete frames")
     # Reject any peer activity or CPU contention from loading through gameplay.

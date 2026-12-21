@@ -1,0 +1,19 @@
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -293,5 +293,10 @@
+   // naturally no-ops on real device too (dlsym returns null there, matching the intended no-op).
++#if defined(__APPLE__) && !TARGET_OS_IPHONE
++  // CompileCode may call ClearCache when growing the code buffer.
++  // The inner scope must leave the outer emitter writable until publication.
++  static inline thread_local unsigned WriteDepth{};
++#endif
+   JITWriteScope() {
+ #if defined(__APPLE__) && !TARGET_OS_IPHONE
+-    ::pthread_jit_write_protect_np(0);
++    if (WriteDepth++ == 0) ::pthread_jit_write_protect_np(0);
+ #elif defined(__APPLE__)
+@@ -302,3 +307,3 @@
+ #if defined(__APPLE__) && !TARGET_OS_IPHONE
+-    ::pthread_jit_write_protect_np(1);
++    if (--WriteDepth == 0) ::pthread_jit_write_protect_np(1);
+ #elif defined(__APPLE__)

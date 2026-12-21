@@ -1,0 +1,70 @@
+"""A matching result via Unicorn alone does not prove FEX linkage."""
+import json
+import os
+import subprocess
+import sys
+
+result = subprocess.run([sys.argv[1]], stderr=subprocess.PIPE, text=True)
+sys.stderr.write(result.stderr)
+result.check_returncode()
+rows = {}
+for line in result.stderr.splitlines():
+    if line.startswith("FEX_FRAME "):
+        sequence, charged, native, calls, *_ = map(int, line.split()[1:])
+        rows[sequence] = (charged, native, calls)
+if not any(s.startswith("FEX_GUEST ") for s in result.stderr.splitlines()):
+    raise RuntimeError("missing guest-address context")
+# MOV, 300 iterations of ADD/SUB/Jcc, CMP/Jcc, MOV/JMP, JMP, ADD.
+# The last INT3 belongs to the service adapter.
+counts = tuple(b - a for a, b in zip(rows[0], rows[1]))
+if counts != (908, 907, 1):
+    raise RuntimeError(f"expected one continuous 907-instruction call, got {counts}")
+vector = tuple(b - a for a, b in zip(rows[1], rows[2]))
+if vector != (7, 6, 1):
+    raise RuntimeError(f"expected six continuous register VEX operations, got {vector}")
+scalar = tuple(b - a for a, b in zip(rows[3], rows[4]))
+if scalar != (7, 6, 2):
+    raise RuntimeError(f"expected six native ops with one lazy MXCSR import, got {scalar}")
+# ADD, three loads, FMA and the store must all retire natively. LAHF,
+# STMXCSR and INT3 observe the handoff. The number of TLB refills may vary.
+fused = tuple(b - a for a, b in zip(rows[5], rows[6]))
+if fused[:2] != (9, 6):
+    raise RuntimeError(f"expected six native ops including fused cancellation, got {fused}")
+
+# A retained interval's historical cause must not also appear in the
+# opcode breakdown, which reports observed refusals only.
+probe = subprocess.run([sys.argv[1], "--retained"], stderr=subprocess.PIPE, text=True,
+                       env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_VEX_PROFILE": "1"})
+sys.stderr.write(probe.stderr)
+probe.check_returncode()
+
+
+def record(prefix):
+    line, = (s for s in probe.stderr.splitlines() if s.startswith(prefix))
+    return json.loads(line[len(prefix):])
+
+
+costs = record("FEX_FALLBACK total ")
+stats = record("FEX_STATS ")
+opcodes = record("FEX_OPCODES total ")
+expected = {"normal." + mode + cause for mode in ("", "profit.")
+            for cause in ("unsupported", "unsupported_0f")}
+if set(costs) != expected or any(c[1] != 2 for c in costs.values()):
+    raise RuntimeError(f"incorrect retained probe attribution {costs}")
+if opcodes != {"normal.unsupported.op9f": costs["normal.unsupported"]}:
+    raise RuntimeError(f"historical probe leaked into observed opcodes {opcodes}")
+for index, key in enumerate(("fallback_calls", "fallback_instructions", "fallback_ns")):
+    if sum(c[index] for c in costs.values()) != stats[key]:
+        raise RuntimeError(f"retained interval mismatch for {key}")
+
+# A nested ClearCache used to restore execute mode while CompileCode was
+# still copying code. Require actual generation past the initial cache.
+roll = subprocess.run([sys.argv[1], "--rollover"], stderr=subprocess.PIPE, text=True)
+sys.stderr.write(roll.stderr)
+roll.check_returncode()
+counters = next(json.loads(line[10:]) for line in roll.stderr.splitlines()
+                if line.startswith("FEX_STATS "))
+emitted = next(int(line.split()[4]) for line in roll.stderr.splitlines()
+               if line.startswith("FEX_COMPILE "))
+if emitted <= 16 * 1024 * 1024 or counters["native_instructions"] != 192 * 1024 or counters["fallback_calls"]:
+    raise RuntimeError("missing native code cache rollover")

@@ -56,7 +56,7 @@ class FallbackTests(unittest.TestCase):
                 for i, value in enumerate(values):
                     target[i] += value
             self.assertEqual(sums, {k: v for k, v in totals[seq].items()
-                                    if k.endswith((".unsupported", ".vex_move"))})
+                                    if k.partition(".")[2] in ("unsupported", "vex_move")})
         return buckets["total"]
 
     def test_opcode_accounting(self):
@@ -118,6 +118,24 @@ class FallbackTests(unittest.TestCase):
                     seen.append(backend)
                     start = None
         self.assertEqual(seen, ["fexcore", "fexcore-aot"])
+
+    def test_retained_probe_attribution(self):
+        # A historical trigger is exclusive of both the old profit bucket
+        # and the optional opcode breakdown of actual decoder exits.
+        data = {"normal.profit.unsupported": [2, 6, 20],
+                "repeat_pc.profit.vex_move": [1, 2, 10],
+                "exit_limit.profit.unsupported_0f": [1, 3, 15],
+                "normal.profit": [1, 4, 12],
+                "normal.unsupported": [1, 3, 3]}
+        lines = ["FEX_FALLBACK total " + json.dumps(data),
+                 'FEX_OPCODES total {"normal.unsupported.op9f":[1,3,3]}']
+        self.check_opcodes(lines)
+        report = bench.check_backend(self.legacy + lines, "fexcore")["fallback_reasons"]
+        self.assertEqual(set(report), set(data))
+        self.assertEqual(report["normal.profit.unsupported"]["time_fraction"], 1 / 3)
+        data["normal.profit"] = [3, 10, 32]
+        with self.assertRaises(ValueError):
+            bench.check_backend(self.legacy + ["FEX_FALLBACK total " + json.dumps(data)], "fexcore")
 
     def test_shares(self):
         lines = self.legacy + self.samples

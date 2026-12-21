@@ -1,0 +1,62 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -223,3 +223,3 @@
+     const unsigned N = C4 ? 3 : 2;
+-    if (!Is64BitMode || Op->InstSize < N + 2 || (C4 && (Bytes[1] & 31) != 1)) return Stop();
++    if (!Is64BitMode || Op->InstSize < N + 2 || (C4 && (Bytes[1] & 31) != 1 && (Bytes[1] & 31) != 2)) return Stop();
+     const unsigned Ctrl = Bytes[N - 1];
+@@ -227,3 +227,7 @@
+     const unsigned Opcode = Bytes[N];
+-    if (Op->OP != ((PP << 8) | Opcode)) return Stop();
++    const bool Map2 = C4 && (Bytes[1] & 31) == 2;
++    if (Op->OP != ((Map2 << 10) | (PP << 8) | Opcode)) return Stop();
++    const bool Fused = Map2 && Ctrl < 128 && (Ctrl & 7) == 1 && Opcode == 0xa9;
++    if (Map2 && (!Fused || Bytes[N + 1] < 0xc0)) return Stop();
++    const bool Arithmetic = Fused || (!C4 && (Ctrl & 7) == 2 && (Opcode == 0x58 || Opcode == 0x59));
+     auto VectorBit = [](unsigned R) -> uint64_t {
+@@ -260,3 +264,3 @@
+     } else {
+-      if (Op->InstSize != N + 2 || (C4 && (Bytes[1] & 0x5f) != 0x41) ||
++      if (Op->InstSize != N + 2 || (C4 && (Bytes[1] & 0x5f) != 0x41 && (Bytes[1] & 0x5f) != 0x42) ||
+           !Op->Dest.IsGPR() || !Op->Src[0].IsGPR()) return Stop();
+@@ -264,3 +268,11 @@
+       const auto Src = Op->Src[0].Data.GPR.GPR;
+-      if ((Opcode == 0x57 && PP <= 1) || (Opcode == 0xef && PP == 1)) {
++      if (Arithmetic) {
++        if (!Op->Src[1].IsGPR()) return Stop();
++        const auto Rhs = Op->Src[1].Data.GPR.GPR;
++        if (!VectorBit(Dst) || !VectorBit(Src) || !VectorBit(Rhs)) return Stop();
++        // Bit 16 qualifies masked nearest-even, gradual underflow and
++        // an already sticky precision flag for this execution interval.
++        Inputs = 65536 | VectorBit(Src) | VectorBit(Rhs) | (Fused ? VectorBit(Dst) : 0);
++        Outputs = VectorBit(Dst);
++      } else if ((Opcode == 0x57 && PP <= 1) || (Opcode == 0xef && PP == 1)) {
+         // VXORPS/PD and VPXOR. FEX handles both halves of 256-bit values.
+@@ -316,2 +328,27 @@
+       CheckedMemoryPointer = {};
++    }
++    if (Arithmetic) {
++      // Each nonzero operand is in [2^-32,2^61). The product is a
++      // multiple of 2^-110, and product plus addend is below 2^123.
++      // Only the inexact flag can be raised. Check bits before any FP op.
++      const auto Dst = Op->Dest.Data.GPR.GPR;
++      const auto Src = Op->Src[0].Data.GPR.GPR;
++      auto Unsafe = [&](unsigned Reg) {
++        auto Lane = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, LoadXMMRegister(Reg - X86State::REG_XMM_0), 0);
++        auto Mag = _Bfe(Word, 31, 0, Lane);
++        auto Exponent = _Lshr(Word, Mag, Constant(23));
++        auto Outside = Select01(Word, CondClass::UGE, Sub(Word, Exponent, Constant(95)), Constant(93));
++        return _And(Word, Outside, Select01(Word, CondClass::NEQ, Mag, Constant(0)));
++      };
++      Ref Bad = _Or(Word, Unsafe(Src), Unsafe(Op->Src[1].Data.GPR.GPR));
++      if (Fused) Bad = _Or(Word, Bad, Unsafe(Dst));
++      auto Reject = CreateNewCodeBlockAfter(GetCurrentBlock());
++      auto Accept = CreateNewCodeBlockAfter(Reject);
++      CondJump(Bad, Reject, Accept, CondClass::NEQ);
++      SetCurrentCodeBlock(Reject);
++      StartNewBlock();
++      _StoreMemGPR(Word, Address(&Run->VectorRequest), Constant(131072), Word);
++      Stop();
++      SetCurrentCodeBlock(Accept);
++      StartNewBlock();
+     }
