@@ -1229,8 +1229,9 @@ void test_source_collector_dependent_buffer() {
                     std::ranges::equal(buffer->bytes, payload), "incorrect dependent read bytes");
         } else {
             require(status.frame_descriptor_reason &&
-                    std::string_view(status.frame_descriptor_reason) == "smem_protected_overlap" &&
-                    status.frame_descriptor_ranges == 0 && table == capture.resources.end() &&
+                    std::string_view(status.frame_descriptor_reason) == "smem_protected_overlap",
+                    status.frame_descriptor_reason ? status.frame_descriptor_reason : "accepted buffer alias");
+            require(!status.frame_descriptor_ranges && table == capture.resources.end() &&
                     buffer == capture.resources.end(), "failed dependent read published partial resources");
         }
     }
