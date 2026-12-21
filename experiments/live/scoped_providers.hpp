@@ -38,6 +38,7 @@ namespace ps5::runtime::live_profile {
 // An independent catalog for applications with scoped module/library IDs.
 // Leave the existing launcher and its fixed object and trap layout untouched.
 inline constexpr uint64_t object_base = 0x62000000;
+inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
 
 struct ScopedCall {
@@ -262,7 +263,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             install_group(services::scoped_pthread_nids, 0x300);
             install_group(std::array{scoped_usleep_nid}, 0x320);
             install_group(services::scoped_direct_nids, 0x400);
-            install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid}, 0x410);
+            install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid, scoped_query_nid}, 0x410);
             dep.exports.push_back({std::string(services::reserve_virtual_range_nid),
                                    SymbolKind::function, scoped_services + 0x100});
             dep.exports.push_back({std::string(services::munmap_nid),

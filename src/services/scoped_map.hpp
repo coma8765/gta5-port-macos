@@ -16,7 +16,7 @@ inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 class ScopedMap {
     static constexpr uint64_t page = 0x4000, limit = 1ull << 47;
     static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x8002000c;
-    struct Mapping { uint64_t address, physical, size; };
+    struct Mapping { uint64_t address, physical, size; uint32_t protection, flags; };
     std::vector<Mapping> mappings;
     uint64_t used{};
 
@@ -30,6 +30,7 @@ public:
     static constexpr uint64_t budget = 512ull << 20;
     static constexpr uint64_t fill_limit = 128ull << 20;
     uint64_t mapped_bytes() const { return used; }
+    std::span<const Mapping> query_mappings() const { return mappings; }
 
     // One heap slab can span multiple adjacent physical allocations.
     // map() forbids virtual overlap, so disjoint intersections must sum
@@ -100,7 +101,7 @@ public:
         // Propagate engine failures so the owner discards a failed session.
         engine.map(address, length, (prot & 2) ? 6 : 4);
         if (shared) engine.protect_data(address, length, 6);
-        mappings.push_back({address, physical, length});
+        mappings.push_back({address, physical, length, prot, flags});
         used += length;
         return 0;
     }

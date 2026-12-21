@@ -54,6 +54,14 @@ public:
         return valid_span(start, size) && allocation(start, start + size);
     }
 
+    bool query_type(uint64_t start, uint64_t size, uint32_t& type) const {
+        if (!valid_span(start, size)) return false;
+        const auto* owner = allocation(start, start + size);
+        if (!owner) return false;
+        type = owner->type;
+        return true;
+    }
+
     // The caller owns virtual placement, permissions and the engine map.
     // Install must return void and throw on failure. A successful installation
     // pins exactly these physical pages for the remaining session lifetime.

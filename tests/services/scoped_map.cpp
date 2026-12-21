@@ -1,4 +1,5 @@
 #include "services/scoped_map.hpp"
+#include "services/scoped_query.hpp"
 
 using namespace ps5;
 
@@ -125,6 +126,58 @@ int main() try {
         check(!mapper.map(*engine, regs, all, all));
         check(engine->gpu_readable(address, page) && engine->gpu_writable(address, page));
     }
+
+    // AnyPS5 DirectMemory/Export.cpp QueryVirtualRange and sceKernelVirtualQuery.
+    // One direct mapping splits a reservation into two unbacked intervals.
+    services::ScopedVm vm;
+    services::ScopedMap mapped;
+    services::ScopedDirect direct;
+    constexpr auto start = services::ScopedVm::base, output = slot + 64;
+    constexpr uint32_t denied = 0x8002000d;
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(start));
+    check(!vm.reserve(memory, slot, 4 * page, 0x10, page));
+    check(!direct.dispatch(services::scoped_direct_nids[1], memory,
+                           {.rdi=3*page, .rsi=page, .rdx=10, .rcx=slot}));
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(start + page));
+    check(!mapped.map(*engine, {.rdi=slot, .rsi=2*page, .rdx=0x32, .rcx=0x10, .r8=page},
+                      [&](auto a, auto n) { return vm.contains(a, n); },
+                      [&](auto a, auto n) { return direct.contains(a, n); }));
+    auto query = [&](uint64_t address, uint64_t flags, uint64_t out, uint64_t bytes) {
+        return services::scoped_virtual_query(memory, {.rdi=address, .rsi=flags, .rdx=out, .rcx=bytes},
+                                              vm, mapped, direct);
+    };
+    using Info = std::array<uint64_t, 9>;
+    auto verify = [&](uint64_t address, uint64_t flags, const Info& expected, uint64_t bytes = 72) {
+        std::array<uint8_t, 88> guard{}, observed{};
+        guard.fill(0x5a);
+        engine->write(output - 8, guard);
+        check(!query(address, flags, output, bytes));
+        const auto raw = std::bit_cast<std::array<uint8_t, 72>>(expected);
+        std::copy_n(raw.begin(), std::min<uint64_t>(bytes, raw.size()), guard.begin() + 8);
+        engine->read(output - 8, observed);
+        check(observed == guard);
+    };
+    const Info backed{start + page, start + 3*page, page, (10ull << 32) | 0x33, 0x12};
+    verify(start - 1, 1, {start, start + page});
+    verify(start + page - 1, 0, {start, start + page});
+    verify(start + page, 0, backed);
+    verify(start + 3*page - 1, 0xfeed000000000001ull, backed, UINT64_MAX);
+    verify(start + 3*page, 0, {start + 3*page, start + 4*page});
+    for (auto bytes : {1, 17, 32, 33, 71})
+        verify(start + 2*page, 0, backed, bytes);
+    check(!query(start, 0, 0, 0));
+    check(query(start, 2, 0, 72) == invalid);
+    check(query(0x800000000000, 0, 0, 72) == denied);
+    check(query(0x800000004000, 0, 0, 72) == invalid);
+    check(query(start - 1, 0, output, 72) == denied);
+    check(query(start + 4*page, 1, output, 72) == denied);
+    std::array<uint8_t, 64> guard{}, observed{};
+    guard.fill(0xad);
+    engine->write(slot + page - guard.size(), guard);
+    for (auto out : std::array<uint64_t, 4>{0, slot + page - 64, slot + page, UINT64_MAX - 6})
+        check(query(start, 0, out, 72) == fault);
+    engine->read(slot + page - guard.size(), observed);
+    check(guard == observed && !engine->began_execution());
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

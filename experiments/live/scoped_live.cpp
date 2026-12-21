@@ -13,6 +13,7 @@
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
+#include "services/scoped_query.hpp"
 #include "services/scoped_shader.hpp"
 #include "scoped_schedule.hpp"
 #include "runtime/agc_acquire.hpp"
@@ -683,6 +684,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
             else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
                 value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
+            else if (b.required.module == "libkernel.prx" && pc == scoped_services + 0x414 && nid == scoped_query_nid)
+                value = services::scoped_virtual_query(engine.memory(), regs, vm, mappings, direct);
             else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid)
                 value = map_direct(regs);
             else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
@@ -816,7 +819,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/3/scoped-abi2/services3-blank/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services4-query/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

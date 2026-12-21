@@ -115,5 +115,11 @@ execution paths.
 A context or packet allocator callback must return before saving. A save
 requested inside such a callback fails with `checkpoint_pending_agc_growth`.
 Select the import that requested growth or a later completed submission.
-The current archive records mixed DMA, wait and acquire counts and the last
-retirement kind. Recapture older archives after the callback ABI change.
+The archive records guest packet counts and the last retirement kind.
+The `retired_dma` counter counts guest `DMA_DATA` immediate scratch writes.
+On Apple Silicon the CPU publishes the checked dword directly into the
+guest mapping. This path uses no host DMA engine or GPU copy queue.
+
+Recapture earlier archives after changes to the allocator callback ABI
+or to the mapping records used by `sceKernelVirtualQuery`. The query
+provider covers scoped VM reservations and their installed direct mappings.
