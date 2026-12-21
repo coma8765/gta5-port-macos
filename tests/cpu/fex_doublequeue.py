@@ -27,27 +27,23 @@ for line in run.stderr.splitlines():
         if seq != "total":
             reasons[int(seq)] = Counter({k: v[0] for k, v in json.loads(payload).items()})
 
-if set(cases) != set(range(0, 416, 2)):
+if set(cases) != set(range(0, 448, 2)):
     raise RuntimeError("missing double cases")
 for form in range(16):
-    expected = Counter(native=5, mode=1, unsafe=7 if form >= 12 else 5)
+    expected = Counter(native=5, mode=1, round=1, unsafe=7 if form >= 12 else 5)
     if form & 1:
         expected["native"] += 1
         expected["fault"] = 2
     if Counter(kind for f, kind in cases.values() if f == form) != expected:
         raise RuntimeError(f"missing form {form}")
 helper_enabled = env.get("PS5_FEX_FP_HELPER") == "1"
-helper_count = 0
 for seq, (form, kind) in cases.items():
     charged, native, calls, fallback, helpers = (b-a for a, b in zip(frames[seq], frames[seq+1]))
     if (native != 1 + (kind == "native") or calls < 1 or
-            helpers not in (0, 1) or (helpers and (not helper_enabled or kind != "unsafe")) or
-            fallback + helpers != (kind != "native") or (kind != "fault" and charged != 3)):
+            helpers != int(helper_enabled and kind == "unsafe") or
+            fallback + helpers != (kind != "native") or charged != (2 if kind in ("fault", "round") else 3)):
         raise RuntimeError(f"{seq=} {form=} {kind=} {charged=} {native=} {calls=} {fallback=} {helpers=}")
-    helper_count += helpers
-    if kind in ("unsafe", "mode"):
+    if kind in ("unsafe", "mode", "round"):
         reason = "normal.fp_input" if kind == "unsafe" else "normal.fp_mode"
         if reasons[seq+1] - reasons[seq] != (Counter() if helpers else Counter({reason: 1})):
             raise RuntimeError(f"wrong {reason} accounting at {seq} with {helpers=}")
-if helper_enabled and not helper_count:
-    raise RuntimeError("no unsafe double inputs handled by the enabled FP helper")

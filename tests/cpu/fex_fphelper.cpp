@@ -110,6 +110,16 @@ int main() try {
             ref->read(data, left);
             trial->read(data, right);
             if (left != right) throw std::runtime_error("helper lanes or MXCSR");
+            if (std::string_view(name) == "packed_pd" || std::string_view(name) == "packed_then_sd") {
+                // In units of the smallest subnormal, vvvv + rm gives
+                // {0 + 1, 21 + 31}. The second helper divides low 1 by 1.
+                auto want = initial;
+                const bool divide = std::string_view(name) == "packed_then_sd";
+                want[0] = {divide ? 0x3ff0000000000000ULL : 1ULL, 52, 0, 0};
+                want[3][0] |= 2; // denormal operand
+                if (left != std::bit_cast<Bytes>(want))
+                    throw std::runtime_error("unexpected VEX double result, merge lanes or MXCSR");
+            }
             if (expected) {
                 auto want = initial;
                 want[0][0] = (d & 0xffffffff00000000ULL) | *expected;
@@ -134,6 +144,8 @@ int main() try {
     probe("legacy", {0xc5,0xf2,0x5c,0xc2}, one,0xff812345,tiny,1);
     probe("packed", {0xc5,0xf0,0x59,0x06}, one,tiny,one,1);
     probe("packed_pd", {0xc5,0xf1,0x58,0xc2}, 0x3ff0000000000000,0,1,1);
+    probe("packed_then_sd", {0xc5,0xf1,0x58,0xc2, 0xc5,0xfb,0x5e,0xc2},
+          0x3ff0000000000000,0,1,2);
     probe("sub_nan", {0xc5,0xf2,0x5c,0xc2}, one,one,0x7f800123,1);
     probe("mode", {0xc4,0xe1,0x72,0x59,0xc2}, one,one,tiny,0,true);
     // Check exact SoftFloat results with clear precision and other sticky flags
