@@ -1,0 +1,131 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -278,4 +278,5 @@
+       if (GetDstSize(Op) != 2) return Stop();
+       switch (Code) {
++      case 0x81: case 0x83: // group 1, word immediate or sign-extended byte
+       case 0x89: case 0x8b: case 0x39: case 0x3b: // MOV, CMP
+       case 0x01: case 0x03: case 0x29: case 0x2b: // ADD, SUB
+@@ -293,7 +294,7 @@
+     case 0x89: case 0x8b:                     // MOV
+       break;
+-    case 0x83: // ADD, SUB, CMP with sign-extended imm8
+-      if (Ext != 0 && Ext != 5 && Ext != 7) return Stop();
+-      ++Length;
++    case 0x81: case 0x83:
++      if (!Op->Dest.IsGPR() || !Op->Src[1].IsLiteral() || !Op->Src[2].IsNone() || GetSrcSize(Op) != 2) return Stop();
++      Length += Code == 0x81 ? 2 : 1;
+       break;
+     case 0xf7: // TEST r16, imm16
+@@ -301,6 +302,6 @@
+       Length += 2;
+       break;
+-    case 0x81: case 0xc7: // CMP, MOV with imm16
+-      if (Ext != (Code == 0x81 ? 7 : 0)) return Stop();
++    case 0xc7: // MOV with imm16
++      if (Ext != 0) return Stop();
+       Length += 2;
+       break;
+@@ -1179,5 +1180,5 @@
+   case 0x08: case 0x0a: case 0x20: case 0x22: // OR, AND
+   case 0x30: case 0x32: case 0x38: case 0x3a: // XOR, CMP
+-  case 0x84: case 0x80: { // TEST, group 1 with imm8
++  case 0x84: { // TEST
+     // Only ModRM register operands, optionally with one REX prefix.
+     // Keep the decoder's HighBits for AH..BH distinct from SPL..DIL.
+@@ -1186,13 +1187,24 @@
+         !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() || !Op->Src[2].IsNone() ||
+         GetDstSize(Op) != 1 || GetSrcSize(Op) != 1) return Stop();
+-    if (Opcode == 0x80) {
+-      if ((Group == 2 || Group == 3) || Op->InstSize != I + 3 ||
+-          !Op->Src[1].IsLiteral()) return Stop();
+-    } else if (Op->InstSize != I + 2 || !Op->Src[1].IsNone()) return Stop();
++    if (Op->InstSize != I + 2 || !Op->Src[1].IsNone()) return Stop();
+     return CheckedMode::Native;
+   }
+   case 0x8d: return ModRM < 0xc0 ? CheckedMode::Native : Stop();
+-  case 0x81: case 0x83: case 0xc7:
+-    if (Opcode == 0xc7 ? Group != 0 : (Group == 2 || Group == 3)) return Stop();
++  case 0x80: case 0x81: case 0x83: {
++    const unsigned Width = Opcode == 0x80 ? 1 : I && (Bytes[0] & 8) ? 8 : 4;
++    const unsigned Length = I + 2 + (Opcode == 0x81 ? 4 : 1);
++    if (!Is64BitMode || Op->ModRM != ModRM || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        !Op->Src[0].IsGPR() || !Op->Src[1].IsLiteral() || !Op->Src[2].IsNone() ||
++        GetDstSize(Op) != Width || GetSrcSize(Op) != Width || Op->InstSize < Length) return Stop();
++    if (ModRM >= 0xc0) {
++      // Let the decoder distinguish AH..BH from SPL..DIL with REX.
++      if (Op->InstSize != Length || !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR >= 16) return Stop();
++      return CheckedMode::Native;
++    }
++    CheckedSuffix = Suffix;
++    return CheckedMemoryOp(Op, Opcode) ? CheckedMode::Memory : Stop();
++  }
++  case 0xc7:
++    if (Group != 0) return Stop();
+     [[fallthrough]];
+   case 0x01: case 0x03: case 0x09: case 0x0b: case 0x21: case 0x23: case 0x29: case 0x2b:
+@@ -5673,5 +5685,5 @@
+   switch (Opcode) {
+   case 0xB6: case 0xB7: case 0xBE: case 0xBF: // Secondary MOVZX and MOVSX
+-  case 0x81: case 0x83: case 0xC6: case 0xC7: // Immediate ALU, CMP and MOV
++  case 0x80: case 0x81: case 0x83: case 0xC6: case 0xC7: // Immediate ALU, CMP and MOV
+   case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x63: // MOV and MOVSXD
+   case 0x01: case 0x03: case 0x09: case 0x0B: // ADD, OR
+@@ -5684,5 +5696,6 @@
+   const auto Table = CTX->SyscallHandler->CheckedMemoryTable();
+   const bool MoveImmediate = Opcode == 0xC6 || Opcode == 0xC7;
+-  const bool Immediate = Opcode == 0x81 || Opcode == 0x83 || MoveImmediate;
++  const bool GroupOne = Opcode == 0x80 || Opcode == 0x81 || Opcode == 0x83;
++  const bool Immediate = GroupOne || MoveImmediate;
+   const unsigned Group = (Op->ModRM >> 3) & 7;
+   if (!Run || !Table || !Op->Src[2].IsNone()) {
+@@ -5690,8 +5703,7 @@
+   }
+   // The group decoder supplies its extension as Src[0] and the
+-  // sign-extended constant as Src[1]. Never admit ADC/SBB or XBEGIN.
++  // decoded constant as Src[1]. Reject C6/C7 extensions such as XBEGIN.
+   if (Immediate) {
+-    if (Op->Dest.IsGPR() || !Op->Src[1].IsLiteral() ||
+-        (MoveImmediate ? Group != 0 : (Group == 2 || Group == 3))) return false;
++    if (Op->Dest.IsGPR() || !Op->Src[1].IsLiteral() || (MoveImmediate && Group != 0)) return false;
+   } else if (!Op->Src[1].IsNone()) {
+     return false;
+@@ -5744,17 +5756,19 @@
+   }
+
+-  // A read-only ALU operand may be byte aligned. Feed the checked
+-  // value to the ordinary handler so it cannot issue an AutoTSO LDAR.
+-  // Keep memory destinations requiring a store on the aligned path.
++  // Group 1 has exactly one memory operand. Check RW before any effect
++  // except for CMP, which only needs R. LOCK was excluded above. Reuse
++  // the ordinary handlers for CF input, sign extension and partial flags.
++  // The checked value and write pointer live only during this dispatch.
+   const bool ReadALU = Opcode == 0x03 || Opcode == 0x0b || Opcode == 0x23 ||
+                        Opcode == 0x2b || Opcode == 0x33 || Opcode == 0x39 ||
+-                       Opcode == 0x3b || Opcode == 0x85 ||
+-                       ((Opcode == 0x81 || Opcode == 0x83) && Group == 7);
+-  if (ReadALU && !Write && Width >= 2) {
+-    Ref Host = CheckedRAM(Op, Mem, Width, false, true);
++                       Opcode == 0x3b || Opcode == 0x85;
++  if (GroupOne || (ReadALU && !Write && Width >= 2)) {
++    Ref Host = CheckedRAM(Op, Mem, Width, Write, true);
++    if (Write) CheckedMemoryPointer = Host;
+     CheckedALUValue = _LoadMemGPR(IR::SizeToOpSize(Width), Host, OpSize::i8Bit);
+     _Fence(FenceType::Load);
+     (this->*Op->TableInfo->OpcodeDispatcher.OpDispatch)(Op);
+     CheckedALUValue = {};
++    CheckedMemoryPointer = {};
+     return true;
+   }
+@@ -6097,3 +6111,11 @@
+   }
+
++  if (CheckedALUValue && CheckedMemoryPointer) {
++    // Checked, unlocked immediate RMW. STLR can fault on byte-aligned
++    // addresses, so pair the exact-width STR with a release barrier.
++    _Fence(FenceType::LoadStore);
++    _StoreMemGPR(OpSize, CheckedMemoryPointer, Src, IR::OpSize::i8Bit);
++    return;
++  }
++
+   AddressMode A = DecodeAddress(Op, Operand, AccessType, false /* IsLoad */);
