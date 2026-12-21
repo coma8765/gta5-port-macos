@@ -203,6 +203,30 @@ with tempfile.TemporaryDirectory() as temp:
         assert row["requested_slot"] == 0 and not row["all_backing_bytes_zero"]
         return row
     assert probe()["writes"] == frame["writes"]
+    pair = root / "pair"
+    subprocess.run([fixture, pair, "pair"], check=True)
+    initial, second, summary = run(pair, root / "paired")
+    assert summary["frames"] == 2 and initial == frame
+    assert second["sequence"] == 2 and second["image"]["registered_flip"]
+    assert second["image"]["nonblack_pixels"] == 129*3
+    assert second["image"]["rgba_crc32"] == zlib.crc32(bytes([0xbc, 0xa7, 0x49, 3])*129*3)
+    assert second["writes"] == [
+        dict(address=0x4000, bytes=8, crc32=zlib.crc32(struct.pack("<Q", 78))),
+        dict(address=0x200400000, bytes=131072, crc32=zlib.crc32(bytes([0x49, 0xa7, 0xbc, 3])*32768))]
+    blank = root / "blank"
+    subprocess.run([fixture, blank, "blank"], check=True)
+    first, reset, reused, summary = run(blank, root / "blank-out")
+    assert first == frame and not reset["images"] and reused["image"] == second["image"]
+    assert summary["frames"] == 2 and summary["blank_flips"] == 1
+    for mode, reason in [("wrong-blank", "unmatched_blank_handle"), ("post-flip", "active_display_write"),
+                         ("repeat", "active_display_slot"), ("changed", "changed_display_registration"),
+                         ("active-write", "active_display_write"), ("other-queue", "missing_register")]:
+        subprocess.run([fixture, root / mode, mode], check=True)
+        out = root / (mode + "-frames")
+        initial, failure = run(root / mode, out, 1)
+        assert initial == frame and failure["index"] == 2 and failure["reason"] == reason, failure
+        assert not (out / "frame-2.png").exists()
+
     restored = root / "restored"
     subprocess.run([fixture, restored, "restored"], check=True)
     late = run(restored, root / "late")[0]

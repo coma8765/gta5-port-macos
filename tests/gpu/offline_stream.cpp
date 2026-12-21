@@ -1,5 +1,6 @@
 #include "capture_stream.hpp"
 #include "offline_fill_fixture.hpp"
+#include "offline_blank_fixture.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include <array>
 #include "observed_fixture.hpp"
@@ -9,8 +10,12 @@ using namespace ps5::gpu;
 // Supply an actual RELEASE_MEM timestamp, then require the written label in a
 // different queue. No first-frame data is assumed.
 int main(int argc, char** argv) try {
-    const bool restored = argc == 3 && std::string_view(argv[2]) == "restored";
-    if (restored || (argc == 3 && std::string_view(argv[2]) == "compute")) {
+    const std::string_view mode = argc == 3 ? argv[2] : "";
+    const bool restored = mode == "restored";
+    const bool blank = mode == "blank" || mode == "wrong-blank";
+    const bool pair = blank || mode == "post-flip" || mode == "pair" || mode == "repeat" || mode == "changed" ||
+                      mode == "active-write" || mode == "other-queue";
+    if (restored || mode == "compute" || pair) {
         using namespace fill_fixture;
         stream::Writer writer(argv[1]);
         auto c = fixture(false);
@@ -38,10 +43,43 @@ int main(int argc, char** argv) try {
         writer.submit(c, {}, {}, &d, restored);
         writer.clock(77);
         writer.retire();
+        if (pair) {
+            // Rebind only the output, its length and the low constant address.
+            // Program, grid and remaining descriptor words must survive on this
+            // queue. No new observation of "next" can supply the fill value.
+            const bool other = mode == "other-queue";
+            if (blank) {
+                SubmissionCapture reset{Origin::generated, 1, 2, 0x3000, {}, {}, {}, {}};
+                reset.commands = {0x1000, offline::blank_fixture(0x1000, mode == "blank" ? 1 : 7)};
+                reset.resources = {{0x2000, std::vector<uint8_t>(40)}};
+                writer.submit(reset, {}, {}, &d);
+                writer.clock(100);
+                writer.clock(101);
+                writer.retire();
+            }
+            c.queue_id = other ? 33 : 1;
+            c.sequence = other ? 1 : blank ? 3 : 2;
+            const Word slot = blank || mode == "repeat" ? 0 : 1;
+            const Address output = d.addresses[mode == "active-write" ? 0 : slot];
+            c.resources = {c.resources[0], c.resources[1], {output, std::vector<uint8_t>(tile.size)}};
+            w = {0xc0064900, 0x528, 0x60000000, 0x4000, 0, 0, 0, 0,
+                 0xc0037600, 0x240, Word(output), (4u << 16) | Word(output >> 32), Word(tile.size/4),
+                 0xc0017600, 0x244, Word(next)};
+            if (!other) w.insert(w.end(), {0xc0021018, 1, slot, 0});
+            w.insert(w.end(), {0xc0031500, Word(tile.size/256), 1, 1, 0x41});
+            if (!other) w.insert(w.end(), {0xc004105c, 1, slot, 1, 2, 0});
+            if (mode == "post-flip")
+                w.insert(w.end(), {0xc0064900, 0x528, 0x40000000, Word(output), Word(output >> 32), 0, 0, 0});
+            auto registration = d;
+            if (mode == "changed") registration.format = 0x22000000;
+            writer.submit(c, {}, {}, &registration);
+            writer.clock(78);
+            writer.retire();
+        }
         writer.finish();
         return 0;
     }
-    if (argc == 3 && std::string_view(argv[2]) == "display") {
+    if (mode == "display") {
         stream::Writer writer(argv[1]);
         const OfflineDisplay display{1, 320, 180, {0x200300000, 0x200400000}};
         writer.submit(observed_fixture(), {}, {}, &display);
