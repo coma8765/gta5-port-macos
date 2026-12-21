@@ -1,0 +1,96 @@
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -579,5 +579,5 @@
+       },
+
+-      "GPR = CheckedTLB OpSize:#Size, GPR:$Addr, SSA:$TableOrValue, SSA:$V1, SSA:$V2, SSA:$V3, u64:$PCOffset, u32:$Suffix, u8:$Width, u8:$Access, u64:$Snapshot, i1:$FlipCarry, i1:$ScratchTable": {
++      "GPR = CheckedTLB OpSize:#Size, GPR:$Addr, SSA:$TableOrValue, SSA:$V1, SSA:$V2, SSA:$V3, u64:$PCOffset, u32:$Suffix, u8:$Width, u8:$Access, u64:$Snapshot, i1:$FlipCarry, i1:$ScratchTable, u16:$Adjacent": {
+         "Desc": ["Return the checked host address or exit with the faulting guest state."],
+         "DestSize": "Size",
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -6762,5 +6762,25 @@
+     Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid()};
+     unsigned N = 0;
+-    if (!ScratchTable) Values[N++] = Constant(Table);
++    // A previous successful probe in this IR block dominates the next
++    // field. Consume its host pointer as an SSA input instead of the table.
++    // The ordinary probe remains mandatory on a page change or when live
++    // state needs the table's input slot. Never chain from a derived pointer.
++    static const bool AdjacentEnabled = [] {
++      const char* Flag = std::getenv("PS5_FEX_ADJACENT");
++      return Flag && Flag[0] == '1' && !Flag[1];
++    }();
++    uint16_t Adjacent = 0;
++    if (AdjacentEnabled && !ScratchTable && Last.Block == GetCurrentBlock() &&
++        Mode.Base && Mode.Base == Last.Mode.Base && Mode.Index == Last.Mode.Index &&
++        Mode.IndexScale == Last.Mode.IndexScale && Mode.IndexType == Last.Mode.IndexType &&
++        Mode.AddrSize == Word && Last.Mode.AddrSize == Word && !Mode.Segment && !Last.Mode.Segment &&
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) && (!Write || Last.Write)) {
++      const uint64_t Delta = uint64_t(Mode.Offset) - uint64_t(Last.Mode.Offset);
++      if (Delta && Width && Width <= 4096 && Delta <= 4096 - Width &&
++          (Unaligned || Width == 1 || (!Last.Unaligned && Last.Width >= Width && Delta % Width == 0))) {
++        Adjacent = static_cast<uint16_t>(Delta);
++      }
++    }
++    if (!ScratchTable) Values[N++] = Adjacent ? Last.Host : Constant(Table);
+     for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
+       const auto Slot = std::countr_zero(Bits);
+@@ -6768,6 +6788,7 @@
+     }
+     Ref Pointer = _CheckedTLB(Word, Addr, Values[0], Values[1], Values[2], Values[3], Op->PC - Entry,
+-                              Refund, Width, Permission | (Unaligned ? 8 : 0), Snapshot, FlipCarry, ScratchTable);
++                              Refund, Width, Permission | (Unaligned ? 8 : 0), Snapshot, FlipCarry, ScratchTable, Adjacent);
+     ++Run->RAMInlineSites;
++    if (Adjacent) return Pointer;
+     LastCheckedRAM = {GetCurrentBlock(), Decode(), Pointer, Width, Write, Unaligned};
+     if (Run->RangeReuse) {
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -17,4 +17,5 @@
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <bit>
++#include <cstdio>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+@@ -104,4 +105,25 @@
+   auto* Miss = &PendingRAMMisses.back().Label;
+
++  ARMEmitter::ForwardLabel Done;
++  if (Op->Adjacent) {
++    static const bool Reported = [] {
++      std::fprintf(stderr, "FEX_ADJACENT 1\n");
++      return true;
++    }();
++    (void)Reported;
++    // Recover the anchor's GUEST offset. Its offset plus the requested
++    // last byte is at most 8190, so bit 12 detects every page crossing.
++    // On crossing use the full local probe, including the original miss
++    // snapshot. A valid neighboring page need not exit to the dispatcher.
++    ARMEmitter::ForwardLabel Probe;
++    sub(X, TMP1, Addr, Op->Adjacent);
++    and_(X, TMP1, TMP1, 4095);
++    add(X, TMP1, TMP1, Op->Adjacent + Op->Width - 1);
++    tbnz_OrRestart(TMP1, 12, &Probe);
++    add(X, GetReg(Node), GetReg(Op->TableOrValue), Op->Adjacent);
++    b_OrRestart(&Done);
++    BindOrRestart(&Probe);
++  }
++
+   // One direct-mapped slot, one paired load. The table belongs to the
+   // executing thread and cannot be refilled while this code runs.
+@@ -110,6 +132,7 @@
+   // TMP2 is free until LDP. Addr and every snapshot input are RA sources
+   // until the last branch, so the destination can alias any killed input.
+-  if (Op->ScratchTable) LoadConstant(X, TMP2, CTX->SyscallHandler->CheckedMemoryTable());
+-  const auto Table = Op->ScratchTable ? TMP2.R() : GetReg(Op->TableOrValue);
++  const bool MaterializeTable = Op->ScratchTable || Op->Adjacent;
++  if (MaterializeTable) LoadConstant(X, TMP2, CTX->SyscallHandler->CheckedMemoryTable());
++  const auto Table = MaterializeTable ? TMP2.R() : GetReg(Op->TableOrValue);
+   add(X, TMP1, Table, TMP1, ARMEmitter::ShiftType::LSL, 4);
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
+@@ -132,3 +155,4 @@
+   cbnz_OrRestart(X, TMP1, Miss);
+   add(X, GetReg(Node), TMP3, TMP4);
++  if (Op->Adjacent) BindOrRestart(&Done);
+ }

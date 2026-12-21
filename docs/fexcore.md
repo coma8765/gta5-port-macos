@@ -501,3 +501,6 @@ experiments. Set each to `1` to enable it and restart after changes.
 * `PS5_FEX_RAM_LIVE` with `PS5_FEX_RAM_INLINE` keeps eligible dirty values
   live on a TLB hit. The miss path restores the snapshot and refunds the
   unexecuted suffix. Larger snapshots use the ordinary flush path.
+* `PS5_FEX_ADJACENT` with inline RAM checks lets a nearby field use a
+  previously checked host pointer in the same block. A page crossing
+  takes the full TLB path. A read proof cannot authorize a write.
