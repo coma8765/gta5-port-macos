@@ -33,6 +33,58 @@ template<class T> T load(cpu::Engine& engine, uint64_t address) {
     return std::bit_cast<T>(bytes);
 }
 
+void sincos_outputs(cpu::Engine& engine, unsigned thread, uint64_t pc) {
+    constexpr auto s = output + 64, c = s + 16;
+    constexpr uint32_t marker = 0xa5a5a5a5;
+    using Region = std::array<uint32_t, 5>;
+    const auto original = load<Region>(engine, s);
+    const Region poison{marker, marker, marker, marker, marker};
+    auto store = [&](Region values) {
+        engine.write(s, std::bit_cast<std::array<uint8_t, sizeof(Region)>>(values));
+    };
+    auto invoke = [&](uint32_t bits, uint64_t sine, uint64_t cosine) {
+        engine.set_scalar_result(thread, std::bit_cast<float>(bits));
+        check(primary_scalar(engine, thread, pc, services::sincosf_nid, {.rdi=sine, .rsi=cosine}),
+              "scoped sincosf dispatch");
+    };
+    store(poison);
+    check(!primary_scalar(engine, thread, pc + 1, services::sincosf_nid, {.rdi=s, .rsi=c}) &&
+          load<Region>(engine, s) == poison, "sincosf trap mismatch");
+    for (auto bits : {0u, 0x80000000u}) {
+        invoke(bits, s + 4, s);
+        check(load<Region>(engine, s) == Region{0x3f800000, bits, marker, marker, marker},
+              "sincosf reversed pair signed zero");
+    }
+    store(poison);
+    invoke(0x3f800000, c, s);
+    check(load<float>(engine, s) == std::cos(1.f) && load<float>(engine, c) == std::sin(1.f) &&
+          load<uint32_t>(engine, s + 4) == marker, "sincosf split finite outputs");
+    for (auto bits : {0x7f800000u, 0xff800000u, 0x7fc12345u, 0xff801234u}) {
+        const auto quiet = (bits & 0x7fffff) ? bits | 0x400000u : 0xffc00000u;
+        store(poison);
+        invoke(bits, s, c);
+        check(load<Region>(engine, s) == Region{quiet, marker, marker, marker, quiet},
+              "sincosf split quiet NaN outputs");
+        invoke(bits, s, s + 4);
+        check(load<uint32_t>(engine, s) == quiet && load<uint32_t>(engine, s + 4) == quiet,
+              "sincosf adjacent quiet NaN outputs");
+        stops("unsupported_sincosf_argument", [&] {
+            services::guest_sincosf(engine.memory(), std::bit_cast<float>(bits), s, s + 4);
+        });
+    }
+    store(poison);
+    const auto protected_word = load<uint32_t>(engine, text);
+    stops("sincosf_write_denied", [&] { invoke(0x7f800000, s, text); });
+    stops("sincosf_write_denied", [&] { invoke(0, text, s); });
+    stops("sincosf_write_denied", [&] { invoke(0, s, slots + 4096); });
+    for (auto bad : {uint64_t{0}, s, s + 2, uint64_t{UINT64_MAX - 1}})
+        stops("unsupported_sincosf_outputs", [&] { invoke(0, s, bad); });
+    stops("unsupported_sincosf_outputs", [&] { services::guest_sincosf(engine.memory(), 1.f, s, c); });
+    check(load<Region>(engine, s) == poison && load<uint32_t>(engine, text) == protected_word,
+          "sincosf invalid outputs published");
+    store(original);
+}
+
 void json_lifecycle(cpu::Engine& engine) {
     constexpr std::array<std::string_view, 9> expected{
         "-hJRce8wn1U", "OcAgPxcq5Vk", "WSOuge5IsCg", "I2QC8PYhJWY", "Eu95jmqn5Rw",
@@ -736,13 +788,15 @@ int main() try {
         if (d.dependency != "libc.prx") continue;
         for (const auto& e : d.exports) {
             using namespace services;
-            constexpr std::array<std::string_view, 8> ids{
-                sinf_nid, cosf_nid, fmodf_nid, log2f_nid, exp2f_nid, atan2f_nid, asinf_nid, atanf_nid};
+            constexpr std::array<std::string_view, 9> ids{
+                sinf_nid, cosf_nid, fmodf_nid, log2f_nid, exp2f_nid, atan2f_nid, asinf_nid, atanf_nid, sincosf_nid};
             if (!std::ranges::count(ids, e.nid)) continue;
             check(e.address < fallback_base || e.address >= fallback_end, "primary math shadowed");
             engine->set_scalar_result(math_thread, 1.f);
             check(!primary_scalar(*engine, math_thread, e.address + 1, e.nid, {}), "wrong primary trap");
-            if (e.nid == fmodf_nid) {
+            if (e.nid == sincosf_nid) {
+                sincos_outputs(*engine, math_thread, e.address);
+            } else if (e.nid == fmodf_nid) {
                 stops("unsupported_fmodf_arguments", [&] { primary_scalar(*engine, math_thread, e.address, e.nid, {}); });
             } else {
                 check(primary_scalar(*engine, math_thread, e.address, e.nid, {}), "primary math missing");
@@ -751,7 +805,7 @@ int main() try {
             ++primary_count;
         }
     }
-    check(primary_count == 8, "primary math coverage");
+    check(primary_count == 9, "primary math coverage");
     // Only this isolated engine runs instructions to seed XMM1.
     auto math_cpu = cpu::unicorn();
     math_cpu->map(text, 4096, 5);

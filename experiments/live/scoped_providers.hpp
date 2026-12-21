@@ -345,7 +345,7 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         nid != fmodf_nid && nid != remainderf_nid) return false;
     const auto [x, y] = engine.scalar_args(thread);
     if (nid == sincosf_nid) {
-        guest_sincosf(engine.memory(), x, regs.rdi, regs.rsi);
+        scoped_sincosf(engine.memory(), x, regs.rdi, regs.rsi);
         return true;
     }
     float result;
