@@ -85,11 +85,14 @@ int main() try {
     check(mapper.map(*engine, regs, all, all) == exhausted);
     check(!mapper.overlaps_virtual(base + 4 * page, page) && !engine->began_execution());
     check(mapper.mapped_bytes() == 4 * page);
-    // Exact remaining budget reaches ownership validation. Avoid allocating it.
-    regs.rsi -= page;
-    bool verified = false;
-    check(mapper.map(*engine, regs, [&](auto, auto) { verified = true; return false; }, all) == exhausted);
-    check(verified && mapper.mapped_bytes() == 4 * page);
+    // Cross the previous cap and reach the exact new limit without backing
+    // either large request. The reservation callback stops before allocation.
+    for (uint64_t total : {(512ull << 20) + page, 1ull << 30}) {
+        regs.rsi = total - 4 * page;
+        bool verified = false;
+        check(mapper.map(*engine, regs, [&](auto, auto) { verified = true; return false; }, all) == exhausted);
+        check(verified && mapper.mapped_bytes() == 4 * page);
+    }
     auto reject_fill = [&](uint64_t start, uint64_t size, std::string_view reason) {
         try { mapper.fill(memory, start, 0, size); }
         catch (const std::runtime_error& e) { check(e.what() == reason); return; }

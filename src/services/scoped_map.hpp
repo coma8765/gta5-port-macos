@@ -28,7 +28,9 @@ class ScopedMap {
 public:
     template<class A> void checkpoint(A& ar) { ar(mappings, used); }
 
-    static constexpr uint64_t budget = 512ull << 20;
+    // Leave the other half of the checkpoint mapping budget for the
+    // executable, stacks, heap and other engine-owned regions.
+    static constexpr uint64_t budget = 1ull << 30;
     static constexpr uint64_t fill_limit = 128ull << 20;
     uint64_t mapped_bytes() const { return used; }
     std::span<const Mapping> query_mappings() const { return mappings; }
@@ -139,7 +141,7 @@ public:
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
             return invalid;
-        if (length > budget - used) return exhausted;
+        if (used > budget || length > budget - used) return exhausted;
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
@@ -154,7 +156,13 @@ public:
         // with an identical write before map(), which has no rollback API.
         if (memory.write(slot, bytes) != cpu::CopyResult::ok) return fault;
         // A split or checkpoint restore may have reduced spare capacity.
-        if (mappings.size() == mappings.capacity()) mappings.reserve(budget / page);
+        if (mappings.size() == mappings.capacity()) {
+            try {
+                mappings.reserve(std::min<size_t>(budget / page, 2 * mappings.size() + 1));
+            } catch (const std::bad_alloc&) {
+                return exhausted;
+            }
+        }
         // Propagate engine failures so the owner discards a failed session.
         engine.map(address, length, (prot & 2) ? 6 : 4);
         if (shared) engine.protect_data(address, length, 6);
