@@ -1,0 +1,43 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -576,2 +576,3 @@
+     const bool RoundFP = Map == 3 && PP == 1 && Opcode >= 0x08 && Opcode <= 0x0b;
++    const bool BlendPS = Map == 3 && Opcode == 0x0c;
+     const bool LaneOp = (Map == 3 && !RoundFP) || (Map == 1 && !PP && Opcode == 0xc6);
+@@ -733,4 +734,6 @@
+       using namespace X86Tables::DecodeFlags;
+-      // Map 3 is admitted only here. In particular, 0x20 is VPINSRB,
+-      // which the pinned correction treats as a dword insert.
++      // The reference corrects variable blends only for register operands.
++      // VBLENDVPS accepts both widths, VBLENDVPD and VPBLENDVB only XMM.
++      const bool VariableBlend = Map == 3 && !Memory &&
++                                 (Opcode == 0x4a || (!Wide && (Opcode == 0x4b || Opcode == 0x4c)));
+       const bool Extract = Map == 3 && Opcode == 0x16;
+@@ -738,4 +741,6 @@
+       const bool Half = Map == 3 && (Opcode == 0x18 || Opcode == 0x38);
+-      if (Map == 3 && (PP != 1 || (Ctrl & 128) || Wide != Half ||
+-                       (!Extract && !Pin && !Half && Opcode != 0x21))) return Stop();
++      if (Map == 3) {
++        const bool InsertOrExtract = Wide ? Half : (Extract || Pin || Opcode == 0x21);
++        if (PP != 1 || (Ctrl & 128) || !(InsertOrExtract || BlendPS || VariableBlend)) return Stop();
++      }
+       if (!(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
+@@ -768,2 +773,5 @@
+           if (!Pin) Inputs |= VectorBit(RegNum);
++          // FEX reads imm8[7:4] as a third register. Import the original
++          // mask even when it aliases the output. Bits 3:0 are ignored.
++          if (VariableBlend) Inputs |= 1ULL << (Imm.Literal() >> 4);
+         }
+@@ -1090,8 +1098,9 @@
+     } else if (Memory && LaneOp) {
+-      // Guard even a masked-out VINSERTPS load. A miss refunds this
+-      // instruction before any destination lane or dirty bit changes.
++      // Check the entire source even when the selector ignores every
++      // memory lane. A miss refunds the op before changing the destination.
+       CheckedSuffix = Suffix;
+-      const unsigned LoadWidth = Map == 1 ? Width : Wide ? 16 : 4;
++      const unsigned LoadWidth = (Map == 1 || BlendPS) ? Width : Wide ? 16 : 4;
+       CheckedMemoryPointer = CheckedRAM(Op, Op->Src[1], LoadWidth, false, true);
+       if (Map == 1) AVX128_VSHUF(Op, OpSize::i32Bit);
++      else if (BlendPS) AVX128_VBLEND(Op, OpSize::i32Bit);
+       else if (Wide) AVX128_VINSERT(Op);
