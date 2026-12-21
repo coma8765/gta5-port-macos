@@ -3,6 +3,7 @@
 #include "runtime/service_index.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -102,7 +103,13 @@ void indexed_dispatch_controls() {
     const DynamicImport ordinary{.binding = nullptr, .service = {}, .matches = true, .ordinary = true};
     const std::unordered_map<uint64_t, DynamicImport> imports{
         {base, ordinary}, {base + 1, {}}, {base + 3, ordinary}};
-    ServiceIndex index(traps, imports);
+    const auto* flag = std::getenv("PS5_SERVICE_INDEX");
+    auto configured = configured_service_index(true, true, traps, imports);
+    check(configured.has_value() == (flag && std::string_view(flag) == "1"), "index option");
+    check(!configured_service_index(false, true, traps, imports) &&
+          !configured_service_index(true, false, traps, imports), "index prerequisites");
+    ServiceIndex direct(traps, imports);
+    auto& index = configured ? *configured : direct;
     check(index.find(base) && index.ordinary() == &imports.at(base), "ordinary lookup");
     check(index.find(base + 1) && !index.ordinary(), "stale ordinary on special trap");
     check(index.find(base + 2) && !index.ordinary(), "trap without import");

@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/dynamic_import.hpp"
 #include "runtime/session.hpp"
+#include "runtime/service_profile.hpp"
 
 namespace ps5::runtime {
 // The immutable allowlist and import table share the dispatch lifetime.
@@ -29,4 +30,11 @@ public:
     }
     const DynamicImport* ordinary() const { return selected; }
 };
+
+inline std::optional<ServiceIndex> configured_service_index(
+    bool dynamic, bool fast, std::span<const Trap> traps,
+    const std::unordered_map<uint64_t, DynamicImport>& imports) {
+    if (!dynamic || !fast || !service_option("PS5_SERVICE_INDEX")) return std::nullopt;
+    return std::optional<ServiceIndex>(std::in_place, traps, imports);
+}
 }

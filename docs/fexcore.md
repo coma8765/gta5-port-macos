@@ -578,3 +578,5 @@ A trap PC selects the first matching allowlist entry and its ordinary import,
 if present. Dedicated handlers and declined calls still go through the full
 checkpoint. The same live validation, register writes, checked RET and engine
 fallback run in both modes. No service timing is required to use the index.
+With profiling also enabled, `SERVICE_INDEX_ACTIVE` marks the first successful
+indexed dynamic call in the session.

@@ -757,9 +757,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         });
         traps = ordered_traps;
     }
-    std::optional<ServiceIndex> service_index;
-    if (dynamic_agc && fast_service_ret && service_option("PS5_SERVICE_INDEX"))
-        service_index.emplace(traps, dynamic_imports);
+    auto service_index = configured_service_index(dynamic_agc, fast_service_ret, traps, dynamic_imports);
+    bool trace_index = service_index && service_option("PS5_SERVICE_PROFILE");
     services::OfflineUdsEvents offline_events;
     auto invoke_dynamic = [&](const DynamicImport& import) -> std::optional<bool> {
         if (!dynamic_agc_active || !import.service) return std::nullopt;
@@ -1928,7 +1927,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             if (service_index) {
                                 const auto* selected = service_index->ordinary();
                                 if (!selected) return std::nullopt;
-                                return dynamic_agc_call(*selected);
+                                auto handled = dynamic_agc_call(*selected);
+                                if (trace_index && handled && *handled) {
+                                    std::fprintf(stderr, "SERVICE_INDEX_ACTIVE\n");
+                                    trace_index = false;
+                                }
+                                return handled;
                             }
                             const auto next_import = dynamic_imports.find(event.exit.trap_pc);
                             if (next_import == dynamic_imports.end() || !next_import->second.ordinary)
