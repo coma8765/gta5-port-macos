@@ -1,11 +1,13 @@
 #include "ps5/cpu.hpp"
 
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace ps5::cpu;
@@ -22,7 +24,8 @@ auto state(const Exit& e) {
 
 int main(int argc, char** argv) {
     auto ref = unicorn(), trial = fexcore();
-    if (argc == 2 && (std::string_view(argv[1]) == "--coverage" ||
+    const bool prefix = argc == 2 && std::string_view(argv[1]) == "--prefix";
+    if (argc == 2 && (prefix || std::string_view(argv[1]) == "--coverage" ||
                       std::string_view(argv[1]) == "--coverage-guarded")) {
         // Two consecutive unsupported instructions at the same sites for
         // more than 16 iterations. Every following ADD/SUB/JNZ must be native.
@@ -41,7 +44,7 @@ int main(int argc, char** argv) {
             0x83,0xc2,4, 0xcc, 0x0f,0x0b,
         };
         constexpr uint8_t fault[]{0x9f, 0x8b,0x17}; // lahf; mov edx,[rdi]
-        if (std::string_view(argv[1]) == "--coverage-guarded")
+        if (prefix || std::string_view(argv[1]) == "--coverage-guarded")
             enable_native_instruction_guard(*trial);
         for (auto* cpu : {ref.get(), trial.get()}) {
             cpu->map(code, 4096, 5);
@@ -82,6 +85,53 @@ int main(int argc, char** argv) {
         if (compare(code + 96, 512, code + 99).reason != Reason::stopped)
             throw std::runtime_error("interior checkpoint");
         trial->profile_frame(5);
+        if (prefix) {
+            constexpr auto pc = code + 128;
+            constexpr uint8_t operations[]{
+                0x83,0xc2,1, 0x8b,0x37,       // add edx,1; mov esi,[rdi]
+                0x01,0xf2, 0x89,0x57,8,       // add edx,esi; mov [rdi+8],edx
+                0x9f, 0x83,0xc2,4, 0xcc,      // lahf (Unicorn); add edx,4; int3
+            };
+            constexpr unsigned offsets[]{0,3,5,7,10,11,14};
+            constexpr uint8_t seed[]{7,0,0,0,0,0,0,0,0xaa,0xbb,0xcc,0xdd};
+            for (auto* cpu : {ref.get(), trial.get()}) {
+                cpu->map(far_target, 4096, 6);
+                cpu->write(pc, operations);
+            }
+            auto test = [&](unsigned budget, uint64_t stop, uint64_t service, Reason reason,
+                            unsigned offset, uint64_t base = far_target) {
+                auto run = [&](Engine& cpu) {
+                    cpu.write(far_target, seed);
+                    auto id = cpu.create({.rip=pc, .rdi=base});
+                    if (service) cpu.set_service_stop(id, service);
+                    auto result = cpu.run(id, budget, std::chrono::steady_clock::now() + 3s, stop);
+                    std::array<uint8_t, sizeof(seed)> memory{};
+                    cpu.read(far_target, memory);
+                    return std::pair{result, memory};
+                };
+                auto [a, left] = run(*ref);
+                auto [b, right] = run(*trial);
+                if (state(a) != state(b) || a.state.rsi != b.state.rsi || left != right ||
+                    b.reason != reason || b.state.rip != pc + offset)
+                    throw std::runtime_error("prefix boundary, flags or memory mismatch");
+            };
+            for (unsigned i = 1; i <= 6; ++i) {
+                auto offset = offsets[i];
+                test(i, 0, 0, Reason::budget, offset);
+                test(512, pc + offset, 0, Reason::stopped, offset);
+                test(512, 0, pc + offset, Reason::stopped, offset);
+                test(1025 + i, 0, 0, Reason::service, sizeof(operations));
+            }
+            trial->profile_frame(6);
+            // Earliest active boundary wins. A checkpoint inside an opcode
+            // cannot become a guest instruction boundary.
+            test(2, pc + 7, pc + 10, Reason::budget, 5);
+            test(4, pc + 7, pc + 5, Reason::stopped, 5);
+            test(2, pc + 5, 0, Reason::stopped, 5);
+            test(512, pc + 4, 0, Reason::service, sizeof(operations));
+            test(2, 0, 0, Reason::fault, 3, far_target + 4096);
+            test(4, 0, 0, Reason::fault, 7, far_target + 4092);
+        }
         for (unsigned n : {0,1,2,3,4,5,6,79,200,201,1025}) compare(code, n);
         for (unsigned offset : {0,1,2,5,8,10}) compare(code, 512, code + offset);
         if (compare(code + 64, 512).reason != Reason::fault)

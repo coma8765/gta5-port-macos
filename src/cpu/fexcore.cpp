@@ -1289,6 +1289,14 @@ struct FexExecutor::Impl {
                 profit = false;
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
                 hooks.run.PrecisePolls = true;
+#ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
+                const auto* prefix = std::getenv("PS5_FEX_PREFIX_POLLS");
+                if (prefix && std::string_view(prefix) == "1") {
+                    hooks.run.PrecisePolls = false;
+                    hooks.run.PrefixPolls = true;
+                    std::fprintf(stderr, "FEX_PREFIX_POLLS 1\n");
+                }
+#endif
 #endif
             }
             const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
