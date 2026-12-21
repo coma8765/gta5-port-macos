@@ -618,7 +618,8 @@ struct FexExecutor::Impl {
              fallback_ns{}, fallback_calls{}, fex_ticks{}, block_exits{};
     uint64_t used{}, hits{}, native{}, calls{}, total{}, dispatches{}, fallback{}, elapsed{},
              start{}, before{}, native_ns{}, cold_ticks{}, budgets{}, callbacks{}, rejected{}, short_span{};
-    uint64_t refills{};
+    uint64_t refills{}, lookup_probes{}, lookup_ticks{};
+    bool profile_refills{};
     bool aot{}, prepared{};
     FexProfile profile;
     FexCheckedPlan checked_plan;
@@ -1133,7 +1134,9 @@ struct FexExecutor::Impl {
             // so its poll owns both the charge and the fallback counters.
             if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
                 return decline(Decline::poll);
-            if (r.gpu_pending) return decline(Decline::memory_gpu);
+            // The engine owner invalidates the affected TLB tags before
+            // publication. Absent that proof, retain the global handoff.
+            if (r.gpu_pending && !memory.has_gpu_fences()) return decline(Decline::memory_gpu);
             if (*code == 0xcc) {
                 // A service needs the guest RIP advanced even on first entry.
                 if (!imported) {
@@ -1237,9 +1240,18 @@ struct FexExecutor::Impl {
                 // A checked indirect call or push can read one page and
                 // write a different stack page. Never retry a stale hit.
                 const uint64_t page = addr >> 12;
+                if (r.gpu_pending && memory.gpu_page(addr)) return decline(Decline::memory_gpu);
                 if (!retries) first_page = page;
-                if (++retries > 2 || (retries == 2 && page == first_page) || !(store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size)))
+                if (++retries > 2 || (retries == 2 && page == first_page))
                     return decline(store ? Decline::memory_write : Decline::memory_read);
+                // Count attempted host lookups, including permission and mapping failures.
+                const auto lookup_start = profile_refills ? mach_absolute_time() : 0;
+                const auto* mapped = store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size);
+                if (profile_refills) {
+                    lookup_ticks += mach_absolute_time() - lookup_start;
+                    ++lookup_probes;
+                }
+                if (!mapped) return decline(store ? Decline::memory_write : Decline::memory_read);
                 ++refills;
                 continue;
             }
@@ -1251,7 +1263,9 @@ struct FexExecutor::Impl {
                     // This instruction was refunded, including at a linked
                     // successor. Retire it only within the current poll slice.
                     if (fp_helper && run.Remaining && r.remaining && r.pc && r.pc != r.stop && r.pc != r.service &&
-                        !r.gpu_pending && !std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) {
+                        !std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) {
+                        // The helper uses only registers or the previously
+                        // checked source snapshot, never a fresh guest read.
                         if (const auto* bytes = memory.text(r.pc)) {
                             const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
                             if (auto length = fp.retire(cpu, run, {bytes, span})) {
@@ -1410,6 +1424,8 @@ struct FexExecutor::Impl {
 #endif
 #endif
             }
+            const auto* refill_profile = std::getenv("PS5_FEX_PROFILE_REFILLS");
+            profile_refills = detailed_timing && refill_profile && std::string_view(refill_profile) == "1";
             const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
             if (coverage && std::string_view(coverage) == "1") {
                 if (primary_execution) throw std::invalid_argument("conflicting_fex_execution_modes");
@@ -1542,6 +1558,8 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
     x.report(std::to_string(sequence));
+    if (x.profile_refills)
+        std::fprintf(stderr, "FEX_LOOKUP %llu %llu %llu\n", sequence, x.lookup_probes, ticks_to_ns(x.lookup_ticks));
 #ifdef FEXCORE_CHECKED_METRICS_V1
     if (x.hooks.guest) {
         const auto& run = x.hooks.run;

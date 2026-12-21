@@ -165,11 +165,25 @@ def steady(lines, first, last):
     result["dispatcher_overhead_ms"] = (result["primary_dispatch_ns"] - result["fex_ns"]) / 1e6
     result["engine_residual_ms"] = (result["engine_ns"] - result["fallback_ns"] - result["fex_ns"]) / 1e6
     compilation = {}
+    lookups = {}
     for line in lines:
         if line.startswith("FEX_COMPILE "):
             seq, *values = map(int, line.split()[1:])
             require(seq not in compilation and len(values) == 4, "bad FEX compile sample")
             compilation[seq] = values
+        elif line.startswith("FEX_LOOKUP "):
+            seq, probes, ns = map(int, line.split()[1:])
+            require(seq not in lookups and probes >= 0 and ns >= 0, "bad FEX lookup sample")
+            lookups[seq] = probes, ns
+    if lookups:
+        require(lookups.keys() == rows.keys(), "lookup frame set differs")
+        previous = (0, 0)
+        for seq in sorted(lookups):
+            require(all(a <= b for a, b in zip(previous, lookups[seq])),
+                    f"decreasing lookup counters at {seq}")
+            previous = lookups[seq]
+        for name, a, b in zip(("lookup_probes", "lookup_ns"), lookups[first], lookups[last]):
+            result[name] = (b - a) / (last - first)
     if compilation:
         require(compilation.keys() == rows.keys(), "compile frame set differs")
         names = ("compiled_regions", "compile_ns", "emitted_bytes", "checked_refills")

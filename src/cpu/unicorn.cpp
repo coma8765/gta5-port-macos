@@ -267,6 +267,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 #ifdef PS5_FEXCORE
     FexMemory* shared_memory{};
 protected:
+    bool checked_gpu_pages{};
     FexExecutor* executor{};
     bool reenter{}, mixed_loop{}, single_fallback{}, time_fallback{true};
     uint64_t fallback_start{}, reentry_pc{};
@@ -961,6 +962,9 @@ public:
             hook_end = end;
             check(uc_ctl_flush_tb(engine.get()));
         }
+#ifdef PS5_FEXCORE
+        if (checked_gpu_pages) shared_memory->fence_gpu_pages(fenced);
+#endif
         ticket = next_ticket;
         retire = std::move(callback);
         return true;
@@ -971,6 +975,11 @@ public:
         if (!retire) return;
         std::function<void()> callback;
         callback.swap(retire);
+#ifdef PS5_FEXCORE
+        // The owner publishes synchronously here. Failure poisons the
+        // engine before another guest dispatch can observe the mapping.
+        if (checked_gpu_pages) shared_memory->release_gpu_pages();
+#endif
         try {
             fenced.clear();
             const auto address = ticket ? ticket->address : 0;
@@ -1553,6 +1562,8 @@ public:
     }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
+        const auto* gpu_pages = std::getenv("PS5_FEX_GPU_PAGES");
+        checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
         time_fallback = native.detailed_timing();
         single_fallback = native.primary_execution() || native.enable_coverage(0);
         enable_batches(rosetta::Backend::arm64);
