@@ -155,12 +155,16 @@ public:
     bool loading() const { return !out; }
     void resume_clock() { if (loading()) epoch = Clock::now(); }
     template<class... T> void operator()(T&... values) { (item(values), ...); }
+    // Borrow from the already verified private image until the visitor returns.
+    const uint8_t* take(size_t n) {
+        require(loading() && n <= input.size() - cursor);
+        cursor += n;
+        return input.data() + cursor - n;
+    }
     void bytes(void* data, size_t n) {
         if (!n) return;
         if (loading()) {
-            require(n <= input.size() - cursor);
-            std::memcpy(data, input.data() + cursor, n);
-            cursor += n;
+            std::memcpy(data, take(n), n);
         } else {
             require(n <= (3ull << 30) - 32 - written);
             written += n;

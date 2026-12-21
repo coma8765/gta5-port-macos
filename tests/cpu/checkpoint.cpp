@@ -34,6 +34,11 @@ int main() try {
     auto cold = prepare();
     cold->protect_data(0x8000, 16384, 4);
     cold->map(0x40000, 4096, 0);
+    // Adjacent dynamic mappings share backend storage on restore but
+    // retain separate guest boundaries, protections and GPU ownership.
+    cold->map(0x50000, 16384, 6);
+    cold->map(0x54000, 16384, 6);
+    cold->protect_data(0x54000, 16384, 6);
     cold->create({0x1000, 0x8888, 0x4000});
     auto run = [](cpu::Engine& engine) {
         auto exit = engine.run(0, 10000, std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -53,6 +58,19 @@ int main() try {
     checkpoint::Archive{}.load(first.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
     checkpoint::Archive{}.save(second.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
     require(read_file(first) == read_file(second));
+    require(!restored->gpu_readable(0x50000, 1) && restored->gpu_writable(0x54000, 1));
+    restored->protect_data(0x54000, 16384, 4);
+    require(restored->memory().write(0x50000, tail) == cpu::CopyResult::ok);
+    require(restored->memory().write(0x54000, tail) == cpu::CopyResult::protected_access);
+    auto incompatible = prepare();
+    incompatible->write(0x1000, tail);
+    bool mismatch = false;
+    try {
+        checkpoint::Archive{}.load(first.c_str(), {}, [&](auto& ar) { incompatible->checkpoint_state(ar); });
+    } catch (const std::runtime_error& error) {
+        mismatch = std::string_view(error.what()) == "checkpoint_code_mismatch";
+    }
+    require(mismatch);
     auto reject = [&](checkpoint::Digest identity) {
         bool visited = false, rejected = false;
         try {

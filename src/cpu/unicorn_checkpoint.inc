@@ -23,11 +23,13 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
     uint64_t count = layout.size();
     ar(count);
     if (count > 131072) throw std::runtime_error("checkpoint_mapping_count");
-    std::vector<uint64_t> ends;
+    struct Range { CheckedMemory::Mapping mapping; uint64_t end; };
+    struct Chunk { uint64_t start, size; const uint8_t* data; bool executable; };
+    std::vector<Range> ranges;
+    std::vector<Chunk> chunks;
     auto cursor = layout.begin();
     std::vector<uint8_t> block(65536);
     static constexpr std::array<uint8_t, 65536> zeros{};
-    std::vector<uint8_t> fresh(block.size());
     uint64_t previous{}, budget = 2ull << 30;
     for (uint64_t i = 0; i < count; ++i) {
         uint64_t end{};
@@ -43,22 +45,7 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             throw std::runtime_error("checkpoint_mapping_range");
         previous = end;
         budget -= end - m.start;
-        if (load) {
-            auto first = layout.upper_bound(m.start);
-            if (first == layout.end() || first->second.start >= end) {
-                if (m.flags != 0 && m.flags != 4 && m.flags != 6)
-                    throw std::runtime_error("checkpoint_unexpected_mapping");
-                map(m.start, end - m.start, m.flags);
-            }
-            if (m.gpu) protect_data(m.start, end - m.start, m.flags);
-            ends.push_back(end);
-            // A later GPU range may split the unprotected prefix below.
-            auto found = layout.lower_bound(end);
-            if (found == layout.end() || found->second.start != m.start ||
-                found->second.flags != m.flags || found->second.gpu != m.gpu)
-                throw std::runtime_error("checkpoint_layout_mismatch");
-        }
-
+        if (load) ranges.push_back({m, end});
         for (auto pos = m.start; pos < end;) {
             const auto size = std::min<uint64_t>(block.size(), end - pos);
             bool present{};
@@ -67,24 +54,55 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
                 present = std::memcmp(block.data(), zeros.data(), size) != 0;
             }
             ar(present);
-            if (present) ar.bytes(block.data(), size);
-            if (load) {
-                const auto* data = present ? block.data() : zeros.data();
-                if (m.flags & 1) {
-                    // Loader-generated trap stubs are part of the guest ABI.
-                    // Never replace executable code from a checkpoint.
-                    check(uc_mem_read(engine.get(), pos, fresh.data(), size));
-                    if (std::memcmp(data, fresh.data(), size))
-                        throw std::runtime_error("checkpoint_code_mismatch");
-                } else check(uc_mem_write(engine.get(), pos, data, size));
-            }
+            if (load) chunks.push_back({pos, size, present ? ar.take(size) : zeros.data(), bool(m.flags & 1)});
+            else if (present) ar.bytes(block.data(), size);
             pos += size;
         }
     }
-    if (layout.size() != count) throw std::runtime_error("checkpoint_layout_mismatch");
     if (load) {
-        for (auto end : ends)
-            if (!layout.contains(end)) throw std::runtime_error("checkpoint_layout_mismatch");
+        // Unicorn rebuilds its address-space view on each map. Batch only
+        // contiguous, equally protected, fresh data ranges. Keep the original
+        // guest boundaries in CheckedMemory for access and protection checks.
+        for (size_t i = 0; i < ranges.size();) {
+            const auto& [m, end] = ranges[i];
+            const auto first = layout.upper_bound(m.start);
+            if (first != layout.end() && first->second.start < end) {
+                ++i;
+                continue;
+            }
+            if (m.flags != 0 && m.flags != 4 && m.flags != 6)
+                throw std::runtime_error("checkpoint_unexpected_mapping");
+            size_t j = i + 1;
+            while (j < ranges.size() && ranges[j].mapping.start == ranges[j - 1].end &&
+                   ranges[j].mapping.flags == m.flags &&
+                   (first == layout.end() || ranges[j].end <= first->second.start)) ++j;
+            map(m.start, ranges[j - 1].end - m.start, m.flags);
+            if (j > i + 1) {
+                layout.erase(ranges[j - 1].end);
+                for (auto k = i; k < j; ++k) {
+                    const auto& [part, stop] = ranges[k];
+                    checked.record(part.start, stop - part.start, part.flags);
+                }
+            }
+            i = j;
+        }
+        for (const auto& [m, end] : ranges)
+            if (m.gpu) protect_data(m.start, end - m.start, m.flags);
+        if (layout.size() != count) throw std::runtime_error("checkpoint_layout_mismatch");
+        for (const auto& [m, end] : ranges) {
+            auto found = layout.find(end);
+            if (found == layout.end() || found->second.start != m.start ||
+                found->second.flags != m.flags || found->second.gpu != m.gpu)
+                throw std::runtime_error("checkpoint_layout_mismatch");
+        }
+        for (const auto& [pos, size, data, executable] : chunks) {
+            if (executable) {
+                // Never replace loader code or trap stubs from a checkpoint.
+                check(uc_mem_read(engine.get(), pos, block.data(), size));
+                if (std::memcmp(data, block.data(), size))
+                    throw std::runtime_error("checkpoint_code_mismatch");
+            } else check(uc_mem_write(engine.get(), pos, data, size));
+        }
         checked.invalidate_text();
         check(uc_ctl_flush_tb(engine.get()));
     }
