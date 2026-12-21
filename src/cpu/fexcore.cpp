@@ -3,7 +3,7 @@
 #include "fex_profile.hpp"
 #include "fex_state.hpp"
 #include "fex_address.hpp"
-#include "fex_fp.hpp"
+#include "fex_fp_helper.hpp"
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Config/Config.h>
@@ -628,6 +628,10 @@ struct FexExecutor::Impl {
     Cost* current{};
     std::optional<uint64_t> coverage_after;
     bool primary_execution{}, banks{}, detailed_timing{true};
+    bool fp_helper = [] {
+        const auto* option = std::getenv("PS5_FEX_FP_HELPER");
+        return option && std::string_view(option) == "1";
+    }();
     bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
@@ -1066,6 +1070,7 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_VEX_V1
         // Keep full YMM values across linked blocks, deadline polls and
         // checked refills. A fresh Unicorn handoff invalidates that residency.
+        FexFPHelper fp;
         run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
 #endif
         fenv_t env;
@@ -1077,6 +1082,7 @@ struct FexExecutor::Impl {
                     FexRegs outputs{.write = 0xffff, .flags = true, .banks = banks};
 #ifdef FEXCORE_CHECKED_VEX_V1
                     outputs.vwrite = static_cast<uint16_t>(run.VectorDirty);
+                    if (fp.changed) out.mxcsr = &fp.mxcsr;
 #endif
                     if (!transfer(uc, *ctx, thread, outputs, &out))
                         throw std::runtime_error("fex_guest_export");
@@ -1215,6 +1221,22 @@ struct FexExecutor::Impl {
             if (run.VectorRequest) {
                 const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
                 if (missing == (1ULL << 17)) {
+                    // This instruction was refunded, including at a linked
+                    // successor. Retire it only within the current poll slice.
+                    if (fp_helper && run.Remaining && r.remaining && r.pc && r.pc != r.stop && r.pc != r.service &&
+                        !r.gpu_pending && !std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) {
+                        if (const auto* bytes = memory.text(r.pc)) {
+                            const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+                            if (auto length = fp.retire(cpu, run, {bytes, span})) {
+                                ++fp_insns;
+                                --r.remaining;
+                                r.pc += length;
+                                retries = 0;
+                                run.VectorRequest = 0;
+                                continue;
+                            }
+                        }
+                    }
                     // The refusing instruction may be in a linked successor.
                     // Attribute the live exit RIP, never the original entry.
                     if (profile_vex) {
@@ -1236,6 +1258,7 @@ struct FexExecutor::Impl {
                         throw std::runtime_error("fex_guest_mxcsr");
                     if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
                         return decline(Decline::fp_mode);
+                    if (missing & sticky) fp.mxcsr = mxcsr;
                 }
                 if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
                     !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
