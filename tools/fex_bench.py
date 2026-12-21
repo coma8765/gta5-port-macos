@@ -9,8 +9,10 @@ directory on all runs. Shader preparation stays disabled and misses fail scoring
 The existing RT_FRAME unicorn_us field measures the entire CPU engine interval.
 For FEX runs, gameplay.json also reports fex_elapsed from steady fex_ns
 deltas, including first-use calls and any compilation inside the timer.
-Use --counters-only with the JIT to measure outer CPU time without detailed
-FEX timers. This diagnostic writes counters-only.json instead of gameplay.json.
+Use --counters-only with PS5_FEX_CONTINUOUS=1 and PS5_FEX_PRIMARY=1 on a
+runner reporting FEX_TIMING_SKIPPED_RUNS. This sets PS5_FEX_TIMING=0 and
+writes counters-only.json instead of gameplay.json. Outer CPU, thread and
+compilation clocks remain available. No ExecuteThread score is produced.
 """
 
 import argparse
