@@ -135,7 +135,7 @@
 
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -256,4 +256,25 @@
+@@ -256,4 +256,28 @@
    static_assert(offsetof(State, CutIndex) == offsetof(State, Cancelled) + sizeof(uint64_t));
    const auto Run = CTX->SyscallHandler->GetCheckedRun();
 +  // No CFG split on success. RA must see the exact state of every possible
@@ -148,6 +148,9 @@
 +  const auto Snapshot = Dirty | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
 +  if (Run->FastGuards && Is64BitMode && GetGuestVectorLength() == OpSize::i128Bit &&
 +      !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) && std::popcount(Snapshot) <= 4 &&
++      // With x24 reserved, leave one of five dynamic GPRs available
++      // for spill fills. The run pointer consumes one guard input.
++      (!Run->BudgetRegister || std::popcount(Snapshot & 0x7ffffULL) <= 3) &&
 +      Index <= 4095 && Suffix <= 4095) {
 +    Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid()};
 +    unsigned N = 0;
