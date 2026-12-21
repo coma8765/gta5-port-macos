@@ -452,6 +452,7 @@ not apply to AOT, coverage, retained execution or standalone CPU tests.
 | `PS5_FEX_LARGE_REGIONS`, `PS5_FEX_LINK_REGIONS` | Raise the checked decoder cap to 128 instructions or expose bounded secondary entries for linking. |
 | `PS5_FEX_VECTOR_HINTS`, `PS5_FEX_DIRTY_GPRS` | Predict vector imports from the paused context and export changed integer values. |
 | `PS5_FEX_INLINE_DIVSS=1` | With FP helpers enabled, translate scalar VDIVSS memory sources directly. Keep the mode check and select the reference NaN payload in integer IR. Off by default. |
+| `PS5_FEX_FINITE_LEGACY=1` | With FP helpers enabled, admit finite operands for delegated scalar and packed SSE addition, subtraction and multiplication. Keep existing bounds for corrected VEX and FMA. Off by default. |
 | `PS5_FEX_FP_HELPER` | Handle eligible FP input exits on resident state. Count host completions separately from translated instructions. |
 | `PS5_FEX_JUMPMEM` | Cache immutable destination page proofs. Cold host completions share the historical direct_jumps counter. |
 
