@@ -910,8 +910,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
                 progress.fill_bytes = 0;
             } else if (b.required.module == "libc.prx" && nid == services::memcpy_nid &&
-                       regs.rdx > (1u << 20) && mappings.owns_virtual(regs.rdi, regs.rdx) &&
-                       mappings.owns_virtual(regs.rsi, regs.rdx)) {
+                       regs.rdx > (1u << 20) && mappings.covers_virtual(regs.rdi, regs.rdx) &&
+                       mappings.covers_virtual(regs.rsi, regs.rdx)) {
                 check(vm.contains(regs.rdi, regs.rdx) && vm.contains(regs.rsi, regs.rdx),
                       "cross_reservation_copy");
                 value = mappings.copy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);

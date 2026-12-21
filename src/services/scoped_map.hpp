@@ -37,28 +37,32 @@ public:
 
     // One heap slab can span multiple adjacent physical allocations.
     // map() forbids virtual overlap, so disjoint intersections must sum
-    // to the entire request. GuestMemory checks all permissions in one write.
-    uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
-        if (!size || size > fill_limit || start > limit - size)
-            throw std::runtime_error("unowned_direct_fill");
+    // to the entire request. The live caller separately verifies that
+    // each operand stays inside one reservation.
+    bool covers_virtual(uint64_t start, uint64_t size) const {
+        if (!size || size > limit || start > limit - size) return false;
         uint64_t covered = 0;
         for (const auto& m : mappings) {
             const auto lo = std::max(start, m.address);
             const auto hi = std::min(start + size, m.address + m.size);
             if (lo < hi) covered += hi - lo;
         }
-        if (covered != size) throw std::runtime_error("unowned_direct_fill");
+        return covered == size;
+    }
+
+    uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
+        if (size > fill_limit || !covers_virtual(start, size))
+            throw std::runtime_error("unowned_direct_fill");
         const std::vector<uint8_t> data(size, static_cast<uint8_t>(value));
         if (memory.write(start, data) != cpu::CopyResult::ok)
             throw std::runtime_error("memset_write_denied");
         return start;
     }
 
-    // Scoped libc memcpy. Each operand must fit a single mapping. Snapshot
+    // Scoped libc memcpy across fully covered virtual ranges. Snapshot
     // the entire source before the one permission-checked destination write.
     uint64_t copy(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t size) const {
-        if (!size || size > fill_limit || dst > limit - size || src > limit - size ||
-            !owns_virtual(dst, size) || !owns_virtual(src, size))
+        if (size > fill_limit || !covers_virtual(dst, size) || !covers_virtual(src, size))
             throw std::runtime_error("unowned_direct_copy");
         if (overlaps(dst, size, src, size)) throw std::runtime_error("overlapping_direct_copy");
         std::vector<uint8_t> snapshot(size);
