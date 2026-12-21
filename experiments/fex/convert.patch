@@ -1,8 +1,8 @@
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -324,3 +324,33 @@
-     uint64_t Inputs = 0, Outputs = 0;
--    if (Memory) {
+     const bool Compare = !Map2 && PP <= 1 && (Opcode == 0x2e || Opcode == 0x2f);
+-    if (Compare) {
 +    const bool ToFloat = Opcode == 0x2a;
 +    const bool Convert = !Map2 && (Ctrl & 7) == 2 && (ToFloat || Opcode == 0x2c);
 +    const bool Int64 = C4 && (Ctrl & 128);
@@ -33,11 +33,11 @@
 +      // Unicorn's SSE helpers keep softfloat exceptions separate from the
 +      // stored MXCSR. Bit 18 checks FPCR and masked nearest-even, DAZ/FTZ off.
 +      Inputs |= 1ULL << 18;
-+    } else if (Memory) {
++    } else if (Compare) {
        using namespace X86Tables::DecodeFlags;
 @@ -442,3 +472,25 @@
      }
--    if (Memory) {
+-    if (Memory && Legacy) {
 +    if (Convert) {
 +      constexpr auto Single = OpSize::i32Bit;
 +      const auto Integer = Int64 ? Word : Single;
@@ -60,10 +60,10 @@
 +        Ref Value = Memory ? Loaded : AVX128_LoadXMMRegister(Operand.Data.GPR.GPR - X86State::REG_XMM_0, false);
 +        StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, Single, false));
 +      }
-+    } else if (Memory) {
++    } else if (Memory && Legacy) {
        CheckedSuffix = Suffix;
 @@ -504,3 +556,3 @@
      }
--    return Memory || RegisterMove ? CheckedMode::Memory : CheckedMode::Native;
-+    return Convert || Memory || RegisterMove ? CheckedMode::Memory : CheckedMode::Native;
+-    return Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
++    return Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
    }

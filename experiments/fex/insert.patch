@@ -19,8 +19,8 @@
 +    } else if (Op->OP != (((Map - 1) << 10) | (PP << 8) | Opcode)) return Stop();
      const bool Fused = Map2 && (Ctrl & 7) == 1 && (Opcode & 0xf9) == 0xa9;
 @@ -324,3 +327,42 @@
-     uint64_t Inputs = 0, Outputs = 0;
--    if (Memory) {
+     const auto& Operand = Op->Src[ToFloat ? 1 : 0];
+-    if (Convert) {
 +    if (LaneOp) {
 +      using namespace X86Tables::DecodeFlags;
 +      // Map 3 is admitted only here. In particular, 0x20 is VPINSRB,
@@ -60,11 +60,11 @@
 +          if (!Pin) Inputs |= VectorBit(RegNum);
 +        }
 +      }
-+    } else if (Memory) {
++    } else if (Convert) {
        using namespace X86Tables::DecodeFlags;
 @@ -442,3 +484,13 @@
      }
--    if (Memory) {
+-    if (Convert) {
 +    if (Memory && LaneOp) {
 +      // Guard even a masked-out VINSERTPS load. A miss refunds this
 +      // instruction before any destination lane or dirty bit changes.
@@ -75,5 +75,5 @@
 +      else if (Wide) AVX128_VINSERT(Op);
 +      else AVX128_VINSERTPS(Op);
 +      CheckedMemoryPointer = {};
-+    } else if (Memory) {
-       CheckedSuffix = Suffix;
++    } else if (Convert) {
+       constexpr auto Single = OpSize::i32Bit;
