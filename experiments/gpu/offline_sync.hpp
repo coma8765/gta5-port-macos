@@ -121,7 +121,8 @@ inline std::vector<SyncStep> decode_scoped_sync(std::span<const uint32_t> words,
         const auto acquire = take(SyncStep::acquire, 0xc0065800, 8);
         require(acquire[1] == 0x7fc0 && acquire[2] == 0xfffffffe && acquire[3] == 0xff &&
                 acquire[4] == 1 && !acquire[5] && acquire[6] == 0x19 &&
-                (acquire[7] == 0x320 || acquire[7] == 0xc3a1 || acquire[7] == 0x1c3e1));
+                (acquire[7] == 0x103c0 || acquire[7] == 0x103e0 ||
+                 acquire[7] == 0x320 || acquire[7] == 0xc3a1 || acquire[7] == 0x1c3e1));
         scratch = true;
         // A blank submission ends with a timestamp and an interrupt release.
         if (blank) require(words.size() - at == 16);

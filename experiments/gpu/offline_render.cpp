@@ -3,7 +3,7 @@
 #include "gpu/bridge.hpp"
 #include "mixed.hpp"
 #include "observed_batch.hpp"
-#include "offline_sync.hpp"
+#include "offline_compute.hpp"
 #include "pixel_replay.hpp"
 #include "rdna_replay.hpp"
 
@@ -133,7 +133,7 @@ OfflineReadback ordered(const SubmissionCapture& capture, const fs::path& direct
 struct OfflineRenderer::State {
     fs::path output;
     size_t count{}, blanks{};
-    bool failed{};
+    bool failed{}, seen_graphics{}, sync_only_graphics{};
     std::optional<MetalRenderer> triangles;
     std::optional<BatchRenderer> batches;
     std::map<Word, FrameQueue> queues;
@@ -236,6 +236,12 @@ struct OfflineRenderer::State {
         for (const auto* b : {&original.commands, &original.vertex, &original.fragment})
             invalidate(b->address, b->words.size()*4);
         for (const auto& r : original.resources) invalidate(r.address, r.bytes.size());
+        if (original.queue_id == 1 && !seen_graphics) {
+            seen_graphics = true;
+            sync_only_graphics = original.sequence == 1;
+        }
+        const bool clean = original.queue_id == 1 && sync_only_graphics;
+        if (original.queue_id == 1) sync_only_graphics = false;
         const auto root = source.parent_path();
         const bool artifacts = !source.empty() && source.filename() == "frame.ps5s" &&
             (fs::exists(root / "registration.json") || fs::exists(root / "export/frame.json"));
@@ -252,8 +258,20 @@ struct OfflineRenderer::State {
         }
         const auto& capture = extended ? *extended : original;
         const auto& words = capture.commands.words;
+        if (capture.vertex.words.empty() && capture.fragment.words.empty() && offline::compute_stream(words)) {
+            offline::ComputeStream stream{capture, ticks, clean, display};
+            stream.run(false);
+            for (auto& r : stream.writes) publish(r.address, std::move(r.bytes));
+            if (stream.flip) {
+                const auto result = emit({display->width, display->height, std::move(stream.display_pixels)}, true);
+                report->display_memory = true;
+                return result;
+            }
+            return 0;
+        }
         if (words.front() == 0xc0064900 || words.front() == 0xc0081000 || words.front() == 0xc0004600) {
             sync(capture, ticks);
+            if (original.queue_id == 1) sync_only_graphics = clean;
             return 0;
         }
         if (!ticks.empty()) throw Error{"extra_release_timestamp", 0};

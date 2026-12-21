@@ -3,14 +3,14 @@
 #include "gpu/tiled.hpp"
 #import <Metal/Metal.h>
 
+#include <bit>
 #include <cmath>
 #include <cstring>
 
 namespace ps5::gpu {
 namespace {
 using Channels = std::array<Word, 4>;
-using Color = std::array<float, 4>;
-using Pixel = std::array<uint8_t, 4>;
+using Pixel = std::vector<uint8_t>;
 
 // Symbolically track the GFX10.3 user SGPR ABI, workgroup IDs and local IDs.
 // Register allocation, move order and component routing belong to the shader.
@@ -97,20 +97,60 @@ Channels program(const SubmissionCapture& capture, const CommandEvent& cmd,
     }
 }
 
-// Compare the Metal result to an independent CPU pack, including ties-to-even.
-Pixel unorm(const Color& color) {
-    Pixel result{};
+// Pinned AnyPS5 TextureFormat.cpp, SpirvImageEmitter.cpp::StoreTexel
+// and SpirvFormatConvert.cpp::EmitFormatStoreComponent. Half stores use
+// truncation toward zero, so write packed bits via the unsigned view.
+MTLPixelFormat storage_format(Word format, size_t offset) {
+    switch (format) {
+    case 20: return MTLPixelFormatR32Uint;
+    case 56: return MTLPixelFormatRGBA8Unorm;
+    case 60: return MTLPixelFormatRGBA8Uint;
+    case 71: return MTLPixelFormatRGBA16Uint;
+    default: throw Error{"unsupported_clear_image", offset};
+    }
+}
+
+uint16_t half_reference(Word bits) {
+    const auto sign = uint16_t((bits >> 16) & 0x8000);
+    const auto abs = bits & 0x7fffffffu;
+    if (abs >= 0x7f800000) {
+        const auto payload = (abs & 0x7fffff) >> 13;
+        return sign | 0x7c00 | (abs > 0x7f800000 && !payload ? 1 : payload);
+    }
+    const double value = std::bit_cast<float>(abs);
+    if (value >= 65504.) return sign | 0x7bff;
+    if (value < 0x1p-14) return sign | uint16_t(std::ldexp(value, 24));
+    int exponent;
+    const double fraction = std::frexp(value, &exponent);
+    return sign | ((exponent + 14) << 10) | uint16_t(fraction * 2048 - 1024);
+}
+
+Pixel pack(const Channels& color, MTLPixelFormat format) {
+    Pixel result(format == MTLPixelFormatRGBA16Uint ? 8 : 4);
+    if (format == MTLPixelFormatR32Uint) {
+        std::memcpy(result.data(), color.data(), 4);
+        return result;
+    }
     for (size_t i = 0; i < 4; ++i) {
-        if (!std::isfinite(color[i])) throw Error{"nonfinite_clear_color", 0};
-        const double scaled = std::clamp(double(color[i]), 0., 1.) * 255.;
-        const auto whole = static_cast<unsigned>(scaled);
-        const auto fraction = scaled - whole;
-        result[i] = whole + (fraction > 0.5 || (fraction == 0.5 && (whole & 1)));
+        if (format == MTLPixelFormatRGBA16Uint) {
+            const auto half = half_reference(color[i]);
+            std::memcpy(result.data() + 2*i, &half, 2);
+        } else if (format == MTLPixelFormatRGBA8Uint) {
+            result[i] = std::min(color[i], 255u);
+        } else {
+            const auto value = std::bit_cast<float>(color[i]);
+            if (!std::isfinite(value)) throw Error{"nonfinite_clear_color", 0};
+            const double scaled = std::clamp(double(value), 0., 1.) * 255.;
+            const auto whole = static_cast<unsigned>(scaled);
+            const auto fraction = scaled - whole;
+            result[i] = whole + (fraction > 0.5 || (fraction == 0.5 && (whole & 1)));
+        }
     }
     return result;
 }
 
-Pixel execute(const Color& color, const Channels& routing, Pixel sentinel, size_t offset) {
+Pixel execute(const Channels& color, const Channels& routing, MTLPixelFormat format,
+              Pixel sentinel, size_t offset) {
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) throw Error{"metal_unavailable", offset};
@@ -121,14 +161,36 @@ kernel void clear_array(constant float4& src [[buffer(0)]], constant uint4& map 
                         uint3 id [[thread_position_in_grid]]) {
     if (id.x < dst.get_width() && id.y < dst.get_height() && id.z < dst.get_array_size())
         dst.write(float4(src[map.x], src[map.y], src[map.z], src[map.w]), id.xy, id.z);
+}
+uint half_rtz(uint bits) {
+    uint exp = (bits >> 23) & 255;
+    uint mantissa = bits & 0x7fffff;
+    uint sign = (bits >> 16) & 0x8000;
+    if (exp == 255) return sign | 0x7c00 | (mantissa ? max(mantissa >> 13, 1u) : 0u);
+    if (exp >= 143) return sign | 0x7bff;
+    if (exp >= 113) return sign | ((exp - 112) << 10) | (mantissa >> 13);
+    if (exp >= 103) return sign | ((mantissa | 0x800000) >> (126 - exp));
+    return sign;
+}
+kernel void clear_integer(constant uint4& src [[buffer(0)]], constant uint4& map [[buffer(1)]],
+                          constant uint& width [[buffer(2)]],
+                          texture2d_array<uint, access::write> dst [[texture(0)]],
+                          uint3 id [[thread_position_in_grid]]) {
+    if (id.x >= dst.get_width() || id.y >= dst.get_height() || id.z >= dst.get_array_size()) return;
+    uint4 value(src[map.x], src[map.y], src[map.z], src[map.w]);
+    if (width == 8) value = min(value, uint4(255));
+    if (width == 16)
+        value = uint4(half_rtz(value.x), half_rtz(value.y), half_rtz(value.z), half_rtz(value.w));
+    dst.write(value, id.xy, id.z);
 })";
         auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:nil error:nil];
-        auto fn = [library newFunctionWithName:@"clear_array"];
+        const bool integer = format != MTLPixelFormatRGBA8Unorm;
+        auto fn = [library newFunctionWithName:(integer ? @"clear_integer" : @"clear_array")];
         if (!fn) throw Error{"clear_metal_compile", offset};
         auto pipeline = [device newComputePipelineStateWithFunction:fn error:nil];
         if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 64)
             throw Error{"clear_metal_pipeline", offset};
-        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                      width:1 height:1 mipmapped:NO];
         desc.textureType = MTLTextureType2DArray;
         desc.arrayLength = 1;
@@ -142,18 +204,22 @@ kernel void clear_array(constant float4& src [[buffer(0)]], constant uint4& map 
         // Force an unwritten texel to fail verification even for a zero clear.
         for (auto& component : sentinel) component ^= 255;
         [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 slice:0
-                     withBytes:sentinel.data() bytesPerRow:4 bytesPerImage:4];
+                     withBytes:sentinel.data() bytesPerRow:sentinel.size() bytesPerImage:sentinel.size()];
         [encoder setComputePipelineState:pipeline];
         [encoder setTexture:texture atIndex:0];
         [encoder setBytes:color.data() length:sizeof(color) atIndex:0];
         [encoder setBytes:routing.data() length:sizeof(routing) atIndex:1];
+        if (integer) {
+            const Word width = format == MTLPixelFormatRGBA16Uint ? 16 : format == MTLPixelFormatR32Uint ? 32 : 8;
+            [encoder setBytes:&width length:sizeof(width) atIndex:2];
+        }
         [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
         [encoder endEncoding];
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) throw Error{"clear_metal_execution", offset};
-        Pixel result{};
-        [texture getBytes:result.data() bytesPerRow:4 bytesPerImage:4 fromRegion:MTLRegionMake2D(0,0,1,1)
+        Pixel result(sentinel.size());
+        [texture getBytes:result.data() bytesPerRow:sentinel.size() bytesPerImage:sentinel.size() fromRegion:MTLRegionMake2D(0,0,1,1)
                mipmapLevel:0 slice:0];
         return result;
     }
@@ -179,41 +245,47 @@ Resource offline_clear(const SubmissionCapture& capture, const CommandEvent& cmd
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
     const auto channels = program(capture, cmd, memory);
     const auto hi = cmd.require(0x2e41), control = cmd.require(0x2e43);
-    // SW_64KB_R_X, single-layer, single-level, uncompressed RGBA8 UNORM.
-    if ((hi & ~255u) != 56u << 20 || cmd.require(0x2e42) || (control & ~4095u) != 0xd1b00000 ||
+    // SW_64KB_R_X, single-layer, single-level, uncompressed storage.
+    const auto format = storage_format((hi >> 20) & 511, cmd.offset);
+    if ((hi & ~0x1ff000ffu) || cmd.require(0x2e42) || (control & ~4095u) != 0xd1b00000 ||
         cmd.require(0x2e44) || cmd.require(0x2e45) != 0x700000 || cmd.require(0x2e46) || cmd.require(0x2e47))
         throw Error{"unsupported_clear_image", cmd.offset};
-    const auto tile = rgba_tiles((Address(cmd.require(0x2e40)) << 8) | (Address(hi & 255) << 40), 1, 1);
+    // The supported formats occupy one 64 KiB tile, including the 8-byte texel.
+    const Address base = (Address(cmd.require(0x2e40)) << 8) | (Address(hi & 255) << 40);
+    constexpr size_t tile_size = 65536;
+    if (!base || base % tile_size) throw Error{"tiled_alignment", cmd.offset, base, 0, "resource"};
     const auto upper = cmd.require(0x2e49);
     const auto src = cmd.require(0x2e48) | (Address(upper & 65535) << 32);
     if (!src || src % 4 || (upper >> 16) != 16 || cmd.require(0x2e4a) != 1 ||
         cmd.require(0x2e4b) != 0x4dfac)
         throw Error{"unsupported_clear_constant", cmd.offset, src, 16, "resource"};
     const auto input = resource_range(src, 16, memory);
-    const auto backing = resource_range(tile.address, tile.size, memory);
-    if ((src < tile.address + tile.size && tile.address < src + 16) ||
-        (capture.commands.address < tile.address + tile.size &&
-         tile.address < capture.commands.address + words.size()*4))
-        throw Error{"compute_alias", cmd.offset, tile.address, tile.size, "resource"};
-    Color color, expected;
+    const auto backing = resource_range(base, tile_size, memory);
+    if ((src < base + tile_size && base < src + 16) ||
+        (capture.commands.address < base + tile_size &&
+         base < capture.commands.address + words.size()*4))
+        throw Error{"compute_alias", cmd.offset, base, tile_size, "resource"};
+    Channels color, expected{};
     std::memcpy(color.data(), input.data(), sizeof(color));
     // AnyPS5 7251c7a8 SpirvImageEmitter.cpp StoreTexel inverts DST_SEL
-    // for stores. Require a permutation so all four bytes are defined.
+    // for stores. R32_UINT accepts X,0,0,1 only. RGBA requires a permutation.
+    const bool scalar = format == MTLPixelFormatR32Uint;
+    if (scalar && (control & 4095u) != 0x204) throw Error{"invalid_clear_swizzle", cmd.offset};
     Channels routing{};
     Word used = 0;
-    for (Word i = 0; i < 4; ++i) {
+    for (Word i = 0; i < (scalar ? 1u : 4u); ++i) {
         const Word component = ((control >> (3*i)) & 7) - 4;
         if (component > 3 || (used & (1u << component))) throw Error{"invalid_clear_swizzle", cmd.offset};
         used |= 1u << component;
         routing[component] = channels[i];
         expected[component] = color[channels[i]];
     }
-    const auto reference = unorm(expected);
-    const auto pixel = execute(color, routing, reference, cmd.offset);
-    if (pixel != reference) throw Error{"clear_verification_failed", cmd.offset, tile.address, 4, "resource"};
+    const auto reference = pack(expected, format);
+    const auto pixel = execute(color, routing, format, reference, cmd.offset);
+    if (pixel != reference) throw Error{"clear_verification_failed", cmd.offset, base, reference.size(), "resource"};
     // The SW_64KB_R_X equation is zero at (0,0,layer 0) with an aligned
     // base. All other lanes are out of bounds. Preserve all tile padding.
-    Resource result{tile.address, {backing.begin(), backing.end()}};
+    Resource result{base, {backing.begin(), backing.end()}};
     std::ranges::copy(pixel, result.bytes.begin());
     return result;
 }

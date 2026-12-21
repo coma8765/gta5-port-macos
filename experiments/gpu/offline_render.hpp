@@ -21,6 +21,7 @@ public:
         size_t nonblack_pixels;
         uint32_t crc32;
         bool registered_flip;
+        bool display_memory{};
     };
     std::optional<ImageReport> last_image() const;
     struct Write {

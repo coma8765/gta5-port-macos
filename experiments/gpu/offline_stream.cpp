@@ -3,7 +3,7 @@
 #include "diagnostics.hpp"
 #include "offline_analysis.hpp"
 #include "offline_render.hpp"
-#include "offline_probe.hpp"
+#include "offline_compute.hpp"
 #include "offline_control.hpp"
 
 #include <charconv>
@@ -198,17 +198,20 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
             return value;
         };
         const size_t selected = probe_index ? decimal(probe_index) : 0;
-        if (probe_index) require(probe_offset && selected && selected <= entries.size(), "invalid_dispatch_index");
+        if (probe_index) require(selected && selected <= entries.size(), "invalid_dispatch_index");
         std::optional<OfflineRenderer> renderer;
         if (output) {
             require(mkdir(output, 0700) == 0, "output_directory_create");
             renderer.emplace(output);
         }
+        // Only a journal beginning at graphics serial 1 can prove that no
+        // earlier draw bound a pixel shader or acquired a display buffer.
+        bool first_graphics = true, clean_graphics = false;
         Order legacy;
         OfflineAnalysis analysis;
         for (const auto& entry : entries) {
             ++index;
-            if (selected && index != selected) continue;
+            if (selected && index != selected && (probe_offset || entry.queue != 1)) continue;
             try {
                 auto bytes = read_file(entry.file, max_submission_bytes);
                 if (entry.queue) require(submission_checksum(bytes) == entry.checksum, "capture_submission_checksum");
@@ -234,10 +237,49 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
                         << R"(,"addresses":[)" << d.addresses[0]
                         << ',' << d.addresses[1] << "]}";
                 }
+                if (entry.queue == 1 && first_graphics) {
+                    first_graphics = false;
+                    clean_graphics = entry.serial == 1;
+                }
+                if (selected && !probe_offset && index != selected) {
+                    try {
+                        offline::decode_scoped_sync(snapshot.commands.words, snapshot.commands.address);
+                        clean_graphics &= entry.retired && missing.empty();
+                    } catch (const offline::SyncDecodeError&) { clean_graphics = false; }
+                    continue;
+                }
+                if (selected && !probe_offset) {
+                    offline::ComputeStream stream{std::move(snapshot), entry.ticks, clean_graphics,
+                                                  entry.display ? &*entry.display : nullptr};
+                    auto report = [&] {
+                        std::cout << R"({"type":"compute_probe","diagnostic_only":true,"stream_executed":false)"
+                                  << R"(,"index":)" << index << R"(,"dispatches":)" << stream.dispatches
+                                  << R"(,"barriers":)" << stream.barriers << R"(,"branches":)" << stream.branches
+                                  << R"(,"skipped_branches":)" << stream.skipped
+                                  << R"(,"unavailable_timestamps":)" << stream.unavailable
+                                  << R"(,"unresolved_in_submission":)" << missing.size();
+                        if (stream.flip) std::cout << R"(,"requested_slot":)" << *stream.flip
+                                                   << R"(,"all_backing_bytes_zero":)" << std::boolalpha
+                                                   << *stream.zero_backing;
+                        std::cout << R"(,"writes":[)";
+                        bool comma = false;
+                        for (const auto& r : stream.writes) {
+                            if (comma) std::cout << ',';
+                            comma = true;
+                            std::cout << R"({"address":)" << r.address << R"(,"bytes":)" << r.bytes.size()
+                                      << R"(,"crc32":)" << checksum(r.bytes) << '}';
+                        }
+                        std::cout << "]}\n";
+                    };
+                    try { stream.run(true); }
+                    catch (const Error&) { report(); throw; }
+                    report();
+                    return std::cout ? 0 : 1;
+                }
                 if (selected) {
                     const auto offset = decimal(probe_offset);
                     const auto dispatch = offline::isolated_dispatch(snapshot, offset);
-                    const auto result = offline_clear(snapshot, dispatch);
+                    const auto result = offline::compute_kernel(snapshot, dispatch);
                     std::cout << R"({"type":"dispatch_probe","diagnostic_only":true,"stream_executed":false)"
                               << R"(,"index":)" << index << R"(,"packet_offset":)" << offset
                               << R"(,"address":)" << result.address << R"(,"bytes":)" << result.bytes.size()
@@ -254,7 +296,9 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
                         row << R"(,"image":{"width":)" << image->width << R"(,"height":)" << image->height
                             << R"(,"nonblack_pixels":)" << image->nonblack_pixels
                             << R"(,"rgba_crc32":)" << image->crc32
-                            << R"(,"registered_flip":)" << std::boolalpha << image->registered_flip << '}';
+                            << R"(,"registered_flip":)" << std::boolalpha << image->registered_flip;
+                        if (image->display_memory) row << R"(,"source":"display_memory")";
+                        row << '}';
                     }
                     row << R"(,"images":)" << emitted << R"(,"writes":[)";
                     bool comma = false;

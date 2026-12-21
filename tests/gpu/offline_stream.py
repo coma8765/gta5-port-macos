@@ -144,3 +144,26 @@ with tempfile.TemporaryDirectory() as temp:
         result = subprocess.run([replay, path, "--probe-dispatch", str(index), str(offset)],
                                 capture_output=True, text=True)
         assert result.returncode == 1 and json.loads(result.stdout)["reason"] == reason, result
+
+    compute = root / "compute"
+    subprocess.run([fixture, compute, "compute"], check=True)
+    frame, summary = run(compute, root / "computed")
+    assert summary["frames"] == 1 and frame["image"]["source"] == "display_memory"
+    assert frame["image"]["registered_flip"]
+    expected = bytearray(i % 256 for i in range(129*3*4))
+    expected[::4], expected[2::4] = expected[2::4], expected[::4]
+    assert frame["image"]["rgba_crc32"] == zlib.crc32(expected)
+    fill = zlib.crc32(bytes([0x49, 0xa7, 0xbc, 0x03])*192)
+    assert [w["crc32"] for w in frame["writes"]] == [zlib.crc32(struct.pack("<Q", 77)), fill, fill]
+    def probe():
+        row = json.loads(subprocess.check_output([replay, compute, "--probe-compute", "1"]))
+        assert row["diagnostic_only"] and not row["stream_executed"]
+        assert row["dispatches"] == 2 and row["barriers"] == 1
+        assert row["requested_slot"] == 0 and not row["all_backing_bytes_zero"]
+        return row
+    assert probe()["writes"] == frame["writes"]
+    index = compute / "stream.ps5gpu"
+    body = index.read_bytes().split(b"clock ")[0]
+    index.write_bytes(body + f"end 1 {zlib.crc32(body)}\n".encode())
+    assert run(compute, root / "missing-clock", 1)[0]["reason"] == "missing_release_timestamp"
+    assert probe()["unavailable_timestamps"] == 1

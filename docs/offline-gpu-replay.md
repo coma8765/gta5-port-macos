@@ -89,6 +89,7 @@ for row in rows[:-1]:
     number += row["images"]
     image = row.get("image")
     if (row["origin"] == "live" and image and image["registered_flip"]
+            and image.get("source") != "display_memory"
             and image["nonblack_pixels"]):
         print(f"submission {row['index']} -> frame-{number}.png")
         break
@@ -111,12 +112,50 @@ The descriptor candidates are observations and may depend on earlier GPU writes.
 "$replay" "$PRIVATE/captures" --probe-dispatch 1 32
 ```
 
-This diagnostic runs one direct dispatch with its immediately preceding
-register setup and captured bytes. It currently recognizes a GFX10.3 image
-clear for a single RGBA8 texel, checks Metal against a CPU reference and
-reports the CRC32 of the resulting tile. Unsupported instructions, formats,
-grids and missing registers fail explicitly. No earlier commands run and
-no writes enter the replay stream. This mode cannot verify a frame.
+This diagnostic runs one direct dispatch with captured bytes. It follows
+register setup across known barriers and reports the resulting range and
+CRC32. It never consumes outputs from earlier dispatches.
+
+To check dependencies within one submission, select its global index instead.
+
+```sh
+"$replay" "$PRIVATE/captures" --probe-compute 17
+```
+
+This probe applies ordered writes to a private copy, including register tables
+and predicate sources. It checks earlier graphics records for shader history.
+Missing release timestamps withdraw the affected backing from the probe.
+Any later read then fails. Inspect `unavailable_timestamps`, barrier and
+branch counts, write checksums and the exit status. The probe reports the
+completed prefix even on failure. Both probes are diagnostic only. Neither
+publishes writes, signals interrupts nor produces a verified frame.
+
+### Mixed compute and display
+
+Strict replay accepts a timestamp or label release followed by register
+setup, supported compute dispatches, serial scratch barriers, full acquires
+and qualified conditional work. It requires recorded time samples. Kernel
+selection checks registered code and descriptors. The supported subset covers
+
+* Metal image clears with a CPU packing check for single-texel RGBA8 UNORM,
+  R32 UINT, RGBA8 UINT and RGBA16 FLOAT targets
+* CPU reference fills of indexed 32-bit buffers and single-texel R8 UINT images
+* Bounded GFX10.3 integer shader execution for pitched RGBA8 UINT 3D uploads
+  and the aligned single-texel tiled case
+
+A taken depth-maintenance branch requires graphics history from serial 1 with
+only synchronization before this submission. The classifier validates push,
+context reset, register tables, instance count, draw and pop. Only the
+single-sample in-place pass without color writes, pixel shader or enabled
+depth/stencil tests qualifies for no memory writes. Shader and user registers
+survive the context pop. Unknown operations fail the transaction.
+
+A first registered rendering wait and matching flip may read an existing
+uncompressed display allocation. Linear pitch and the tiled guest swizzle
+are resolved at the request. The image is tagged `source: display_memory`.
+This verifies the observed display bytes, without claiming a shader produced
+them. The frame search above excludes these observations. Later surface
+ownership and arbitrary graphics work still require additional queue support.
 
 ## Integration and limits
 
@@ -205,12 +244,20 @@ There was one blank flip and no draw. This verifies registration capture and
 synchronization only. Reaching that boundary depends on the services in the
 capture build.
 
-A later isolated build with scoped runtime `dda00eb` captured the first
-non-blank flip request in the next submission. Its 1180 words reference
-13 direct dispatches, two predicated 81-word buffers and slot 0. Each nested
-buffer contains a three-vertex draw. The capture includes the 81,920-byte
-CMASK and the display backing. Five isolated clear probes matched the CPU
-reference and eight rejected unsupported or incomplete inputs. Strict replay
-stopped at word 8 (opcode 0x9f) without an image. This unretired submission
-still needs ordered mixed execution, including metadata and predicate handling.
-Neither a flip request nor a successful probe establishes a non-black frame.
+An isolated integration build based on scoped runtime `dda00eb` used a local
+synchronous adapter to run the supported mixed submission, record actual clock
+samples and retire a surface flip. The adapter is outside this offline PR.
+The normal scoped hook alone can record a pending submission but cannot retire
+new GPU work. Use a capture from a runtime that executed the commands for
+strict replay. An earlier trial without these clocks failed explicitly with
+`missing_release_timestamp`. A mid-queue capture without the shader history
+failed the depth check.
+
+Strict replay of the continuous capture completed 17 submissions. The last
+contained 13 dispatches, 23 barriers and two predicated indirect buffers.
+The first branch performed depth maintenance and the second predicate was
+false. All 80 output records matched independent label checks and isolated
+kernel probes. The registered 3840 × 2160 slot 0 readback matched its
+captured backing, including zero RGB for every pixel. The next live stop
+was an unsupported CPU instruction after 93,839,584 services. No non-black
+Pathless frame has been verified.

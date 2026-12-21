@@ -180,6 +180,8 @@ public:
     // Packet offsets refer to the complete submission.
     FrameCommands reduce_frame(Submission input, Address commands,
                                FramePolicy policy = FramePolicy::profiled);
+    // Immutable state for consumers validating a separate compute grid packet.
+    std::shared_ptr<const RegisterFile> register_state() const { return state; }
     void reset() { state.reset(); }
 };
 

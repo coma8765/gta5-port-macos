@@ -7,7 +7,7 @@
 using namespace ps5::gpu;
 namespace {
 constexpr Address entry = 0x2202000000, tile = 0x3202000000, input = 0x4202000000;
-using Pixel = std::array<uint8_t, 4>;
+using Pixel = std::vector<uint8_t>;
 
 SubmissionCapture fixture() {
     SubmissionCapture c{Origin::generated, 2, 1, 0x5000};
@@ -67,8 +67,8 @@ void reject(std::string_view reason, auto change) {
 void verify(const SubmissionCapture& c, Pixel expected) {
     auto result = run(c);
     if (result.address != tile || result.bytes.size() != 65536 ||
-        !std::ranges::equal(std::span(result.bytes).first(4), expected) ||
-        !std::ranges::all_of(std::span(result.bytes).subspan(4), [](auto b) { return b == 0x5a; }))
+        !std::ranges::equal(std::span(result.bytes).first(expected.size()), expected) ||
+        !std::ranges::all_of(std::span(result.bytes).subspan(expected.size()), [](auto b) { return b == 0x5a; }))
         throw std::runtime_error("incorrect clear or damaged tile padding");
 }
 }
@@ -81,6 +81,8 @@ int main() try {
     reject("unsupported_clear_layout", [](auto& c) { c.commands.words[2] = 4; });
     reject("unsupported_clear_image", [](auto& c) { c.commands.words[17] = 1; });
     reject("invalid_clear_swizzle", [](auto& c) { c.commands.words[18] ^= 1; });
+    reject("unsupported_clear_image", [](auto& c) { c.commands.words[16] = 57u << 20; });
+    reject("invalid_clear_swizzle", [](auto& c) { c.commands.words[16] = 20u << 20; });
     reject("invalid_clear_position", [](auto& c) { c.resources[1].bytes[12] ^= 1; });
     reject("invalid_clear_move", [](auto& c) { c.resources[1].bytes[32] ^= 8; });
     reject("invalid_clear_store", [](auto& c) { c.resources[1].bytes[52] ^= 1; });
@@ -89,6 +91,31 @@ int main() try {
     verify(c, {0,64,128,255});
     c.commands.words[18] = 0xd1b00f2e;
     verify(c, {128,64,0,255});
+
+    auto constants = [&](std::array<Word, 4> raw) {
+        std::memcpy(c.resources[2].bytes.data(), raw.data(), sizeof(raw));
+    };
+    // Identity descriptor, shader swizzle Z,Y,W,X. Narrow unsigned writes
+    // saturate rather than discarding the upper bits.
+    c.commands.words[16] = 60u << 20;
+    c.commands.words[18] = 0xd1b00fac;
+    constants({256, 127, 11, 0xffffffff});
+    verify(c, {11,127,255,255});
+
+    c.commands.words[16] = 20u << 20;
+    c.commands.words[18] = 0xd1b00204;
+    constants({0, 1, 0x12345678, 2});
+    verify(c, {0x78,0x56,0x34,0x12});
+
+    c.commands.words[16] = 71u << 20;
+    c.commands.words[18] = 0xd1b00fac;
+    // Just below 2, smallest half subnormal, negative zero, finite overflow.
+    // The first component distinguishes truncation from nearest rounding.
+    constants({0x47800000, 0x33800000, 0x3fffffff, 0x80000000});
+    verify(c, {0xff,0x3f, 1,0, 0,0x80, 0xff,0x7b});
+    // NaN with low payload only, infinity, negative overflow and underflow.
+    constants({0x33000000, 0x7f800000, 0x7f800001, 0xff7fffff});
+    verify(c, {1,0x7c, 0,0x7c, 0xff,0xfb, 0,0});
     return 0;
 } catch (const Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';
