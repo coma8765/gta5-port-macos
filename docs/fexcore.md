@@ -557,3 +557,17 @@ in Instruments for the selected configuration, units and labels. These
 process metrics cannot be assigned to individual sampled instructions.
 For time-only analysis omit the counters argument and use a time-profile
 export. No Processor Trace support is required.
+
+### Dynamic service timing
+
+Set `PS5_SERVICE_PROFILE=1` to emit diagnostic stderr rows for successful
+dynamic imports on either backend. Leave unset for comparisons. Join
+`SERVICE_ID` to `SERVICE_PROFILE` by hexadecimal trap PC within one session.
+Identity includes the loader symbol, import service enum and operation.
+Counts and nanoseconds accumulate until the dispatch scope exits, including
+warmup. Total time starts after import lookup, includes validation and return,
+and excludes guest execution to the next trap. Register time counts explicit
+scalar and double argument reads, result writes and RAX publication at the
+runtime boundary. Return time includes dispatch and any engine-internal
+synchronization. Both are subsets of total time. `checked` counts successful
+checked RET shortcuts. Timer overhead is included in totals.
