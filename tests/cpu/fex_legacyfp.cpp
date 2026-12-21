@@ -69,7 +69,7 @@ int main() try {
     for (unsigned i = 0; i < std::size(forms); ++i) {
         const auto f = forms[i];
         const auto pc = code + i * 64;
-        const bool memory_add = f.memory && f.op == 0x58;
+        const bool corrected = f.op == 0x5c || (f.memory && (f.op == 0x58 || f.op == 0x59));
         auto compare = [&](uint32_t a, uint32_t b, uint32_t mode, unsigned offset, bool profile) {
             Words initial{
                 a,11,12,13,14,15,16,17,
@@ -88,15 +88,15 @@ int main() try {
                 if (profile && &cpu == trial.get()) cpu.profile_frame(frame++);
                 const auto sample = cpu.run(id,128,deadline);
                 if (profile && &cpu == trial.get()) cpu.profile_frame(frame++);
-                if (memory_add && mode == 0x5f80) {
+                if (corrected && mode == 0x5f80) {
                     const auto op = pc + 4 + 3 + 4 + 5 + 5;
                     if (sample.reason != Reason::fault || sample.state.rip != op ||
-                        sample.detail != "unsupported_vaddss")
-                        throw std::runtime_error("VADDSS memory rounding mode");
+                        sample.detail != (f.op == 0x58 ? "unsupported_vaddss" : f.op == 0x59 ? "unsupported_vmulss" : "unsupported_vsubss"))
+                        throw std::runtime_error("VEX single rounding mode");
                     Bytes saved{};
                     cpu.read(ptr,saved);
                     if (saved != std::bit_cast<Bytes>(initial))
-                        throw std::runtime_error("VADDSS memory fault changed output");
+                        throw std::runtime_error("VEX single fault changed output");
                     return std::pair{sample,initial};
                 }
                 if (sample.reason != Reason::service || sample.state.rip != pc + program(f).size() - 6)
@@ -116,9 +116,9 @@ int main() try {
                 // Legacy forms use 1 op 3, including inexact 1/3 with precision clear.
                 expected[0] = f.op == 0x58 ? 0x40800000 : f.op == 0x59 ? 0x40400000 :
                               f.op == 0x5c ? 0xc0000000 : 0x3eaaaaab;
-                if (memory_add) {
-                    // Both C4 and C5 encode XMM1 + m32 (10 + 3).
-                    expected[0] = 0x41500000;
+                if (corrected) {
+                    // Both C4 and C5 use XMM1 (10) as the left operand.
+                    expected[0] = f.op == 0x58 ? 0x41500000 : f.op == 0x59 ? 0x41f00000 : 0x40e00000;
                     for (unsigned j = 1; j < 4; ++j) expected[j] = initial[8 + j];
                     for (unsigned j = 4; j < 8; ++j) expected[j] = 0;
                 }
@@ -126,7 +126,7 @@ int main() try {
                 if (expected != y.second) throw std::runtime_error("legacy FP lanes or MXCSR " + std::to_string(i));
             }
         };
-        compare(0x3f800000,0x40400000,memory_add ? 0x1fa4 : 0x1f84,f.memory ? 1 : 0,true);
+        compare(0x3f800000,0x40400000,corrected ? 0x1fa4 : 0x1f84,f.memory ? 1 : 0,true);
         compare(0x80000000,0x40000000,0x1fa0,0,false);
         compare(0x3f800001,0x3f800001,0x1f80,0,false);
         compare(0x3f800001,0x33000000,0x5f80,0,false);

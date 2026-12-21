@@ -80,6 +80,36 @@ class FallbackTests(unittest.TestCase):
                         sample(3, [4, 9, 40], [2, 9, 20]),
                         sample("total", [4, 9, 40], [2, 9, 20])]
 
+    def test_steady_frame_csv(self):
+        extra = [f"FEX_COMPILE {seq} {seq} {ns} 80 4" for seq, ns in enumerate((3, 8, 10), 1)]
+        extra += [f"FEX_LOOKUP {seq} 1 {seq * 2}" for seq in range(1, 4)]
+        deltas = {}
+        summary = bench.steady(self.legacy + extra, 1, 3, per_frame=deltas)
+        self.assertEqual(list(deltas), [2, 3])
+        for key in deltas[2]:
+            self.assertEqual(deltas[2][key] + deltas[3][key], summary[key] * 2)
+        records = [dict(sequence=i, guest_ret_ns=ret, retire_ns=gpu, dispatches=7,
+                        fast_service_returns=2, gpu_us=3, unicorn_us=4)
+                   for i, (ret, gpu) in enumerate(((10, 9), (18, 21), (33, 30)), 1)]
+        records[2]["guest_and_services_us"] = 6
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "frames.csv"
+            bench.write_frame_csv(path, records, 1, deltas)
+            with path.open(newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([r["frame_ns"] for r in rows], ["11", "12"])
+            self.assertEqual([r["compile_ns"] for r in rows], ["5", "2"])
+            self.assertEqual([r["guest_and_services_us"] for r in rows], ["", "6"])
+            self.assertEqual(rows[0]["fallback_instructions"], "6")
+            self.assertEqual(rows[1]["lookup_ns"], "2")
+            with self.assertRaisesRegex(ValueError, "counter window"):
+                bench.write_frame_csv(path, records, 2, deltas)
+            bench.write_frame_csv(path, records, 1, {})
+            with path.open(newline="") as stream:
+                control = list(csv.DictReader(stream))
+            self.assertEqual(control[1]["unicorn_us"], "4")
+            self.assertNotIn("native", control[1])
+
     def test_checked_lookup_counters(self):
         samples = ["FEX_LOOKUP 1 10 120", "FEX_LOOKUP 2 10 120", "FEX_LOOKUP 3 15 172"]
         stats = bench.steady(self.legacy + samples, 1, 3)

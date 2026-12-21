@@ -1,0 +1,12 @@
+#pragma once
+#include "runtime/smem_contract.hpp"
+#include <span>
+
+namespace ps5::runtime::smem {
+// First pass includes only direct reads from incoming SGPR pointers.
+Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame);
+
+// Entry is a word index into the full registered allocation.
+Plan plan_program(std::span<const gpu::Word> code, std::size_t entry,
+                  std::span<const gpu::Word> users);
+}

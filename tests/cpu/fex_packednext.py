@@ -27,10 +27,10 @@ for line in run.stderr.splitlines():
         if seq != "total":
             reasons[int(seq)] = Counter({k: v[0] for k, v in json.loads(payload).items()})
 
-if set(cases) != set(range(0, 64, 2)):
+if set(cases) != set(range(0, 66, 2)):
     raise RuntimeError("missing conversion cases")
 for form in range(3):
-    expected = Counter(native=2, fault=1, unsafe=1) if form == 2 else Counter(native=2, mode=4, unsafe=8)
+    expected = Counter(native=2, fault=1, unsafe=1, clear=1) if form == 2 else Counter(native=2, mode=4, unsafe=8)
     if Counter(kind for f, kind in cases.values() if f == form) != expected:
         raise RuntimeError(f"missing form {form}")
 for seq, (form, kind) in cases.items():
@@ -39,7 +39,7 @@ for seq, (form, kind) in cases.items():
     if (native != 1 + chain + (kind == "native") or calls < 1 or
             fallback != (kind != "native") or (kind != "fault" and charged != 3 + chain)):
         raise RuntimeError(f"{seq=} {form=} {kind=} {charged=} {native=} {calls=} {fallback=}")
-    if kind in ("unsafe", "mode"):
+    if kind in ("unsafe", "mode", "clear"):
         reason = "normal.fp_input" if kind == "unsafe" else "normal.fp_mode"
         if reasons[seq+1] - reasons[seq] != Counter({reason: 1}):
             raise RuntimeError(f"expected {reason} at {seq}")

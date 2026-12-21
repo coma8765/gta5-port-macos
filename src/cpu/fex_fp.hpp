@@ -14,40 +14,25 @@ struct FexFloat {
     unsigned length{}, dest{};
     uint16_t inputs{};
     unsigned lhs{}, rhs{}, opcode{};
-    bool fp64{}, packed{}, legacy_arithmetic{}, memory_add{};
+    bool fp64{}, packed{}, legacy_arithmetic{}, memory_binary{};
 
-    // The pinned Unicorn SSE_HELPER_S writes d = op(d,s), leaving all other
-    // lanes (including YMMH) untouched. SoftFloat records exceptions in
-    // sse_status, not the mxcsr field read by STMXCSR and uc_reg_read.
-    // Keep that compatibility behavior even for inexact results. These
-    // helpers never handle corrected VEX register or VMOV+arithmetic pairs.
-    bool packed_memory(uint64_t (*xmm)[2], const uint8_t* host) const {
-#if defined(__APPLE__) && defined(__aarch64__)
-        auto& dst = xmm[dest];
-        auto unusual = [](uint32x4_t bits) {
-            auto mag = vandq_u32(bits, vdupq_n_u32(0x7fffffff));
-            // Subtracting one wraps both signed zeros out of the subnormal range.
-            return vorrq_u32(vcltq_u32(vsubq_u32(mag, vdupq_n_u32(1)), vdupq_n_u32(0x007fffff)),
-                             vcgeq_u32(mag, vdupq_n_u32(0x7f800000)));
-        };
-        uint32x4_t a, b, result;
-        std::memcpy(&a, dst, sizeof(a));
-        // Preserve guest load ordering, including unaligned m128 operands.
-        asm volatile("ldr %q0, [%1]\n\tdmb ishld" : "=w"(b) : "r"(host) : "memory");
-        if (vmaxvq_u32(vorrq_u32(unusual(a), unusual(b)))) return false;
-        uint64_t control, saved;
-        asm volatile("mrs %0, fpcr" : "=r"(control));
-        if (control) return false;
-        if (opcode == 0x58) {
-            asm volatile("mrs %0, fpsr\n\tfadd %1.4s, %2.4s, %3.4s\n\tmsr fpsr, %0"
-                         : "=&r"(saved), "=w"(result) : "w"(a), "w"(b) : "memory");
-        } else {
-            asm volatile("mrs %0, fpsr\n\tfmul %1.4s, %2.4s, %3.4s\n\tmsr fpsr, %0"
-                         : "=&r"(saved), "=w"(result) : "w"(a), "w"(b) : "memory");
-        }
-        if (vmaxvq_u32(unusual(result))) return false;
-        std::memcpy(dst, &result, sizeof(result));
+    // Reuse the reference lane operation. Stage both the result and MXCSR
+    // before committing. The XMM form must never evaluate the upper lanes.
+    static bool packed_single(uint64_t* out, const uint64_t* left, const void* right,
+                              unsigned opcode, uint32_t& mxcsr) {
+        std::array<uint32_t, 8> a{}, b{}, result{};
+        std::memcpy(a.data(), left, 16);
+        std::memcpy(b.data(), right, 16);
+        if (detail::packed_float(opcode, 0, 0, a, b, result, mxcsr, true, false)) return false;
+        std::memcpy(out, result.data(), 16);
         return true;
+    }
+
+    bool packed_memory(uint64_t (*xmm)[2], const uint8_t* host, uint32_t& mxcsr) const {
+#if defined(__APPLE__) && defined(__aarch64__)
+        uint32x4_t loaded;
+        asm volatile("ldr %q0, [%1]\n\tdmb ishld" : "=w"(loaded) : "r"(host) : "memory");
+        return packed_single(xmm[dest], xmm[lhs], &loaded, opcode, mxcsr);
 #else
         return false;
 #endif
@@ -122,20 +107,13 @@ struct FexFloat {
             constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
             if (opcode == 0x5e) return divide(xmm, status, a, b);
             if (opcode == 0x59) {
-                // Match vector_step's operand order. The finite probe can
-                // raise DE for the first operand before finding a NaN in
-                // the second. The exceptional path must retain that flag.
-                const Word zero = (a ^ b) & sign;
                 low = a;
-                if (!fused_scalar(low, b, zero, status, true)) {
-                    low = b;
-                    if (!fma213_nonfinite(low, a, zero, status, Word{}, Word{})) return false;
-                }
+                if (!multiply_scalar(low, b, status, true)) return false;
             } else {
-                // VADDSS uses 1 * a + b. Only the FMA variants flip signs.
-                const Word flip_product = opcode != 0x58 && (opcode & 4) ? sign : 0;
-                const Word flip_sum = opcode != 0x58 && (opcode & 2) ? sign : 0;
-                if (opcode == 0x58) low = 0x3f800000;
+                // VADDSS and VSUBSS use 1 * a +/- b. Flip after NaN selection.
+                const Word flip_product = opcode >= 0xa9 && (opcode & 4) ? sign : 0;
+                const Word flip_sum = opcode == 0x5c || (opcode >= 0xa9 && (opcode & 2)) ? sign : 0;
+                if (opcode == 0x58 || opcode == 0x5c) low = 0x3f800000;
                 if (!fma213_nonfinite(low, a, b, status, flip_product, flip_sum)) {
                     low ^= flip_product;
                     if (!fused_scalar(low, a, b ^ flip_sum, status, true)) return false;
@@ -216,7 +194,7 @@ inline FexFloat decode_legacy_float(std::span<const uint8_t> bytes, FexOperand& 
     if (c4 ? (bytes.size() <= i || (bytes[1] & 31) != 1 || (bytes[2] & 128))
            : bytes[0] != 0xc5) return {};
     const auto op = bytes[i - 1];
-    const bool packed = (op == 0x58 || op == 0x59) && (bytes[i - 2] & 7) == 0 && bytes[i] < 0xc0;
+    const bool packed = (op == 0x58 || op == 0x59 || op == 0x5c) && (bytes[i - 2] & 7) == 0 && bytes[i] < 0xc0;
     const bool scalar_memory = bytes[i] < 0xc0 && (op == 0x58 || op == 0x59 || op == 0x5e);
     if (!packed && ((!scalar_memory && op != 0x5c && op != 0x2a) || (bytes[i - 2] & 7) != 2))
         return {};
@@ -224,8 +202,7 @@ inline FexFloat decode_legacy_float(std::span<const uint8_t> bytes, FexOperand& 
     const unsigned dst = ((bytes[i] >> 3) & 7) | ((rex & 4) << 1);
     const unsigned lhs = (~bytes[i - 2] & 120) >> 3;
     const unsigned rhs = (bytes[i] & 7) | ((rex & 1) << 3);
-    // Memory VADDSS has a separate addend and merge source. Legacy arithmetic
-    // reads the old destination including all retained lanes.
+    // Single-precision VEX corrections take their first operand from vvvv.
     unsigned inputs = 1u << dst;
     if (op == 0x2a) inputs |= 1u << lhs;
     unsigned length = i + 1;
@@ -238,8 +215,10 @@ inline FexFloat decode_legacy_float(std::span<const uint8_t> bytes, FexOperand& 
     } else {
         inputs |= 1u << rhs; // VSUBSS reads an XMM register
     }
-    if (!packed && op == 0x58)
-        return {length, dst, uint16_t(1u << lhs), lhs, rhs, op, false, false, false, true};
+    if (packed || op == 0x5c || (bytes[i] < 0xc0 && (op == 0x58 || op == 0x59))) {
+        inputs = (1u << lhs) | (bytes[i] >= 0xc0 ? 1u << rhs : 0u);
+        return {length, dst, uint16_t(inputs), lhs, rhs, op, false, packed, false, !packed && bytes[i] < 0xc0};
+    }
     return {length, dst, uint16_t(inputs), lhs, rhs, op, false, packed, op != 0x2a};
 }
 

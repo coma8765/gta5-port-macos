@@ -1,0 +1,51 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -771,3 +771,3 @@
+     uint64_t Inputs = 0, Outputs = 0;
+-    // The pinned SSE helpers ignore vvvv and preserve YMMH.
++    // Some forms still use the pinned SSE helper. Match vector_step for corrected VEX forms.
+     const bool PackedMath = Map == 1 && !Wide && PP <= 1 && !(C4 && (Ctrl & 128)) &&
+@@ -778,3 +778,2 @@
+     const unsigned Merge = (~Ctrl >> 3) & 15;
+-    const bool AddSSMemory = Memory && Map == 1 && (Ctrl & 7) == 2 && Opcode == 0x58;
+     const bool LegacyScalar = !Map2 && (Ctrl & 7) == 2 && !(C4 && (Ctrl & 128)) &&
+@@ -787,2 +786,4 @@
+     const bool Legacy = LegacyScalar || LegacySD || PackedMath;
++    const bool VexFloat = (PackedMath && PP == 0) ||
++                          (LegacyScalar && Map == 1 && (Opcode == 0x5c || (Memory && (Opcode == 0x58 || Opcode == 0x59))));
+     const unsigned LegacyWidth = PackedMath ? 16 : LegacySD ? 8 : 4;
+@@ -1016,5 +1017,5 @@
+       Inputs = Logic ? Outputs : (1ULL << 18) | Outputs;
+-      // VADDSS uses VEX.vvvv for the addend and retained lanes. As for
++      // Corrected forms read vvvv, including scalar merge lanes. As for
+       // register arithmetic, require sticky precision before native lowering.
+-      if (AddSSMemory) Inputs = (1ULL << 16) | (1ULL << Merge);
++      if (VexFloat) Inputs = (1ULL << 16) | (1ULL << Merge);
+       if (Memory) {
+@@ -1525,3 +1526,3 @@
+       };
+-      auto Left = LoadXMMRegister((Legacy && !AddSSMemory ? Dst : Src) - X86State::REG_XMM_0);
++      auto Left = LoadXMMRegister((Legacy && !VexFloat ? Dst : Src) - X86State::REG_XMM_0);
+       constexpr auto V = OpSize::i128Bit;
+@@ -1557,3 +1558,3 @@
+       if (PackedMath) {
+-        Ref A = LoadXMMRegister(FPIndex), B = Right();
++        Ref A = LoadXMMRegister(VexFloat ? Merge : FPIndex), B = Right();
+         Ref Result = Opcode == 0x58 ? _VFAdd(V, Element, A, B) :
+@@ -1563,3 +1564,3 @@
+         const auto S = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+-        Ref A = LoadXMMRegister(AddSSMemory ? Merge : FPIndex), B = Right(), Result {};
++        Ref A = LoadXMMRegister(VexFloat ? Merge : FPIndex), B = Right(), Result {};
+         switch (Opcode) {
+@@ -1571,4 +1572,4 @@
+         AVX128_StoreXMMRegister(FPIndex, Result, false);
+-        if (AddSSMemory) AVX128_StoreXMMRegister(FPIndex, LoadZeroVector(V), true);
+       }
++      if (VexFloat) AVX128_StoreXMMRegister(FPIndex, LoadZeroVector(V), true);
+     }
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -55,2 +55,3 @@
+ #define FEXCORE_CHECKED_VADDSS_MEM_V1 1
++#define FEXCORE_CHECKED_VEX_FLOAT_V1 1
+   uint64_t VectorLive{}, VectorDirty{}, VectorRequest{};

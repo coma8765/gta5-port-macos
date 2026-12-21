@@ -1,5 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
+#include "runtime/additional_services.hpp"
 #include "scoped_stream.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_record.hpp"
@@ -156,6 +157,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedUser users;
     services::ScopedWeb web;
     services::ScopedOffline offline;
+    AdditionalServices additional;
     services::ScopedResolver resolver;
     services::ScopedNp np;
     services::GameIntent intent;
@@ -245,7 +247,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         engine.checkpoint_state(ar);
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
-           cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, offline, resolver, np, intent, json,
+           cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
@@ -548,6 +550,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (progress.stream) progress.stream->suspend(progress.serials[0]);
                 ++progress.suspend_points;
                 value = 0;
+            } else if (const auto idx = services::progression_index(b, pc);
+                       idx && services::progression_imports[*idx].group != services::ProviderGroup::basic) {
+                const auto& entry = services::progression_imports[*idx];
+                if (entry.group == services::ProviderGroup::agc) {
+                    check(agc.initialized(), "invalid_agc_setup");
+                    for (const auto& [id, pending] : growing)
+                        check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
+                }
+                value = additional.call(entry, engine, thread, regs, !video.validate_wait_vblank(regs.rsi),
+                                        intent, offline.extra_save, false, false, stdout_address);
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs))
                 value = regs.rax;
@@ -932,7 +944,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services17-scalar-clock/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services18-indexed-agc-clock/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

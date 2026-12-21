@@ -1,0 +1,79 @@
+#include "runtime/smem_plan.hpp"
+#include "runtime/agc_first_draw_inputs.hpp"
+
+namespace ps5::runtime::smem {
+
+Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
+                   const gpu::SubmissionCapture& capture, const DynamicAgcState& state,
+                   const DynamicVertexAuthority& authority, std::size_t prefix) {
+    first_draw_capture_detail::validate_authority(engine, direct, capture, state, authority);
+    gpu::fragment_resource::validate_capture(capture);
+
+    // Only the prefix inventoried by capture_dynamic_submission may
+    // establish indirect register state and registered shader identity.
+    if (!prefix || prefix > capture.resources.size())
+        throw gpu::Error{"smem_invalid_authority", 0};
+    std::vector<uint8_t> live;
+    for (std::size_t i = 0; i < prefix; ++i) {
+        const auto& r = capture.resources[i];
+        live.resize(r.bytes.size());
+        if (engine.memory().read(r.address, live) != cpu::CopyResult::ok || live != r.bytes)
+            throw gpu::Error{"smem_stale_provenance", 0, r.address, r.bytes.size(), "resource"};
+    }
+
+    // Reconstruct every event from this paused submission. The reduced
+    // register stream must never come from another command buffer or frame.
+    std::vector<gpu::Snapshot> memory;
+    memory.reserve(prefix);
+    for (std::size_t i = 0; i < prefix; ++i)
+        memory.push_back({capture.resources[i].address, capture.resources[i].bytes});
+    const auto frame = gpu::CommandReducer{}.reduce_frame({capture.commands.words, memory},
+        capture.commands.address, gpu::FramePolicy::generic);
+    // A direct load can supply the descriptor for a scalar buffer read.
+    // Prove those bytes first, then re-stage from the original submission
+    // so the final layout and budgets cover the entire plan in one pass.
+    // Resolve the first pass strictly against the registration inventory.
+    // The second pass sees those exact same resources plus enrichment.
+    // A second matching shader header is rejected by lookup as ambiguous.
+    gpu::SubmissionCapture registered{capture.origin, capture.queue_id, capture.sequence,
+        capture.submit_pc, capture.commands, {}, {},
+        {capture.resources.begin(), capture.resources.begin() + prefix}};
+    const auto direct_reads = roots(registered, frame);
+    const auto descriptors = materialize(engine, direct, capture, state, authority, prefix, frame, direct_reads);
+    const auto ranges = plan(descriptors, frame);
+    if (ranges.size() > 4096) throw gpu::Error{"smem_range_budget", 0};
+    std::size_t next = 0;
+    for (const auto& r : ranges) {
+        if (!r.root) continue;
+        if (next == direct_reads.size() || direct_reads[next++] != r)
+            throw gpu::Error{"smem_root_plan_changed", 0};
+    }
+    if (next != direct_reads.size()) throw gpu::Error{"smem_root_plan_changed", 0};
+    auto staged = materialize(engine, direct, capture, state, authority, prefix, frame, ranges);
+
+    // Publish only a complete snapshot. Coalescing can change resource
+    // boundaries but must preserve all prior bytes and every planned view.
+    gpu::validate_submission(staged);
+    if (staged.origin != capture.origin || staged.queue_id != capture.queue_id ||
+        staged.sequence != capture.sequence || staged.submit_pc != capture.submit_pc ||
+        staged.commands != capture.commands || staged.vertex != capture.vertex ||
+        staged.fragment != capture.fragment)
+        throw gpu::Error{"smem_submission_changed", 0};
+    if (staged.resources.size() < prefix ||
+        !std::equal(capture.resources.begin(), capture.resources.begin() + prefix, staged.resources.begin()))
+        throw gpu::Error{"smem_provenance_changed", 0};
+    memory.clear();
+    memory.reserve(staged.resources.size());
+    for (const auto& r : staged.resources) memory.push_back({r.address, r.bytes});
+    // The authority check above is synchronous. Also require the fresh
+    // descriptor bytes used by the second plan to match its final reads.
+    for (const auto& r : descriptors.resources) {
+        const auto bytes = gpu::resource_range(r.address, r.bytes.size(), memory);
+        if (!std::ranges::equal(bytes, r.bytes))
+            throw gpu::Error{"smem_snapshot_changed", 0, r.address, r.bytes.size(), "resource"};
+    }
+    for (const auto& r : ranges)
+        (void)gpu::resource_range(r.address, r.bytes, memory);
+    return {std::move(staged), ranges.size()};
+}
+}

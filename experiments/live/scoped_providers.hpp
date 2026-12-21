@@ -329,7 +329,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
     }
     offer_missing_calls(options);
-    offer_progression(options);
+    offer_progression(options, true);
     return options;
 }
 

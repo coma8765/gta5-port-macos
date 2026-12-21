@@ -126,8 +126,8 @@ int main() try {
     probe("legacy", {0xc5,0xf2,0x5c,0xc2}, one,0xff812345,tiny,1);
     probe("packed", {0xc5,0xf0,0x59,0x06}, one,tiny,one,1);
     probe("packed_pd", {0xc5,0xf1,0x58,0xc2}, 0x3ff0000000000000,0,1,1);
-    probe("legacy_nan", {0xc5,0xf2,0x5c,0xc2}, one,one,0x7f800123,0,true);
-    probe("mode", {0xc5,0xf2,0x5c,0xc2}, one,one,tiny,0,true);
+    probe("sub_nan", {0xc5,0xf2,0x5c,0xc2}, one,one,0x7f800123,1);
+    probe("mode", {0xc4,0xe1,0x72,0x59,0xc2}, one,one,tiny,0,true);
     // Check exact SoftFloat results with clear precision and other sticky flags
     // set. A different vvvv must not change the destructive SSE numerator.
     struct Division { uint32_t numerator, divisor, result; };

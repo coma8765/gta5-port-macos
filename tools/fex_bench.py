@@ -112,7 +112,7 @@ def check_backend(lines, backend):
     return record
 
 
-def steady(lines, first, last):
+def steady(lines, first, last, *, per_frame=None):
     keys = ("charged", "native", "calls", "primary_dispatch_ns", "mixed_or_fallback_runs",
             "outside_primary_ns", "runs", "budget", "callbacks", "fragments", "hits",
             "first_use_ns", "rejected", "boundary", "thread_ns", "precompiled",
@@ -175,6 +175,7 @@ def steady(lines, first, last):
             seq, probes, ns = map(int, line.split()[1:])
             require(seq not in lookups and probes >= 0 and ns >= 0, "bad FEX lookup sample")
             lookups[seq] = probes, ns
+    lookup_keys = ("lookup_probes", "lookup_ns")
     if lookups:
         require(lookups.keys() == rows.keys(), "lookup frame set differs")
         previous = (0, 0)
@@ -182,7 +183,7 @@ def steady(lines, first, last):
             require(all(a <= b for a, b in zip(previous, lookups[seq])),
                     f"decreasing lookup counters at {seq}")
             previous = lookups[seq]
-        for name, a, b in zip(("lookup_probes", "lookup_ns"), lookups[first], lookups[last]):
+        for name, a, b in zip(lookup_keys, lookups[first], lookups[last]):
             result[name] = (b - a) / (last - first)
     if compilation:
         require(compilation.keys() == rows.keys(), "compile frame set differs")
@@ -207,7 +208,38 @@ def steady(lines, first, last):
     result["native_fraction"] = delta["native"] / delta["charged"]
     result["precompiled_fraction"] = delta["precompiled"] / delta["charged"]
     result["reuse_fraction"] = delta["hits"] / delta["calls"]
+    if per_frame is not None:
+        for seq in range(first + 1, last + 1):
+            step = {k: rows[seq][k] - rows[seq - 1][k] for k in rows[seq]}
+            if compilation:
+                step.update({k: b - a for k, a, b in zip(names, compilation[seq - 1], compilation[seq])})
+            if lookups:
+                step.update({k: b - a for k, a, b in zip(lookup_keys, lookups[seq - 1], lookups[seq])})
+            per_frame[seq] = step
     return result
+
+
+def write_frame_csv(path, records, warmup, per_frame):
+    """Join validated frame timings to the same cumulative intervals as steady()."""
+    measured = records[warmup:]
+    require(0 < warmup < len(records), "need a preceding frame and a steady window")
+    if per_frame:
+        require(per_frame.keys() == set(range(warmup + 1, len(records) + 1)),
+                "wrong steady counter window")
+    # Some phases are optional. Keep missing values blank rather than inventing zeros.
+    phases = sorted({k for row in measured for k in row if k.endswith("_us")})
+    counters = tuple(per_frame[warmup + 1]) if per_frame else ()
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("sequence", "frame_ns", "dispatches", "fast_service_returns", *phases, *counters))
+        prev = records[warmup - 1]
+        end = max(prev["guest_ret_ns"], prev["retire_ns"])
+        for row in measured:
+            seq = row["sequence"]
+            current = max(row["guest_ret_ns"], row["retire_ns"])
+            writer.writerow((seq, current - end, row["dispatches"], row["fast_service_returns"],
+                             *(row.get(k) for k in phases), *(per_frame[seq][k] for k in counters)))
+            end = current
 
 
 def write_fallback_csv(path, steady):
@@ -268,8 +300,9 @@ def score(args, peers, rss):
     with (run / "load.jsonl").open() as monitor:
         report["first_retire_from_first_poll_s"] = (records[0]["retire_ns"] -
             json.loads(next(monitor))["monotonic_ns"]) / 1e9
+    per_frame = {}
     if counters:
-        report["steady"] = steady(lines, args.warmup, args.frames)
+        report["steady"] = steady(lines, args.warmup, args.frames, per_frame=per_frame)
         if args.backend == "fexcore-aot":
             info = next(line for line in lines if line.startswith("FEX_PRECOMPILE "))
             report["precompile"] = {k: int(v) for k, v in
@@ -295,6 +328,7 @@ def score(args, peers, rss):
         require(guest(ref) == guest(run), "guest summary changed")
     if "fallback_reasons" in report.get("steady", {}):
         write_fallback_csv(run / "fallback.csv", report["steady"])
+    write_frame_csv(run / "frames.csv", records, args.warmup, per_frame)
     bench.save(run / "gameplay.json", report)
     print(json.dumps(report, indent=2))
 

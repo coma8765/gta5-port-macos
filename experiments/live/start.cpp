@@ -1,5 +1,6 @@
 #include "runtime/module_read.hpp"
 #include "live.hpp"
+#include "live_reuse.hpp"
 #include "post_pixel.hpp"
 #include "rebind.hpp"
 #include "prim_update.hpp"
@@ -267,6 +268,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     provider_data(*engine, tree, prep, registration);
     PreparedStartup startup;
     startup.origin = gpu::Origin::live;
+    if (progression && prep.limits.dynamic_agc) {
+        startup.reuse_call = [providers = std::make_shared<LiveReuse>(tree)](
+            size_t i, cpu::Engine& engine, const cpu::Registers& r, uint64_t bottom, uint64_t top, bool port) {
+            return providers->call(services::progression_imports.at(i), engine, r, {bottom, top}, port);
+        };
+    }
     prep.check();
     relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
     prep.check();
