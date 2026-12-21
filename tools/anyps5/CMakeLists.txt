@@ -7,6 +7,23 @@ execute_process(COMMAND git -C "${ANYPS5_ROOT}" rev-parse HEAD OUTPUT_VARIABLE r
 if(NOT revision STREQUAL "7251c7a862859da6026950850db2287ae027ba14")
   message(FATAL_ERROR "Wrong AnyPS5 revision")
 endif()
+option(ARCHIVE_IR_ONLY "Build only the offline RDNA to IR diagnostic" OFF)
+if(ARCHIVE_IR_ONLY)
+  set(root "${ANYPS5_ROOT}/core/shader/recompiler")
+  add_executable(archive_ir archive_ir.cpp
+    "${root}/ControlFlow/src/ControlFlowGraph.cpp"
+    "${root}/ControlFlow/src/GraphBuilder.cpp")
+  target_compile_features(archive_ir PRIVATE cxx_std_23)
+  target_compile_options(archive_ir PRIVATE -include string)
+  target_include_directories(archive_ir PRIVATE "${ANYPS5_ROOT}/core/libs" "${root}"
+    "${root}/ControlFlow/include" "${root}/Optimization/include")
+  foreach(component RdnaDecoder IntermediateRepresentation Translation)
+    file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${root}/${component}/src/*.cpp")
+    target_sources(archive_ir PRIVATE ${sources})
+    target_include_directories(archive_ir PRIVATE "${root}/${component}/include")
+  endforeach()
+  return()
+endif()
 get_filename_component(GAME_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 find_package(ZLIB REQUIRED)
 add_library(capture STATIC "${GAME_ROOT}/src/gpu/commands.cpp" "${GAME_ROOT}/src/gpu/submission.cpp")
