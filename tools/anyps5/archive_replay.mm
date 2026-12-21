@@ -4,6 +4,7 @@
 #include "archive_pixel.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "gpu/submission.hpp"
+#include "gpu/image_view.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -66,17 +67,43 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     const auto mode = draw.require(0xa1c5);
     auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words));
     auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words), mode);
-    auto bindings = [&](Word base, std::span<const Read> reads) {
+    auto user_words = [&](Word base) {
         std::vector<Word> user;
         for (Word i = 0; i < 32; ++i) {
             auto value = draw.get(base + i);
             if (!value) break;
             user.push_back(*value);
         }
-        return archive_graphics::bind(reads, user, memory);
+        return user;
     };
-    const auto vertex_buffers = bindings(0x2c8c, vs.reads);
-    const auto pixel_buffers = bindings(0x2c0c, ps.reads);
+    const auto vertex_user = user_words(0x2c8c);
+    const auto pixel_user = user_words(0x2c0c);
+    if (ps.position || ps.m0 != 128) {
+        const Word mask = ps.position ? 0x302 : 2;
+        if (draw.require(0xa1b3) != mask || draw.require(0xa1b4) != mask)
+            throw Error{"unsupported_pixel_inputs", draw.offset};
+    }
+    if (ps.m0 != 128) {
+        const auto rsrc = draw.require(0x2c0b);
+        const auto count = ((rsrc >> 1) & 31) | ((rsrc >> 22) & 32);
+        if (ps.m0 != count || pixel_user.size() != count)
+            throw Error{"unsupported_pixel_inputs", draw.offset};
+        const auto attrs = draw.require(0xa1b6);
+        for (unsigned i = 0; i < ps.varyings.size(); ++i) {
+            if (!ps.varyings[i]) continue;
+            if (attrs > 32 || i >= attrs || draw.require(0xa191+i) != (i | (ps.flat ? 1024u : 0u)) ||
+                (ps.varyings[i] & ~vs.varyings[i]))
+                throw Error{"unmatched_varying", draw.offset};
+        }
+    }
+    const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
+    const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
+    std::vector<ImageView> images;
+    for (const auto& sample : ps.samples) {
+        const auto image = descriptor<8>(sample.image, ps.reads, pixel_buffers, pixel_user);
+        const auto sampler = descriptor<4>(sample.sampler, ps.reads, pixel_buffers, pixel_user);
+        images.push_back(resolve_image(image, sampler, memory));
+    }
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) throw Error{"metal_unavailable", draw.offset};
@@ -121,6 +148,24 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
                 [encoder setFragmentBuffer:buffer offset:0 atIndex:slot];
             }
         }
+        for (size_t slot = 0; slot < images.size(); ++slot) {
+            const auto& view = images[slot];
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                        width:view.width height:view.height mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead;
+            auto texture = [device newTextureWithDescriptor:desc];
+            auto state = [MTLSamplerDescriptor new];
+            state.normalizedCoordinates = YES;
+            state.minFilter = state.magFilter = MTLSamplerMinMagFilterNearest;
+            state.sAddressMode = state.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            auto sampler = [device newSamplerStateWithDescriptor:state];
+            if (!texture || !sampler) throw Error{"graphics_texture", draw.offset};
+            [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
+                         withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
+            [encoder setFragmentTexture:texture atIndex:slot];
+            [encoder setFragmentSamplerState:sampler atIndex:slot];
+        }
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:draw.count];
         [encoder endEncoding];
         [commands commit];
@@ -143,6 +188,8 @@ int replay(const char* path) try {
     CommandReducer reducer([](Word r) {
         return r == 0x2cc8 || r == 0x2cc9 || r == 0x2c08 || r == 0x2c09 ||
                (r >= 0x2c0c && r < 0x2c2c) || (r >= 0x2c8c && r < 0x2cac) ||
+               r == 0x2c0b || (r >= 0xa191 && r <= 0xa1b0) ||
+               r == 0xa1b3 || r == 0xa1b4 || r == 0xa1b6 ||
                r == 0xc242 || r == 0xa1c5;
     });
     auto draws = reducer.reduce({capture.commands.words, memory});

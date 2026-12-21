@@ -17,7 +17,74 @@ static void reject(std::span<const uint32_t> code, unsigned mode) {
     throw std::runtime_error("accepted unsupported pixel program");
 }
 
+static void sampling() {
+    // Generated e32 P1/P2 in v6:7. Export only G and A, packed twice.
+    uint32_t uv[]{0xbefc030c,0xc8180000,0xc81c0100,0xc8190001,0xc81d0101,
+                  0xf09c0a08,0x00400206,0xbf8c3f70,0x5e080702,
+                  0xf8001c0f,0x404,0xbf810000};
+    auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(uv),4);
+    check(p.varyings[0] == 3 && !p.flat && p.m0 == 12 && p.samples.size() == 1 &&
+          p.samples[0] == Sample{{-1,0},{-1,8}});
+    check(p.source.contains("level(0.0f)") && p.source.contains("texel20.y") &&
+          p.source.contains("texel20.w"));
+    // Fetch the image descriptor through a pointer in s16:17.
+    std::vector<uint32_t> indirect(std::begin(uv),std::end(uv));
+    indirect.insert(indirect.begin(),{0xf40c0008,0xfa000020,0xbf8cc07f});
+    p = pixel_msl(RdnaInstructionDecoder{}.Decode(indirect),4);
+    check(p.samples[0].image.load == 0 && p.samples[0].sampler.load == -1 && p.reads[0].raw &&
+          p.reads[0].sgpr == 16 && p.reads[0].offset == 32 && p.reads[0].bytes == 32);
+    indirect.erase(indirect.begin()+2); // unresolved image load
+    reject(indirect,4);
+    uv[3] ^= 256; // P2 must use the attribute channel from P1
+    reject(uv,4);
+    uv[3] ^= 256;
+    uv[7] |= 1; // pending sample
+    reject(uv,4);
+    uv[7] ^= 1;
+    uv[5] = 0xf0800a08; // implicit derivatives require WQM
+    reject(uv,4);
+    std::vector<uint32_t> quad(std::begin(uv),std::end(uv));
+    quad.insert(quad.begin()+1,{0xbeea047e,0xbefe0a7e});
+    quad.insert(quad.end()-3,0xbefe046a);
+    p = pixel_msl(RdnaInstructionDecoder{}.Decode(quad),4);
+    check(p.source.contains("image0.sample") && !p.source.contains("level("));
+    quad[1] = 0xbe9e047e; // save EXEC in s30:31 instead of VCC
+    reject(quad,4); // wrong restore pair
+    quad[quad.size()-4] = 0xbefe041e;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(quad),4).samples.size() == 1);
+    quad.erase(quad.end()-4);
+    reject(quad,4);
+
+    uint32_t flat[]{0xbefc0300,0xc8020102,0xf800180f,0,0xbf810000};
+    p = pixel_msl(RdnaInstructionDecoder{}.Decode(flat),9);
+    check(p.flat && p.varyings[0] == 2 && p.source.contains("in.attr0.y"));
+    flat[1] ^= 2; // P10 is not a flat P0 fetch
+    reject(flat,9);
+}
+
+static void multiple_samples() {
+    // v2:3 hold screen coordinates. Read two images via the same indirect
+    // sampler; consume the first before the second sample is retired.
+    uint32_t code[]{
+        0xf408080e,0xfa000010,0xbf8cc07f, // s_load_dwordx4 s[32:35], s[28:29], 16
+        0x100c04f2,0x100e06f2,           // v6:7 = 1 * position.xy
+        0xf09c0108,0x01000806,           // v8 = sample(... s0:7, s32:35).r
+        0xf09c0208,0x01020906,           // v9 = sample(... s8:15, s32:35).g
+        0xbf8c3f71,0x7e140308,           // vmcnt(1); v10 = v8
+        0xbf8c3f70,0x3e141308,           // vmcnt(0); v10 += v8 * v9
+        0x5e00150a,0xf8001c0f,0,0xbf810000
+    };
+    const auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),4);
+    check(p.position && p.samples.size() == 2 && p.samples[0] == Sample{{-1,0},{0,0}} &&
+          p.samples[1] == Sample{{-1,8},{0,0}} && p.source.contains("position.y") &&
+          p.source.contains("image1.sample(state1") && p.source.contains("contract(off)"));
+    code[10] = 0x7e140309; // v9 remains pending
+    reject(code,4);
+}
+
 int main() {
+    multiple_samples();
+    sampling();
     // Generated GFX10 v_mov_b32 v3, literal, v_bfrev_b32 v4, 5.
     uint32_t packed[]{0x7e0602ff,0x40003800,0x7e087085,0xf8001c0f,0x403,0xbf810000};
     auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(packed),4);
@@ -51,6 +118,12 @@ int main() {
     } catch (const std::runtime_error& e) {
         check(std::string_view(e.what()).contains("byte 4 (RDNA op "));
     }
+
+    // Load packed pairs into VCC, then move to VGPRs for export.
+    uint32_t vcc[]{0xf4241a80,0xfa000000,0xbf8cc07f,0x7e00026a,0x7e02026b,
+                   0xf8001c0f,0x100,0xbf810000};
+    p = pixel_msl(RdnaInstructionDecoder{}.Decode(vcc),4);
+    check(p.reads.size() == 1 && p.reads[0].bytes == 8 && p.source.contains("b0[1]"));
 
     // s_buffer_load_dwordx4 s[4:7], s[0:3], 16 followed by two PKRTZ.
     uint32_t loads[]{0xf4280100,0xfa000010,0xbf8cc07f,0xd52f0002,0xa04,

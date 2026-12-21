@@ -50,7 +50,35 @@ def run(exe, data, reject=None):
     return list(struct.iter_unpack("<4f", result.stdout))
 
 
+def texture_draws(exe):
+    # Export a constant UV (0,1). The sample selects G and A, then repeats GA.
+    vs = vertex()[:-4] + words(0xf800020f, 0x09080908, 0xbf810000)
+    ps = words(0xbefc030c, 0xc8180000, 0xc81c0100, 0xc8190001, 0xc81d0101,
+               0xf09c0a08, 0x00400206, 0xbf8c3f70, 0x5e080702, 0xf8001c0f,
+               0x404, 0xbf810000)
+    image = [0x700, (56 << 20) | (3 << 30), (1 << 31) | (7 << 14) | 1,
+             0x90000fac, 63, 0, 0, 0]
+    sampler = [0x92, 0, 0, 0]
+    texture = bytes(7*256) + bytes([0, 255, 0, 0]) + bytes(252)
+
+    def draw(shader=ps, user=image+sampler, data=texture, stage=vs, inputs=2):
+        return submission(stage, shader, bytes(32), pixel_user=user, interpolators=1,
+                          inputs=inputs, resources=[(0x70000, data),
+                          (0x80000, bytes(32) + words(*image))])
+
+    pixels = run(exe, draw())
+    assert pixels == [(1., 0., 1., 0.) if i//8 > i%8 else (0.,)*4 for i in range(64)]
+    # Load T# from a table via s[0:1] into s[0:7] after M0 is initialized.
+    indirect = ps[:4] + words(0xf40c0000, 0xfa000020, 0xbf8cc07f) + ps[4:]
+    assert run(exe, draw(indirect, [0x80000] + [0]*7 + sampler)) == pixels
+    run(exe, draw(stage=vertex()), b"unmatched_varying")
+    run(exe, draw(inputs=1), b"unsupported_pixel_inputs")
+    run(exe, draw(user=image+[0]*4), b"unsupported_sampler")
+    run(exe, draw(data=texture[:-4]), b"missing_range")
+
+
 def main(exe):
+    texture_draws(exe)
     # Read the second float4, truncate two pairs to half, export compressed.
     ps = words(0xf4280100, 0xfa000010, 0xbf8cc07f, 0xd52f0002, 0xa04,
                0xd52f0003, 0xe06, 0xf8001c0f, 0x302, 0xbf810000)
@@ -59,12 +87,21 @@ def main(exe):
         pixels = run(exe, submission(vertex(), ps, constants))
         assert len(pixels) == 64 and pixels[56] == rgba and pixels[7] == (0.,)*4
         assert set(pixels) == {rgba, (0.,)*4}
+    # Resolve a V# through s[0:1]+32 into s[8:11], then read the
+    # second float4 through that descriptor, independent of the vertex slot.
+    nested = words(0xf4080200, 0xfa000020, 0xbf8cc07f, 0xf4280104) + ps[4:]
+    table = bytes(32) + words(0x50000, 16 << 16, 2, 0x4dfac)
+    def nested_draw(data):
+        return submission(vertex(True), nested, constants, pixel_user=[0x80000, 0],
+                          resources=[(0x80000, data)])
+    assert run(exe, nested_draw(table)) == pixels
+    run(exe, nested_draw(table[:-4]), b"missing_range")
     assert run(exe, submission(vertex(True), ps, constants)) == pixels
     clipped = run(exe, submission(vertex(True), ps, constants, depth=2.0))
     assert clipped == [(0.,)*4] * 64
     # An otherwise valid prologue using s9 overwrites a descriptor word.
     overwritten = vertex(True, count_register=9)
-    run(exe, submission(overwritten, ps, constants), b"unsupported vertex")
+    run(exe, submission(overwritten, ps, constants), b"unsupported scalar memory dataflow")
     run(exe, submission(vertex(), ps, constants, origin=2), b"generated_only")
     run(exe, submission(vertex(), ps, constants, entry=1), b"invalid_graphics_entry")
     run(exe, submission(vertex(), ps, constants, mode=9), b"unsupported pixel")

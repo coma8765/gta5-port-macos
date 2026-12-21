@@ -1,0 +1,42 @@
+# Offline archive SPIR-V diagnostic
+
+The optional `archive_spirv` target compiles unrelocated AGC graphics
+allocations with AnyPS5 revision `7251c7a862859da6026950850db2287ae027ba14`.
+Use a trusted local checkout, a matching private compiler build containing
+`libshader_recompiler_private.a` and the glslang static libraries, and an
+existing local SPIRV-Tools installation. The target omits the AnyPS5
+`liblibc.dylib` dependency. It runs independently of Metal replay.
+
+From the repository root, set `ANYPS5_ROOT` and `ANYPS5_BUILD` to absolute
+paths and `PRIVATE` to a private directory outside the checkout. These
+commands assume the x86_64 compiler slice and Rosetta on Apple Silicon.
+
+```sh
+cmake -S tools/anyps5 -B "$PRIVATE/spirv-build" \
+  -DARCHIVE_SPIRV_ONLY=ON -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+  -DANYPS5_ROOT="$ANYPS5_ROOT" -DANYPS5_BUILD="$ANYPS5_BUILD"
+cmake --build "$PRIVATE/spirv-build" --target archive_spirv
+python3 tools/extract_graphics.py "$PAK" "$PRIVATE/graphics"
+mkdir "$PRIVATE/modules"
+"$PRIVATE/spirv-build/archive_spirv" "$PRIVATE/modules" "$PRIVATE/graphics/"*.bin
+for file in "$PRIVATE/modules/"*.spv; do
+  spirv-val --target-env vulkan1.1 "$file" || exit 1
+done
+```
+
+For one record, replace the glob with its `.bin` path. The same-stem
+`.header` must accompany it. The tool checks stage, sizes and relative
+sections before compiling. It disables disk caching, checks the SPIR-V
+header, and creates a new same-stem `.spv` file without overwriting existing
+files. A failed record is reported on stderr and processing continues.
+Exit status 1 means at least one failure and 2 indicates a setup error.
+Keep inputs, generated modules and logs private.
+
+The diagnostic uses registration modules, a generated three-vertex draw,
+wave64, zero user data, vertex user base 8 and pixel user base 0. Pixel
+compilation assumes target 0 mode 4, perspective center and identity
+interpolator routing using the header input count. The synthetic context
+does not recover actual draw state. Successful validation establishes
+SPIR-V structural compatibility for that context only. It cannot verify
+resource contents, linkage, Metal compilation, or rendered pixels.

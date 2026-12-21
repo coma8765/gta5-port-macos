@@ -1,5 +1,6 @@
 #include "archive_vertex.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include <algorithm>
 #include <iostream>
 #include <vector>
 
@@ -80,6 +81,56 @@ int main() try {
     reject(signed_code, 16, 1u << 11); // OP_SEL
     reject(signed_code, 17, 1u << 27); // OMOD
     reject(signed_code, 17, 1u << 29); // NEG
+    auto decode = [](const Code& words) {
+        return archive_graphics::vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words));
+    };
+    // A table in s8:9 supplies a V# loaded into s16:19. Fetch scalars
+    // through that descriptor and route a computed difference to param0.
+    Code indirect = fixture(20, 5);
+    indirect.pop_back();
+    indirect.insert(indirect.end(), {
+        0xf4080000u | (16u << 6) | 4u, 0xfa000010u, 0xbf8cc07fu,
+        0xf4280000u | 8u, 0xfa000020u, 0xbf8cc07fu,
+        0x080000f9u | (10u << 17) | (1u << 9), 0x86860603u,
+        0xf800000fu | (32u << 4), 10u | (9u << 8) | (6u << 16) | (7u << 24),
+        0xbf810000u
+    });
+    // Move the loads and arithmetic before the position export.
+    std::rotate(indirect.begin()+21, indirect.begin()+23, indirect.begin()+31);
+    auto stage = decode(indirect);
+    if (stage.reads.size() != 2 || !stage.reads[0].raw || stage.reads[0].offset != 16 ||
+        stage.reads[1].raw || stage.reads[1].parent != 0 || stage.reads[1].offset != 32 ||
+        stage.reads[1].bytes != 16 || stage.varyings[0] != 15 || stage.varyings[1] ||
+        !stage.source.contains("attr0 [[user(locn0)]]") ||
+        !stage.source.contains("as_type<float>(b1[3]) - as_type<float>(b1[1])"))
+        throw std::runtime_error("indirect varying mismatch");
+    reject(indirect, 23, 0x100); // pending descriptor
+    reject(indirect, 24, 1); // partially defined V#
+    reject(indirect, 26, 0x100); // pending constants
+    reject(indirect, 28, 1u << 16); // unsupported SDWA selector
+    reject(indirect, 32, 0x80); // undefined parameter source
+    Code indices = fixture(20, 3);
+    indices.insert(indices.begin()+16, {
+        0x4a000000u | (6u << 17) | (6u << 9) | 129u,
+        0x4c000000u | (7u << 17) | (7u << 9) | 131u,
+        0xd56a0006u, 255u | (262u << 9), 0x76543210u,
+        0xd5480006u, 262u | (130u << 9) | (131u << 18)
+    });
+    auto index_src = translate(indices);
+    if (!index_src.contains("1u + r0") || !index_src.contains("3u - r1") ||
+        !index_src.contains("mulhi(1985229328u, r2)") ||
+        !index_src.contains("(r4 >> (2u & 31u)) & ((1u << (3u & 31u)) - 1u)"))
+        throw std::runtime_error("index arithmetic mismatch");
+    Code selected = code;
+    selected.insert(selected.begin()+21, {
+        0x7d840000u | (5u << 9) | 131u, // vcc = (id == 3)
+        0xbe800300u | (2u << 16) | 255u, 0x40800000u,
+        0x020000f9u | (9u << 17) | (2u << 9), 0x868606f3u
+    });
+    if (!translate(selected).contains("(3u == id) ? 1082130432u : 3212836864u"))
+        throw std::runtime_error("conditional routing mismatch");
+    reject(selected, 22, (2u ^ 106u) << 16); // overwritten predicate
+    reject(selected, 25, 1u << 16); // unsupported SDWA
     reject(code, 1, 1); // count mask
     reject(code, 5, 1); // wrong m0 source
     reject(code, 6, 1); // wrong message

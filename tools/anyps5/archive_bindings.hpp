@@ -4,50 +4,217 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace archive_graphics {
-// S_BUFFER_LOAD from a direct, four-SGPR V#. Offset and width are bytes.
-// The caller supplies the contiguous initialized stage user-data prefix.
-struct Read { unsigned sgpr, offset, bytes; };
+// Offset and width are bytes. The root is a stage user-data register index.
+// A child reads its pointer (raw S_LOAD) or V# (S_BUFFER_LOAD) from an
+// earlier load, preserving the definition even after register reuse.
+struct Read {
+    unsigned sgpr, offset, bytes;
+    bool raw = false;
+    int parent = -1;
+    unsigned parent_word = 0;
+    unsigned slot = sgpr;
+};
 struct Bound { unsigned slot; std::span<const uint8_t> data; };
+
+struct DescriptorRef {
+    int load = -2; // -1 is stage user data; nonnegative indexes the read list
+    unsigned word{};
+    bool operator==(const DescriptorRef&) const = default;
+};
+
+struct Sample {
+    DescriptorRef image, sampler;
+    bool operator==(const Sample&) const = default;
+};
 
 struct MetalStage {
     std::string source;
     std::vector<Read> reads;
+    std::array<unsigned,32> varyings{};
+    unsigned m0 = 128;
+    bool flat = false;
+    bool position = false; // v2:v3 are float pixel XY; verify the input ABI
+    std::vector<Sample> samples; // index == Metal texture and sampler slot
 };
 
-// Keep snapshot storage alive and unchanged until Metal has consumed it.
-// Bind each descriptor once at its SGPR base. Retain the prefix because the
-// translated load uses its original byte offset relative to the descriptor.
+// Symbolic scalar memory for immediate-offset SMEM instructions. The stage
+// validates instruction encoding and calls wait() only on LGKMCNT(0).
+class ScalarMemory {
+    struct Definition {
+        int load = -1;
+        unsigned word{};
+        bool pending{};
+        std::string expression;
+    };
+    std::array<Definition,108> regs{};
+    unsigned first;
+    static void check(bool ok) {
+        if (!ok) throw std::runtime_error("unsupported scalar memory dataflow");
+    }
+public:
+    explicit ScalarMemory(unsigned user_base) : first(user_base) { check(first == 0 || first == 8); }
+    bool direct(unsigned reg, unsigned count) const {
+        if (reg < first || count > 32 || reg > first + 32 - count) return false;
+        for (unsigned j = 0; j < count; ++j)
+            if (regs[reg+j].load != -1) return false;
+        return true;
+    }
+    DescriptorRef reference(unsigned base, unsigned width) const {
+        check((width == 2 || width == 4 || width == 8) && base <= 102-width);
+        if (direct(base, width)) return {-1,base-first};
+        const auto& src = regs[base];
+        check(src.load >= 0);
+        for (unsigned j = 0; j < width; ++j)
+            check(!regs[base+j].pending && regs[base+j].load == src.load &&
+                  regs[base+j].word == src.word+j);
+        return {src.load,src.word};
+    }
+    void invalidate(unsigned reg) {
+        check(reg < regs.size() && !regs[reg].pending);
+        regs[reg].load = -2;
+    }
+    void wait() {
+        for (auto& r : regs) r.pending = false;
+    }
+    std::string read(unsigned reg) const {
+        check(reg < regs.size() && regs[reg].load >= 0 && !regs[reg].pending);
+        return regs[reg].expression;
+    }
+
+    void load(std::vector<Read>& reads, std::string& args, bool buffer, unsigned base,
+              unsigned dst, unsigned count, unsigned offset) {
+        const unsigned width = buffer ? 4 : 2;
+        check(!(base % 2) && base <= 102-width && !(offset % 4) &&
+              (count == 1 || count == 2 || count == 4 || count == 8 || count == 16) &&
+              (dst <= 102-count || (dst >= 106 && dst <= 108-count)) &&
+              !(dst % std::min(count,4u)));
+        for (unsigned j = 0; j < count; ++j) check(!regs[dst+j].pending);
+        const auto src = reference(base,width);
+        const bool root = src.load == -1;
+        check(root || unsigned(src.load) < reads.size());
+        Read request{root ? src.word : reads[src.load].sgpr, offset, count*4, !buffer,
+                     src.load, root ? 0 : src.word};
+        // Bind raw and indirect requests as exact subspans. No preceding
+        // table bytes or guest pointers are needed by the Metal function.
+        const bool prefix = root && buffer;
+        std::array<bool,31> used{};
+        check(request.slot < used.size());
+        bool reuse = false;
+        for (const auto& previous : reads) {
+            check(previous.slot < used.size());
+            used[previous.slot] = true;
+            if (previous.sgpr == request.sgpr && previous.parent == request.parent &&
+                previous.parent_word == request.parent_word && previous.raw == request.raw &&
+                (prefix || (previous.offset == offset && previous.bytes == request.bytes))) {
+                request.slot = previous.slot;
+                reuse = true;
+            }
+        }
+        if (!reuse && used[request.slot]) {
+            request.slot = unsigned(std::ranges::find(used, false) - used.begin());
+            check(request.slot < used.size());
+        }
+        const auto name = "b" + std::to_string(request.slot);
+        if (!reuse) {
+            if (!args.empty()) args += ", ";
+            args += "const device uint* " + name + " [[buffer(" + std::to_string(request.slot) + ")]]";
+        }
+        for (unsigned j = 0; j < count; ++j)
+            regs[dst+j] = {int(reads.size()), j, true,
+                           name + "[" + std::to_string((prefix ? offset/4 : 0)+j) + "]"};
+        reads.push_back(request);
+    }
+};
+
+// Caller supplies the contiguous initialized stage user-data prefix.
+// Keep snapshots alive and unchanged until Metal has consumed all bytes.
 inline std::vector<Bound> bind(std::span<const Read> reads,
                                std::span<const uint32_t> user_data,
                                std::span<const ps5::gpu::Snapshot> memory) {
     using namespace ps5::gpu;
-    constexpr unsigned user_words = 32;
-    std::array<std::size_t, user_words> ends{};
-    for (const auto [slot, offset, bytes] : reads) {
-        if (slot % 2 || slot > user_words - 4 || slot + 4 > user_data.size())
+    struct Range { Address base{}; std::size_t bytes{}; };
+    std::array<Range,31> slots{};
+    std::vector<std::span<const uint8_t>> resolved;
+    for (const auto& r : reads) {
+        const auto [slot, offset, bytes, raw, parent, word, output] = r;
+        const unsigned width = raw ? 2 : 4;
+        if (output >= slots.size() || parent < -1 || slot % 2 || slot >= 32)
             throw Error{"invalid_scalar_descriptor_slot", slot, 0, 0, "resource"};
-        const auto descriptor = user_data.subspan(slot, 4);
-        const Float4Buffer view(descriptor, descriptor[2]);
         if (bytes != 4 && bytes != 8 && bytes != 16 && bytes != 32 && bytes != 64)
-            throw Error{"invalid_scalar_load_width", slot, view.address(), bytes, "resource"};
+            throw Error{"invalid_scalar_load_width", slot, 0, bytes, "resource"};
+        std::array<Word,4> indirect{};
+        std::span<const Word> source;
+        if (parent < 0) {
+            if (word || slot+width > 32 || slot+width > user_data.size())
+                throw Error{"invalid_scalar_descriptor_slot", slot, 0, 0, "resource"};
+            source = user_data.subspan(slot,width);
+        } else {
+            if (unsigned(parent) >= resolved.size() || reads[parent].sgpr != slot ||
+                word > 16 || word+width > resolved[parent].size()/4)
+                throw Error{"invalid_scalar_parent", slot, 0, 0, "resource"};
+            std::memcpy(indirect.data(), resolved[parent].data()+word*4, width*4);
+            source = indirect;
+        }
+        Address base;
+        if (raw) {
+            base = source[0] | (Address(source[1]) << 32);
+            if (!base || base % 4) throw Error{"invalid_scalar_pointer", slot, base, bytes, "resource"};
+            check_resource_range(base, Address(offset)+bytes);
+        } else {
+            const Float4Buffer view(source, source[2]);
+            base = view.address();
+            if (offset > view.size_bytes() || bytes > view.size_bytes()-offset)
+                throw Error{"buffer_bounds", slot, base, bytes, "resource"};
+        }
         if (offset % 4)
-            throw Error{"unaligned_buffer", slot, view.address()+offset, bytes, "resource"};
-        if (offset > view.size_bytes() || bytes > view.size_bytes()-offset)
-            throw Error{"buffer_bounds", slot, view.address(), bytes, "resource"};
-        ends[slot] = std::max(ends[slot], std::size_t(offset)+bytes);
-    }
+            throw Error{"unaligned_buffer", slot, base+offset, bytes, "resource"};
 
-    std::vector<Bound> bindings;
-    for (unsigned slot = 0; slot < user_words; ++slot) {
-        if (!ends[slot]) continue;
-        const Float4Buffer view(user_data.subspan(slot, 4), user_data[slot+2]);
-        bindings.push_back({slot, resource_range(view.address(), ends[slot], memory)});
+        const bool prefix = !raw && parent < 0;
+        const Address start = prefix ? base : base+offset;
+        const std::size_t length = (prefix ? std::size_t(offset) : 0)+bytes;
+        auto& range = slots[output];
+        if (range.bytes && range.base != start)
+            throw Error{"scalar_slot_conflict", output, start, length, "resource"};
+        range = {start, std::max(range.bytes,length)};
+        resolved.push_back(resource_range(base+offset,bytes,memory));
     }
+    std::vector<Bound> bindings;
+    for (unsigned i = 0; i < slots.size(); ++i)
+        if (slots[i].bytes)
+            bindings.push_back({i, resource_range(slots[i].base, slots[i].bytes, memory)});
     return bindings;
+}
+
+// Resolve a texture or sampler descriptor against the same stage's validated
+// bindings. This copies only the descriptor words, never the texture data.
+template <unsigned N>
+inline std::array<uint32_t,N> descriptor(DescriptorRef ref, std::span<const Read> reads,
+                                        std::span<const Bound> bindings,
+                                        std::span<const uint32_t> user_data) {
+    static_assert(N == 4 || N == 8);
+    auto check = [&](bool ok) {
+        if (!ok) throw ps5::gpu::Error{"invalid_graphics_descriptor", ref.word, 0, N*4, "resource"};
+    };
+    std::array<uint32_t,N> result{};
+    if (ref.load == -1) {
+        check(ref.word <= 32-N && ref.word+N <= user_data.size());
+        std::copy_n(user_data.begin()+ref.word, N, result.begin());
+    } else {
+        check(ref.load >= 0 && unsigned(ref.load) < reads.size());
+        const auto& r = reads[ref.load];
+        check(ref.word <= 16-N && (ref.word+N)*4 <= r.bytes);
+        const auto binding = std::ranges::find(bindings, r.slot, &Bound::slot);
+        const std::size_t start = (r.raw || r.parent >= 0 ? 0 : r.offset) + std::size_t(ref.word)*4;
+        check(binding != bindings.end() && start+sizeof(result) <= binding->data.size());
+        std::memcpy(result.data(), binding->data.data()+start, sizeof(result));
+    }
+    return result;
 }
 }

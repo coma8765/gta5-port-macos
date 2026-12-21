@@ -132,37 +132,60 @@ Use --render for supported captured frames.
   allocations at the programmed entries and current Snapshot views.
   The caller must verify passthrough topology, nonlegacy vertex and instance
   IDs, one instance, full pixel EXEC and float export interpretation.
-  The fixed diagnostic raster state excludes blending, depth tests,
-  interpolants, texture access and indexed fetches. Keep unsupported draws
-  on the existing diagnostic path. No fallback color is generated.
-* The vertex emitter verifies NGG allocation, mask and primitive export
-  ordering. It tracks integer shifts, masks, conversions, separate-rounding
-  MAD and a checked scalar load through VCC_LO. Only position is linked.
-  The fragment emitter tracks moves, bit reversal, scalar loads and waits,
-  packed RTZ half conversion and MRT0 export. It accepts no varying inputs.
+  The fixed diagnostic raster state excludes blending, depth tests and
+  indexed fetches. Unsupported draws fail before dispatch.
+* The vertex emitter checks NGG allocation, primitive export and mask order.
+  It tracks shifts, bitfields, integer arithmetic, conditional selection,
+  conversions, separate-rounding MAD, position and sequential PARAM exports.
+  The fragment emitter checks the supplied component masks, tracks P1/P2
+  pairs or flat P0, whole-quad regions, partial VM waits, image results,
+  multiplication, multiply-accumulate, RTZ packing and MRT0 export.
 * SH 0x8c and 0x0c start the vertex and pixel user-data prefixes. Vertex
-  s8 and pixel s0 map to separate Metal stage slots. A direct V# must have
-  stride 16, identity float4 format and sufficient recorded extent for
-  every load. The binder borrows the smallest required prefix per slot,
-  keeping original byte offsets. Metal uses shared storage or inline
-  constants. The caller retains snapshot ownership until the synchronous
-  call returns. Reject missing ranges, aliases, stale or missing register
-  state and unsupported forms before encoding work.
+  s8 and pixel s0 map to separate Metal stages. For interpolation, set
+  SH 0x0b USER_SGPR to the pixel prefix length. M0 must come from the next
+  SGPR. Supply CX 0x1b3 and 0x1b4 as 2 for perspective center, or 0x302
+  with v2:v3 pixel XY. Supply the interpolator count at CX 0x1b6 and
+  identity routing at CX 0x191+i, adding bit 10 for flat attributes.
+  The fixed triangle uses the first vertex for P0.
+* ScalarMemory tracks the defining load and pending state of each descriptor
+  word. A Read names a root SGPR or an earlier load plus a word index.
+  bind resolves each dependency in order against owned snapshot ranges.
+  S_LOAD uses aligned pointers. S_BUFFER_LOAD requires a checked stride-16
+  identity float4 V# with sufficient extent. Indirect and raw reads borrow
+  exact spans. Direct buffer reads retain offsets into a shared prefix.
+  Keep snapshots alive through the synchronous return.
+* Each distinct T#/S# pair in MetalStage.samples uses the same zero-based
+  texture and sampler slot. resolve_image checks a single-level linear
+  RGBA8Unorm view, padded rows and normalized nearest clamp. Each texture
+  is populated directly from the snapshot into shared storage. No staging
+  blit is needed. The emitter accepts implicit derivatives in whole-quad
+  regions and explicit level zero. Unsupported sampling modes fail closed.
 
-### Measured limits
+### Compatibility matrix
 
-| Stage | Compiled records | First rejections by frequency |
-| --- | ---: | --- |
-| Primitive | 6 / 96 | S_LOAD_DWORDX2 (52), S_LOAD_DWORD (14), S_LOAD_DWORDX4 (4) |
-| Pixel | 13 / 836 | S_MOV_B32 (508), S_LOAD_DWORDX4 (179), S_BUFFER_LOAD_DWORDX2 (43) |
+The [AnyPS5 backend](../tools/anyps5/archive-spirv.md) uses a generated
+wave64 registration profile. Its [Metal check](../tools/anyps5/metal/compile-modules.md)
+compiles individual functions with SPIRV-Cross. The replay column counts
+separate direct translations exercised with generated draw inputs.
 
-The counts refer to first rejected **forms**, including unsupported operands
-and data dependencies. Indirect scalar memory needs bounded guest pointers.
-Pixel M0 setup needs the associated interpolation and vertex ordering state.
+| Stage | SPIR-V validated | Metal functions | Replay stages with readback |
+| --- | ---: | ---: | ---: |
+| Primitive | 96 / 96 | 46 vertex + 50 vertex-to-buffer kernels | 11 / 96 |
+| Pixel | 836 / 836 | 836 fragment | 46 / 836 |
 
-All 78 combinations of the six and thirteen records were linked and run
-offscreen on Apple silicon. Repeating four resource-reading pixel records
-with changed inputs across all six vertices gave 102 cases. Readback matched
-the expected coverage and constant or descriptor-sourced values, including
-degenerate draws. This measures shader compatibility under the diagnostic
-contract only. The other 913 records have no Metal translation in this path.
+The kernel path verifies pipeline creation only. It needs a verified wave
+and vertex-buffer contract before dispatch. The direct path first rejects
+42 primitive records at SBfeU32 and 25 at SNop. The most frequent pixel
+rejections are SMovB32 (170), VMadF32 (109), VMinF32 (73) and VRcpF32 (69).
+These counts include operand and dataflow restrictions. A first rejection
+does not inventory all later instructions.
+
+The 11 vertices were each paired with 13 constant or buffer-reading pixel
+programs. The other 33 pixel programs used generated input states including
+flat attributes, multiple textures and up to 19 samples. For an indirect
+three-texture case, the pixel stage reads a V# at table offset 32, loads
+two floats at byte offset 0x838 and uses sampler descriptors at offsets
+0 and 16. Two coordinate scales and three patterned textures produced
+128 matching texels. The tests establish those input cases only. The
+875 other records have no verified readback. The archive lacks original
+stage pairings, draw-time resource snapshots and reference pixels.
