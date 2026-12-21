@@ -1,0 +1,44 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -238,6 +238,6 @@
+   switch (Opcode) {
+-  case 0x81: case 0x83:
+-    return ModRM >= 0xc0 && Group != 2 && Group != 3 ? CheckedMode::Native : Stop();
+-  case 0xc7: return ModRM >= 0xc0 && Group == 0 ? CheckedMode::Native : Stop();
+   case 0x8d: return ModRM < 0xc0 ? CheckedMode::Native : Stop();
++  case 0x81: case 0x83: case 0xc7:
++    if (Opcode == 0xc7 ? Group != 0 : (Group == 2 || Group == 3)) return Stop();
++    [[fallthrough]];
+   case 0x01: case 0x03: case 0x09: case 0x0b: case 0x21: case 0x23: case 0x29: case 0x2b:
+@@ -4575,2 +4575,3 @@
+   switch (Opcode) {
++  case 0x81: case 0x83: case 0xC7: // Immediate ALU, CMP and MOV
+   case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x63: // MOV and MOVSXD
+@@ -4584,3 +4585,13 @@
+   const auto Table = CTX->SyscallHandler->CheckedMemoryTable();
+-  if (!Run || !Table || !Op->Src[1].IsNone() || !Op->Src[2].IsNone()) {
++  const bool Immediate = Opcode == 0x81 || Opcode == 0x83 || Opcode == 0xC7;
++  const unsigned Group = (Op->ModRM >> 3) & 7;
++  if (!Run || !Table || !Op->Src[2].IsNone()) {
++    return false;
++  }
++  // The group decoder supplies its extension as Src[0] and the
++  // sign-extended constant as Src[1]. Never admit ADC/SBB or XBEGIN.
++  if (Immediate) {
++    if (Op->Dest.IsGPR() || !Op->Src[1].IsLiteral() ||
++        (Opcode == 0xC7 ? Group != 0 : (Group == 2 || Group == 3))) return false;
++  } else if (!Op->Src[1].IsNone()) {
+     return false;
+@@ -4594,3 +4605,4 @@
+   }
+-  const bool Write = MemDest && Opcode != 0x39 && Opcode != 0x3B && Opcode != 0x85;
++  const bool Write = MemDest && Opcode != 0x39 && Opcode != 0x3B && Opcode != 0x85 &&
++                     !(Immediate && Group == 7);
+   const unsigned Width = Opcode == 0x63 ? 4 : GetDstSize(Op);
+@@ -4651,3 +4663,5 @@
+   AddressMode A {};
+-  if (CheckedMemoryPointer && !Operand.IsGPR()) {
++  // Group handlers also call DecodeAddress for their immediate. Only
++  // redirect the memory operand, never replace an immediate with a host VA.
++  if (CheckedMemoryPointer && IsOperandMem(Operand, IsLoad)) {
+     A.Base = CheckedMemoryPointer;

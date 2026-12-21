@@ -92,7 +92,7 @@
 +#endif
 --- /dev/null
 +++ b/include/unicorn/x86-resident-dispatch.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,61 @@
 +#ifndef UC_X86_RESIDENT_DISPATCH_H
 +#define UC_X86_RESIDENT_DISPATCH_H
 +
@@ -104,6 +104,24 @@
 +
 +#define UC_X86_OWNED_CODE_RAM 1
 +#define UC_X86_RESIDENT_RAX 1
++
++#define UC_X86_SCALAR_REGS 1
++/* For the exclusive owner of an initialized x86-64 engine at an instruction
++ * hook or while paused. Each output holds 16 bytes (c may be NULL). The
++ * input to the write holds all 32 bytes of YMM. RIP is always caller-owned.
++ * Returning false leaves all registers and outputs untouched. */
++UNICORN_EXPORT bool uc_x86_read_scalar_regs(uc_engine *uc, uint32_t *mxcsr,
++    unsigned i, void *a, unsigned j, void *b, unsigned k, void *c);
++UNICORN_EXPORT bool uc_x86_write_scalar_regs(uc_engine *uc, unsigned dst,
++    const void *ymm, uint32_t mxcsr, bool update);
++
++#define UC_X86_VEX_HOOK_COMMIT 1
++/* Checked x86-64 code hook only. Advance past the corrected instruction
++ * and force the same TB exit as uc_reg_write(RIP). With non-null ymm,
++ * commit the full 32-byte result and optionally MXCSR before exiting.
++ * False makes no changes; the caller must use the normal register API. */
++UNICORN_EXPORT bool uc_x86_commit_vex_hook(uc_engine *uc, uint64_t pc,
++    uint64_t next, unsigned dst, const void *ymm, uint32_t mxcsr, bool update);
 +
 +/* Enable direct code TLB RAM identity lookup for an x86-64 engine.
 + * All present and future RAM must be allocated by uc_mem_map, with no
@@ -503,13 +521,84 @@
      return s->pc;
 --- a/qemu/target/i386/unicorn.c
 +++ b/qemu/target/i386/unicorn.c
-@@ -2087,3 +2087,112 @@
+@@ -2087,3 +2087,183 @@
  }
 
  /* vim: set ts=4 sts=4 sw=4 et:  */
 +#ifdef TARGET_X86_64
 +#include <unicorn/x86-checked-ret.h>
 +#include <unicorn/x86-resident-dispatch.h>
++
++static inline CPUX86State *scalar_regs_env(uc_engine *uc)
++{
++#ifdef HOST_WORDS_BIGENDIAN
++    return NULL;
++#else
++    if (!uc || uc->arch != UC_ARCH_X86 || uc->mode != UC_MODE_64 ||
++        !uc->cpu || uc->nested_level > 1 || uc->snapshot_level) {
++        return NULL;
++    }
++    return uc->cpu->env_ptr;
++#endif
++}
++
++bool uc_x86_read_scalar_regs(uc_engine *uc, uint32_t *mxcsr,
++    unsigned i, void *a, unsigned j, void *b, unsigned k, void *c)
++{
++    const CPUX86State *env = scalar_regs_env(uc);
++    if (!env || !mxcsr || !a || !b || (i | j | k) >= 16) {
++        return false;
++    }
++    *mxcsr = env->mxcsr;
++    memcpy(a, &env->xmm_regs[i], 16);
++    memcpy(b, &env->xmm_regs[j], 16);
++    if (c) {
++        memcpy(c, &env->xmm_regs[k], 16);
++    }
++    return true;
++}
++
++static inline void write_scalar_result(CPUX86State *env, unsigned dst,
++    const void *ymm, uint32_t mxcsr, bool update)
++{
++    if (update) {
++        cpu_set_mxcsr(env, mxcsr);
++    }
++    memcpy(&env->xmm_regs[dst], ymm, 32);
++}
++
++bool uc_x86_write_scalar_regs(uc_engine *uc, unsigned dst,
++    const void *ymm, uint32_t mxcsr, bool update)
++{
++    CPUX86State *env = scalar_regs_env(uc);
++    if (!env || !ymm || dst >= 16) {
++        return false;
++    }
++    write_scalar_result(env, dst, ymm, mxcsr, update);
++    return true;
++}
++
++bool uc_x86_commit_vex_hook(uc_engine *uc, uint64_t pc,
++    uint64_t next, unsigned dst, const void *ymm, uint32_t mxcsr, bool update)
++{
++    CPUX86State *env = scalar_regs_env(uc);
++    if (!env || !uc->init_done || !uc->x86_checked_guard ||
++        uc->nested_level != 1 || uc->emulation_done || uc->stop_request ||
++        uc->quit_request || env->eip != pc || next <= pc || next - pc > 15 ||
++        dst >= 16 || (!ymm && update)) {
++        return false;
++    }
++    if (ymm) {
++        write_scalar_result(env, dst, ymm, mxcsr, update);
++    }
++    /* Match reg_write(RIP) and uc_reg_write's setpc path. No JIT writes
++       or mode switches. Keep cpu_exit's complete set of exit signals. */
++    env->eip = next;
++    uc->quit_request = true;
++    uc->skip_sync_pc_on_exit = true;
++    break_translation_loop(uc);
++    return true;
++}
 +
 +void uc_x86_enable_owned_code_ram(uc_engine *uc)
 +{

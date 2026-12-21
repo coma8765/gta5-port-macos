@@ -79,6 +79,20 @@ public:
     [[nodiscard]] bool read_only_data(uint64_t address, uint64_t size) const {
         return size <= page - address % page && resolve(address, size, 4, 3);
     }
+    // Instruction fetch must not replace a data TLB entry immediately
+    // after a checked fault refilled the same direct-mapped slot. Mappings
+    // are stable, and this cache is cleared on unpublished map rollback.
+    [[nodiscard]] const uint8_t* text(uint64_t pc) const {
+        auto& region = cache[pc / page % cache.size()];
+        if (!region || pc < region->start || (pc - region->start) / page >= region->permissions.size()) {
+            const auto it = regions.upper_bound(pc);
+            if (it == regions.end() || pc < it->second.start) return nullptr;
+            region = &it->second;
+        }
+        const auto offset = pc - region->start;
+        if ((region->permissions[offset / page] & 3) != 1) return nullptr;
+        return region->bytes + offset;
+    }
     [[nodiscard]] bool immutable(uint64_t address, uint64_t size) const {
         return resolve(address, size, 1, 2) != nullptr;
     }

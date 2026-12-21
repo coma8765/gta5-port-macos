@@ -81,6 +81,46 @@ struct Pair {
     }
 };
 
+void mixed_reentry(Pair& p) {
+    // Alternate a short integer span and a VEX boundary for enough
+    // iterations to revisit cooled entries. All handoffs are optional.
+    constexpr auto entry = code + 3584;
+    constexpr uint8_t ops[]{
+        0x48,0x01,0xd0,       // add rax,rdx
+        0xc5,0xf8,0x57,0xc0,  // vxorps xmm0,xmm0,xmm0
+        0x48,0x29,0xf1,       // sub rcx,rsi
+        0x75,0xf4,            // jne entry
+        0xcc,
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, ops);
+    p.start({.rip = entry, .rax = 2, .rsi = 1, .rdx = 3, .rcx = 300});
+    for (int i = 0; i < 9; ++i) p.step(128, Reason::budget);
+    auto stopped = p.step(128, Reason::stopped, entry + 3);
+    check(stopped.state.rax == 869 && stopped.state.rcx == 12, "mixed stop state");
+    p.step(1, Reason::budget);
+    auto end = p.step(47, Reason::service);
+    check(end.state.rax == 902 && !end.state.rcx, "mixed reentry budget");
+    for (auto* e : {p.control.get(), p.trial.get()})
+        e->write(entry + 1, std::array<uint8_t, 1>{0x29});
+    p.start({.rip = entry, .rax = 100, .rsi = 1, .rdx = 3, .rcx = 2});
+    check(p.step(128, Reason::service).state.rax == 94, "mixed entry code invalidation");
+
+    // Train an unsupported first instruction, then change the checkpoint,
+    // budget and faulting address while the same PC is still retained.
+    constexpr uint8_t blocked[]{0x48,0x0f,0xc8, 0x48,0x8b,0x17, 0xcc}; // bswap rax; mov rdx,[rdi]; int3
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, blocked);
+    p.start({.rip = entry, .rax = 1, .rdi = data});
+    p.step(128, Reason::service);
+    p.start({.rip = entry, .rax = 2, .rdi = data});
+    p.step(128, Reason::stopped, entry);
+    check(p.step(1, Reason::budget).state.rax == 2ULL << 56, "retained primary budget");
+    p.step(2, Reason::service);
+    p.start({.rip = entry, .rax = 3, .rdi = data + extent});
+    auto fault = p.step(128, Reason::fault);
+    check(fault.state.rax == 3ULL << 56 && fault.state.rip == entry + 3 &&
+          fault.fault_address == data + extent, "retained primary fault");
+}
+
 void stack_and_services(Pair& p) {
     constexpr auto entry = code + 384, callee = entry + 13, top = data + extent;
     constexpr uint8_t program[]{
@@ -510,6 +550,37 @@ void unaligned_read_only(Pair& p) {
     }
 }
 
+void logical_flags(Pair& p) {
+    constexpr auto entry = code + 3200;
+    // ADD 15 + 1 sets AF, then a logical op must clear it to match the
+    // reference. Include results with both bit 4 values because the raw
+    // AF representation is coupled to the lazy parity register.
+    constexpr uint8_t operations[][3]{
+        {0x31,0xc0,0x90}, {0x33,0xc2,0x90}, {0x21,0xd0,0x90},
+        {0x23,0xc2,0x90}, {0x09,0xd0,0x90}, {0x0b,0xc2,0x90},
+        {0x85,0xc0,0x90}, {0x83,0xc8,1}, {0x83,0xe0,0}, {0x83,0xf0,1},
+        {0x33,0x07,0x90}, {0x85,0x07,0x90},
+    };
+    for (auto& op : operations) {
+        const uint8_t program[]{
+            0x01,0xd0,                // add eax,edx
+            op[0],op[1],op[2],
+            0x48,0x89,0xc6,           // mov rsi,rax, preserve flags
+            0x9c,0x59,0xcc,           // pushfq, pop rcx, service
+        };
+        for (auto* e : {p.control.get(), p.trial.get()}) {
+            e->write(entry, program);
+            e->write(data, std::array<uint8_t, 4>{1});
+        }
+        for (unsigned split : {0u, 2u}) {
+            p.start({.rip = entry, .rsp = data + extent, .rax = 15, .rdi = data, .rdx = 1});
+            if (split) p.step(split, Reason::budget);
+            const auto out = p.step(100, Reason::service);
+            check(!(out.state.rcx & 0x10), "logical AF survived side exit");
+        }
+    }
+}
+
 void accumulator_immediates(Pair& p) {
     constexpr auto entry = code + 2304;
     constexpr uint64_t value = 0x8877665580000081ULL;
@@ -653,6 +724,7 @@ void linked_stack_miss(Pair& p) {
 
 void regions(bool aot) {
     Pair p(aot);
+    mixed_reentry(p);
     stack_and_services(p);
     linked_branches(p);
     linked_third(p);
@@ -665,6 +737,7 @@ void regions(bool aot) {
     linked_stack_miss(p);
     insert_ps(p);
     accumulator_immediates(p);
+    logical_flags(p);
     unaligned_read_only(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {

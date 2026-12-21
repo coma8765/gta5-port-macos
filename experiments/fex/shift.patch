@@ -1,0 +1,36 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -600,2 +600,13 @@
+   const unsigned Group = (ModRM >> 3) & 7;
++  if (Opcode == 0xc1 || Opcode == 0xd1) {
++    const unsigned Width = I && (Bytes[0] & 8) ? 8 : 4;
++    const bool Immediate = Opcode == 0xc1;
++    if (!Is64BitMode || (Group != 4 && Group != 5 && Group != 7) ||
++        ModRM < 0xc0 || Op->InstSize != I + 2 + Immediate ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        Op->ModRM != ModRM || !Op->Dest.IsGPR() ||
++        GetSrcSize(Op) != Width || GetDstSize(Op) != Width ||
++        (Immediate && (!Op->Src[1].IsLiteral() || Op->Src[1].Literal() != Bytes[I + 2]))) return Stop();
++    return CheckedMode::Native;
++  }
+   // FE/FF /0,/1 INC/DEC and F6/F7 /2,/3 NOT/NEG. The native
+@@ -2093,2 +2104,11 @@
+   CalculateFlags_ShiftLeftImmediate(OpSizeFromSrc(Op), Result, Dest, Shift);
++  if (Shift && CTX->SyscallHandler->GetCheckedRun()) {
++    SetAFAndFixup(Constant(0));
++    // Unicorn 2.1.4 compares the sign bits after Shift-1 and Shift
++    // steps even for undefined OF. FEX already handles Shift == 1.
++    if (Shift > 1) {
++      auto Change = _XorShift(OpSizeFromSrc(Op), Result, Dest, ShiftType::LSL, Shift - 1);
++      SetRFLAG<X86State::RFLAG_OF_RAW_LOC>(Change, Size - 1, true);
++    }
++  }
+   CalculateDeferredFlags();
+@@ -2114,2 +2134,3 @@
+   CalculateFlags_ShiftRightImmediate(OpSizeFromSrc(Op), ALUOp, Dest, Shift);
++  if (Shift && CTX->SyscallHandler->GetCheckedRun()) SetAFAndFixup(Constant(0));
+   CalculateDeferredFlags();
+@@ -2275,2 +2296,3 @@
+     CalculateFlags_SignShiftRightImmediate(OpSizeFromSrc(Op), Result, Dest, Shift);
++    if (Shift && CTX->SyscallHandler->GetCheckedRun()) SetAFAndFixup(Constant(0));
+     CalculateDeferredFlags();

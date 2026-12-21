@@ -1,0 +1,46 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -222,4 +222,23 @@
+   if (Offset + Op->InstSize == 4096 && !CTX->SyscallHandler->CheckedCodePage(Op->PC + Op->InstSize)) return Stop();
+   const auto* Bytes = Page + Offset;
++  // Accumulator-immediate forms have no ModRM. Match the actual bytes
++  // before dispatching FEX's existing arithmetic and partial-register ops.
++  const unsigned AccPrefix = Bytes[0] == 0x66 || Bytes[0] == 0x48;
++  if (Is64BitMode && AccPrefix < Op->InstSize) {
++    const unsigned Code = Bytes[AccPrefix];
++    switch (Code & 0xfe) {
++    case 0x04: case 0x0c: case 0x24: case 0x2c: // ADD, OR, AND, SUB
++    case 0x34: case 0x3c: case 0xa8:            // XOR, CMP, TEST
++      const bool Byte = !(Code & 1);
++      const unsigned Width = Byte ? 1 : !AccPrefix ? 4 : Bytes[0] == 0x66 ? 2 : 8;
++      // REX.W consumes a sign-extended dword. Reject redundant prefixes.
++      if ((Byte && AccPrefix) || Op->InstSize != AccPrefix + 1 + (Width == 8 ? 4 : Width) ||
++          Op->OPRaw != Code || (Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++          !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != X86State::REG_RAX ||
++          Op->Dest.Data.GPR.HighBits || !Op->Src[0].IsLiteral() ||
++          GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
++      return CheckedMode::Native;
++    }
++  }
+   if (Bytes[0] == 0x66) {
+     // One operand-size override, optionally followed by REX without W.
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -129,7 +129,14 @@
+   void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count);
+   void CheckedLogicalFlags(FEXCore::X86Tables::DecodedOp Op) {
+-    // OPRaw also holds the second byte of near Jcc. In particular,
+-    // 0F 85 is JNE, not TEST. All admitted logical forms have ModRM.
+-    if (!(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM)) return;
++    // OPRaw also holds the second byte of near Jcc. Only accumulator
++    // immediates can be logical without ModRM. In particular 0F 85 is JNE.
++    if (!(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM)) {
++      switch (Op->OPRaw & 0xfe) {
++      case 0x0c: case 0x24: case 0x34: case 0xa8:
++        if (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR == X86State::REG_RAX && Op->Src[0].IsLiteral())
++          SetAFAndFixup(Constant(0));
++      }
++      return;
++    }
+     // FEX leaves AF undefined on logical instructions. Unicorn clears
+     // it. Normalize after the handler has updated the lazy PF value, so

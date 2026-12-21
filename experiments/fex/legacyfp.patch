@@ -1,0 +1,113 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -55,4 +55,6 @@
+   // Guest RIP hints only. Never form a host pointer from a guest stack.
+   uint64_t ReturnTargets[64]{};
++  // A checked scalar RAM read carried across the FP input guard.
++  uint32_t LegacyFPSource{};
+ };
+
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -323,5 +323,33 @@
+     const bool RegisterMove = !Memory && (Scalar || Packed);
+     uint64_t Inputs = 0, Outputs = 0;
+-    if (Memory) {
++    // The pinned SSE helper ignores vvvv and updates only the low word.
++    // Keep corrected C5 register ADD/MUL and non-destructive DIV on their
++    // existing path. No hidden memory access through the decoded handler.
++    const unsigned FPIndex = Ext | ((~Bytes[1] & 128) >> 4);
++    const unsigned Merge = (~Ctrl >> 3) & 15;
++    const bool Legacy = !Map2 && (Ctrl & 7) == 2 && !(C4 && (Ctrl & 128)) &&
++                        (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c || Opcode == 0x5e) &&
++                        (Memory || C4 || Opcode == 0x5c || (Opcode == 0x5e && FPIndex == Merge));
++    if (Legacy) {
++      using namespace X86Tables::DecodeFlags;
++      if (!(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
++          GetSrcSize(Op) != 4 || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
++          !Op->Src[2].IsNone() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) ||
++          VectorBit(Op->Src[0].Data.GPR.GPR) != (1ULL << Merge)) return Stop();
++      const auto& Right = Op->Src[1];
++      Outputs = 1ULL << FPIndex;
++      // Mode bit 18 permits a clear precision flag. In the pinned backend
++      // SSE status updates never change the MXCSR field visible to STMXCSR.
++      Inputs = (1ULL << 18) | Outputs;
++      if (Memory) {
++        if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++            !(Right.IsGPRDirect() || Right.IsGPRIndirect() || Right.IsSIB() || Right.IsRIPRelative())) return Stop();
++      } else {
++        const unsigned R = (Op->ModRM & 7) | (C4 ? ((~Bytes[1] & 32) >> 2) : 0);
++        if (Op->InstSize != N + 2 || !Right.IsGPR() || VectorBit(Right.Data.GPR.GPR) != (1ULL << R)) return Stop();
++        Inputs |= 1ULL << R;
++      }
++    } else if (Memory) {
+       using namespace X86Tables::DecodeFlags;
+       if (!CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
+@@ -441,5 +469,11 @@
+       StartNewBlock();
+     }
+-    if (Memory) {
++    if (Memory && Legacy) {
++      CheckedSuffix = Suffix;
++      auto Host = CheckedRAM(Op, Op->Src[1], 4, false, true);
++      // Read once using the same ordered SIMD load as VMOVSS. Keep the
++      // exact bits through the guard without a cross-block SSA dependency.
++      _StoreMemFPR(OpSize::i32Bit, Address(&Run->LegacyFPSource), _LoadMemFPRAutoTSO(OpSize::i32Bit, Host));
++    } else if (Memory) {
+       CheckedSuffix = Suffix;
+       const bool Unaligned = Scalar || LowStore || Opcode == 0x10 || Opcode == 0x11 ||
+@@ -471,5 +505,5 @@
+       if (Wide) AVX128_StoreXMMRegister(Dst, AVX128_LoadXMMRegister(Src, true), true);
+     }
+-    if (Arithmetic) {
++    if (Arithmetic || Legacy) {
+       // Nonzero FP32 magnitudes in [2^-32,2^61) give a product on the
+       // 2^-110 grid, a fused sum below 2^123 and a normal nonzero ratio.
+@@ -478,7 +512,11 @@
+       const auto Dst = Op->Dest.Data.GPR.GPR;
+       const auto Src = Op->Src[0].Data.GPR.GPR;
+-      auto Unsafe = [&](unsigned Reg, bool Denominator = false) -> Ref {
++      auto Right = [&]() -> Ref {
++        if (Memory) return _LoadMemFPR(OpSize::i32Bit, Address(&Run->LegacyFPSource));
++        return LoadXMMRegister(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0);
++      };
++      auto Unsafe = [&](Ref Value, bool Denominator = false) -> Ref {
+         auto Size = Double ? OpSize::i64Bit : OpSize::i32Bit;
+-        auto Lane = _VExtractToGPR(OpSize::i128Bit, Size, LoadXMMRegister(Reg - X86State::REG_XMM_0), 0);
++        auto Lane = _VExtractToGPR(OpSize::i128Bit, Size, Value, 0);
+         auto Mag = _Bfe(Word, Double ? 63 : 31, 0, Lane);
+         auto Exponent = _Lshr(Word, Mag, Constant(Double ? 52 : 23));
+@@ -488,6 +526,7 @@
+         return _And(Word, Outside, Select01(Word, CondClass::NEQ, Mag, Constant(0)));
+       };
+-      Ref Bad = _Or(Word, Unsafe(Src), Unsafe(Op->Src[1].Data.GPR.GPR, Divide));
+-      if (Fused) Bad = _Or(Word, Bad, Unsafe(Dst));
++      auto Left = LoadXMMRegister((Legacy ? Dst : Src) - X86State::REG_XMM_0);
++      Ref Bad = _Or(Word, Unsafe(Left), Unsafe(Right(), Opcode == 0x5e));
++      if (Fused) Bad = _Or(Word, Bad, Unsafe(LoadXMMRegister(Dst - X86State::REG_XMM_0)));
+       auto Reject = CreateNewCodeBlockAfter(GetCurrentBlock());
+       auto Accept = CreateNewCodeBlockAfter(Reject);
+@@ -499,9 +538,21 @@
+       SetCurrentCodeBlock(Accept);
+       StartNewBlock();
++      if (Legacy) {
++        constexpr auto V = OpSize::i128Bit;
++        constexpr auto S = OpSize::i32Bit;
++        Ref A = LoadXMMRegister(FPIndex), B = Right(), Result {};
++        switch (Opcode) {
++        case 0x58: Result = _VFAddScalarInsert(V, S, A, B, false); break;
++        case 0x59: Result = _VFMulScalarInsert(V, S, A, B, false); break;
++        case 0x5c: Result = _VFSubScalarInsert(V, S, A, B, false); break;
++        case 0x5e: Result = _VFDivScalarInsert(V, S, A, B, false); break;
++        }
++        AVX128_StoreXMMRegister(FPIndex, Result, false);
++      }
+     }
+     if (Outputs) {
+       _StoreMemGPR(Word, Address(&Run->VectorDirty), _Or(Word, Read(&Run->VectorDirty), Constant(Outputs)), Word);
+     }
+-    return Memory || RegisterMove ? CheckedMode::Memory : CheckedMode::Native;
++    return Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
+   }
+   const unsigned I = (Bytes[0] & 0xf0) == 0x40;

@@ -47,7 +47,7 @@ class FallbackTests(unittest.TestCase):
             sums = {}
             for key, values in row.items():
                 policy, reason, encoding = key.split(".", 2)
-                self.assertIn(reason, ("unsupported", "vex_move"))
+                self.assertIn(reason, ("unsupported", "unsupported_0f", "vex_move"))
                 if reason == "vex_move":
                     kind, encoding = encoding.split(".", 1)
                     self.assertIn(kind, ("high_guard", "unhandled"))
@@ -56,12 +56,14 @@ class FallbackTests(unittest.TestCase):
                 for i, value in enumerate(values):
                     target[i] += value
             self.assertEqual(sums, {k: v for k, v in totals[seq].items()
-                                    if k.endswith((".unsupported", ".vex_move"))})
+                                    if k.partition(".")[2] in ("unsupported", "unsupported_0f", "vex_move")})
         return buckets["total"]
 
     def test_opcode_accounting(self):
-        lines = ['FEX_FALLBACK total {"normal.vex_move":[3,8,10],"repeat_pc.unsupported":[1,2,3]}',
+        lines = ['FEX_FALLBACK total {"normal.vex_move":[3,8,10],"repeat_pc.unsupported":[1,2,3],'
+                 '"repeat_pc.unsupported_0f":[2,5,6]}',
                  'FEX_OPCODES total {"normal.vex_move.high_guard.op89":[1,2,3],'
+                 '"repeat_pc.unsupported_0f.op0fc8":[1,3,4],"repeat_pc.unsupported_0f.partial":[1,2,2],'
                  '"normal.vex_move.unhandled.m1.op10.pp3.w0.l1.mem":[2,6,7],'
                  '"repeat_pc.unsupported.op0fc8":[1,2,3]}']
         self.check_opcodes(lines)
@@ -119,6 +121,24 @@ class FallbackTests(unittest.TestCase):
                     start = None
         self.assertEqual(seen, ["fexcore", "fexcore-aot"])
 
+    def test_retained_probe_attribution(self):
+        # A historical trigger is exclusive of both the old profit bucket
+        # and the optional opcode breakdown of actual decoder exits.
+        data = {"normal.profit.unsupported": [2, 6, 20],
+                "repeat_pc.profit.vex_move": [1, 2, 10],
+                "exit_limit.profit.unsupported_0f": [1, 3, 15],
+                "normal.profit": [1, 4, 12],
+                "normal.unsupported": [1, 3, 3]}
+        lines = ["FEX_FALLBACK total " + json.dumps(data),
+                 'FEX_OPCODES total {"normal.unsupported.op9f":[1,3,3]}']
+        self.check_opcodes(lines)
+        report = bench.check_backend(self.legacy + lines, "fexcore")["fallback_reasons"]
+        self.assertEqual(set(report), set(data))
+        self.assertEqual(report["normal.profit.unsupported"]["time_fraction"], 1 / 3)
+        data["normal.profit"] = [3, 10, 32]
+        with self.assertRaises(ValueError):
+            bench.check_backend(self.legacy + ["FEX_FALLBACK total " + json.dumps(data)], "fexcore")
+
     def test_shares(self):
         lines = self.legacy + self.samples
         totals = bench.check_backend(lines, "fexcore")["fallback_reasons"]
@@ -128,6 +148,22 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(stats["fallback_reasons"]["repeat_pc.memory_gpu"],
                          dict(calls=1, instructions=4.5, ns=10, instruction_fraction=.75,
                               time_fraction=.5))
+
+    def test_coverage_metrics(self):
+        stats = bench.steady(self.legacy + self.samples, 1, 3)
+        rows = [[2, 15, 6, .4], [3, 15, 6, .4]]
+        report = bench.coverage_metrics(stats, rows)
+        self.assertEqual(report["timing"], "excluded")
+        self.assertEqual(report["native_fraction"], .4)
+        self.assertEqual(report["diagnostic_fex_time_fraction"], .25)
+        self.assertEqual(report["diagnostic_fallback_time_fraction"], .5)
+        self.assertEqual(report["per_frame"]["charged"], 15)
+        self.assertEqual(report["frames_at_95"], 0)
+        self.assertEqual(bench.coverage_metrics(stats, [[2, 20, 19, .95]])["frames_at_95"], 1)
+        with self.assertRaises(ValueError):
+            bench.coverage_metrics(stats, [[2, 0, 0, 0]])
+        with self.assertRaises(ValueError):
+            bench.coverage_metrics(bench.steady(self.legacy, 1, 3), rows)
 
     def test_dispatch(self):
         legacy = bench.steady(self.legacy, 1, 3)

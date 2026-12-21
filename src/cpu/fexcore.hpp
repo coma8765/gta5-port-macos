@@ -12,7 +12,7 @@ class FexExecutor {
 public:
     explicit FexExecutor(FexMemory&, bool);
     ~FexExecutor();
-    enum class Boundary { fallback, service, stop, budget, cancelled, deadline };
+    enum class Boundary { fallback, service, stop, budget, cancelled };
     enum class Decline : uint8_t {
         unsupported, unsupported_vex, unsupported_0f, unsupported_lock, code_fetch,
         mutable_code, changed_code, cache_full, single_step, checkpoint, budget, poll,
@@ -26,6 +26,7 @@ public:
         std::chrono::steady_clock::time_point deadline;
         bool gpu_pending, primary;
         Decline decline{Decline::unsupported};
+        bool profitable_reentry{};
     };
     Boundary dispatch(uc_engine*, Run&);
     bool entry(uint64_t pc);
@@ -35,6 +36,7 @@ public:
     void charge_invalid();
     void invalidate();
     void frame(uint64_t);
+    bool enable_coverage(uint64_t sequence);
     bool prepare(uint8_t&, std::chrono::steady_clock::time_point);
     void begin();
     void end(uint64_t charged, bool budget);

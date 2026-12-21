@@ -1,0 +1,29 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -53,2 +53,4 @@
+   uint64_t VectorLive{}, VectorDirty{}, VectorRequest{};
++#define FEXCORE_CHECKED_METRICS_V1 1
++  uint64_t CompileNS{}, EmittedBytes{};
+ };
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -908,2 +908,9 @@
++  auto* CheckedRun = SyscallHandler->GetCheckedRun();
++  const auto Begin = CheckedRun ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
++  if (CheckedRun) {
++    CheckedRun->CompileNS += std::chrono::duration_cast<std::chrono::nanoseconds>(
++      std::chrono::steady_clock::now() - Begin).count();
++    if (DebugData) CheckedRun->EmittedBytes += CompiledCode.Size;
++  }
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -187,3 +187,6 @@
+   StartNewBlock();
+-  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->GuardExit)), Constant(1), Word);
++  // Recompute only on the cold exit. A nearby checkpoint outside this
++  // particular block did not cause it to stop.
++  auto Checkpoint = _Or(Word, Inside(&Run->Stop), Inside(&Run->Service));
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->GuardExit)), Add(Word, Checkpoint, Constant(1)), Word);
+   _StoreContextGPR(Word, _EntrypointOffset(Word, PC - Entry), offsetof(Core::CPUState, rip));

@@ -1,0 +1,152 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -388,6 +388,7 @@
+   void ThunkOp(OpcodeArgs);
+   void LEAOp(OpcodeArgs);
+   Ref CheckedMemoryPointer {};
++  Ref CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write);
+   bool CheckedMemoryOp(OpcodeArgs, unsigned Opcode);
+   bool CheckedMoveOp(OpcodeArgs);
+   void NOPOp(OpcodeArgs);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -219,12 +219,9 @@
+   if (Offset + Op->InstSize == 4096 && !CTX->SyscallHandler->CheckedCodePage(Op->PC + Op->InstSize)) return Stop();
+   const auto* Bytes = Page + Offset;
+   if (Bytes[0] == 0xc4 || Bytes[0] == 0xc5) {
+-    // Admit only register-direct forms corrected by the reference. No
+-    // addressing, FP environment, partial destinations or implicit reads.
+     const bool C4 = Bytes[0] == 0xc4;
+     const unsigned N = C4 ? 3 : 2;
+-    if (!Is64BitMode || Op->InstSize != N + 2 || (C4 && (Bytes[1] & 0x5f) != 0x41) ||
+-        Bytes[N + 1] < 0xc0 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR()) return Stop();
++    if (!Is64BitMode || Op->InstSize < N + 2 || (C4 && (Bytes[1] & 31) != 1)) return Stop();
+     const unsigned Ctrl = Bytes[N - 1];
+     const unsigned PP = Ctrl & 3;
+     const unsigned Opcode = Bytes[N];
+@@ -233,22 +230,52 @@
+       const unsigned Index = R - X86State::REG_XMM_0;
+       return Index < 16 ? 1ULL << Index : 0;
+     };
+-    const auto Dst = Op->Dest.Data.GPR.GPR;
+-    const auto Src = Op->Src[0].Data.GPR.GPR;
++    const bool Memory = Bytes[N + 1] < 0xc0;
++    const bool Scalar = (Opcode == 0x10 || Opcode == 0x11) && PP >= 2;
++    const bool Write = Opcode == 0x11 || Opcode == 0x29 || Opcode == 0x7f;
++    const auto& Source = Op->Src[Scalar ? 1 : 0];
++    const auto& Mem = Write ? Op->Dest : Source;
++    const auto& Reg = Write ? Source : Op->Dest;
++    const bool Wide = Ctrl & 4;
++    const unsigned Width = Scalar ? (PP == 2 ? 4 : 8) : (Wide ? 32 : 16);
+     uint64_t Inputs = 0, Outputs = 0;
+-    if ((Opcode == 0x57 && PP <= 1) || (Opcode == 0xef && PP == 1)) {
+-      // VXORPS/PD and VPXOR. FEX handles both halves of 256-bit values.
+-      if (!Op->Src[1].IsGPR()) return Stop();
+-      const auto Rhs = Op->Src[1].Data.GPR.GPR;
+-      if (!VectorBit(Dst) || !VectorBit(Src) || !VectorBit(Rhs)) return Stop();
+-      if (Src != Rhs) Inputs = VectorBit(Src) | VectorBit(Rhs);
+-      Outputs = VectorBit(Dst);
+-    } else if ((Ctrl & 0x7f) == 0x79 && Opcode == 0x6e && Src < 16 && VectorBit(Dst)) {
+-      Outputs = VectorBit(Dst); // VMOVD/Q from GPR, zeroing all remaining lanes
+-    } else if ((Ctrl & 0x7f) == 0x79 && Opcode == 0x7e && !(C4 && (Ctrl & 128)) && Dst < 16 && VectorBit(Src)) {
+-      Inputs = VectorBit(Src); // VMOVD to r32. W=1 is delegated by Unicorn.
++    if (Memory) {
++      using namespace X86Tables::DecodeFlags;
++      if (!CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
++          (Ctrl & 0x78) != 0x78 || Op->ModRM != Bytes[N + 1] || !(Op->Flags & FLAG_DECODED_MODRM) ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE)) ||
++          !Op->Src[2].IsNone() || (!Scalar && !Op->Src[1].IsNone()) ||
++          !(Mem.IsGPRDirect() || Mem.IsGPRIndirect() || Mem.IsSIB() || Mem.IsRIPRelative()) || !Reg.IsGPR()) return Stop();
++      // Restrict packed forms to moves explicitly corrected by the reference.
++      const bool Packed = (PP == 2 && (Opcode == 0x6f || Opcode == 0x7f) && (Wide || Mem.IsSIB())) ||
++                          (Wide && PP <= 1 && (Opcode == 0x10 || Opcode == 0x11)) ||
++                          (Wide && PP == 0 && (Opcode == 0x28 || Opcode == 0x29)) ||
++                          (Wide && PP == 1 && Opcode == 0x6f && Mem.IsRIPRelative());
++      if (Scalar ? Wide : (!Packed || GetSrcSize(Op) != Width || GetDstSize(Op) != Width)) return Stop();
++      const auto Mask = VectorBit(Reg.Data.GPR.GPR);
++      const unsigned Index = ((Op->ModRM >> 3) & 7) | ((~Bytes[1] & 128) >> 4);
++      if (Mask != (1ULL << Index)) return Stop();
++      if (Write || Scalar) Inputs = Mask;
++      if (!Write) Outputs = Mask;
+     } else {
+-      return Stop();
++      if (Op->InstSize != N + 2 || (C4 && (Bytes[1] & 0x5f) != 0x41) ||
++          !Op->Dest.IsGPR() || !Op->Src[0].IsGPR()) return Stop();
++      const auto Dst = Op->Dest.Data.GPR.GPR;
++      const auto Src = Op->Src[0].Data.GPR.GPR;
++      if ((Opcode == 0x57 && PP <= 1) || (Opcode == 0xef && PP == 1)) {
++        // VXORPS/PD and VPXOR. FEX handles both halves of 256-bit values.
++        if (!Op->Src[1].IsGPR()) return Stop();
++        const auto Rhs = Op->Src[1].Data.GPR.GPR;
++        if (!VectorBit(Dst) || !VectorBit(Src) || !VectorBit(Rhs)) return Stop();
++        if (Src != Rhs) Inputs = VectorBit(Src) | VectorBit(Rhs);
++        Outputs = VectorBit(Dst);
++      } else if ((Ctrl & 0x7f) == 0x79 && Opcode == 0x6e && Src < 16 && VectorBit(Dst)) {
++        Outputs = VectorBit(Dst); // VMOVD/Q from GPR, zeroing all remaining lanes
++      } else if ((Ctrl & 0x7f) == 0x79 && Opcode == 0x7e && !(C4 && (Ctrl & 128)) && Dst < 16 && VectorBit(Src)) {
++        Inputs = VectorBit(Src); // VMOVD to r32. W=1 is delegated by Unicorn.
++      } else {
++        return Stop();
++      }
+     }
+
+     constexpr auto Word = OpSize::i64Bit;
+@@ -270,10 +297,28 @@
+       SetCurrentCodeBlock(Hit);
+       StartNewBlock();
+     }
++    if (Memory) {
++      CheckedSuffix = Suffix;
++      CheckedMemoryPointer = CheckedRAM(Op, Mem, Width, Write);
++      if (Scalar) {
++        // Reference MOVSS/MOVSD memory loads clear the remaining XMM
++        // lanes and preserve YMMH, so the previous register is an input.
++        const auto Index = Reg.Data.GPR.GPR - X86State::REG_XMM_0;
++        const auto Size = Width == 4 ? OpSize::i32Bit : OpSize::i64Bit;
++        if (Write) {
++          StoreResultFPR_WithOpSize(Op, Mem, AVX128_LoadXMMRegister(Index, false), Size);
++        } else {
++          AVX128_StoreXMMRegister(Index, LoadSourceFPR_WithOpSize(Op, Mem, Size, Op->Flags), false);
++        }
++      } else {
++        AVX128_VMOVAPS(Op);
++      }
++      CheckedMemoryPointer = {};
++    }
+     if (Outputs) {
+       _StoreMemGPR(Word, Address(&Run->VectorDirty), _Or(Word, Read(&Run->VectorDirty), Constant(Outputs)), Word);
+     }
+-    return CheckedMode::Native;
++    return Memory ? CheckedMode::Memory : CheckedMode::Native;
+   }
+   const unsigned I = (Bytes[0] & 0xf0) == 0x40;
+   if (I >= Op->InstSize) return Stop();
+@@ -4670,6 +4715,16 @@
+     return false;
+   }
+
++  CheckedMemoryPointer = CheckedRAM(Op, Mem, Width, Write);
++  (this->*Op->TableInfo->OpcodeDispatcher.OpDispatch)(Op);
++  CheckedMemoryPointer = {};
++  return true;
++}
++
++// Emit a single aligned RAM access guard shared by integer and vector operations.
++Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write) {
++  auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  const auto Table = CTX->SyscallHandler->CheckedMemoryTable();
+   constexpr auto Word = OpSize::i64Bit;
+   const auto Permission = Write ? 6 : 4;
+   auto Address = [&]() {
+@@ -4707,10 +4762,7 @@
+   // here. Reconstruct the same address without any cross-block SSA edges.
+   Ref Checked = Address();
+   Ref Host = _LoadMemGPR(Word, Add(Word, Slot(Checked), 8), Word);
+-  CheckedMemoryPointer = Add(Word, Host, _Bfe(Word, 12, 0, Checked));
+-  (this->*Op->TableInfo->OpcodeDispatcher.OpDispatch)(Op);
+-  CheckedMemoryPointer = {};
+-  return true;
++  return Add(Word, Host, _Bfe(Word, 12, 0, Checked));
+ }
+
+ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,

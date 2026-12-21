@@ -1,0 +1,23 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -279,2 +279,20 @@
+         Outputs = VectorBit(Dst);
++      } else if (!Map2 && PP == 1 &&
++                 ((Wide && (Opcode == 0xfc || Opcode == 0xd4)) || // VPADDB/Q
++                  Opcode == 0xfd || Opcode == 0xfe || Opcode == 0xfa || // VPADDW/D, VPSUBD
++                  Opcode == 0xdb || Opcode == 0xeb || (!Wide && Opcode == 0xdf) || // VPAND/OR/ANDN
++                  Opcode == 0x75 || Opcode == 0x76 || // VPCMPEQW/D
++                  Opcode == 0x64 || Opcode == 0x66)) { // VPCMPGTB/D
++        // Match vector.hpp's corrected register widths. Check all three
++        // decoded operands before requesting the original source lanes.
++        if (!Op->Src[1].IsGPR() || !Op->Src[2].IsNone() || Op->ModRM != Bytes[N + 1] ||
++            GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
++        const auto Rhs = Op->Src[1].Data.GPR.GPR;
++        const unsigned D = ((Op->ModRM >> 3) & 7) | ((~Bytes[1] & 128) >> 4);
++        const unsigned R = (Op->ModRM & 7) | (C4 ? (~Bytes[1] & 32) >> 2 : 0);
++        if (VectorBit(Dst) != (1ULL << D) || VectorBit(Src) != (1ULL << ((~Ctrl >> 3) & 15)) ||
++            VectorBit(Rhs) != (1ULL << R)) return Stop();
++        // Even equal sources can require an import (e.g. doubling).
++        Inputs = VectorBit(Src) | VectorBit(Rhs);
++        Outputs = VectorBit(Dst);
+       } else if ((Opcode == 0x57 && PP <= 1) || (Opcode == 0xef && PP == 1)) {

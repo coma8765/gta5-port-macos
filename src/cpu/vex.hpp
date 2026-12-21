@@ -26,7 +26,8 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     alignas(uint64_t) std::array<float, 4> second{};
     const int inputs[]{UC_X86_REG_MXCSR, UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rhs};
     void* sources[]{&mxcsr, result.data(), second.data()};
-    if (uc_reg_read_batch(uc, inputs, sources, lhs == rhs ? 2 : 3) != UC_ERR_OK ||
+    const bool direct = try_read_scalar_regs(accelerated, uc, mxcsr, lhs, result.data(), rhs, second.data());
+    if ((!direct && uc_reg_read_batch(uc, inputs, sources, lhs == rhs ? 2 : 3) != UC_ERR_OK) ||
         (mxcsr & ~63u) != 0x1f80 || std::fegetround() != FE_TONEAREST) return false;
     const auto original = mxcsr;
     const float a = result[0], b = lhs == rhs ? a : second[0];
@@ -59,7 +60,14 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     }
     auto next = pc + op.size();
     // Precision is sticky. Omit the MXCSR write if no flag changed.
-    // Keep RIP separate so Unicorn exits the current translation block.
+    // Skip the original SSE decode via the same TB exit as a public RIP write.
+#ifdef UC_X86_VEX_HOOK_COMMIT
+    if (direct && uc_x86_commit_vex_hook(uc, pc, next, dst, result.data(), mxcsr, mxcsr != original))
+        return true;
+#elif defined(UC_X86_SCALAR_REGS)
+    if (direct && uc_x86_write_scalar_regs(uc, dst, result.data(), mxcsr, mxcsr != original))
+        return uc_reg_write(uc, UC_X86_REG_RIP, &next) == UC_ERR_OK;
+#endif
     return (mxcsr == original || uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr) == UC_ERR_OK) &&
            uc_reg_write(uc, UC_X86_REG_YMM0 + dst, result.data()) == UC_ERR_OK &&
            uc_reg_write(uc, UC_X86_REG_RIP, &next) == UC_ERR_OK;
@@ -105,10 +113,21 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
         ((~op[1] & 120) >> 3) == (op[3] & 7)) {
         const int dst = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
         constexpr std::array<uint64_t, 4> zero{};
+#ifdef UC_X86_VEX_HOOK_COMMIT
+        if (accelerated && direct_scalar_regs() &&
+            uc_x86_commit_vex_hook(uc, pc, pc + 4, dst, zero.data(), 0, false)) return delegate;
+#endif
         if (uc_reg_write(uc, UC_X86_REG_YMM0 + dst, zero.data()) != UC_ERR_OK) return {};
         return {pc + 4};
     }
     VexMemory checked{memory, pc, op};
-    return vector_step(uc, checked, pc, size, accelerated);
+    auto step = vector_step(uc, checked, pc, size, accelerated);
+#ifdef UC_X86_VEX_HOOK_COMMIT
+    // vector_step already committed the result. Suppress the caller's RIP
+    // write only when the hook also requested a translation-block exit.
+    if (step.next && step.next == pc + size && accelerated && direct_scalar_regs() &&
+        uc_x86_commit_vex_hook(uc, pc, step.next, 0, nullptr, 0, false)) return delegate;
+#endif
+    return step;
 }
 }

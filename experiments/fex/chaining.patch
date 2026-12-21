@@ -1,0 +1,33 @@
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1140,3 +1140,3 @@
+ void Decoder::BranchTargetInMultiblockRange() {
+-  if (CTX->SyscallHandler->GetCheckedRun() || !CTX->Config.Multiblock) {
++  if (!CTX->Config.Multiblock) {
+     return;
+@@ -1151,2 +1151,16 @@
++  if (CTX->SyscallHandler->GetCheckedRun()) {
++    // Stay on the entry page. Keep calls and indirect edges outside the
++    // region, and let the ordinary native linker handle external targets.
++    // GenerateIR inserts CheckedStart at every target, including backedges
++    // produced by splitting a block at an interior instruction.
++    const auto Op = DecodeInst->OP;
++    const bool Jcc = Op >= 0x70 && Op <= 0x8f;
++    if ((!Jcc && Op != 0xeb && Op != 0xe9) || !DecodeInst->Src[0].IsLiteral()) return;
++    const auto Target = InstEnd + DecodeInst->Src[0].Literal();
++    const auto Page = EntryPoint & ~4095ULL;
++    if (Jcc && InstEnd - Page < 4096) AddBranchTarget(InstEnd);
++    if (Target >= EntryPoint && Target - Page < 4096) AddBranchTarget(Target);
++    return;
++  }
+   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
+     if (ExecutableRangeWritable && CTX->AreMonoHacksActive()) {
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -213,2 +213,6 @@
+       Offset + Op->InstSize > 4096 || Op->PC + Op->InstSize < Op->PC) return Stop();
++  // An implicit fallthrough edge can reach a different code page even
++  // when the explicit target is local. Delegate the last instruction
++  // before an unavailable page to the reference with the prefix committed.
++  if (Offset + Op->InstSize == 4096 && !CTX->SyscallHandler->CheckedCodePage(Op->PC + Op->InstSize)) return Stop();
+   const auto* Bytes = Page + Offset;

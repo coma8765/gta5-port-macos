@@ -244,6 +244,7 @@ def score(run, mode, args, *, peak_peers=None):
             and terminal["reason"] == "live_frame_limit", "incomplete live execution")
     frames, helpers, batches, blocks = [], [], [], []
     for line in (run / "stderr.log").read_text().splitlines():
+        require(not line.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")), "diagnostic execution is unscored")
         if line.startswith("RT_FRAME "):
             frames.append(json.loads(line[9:]))
         if line.startswith("arm64_batches="):

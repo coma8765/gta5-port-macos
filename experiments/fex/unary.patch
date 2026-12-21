@@ -1,0 +1,17 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -492,2 +492,14 @@
+   const unsigned Group = (ModRM >> 3) & 7;
++  // FE/FF /0,/1 INC/DEC and F6/F7 /2,/3 NOT/NEG. The native
++  // INC/DEC handlers preserve CF, including across deferred flags.
++  if (((Opcode == 0xfe || Opcode == 0xff) && Group <= 1) ||
++      ((Opcode == 0xf6 || Opcode == 0xf7) && (Group == 2 || Group == 3))) {
++    const unsigned Width = !(Opcode & 1) ? 1 : (I && (Bytes[0] & 8) ? 8 : 4);
++    if (!Is64BitMode || ModRM < 0xc0 || Op->InstSize != I + 2 ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        Op->ModRM != ModRM || !Op->Dest.IsGPR() ||
++        GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
++    // Leave legacy high bytes and REX register selection to FEX.
++    return CheckedMode::Native;
++  }
+   switch (Opcode) {

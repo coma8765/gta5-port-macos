@@ -1,8 +1,10 @@
 #include "../../src/cpu/fex_memory.hpp"
+#include "../../src/cpu/fexcore.hpp"
 #include "../../src/cpu/fex_code.hpp"
 #include "../../src/cpu/fex_operand.hpp"
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <stdexcept>
 #include <string_view>
@@ -16,6 +18,36 @@ void check(bool ok, const char* message) {
 
 constexpr uint64_t page = 4096;
 constexpr uint64_t base = 0x1000020000;
+
+// Enter dispatch directly to expire the deadline *after* run_quantum's
+// entry check, without a clock race. INT3 would consume a charge and advance
+// RIP if either dispatcher ran the instruction before the poll.
+void expired_poll() {
+    FexMemory memory;
+    *memory.map(base, page, 5) = 0xcc;
+    uc_engine* raw{};
+    check(uc_open(UC_ARCH_X86, UC_MODE_64, &raw) == UC_ERR_OK, "poll engine");
+    std::unique_ptr<uc_engine, decltype(&uc_close)> engine(raw, uc_close);
+    check(uc_reg_write(raw, UC_X86_REG_RIP, &base) == UC_ERR_OK, "poll RIP");
+    FexExecutor executor(memory, false);
+    using B = FexExecutor::Boundary;
+    auto probe = [&](uint64_t budget, uint64_t stop, uint8_t cancel, B expected) {
+        FexExecutor::Run run{0, budget, stop, 0, cancel,
+                             std::chrono::steady_clock::time_point::min(), false, true};
+        check(executor.dispatch(raw, run) == expected, "poll precedence");
+        if (expected == B::fallback)
+            check(run.decline == FexExecutor::Decline::poll, "poll attribution");
+        uint64_t rip{};
+        check(run.remaining == budget && run.pc == base &&
+              uc_reg_read(raw, UC_X86_REG_RIP, &rip) == UC_ERR_OK && rip == base,
+              "poll charged or advanced before handoff");
+    };
+    probe(1, 0, 0, B::fallback);
+    probe(1025, 0, 0, B::fallback);
+    probe(1025, 0, 1, B::cancelled);
+    probe(0, 0, 1, B::budget);
+    probe(0, base, 1, B::stop);
+}
 
 void private_code() {
     FexCode code;
@@ -161,6 +193,256 @@ void word_moves() {
     }
 }
 
+void dynamic_accesses() {
+    // Reuse one stream with colliding page tags and a dependent SIB address.
+    constexpr uint64_t pc = 0x100000, first = base + 4 * page, alias = first + 256 * page;
+    constexpr uint8_t program[]{
+        0x48,0x8b,0x07,           // mov rax,[rdi]
+        0x48,0x01,0x54,0xc8,0x08, // add [rax+rcx*8+8],rdx
+        0x4c,0x8b,0x44,0xc8,0x08, // mov r8,[rax+rcx*8+8]
+        0x4c,0x89,0x47,0x08,      // mov [rdi+8],r8
+        0xcc,
+    };
+    auto control = unicorn(), trial = fexcore();
+    for (auto* cpu : {control.get(), trial.get()}) {
+        cpu->map(pc, page, 5);
+        cpu->write(pc, program);
+        for (auto addr : {base, first, alias}) cpu->map(addr, 4 * page, 6);
+    }
+    using Word = std::array<uint8_t, 8>;
+    auto execute = [&](Engine& cpu, uint64_t addr, unsigned split) {
+        cpu.write(base, std::bit_cast<Word>(addr - 16));
+        auto id = cpu.create({.rip = pc, .rdi = base, .rdx = 7, .rcx = 1, .r8 = 123});
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        if (split) {
+            auto stop = cpu.run(id, split, deadline);
+            check(stop.reason == Reason::budget && stop.state.rip == pc + (split == 1 ? 3 : 8),
+                  "dynamic memory budget");
+        }
+        return cpu.run(id, 32, deadline);
+    };
+    for (unsigned i = 0; i < 16; ++i) {
+        const uint64_t addr = i == 13 ? first + page - 3 : i % 2 ? first : alias;
+        const bool blocked = i == 11;
+        for (auto* cpu : {control.get(), trial.get()}) {
+            if (i == 11 || i == 12) cpu->protect_data(first, 4 * page, blocked ? 4 : 6);
+            if (!blocked) cpu->write(addr, std::bit_cast<Word>(uint64_t{41}));
+        }
+        auto split = i < 3 ? i : 0;
+        auto a = execute(*control, addr, split), b = execute(*trial, addr, split);
+        check(a.reason == (blocked ? Reason::fault : Reason::service) && a.reason == b.reason &&
+              a.detail == b.detail && a.fault_address == b.fault_address &&
+              a.state.rax == b.state.rax && a.state.r8 == b.state.r8 && a.state.rip == b.state.rip,
+              "dynamic operand mismatch");
+        if (blocked)
+            check(b.state.rip == pc + 3 && b.fault_address == addr && b.state.rax == addr - 16 &&
+                  b.state.r8 == 123, "imprecise read-modify-write fault");
+        for (auto* cpu : {control.get(), trial.get()}) {
+            Word result{}, copy{};
+            cpu->read(addr, result);
+            cpu->read(base + 8, copy);
+            check(std::bit_cast<uint64_t>(result) == 48 && result == copy, "dynamic operand replayed");
+        }
+    }
+}
+
+void immediate_groups() {
+    constexpr uint64_t pc = 0x100000, stack = base + 4 * page;
+    using Word = std::array<uint8_t, 8>;
+    auto ref = unicorn(), candidate = fexcore();
+    for (auto* cpu : {ref.get(), candidate.get()}) {
+        cpu->map(pc, page, 5);
+        cpu->map(base, 4 * page, 6);
+        cpu->map(stack, 4 * page, 6);
+    }
+    for (unsigned opcode : {0x81, 0x83, 0xc7}) {
+        for (unsigned group : {0, 1, 4, 5, 6, 7}) {
+            if (opcode == 0xc7 && group != 0) continue;
+            for (bool wide : {false, true}) {
+                // Seed AF and execute a memory op with a negative immediate.
+                // PUSHFQ must see the exact logical AF or arithmetic flags.
+                std::array<uint8_t, 20> bytes{0x83,0xc0,1};
+                unsigned n = 3;
+                if (wide) bytes[n++] = 0x48;
+                bytes[n++] = opcode;
+                bytes[n++] = (group << 3) | 7;
+                bytes[n++] = 0xff;
+                if (opcode != 0x83) {
+                    bytes[n++] = 0xff;
+                    bytes[n++] = 0xff;
+                    bytes[n++] = 0xff;
+                }
+                bytes[n++] = 0x9c;
+                bytes[n++] = 0x59;
+                bytes[n++] = 0xcc;
+                for (auto* cpu : {ref.get(), candidate.get()}) {
+                    cpu->write(pc, bytes);
+                    cpu->write(base, std::bit_cast<Word>(0x1234567800000010ULL));
+                }
+                for (bool protect : {false, true}) {
+                    auto run = [&](Engine& cpu) {
+                        if (protect) cpu.protect_data(base, 4 * page, 4);
+                        auto thread = cpu.create({.rip = pc, .rsp = stack + page, .rax = 15, .rdi = base});
+                        auto result = cpu.run(thread, 128, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+                        if (protect) cpu.protect_data(base, 4 * page, 6);
+                        return result;
+                    };
+                    auto a = run(*ref), b = run(*candidate);
+                    const bool fault = protect && group != 7;
+                    check(a.reason == (fault ? Reason::fault : Reason::service) && a.reason == b.reason &&
+                          a.detail == b.detail && a.fault_address == b.fault_address &&
+                          a.state.rip == b.state.rip && a.state.rcx == b.state.rcx &&
+                          a.state.rax == b.state.rax && a.state.rsp == b.state.rsp,
+                          "immediate flags, read-only CMP or RMW fault mismatch");
+                    if (fault) check(b.state.rip == pc + 3 && b.fault_address == base, "late immediate store fault");
+                    Word left{}, right{};
+                    ref->read(base, left);
+                    candidate->read(base, right);
+                    check(left == right, "immediate operand spill or replay");
+                }
+            }
+        }
+    }
+}
+
+void vector_moves() {
+    constexpr uint64_t pc = 0x100000;
+    auto ref = unicorn(), candidate = fexcore();
+    for (auto* cpu : {ref.get(), candidate.get()}) {
+        cpu->map(pc, page, 5);
+        cpu->map(base, 4 * page, 6);
+    }
+    using Buffer = std::array<uint8_t, 128>;
+    Buffer input{};
+    for (unsigned i = 0; i < input.size(); ++i) input[i] = uint8_t(i + 1);
+    for (unsigned size : {4, 8}) {
+        const uint8_t prefix = size == 4 ? 0xfa : 0xfb;
+        const uint8_t ops[]{
+            0xc5,0xfe,0x6f,0x07,             // vmovdqu ymm0,[rdi]
+            0xc5,prefix,0x10,0x47,0x20,      // vmovss/sd xmm0,[rdi+32]
+            0xc5,0xfe,0x7f,0x47,0x40,        // vmovdqu [rdi+64],ymm0
+            0xc5,prefix,0x11,0x47,0x60,      // vmovss/sd [rdi+96],xmm0
+            0xcc
+        };
+        for (auto* cpu : {ref.get(), candidate.get()}) cpu->write(pc, ops);
+        for (unsigned split : {0, 1, 2}) {
+            // Run the protected scalar store from its own entry, since
+            // the earlier packed store would otherwise fault first.
+            for (unsigned denied : {0, 64, 96}) {
+                if (split && denied == 96) continue;
+                const bool protect = denied != 0;
+                const auto entry = denied == 96 ? pc + 14 : pc;
+                auto run = [&](Engine& cpu) {
+                    cpu.write(base, input);
+                    if (protect) cpu.protect_data(base, 4 * page, 4);
+                    auto thread = cpu.create({.rip = entry, .rdi = base});
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    if (split) {
+                        auto boundary = cpu.run(thread, split, deadline);
+                        check(boundary.reason == Reason::budget && boundary.state.rip == pc + (split == 1 ? 4 : 9),
+                              "vector budget boundary");
+                    }
+                    auto result = cpu.run(thread, 128, deadline);
+                    if (protect) cpu.protect_data(base, 4 * page, 6);
+                    return result;
+                };
+                auto a = run(*ref);
+                // Isolate only the uninterrupted four moves and INT3.
+                // The wrapper rejects any delegation to the reference.
+                const bool profile = !split && !protect;
+                if (profile) candidate->profile_frame(size);
+                auto b = run(*candidate);
+                if (profile) candidate->profile_frame(size + 1);
+                check(a.reason == (protect ? Reason::fault : Reason::service) && a.reason == b.reason &&
+                      a.detail == b.detail && a.state.rip == b.state.rip && a.fault_address == b.fault_address,
+                      "vector exit mismatch");
+                if (protect) check(b.state.rip == pc + (denied == 64 ? 9 : 14) &&
+                                   b.fault_address == base + denied && b.detail == "write_protected",
+                                   "late vector fault or incorrect protection");
+                Buffer expected = input, left{}, right{};
+                if (!protect) {
+                    for (unsigned i = 0; i < 16; ++i) {
+                        expected[64 + i] = i < size ? input[32 + i] : 0;
+                        expected[80 + i] = input[16 + i]; // reference scalar loads preserve YMMH
+                    }
+                    for (unsigned i = 0; i < size; ++i) expected[96 + i] = input[32 + i];
+                }
+                ref->read(base, left);
+                candidate->read(base, right);
+                check(left == expected && right == expected, "vector upper lanes, width or partial store");
+            }
+        }
+    }
+}
+
+void extended_moves() {
+    constexpr uint64_t pc = 0x100000;
+    constexpr uint8_t ops[]{
+        0xc5,0xfc,0x10,0x47,1,           // vmovups ymm0,[rdi+1]
+        0xc4,0x61,0x7c,0x10,0x47,33,     // vmovups ymm8,[rdi+33]
+        0xc4,0x61,0x78,0x28,0xc0,        // vmovaps xmm8,xmm0
+        0xc5,0x7c,0x11,0x47,65,          // vmovups [rdi+65],ymm8
+        0xc5,0xfc,0x28,0xc8,             // vmovaps ymm1,ymm0
+        0xc5,0xf8,0x10,0x4f,33,          // vmovups xmm1,[rdi+33]
+        0xc5,0xf2,0x10,0xc8,             // vmovss xmm1,xmm1,xmm0
+        0xc5,0xfe,0x7f,0x4f,97,          // vmovdqu [rdi+97],ymm1
+        0xc5,0xf8,0x13,0x8f,129,0,0,0,   // vmovlps [rdi+129],xmm1
+        0xc4,0x61,0x79,0x13,0x87,137,0,0,0, // vmovlpd [rdi+137],xmm8
+        0xcc,
+    };
+    using Buffer = std::array<uint8_t,160>;
+    Buffer input{};
+    for (unsigned i = 0; i < input.size(); ++i) input[i] = uint8_t(i * 13 + 9);
+    Buffer expected = input;
+    for (unsigned i = 0; i < 32; ++i) {
+        // Legacy SSE delegation preserves YMMH on narrow moves.
+        expected[65+i] = input[(i < 16 ? 1 : 33) + i];
+        expected[97+i] = input[(i < 4 || i >= 16 ? 1 : 33) + i];
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        expected[129+i] = expected[97+i];
+        expected[137+i] = expected[65+i];
+    }
+    auto ref = unicorn(), trial = fexcore();
+    constexpr auto boundary = base + 4 * page;
+    for (auto* cpu : {ref.get(), trial.get()}) {
+        cpu->map(pc, page, 5);
+        cpu->map(base, 8 * page, 6);
+        cpu->write(pc, ops);
+        for (unsigned split = 0; split <= 10; ++split) {
+            cpu->write(base, input);
+            const auto id = cpu->create({.rip=pc, .rdi=base});
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            if (split) check(cpu->run(id, split, deadline).reason == Reason::budget, "extended move split");
+            const bool profile = cpu == trial.get() && !split;
+            if (profile) cpu->profile_frame(16);
+            const auto result = cpu->run(id, 128, deadline);
+            if (profile) cpu->profile_frame(17);
+            Buffer actual{};
+            cpu->read(base, actual);
+            check(result.reason == Reason::service && result.state.rip == pc + sizeof(ops) &&
+                  actual == expected, "unaligned vector moves or high lanes");
+        }
+        // Fill the writable page's tag first. A store crossing by one byte
+        // must delegate without modifying any part of either page.
+        constexpr uint8_t crossing[]{
+            0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
+            0xc5,0xfc,0x11,0x47,1,     // vmovups [rdi+1],ymm0
+            0xcc,
+        };
+        cpu->write(pc, crossing);
+        cpu->write(boundary - 32, input);
+        cpu->protect_data(boundary, 4 * page, 4);
+        const auto id = cpu->create({.rip=pc, .rdi=boundary - 32});
+        auto result = cpu->run(id, 128, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        Buffer actual{};
+        cpu->read(boundary - 32, actual);
+        check(result.reason == Reason::fault && result.state.rip == pc + 4 &&
+              result.detail == "write_protected" && result.fault_address == boundary - 31 &&
+              actual == input, "cross-page vector store bypassed protection");
+    }
+}
+
 void guest_store() {
     FexMemory m;
     auto cpu = shared_unicorn(m);
@@ -184,11 +466,16 @@ void guest_store() {
 }
 
 int main() try {
+    expired_poll();
     private_code();
     translations();
     backing();
     guest_store();
     word_moves();
+    dynamic_accesses();
+    immediate_groups();
+    vector_moves();
+    extended_moves();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     throw;

@@ -1,0 +1,108 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -79,2 +79,4 @@
+   virtual bool UsesInlineCheckedMoves() const { return false; }
++#define FEXCORE_CHECKED_MEMORY_V1 1
++  virtual uint64_t CheckedMemoryTable() const { return 0; }
+   virtual const CheckedMove* QueryCheckedMove(uint64_t) { return nullptr; }
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -369,2 +369,4 @@
+   void LEAOp(OpcodeArgs);
++  Ref CheckedMemoryPointer {};
++  bool CheckedMemoryOp(OpcodeArgs, unsigned Opcode);
+   bool CheckedMoveOp(OpcodeArgs);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4479,1 +4479,83 @@
++// Preflight FEX's decoded effective address before the opcode changes guest
++// registers or flags. Restrict the set to handlers which use DecodeAddress
++// exclusively, with a single memory operand and a statically known width.
++bool OpDispatchBuilder::CheckedMemoryOp(OpcodeArgs, unsigned Opcode) {
++  using namespace X86Tables::DecodeFlags;
++  if (!Is64BitMode || Op->OPRaw != Opcode || !(Op->Flags & FLAG_DECODED_MODRM) ||
++      (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_REP_PREFIX | FLAG_REPNE_PREFIX)) ||
++      !Op->TableInfo || !Op->TableInfo->OpcodeDispatcher.OpDispatch) {
++    return false;
++  }
++  switch (Opcode) {
++  case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x63: // MOV and MOVSXD
++  case 0x01: case 0x03: case 0x09: case 0x0B: // ADD, OR
++  case 0x21: case 0x23: case 0x29: case 0x2B: // AND, SUB
++  case 0x31: case 0x33: case 0x39: case 0x3B: case 0x85: // XOR, CMP, TEST
++    break;
++  default: return false;
++  }
++  auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  const auto Table = CTX->SyscallHandler->CheckedMemoryTable();
++  if (!Run || !Table || !Op->Src[1].IsNone() || !Op->Src[2].IsNone()) {
++    return false;
++  }
++  const bool MemDest = !Op->Dest.IsGPR();
++  const auto& Reg = MemDest ? Op->Src[0] : Op->Dest;
++  const auto& Mem = MemDest ? Op->Dest : Op->Src[0];
++  if (!Reg.IsGPR() || Reg.Data.GPR.GPR >= 16 ||
++      !(Mem.IsGPRDirect() || Mem.IsGPRIndirect() || Mem.IsSIB() || Mem.IsRIPRelative())) {
++    return false;
++  }
++  const bool Write = MemDest && Opcode != 0x39 && Opcode != 0x3B && Opcode != 0x85;
++  const unsigned Width = Opcode == 0x63 ? 4 : GetDstSize(Op);
++  if (Opcode == 0x63 ? (MemDest || GetDstSize(Op) != 8) : Width != GetSrcSize(Op)) {
++    return false;
++  }
++  if (Width != 1 && Width != 2 && Width != 4 && Width != 8) {
++    return false;
++  }
++
++  constexpr auto Word = OpSize::i64Bit;
++  const auto Permission = Write ? 6 : 4;
++  auto Address = [&]() {
++    auto Mode = DecodeAddress(Op, Mem, MemoryAccessType::DEFAULT, !Write);
++    return LoadEffectiveAddress(this, Mode, Word, false);
++  };
++  auto Slot = [&](Ref Addr) {
++    return Add(Word, Constant(Table), _Lshl(Word, _Bfe(Word, 8, 12, Addr), Constant(4)));
++  };
++  CalculateDeferredFlags();
++  Ref Addr = Address();
++  Ref Tag = _LoadMemGPR(Word, Slot(Addr), Word);
++  // Read permission accepts only ordinary R or RW data. Require RW for
++  // stores and read-modify-write. Alignment proves single-page containment.
++  if (!Write) {
++    Tag = _And(Word, Tag, Constant(~2ULL));
++  }
++  Ref Expected = _Or(Word, _And(Word, Addr, Constant(~4095ULL)), Constant(Permission));
++  Ref Bad = _Or(Word, _Xor(Word, Tag, Expected), _And(Word, Addr, Constant(Width - 1)));
++  auto Miss = CreateNewCodeBlockAfter(GetCurrentBlock());
++  auto Hit = CreateNewCodeBlockAfter(Miss);
++  CondJump(Bad, Miss, Hit, CondClass::NEQ);
++  SetCurrentCodeBlock(Miss);
++  StartNewBlock();
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultAddress)), Address(), Word);
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultWidth)), Constant(Width), Word);
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultPermission)), Constant(Permission), Word);
++  CheckedRefund(CheckedSuffix);
++  _StoreContextGPR(Word, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));
++  Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGSEGV, .TrapNumber = X86State::X86_TRAPNO_PF, .si_code = 0});
++
++  SetCurrentCodeBlock(Hit);
++  StartNewBlock();
++  // No guest instruction, mapping change or host callback can intervene
++  // here. Reconstruct the same address without any cross-block SSA edges.
++  Ref Checked = Address();
++  Ref Host = _LoadMemGPR(Word, Add(Word, Slot(Checked), 8), Word);
++  CheckedMemoryPointer = Add(Word, Host, _Bfe(Word, 12, 0, Checked));
++  (this->*Op->TableInfo->OpcodeDispatcher.OpDispatch)(Op);
++  CheckedMemoryPointer = {};
++  return true;
++}
++
+ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
+@@ -4483,2 +4565,7 @@
+   AddressMode A {};
++  if (CheckedMemoryPointer && !Operand.IsGPR()) {
++    A.Base = CheckedMemoryPointer;
++    A.AddrSize = OpSize::i64Bit;
++    return A;
++  }
+   A.Segment = GetSegment(Op->Flags);

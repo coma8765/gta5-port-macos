@@ -9,6 +9,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <charconv>
 #include <chrono>
 #include <mach/mach_time.h>
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <string_view>
 #include <string>
@@ -40,23 +43,45 @@ uint64_t ticks_to_ns(uint64_t ticks) {
     }();
     return static_cast<unsigned __int128>(ticks) * scale.numer / scale.denom;
 }
+bool continuous_requested() {
+    const char* v = std::getenv("PS5_FEX_CONTINUOUS");
+    return v && std::string_view(v) == "1";
+}
 struct ConfigLifetime {
     ConfigLifetime() {
         Config::Initialize();
         Config::Load();
         Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
+        if (continuous_requested()) {
+            const auto* multi = std::getenv("PS5_FEX_MULTIBLOCK");
+            Config::Set(Config::CONFIG_MULTIBLOCK, multi && std::string_view(multi) == "1" ? "1" : "0");
+        }
     }
     ~ConfigLifetime() { Config::Shutdown(); }
 };
 
 struct Hooks final : HLE::SyscallHandler {
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    FexMemory* guest{};
+    HLE::CheckedRun run{};
+    HLE::CheckedRun* GetCheckedRun() override { return guest ? &run : nullptr; }
+    uint64_t CheckedMemoryTable() const override { return guest ? guest->checked_table() : 0; }
+    const uint8_t* CheckedCodePage(uint64_t page) override {
+        return guest && !(page & 4095) ? guest->text(page) : nullptr;
+    }
+#endif
 #ifdef PS5_FEX_CHECKED_IR
 #if !defined(FEXCORE_INLINE_MOVE_V2) || FEXCORE_INLINE_MOVE_V2 != 1
 #error PS5_FEX_CHECKED_IR requires the FEX build with experiments/fex/runtime.patch
 #endif
     // Compile-time only. A private RIP always names one immutable recipe.
     std::unordered_map<uint64_t, HLE::CheckedMove> moves;
-    bool UsesInlineCheckedMoves() const override { return true; }
+    bool UsesInlineCheckedMoves() const override {
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+        if (guest) return false;
+#endif
+        return true;
+    }
     const HLE::CheckedMove* QueryCheckedMove(uint64_t pc) override {
         auto it = moves.find(pc);
         return it == moves.end() ? nullptr : &it->second;
@@ -67,7 +92,10 @@ struct Hooks final : HLE::SyscallHandler {
     uint64_t HandleSyscall(Core::CpuStateFrame*, HLE::SyscallArguments*) override {
         std::terminate(); // Unreachable in the admitted grammar.
     }
-    HLE::ExecutableRangeInfo QueryGuestExecutableRange(Core::InternalThreadState*, uint64_t) override {
+    HLE::ExecutableRangeInfo QueryGuestExecutableRange(Core::InternalThreadState*, uint64_t address) override {
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+        if (guest) return {address & ~4095ULL, 4096, false};
+#endif
         return {base, length, false};
     }
     std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(
@@ -586,13 +614,20 @@ struct FexExecutor::Impl {
              fallback_ns{}, fallback_calls{}, fex_ticks{}, block_exits{};
     uint64_t used{}, hits{}, native{}, calls{}, total{}, dispatches{}, fallback{}, elapsed{},
              start{}, before{}, native_ns{}, cold_ticks{}, budgets{}, callbacks{}, rejected{}, short_span{};
+    uint64_t refills{};
     bool aot{}, prepared{};
     FexProfile profile;
     uint64_t compiled{}, precompiled_insns{};
     struct Cost { uint64_t calls{}, instructions{}, ns{}; };
-    std::array<std::array<Cost, size_t(Decline::count)>, size_t(Policy::count)> costs{};
+    // The second half labels retained intervals with the historical probe
+    // boundary. These are exclusive buckets, never extra charges to profit
+    // or a claim that the skipped interval executed that particular opcode.
+    static constexpr size_t reason_count = size_t(Decline::count);
+    std::array<std::array<Cost, 2 * reason_count>, size_t(Policy::count)> costs{};
+    size_t retained_bucket = size_t(Decline::profit); // private adapter has no guest probe
     Cost* current{};
-    const bool profit = [] {
+    std::optional<uint64_t> coverage_after;
+    bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
     }();
@@ -619,7 +654,7 @@ struct FexExecutor::Impl {
 
     // Only classify the instruction at the declined PC. For a high-lane
     // guard the guarded move itself can be later in that fragment.
-    static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22;
+    static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22, map_0f = 1u << 24;
     static uint32_t leading_key(const uint8_t* src, unsigned span) {
         const unsigned end = std::min(span, 15u);
         unsigned mov_map = 1;
@@ -664,7 +699,8 @@ struct FexExecutor::Impl {
                 row += '"';
                 row += policies[i];
                 row += '.';
-                row += reasons[j];
+                if (j >= reason_count) row += "profit.";
+                row += reasons[j % reason_count];
                 row += "\":[";
                 row += std::to_string(c.calls) + "," + std::to_string(c.instructions) +
                        "," + std::to_string(c.ns) + "]";
@@ -698,7 +734,8 @@ struct FexExecutor::Impl {
         row.clear();
         for (const auto& [key, cost] : opcode_costs)
             append(key, cost, key & high_guard ? ".vex_move.high_guard" :
-                   key & unhandled_move ? ".vex_move.unhandled" : ".unsupported");
+                   key & unhandled_move ? ".vex_move.unhandled" :
+                   key & map_0f ? ".unsupported_0f" : ".unsupported");
         std::fprintf(stderr, "FEX_OPCODES %s {%s}\n", label.c_str(), row.c_str());
     }
 
@@ -740,7 +777,10 @@ struct FexExecutor::Impl {
                 if (profile_vex && slot)
                     slot->encoding = vex_key(src, span) | (decline == Decline::vex_move ? unhandled_move : 0);
                 break;
-            case 0x0f: decline = Decline::unsupported_0f; break;
+            case 0x0f:
+                decline = Decline::unsupported_0f;
+                if (profile_vex && slot) slot->encoding = leading_key(src, span);
+                break;
             case 0xf0: decline = Decline::unsupported_lock; break;
             default:
                 decline = Decline::unsupported;
@@ -936,8 +976,295 @@ struct FexExecutor::Impl {
         for (auto [visits, pc] : ranked) entries.push_back(pc);
         profile.save(entries);
     }
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    // Older dependencies reject every VEX prefix. For a VEX-capable
+    // frontend let the decoder decide which forms are safe.
+    static bool guest_vex_exit(uint8_t first) {
+#ifdef FEXCORE_CHECKED_VEX_V1
+        return false;
+#else
+        return first == 0xc4 || first == 0xc5;
+#endif
+    }
+
+    // Refuse only the backend transition. The untouched Unicorn context
+    // still performs its original fetch, stop, budget, cancellation, service
+    // and fault checks. No guest state or instruction charge is cached.
+    bool retained_primary(uc_engine* uc, Run& r) {
+        if (uc_reg_read(uc, UC_X86_REG_RIP, &r.pc) != UC_ERR_OK)
+            throw std::runtime_error("fex_guest_rip");
+        auto& slot = indexed(r.pc);
+        if (!slot.known || slot.pc != r.pc || !slot.primary_skip) return false;
+        --slot.primary_skip;
+        retained_bucket = reason_count + size_t(slot.decline);
+        ++skipped_primary;
+        r.decline = Decline::profit;
+        return true;
+    }
+
+    void train_guest_span(Run& r, uint64_t pc, uint64_t retired, uint64_t elapsed) {
+        // Same cost model as the private adapter. Charge the additional
+        // crossing for probes from live TCG. Only retry repeated exit PCs
+        // when the measured span paid for the next crossing as well.
+        ++samples;
+        const uint64_t work = retired * 4;
+        r.profitable_reentry = work > elapsed + 200;
+        auto& slot = indexed(pc);
+        if (!slot.known || slot.pc != pc) {
+            slot = {pc};
+            slot.known = true;
+        }
+        if (work > elapsed + (r.primary ? 0 : 200)) {
+            slot.short_runs = slot.hook_skip = slot.primary_skip = 0;
+            return;
+        }
+        // Require two short observations to avoid learning compilation
+        // cost. A zero-length unsupported probe can be skipped immediately.
+        if (!retired || slot.short_runs) {
+            // Exponentially back off persistently short spans, but keep
+            // probing periodically. A profitable sample resets both timers.
+            if (slot.short_runs < 3) ++slot.short_runs;
+            slot.hook_skip = 255;
+            if (r.primary) {
+                // The probe may have retired a prefix at this entry and
+                // declined at a different PC. Keep its cause with the
+                // primary timer, independent of later hook observations.
+                slot.decline = r.decline;
+                slot.primary_skip = !retired ? 255 : (32u << slot.short_runs) - 1;
+            }
+        } else ++slot.short_runs;
+    }
+
+    // The checked frontend uses guest RIP throughout. The engine owner
+    // serializes publication of mappings, code writes, and guest execution.
+    // Never dispatch a private fragment through the guest-address context.
+    Boundary continuous(uc_engine* uc, Run& r, uint32_t flags) {
+        auto& run = hooks.run;
+        auto& frame = *thread->CurrentFrame;
+        auto& cpu = frame.State;
+        const auto initial = r.remaining;
+        const auto entry = r.pc;
+        bool train = false;
+        const auto start = now();
+        bool imported = false;
+#ifdef FEXCORE_CHECKED_VEX_V1
+        // Keep full YMM values across linked blocks, deadline polls and
+        // checked refills. A fresh Unicorn handoff invalidates that residency.
+        run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
+#endif
+        fenv_t env;
+        auto leave = [&](Boundary boundary) {
+            if (imported) {
+                fesetenv(&env);
+                if (r.remaining != initial) {
+                    FexExit out{r.pc, flags, nullptr};
+                    FexRegs outputs{.write = 0xffff, .flags = true};
+#ifdef FEXCORE_CHECKED_VEX_V1
+                    outputs.vwrite = static_cast<uint16_t>(run.VectorDirty);
+#endif
+                    if (!transfer(uc, *ctx, thread, outputs, &out))
+                        throw std::runtime_error("fex_guest_export");
+                }
+            }
+            const auto elapsed = now() - start;
+            native_ns += elapsed;
+            if (profit && train) train_guest_span(r, entry, initial - r.remaining, elapsed);
+            return boundary;
+        };
+        auto decline = [&](Decline why) {
+            r.decline = why;
+            return leave(Boundary::fallback);
+        };
+        unsigned retries = 0;
+        for (;;) {
+            const auto* code = r.pc ? memory.text(r.pc) : nullptr;
+            if (!code) return decline(Decline::code_fetch);
+            if (r.pc == r.stop || r.pc == r.service) return leave(Boundary::stop);
+            if (!r.remaining) return leave(Boundary::budget);
+            if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
+                return leave(Boundary::cancelled);
+            const uint64_t until_poll = (r.remaining - 1) & 1023;
+            // Unicorn charges the instruction before testing the deadline,
+            // without retiring it. Hand off at the unchanged RIP and budget
+            // so its poll owns both the charge and the fallback counters.
+            if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
+                return decline(Decline::poll);
+            if (r.gpu_pending) return decline(Decline::memory_gpu);
+            if (*code == 0xcc) {
+                // A service needs the guest RIP advanced even on first entry.
+                if (!imported) {
+                    const uint64_t next = r.pc + 1;
+                    if (uc_reg_write(uc, UC_X86_REG_RIP, &next) != UC_ERR_OK)
+                        throw std::runtime_error("fex_guest_service");
+                }
+                ++r.pc;
+                --r.remaining;
+                ++services;
+                return leave(Boundary::service);
+            }
+            if (!imported) {
+                if (profit) {
+                    if (guest_vex_exit(*code)) {
+                        // No guest state has been imported or charged yet.
+                        // Attribute the resume to the actual rejected opcode.
+                        const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+                        const auto* bytes = code;
+                        const auto why = vex_reason(bytes, span);
+                        if (profile_vex) declined_key = vex_key(bytes, span) |
+                            (why == Decline::vex_move ? unhandled_move : 0);
+                        ++skipped_primary;
+                        return decline(why);
+                    }
+                }
+                fegetenv(&env);
+                if (!transfer(uc, *ctx, thread, {.read = 0xffff}, nullptr))
+                    throw std::runtime_error("fex_guest_import");
+                ctx->SetFlagsFromCompactedEFLAGS(thread, flags);
+                imported = true;
+            }
+            // The current deadline poll just succeeded. The next one
+            // precedes the instruction 1024 charges from here.
+            const uint64_t limit = until_poll ? until_poll : std::min<uint64_t>(1024, r.remaining);
+            run.Remaining = limit;
+            run.Stop = r.stop;
+            run.Service = r.service;
+            run.Cancelled = &r.cancelled;
+            run.FaultWidth = run.GuardExit = run.Entered = 0;
+            frame.SynchronousFaultData = {};
+            cpu.rip = r.pc;
+            const auto compiled = run.CompiledBlocks;
+            const auto t = mach_absolute_time();
+            ctx->ExecuteThread(thread);
+            const auto ticks = mach_absolute_time() - t;
+            fex_ticks += ticks;
+            ++calls;
+            if (compiled == run.CompiledBlocks) ++hits;
+            else cold_ticks += ticks;
+            used = run.CompiledBlocks;
+            block_exits += run.Entered;
+            if (run.Entered) chained += run.Entered - 1;
+            if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
+            const auto retired = limit - run.Remaining;
+            native += retired;
+            r.remaining -= retired;
+            r.pc = cpu.rip;
+            if (retired) retries = 0;
+
+            const auto trap = frame.SynchronousFaultData.TrapNo;
+            if (trap == 14) {
+                const auto addr = run.FaultAddress, size = run.FaultWidth;
+                const auto access = run.FaultPermission & ~8ULL;
+                const bool store = access == 6;
+                const bool unaligned = run.FaultPermission & 8;
+                if (!std::has_single_bit(size) || size > 32 || (!store && access != 4))
+                    throw std::runtime_error("fex_guest_fault");
+                // The opt-in bit applies only to IR which emits a checked
+                // unaligned operation. Every refill still fits one page.
+                if ((addr & 4095) > 4096 - size || (!unaligned && (addr & (size - 1)))) {
+                    // Pointer alignment varies with guest inputs. Throttle
+                    // only failed probes from live TCG after two misses at
+                    // this entry. Never cache an address or a fault, and
+                    // leave primary and linked executions unconditional.
+                    if (profit && !r.primary && initial == r.remaining) {
+                        auto& slot = indexed(entry);
+                        if (slot.known && slot.pc == entry && ++slot.skip >= 2) {
+                            slot.skip = 0;
+                            slot.hook_skip = 7;
+                        }
+                    }
+                    return decline(Decline::memory_alignment);
+                }
+                // Refill only ordinary memory. Never replay a committed
+                // prefix or continue after a second miss without progress.
+                ++refused;
+                if (++retries > 1 || !(store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size)))
+                    return decline(store ? Decline::memory_write : Decline::memory_read);
+                ++refills;
+                continue;
+            }
+            if (trap != 3) throw std::runtime_error("fex_guest_exit");
+#ifdef FEXCORE_CHECKED_VEX_V1
+            if (run.VectorRequest) {
+                const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
+                if (missing == (1ULL << 17)) return decline(Decline::fp_input);
+                // Corrected operations require sticky precision. The
+                // reference delegates legacy SSE operations without writing
+                // MXCSR, so those require only the common control mode.
+                constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
+                if (missing & (sticky | legacy)) {
+                    uint32_t mxcsr{};
+                    uint64_t fpcr{};
+                    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+                    if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
+                        throw std::runtime_error("fex_guest_mxcsr");
+                    if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
+                        return decline(Decline::fp_mode);
+                }
+                if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
+                    !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
+                    throw std::runtime_error("fex_guest_vector_import");
+                run.VectorLive |= missing;
+                run.VectorRequest = 0;
+                continue;
+            }
+#endif
+            if (!run.Remaining || (r.pc && (r.pc == r.stop || r.pc == r.service)) ||
+                std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) continue;
+            const auto* next = r.pc ? memory.text(r.pc) : nullptr;
+            if (!next) return decline(Decline::code_fetch);
+            const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+            if (*next == 0xcc) continue;
+            if (run.GuardExit) {
+                ++short_span;
+                if (run.GuardExit == 2)
+                    return decline(Decline::checkpoint);
+                return decline(run.Remaining == r.remaining ? Decline::budget : Decline::poll);
+            }
+            ++rejected;
+            // Only permanent decoder boundaries train the cost model.
+            // Never learn from stops, short budgets, or faulting RAM.
+            train = true;
+            auto& hint = indexed(r.pc);
+            if (!hint.known || hint.pc != r.pc) {
+                hint = {r.pc};
+                hint.known = true;
+            }
+            hint.skip = profit ? 0 : 63;
+            // This exact entry reached the decoder's unsupported exit.
+            // Avoid probing it from every correction callback. Never use
+            // a rejection to suppress execution inside a linked FEX block.
+            hint.hook_skip = 255;
+            declined_key = profile_vex ? leading_key(next, span) : 0;
+            if (*next == 0xc4 || *next == 0xc5) {
+                const auto why = vex_reason(next, span);
+                if (why == Decline::vex_move) declined_key |= unhandled_move;
+                return decline(why);
+            }
+            return decline(*next == 0x0f ? Decline::unsupported_0f :
+                           *next == 0xf0 ? Decline::unsupported_lock : Decline::unsupported);
+        }
+    }
+#endif
     explicit Impl(FexMemory& m, bool ahead) : memory(m), aot(ahead) {
         static ConfigLifetime config;
+        if (continuous_requested() && !ahead) {
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+            hooks.guest = &m;
+            const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
+            if (coverage && std::string_view(coverage) == "1") {
+                uint64_t after = 0;
+                if (const auto* value = std::getenv("PS5_FEX_COVERAGE_AFTER")) {
+                    const auto* end = value + std::strlen(value);
+                    const auto result = std::from_chars(value, end, after);
+                    if (result.ec != std::errc{} || result.ptr != end)
+                        throw std::invalid_argument("invalid_fex_coverage_after");
+                }
+                coverage_after = after;
+            }
+#else
+            throw std::runtime_error("fex_checked_frontend_unavailable");
+#endif
+        }
         HostFeatures features{};
         features.SupportsAVX = true;
         ctx = Context::Context::CreateNewContext(features);
@@ -962,6 +1289,9 @@ struct FexExecutor::Impl {
             try { persist(); } catch (...) { std::fprintf(stderr, "FEX_PROFILE save_failed\n"); }
             std::fprintf(stderr, "FEX_AOT instructions=%llu\n", precompiled_insns);
         }
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+        if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
+#endif
         ctx->DestroyThread(thread);
         std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
             "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu memory_links=%llu fallthrough_links=%llu triples=%llu packed_ops=%llu\n",
@@ -991,11 +1321,38 @@ void FexExecutor::invalidate() {
     // Content-interned private bytes stay valid. Both positive and negative
     // guest-PC lookups, including cached branch edges, must be discarded.
     impl->slots.fill({});
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
+#endif
+}
+
+bool FexExecutor::enable_coverage(uint64_t sequence) {
+    if (!impl->coverage_after || sequence < *impl->coverage_after) return false;
+    // A diagnostic sample must probe even historically unprofitable PCs.
+    impl->profit = false;
+#ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
+    const auto* precise = std::getenv("PS5_FEX_PRECISE_POLLS");
+    if (!precise || std::string_view(precise) != "0") {
+        // Reservations are baked into the generated code. At delayed
+        // activation discard every old link before compiling precise guards.
+        if (impl->used) impl->ctx->ClearCodeCache(impl->thread);
+        impl->hooks.run.PrecisePolls = true;
+    }
+#endif
+    std::fprintf(stderr, "FEX_COVERAGE after=%llu timing=excluded\n", sequence);
+    return true;
 }
 
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
     x.report(std::to_string(sequence));
+#ifdef FEXCORE_CHECKED_METRICS_V1
+    if (x.hooks.guest) {
+        const auto& run = x.hooks.run;
+        std::fprintf(stderr, "FEX_COMPILE %llu %llu %llu %llu %llu\n",
+                     sequence, run.CompiledBlocks, run.CompileNS, run.EmittedBytes, x.refills);
+    }
+#endif
     std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu"
 #ifdef PS5_FEX_CHECKED_IR
         " %llu %llu %llu %llu"
@@ -1035,6 +1392,30 @@ bool FexExecutor::entry(uint64_t pc) {
     auto& x = *impl;
     ++x.callbacks;
     auto& indexed = x.indexed(pc);
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    if (x.hooks.guest) {
+        if (indexed.known && indexed.pc == pc) {
+            auto& cooldown = x.profit ? indexed.hook_skip : indexed.skip;
+            if (cooldown) {
+                --cooldown;
+                if (x.profit) ++x.skipped_hook;
+                return false;
+            }
+        }
+        const auto* text = pc ? x.memory.text(pc) : nullptr;
+        if (!text) return false;
+        const auto first = *text;
+        if (x.profit && Impl::guest_vex_exit(first)) {
+            ++x.skipped_hook;
+            return false;
+        }
+        if (!indexed.known || indexed.pc != pc) {
+            indexed = {pc};
+            indexed.known = true;
+        }
+        return first != 0xcc;
+    }
+#endif
     const bool cached = indexed.known && indexed.pc == pc;
     const auto* code = cached && indexed.text ? indexed.text : x.memory.lookup(pc, 1, 1);
     // Unicorn already has a checked service exit. Avoid paying for an
@@ -1066,10 +1447,12 @@ void FexExecutor::observe_reentry(uint64_t pc, uint64_t instructions) {
 }
 
 void FexExecutor::select_fallback(Decline why, Policy policy) {
-    impl->current = &impl->costs[size_t(policy)][size_t(why)];
+    const auto bucket = why == Decline::profit ? impl->retained_bucket : size_t(why);
+    impl->current = &impl->costs[size_t(policy)][bucket];
     if (impl->profile_vex) {
         const auto key = impl->declined_key | (uint32_t(policy) << 20);
         impl->current_vex = why == Decline::unsupported_vex ? &impl->vex_costs[key] :
+            why == Decline::unsupported_0f ? &impl->opcode_costs[key | Impl::map_0f] :
             (why == Decline::unsupported || why == Decline::vex_move) ? &impl->opcode_costs[key] : nullptr;
     }
 }
@@ -1103,10 +1486,22 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     bool have_mxcsr = false, changed_fp = false;
     constexpr int ids[]{UC_X86_REG_RIP, UC_X86_REG_EFLAGS};
     void* inputs[]{&r.pc, &flags};
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    if (x.hooks.guest && x.profit && r.primary) {
+        // Most measured entries are retained. Decide before reconstructing
+        // lazy flags, reading code, starting timers or touching FEX state.
+        if (x.retained_primary(uc, r)) return Boundary::fallback;
+        if (uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK)
+            throw std::runtime_error("fex_guest_flags");
+    } else
+#endif
     if (uc_reg_read_batch(uc, ids, inputs, 2) != UC_ERR_OK)
         throw std::runtime_error("fex_entry");
     const auto entry_budget = r.remaining;
     if (flags & 0x100) { r.decline = Decline::single_step; return Boundary::fallback; }
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    if (x.hooks.guest) return x.continuous(uc, r, flags);
+#endif
     const auto entry_pc = r.pc;
     const auto entry_calls = x.calls;
     const auto entry_fp = x.fp_insns;
@@ -1186,8 +1581,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
             return finish(Boundary::cancelled);
         const uint64_t until_poll = (r.remaining - 1) & 1023;
+        // As in continuous(), let the reference charge the expired poll.
         if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
-            return finish(Boundary::deadline);
+            return decline(Decline::poll);
         if (*code == 0xcc) {
             ++x.services;
             --r.remaining;

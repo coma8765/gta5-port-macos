@@ -1,0 +1,16 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -49,2 +49,3 @@
+   uint64_t FaultAddress{}, FaultWidth{}, FaultPermission{}, CompiledBlocks{};
++  uint64_t Entered{}, GuardExit{};
+ };
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -188,2 +188,3 @@
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->GuardExit)), Constant(1), Word);
+   _StoreContextGPR(Word, _EntrypointOffset(Word, PC - Entry), offsetof(Core::CPUState, rip));
+   Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0});
+@@ -193,2 +194,3 @@
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Entered)), Add(Word, Read(&Run->Entered), Constant(1)), Word);
+   _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Remaining)), Sub(Word, Read(&Run->Remaining), Constant(Count)), Word);
+ }

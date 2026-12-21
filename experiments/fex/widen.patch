@@ -1,0 +1,79 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -468,4 +468,34 @@
+     return CheckedMode::Native;
+   }
++  // MOVZX/MOVSX use the second opcode byte. A primary BE/BF is MOV
++  // immediate and must never reach the narrow memory path.
++  const bool Extend = Opcode == 0x0f && I + 2 < Op->InstSize &&
++                      (Bytes[I + 1] == 0xb6 || Bytes[I + 1] == 0xb7 ||
++                       Bytes[I + 1] == 0xbe || Bytes[I + 1] == 0xbf);
++  if (Extend || Opcode == 0x63 || Opcode == 0xc6) {
++    const unsigned Code = Extend ? Bytes[I + 1] : Opcode;
++    const unsigned RMIndex = I + 1 + Extend;
++    const bool Store = Code == 0xc6;
++    if (!Is64BitMode || RMIndex + Store >= Op->InstSize || Code != Op->OPRaw ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        Bytes[RMIndex] != Op->ModRM || !Op->Src[2].IsNone()) return Stop();
++    if (Store) {
++      // Only group 11 /0. In particular C6 F8 ib is XABORT.
++      if ((Op->ModRM & 0x38) || !Op->Src[1].IsLiteral() ||
++          GetSrcSize(Op) != 1 || GetDstSize(Op) != 1) return Stop();
++    } else {
++      const unsigned Width = I && (Bytes[0] & 8) ? 8 : 4;
++      if (!Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR >= 16 || !Op->Src[1].IsNone() ||
++          GetDstSize(Op) != (Extend ? Width : 8) ||
++          GetSrcSize(Op) != (Extend ? 1u + (Code & 1) : Width)) return Stop();
++    }
++    if (Op->ModRM >= 0xc0) {
++      const auto& Reg = Store ? Op->Dest : Op->Src[0];
++      if (Op->InstSize != RMIndex + 1 + Store || !Reg.IsGPR() || Reg.Data.GPR.GPR >= 16) return Stop();
++      return CheckedMode::Native;
++    }
++    CheckedSuffix = Suffix;
++    return CheckedMemoryOp(Op, Code) ? CheckedMode::Memory : Stop();
++  }
+   if (Opcode != Op->OPRaw) return Stop();
+   if ((Opcode & 0xf0) == 0x50 || (!I && (Opcode == 0xe8 || Opcode == 0xc3 || Opcode == 0xc2))) {
+@@ -500,5 +530,5 @@
+     if (ModRM >= 0xc0) return CheckedMode::Native;
+     [[fallthrough]];
+-  case 0x88: case 0x8a: case 0x63:
++  case 0x88: case 0x8a:
+ #ifdef FEXCORE_CHECKED_MEMORY_V1
+     CheckedSuffix = Suffix;
+@@ -4897,5 +4927,6 @@
+   }
+   switch (Opcode) {
+-  case 0x81: case 0x83: case 0xC7: // Immediate ALU, CMP and MOV
++  case 0xB6: case 0xB7: case 0xBE: case 0xBF: // Secondary MOVZX and MOVSX
++  case 0x81: case 0x83: case 0xC6: case 0xC7: // Immediate ALU, CMP and MOV
+   case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x63: // MOV and MOVSXD
+   case 0x01: case 0x03: case 0x09: case 0x0B: // ADD, OR
+@@ -4907,5 +4938,6 @@
+   auto* Run = CTX->SyscallHandler->GetCheckedRun();
+   const auto Table = CTX->SyscallHandler->CheckedMemoryTable();
+-  const bool Immediate = Opcode == 0x81 || Opcode == 0x83 || Opcode == 0xC7;
++  const bool MoveImmediate = Opcode == 0xC6 || Opcode == 0xC7;
++  const bool Immediate = Opcode == 0x81 || Opcode == 0x83 || MoveImmediate;
+   const unsigned Group = (Op->ModRM >> 3) & 7;
+   if (!Run || !Table || !Op->Src[2].IsNone()) {
+@@ -4916,5 +4948,5 @@
+   if (Immediate) {
+     if (Op->Dest.IsGPR() || !Op->Src[1].IsLiteral() ||
+-        (Opcode == 0xC7 ? Group != 0 : (Group == 2 || Group == 3))) return false;
++        (MoveImmediate ? Group != 0 : (Group == 2 || Group == 3))) return false;
+   } else if (!Op->Src[1].IsNone()) {
+     return false;
+@@ -4929,6 +4961,9 @@
+   const bool Write = MemDest && Opcode != 0x39 && Opcode != 0x3B && Opcode != 0x85 &&
+                      !(Immediate && Group == 7);
+-  const unsigned Width = Opcode == 0x63 ? 4 : GetDstSize(Op);
+-  if (Opcode == 0x63 ? (MemDest || GetDstSize(Op) != 8) : Width != GetSrcSize(Op)) {
++  // MOVSXDOp clamps the source to 32 bits even when REX.W requests
++  // a 64-bit result. MOVSX and MOVZX read only the decoded source width.
++  const bool Extend = Opcode == 0xB6 || Opcode == 0xB7 || Opcode == 0xBE || Opcode == 0xBF;
++  const unsigned Width = Opcode == 0x63 ? 4 : GetSrcSize(Op);
++  if ((Extend || Opcode == 0x63) ? MemDest : Width != GetDstSize(Op)) {
+     return false;
+   }
