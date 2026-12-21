@@ -114,6 +114,25 @@ int main(int argc, char** argv) {
             throw std::runtime_error("JIT cache rollover state");
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--groups") {
+        // Rotate through carry by CL, register and memory forms.
+        constexpr uint8_t probes[]{0xd3,0xd0,0xcc, 0xd3,0x1f,0xcc};
+        for (auto* cpu : {ref.get(), trial.get()}) {
+            cpu->map(code, 4096, 5);
+            cpu->map(far_target, 4096, 6);
+            cpu->write(code, probes);
+        }
+        for (unsigned offset : {0, 3}) {
+            auto run = [&](Engine& cpu) {
+                auto id = cpu.create({.rip=code + offset, .rax=19, .rcx=1, .rdi=far_target});
+                return cpu.run(id, 128, std::chrono::steady_clock::now() + 3s);
+            };
+            auto a = run(*ref), b = run(*trial);
+            if (a.reason != Reason::service || state(a) != state(b))
+                throw std::runtime_error("group interval state mismatch");
+        }
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--retained") {
         // Independent zero-length probes train two slots. Repeat them in
         // the same order to expose accidental sharing of the last decline.

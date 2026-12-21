@@ -59,6 +59,15 @@ for index, key in enumerate(("fallback_calls", "fallback_instructions", "fallbac
     if sum(c[index] for c in costs.values()) != stats[key]:
         raise RuntimeError(f"retained interval mismatch for {key}")
 
+probe = subprocess.run([sys.argv[1], "--groups"], stderr=subprocess.PIPE, text=True, check=True,
+                       env={**os.environ, "PS5_FEX_PRIMARY": "1", "PS5_FEX_COVERAGE": "0",
+                            "PS5_FEX_VEX_PROFILE": "1"})
+groups = record("FEX_OPCODES total ")
+if set(groups) != {"normal.unsupported.opd3.ext2.reg", "normal.unsupported.opd3.ext3.mem"}:
+    raise RuntimeError(f"incorrect group attribution {groups}")
+if [sum(c[i] for c in groups.values()) for i in range(3)] != record("FEX_FALLBACK total ")["normal.unsupported"]:
+    raise RuntimeError("group cost totals changed")
+
 # A nested ClearCache used to restore execute mode while CompileCode was
 # still copying code. Require actual generation past the initial cache.
 roll = subprocess.run([sys.argv[1], "--rollover"], stderr=subprocess.PIPE, text=True)
