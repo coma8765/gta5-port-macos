@@ -81,14 +81,16 @@ if emitted <= 16 * 1024 * 1024 or counters["native_instructions"] != 192 * 1024 
     raise RuntimeError("missing native code cache rollover")
 
 # Exercise ordinary hooks immediately and checked TCG after warming retention.
-for option, after, primary, banks in (("--coverage", 0, False, False),
-                                     ("--coverage-guarded", 2, False, False),
-                                     ("--coverage-guarded", 0, True, True),
-                                     ("--coverage", 0, True, False),
-                                     ("--prefix", 0, True, False),
-                                     ("--prefix", 0, True, True)):
+prefix_counts = {}
+for option, after, primary, banks, counters_only in (
+        ("--coverage", 0, False, False, False),
+        ("--coverage-guarded", 2, False, False, False),
+        ("--coverage-guarded", 0, True, True, False),
+        ("--coverage", 0, True, False, True),
+        ("--prefix", 0, True, False, True),
+        ("--prefix", 0, True, True, False),
+        ("--prefix", 0, True, True, True)):
     prefix = option == "--prefix"
-    counters_only = primary and not banks
     diagnostic = subprocess.run(
         [sys.argv[1], option], stderr=subprocess.PIPE, text=True,
         env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_COVERAGE": str(int(not primary)),
@@ -104,9 +106,20 @@ for option, after, primary, banks in (("--coverage", 0, False, False),
     if lines.count("FEX_PREFIX_POLLS 1") != int(prefix):
         raise RuntimeError("prefix reservation activation")
     samples = {}
+    execution = {}
+    detailed = False
     for line in lines:
         if line.startswith("FEX_FRAME "):
             seq, *values = map(int, line.split()[1:])
+            # Dispatch, residual, cold, ExecuteThread, fallback and run clocks.
+            if counters_only and any(values[i] for i in (3, 5, 11, 16, 17, 19)):
+                raise RuntimeError(f"unexpected detailed clocks at frame {seq}")
+            if values[14] <= 0:
+                raise RuntimeError("thread CPU clock missing")
+            detailed |= values[16] > 0 and values[19] > 0
+            # Compare charged/native instructions, runs, budgets, callbacks,
+            # rejections, fallback calls, helpers and services, independent of clock policy.
+            execution[seq] = tuple(values[i] for i in (0, 1, 6, 7, 8, 12, 18, 20, 21))
             samples[seq] = values[0], values[1], values[18]  # charged, native, fallback calls
     checks = [(3, (201, 120, 80)), (4, (4, 1, 2)), (5, (22, 19, 0))]
     if prefix:
@@ -127,3 +140,14 @@ for option, after, primary, banks in (("--coverage", 0, False, False),
         raise RuntimeError("wrong timing policy")
     if counters_only and (totals["fallback_ns"] or totals["native_ns"] or totals["cold_ns"]):
         raise RuntimeError("unexpected per-dispatch clock data")
+    skipped = [s for s in lines if s.startswith("FEX_TIMING_SKIPPED_RUNS ")]
+    expected_skips = [f"FEX_TIMING_SKIPPED_RUNS {totals['dispatches']}"] if counters_only else []
+    if skipped != expected_skips or totals["dispatches"] <= 0:
+        raise RuntimeError(f"incorrect skipped run clock count {skipped}")
+    if prefix and banks:
+        if not counters_only and not detailed:
+            raise RuntimeError("missing detailed ExecuteThread or run timing")
+        prefix_counts[counters_only] = execution
+
+if prefix_counts[True] != prefix_counts[False]:
+    raise RuntimeError("timing policy changed prefix execution counts")
