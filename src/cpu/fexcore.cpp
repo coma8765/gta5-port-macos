@@ -632,6 +632,11 @@ struct FexExecutor::Impl {
         const auto* option = std::getenv("PS5_FEX_FP_HELPER");
         return option && std::string_view(option) == "1";
     }();
+    bool dirty_gprs{};
+    // Advisory YMM input masks only. Even a collision or changed code can
+    // only prefetch extra fresh registers. The IR guards still catch misses.
+    using VectorHints = std::array<uint16_t, 4096>;
+    std::unique_ptr<VectorHints> vector_hints;
     bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
@@ -1067,11 +1072,15 @@ struct FexExecutor::Impl {
         bool train = false;
         const auto start = detailed_timing ? now() : 0;
         bool imported = false;
+        // Valid only after import and only until this continuous call exits.
+        uint64_t entry_gprs[16];
 #ifdef FEXCORE_CHECKED_VEX_V1
         // Keep full YMM values across linked blocks, deadline polls and
         // checked refills. A fresh Unicorn handoff invalidates that residency.
         FexFPHelper fp;
         run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
+        auto* const vector_hint = vector_hints
+            ? &(*vector_hints)[(entry ^ (entry >> 12)) % vector_hints->size()] : nullptr;
 #endif
         fenv_t env;
         auto leave = [&](Boundary boundary) {
@@ -1080,6 +1089,13 @@ struct FexExecutor::Impl {
                 if (r.remaining != initial) {
                     FexExit out{r.pc, flags, nullptr};
                     FexRegs outputs{.write = 0xffff, .flags = true, .banks = banks};
+                    if (dirty_gprs) {
+                        // Unicorn is paused for this entire interval. A GPR
+                        // restored to its entry bits needs no write either.
+                        outputs.write = 0;
+                        for (unsigned i = 0; i < 16; ++i)
+                            if (cpu.gregs[i] != entry_gprs[i]) outputs.write |= 1u << i;
+                    }
 #ifdef FEXCORE_CHECKED_VEX_V1
                     outputs.vwrite = static_cast<uint16_t>(run.VectorDirty);
                     if (fp.changed) out.mxcsr = &fp.mxcsr;
@@ -1140,15 +1156,20 @@ struct FexExecutor::Impl {
                     }
                 }
                 fegetenv(&env);
-                // One paused-context transfer avoids repeated vector-import
-                // exits. The dirty mask still limits export to written lanes.
+                // Fetch hinted inputs alongside GPRs from this paused context.
+                // Without hints, keep the existing eager bank or lazy batch policy.
                 FexRegs inputs{.read = 0xffff, .banks = banks};
 #ifdef FEXCORE_CHECKED_VEX_V1
-                if (banks) inputs.vread = 0xffff;
-                run.VectorLive = inputs.vread;
+                if (vector_hint) inputs.vread = *vector_hint;
+                else if (banks) inputs.vread = 0xffff;
 #endif
                 if (!transfer(uc, *ctx, thread, inputs, nullptr))
                     throw std::runtime_error("fex_guest_import");
+#ifdef FEXCORE_CHECKED_VEX_V1
+                run.VectorLive = inputs.vread;
+#endif
+                static_assert(sizeof(entry_gprs) == sizeof(cpu.gregs));
+                if (dirty_gprs) std::memcpy(entry_gprs, cpu.gregs, sizeof(entry_gprs));
                 ctx->SetFlagsFromCompactedEFLAGS(thread, flags);
                 imported = true;
             }
@@ -1263,6 +1284,9 @@ struct FexExecutor::Impl {
                 if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
                     !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
                     throw std::runtime_error("fex_guest_vector_import");
+                // Never predict MXCSR/FPCR guards or mark an unimported
+                // register live. Dirty outputs already satisfy their reads.
+                if (vector_hint) *vector_hint |= static_cast<uint16_t>(missing);
                 run.VectorLive |= missing;
                 run.VectorRequest = 0;
                 continue;
@@ -1319,6 +1343,14 @@ struct FexExecutor::Impl {
             primary_execution = primary && std::string_view(primary) == "1";
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
             banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
+            const auto* dirty = std::getenv("PS5_FEX_DIRTY_GPRS");
+            dirty_gprs = dirty && std::string_view(dirty) == "1";
+#ifdef FEXCORE_CHECKED_VEX_V1
+            const auto* lazy = std::getenv("PS5_FEX_VECTOR_HINTS");
+            if (lazy && std::string_view(lazy) == "1") vector_hints = std::make_unique<VectorHints>();
+#endif
+            if (dirty_gprs || vector_hints)
+                std::fprintf(stderr, "FEX_BANK_REUSE vector_hints=%d dirty_gprs=%d\n", !!vector_hints, dirty_gprs);
             if (primary_execution) {
                 profit = false;
                 // Deadline polls and the outer engine timer are independent.
@@ -1410,6 +1442,7 @@ void FexExecutor::invalidate() {
     // Content-interned private bytes stay valid. Both positive and negative
     // guest-PC lookups, including cached branch edges, must be discarded.
     impl->slots.fill({});
+    if (impl->vector_hints) impl->vector_hints->fill(0);
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
 #endif
