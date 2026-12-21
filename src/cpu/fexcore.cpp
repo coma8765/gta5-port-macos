@@ -1183,15 +1183,20 @@ struct FexExecutor::Impl {
             if (run.VectorRequest) {
                 const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
                 if (missing == (1ULL << 17)) return decline(Decline::fp_input);
-                if (missing & (1ULL << 16)) {
+                // Corrected operations require sticky precision. The
+                // reference delegates legacy SSE operations without writing
+                // MXCSR, so those require only the common control mode.
+                constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
+                if (missing & (sticky | legacy)) {
                     uint32_t mxcsr{};
                     uint64_t fpcr{};
                     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
                     if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
                         throw std::runtime_error("fex_guest_mxcsr");
-                    if (fpcr || (mxcsr & ~31u) != 0x1fa0) return decline(Decline::fp_mode);
+                    if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
+                        return decline(Decline::fp_mode);
                 }
-                if (!missing || missing > 0x1ffff ||
+                if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
                     !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
                     throw std::runtime_error("fex_guest_vector_import");
                 run.VectorLive |= missing;
