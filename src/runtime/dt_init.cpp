@@ -31,6 +31,7 @@
 #include "runtime/agc_payload.hpp"
 #include "runtime/agc_interpolant.hpp"
 #include "runtime/dynamic_import.hpp"
+#include "runtime/service_profile.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/stream_copy.hpp"
@@ -608,17 +609,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         event = dispatch({}, ret);
         return false;
     };
+    ServiceProfile profile(engine);
     auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
                                     const char* bad_return) {
         // Launch suspends the caller at its trap. Only _Release can
         // enable that caller's RET after the worker owns its arguments.
         if (waiting_parent && waiting_parent->thread == event.thread) return true;
         if (joining && joining->thread == event.thread) return true;
-        engine.set_rax(event.thread, status);
+        profile.set_rax(event.thread, status);
         last_state.rax = status;
         // Only a verified ordinary service may request this shortcut. The
         // separate submission path continues to execute its guest RET.
-        event = dispatch({}, ret, returned_dcbs ? &event : nullptr);
+        {
+            auto timer = profile.time_return();
+            event = dispatch({}, ret, returned_dcbs ? &event : nullptr);
+        }
         if (event.exit.reason != cpu::Reason::stopped) return false;
         const auto& after = event.exit.state;
         if (after.rip != ret || after.rsp != before.rsp + 8 ||
@@ -653,15 +658,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::scalar_math: {
             const auto& [op, match] = math_bindings.at(operation);
             return run(match, [&](const auto& args) {
-                const double b = op == services::MathOp::pow ? engine.double_arg(event.thread, 1) : 0;
-                engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
+                const double b = op == services::MathOp::pow ? profile.double_arg(event.thread, 1) : 0;
+                profile.set_double_result(event.thread, services::guest_math(op, profile.double_arg(event.thread), b));
                 return args.rax;
             });
         }
         case Service::float_math: {
             const auto& import = services::float_math_imports.at(operation);
             return run(import.matches, [&](const auto& args) {
-                const auto [value, second] = engine.scalar_args(event.thread);
+                const auto [value, second] = profile.scalar_args(event.thread);
                 if (import.operation == services::FloatMathOp::sincos) {
                     services::guest_sincosf(engine.memory(), value, args.rdi, args.rsi);
                     return args.rax;
@@ -669,21 +674,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto result = import.operation == services::FloatMathOp::frexp
                     ? services::guest_frexpf(engine.memory(), value, args.rdi)
                     : services::guest_float_math(import.operation, value, second, args.rdi);
-                engine.set_scalar_result(event.thread, result);
+                profile.set_scalar_result(event.thread, result);
                 return args.rax;
             });
         }
         case Service::ldexp:
             return run(services::ldexp_binding, [&](const auto& args) {
-                engine.set_double_result(event.thread, services::guest_ldexp(engine.double_arg(event.thread), args.rdi));
+                profile.set_double_result(event.thread, services::guest_ldexp(profile.double_arg(event.thread), args.rdi));
                 return args.rax;
             });
         case Service::powf:
             return run(services::powf_binding, [&](const auto& args) {
-                const auto [base, exponent] = engine.scalar_args(event.thread);
+                const auto [base, exponent] = profile.scalar_args(event.thread);
                 // Live gameplay uses libc powf semantics, including zero bases and
                 // signed integer powers. Keep the bounded constructor checks separate.
-                engine.set_scalar_result(event.thread, dynamic_agc ? std::pow(base, exponent)
+                profile.set_scalar_result(event.thread, dynamic_agc ? std::pow(base, exponent)
                                                                   : services::guest_powf(base, exponent));
                 return args.rax;
             });
@@ -691,10 +696,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::cosf: {
             const bool sine = service == Service::sinf;
             return run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
-                const auto value = engine.scalar_args(event.thread)[0];
+                const auto value = profile.scalar_args(event.thread)[0];
                 if (scalar_trace && sine)
                     scalar_trace(returned_dcbs + 1, stack_word(engine, event.exit.state.rsp), true, value, 0);
-                engine.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
+                profile.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
                 return args.rax;
             });
         }
@@ -702,10 +707,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::remainderf: {
             const auto mod = service == Service::fmodf;
             return run(mod ? services::fmodf_binding : services::remainderf_binding, [&](const auto& args) {
-                const auto [value, divisor] = engine.scalar_args(event.thread);
+                const auto [value, divisor] = profile.scalar_args(event.thread);
                 if (scalar_trace && mod)
                     scalar_trace(returned_dcbs + 1, stack_word(engine, event.exit.state.rsp), false, value, divisor);
-                engine.set_scalar_result(event.thread, mod ? services::guest_fmodf(value, divisor)
+                profile.set_scalar_result(event.thread, mod ? services::guest_fmodf(value, divisor)
                                                            : services::guest_remainderf(value, divisor));
                 return args.rax;
             });
@@ -752,7 +757,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         traps = ordered_traps;
     }
     services::OfflineUdsEvents offline_events;
-    auto dynamic_agc_call = [&](const DynamicImport& import) -> std::optional<bool> {
+    auto invoke_dynamic = [&](const DynamicImport& import) -> std::optional<bool> {
         if (!dynamic_agc_active || !import.service) return std::nullopt;
         const auto pc = event.exit.trap_pc;
         const auto before = event.exit.state;
@@ -958,6 +963,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return run([&](const auto& args) { return agc_event_write(engine, args); });
         default: return std::nullopt;
         }
+    };
+    auto dynamic_agc_call = [&](const DynamicImport& import) {
+        return profile.call(event.exit.trap_pc, import, fast_service_returns,
+                            [&] { return invoke_dynamic(import); });
     };
     auto main_fill = [&](const MainZeroFill& fill, const PlatformCall* site = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
