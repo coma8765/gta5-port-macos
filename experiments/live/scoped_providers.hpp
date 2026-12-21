@@ -138,6 +138,8 @@ public:
         if (nid == services::uds_register_context_nid)
             return uds.register_context(uint32_t(r.rdi), uint32_t(r.rsi), r.rdx,
                                         services::Uds::ContextPolicy::scoped);
+        for (auto [id, op] : services::uds_events)
+            if (nid == id) return events.call(uds, mem, op, r);
         throw std::runtime_error("unsupported_scoped_service");
     }
 };
