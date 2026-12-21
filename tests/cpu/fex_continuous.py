@@ -34,7 +34,7 @@ if fused[:2] != (9, 6):
 # A retained interval's historical cause must not also appear in the
 # opcode breakdown, which reports observed refusals only.
 probe = subprocess.run([sys.argv[1], "--retained"], stderr=subprocess.PIPE, text=True,
-                       env={**os.environ, "PS5_FEX_COVERAGE": "0", "PS5_FEX_PROFIT": "1",
+                       env={**os.environ, "PS5_FEX_PRIMARY": "0", "PS5_FEX_COVERAGE": "0", "PS5_FEX_PROFIT": "1",
                             "PS5_FEX_VEX_PROFILE": "1"})
 sys.stderr.write(probe.stderr)
 probe.check_returncode()
