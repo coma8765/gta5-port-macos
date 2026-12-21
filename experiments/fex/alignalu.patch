@@ -1,0 +1,30 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -5507,2 +5507,17 @@
+
++  // A read-only ALU operand may be byte aligned. Feed the checked
++  // value to the ordinary handler so it cannot issue an AutoTSO LDAR.
++  // Keep memory destinations requiring a store on the aligned path.
++  const bool ReadALU = Opcode == 0x03 || Opcode == 0x0b || Opcode == 0x23 ||
++                       Opcode == 0x2b || Opcode == 0x33 || Opcode == 0x39 ||
++                       Opcode == 0x3b || Opcode == 0x85 ||
++                       ((Opcode == 0x81 || Opcode == 0x83) && Group == 7);
++  if (ReadALU && !Write && Width >= 2) {
++    Ref Host = CheckedRAM(Op, Mem, Width, false, true);
++    CheckedALUValue = _LoadMemGPR(IR::SizeToOpSize(Width), Host, OpSize::i8Bit);
++    _Fence(FenceType::Load);
++    (this->*Op->TableInfo->OpcodeDispatcher.OpDispatch)(Op);
++    CheckedALUValue = {};
++    return true;
++  }
+   CheckedMemoryPointer = CheckedRAM(Op, Mem, Width, Write);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -405,2 +405,3 @@
+   Ref CheckedMemoryPointer {};
++  Ref CheckedALUValue {};
+   Ref CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write, bool Unaligned = false);
+@@ -1649,2 +1650,3 @@
+                     const LoadSourceOptions& Options = {}) {
++    if (CheckedALUValue && IsOperandMem(Operand, true)) return CheckedALUValue;
+     return LoadSource(RegClass::GPR, Op, Operand, Flags, Options);
