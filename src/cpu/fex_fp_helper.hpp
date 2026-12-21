@@ -65,7 +65,7 @@ struct FexFPHelper {
         const unsigned dest = ((bytes[i] >> 3) & 7) | ((rex & 4) << 1);
         const unsigned rhs = (bytes[i] & 7) | ((rex & 1) << 3);
         const unsigned lhs = (~ctrl >> 3) & 15;
-        if (!pp) {
+        if (pp != 2) {
             if (!(run.VectorLive & (1ULL << 16)) || !(live & (1u << lhs)) ||
                 (mxcsr & ~31u) != 0x1fa0) return 0;
         } else if (!(run.VectorLive & (1ULL << 18)) || !(live & (1u << dest))) return 0;
@@ -80,7 +80,27 @@ struct FexFPHelper {
                 source = &run.LegacyFPSource;
             } else return 0;
         } else if (!(live & (1u << rhs))) return 0;
-        if (!pp) {
+        if (pp & 1) {
+            // Stage the operands before writing a possibly aliased destination.
+            // A memory RHS is the exact value captured by the checked load.
+            auto status = mxcsr;
+            if (packed) {
+                std::array<uint32_t, 8> a{}, b{}, result{};
+                std::memcpy(a.data(), xmm[lhs], 16);
+                std::memcpy(b.data(), source, 16);
+                if (packed_double(opcode, a, b, result, status, true, false)) return 0;
+                std::memcpy(xmm[dest], result.data(), 16);
+            } else {
+                uint64_t low = xmm[lhs][0], right;
+                std::memcpy(&right, source, sizeof(right));
+                if (scalar_binary64(opcode, low, right, status, true)) return 0;
+                xmm[dest][0] = low;
+                xmm[dest][1] = xmm[lhs][1];
+            }
+            changed |= status != mxcsr;
+            mxcsr = status;
+            std::memset(cpu.avx_high[dest], 0, 16);
+        } else if (!pp) {
             // Keep nonfinite packed cases on the original fallback route.
             uint32_t a[4], b[4];
             std::memcpy(a, xmm[lhs], sizeof(a));
@@ -95,8 +115,7 @@ struct FexFPHelper {
             // The checked FEX read populated LegacyFPSource for this RIP.
             // Unicorn delegates m32 to SSE even if VEX.vvvv differs from d.
             divide_ss_memory(xmm[dest], source);
-        } else if (!(pp & 1 ? legacy<double>(xmm[dest], source, packed, opcode)
-                            : legacy<float>(xmm[dest], source, packed, opcode))) return 0;
+        } else if (!legacy<float>(xmm[dest], source, packed, opcode)) return 0;
         run.VectorDirty |= 1ULL << dest;
         return length;
     }

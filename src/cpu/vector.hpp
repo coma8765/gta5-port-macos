@@ -645,18 +645,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const auto original = status;
         if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
         const auto right = std::bit_cast<decltype(lanes)>(rhs)[0];
-        if (opcode == 0x5e) {
-            if (!divide_binary64(lanes[0], right, status)) return {0, {}, "double_host_environment_failed"};
-        } else if (opcode == 0x59) {
-            if (!multiply_scalar(lanes[0], right, status, accelerated)) return {0, {}, "unsupported_vmulsd"};
-        } else {
-            const uint64_t flip = opcode == 0x5c ? uint64_t{1} << 63 : 0;
-            uint64_t sum = std::bit_cast<uint64_t>(1.0);
-            if (!fma213_nonfinite(sum, lanes[0], right, status, uint64_t{}, flip) &&
-                !fused_scalar(sum, lanes[0], right ^ flip, status, accelerated))
-                return {0, {}, "double_host_environment_failed"};
-            lanes[0] = sum;
-        }
+        if (auto reason = scalar_binary64(opcode, lanes[0], right, status, accelerated))
+            return {0, {}, reason};
         if (!commit_scalar(lanes.data(), status, original)) return {};
         return {next};
     }

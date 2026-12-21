@@ -68,3 +68,20 @@ inline bool divide_binary64(uint64_t& x, uint64_t y, uint32_t& status) {
     }
     return true;
 }
+
+inline const char* scalar_binary64(uint8_t opcode, uint64_t& left, uint64_t right,
+                                   uint32_t& status, bool accelerated) {
+    if (opcode == 0x5e) {
+        if (!divide_binary64(left, right, status)) return "double_host_environment_failed";
+    } else if (opcode == 0x59) {
+        if (!multiply_scalar(left, right, status, accelerated)) return "unsupported_vmulsd";
+    } else if (opcode == 0x58 || opcode == 0x5c) {
+        const uint64_t flip = opcode == 0x5c ? uint64_t{1} << 63 : 0;
+        uint64_t sum = std::bit_cast<uint64_t>(1.0);
+        if (!fma213_nonfinite(sum, left, right, status, uint64_t{}, flip) &&
+            !fused_scalar(sum, left, right ^ flip, status, accelerated))
+            return "double_host_environment_failed";
+        left = sum;
+    } else return "unsupported_scalar_double";
+    return nullptr;
+}
