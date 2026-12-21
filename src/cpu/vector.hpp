@@ -245,6 +245,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool load_dword = map == 1 && pp == 1 && !w && !wide && opcode == 0x6e;
     const bool insert_dword = map == 3 && pp == 1 && !w && !wide && opcode == 0x22;
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
+    const bool add_bytes = map == 1 && pp == 1 && opcode == 0xfc;
     const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
     const bool add_qwords = map == 1 && pp == 1 && wide && opcode == 0xd4;
     const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
@@ -288,7 +289,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !scalar_add && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
-        !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
+        !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_words && !compare_words && !extract_small) return delegate;
@@ -384,6 +385,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 16;
     } else if (pack_unsigned_words) {
         kind = Kind::pack_unsigned_words;
+    } else if (add_bytes) {
+        kind = Kind::add_bytes;
     } else if (add_words) {
         kind = Kind::add_words;
     } else if (multiply_even_unsigned) {
@@ -406,8 +409,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 (opcode == 0x72 && (reg & 7) == 4) ||
                 ((opcode == 0x72 || opcode == 0x73) && ((reg & 7) == 6 || (reg & 7) == 2)))) {
         kind = Kind::shift_words; // Packed immediate shifts: VEX.vvvv is the destination.
-    } else if (map == 1 && pp == 1 && wide && direct && opcode == 0xfc) {
-        kind = Kind::add_bytes;
     } else if (broadcast_ps) {
         kind = Kind::broadcast_lane; // VBROADCASTF128 ymm, m128
         length = 16;
@@ -780,10 +781,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         Vector x{};
         if (!read(UC_X86_REG_YMM0 + lhs, x)) return {};
         if (kind == Kind::add_bytes) {
-            auto a = std::bit_cast<std::array<uint8_t, 32>>(x);
+            const auto a = std::bit_cast<std::array<uint8_t, 32>>(x);
             const auto b = std::bit_cast<std::array<uint8_t, 32>>(rhs);
-            for (unsigned i = 0; i < a.size(); ++i) a[i] += b[i];
-            value = std::bit_cast<Vector>(a);
+            std::array<uint8_t, 32> result{};
+            for (unsigned i = 0; i < length; ++i) result[i] = uint8_t(a[i] + b[i]);
+            value = std::bit_cast<Vector>(result);
         } else {
             // Each 128-bit lane packs its own left half then right half.
             auto pack = [&]<class In, class Out>() {

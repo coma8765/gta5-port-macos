@@ -1159,6 +1159,46 @@ void signed_dword_shifts(bool guarded) {
     }
 }
 
+void packed_byte_add_memory(bool guarded) {
+    constexpr Ymm lhs{255, 0, 128, 63, 127, 255, 1, 2, 0, 1, 2, 3, 4, 5, 6, 255,
+                      17, 18, 19, 20, 21, 22, 23, 24, 240, 241, 242, 243, 244, 245, 246, 247};
+    constexpr Ymm rhs{1, 0, 128, 1, 1, 255, 255, 254, 9, 8, 7, 6, 5, 4, 3, 1,
+                      1, 2, 3, 4, 5, 6, 7, 8, 16, 16, 16, 16, 16, 16, 16, 16};
+    constexpr auto end = data + page;
+    for (bool wide : {false, true}) {
+        auto cpu = program({
+            0x48, 0x89, 0xf3,                     // mov rbx, rsi
+            0xc5, 0xfe, 0x6f, 0x07,               // vmovdqu ymm0, [rdi]
+            0xc5, uint8_t(wide ? 0xfd : 0xf9), 0xfc, 0x04, 0x1a, // vpaddb v0, v0, [rdx+rbx]
+            0xc5, 0xfe, 0x7f, 0x47, 32, 0xcc
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        const size_t width = wide ? 32 : 16;
+        Ymm expected{};
+        for (size_t i = 0; i < width; ++i) expected[i] = uint8_t(lhs[i] + rhs[i]);
+        auto start = [&](uint64_t address) {
+            return cpu->create({.rip=code, .rdi=data, .rsi=13, .rdx=address - 13});
+        };
+        cpu->write(data, lhs);
+        for (auto address : {data + 99, end - width}) {
+            cpu->write(address, std::span(rhs).first(width));
+            cpu->write(data + 32, pattern(33));
+            auto id = start(address);
+            const auto step = run(*cpu, id, 3);
+            check(step.reason == Reason::budget && step.state.rip == code + 12, "VPADDB SIB length");
+            check(run(*cpu, id).reason == Reason::service && read(*cpu, data + 32) == expected,
+                  "VPADDB byte wrap and upper clearing");
+        }
+        const auto short_operand = end - width + 1;
+        const auto id = start(short_operand);
+        const auto fault = run(*cpu, id);
+        check(fault.reason == Reason::fault && fault.state.rip == code + 7 &&
+              fault.detail == "read_unmapped" && fault.fault_address == short_operand &&
+              std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0x3f8000ff,
+              "VPADDB short operand changed destination or fault site");
+    }
+}
+
 void unsigned_dword_products(bool guarded) {
     // W=1, with extended registers in the destination, first source and SIB.
     constexpr Words lhs{0x80000000, 17, UINT32_MAX, 19, 0x80000001, 23, 0, 29};
@@ -2562,6 +2602,7 @@ int main(int argc, char** argv) try {
         scalar_fma_memory(guarded);
         signed_dword_shifts(guarded);
         unsigned_dword_products(guarded);
+        packed_byte_add_memory(guarded);
         variable_qword_shifts(guarded);
         immediate_xmm_shifts(guarded);
     }
