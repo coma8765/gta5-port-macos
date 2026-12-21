@@ -35,10 +35,13 @@ def exercise(chain, regions):
         env = dict(os.environ, PS5_FEX_TRAIN_EDGES="1", PS5_FEX_PRIMARY="1",
                    PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1", PS5_FEX_COVERAGE="0",
                    PS5_FEX_PROFIT="0", PS5_FEX_AOT_CACHE="", PS5_FEX_PREFIX_POLLS="1",
-                   PS5_FEX_LOOP_AFTER=str(start), PS5_FEX_LOOP_THROUGH=str(end))
+                   PS5_FEX_LOOP_TOTAL=str(int(start is None)), PS5_FEX_LOOP_AFTER=str(start), PS5_FEX_LOOP_THROUGH=str(end))
         return subprocess.run(command, env=env, stderr=subprocess.PIPE, text=True,
                               check=True, timeout=10).stderr.splitlines()
 
+    totals = rank(run(None, None, chain, "--coverage"), None, None)
+    if (0x190008, 0x190000, "jcc", 78, 2) not in totals:
+        raise RuntimeError("incorrect lifetime backedge counts")
     for start in (1, 2):
         lines = run(start, start + 1, chain, "--coverage")
         if rank(lines, start, start + 1) != [(0x190008, 0x190000, "jcc", 39, 1)]:

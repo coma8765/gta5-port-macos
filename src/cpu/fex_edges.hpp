@@ -36,6 +36,7 @@ class FexEdges {
         return ec == std::errc{} && p == end ? out : UINT64_MAX;
     }
     const uint64_t start = boundary("PS5_FEX_LOOP_AFTER"), end_frame = boundary("PS5_FEX_LOOP_THROUGH");
+    const bool whole = enabled("PS5_FEX_LOOP_TOTAL");
     bool started{}, finished{}, incomplete{};
     uint64_t last{};
 
@@ -101,10 +102,10 @@ public:
     }
     void invalidate() {
         // An identical branch can now refer to a different loop body.
-        if (started && !finished) incomplete = true;
+        if ((whole && !samples.empty()) || (started && !finished)) incomplete = true;
     }
     void frame(uint64_t seq) {
-        if (!train || start >= end_frame || end_frame == UINT64_MAX || finished) return;
+        if (!train || whole || start >= end_frame || end_frame == UINT64_MAX || finished) return;
         if (started && seq != last + 1) incomplete = true;
         last = seq;
         // Counter addresses are embedded in generated code. Copy values
@@ -123,18 +124,21 @@ public:
         }
     }
     ~FexEdges() {
-        if (train && start < end_frame && end_frame != UINT64_MAX) {
+        if (train && (whole || (start < end_frame && end_frame != UINT64_MAX))) {
+            const bool valid = (whole || finished) && !incomplete;
             size_t rows = 0;
-            if (finished && !incomplete) {
+            if (valid) {
                 for (const auto& [pc, b] : samples) {
-                    if (!b.snapshot[0] && !b.snapshot[1]) continue;
+                    auto counts = whole ? b.counts : b.snapshot;
+                    if (!counts[0] && !counts[1]) continue;
                     std::fprintf(stderr, "FEX_ARMS %llx %llx %llx %llu %llu\n",
-                                 pc, b.taken, b.next, b.snapshot[0], b.snapshot[1]);
+                                 pc, b.taken, b.next, counts[0], counts[1]);
                     ++rows;
                 }
             }
-            std::fprintf(stderr, "FEX_WINDOW %llu %llu %zu %s\n", start, end_frame, rows,
-                         finished && !incomplete ? "complete" : "incomplete");
+            const char* status = valid ? "complete" : "incomplete";
+            if (whole) std::fprintf(stderr, "FEX_LOOP_TOTAL %zu %s\n", rows, status);
+            else std::fprintf(stderr, "FEX_WINDOW %llu %llu %zu %s\n", start, end_frame, rows, status);
         }
         for (const auto& [pc, b] : samples) {
             auto total = b.counts[0] + b.counts[1];

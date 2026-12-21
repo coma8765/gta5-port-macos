@@ -673,3 +673,10 @@ Confirm the decoded control flow and check loop-carried values, overlapping
 memory, arithmetic exceptions and every possible polling exit before
 proposing a transformation. Counts alone establish neither execution time
 nor independence between iterations.
+
+For a bounded run without frame reports, set `PS5_FEX_LOOP_TOTAL=1`
+alongside training. This overrides the boundary variables. Run
+`python3 tools/fex_loops.py run.log --total` to read the separate
+`FEX_LOOP_TOTAL` trailer. The rate column stays empty. These counts span
+the entire engine lifetime. Verify successful termination at the intended
+submission separately before interpreting startup results.

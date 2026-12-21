@@ -14,7 +14,8 @@ def number(token, base=10):
 
 
 def rank(lines, after, through):
-    if after < 0 or through <= after:
+    whole = after is None and through is None
+    if not whole and (after is None or through is None or after < 0 or through <= after):
         raise ValueError("empty window")
     seen = set()
     complete = False
@@ -31,6 +32,11 @@ def rank(lines, after, through):
             seen.add(pc)
             if target <= pc and hits:
                 rows.append((pc, target, "jmp" if target == fall else "jcc", hits, skips))
+        elif line.startswith("FEX_LOOP_TOTAL "):
+            _, count, status = line.split()
+            if not whole or complete or status != "complete" or number(count) != len(seen):
+                raise ValueError("wrong, incomplete or duplicate total")
+            complete = True
         elif line.startswith("FEX_WINDOW "):
             _, start, end, count, status = line.split()
             if (complete or status != "complete" or
@@ -38,16 +44,19 @@ def rank(lines, after, through):
                 raise ValueError("wrong, incomplete or duplicate window")
             complete = True
     if not complete:
-        raise ValueError("missing FEX_WINDOW trailer")
+        raise ValueError("missing counter trailer")
     return sorted(rows, key=lambda row: (-row[3], row[0]))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("--after", type=int, required=True)
-    parser.add_argument("--through", type=int, required=True)
+    parser.add_argument("--after", type=int)
+    parser.add_argument("--through", type=int)
+    parser.add_argument("--total", action="store_true")
     args = parser.parse_args()
+    if args.total != (args.after is None and args.through is None):
+        parser.error("specify --total or both frame boundaries")
     with args.log.open(errors="replace") as stream:
         rows = rank(stream, args.after, args.through)
     writer = csv.writer(sys.stdout)
@@ -55,7 +64,7 @@ def main():
                      "taken_per_frame", "backward_distance_bytes"))
     for pc, target, kind, hits, skips in rows:
         writer.writerow((f"{pc:x}", f"{target:x}", kind, hits, skips,
-                         f"{hits / (args.through - args.after):.3f}", pc - target))
+                         "" if args.total else f"{hits / (args.through - args.after):.3f}", pc - target))
 
 
 if __name__ == "__main__":
