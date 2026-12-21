@@ -144,54 +144,80 @@ void reject(auto mutate, std::string_view expected = "unsupported_scoped_indexed
 
 // Change only the second draw to the mask profile. Return the start of
 // its 20 pixel user words so mutations address the descriptor fields.
-size_t bind_mask_inputs(Fixture& f) {
+size_t bind_mask_inputs(Fixture& f, bool rectangular) {
     f.add(0x20000, {0x1e0, 0x61070504});
     f.add(0x21000, {0xb, 0x28});
     f.add(mask_controls, Words(8, 0x12345678));
-    f.add(coverage, Words(16, 0x87654321));
-    f.add(mip_texture, Words(gpu::scoped_mip_bytes / 4, 0x01234567));
+    f.add(coverage, Words(rectangular ? 24 : 16, 0x87654321));
+    f.add(mip_texture, Words((rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes) / 4, 0x01234567));
     auto& w = f.capture.commands.words;
     w.insert(w.begin() + f.second, {
         0xc0039f00, 0x20000, 0, 0x80000000, 1,
         0xc0036300, 0x21000, 0, 0x80000000, 1,
         0xc0147600, 12,
-        mip_texture >> 8, 0xc8200000, 0x007fc07f, 0x90990f2e, 0, 0x00700090, 0, 0,
+        mip_texture >> 8, 0xc8200000, rectangular ? 0x003fc07fu : 0x007fc07fu, 0x90990f2e, 0, 0x00700090, 0, 0,
         0x600, 0xfff000, 0x6f00000, 0,
         mask_controls, 16 << 16, 2, 0x4dfac,
-        coverage, 16 << 16, 4, 0x4dfac});
+        coverage, 16 << 16, rectangular ? 6u : 4u, 0x4dfac});
     return f.second + 12;
 }
 
-void test_mask_draw() {
+void test_mask_draw(bool rectangular) {
     Fixture f;
-    const auto user = bind_mask_inputs(f);
+    const auto user = bind_mask_inputs(f, rectangular);
     const auto before = f.capture;
     const auto draws = f.bind();
     check(f.capture == before && draws.size() == 2);
     check(draws[0].coverage.empty() && draws[0].texture.size() == 4);
     const auto& d = draws[1];
     check(d.offset == user + 20 && d.indices == Words{2,1,0});
-    check(d.texture.data() == f.bytes(mip_texture).data() && d.texture.size() == gpu::scoped_mip_bytes);
+    check(d.texture.data() == f.bytes(mip_texture).data() && d.texture.size() ==
+          (rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes));
     check(std::ranges::equal(d.fragment_uniform, f.bytes(mask_controls)));
     check(std::ranges::equal(d.coverage, f.bytes(coverage)));
+    // A valid descriptor for the other shape must not select this uniform.
+    reject([&](Fixture& x) {
+        const auto at = bind_mask_inputs(x, rectangular);
+        x.capture.commands.words[at + 18] = rectangular ? 4 : 6;
+    });
     // Format, tile mode, last mip, address mode, LOD, filter, border and both V# counts.
     for (auto [field, bit] : std::array<std::pair<unsigned, unsigned>,9>{{
              {1,20}, {3,20}, {5,4}, {8,0}, {9,12}, {10,20}, {11,0}, {14,0}, {18,0}}}) {
         reject([&](Fixture& x) {
-            const auto at = bind_mask_inputs(x);
+            const auto at = bind_mask_inputs(x, rectangular);
             x.capture.commands.words[at + field] ^= 1u << bit;
         });
     }
     for (auto address : {mip_texture, mask_controls, coverage})
         reject([&](Fixture& x) {
-            bind_mask_inputs(x);
+            bind_mask_inputs(x, rectangular);
             x.bytes(address).pop_back();
         }, "missing_range");
 }
 }
 
 int main() try {
-    test_mask_draw();
+    test_mask_draw(false);
+    test_mask_draw(true);
+    {
+        Fixture mixed;
+        auto& stream = mixed.capture.commands.words;
+        Words prefix{0xc00c7600, 0x240};
+        prefix.resize(14, 0x20);
+        Fixture restore;
+        auto& words = restore.capture.commands.words;
+        words.insert(words.begin(), prefix.begin(), prefix.end());
+        check(restore.bind().size() == 2);
+        prefix.insert(prefix.end(), {0xc0031500, 128, 128, 1, 0x41, 0xc0004600, 0x407,
+                                     0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103c0});
+        stream.insert(stream.begin(), prefix.begin(), prefix.end());
+        indexed_detail::Bank bank;
+        const auto bound = scoped_indexed_draws(mixed.capture, handle, slot, target,
+                                                width, height, &bank, std::array<size_t,1>{14});
+        check(bound.size() == 2 && bound.front().offset == mixed.first + prefix.size() &&
+              bank.at(0x24b) == 0x20);
+        reject([&](Fixture& x) { x.capture = mixed.capture; });
+    }
     Fixture f;
     const auto before = f.capture;
     indexed_detail::Bank final_sh;

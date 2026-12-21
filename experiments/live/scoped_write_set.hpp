@@ -30,7 +30,7 @@ class ScopedWriteSet {
     std::map<uint64_t, size_t> spans;
     std::vector<bool> scratch_nops;
     bool closed{};
-    size_t attachment_bytes{};
+    size_t attachment_bytes{}, dense_bytes{};
 
     static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
         return n && m && (a >= b ? a - b < m : b - a < n);
@@ -72,9 +72,9 @@ class ScopedWriteSet {
         if (closed) throw std::runtime_error("closed_scoped_write_set");
         closed = true; // A failed stage invalidates the entire plan.
     }
-    void append(uint64_t address, std::span<const uint8_t> data, bool scratch) {
+    void append(uint64_t address, std::span<const uint8_t> data, bool scratch, bool dense = false) {
         const auto n = data.size();
-        if (n > gpu::max_submission_bytes + attachment_bytes - pending.size())
+        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes - pending.size())
             throw std::runtime_error("scoped_write_budget");
         check_target(address, n);
         if (!scratch && overlaps(address, n, commands.address, command_bytes()))
@@ -87,7 +87,7 @@ class ScopedWriteSet {
         // original snapshots are taken before any guest byte changes.
         auto next = spans.lower_bound(address);
         if (next != spans.end() && next->first == address) {
-            if (next->second != n) throw std::runtime_error("partial_scoped_write_overlap");
+            if (dense || next->second != n) throw std::runtime_error("partial_scoped_write_overlap");
         } else {
             if ((next != spans.end() && next->first - address < n) ||
                 (next != spans.begin() && address - std::prev(next)->first < std::prev(next)->second))
@@ -100,6 +100,9 @@ class ScopedWriteSet {
             throw std::runtime_error("unreadable_scoped_write_target");
         pending.insert(pending.end(), data.begin(), data.end());
         writes.push_back({address, off, n});
+        // Dense writes have exclusive ownership. Even an exact later
+        // attachment, release or scratch alias must fail before commit.
+        if (dense) immutable.push_back({address, n});
         closed = false;
     }
 
@@ -130,6 +133,15 @@ public:
     void stage(uint64_t address, std::span<const uint8_t> data) {
         begin();
         append(address, data, false);
+    }
+    // One-level full-tile stores have their own aggregate allowance.
+    void stage_dense_image(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        if (data.empty() || data.size() > (4u << 20) || data.size() > (8u << 20) - dense_bytes ||
+            address % 65536 || data.size() % 65536)
+            throw std::runtime_error("invalid_scoped_dense_image");
+        dense_bytes += data.size();
+        append(address, data, false, true);
     }
     // Permit one checked display attachment in addition to the ordinary
     // packet budget. Keep the same alias checks and atomic rollback.

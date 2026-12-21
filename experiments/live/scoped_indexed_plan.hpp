@@ -9,6 +9,7 @@ namespace ps5::runtime::live_profile {
 struct ScopedIndexedPlan {
     uint32_t handle{}, index{};
     uint64_t argument{};
+    std::vector<size_t> dispatches; // DISPATCH_DIRECT offsets before the rendering wait
     std::vector<size_t> draws; // DRAW_INDEX_OFFSET_2 header offsets in dwords
     std::vector<SyncStep> effects;
     ScopedSyncResult sync;
@@ -73,6 +74,19 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
         case 0xc0087600: require(p[1] == 0x8c); break;
         case 0xc0147600: require(p[1] == 0xc); break;
         case 0xc0107600: require(p[1] == 0xc || p[1] == 0x240); break;
+        case 0xc00c7600: {
+            // A fresh compute user bank, direct grid, partial flush and
+            // global acquire. Leave both sync packets for the usual decoder.
+            require(!plan.handle && p[1] == 0x240);
+            // A queue can restore its user bank without launching work.
+            if (p.size() == n || p[n] != 0xc0031500) break;
+            require(p.size() >= 29 && p[15] && p[16] && p[17] && p[18] == 0x41 &&
+                    p[19] == 0xc0004600 && p[20] == 0x407 && p[21] == 0xc0065800 &&
+                    !p[22] && plan.dispatches.size() < gpu::max_submission_resources);
+            plan.dispatches.push_back(at + 14);
+            at += 19;
+            continue;
+        }
         case 0xc0002f00: {
             // One instance, explicit u32 index buffer, capacity, type and
             // offset draw. Each draw supplies fresh index state.

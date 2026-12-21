@@ -57,6 +57,36 @@ int main() try {
         catch (const std::runtime_error&) { return; }
         throw std::runtime_error("indexed_plan_accepted_invalid_stream");
     };
+    check(plan.dispatches.empty());
+    {
+        std::vector<uint32_t> prefix{0xc00c7600, 0x240};
+        prefix.resize(14, 0xc0031500); // payload never authorizes a dispatch
+        auto restore = capture;
+        restore.commands.words.insert(restore.commands.words.begin(), prefix.begin(), prefix.end());
+        restore.commands.address -= prefix.size()*4;
+        check(plan_scoped_indexed(restore).dispatches.empty());
+        prefix.insert(prefix.end(), {0xc0031500, 128, 128, 1, 0x41, 0xc0004600, 0x407,
+                                     0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103c0});
+        auto mixed = capture;
+        for (unsigned i = 0; i < 2; ++i) {
+            auto& buffer = mixed.commands;
+            buffer.words.insert(buffer.words.begin(), prefix.begin(), prefix.end());
+            buffer.address -= prefix.size()*4; // retain scratch address
+        }
+        const auto checked = plan_scoped_indexed(mixed);
+        check(checked.dispatches == std::vector<size_t>{14, 43} &&
+              checked.draws.size() == 2 && checked.draws.front() == offsets.front() + 58 &&
+              checked.sync.acquires == 3 && checked.sync.releases == plan.sync.releases);
+        for (auto pos : {1, 14, 15, 16, 17, 18, 19, 20, 21, 28}) {
+            auto malformed = mixed;
+            malformed.commands.words[pos] = 0;
+            reject(malformed);
+        }
+        auto late = capture;
+        late.commands.words.insert(late.commands.words.begin() + offsets.front() + 5,
+                                   prefix.begin(), prefix.end());
+        reject(late);
+    }
     auto mutate = [&](size_t at, uint32_t value) {
         auto bad = capture;
         bad.commands.words.at(at) = value;

@@ -103,6 +103,37 @@ int main() try {
     }
     if (!rejected) throw std::runtime_error("accepted_indexed_mask_effect");
 
+    // Rectangular mask uses the same coverage expression at every UV.
+    // p=(0.5,0.125,0.375) gives mid=lo=0.25 and denominator 1.
+    // Red sample ~0.216 and tint alpha 128 give ~60/255 source alpha.
+    std::vector<uint8_t> rect(scoped_rect_mip_bytes);
+    for (size_t i = 2; i < rect.size(); i += 4) rect[i] = 128;
+    auto translucent = quad;
+    for (size_t i = 0; i < translucent.size(); i += sizeof(Vertex)) {
+        translucent[i+32] = translucent[i+33] = translucent[i+34] = 255;
+        translucent[i+35] = 128;
+    }
+    const auto shape = bytes(std::array<float, 24>{
+        0,0,0,0, -1,0.5f,0.25f,0, 0,0,0.5f,0.125f,0.375f});
+    settings = bytes(std::array<float, 8>{1, 1, 0, 2});
+    const std::array rectangular{draws[0],
+        ScopedIndexedDraw{indices, translucent, identity, settings, rect, shape}};
+    const auto result = render_scoped_indexed(width, height, rectangular);
+    if (result.size() != pixels.size()) throw std::runtime_error("indexed_rect_extent");
+    // Contrast 2 about 0.25 produces RGB (0,0.75,0.25) over opaque red.
+    for (size_t i = 0; i < result.size(); i += 4)
+        if (std::abs(result[i] - 15) > 2 || std::abs(result[i+1] - 45) > 2 ||
+            std::abs(result[i+2] - 195) > 2 || result[i+3] != 255)
+            throw std::runtime_error("indexed_rect_coverage");
+    settings = bytes(std::array<float, 8>{1, 1, 0, 1, 1});
+    rejected = false;
+    try {
+        (void)render_scoped_indexed(width, height, rectangular);
+    } catch (const std::runtime_error& e) {
+        rejected = std::string_view(e.what()) == "unsupported_indexed_effect";
+    }
+    if (!rejected) throw std::runtime_error("accepted_indexed_rect_effect");
+
     try {
         (void)render_scoped_indexed(width, height, std::span(draws).last(1));
     } catch (const std::runtime_error& e) {

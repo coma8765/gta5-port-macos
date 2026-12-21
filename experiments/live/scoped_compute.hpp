@@ -57,6 +57,12 @@ inline void stage_scoped_compute(const gpu::SubmissionCapture& capture, const Sc
         writes.stage(address, {reinterpret_cast<const uint8_t*>(data.data()), data.size() * 4});
         return;
     }
+    if (rgba && (p[1] > 1 || p[2] > 1)) {
+        const auto raw = scoped_input_words<4>(capture, input->address);
+        const auto [address, data] = encode_dense_image(user.first(8), raw, p[1], p[2], p[3]);
+        writes.stage_dense_image(address, data);
+        return;
+    }
     if (!volume) {
         require(p[1] == 1 && p[2] == 1 && p[3] == 1 && user[3] >> 28 == 13);
         std::array<uint32_t,4> raw{};

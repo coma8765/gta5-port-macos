@@ -2,6 +2,7 @@
 #include "../gpu/scoped_mip.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
+#include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include <string_view>
 #include "gpu/tiled.hpp"
@@ -286,6 +287,17 @@ class Snapshotter {
     void bindings(const Registers& state, bool compute, Word count = 0) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
+        if (indexed_inputs && compute) {
+            // Mixed execution admits only the decoded image-store kernel.
+            // Its first eight user words describe a write-only image. Keep
+            // the float4 read immutable even if it aliases that output.
+            // Full stream observation still snapshots the original image.
+            const auto uniform = at<4>(state.sh, 0x248);
+            if (!uniform) throw std::runtime_error("missing_compute_user_data");
+            const gpu::Float4Buffer constants(*uniform, 1);
+            fetch(constants.load_address<4>(0), 16);
+            return;
+        }
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
             for (Word i = 0; i < 32; i += 4) {
@@ -303,8 +315,12 @@ class Snapshotter {
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
                 } else if (d[3] == 0x90990f2e && bank == 0xc && !i) {
-                    if (auto image = at<8>(state.sh, bank); image && gpu::scoped_mip_descriptor(*image))
-                        fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
+                    if (auto image = at<8>(state.sh, bank)) {
+                        if (gpu::scoped_mip_descriptor(*image))
+                            fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
+                        else if (gpu::scoped_rect_mip_descriptor(*image))
+                            fetch(Address(d[0]) << 8, gpu::scoped_rect_mip_bytes);
+                    }
                     i += 4;
                 } else if (d[3] == 0x90100fac) {
                     if (auto image = at<8>(state.sh, bank + i)) standard_256_image(*image);

@@ -15,6 +15,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_indexed.hpp"
+#include "scoped_register_sync.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
@@ -508,7 +509,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                                      descriptor, video.blank_handle());
                     } catch (const std::runtime_error& e) {
                         if (compute || std::string_view(e.what()) != "unsupported_scoped_submission") throw;
-                        if (!video.fresh_graphics()) {
+                        if (!video.fresh_graphics() && matches_scoped_register_sync(capture)) {
+                            result = execute_scoped_register_sync(engine, mappings, capture, queue_registers,
+                                                                  descriptor, clock_ticks);
+                        } else if (!video.fresh_graphics()) {
+                            graphics = true;
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                                 capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
                                     return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
@@ -529,8 +534,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             journal.commit();
                             video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
                             result = pending_flip.sync;
+                            graphics = true;
                         }
-                        graphics = true;
                     }
                     if (result.blank_flip) video.retire_blank(counter.read());
                     progress.retired_releases += result.releases;

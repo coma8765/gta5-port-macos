@@ -121,7 +121,8 @@ inline Bytes program(const gpu::SubmissionCapture& capture, const Bank& sh, bool
 // and initial attachment contents before consuming the returned records.
 inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     const gpu::SubmissionCapture& capture, uint32_t handle, uint32_t slot,
-    uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr) {
+    uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr,
+    std::span<const size_t> dispatches = {}) {
     using namespace indexed_detail;
     static_assert(std::endian::native == std::endian::little);
     gpu::validate_submission(capture, gpu::Layout::disjoint);
@@ -175,6 +176,17 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             }
             break;
         }
+        case 0xc00c7600:
+            // Only cross compute packets matched by the structural plan.
+            // The caller validates and stages each corresponding dispatch.
+            require(!waited && p[1] == 0x240);
+            for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
+            if (words.size() - i == n || words[i+n] != 0xc0031500) break;
+            require(!dispatches.empty() && dispatches.front() == i + n && words.size() - i >= n + 5 &&
+                    words[i+n+1] && words[i+n+2] && words[i+n+3] && words[i+n+4] == 0x41);
+            dispatches = dispatches.subspan(1);
+            n += 5;
+            break;
         case 0xc0087600: case 0xc0107600: case 0xc0147600:
             require(!flipped && !child && (n == 10 ? p[1] == 0x8c : (p[1] == 12 || (n == 18 && p[1] == 0x240))));
             if (p[1] == 12) pixel_words = n - 2;
@@ -265,11 +277,12 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             if (coverage) {
                 std::array<W,8> image{};
                 for (W j = 0; j < image.size(); ++j) image[j] = get(sh,12+j);
-                require(gpu::scoped_mip_descriptor(image));
+                const bool rectangular = gpu::scoped_rect_mip_descriptor(image);
+                require(rectangular || gpu::scoped_mip_descriptor(image));
                 require(get(sh,20) == 0x600 && get(sh,21) == 0xfff000 &&
                         get(sh,22) == 0x6f00000 && !get(sh,23));
-                draw.texture = fetch(A(image[0]) << 8, gpu::scoped_mip_bytes);
-                draw.coverage = uniform(28,4);
+                draw.texture = fetch(A(image[0]) << 8, rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes);
+                draw.coverage = uniform(28, rectangular ? 6 : 4);
                 draw.fragment_uniform = uniform(24,2);
             } else {
                 // One 8x8 standard-256 block, 1x1 RGBA8 image and clamp sampler.
@@ -290,7 +303,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
         }
         i += n;
     }
-    require(flipped);
+    require(flipped && dispatches.empty());
     for (const auto& [reg,value] : initial_scissors) require(c(reg) == value);
     if (final_sh) *final_sh = std::move(sh);
     return draws;

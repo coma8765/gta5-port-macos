@@ -142,6 +142,15 @@ A register-only update followed by releases also publishes its register
 changes only after successful label writes. Draws that require unsupported
 inherited graphics state still fail explicitly.
 
+An indexed pass can begin with independent compute image stores. The
+runtime verifies the registered compute program, grid, complete tile extent
+and float4 input. It fills uniform RGBA8 or BGRA8 textures in shared host
+memory, with a 4 MiB limit per dense image and 8 MiB total. A dispatch
+requires a flush and global acquire. The journal rejects overlapping stores
+and writes that alias a draw input. Compute results, attachment and labels
+commit together. Register restores followed by synchronization and a
+terminal interrupt can complete without counting a flip.
+
 An explicit submission capture stops before publication. Resource collection
 and write planning are diagnostic in that mode. A raw command buffer can
 still be saved when a dependency is missing. Check the capture diagnostics
