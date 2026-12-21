@@ -496,6 +496,7 @@ private:
             case 0xe6: return (op[prefix - 1] & 3) == 2;
             case 0x5a: return (op[prefix - 1] & 3) == 1;
             case 0x5c:
+                if ((op[prefix - 1] & 7) == 3) return true; // VSUBSD
                 if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
                 if ((op[prefix - 1] & 7) == 2) return true; // VSUBSS
                 [[fallthrough]];
@@ -504,9 +505,10 @@ private:
             case 0x58: case 0x59:
                 if ((op[prefix - 1] & 7) == 2 && op[prefix + 1] < 0xc0) return true;
                 if ((op[prefix - 1] & 3) <= 1) return true; // VADDPS/PD, VMULPS/PD XMM/YMM
-                if (!vex3 && opcode == 0x59 && (op[1] & 7) == 3 && op[3] >= 0xc0) return true;
+                if ((op[prefix - 1] & 7) == 3) return true; // VADDSD/VMULSD
                 [[fallthrough]];
             case 0x5e:
+                if ((op[prefix - 1] & 7) == 3) return true; // VDIVSD
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
             case 0x10: case 0x11: case 0x13: case 0x16: case 0x28: case 0x29:
             case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:

@@ -242,6 +242,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool direct = mod == 3;
     const bool extended_index = vex3 && !(op[1] & 64);
     const bool sib = !direct && low == 4;
+    const bool scalar_double = map == 1 && pp == 3 && !wide &&
+        (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e);
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
         (opcode == 0x5c || (!direct && (opcode == 0x58 || opcode == 0x59)));
     const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
@@ -316,7 +318,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
     const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b && (wide || direct);
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
-    if ((sib || extended_index) && !scalar_binary && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
+    if ((sib || extended_index) && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -361,9 +363,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     using Kind = detail::VectorKind;
     Kind kind;
     unsigned length = wide ? 32 : 16;
-    if (scalar_binary) {
+    if (scalar_binary || scalar_double) {
         kind = Kind::float_lanes;
-        length = 4;
+        length = scalar_double ? 8 : 4;
     } else if (scalar_fma || packed_fma) {
         kind = Kind::scalar_fma;
         if (scalar_fma) length = w ? 8 : 4;
@@ -635,6 +637,28 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                                         (denied ? "read_protected" : "read_unmapped")};
         }
         if (store) return {next};
+    }
+    if (scalar_double) {
+        std::array<uint64_t, 4> lanes{};
+        uint32_t status{};
+        if (!read(UC_X86_REG_XMM0 + lhs, lanes) || !read(UC_X86_REG_MXCSR, status)) return {};
+        const auto original = status;
+        if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
+        const auto right = std::bit_cast<decltype(lanes)>(rhs)[0];
+        if (opcode == 0x5e) {
+            if (!divide_binary64(lanes[0], right, status)) return {0, {}, "double_host_environment_failed"};
+        } else if (opcode == 0x59) {
+            if (!multiply_scalar(lanes[0], right, status, accelerated)) return {0, {}, "unsupported_vmulsd"};
+        } else {
+            const uint64_t flip = opcode == 0x5c ? uint64_t{1} << 63 : 0;
+            uint64_t sum = std::bit_cast<uint64_t>(1.0);
+            if (!fma213_nonfinite(sum, lanes[0], right, status, uint64_t{}, flip) &&
+                !fused_scalar(sum, lanes[0], right ^ flip, status, accelerated))
+                return {0, {}, "double_host_environment_failed"};
+            lanes[0] = sum;
+        }
+        if (!commit_scalar(lanes.data(), status, original)) return {};
+        return {next};
     }
     // VADDSS/VMULSS m32 and VSUBSS register or memory take the first operand and lanes 1..3 from
     // VEX.vvvv. The zero-initialized upper half clears YMMH on commit.

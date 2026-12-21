@@ -837,6 +837,68 @@ void scalar_add_divide(bool guarded) {
     trial(0x80000000, 0x3f800000, 0x80000000, 0x1f81, true, true); // all alias, negative zero
 }
 
+void scalar_double_distinct(bool guarded) {
+    using Lanes = std::array<double, 4>;
+    const auto lhs = std::bit_cast<Ymm>(Lanes{7.5, 11, 12, 13});
+    const auto rhs = std::bit_cast<Ymm>(Lanes{2, 21, 22, 23});
+    const auto dirty = std::bit_cast<Ymm>(Lanes{-4, 31, 32, 33});
+    auto trial = [&](uint8_t opcode, double expected, const char* name) {
+        for (bool memory : {false, true}) {
+            // dst=xmm1, lhs=xmm0 for mul/add/div. Reverse them for sub.
+            const bool reverse = opcode == 0x5c;
+            const uint8_t vex = reverse ? 0xf3 : 0xfb;
+            const uint8_t modrm = (memory ? 0x47 : 0xc2) | (reverse ? 0 : 8);
+            auto cpu = program({
+                0xc5, 0xfe, 0x6f, 0x07,     // ymm0 = [rdi]
+                0xc5, 0xfe, 0x6f, 0x4f, 64, // ymm1 = [rdi+64]
+                0xc5, 0xfe, 0x6f, 0x57, 32, // ymm2 = [rdi+32]
+                0xc5, vex, opcode, modrm, uint8_t(memory ? 32 : 0x90), // disp8 or nop
+                0xc5, 0xfe, 0x7f, 0x07,
+                0xc5, 0xfe, 0x7f, 0x4f, 64,
+                0xc5, 0xfe, 0x7f, 0x57, 96, 0xcc});
+            if (guarded) enable_native_instruction_guard(*cpu);
+            cpu->write(data, reverse ? dirty : lhs);
+            cpu->write(data + 32, rhs);
+            cpu->write(data + 64, reverse ? lhs : dirty);
+            const auto id = cpu->create({.rip = code, .rdi = data});
+            check(run(*cpu, id).reason == Reason::service &&
+                  read(*cpu, data + (reverse ? 0 : 64)) == std::bit_cast<Ymm>(Lanes{expected, 11, 0, 0}) &&
+                  read(*cpu, data + (reverse ? 64 : 0)) == lhs &&
+                  read(*cpu, data + 32) == rhs && read(*cpu, data + 96) == rhs, name);
+        }
+    };
+    trial(0x59, 15, "VMULSD distinct destination");
+    trial(0x5c, 5.5, "VSUBSD distinct destination");
+    trial(0x58, 9.5, "VADDSD distinct destination");
+    trial(0x5e, 3.75, "VDIVSD distinct destination");
+}
+
+void scalar_double_divisor_alias(bool guarded) {
+    using Lanes = std::array<uint64_t, 4>;
+    auto trial = [&](double divisor, uint64_t expected, uint32_t flags) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xfe, 0x6f, 0x4f, 32,
+            0x0f, 0xae, 0x57, 64,
+            0xc5, 0xfb, 0x5e, 0xc9, // vdivsd xmm1,xmm0,xmm1
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xfe, 0x7f, 0x4f, 32,
+            0x0f, 0xae, 0x5f, 64, 0xcc});
+        if (guarded) enable_native_instruction_guard(*cpu);
+        const auto lhs = std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(1.), 11, 12, 13});
+        cpu->write(data, lhs);
+        cpu->write(data + 32, std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(divisor), 21, 22, 23}));
+        cpu->write(data + 64, std::bit_cast<Ymm>(Words{0x1f81}));
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        check(run(*cpu, id).reason == Reason::service && read(*cpu, data) == lhs &&
+              read(*cpu, data + 32) == std::bit_cast<Ymm>(Lanes{expected, 11, 0, 0}),
+              "VDIVSD divisor alias and upper lanes");
+        check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == (0x1f81 | flags), "VDIVSD sticky MXCSR");
+    };
+    trial(1596300209., 0x3e05864ccc006f5bull, 0x20);
+    trial(0., 0x7ff0000000000000ull, 0x04);
+}
+
 void scalar_double_rhs_alias(bool guarded) {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu ymm0,[rdi]
@@ -3189,6 +3251,8 @@ int main(int argc, char** argv) try {
         packed_float_xmm(guarded);
         packed_float_lanes(guarded);
         scalar_add_divide(guarded);
+        scalar_double_distinct(guarded);
+        scalar_double_divisor_alias(guarded);
         scalar_double_rhs_alias(guarded);
         scoped_divide(guarded);
         scalar_multiply_indexed(guarded);
