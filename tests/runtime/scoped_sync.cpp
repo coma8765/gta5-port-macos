@@ -49,8 +49,7 @@ constexpr Words mixed(uint64_t target = scratch) {
 // The event pairs take the place of one 8-word release, so the NOP starts
 // at word 16. Both trailing releases are external to the command span.
 constexpr uint64_t event_scratch = dcb + 16 * 4 + 8;
-constexpr Words with_events() {
-    constexpr auto target = event_scratch;
+constexpr Words with_events(uint64_t target = event_scratch) {
     return {
         0xc0064900, 0x06000528, 0x60000000, lo(labels), hi(labels), 0, 0, 0,
         0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c,
@@ -64,6 +63,17 @@ constexpr Words with_events() {
         0xc0064900, 0x06000528, 0x60000000, lo(labels+8), hi(labels+8), 0, 0, 0,
         0xc0064900, 0x06000528, 0x42000000, lo(labels+16), hi(labels+16), lo(payload), hi(payload), 0
     };
+}
+
+constexpr uint64_t blank_scratch = event_scratch + 6 * 4;
+constexpr auto blank_stream() {
+    constexpr auto events = with_events(blank_scratch);
+    constexpr std::array<uint32_t, 6> blank{0xc004105c, 1, UINT32_MAX, 1, 0, 0};
+    std::array<uint32_t, events.size() + blank.size()> result{};
+    auto next = std::copy_n(events.begin(), 8, result.begin());
+    next = std::copy(blank.begin(), blank.end(), next);
+    std::copy(events.begin() + 8, events.end(), next);
+    return result;
 }
 }
 
@@ -89,7 +99,7 @@ int main() try {
         const auto ranges = runtime::read_submit_dcb(*engine, pc, {.rdi=descriptor});
         return runtime::snapshot_submission(engine->memory(), gpu::Origin::live, pc, 1, ranges);
     };
-    auto prepare = [&](const Words& words, uint32_t count = 79) {
+    auto prepare = [&](const auto& words, uint32_t count = 79) {
         samples = 0;
         store(labels, std::array<uint64_t, 3>{UINT64_MAX, UINT64_MAX, UINT64_MAX});
         store(dcb, words);
@@ -138,9 +148,62 @@ int main() try {
     expect(labels + 16, payload);
     expect(event_scratch, uint32_t{1});
     const auto completed = execute(events);
-    check(completed.interrupt && completed.releases == 4 && completed.dma == 1 &&
+    check(!completed.blank_flip && completed.interrupt && completed.releases == 4 && completed.dma == 1 &&
           completed.waits == 1 && completed.acquires == 1);
     check(samples == 2 && snapshot() == expected && std::ranges::equal(events.commands.words, with_events()));
+
+    // A blank flip has no surface. Only the normal sync writes may retire.
+    constexpr auto blank = blank_stream();
+    auto execute_blank = [&](const gpu::SubmissionCapture& input, uint32_t handle) {
+        return execute_scoped_sync(*engine, mappings, input, [&] { return tick + samples++; },
+                                   descriptor, handle);
+    };
+    const auto graphics = prepare(blank, blank.size());
+    expected = snapshot();
+    expect(labels, tick);
+    expect(labels + 8, tick + 1);
+    expect(labels + 16, payload);
+    expect(blank_scratch, uint32_t{1});
+    const auto blanked = execute_blank(graphics, 1);
+    check(blanked.blank_flip && blanked.interrupt && blanked.releases == 4 && blanked.dma == 1 &&
+          blanked.waits == 1 && blanked.acquires == 1 && samples == 2 && snapshot() == expected);
+    auto reject_blank = [&](auto words, uint32_t handle = 1, uint32_t queue = 1) {
+        auto candidate = prepare(words, words.size());
+        candidate.queue_id = queue;
+        const auto original = snapshot();
+        try { execute_blank(candidate, handle); }
+        catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()) == "unsupported_scoped_submission" &&
+                  !samples && snapshot() == original);
+            return;
+        }
+        throw std::runtime_error("invalid blank flip accepted");
+    };
+    reject_blank(blank, 0);
+    reject_blank(blank, 2);
+    reject_blank(blank, 1, compute_begin + 1);
+    for (auto index : {8, 9, 10, 11, 12, 13}) {
+        auto bad = blank;
+        bad[index] ^= 1;
+        reject_blank(bad);
+    }
+    auto real_surface = blank;
+    real_surface[10] = 0;
+    reject_blank(real_surface);
+    auto duplicate = blank;
+    std::copy_n(blank.begin() + 8, 6, duplicate.begin() + 14); // Replace three events.
+    reject_blank(duplicate);
+    auto misplaced = blank;
+    std::rotate(misplaced.begin(), misplaced.begin() + 8, misplaced.begin() + 14);
+    reject_blank(misplaced);
+    auto missing_interrupt = blank;
+    missing_interrupt[blank.size() - 6] = 0x40000000;
+    reject_blank(missing_interrupt);
+    for (auto index : {2u, 71u}) {
+        auto immediate = blank;
+        immediate[index] = 0x40000000;
+        reject_blank(immediate);
+    }
 
     // An interrupting release needs no preceding scratch sequence.
     Words terminal{};

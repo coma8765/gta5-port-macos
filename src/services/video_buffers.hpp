@@ -25,6 +25,7 @@ inline bool video_buffers_binding(const loader::Binding& binding, uint64_t trap)
 // https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/src/probe/display.c#L671-L691
 class VideoBuffers {
 public:
+    enum class Policy { strict, scoped };
     template<class A> void checkpoint(A& ar) { ar(group); }
 
     // Qualified 3840x2160 tiled footprint, including allocator padding.
@@ -44,7 +45,8 @@ public:
     int32_t register_buffers(cpu::GuestMemory& memory, const VideoOut& video,
                              uint64_t handle, uint64_t set_index, uint64_t start,
                              uint64_t buffers, uint64_t count, uint64_t attribute,
-                             uint64_t category, uint64_t option, IsMapped is_mapped) {
+                             uint64_t category, uint64_t option, IsMapped is_mapped,
+                             Policy policy = Policy::strict) {
         if (handle != 1 || !video.lookup(1)) throw std::runtime_error("invalid_video_port");
         if (group) throw std::runtime_error("video_buffers_already_registered");
         if (set_index || start || count != 2 || category || option)
@@ -55,12 +57,24 @@ public:
         if (!attribute || attribute % 8 ||
             memory.read(attribute, candidate.attribute) != cpu::CopyResult::ok)
             throw std::runtime_error("video_buffer_attribute_unreadable");
-        // Allow only the exact 80-byte sceVideoOutSetBufferAttribute2
-        // profile. Pitch, compression, options and reserved fields are zero.
         using Attribute = std::array<uint32_t, 20>;
-        if (std::bit_cast<Attribute>(candidate.attribute) !=
-            Attribute{0, 0, 0, 3840, 2160, 0, 0, 0, 0x22000000, 0x80000000})
+        const auto attr = std::bit_cast<Attribute>(candidate.attribute);
+        uint64_t extent = buffer_size;
+        if (policy == Policy::scoped) {
+            // AnyPS5 7251c7a8 DisplayBuffer.cpp:281-309, Buffer.cpp:16-37.
+            // RegisterBuffers2 keeps 64 KiB alignment even for linear PS5
+            // surfaces. Only the two uncompressed 8-bit layouts are scoped.
+            const auto mode = attr[1], width = attr[3], height = attr[4], pitch = attr[5];
+            if (mode > 1 || !width || width > 16384 || !height || height > 16384 ||
+                (pitch && (!mode || pitch < width || pitch > 16384)) ||
+                (attr[8] != 0 && attr[8] != 0x22000000) ||
+                attr != Attribute{0, mode, 0, width, height, pitch, 0, 0, attr[8], 0x80000000})
+                throw std::runtime_error("unsupported_video_buffer_attribute");
+            extent = mode ? uint64_t(pitch ? pitch : width) * height * 4
+                          : uint64_t((width + 127) / 128) * ((height + 127) / 128) * 65536;
+        } else if (attr != Attribute{0, 0, 0, 3840, 2160, 0, 0, 0, 0x22000000, 0x80000000}) {
             throw std::runtime_error("unsupported_video_buffer_attribute");
+        }
 
         std::array<uint8_t, 64> bytes{};
         if (!buffers || buffers % 8 || memory.read(buffers, bytes) != cpu::CopyResult::ok)
@@ -68,15 +82,15 @@ public:
         const auto fields = std::bit_cast<std::array<uint64_t, 8>>(bytes);
         for (size_t i = 0; i < candidate.addresses.size(); ++i) {
             const auto address = fields[4 * i];
-            if (!address || address % alignment || address > UINT64_MAX - buffer_size ||
+            if (!address || address % alignment || address > UINT64_MAX - extent ||
                 fields[4 * i + 1] || fields[4 * i + 2] || fields[4 * i + 3])
                 throw std::runtime_error("unsupported_video_buffer");
             candidate.addresses[i] = address;
         }
         const auto [a, b] = candidate.addresses;
-        if (a < b + buffer_size && b < a + buffer_size)
+        if (a < b + extent && b < a + extent)
             throw std::runtime_error("overlapping_video_buffers");
-        if (!is_mapped(a, buffer_size) || !is_mapped(b, buffer_size))
+        if (!is_mapped(a, extent) || !is_mapped(b, extent))
             throw std::runtime_error("video_buffer_unmapped");
         group = candidate;
         return 0;

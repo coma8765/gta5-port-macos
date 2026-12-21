@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include <optional>
 
 namespace ps5::runtime::live_profile {
 // Only record packets. No referenced register table, shader, or draw is
@@ -14,29 +15,47 @@ inline uint64_t scoped_indirect(cpu::Engine& engine, const cpu::Registers& regs)
         args.rdx = uint32_t(regs.rdx);
         return indirect::emit(engine, args, Header);
     } else if constexpr (Field == 1) {
-        return indirect::address(engine, args, Header);
+        return indirect::address(engine, args, Header, agc_queue_detail::Destination::guest_recording);
     } else {
         args.rsi = uint32_t(regs.rsi);
-        return indirect::add(engine, args, Header);
+        return indirect::add(engine, args, Header, agc_queue_detail::Destination::guest_recording);
     }
 }
 
-// AnyPS5 7251c7a8 libSceAgc/Cb/src/Dispatch.cpp and Command/src/Draw.cpp.
+// AnyPS5 7251c7a8 libSceAgc/Cb/src/Dispatch.cpp, Command/src/Draw.cpp,
+// DcbFlow/src/Control.cpp and DcbDraw/src/Instancing.cpp.
+namespace scoped_record_detail {
+inline auto dispatch(const cpu::Registers& r) {
+    return std::array<uint32_t, 5>{
+        0xc0031500, uint32_t(r.rsi), uint32_t(r.rdx), uint32_t(r.rcx), (uint32_t(r.r8) & 0xa038u) | 0x41u};
+}
+
+inline auto draw_auto(const cpu::Registers& r) {
+    const auto flags = r.rdx & (1ull << 32) ? 0u : (uint32_t(r.rdx) >> 3) & 0x20u;
+    return std::array<uint32_t, 3>{0xc0012d00, uint32_t(r.rsi), flags | 2};
+}
+
+inline auto reset_queue(const cpu::Registers& r) {
+    if (uint32_t(r.rsi) > 0xfff || uint32_t(r.rdx) > 0xf)
+        throw std::runtime_error("unsupported_agc_reset_queue");
+    return std::array<uint32_t, 2>{0xc0001200, uint32_t(r.rdx)};
+}
+
+inline auto instances(const cpu::Registers& r) {
+    return std::array<uint32_t, 2>{0xc0002f00, uint32_t(r.rsi)};
+}
+}
+
 inline uint64_t scoped_dispatch_packet(cpu::Engine& engine, const cpu::Registers& r) {
-    return append_agc_packet(engine, r.rdi, std::array<uint32_t, 5>{
-        0xc0031500, uint32_t(r.rsi), uint32_t(r.rdx), uint32_t(r.rcx), (uint32_t(r.r8) & 0xa038u) | 0x41u});
+    return append_agc_packet(engine, r.rdi, scoped_record_detail::dispatch(r));
 }
 
 inline uint64_t scoped_draw_auto(cpu::Engine& engine, const cpu::Registers& r) {
-    const auto flags = r.rdx & (1ull << 32) ? 0u : (uint32_t(r.rdx) >> 3) & 0x20u;
-    return append_agc_packet(engine, r.rdi, std::array<uint32_t, 3>{0xc0012d00, uint32_t(r.rsi), flags | 2});
+    return append_agc_packet(engine, r.rdi, scoped_record_detail::draw_auto(r));
 }
 
 inline uint64_t scoped_reset_queue(cpu::Engine& engine, const cpu::Registers& r) {
-    auto args = r;
-    args.rsi = uint32_t(r.rsi);
-    args.rdx = uint32_t(r.rdx);
-    return agc_reset_queue(engine, args);
+    return append_agc_packet(engine, r.rdi, scoped_record_detail::reset_queue(r));
 }
 
 inline RecordOperation scoped_record_operation(uint64_t pc, std::string_view nid) {
@@ -67,6 +86,36 @@ struct ScopedContextWords {
     std::array<uint32_t, 4> groups{};
     size_t size{};
 };
+
+template<size_t N>
+inline ScopedContextWords scoped_single_group(const std::array<uint32_t, N>& packet) {
+    ScopedContextWords result{};
+    static_assert(N && N <= result.words.size());
+    std::copy(packet.begin(), packet.end(), result.words.begin());
+    result.groups[0] = N;
+    result.size = N;
+    return result;
+}
+
+inline ScopedContextWords scoped_indirect_words(const cpu::Registers& regs, uint32_t header) {
+    if (header != indirect::cx && header != indirect::sh && header != indirect::uc)
+        throw std::runtime_error("invalid_agc_indirect_packet");
+    auto args = regs;
+    args.rdx = uint32_t(regs.rdx);
+    return scoped_single_group(indirect::encode(args, header));
+}
+
+inline std::optional<ScopedContextWords> scoped_fixed_words(std::string_view nid, const cpu::Registers& regs) {
+    if (nid == cx_indirect_nid) return scoped_indirect_words(regs, indirect::cx);
+    if (nid == sh_indirect_nid) return scoped_indirect_words(regs, indirect::sh);
+    if (nid == uc_indirect_nid) return scoped_indirect_words(regs, indirect::uc);
+    if (nid == reset_queue_nid) return scoped_single_group(scoped_record_detail::reset_queue(regs));
+    if (nid == compute_dispatch_nid) return scoped_single_group(scoped_record_detail::dispatch(regs));
+    if (nid == draw_auto_nid) return scoped_single_group(scoped_record_detail::draw_auto(regs));
+    // instances_nid belongs to the fallback catalog, which includes other providers.
+    if (nid == "tSBxhAPyytQ") return scoped_single_group(scoped_record_detail::instances(regs));
+    return std::nullopt;
+}
 
 inline ScopedContextWords scoped_context_words(uint32_t op) {
     if (op > 3) throw std::runtime_error("invalid_agc_context_operation");
@@ -110,9 +159,20 @@ public:
     uint32_t requested{};
 
     void begin(const cpu::Registers& r) {
+        begin(r.rdi, scoped_context_words(uint32_t(r.rsi)));
+    }
+    void begin(uint64_t descriptor, const ScopedContextWords& plan) {
+        size_t count = 0;
+        for (auto n : plan.groups) {
+            if (count == plan.size && !n) continue;
+            if (!n || n > plan.words.size() - count)
+                throw std::runtime_error("invalid_agc_record_plan");
+            count += n;
+        }
+        if (!count || count != plan.size) throw std::runtime_error("invalid_agc_record_plan");
         *this = ScopedContextOp{};
-        plan_ = scoped_context_words(uint32_t(r.rsi));
-        dcb = r.rdi;
+        plan_ = plan;
+        dcb = descriptor;
     }
 
     // Command/src/Packet.cpp Reserve and Allocate. The caller checks the
@@ -196,6 +256,6 @@ inline uint64_t scoped_sh_pairs(cpu::Engine& engine, const cpu::Registers& r) {
 }
 
 inline uint64_t scoped_instances(cpu::Engine& engine, const cpu::Registers& r) {
-    return append_agc_packet(engine, r.rdi, std::array<uint32_t, 2>{0xc0002f00, uint32_t(r.rsi)});
+    return append_agc_packet(engine, r.rdi, scoped_record_detail::instances(r));
 }
 }

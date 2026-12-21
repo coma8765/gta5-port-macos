@@ -1,4 +1,5 @@
 #include "scoped_record.hpp"
+#include "scoped_event_op.hpp"
 
 #include <algorithm>
 #include <array>
@@ -235,6 +236,142 @@ int main() try {
     bad_descriptor({dcb, dcb + 128, dcb, 0}, "invalid_agc_packet_range");
     bad_descriptor({scratch + map_size, scratch + map_size + 20, scratch + map_size, 0},
                    "invalid_agc_packet_range");
+
+    // EventWrite samples only encode the destination. It need not be mapped
+    // while the guest is constructing a packet in CPU staging storage.
+    constexpr cpu::Registers sample{.rdi=dcb, .rsi=upper | 0x139, .rdx=0x123456789ab8};
+    auto event = +[](cpu::Engine& cpu, const cpu::Registers& args) {
+        ScopedEventOp op;
+        op.begin(args);
+        return op.advance(cpu, false);
+    };
+    reset(2);
+    expect(event, {.rdi=dcb, .rsi=0x107, .rdx=1}, {0xc0004600, 0x407});
+    reset(2);
+    expect(event, {.rdi=dcb, .rsi=0x16, .rdx=1}, {0xc0004600, 0x16});
+    reset(3);
+    reject(event, sample, "unsupported_agc_command_capacity");
+    store(dcb, Descriptor{cursor, cursor + 20, cursor, 0, target, user, 2});
+    reject(event, {.rdi=dcb, .rsi=0x40}, "invalid_agc_event_type");
+    reject(event, {.rdi=dcb, .rsi=0x38}, "invalid_agc_event_address");
+    reject(event, {.rdi=dcb, .rsi=0x39, .rdx=4}, "invalid_agc_event_address");
+    ScopedEventOp pending;
+    auto request_sample = [&] {
+        pending.begin(sample);
+        const auto before = snapshot();
+        check(!pending.advance(*engine, false) && snapshot() == before);
+        check(pending.requested == 6 && pending.dcb == dcb &&
+              pending.callback == target && pending.user == user);
+    };
+    request_sample();
+    fail_advance(pending, true, "insufficient_agc_growth");
+    request_sample();
+    store(dcb, Descriptor{scratch, scratch + 24, scratch, 0, target, user, 2});
+    using Packet = std::array<uint32_t, 6>;
+    auto packet = [&] {
+        std::array<uint8_t, sizeof(Packet)> bytes{};
+        engine->read(scratch, bytes);
+        return std::bit_cast<Packet>(bytes);
+    };
+    constexpr Packet sentinel{1, 2, 3, 4, 5, 6};
+    store(scratch, sentinel);
+    check(pending.advance(*engine, true) == scratch);
+    check(packet() == Packet{0xc0024600, 0x139, 0x56789ab8, 0x1234, 5, 6});
+    engine->read(dcb + 16, head);
+    check(std::bit_cast<uint64_t>(head) == scratch + 16 && !engine->gpu_readable(scratch, 16));
+
+    // The fixed packet dispatcher must offer only exact producer NIDs.
+    check(!scoped_fixed_words("tSBxhAPyyt", {}));
+    check(!scoped_fixed_words("tSBxhAPyytX", {}));
+    check(!scoped_fixed_words(sites[2].nid, {})); // Address patch, not an emit.
+    auto bad_fixed = [&](std::string_view nid, cpu::Registers args, std::string_view reason) {
+        try { (void)scoped_fixed_words(nid, args); }
+        catch (const std::runtime_error& e) { check(reason == e.what()); return; }
+        throw std::runtime_error("invalid fixed packet accepted");
+    };
+    bad_fixed(sites[0].nid, {.rsi=0x1000}, "unsupported_agc_reset_queue");
+    bad_fixed(sites[0].nid, {.rdx=16}, "unsupported_agc_reset_queue");
+    bad_fixed(sites[1].nid, {.rdx=1}, "unsupported_agc_indirect_address");
+    auto grow_fixed = [&](std::string_view nid, cpu::Registers args,
+                          std::initializer_list<uint32_t> expected) {
+        const auto plan = scoped_fixed_words(nid, args);
+        check(plan && plan->size == expected.size());
+        ScopedContextOp op;
+        auto request = [&] {
+            op.begin(args.rdi, *plan);
+            store(dcb, Descriptor{0, 0, 0, 0, target, user, 1});
+            const auto before = snapshot();
+            check(!op.advance(*engine, false) && snapshot() == before);
+            check(op.requested == expected.size() + 1 && op.callback == target && op.user == user);
+        };
+        request();
+        const auto end = scratch + expected.size() * 4;
+        store(dcb, Descriptor{scratch, end, scratch, 0, target, user, 1});
+        store(scratch, sentinel);
+        fail_advance(op, true, "insufficient_agc_growth");
+        check(packet() == sentinel);
+        request();
+        store(dcb, Descriptor{scratch, end + 4, scratch, 0, target, user, 1});
+        check(op.advance(*engine, true) == scratch);
+        auto wanted = sentinel;
+        std::copy(expected.begin(), expected.end(), wanted.begin());
+        engine->read(dcb + 16, head);
+        check(packet() == wanted && std::bit_cast<uint64_t>(head) == end);
+    };
+    grow_fixed("tSBxhAPyytQ", {.rdi=dcb, .rsi=upper | 17}, {0xc0002f00, 17});
+    grow_fixed(sites[0].nid, {.rdi=dcb, .rsi=upper | 0xfff, .rdx=upper | 15}, {0xc0001200, 15});
+    grow_fixed(sites[10].nid, {.rdi=dcb, .rsi=upper | 7, .rdx=upper | 8, .rcx=upper | 9, .r8=UINT64_MAX},
+               {0xc0031500, 7, 8, 9, 0xa079});
+    grow_fixed(sites[11].nid, {.rdi=dcb, .rsi=upper | 120, .rdx=0x100}, {0xc0012d00, 120, 0x22});
+
+    // The scoped recorder and patchers can work on CPU staging memory.
+    // Ordinary GPU patchers must reject precisely the same packet.
+    for (size_t bank = 0; bank < 3; ++bank) {
+        const auto header = headers[bank];
+        const auto i = 1 + 3 * bank;
+        const cpu::Registers args{.rdi=dcb, .rsi=0x123456780003, .rdx=upper | 0x4002};
+        ScopedContextOp list;
+        const auto indirect_plan = scoped_fixed_words(sites[i].nid, args);
+        check(indirect_plan && indirect_plan->words == scoped_indirect_words(args, header).words);
+        list.begin(args.rdi, *indirect_plan);
+        store(dcb, Descriptor{0, 0, 0, 0, target, user, 1});
+        check(!list.advance(*engine, false) && list.requested == 6);
+        store(dcb, Descriptor{scratch, scratch + 24, scratch, 0, target, user, 1});
+        store(scratch, sentinel);
+        check(list.advance(*engine, true) == scratch);
+        engine->read(dcb + 16, head);
+        check(std::bit_cast<uint64_t>(head) == scratch + 20 && !engine->gpu_readable(scratch, 20));
+        const Packet initial{header, 0x56780000, 0x1234, 0x80000000, 2, 6};
+        check(packet() == initial);
+        const cpu::Registers address{.rdi=scratch, .rsi=0xabcd98760004};
+        for (bool patch_address : {true, false}) {
+            try {
+                if (patch_address) runtime::indirect::address(*engine, address, header);
+                else runtime::indirect::add(*engine, {.rdi=scratch, .rsi=1}, header);
+                throw std::runtime_error("unexpected GPU patch on CPU staging memory");
+            } catch (const std::runtime_error& e) {
+                check(std::string_view(e.what()) == "invalid_agc_indirect_packet" && packet() == initial);
+            }
+        }
+        reject(ops[2 + 3 * ((bank + 1) % 3)], address, "invalid_agc_indirect_packet");
+        check(packet() == initial);
+        check(!ops[i+1](*engine, address));
+        check(!ops[i+2](*engine, {.rdi=scratch, .rsi=upper | 0x3ffd}));
+        reject(ops[i+2], {.rdi=scratch, .rsi=1}, "unsupported_agc_indirect_count");
+        check(packet() == Packet{header, 0x98760004, 0xabcd, 0x80000000, 0x3fff, 6});
+    }
+
+    // Both a protected cursor and protected packet must leave the original
+    // bytes intact, including the two reserved words.
+    store(dcb, Descriptor{scratch, scratch + 24, scratch, 0, target, user, 2});
+    store(scratch, sentinel);
+    engine->protect_data(dcb, map_size, 4);
+    reject(event, sample, "agc_cursor_unwritable");
+    check(packet() == sentinel);
+    engine->protect_data(dcb, map_size, 6);
+    engine->protect_data(scratch, map_size, 4);
+    reject(event, sample, "agc_packet_unwritable");
+    check(packet() == sentinel);
 
     // WriteRegisters(snapshotAll=true) must preserve later pairs even
     // when the first packet would overwrite part of its own input.

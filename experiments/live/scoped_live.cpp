@@ -3,6 +3,7 @@
 #include "scoped_sync.hpp"
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
+#include "scoped_event_op.hpp"
 #include "scoped_acb.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_dma.hpp"
@@ -65,13 +66,15 @@ struct Progress {
     }
 
     void checkpoint(checkpoint::Archive& ar) {
+        bool synchronized = std::string_view(submission) == "synchronization";
         ar(workers_started, worker_create_errors, workers_exited, worker_calls, fallback_calls,
            calls, pc, trap, caller, fault, map_prot, map_bytes, map_result, mapped_bytes,
            rejected_at_bytes, fill_bytes, batches, batch_result, serials, guest_queue, first_opcode,
-           retired_submissions, retired_releases, suspend_points, release_packets, acquire_packets,
+           retired_submissions, retired_releases, retired_dma, retired_waits, retired_acquires, synchronized,
+           suspend_points, release_packets, acquire_packets,
            command_words, agc_version, defaults_queries, shader_calls, nid, busiest_return,
            busiest_count, window_end, events);
-        submission = retired_submissions ? "release_only" : "not_reached";
+        if (ar.loading()) submission = synchronized ? "synchronization" : retired_submissions ? "release_only" : "not_reached";
     }
 
     void print(std::string_view reason) const {
@@ -198,6 +201,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
+        std::string nid;
+        bool fallback{};
         uint64_t caller{};
     };
     std::unordered_map<unsigned, Growth> growing;
@@ -233,6 +238,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            posix, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
     auto transfer = [&](bool load) {
+        if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
         if (load) checkpoint::Archive{}.load(options.load, identity, state);
         else checkpoint::Archive{}.save(options.save, identity, state);
@@ -308,19 +314,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             return result;
         };
         if (pc == growth_stop) {
-            progress.nid = context_state_nid;
             const auto pending = growing.find(thread);
             check(pending != growing.end(), "unsolicited_agc_growth_return");
+            progress.nid = pending->second.nid;
             pending->second.link.finish(engine.memory(), regs);
             const auto result = advance_context(pending->second, true);
             if (!result) continue;
             std::array<uint8_t, 8> link{};
             check(engine.memory().read(regs.rsp, link) == cpu::CopyResult::ok &&
                   std::bit_cast<uint64_t>(link) == pending->second.caller, "changed_scoped_return");
+            if (pending->second.fallback) ++progress.fallback_calls;
             growing.erase(pending);
             engine.set_rax(thread, result);
             schedule.wake();
-            ++progress.fallback_calls;
             if (thread != main_thread) ++progress.worker_calls;
             ++progress.calls;
             continue;
@@ -438,7 +444,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.retired_releases += execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "release_only";
                 } else {
-                    const auto result = execute_scoped_sync(engine, mappings, capture, clock_ticks, descriptor);
+                    const auto result = execute_scoped_sync(engine, mappings, capture, clock_ticks,
+                                                            descriptor, video.blank_handle());
+                    if (result.blank_flip) video.retire_blank(counter.read());
                     progress.retired_releases += result.releases;
                     progress.retired_dma += result.dma;
                     progress.retired_waits += result.waits;
@@ -541,6 +549,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 for (const auto& [id, pending] : growing)
                     check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
                 const ScopedStackBounds stack{context.worker.bottom, context.worker.top};
+                auto record = [&](const ScopedContextWords& words, bool fallback = false) {
+                    check(!growing.contains(thread), "recursive_agc_growth");
+                    Growth work{};
+                    work.caller = progress.caller;
+                    work.nid = nid;
+                    work.fallback = fallback;
+                    work.op.begin(regs.rdi, words);
+                    value = advance_context(work, false);
+                    if (!value) growing.emplace(thread, std::move(work));
+                    return value != 0;
+                };
                 if (pc >= fallback_base && pc < fallback_end) {
                     const auto& offer = checked_fallback_offer(pc, b);
                     if (offer.nid == scoped_dma_nids[0]) value = scoped_dma_data(engine, regs, stack);
@@ -563,21 +582,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     else if (nid == scoped_prim_nids[1]) value = scoped_prim(engine, nid, regs, stack);
                     else if (nid == acb_flip_nid) value = video.record_flip(engine, regs, stack);
                     else if (offer.nid == context_state_nid) {
-                        check(!growing.contains(thread), "recursive_agc_growth");
-                        Growth pending{};
-                        pending.caller = progress.caller;
-                        pending.op.begin(regs);
-                        value = advance_context(pending, false);
-                        if (!value) {
-                            growing.emplace(thread, pending);
-                            continue;
-                        }
+                        if (!record(scoped_context_words(uint32_t(regs.rsi)), true)) continue;
+                    } else if (offer.nid == instances_nid) {
+                        if (!record(scoped_fixed_words(nid, regs).value(), true)) continue;
                     }
-                    else if (offer.nid == instances_nid) value = scoped_instances(engine, regs);
                     else throw std::runtime_error("unsupported_scoped_service");
                     ++progress.fallback_calls;
                 } else if (const auto operation = scoped_record_operation(pc, nid)) {
-                    value = operation(engine, regs);
+                    if (const auto words = scoped_fixed_words(nid, regs)) {
+                        if (!record(*words)) continue;
+                    } else value = operation(engine, regs);
                 } else if (pc == user_trap + 218 && nid == compute_list_nid)
                     value = scoped_sh_pairs(engine, regs);
                 else if (pc == user_trap + 170 && nid == prim_nid)
@@ -590,9 +604,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = video.record_wait(engine, regs);
                 else if (pc == user_trap + 182 && nid == payload_nid)
                     value = scoped_payload(engine, regs);
-                else if (pc == user_trap + 198 && nid == event_write_nid)
-                    value = scoped_event_write(engine, regs);
-                else if (pc == user_trap + 200 && nid == scratch_nop_nid)
+                else if (pc == user_trap + 198 && nid == event_write_nid) {
+                    if (!record(scoped_event_words(regs))) continue;
+                } else if (pc == user_trap + 200 && nid == scratch_nop_nid)
                     value = scoped_nop(engine, regs, stack);
                 else if (pc == user_trap + 202 && nid == scratch_write_nid)
                     value = scoped_write_data(engine, regs, stack);
@@ -609,9 +623,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = agc_acquire_standalone(engine, regs);
                     ++progress.acquire_packets;
                 } else throw std::runtime_error("unsupported_scoped_service");
-            } else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
+            } else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid)) {
                 value = video.dispatch(engine, mappings, nid, regs);
-            else if (b.required.module == "libkernel.prx" && nid == scoped_usleep_nid) {
+                if (!value && nid == scoped_video_nids[4]) {
+                    // The virtual display runs at 60000/1001 Hz. Sleep this
+                    // worker until the next tick, rechecking the port on wake.
+                    constexpr auto period = services::Counter::frequency() * 1001;
+                    const auto phase = (counter.read() % period) * 60000 % period;
+                    constexpr auto scale = services::Counter::frequency() * 60000;
+                    const auto us = ((period - phase) * 1000000 + scale - 1) / scale;
+                    if (schedule.delay(event, progress.caller, uint32_t(us))) continue;
+                }
+            } else if (b.required.module == "libkernel.prx" && nid == scoped_usleep_nid) {
                 if (schedule.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
                 value = 0;
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
@@ -689,11 +712,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = services::scoped_memory(nid, heap, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
-            else if (pc == wcscpy_trap && b.required.module == "libc.prx" && nid == services::wcscpy_nid)
-                value = services::fallback_libc(nid, engine.memory(), regs);
-            else if (pc == swprintf_trap && b.required.module == "libc.prx" && nid == services::swprintf_nid)
-                value = services::guest_swprintf(engine.memory(), regs);
-            else if (b.required.module == "libc.prx" && nid == services::rand_nid)
+            else if (pc == srand_trap && b.required.module == "libc.prx" && nid == services::srand_nid) {
+                random.seed(uint32_t(regs.rdi));
+                value = regs.rax;
+            } else if (b.required.module == "libc.prx" && nid == services::rand_nid)
                 value = random.next();
             else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
                 value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
@@ -794,7 +816,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/1/scoped-abi1/services2/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/3/scoped-abi2/services3-blank/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

@@ -8,7 +8,7 @@
 
 namespace ps5::runtime::live_profile {
 struct SyncStep {
-    enum Kind { nop, dma, release, wait, acquire, event } kind;
+    enum Kind { nop, dma, release, wait, acquire, event, blank_flip } kind;
     // Whole packet in dwords, including both tags for a wait. Only the
     // payload [offset + 1, offset + length) of a NOP can hold scratch data.
     size_t offset, length;
@@ -36,7 +36,7 @@ inline std::vector<SyncStep> decode_scoped_sync(std::span<const uint32_t> words,
         return packet;
     };
     constexpr uint32_t cache = 3u << 25;
-    bool scratch = false;
+    bool scratch = false, blank = false;
     while (at < words.size()) {
         if (words[at] == 0xc0064900) {
             const auto p = take(SyncStep::release, 0xc0064900, 8);
@@ -51,8 +51,21 @@ inline std::vector<SyncStep> decode_scoped_sync(std::span<const uint32_t> words,
             step.mask = UINT64_MAX;
             step.timestamp = timestamp;
             step.interrupt = interrupt;
+            if (blank) require(scratch && (at == words.size() ? interrupt : timestamp));
             continue;
         }
+
+        // DcbState/src/Display.cpp stores the signed index as a dword.
+        // libSceVideoOut/include/VideoOutDriver.hpp defines -1 as BLANK,
+        // distinct from BLACK and from any registered display surface.
+        if (words[at] == 0xc004105c) {
+            require(steps.size() == 1 && steps.front().timestamp);
+            const auto flip = take(SyncStep::blank_flip, 0xc004105c, 6);
+            require(flip[1] && flip[2] == UINT32_MAX && flip[3] == 1 && !flip[4] && !flip[5]);
+            steps.back().value = flip[1];
+            blank = true;
+        }
+        if (blank) require(!scratch && at < words.size());
 
         // Unaddressed EVENT_WRITE barriers in the idle preamble only.
         if (words[at] == 0xc0004600) {
@@ -101,6 +114,8 @@ inline std::vector<SyncStep> decode_scoped_sync(std::span<const uint32_t> words,
                 acquire[4] == 1 && !acquire[5] && acquire[6] == 0x19 &&
                 (acquire[7] == 0x320 || acquire[7] == 0xc3a1 || acquire[7] == 0x1c3e1));
         scratch = true;
+        // A blank submission ends with a timestamp and an interrupt release.
+        if (blank) require(words.size() - at == 16);
     }
     // Release-only streams without an EOP retain their existing executor.
     require(scratch || (!steps.empty() && steps.back().interrupt));

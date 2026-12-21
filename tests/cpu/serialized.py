@@ -21,7 +21,7 @@ def duration(value):
     return value
 
 
-def measure(build):
+def measure(build, *, correctness_only=False):
     report = dict(schema_version=1, track="cpu", backend="unicorn", mode="serialized",
                   scope="synthetic_diagnostic", status="fail", reason="worker_failed",
                   last_stage="none")
@@ -70,6 +70,9 @@ def measure(build):
         del report["failing_seed"]
         report.update(first_seed=0, last_seed=99, seed_count=100, locked_increments_per_seed=200000,
                       payload=12345, tls=[101, 102], last_stage="scheduling_complete")
+        if correctness_only:
+            report.update(status="pass", reason="ok", correctness_only=True)
+            return report
         report["baseline"] = benchmark("bench", "single", 1)
         report["last_stage"] = "baseline_complete"
         pair = benchmark("bench-pair", "serialized_pair", 2)
@@ -106,7 +109,7 @@ def configuration(build):
     return json.loads(subprocess.check_output([build / "ps5_serialized", "configuration"], timeout=5))
 
 
-def qualify(build):
+def qualify(build, *, correctness_only=False):
     """Require the controls from this build before assigning timing results."""
     result = dict(schema_version=1, track="cpu", backend="unicorn", mode="serialized",
                   scope="generated_only", parallel="unsupported", private_eligible=False,
@@ -145,9 +148,9 @@ def qualify(build):
             return result
         if checks.keys() != CONTROLS or any(s != "run" for s in checks.values()):
             return result
-        result.update(measure(build))
+        result.update(measure(build, correctness_only=correctness_only))
         result["scope"] = "generated_only"
-        if result["status"] == "pass":
+        if result["status"] == "pass" and not correctness_only:
             worst = max(result[key]["worst_p95_ms"] for key in ("baseline", "benchmark"))
             result["real_time"] = ("within_target" if worst <= 10 else "profile_and_retest"
                                    if worst <= 16.67 else "over_budget")
@@ -297,43 +300,49 @@ SUCCESS = dict(status="pass", reason="ok", last_stage="benchmark_complete",
                cancellations=100, first_seed=0, last_seed=99, seed_count=100)
 
 
-def receipt(key):
-    return json.dumps(dict(SUCCESS, fingerprint=key), sort_keys=True).encode()
+CORRECTNESS = dict(SUCCESS, last_stage="scheduling_complete", correctness_only=True)
 
 
-def matches(path, key):
+def receipt(key, summary=SUCCESS):
+    return json.dumps(dict(summary, fingerprint=key), sort_keys=True).encode()
+
+
+def matches(path, key, summary=SUCCESS):
     try:
         with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
             info = os.fstat(f.fileno())
             return (info.st_uid == os.getuid() and info.st_mode == stat.S_IFREG | 0o600
                     and info.st_nlink == 1 and 0 <= time.time() - info.st_mtime < 86400
-                    and f.read(4096) == receipt(key))
+                    and f.read(4096) == receipt(key, summary))
     except OSError:
         return False
 
 
-def publish(path, key):
+def publish(path, key, summary=SUCCESS):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         temp = Path(f.name)
         try:
-            f.write(receipt(key))
+            f.write(receipt(key, summary))
             f.flush()
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
 
 
-def live_qualification(build, build_id, names):
+def live_qualification(build, build_id, names, *, correctness_only=False):
+    summary = CORRECTNESS if correctness_only else SUCCESS
     verify_build(build, build_id, names)
     # SSH packages omit CMakeCache.txt. Incomplete dependency inspection and
-    # unsafe cache directories also fall back to the original full gate.
+    # unsafe cache directories still require the selected checks on every invocation.
     errors = (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError)
     path = None
     try:
         if (build / "CMakeCache.txt").is_file():
             path = private_cache(build)
+            if correctness_only:
+                path = path.with_name("correctness-only")
         key = snapshot(build, build_id) if path else None
-        hit = bool(key and matches(path, key))
+        hit = bool(key and matches(path, key, summary))
     except errors:
         key, hit = None, False
     # Retire a previous success even if the fresh run is interrupted or
@@ -343,7 +352,10 @@ def live_qualification(build, build_id, names):
             path.unlink(missing_ok=True)
         except OSError:
             key = None
-    result = dict(SUCCESS, qualification_cache="hit") if hit else qualify(build)
+    if hit:
+        result = dict(summary, qualification_cache="hit")
+    else:
+        result = qualify(build, correctness_only=True) if correctness_only else qualify(build)
     verify_build(build, build_id, names)
     if key and result["status"] == "pass":
         try:
@@ -352,10 +364,10 @@ def live_qualification(build, build_id, names):
         except errors:
             raise SystemExit("qualification inputs unavailable") from None
         if not hit:
-            if any(result.get(k) != v for k, v in SUCCESS.items()):
+            if any(result.get(k) != v for k, v in summary.items()):
                 raise SystemExit("incomplete qualification")
             try:
-                publish(path, key)
+                publish(path, key, summary)
             except OSError:
                 pass
     return result
@@ -364,6 +376,8 @@ def live_qualification(build, build_id, names):
 def run(args):
     if len(args) == 1:
         return qualify(Path(args[0]).resolve())
+    if len(args) == 4 and args[3] == "--correctness-only":
+        return live_qualification(Path(args[0]).resolve(), *args[1:3], correctness_only=True)
     if len(args) == 3:
         return live_qualification(Path(args[0]).resolve(), *args[1:])
     raise SystemExit("qualification build mismatch")

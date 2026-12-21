@@ -9,6 +9,7 @@ namespace ps5::runtime::live_profile {
 struct ScopedSyncResult {
     size_t releases{}, dma{}, waits{}, acquires{};
     bool interrupt{};
+    bool blank_flip{};
 };
 
 namespace scoped_detail {
@@ -27,7 +28,7 @@ inline void publish_scoped_sync(std::span<const ReleaseWrite> writes, uint64_t b
 // DMA here is only a packet-encoded immediate, never a host memory transfer.
 inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services::ScopedMap& mappings,
                                             const gpu::SubmissionCapture& capture, auto&& clock_ticks,
-                                            uint64_t descriptor = 0) {
+                                            uint64_t descriptor = 0, uint32_t registered_handle = 0) {
     const auto& words = capture.commands.words;
     const auto base = capture.commands.address;
     const auto bytes = words.size() * sizeof(uint32_t);
@@ -60,6 +61,7 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
     };
 
     ScopedSyncResult result;
+    bool blank = false;
     enum class Phase { idle, initialized, released, waited };
     auto phase = Phase::idle;
     uint64_t payload = 0, end = 0, label = 0;
@@ -68,6 +70,11 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
     };
     for (const auto& step : decode_scoped_sync(words, base)) {
         switch (step.kind) {
+        case SyncStep::blank_flip:
+            require(!compute && phase == Phase::idle && !blank && registered_handle &&
+                    step.value == registered_handle);
+            blank = true;
+            break;
         case SyncStep::event:
             // All prior work is already retired in this synchronous subset.
             require(phase == Phase::idle);
@@ -119,6 +126,7 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
     scoped_detail::publish_scoped_sync(writes, base, bytes, [&](uint64_t address, auto data) {
         return memory.write(address, data);
     });
+    result.blank_flip = blank;
     return result;
 }
 }

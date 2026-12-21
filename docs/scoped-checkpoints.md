@@ -59,7 +59,10 @@ saved service count. Compare the following stderr fields and the final JSON.
 `checkpoint_save_ms` measures encoding through publication.
 `checkpoint_load_ms` includes file read, checksum, CPU and provider restore.
 Both exclude the normal launcher's build qualification, module planning and
-fresh loader setup. A rebuild can invalidate the launcher's qualification
+fresh loader setup. Scoped startup uses a separate correctness-only qualification receipt.
+It runs the required controls, launch checks, cancellations and scheduler
+seeds without running throughput measurements. Other launch modes still
+require their own full qualification. A rebuild can invalidate the launcher's qualification
 receipt and incur its full control run even when the snapshot is compatible.
 
 ## State and compatibility
@@ -108,3 +111,9 @@ external controller sources, asynchronous Metal queues or mid-instruction
 snapshots. Limits include 65 CPU contexts, 2 GiB of guest mappings, 131072
 mapping records and a 3 GiB file. Other launch modes keep their existing
 execution paths.
+
+A context or packet allocator callback must return before saving. A save
+requested inside such a callback fails with `checkpoint_pending_agc_growth`.
+Select the import that requested growth or a later completed submission.
+The current archive records mixed DMA, wait and acquire counts and the last
+retirement kind. Recapture older archives after the callback ABI change.
