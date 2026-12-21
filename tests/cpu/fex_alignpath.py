@@ -4,10 +4,10 @@ import subprocess
 import sys
 
 
-def check(loads, stores):
+def check(loads, stores, cold):
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
                PS5_FEX_AOT_CACHE="", PS5_FEX_PRIMARY="0", PS5_FEX_COVERAGE="0",
-               PS5_FEX_PROFIT="0", PS5_FEX_ALIGN_TRACE="1",
+               PS5_FEX_PROFIT="0", PS5_FEX_ALIGN_TRACE="1", PS5_FEX_COLD_UNALIGNED=str(cold),
                PS5_FEX_ALIGN_LOADS=str(loads), PS5_FEX_ALIGN_STORES=str(stores))
     result = subprocess.run([sys.argv[1]], stderr=subprocess.PIPE, text=True, env=env)
     if result.returncode == 77:
@@ -34,6 +34,8 @@ def check(loads, stores):
 
     wanted = {(name, width) for name, enabled in (("load", loads), ("store", stores))
               if enabled for width in (2, 4, 8)}
+    if ("FEX_COLD_UNALIGNED 1" in result.stderr) != bool(cold and wanted):
+        raise RuntimeError("cold access path selection mismatch")
     if emitted != wanted:
         raise RuntimeError(f"ARM64 emission mismatch {wanted=} {emitted=}")
     expected = {(w, f, i) for w in (2, 4, 8) for f in range(4) for i in range(w+7)}
@@ -57,4 +59,5 @@ def check(loads, stores):
 
 for load in (0, 1):
     for store in (0, 1):
-        check(load, store)
+        for cold in (0, 1):
+            check(load, store, cold)

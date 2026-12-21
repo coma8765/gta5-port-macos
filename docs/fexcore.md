@@ -448,8 +448,10 @@ not apply to AOT, coverage, retained execution or standalone CPU tests.
 | `PS5_FEX_BUDGETREG` | Reserve x24 across dispatch and refund the unused suffix on precise exits. Limit guard inputs to leave a spill register. |
 | `PS5_FEX_RANGE_REUSE` | Reuse validated spans within a block while address inputs and permissions remain valid. |
 | `PS5_FEX_ALIGN_LOADS`, `PS5_FEX_ALIGN_STORES` | Select ordered aligned scalar accesses and retain fences on unaligned addresses. |
+| `PS5_FEX_COLD_UNALIGNED=1` | Move the fenced unaligned paths for those scalar accesses to the end of the compiled region. Aligned accesses fall through. Both paths use the same checked pointer and record the original guest instruction address. Off by default. |
 | `PS5_FEX_LARGE_REGIONS`, `PS5_FEX_LINK_REGIONS` | Raise the checked decoder cap to 128 instructions or expose bounded secondary entries for linking. |
 | `PS5_FEX_VECTOR_HINTS`, `PS5_FEX_DIRTY_GPRS` | Predict vector imports from the paused context and export changed integer values. |
+| `PS5_FEX_INLINE_DIVSS=1` | With FP helpers enabled, translate scalar VDIVSS memory sources directly. Keep the mode check and select the reference NaN payload in integer IR. Off by default. |
 | `PS5_FEX_FP_HELPER` | Handle eligible FP input exits on resident state. Count host completions separately from translated instructions. |
 | `PS5_FEX_JUMPMEM` | Cache immutable destination page proofs. Cold host completions share the historical direct_jumps counter. |
 
@@ -480,3 +482,58 @@ executable mappings, host and translation settings. Keep profiles out of
 source control. Generated code embeds process-local addresses for run
 state, memory and the dispatcher. Reusing those bytes would require
 relocation records and validation for every binding.
+
+### Optional ARM64 lowering experiments
+
+On the continuous primary backend, set one or more of these variables to
+`1` before launch. Unset or `0` retains the previous lowering.
+
+* `PS5_FEX_ENTRY_FAST` uses a combined prefix reservation with a precise
+  slow path when a stop or service address falls inside the block.
+* `PS5_FEX_GUARDLIT` requires fast prefix guards. It loads a shared run
+  pointer literal and combines cancellation and cut checks in one branch.
+* `PS5_FEX_RAM_INLINE` emits a paired tag and host-pointer load for checked
+  RAM. Misses leave at the faulting instruction. The `FEX_RAM_INLINE` log
+  counts translation sites. A site may serve many guest accesses.
+
+All three settings are part of the checked-plan identity. Restart the
+process after changing any of them.
+
+The following switches are opt-in extensions of the checked lowering
+experiments. Set each to `1` to enable it and restart after changes.
+
+* `PS5_FEX_SINGLE_ENTRY` extends `PS5_FEX_ENTRY_FAST` to one-instruction
+  blocks. They have no interior guard and need no cut store.
+* `PS5_FEX_ENTRY_LOCAL` counts compact entries using the reservation's run
+  pointer. A rejected entry reverses its count before the budget refund.
+* `PS5_FEX_CHECKPAGE` with `PS5_FEX_ENTRY_FAST` refreshes a stop and service
+  page mask on dispatch. Collisions or page crossings retain exact checks.
+* `PS5_FEX_FASTCUT` with fast prefix guards places the active cut and
+  cancellation pointer in the checked CPU state. Generated code continues
+  to poll the cancellation byte on every interior guard.
+* `PS5_FEX_RAM_LIVE` with `PS5_FEX_RAM_INLINE` keeps eligible dirty values
+  live on a TLB hit. The miss path restores the snapshot and refunds the
+  unexecuted suffix. Larger snapshots use the ordinary flush path.
+* `PS5_FEX_ADJACENT` with inline RAM checks lets a nearby field use a
+  previously checked host pointer in the same block. A page crossing
+  takes the full TLB path. A read proof cannot authorize a write.
+* `PS5_FEX_REGCUT` requires `PS5_FEX_FASTCUT` and `PS5_FEX_BUDGETREG`.
+  The interior guard tests x24 plus the unexecuted instruction count.
+  An earlier checkpoint temporarily reduces the budget to the legal
+  prefix length. The dispatcher restores the difference after any exit,
+  including an earlier TLB miss. Cancellation is polled independently.
+* `PS5_FEX_CUTMASK` requires `PS5_FEX_REGCUT`. For blocks of 2–33
+  instructions, a short reservation enters the checkpoint path to find
+  the exact native prefix. The upper word of x24 marks the one suffix
+  at which to exit. A full reservation leaves it clear. The lower word
+  retains the signed budget for guards with larger register snapshots.
+  Longer blocks use the ordinary register cut. Cancellation still loads
+  the live byte before every instruction.
+* `PS5_FEX_VECTOR_PROOFS` uses earlier vector checks in a guest block
+  to skip repeated input checks and repeated dirty-mask stores. It requires
+  primary execution with prefix polling. A direct or linked block entry
+  starts with no assumptions about imported registers. Partial matches
+  request the original full input set. Floating-point value guards and
+  guest memory checks remain in place. The two `FEX_VECTOR_PROOFS` counts
+  report omitted input guards and omitted dirty updates during translation.
+  They do not count dynamic guest instructions.

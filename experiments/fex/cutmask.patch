@@ -1,0 +1,130 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -93,4 +93,11 @@
+   bool RAMLive{}; // immutable translation policy, requires RAMInline
+   uint64_t RAMLiveSites{}; // translations with deferred state on the miss edge
++  bool CutMask{};
++  // The adapter supplies at most 1024 instructions per dispatch. A full
++  // reservation leaves the upper word zero. Every interior suffix of an
++  // eligible block maps to a distinct bit there, including suffix 32.
++  bool MaskedPrefix(uint64_t Count) const {
++    return CutMask && Count >= 2 && Count <= 33;
++  }
+   bool RegisterCut{}; // With x24 cuts, CutIndex holds the withheld dispatch budget.
+   bool FastCut{}; // fixed at dispatcher creation, requires fast prefix guards
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -3254,5 +3254,5 @@
+         "HasSideEffects": true
+       },
+-      "BiasCheckedBudget GPR:$Delta": {
++      "BiasCheckedBudget GPR:$Delta, i1:$Masked": {
+         "Desc": ["Shorten a reservation at a dynamic checkpoint until dispatch returns."],
+         "HasSideEffects": true
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -143,4 +143,6 @@
+       if (CutRun == BudgetRun && RegCut && std::strcmp(RegCut, "1") == 0) {
+         BudgetRun->RegisterCut = true;
++        const char* Mask = std::getenv("PS5_FEX_CUTMASK");
++        BudgetRun->CutMask = Mask && std::strcmp(Mask, "1") == 0;
+         std::fprintf(stderr, "FEX_REGCUT 1\n");
+       }
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -240,5 +240,9 @@
+       else _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
+     }
+-    auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Prefix ? 1 : Count));
++    // A short masked prefix takes the same cold path as a checkpoint.
++    // With no matching checkpoint, Index is Count-1 and First is the
++    // original short budget. Keep Prefix live for the exact calculation.
++    const auto Minimum = Prefix && !Run->MaskedPrefix(Count) ? 1 : Count;
++    auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Minimum));
+     Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
+     Bad = _Or(Word, Bad, Checkpoints(Base));
+@@ -282,5 +286,5 @@
+     // First lies inside this block. The guard before First precedes
+     // any linked successor. An earlier exit still refunds its suffix.
+-    if (Run->RegisterCut) _BiasCheckedBudget(Sub(Word, Budget, First));
++    if (Run->RegisterCut) _BiasCheckedBudget(Sub(Word, Budget, First), Run->MaskedPrefix(Count));
+     else if (Run->FastCut) _StoreContextGPR(Word, First, offsetof(Core::CPUState, CheckedCut));
+     else _StoreMemGPR(Word, Cut, First, Word);
+@@ -350,6 +354,11 @@
+   if (Run->FastCut) {
+     Ptr = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCancel));
+-    if (Run->RegisterCut) Cut = Add(Word, _ReadCheckedBudget(Word), Constant(Index + Suffix));
+-    else Cut = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
++    if (Run->RegisterCut) {
++      Ref Remaining = _ReadCheckedBudget(Word);
++      if (Run->MaskedPrefix(Index + Suffix)) Remaining = _Sbfe(Word, 32, 0, Remaining);
++      Cut = Add(Word, Remaining, Constant(Index + Suffix));
++    } else {
++      Cut = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
++    }
+   } else {
+     auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -201,7 +201,15 @@
+     else str(Remaining, Base, offsetof(State, CutIndex));
+   }
+-  sub(X, TMP2, Remaining, 1);
+-  bic(X, TMP2, TMP2, Remaining); // bit 63 iff Remaining == 0
+-  sub(X, Remaining, Remaining, Op->Count);
++  if (CTX->SyscallHandler->GetCheckedRun()->MaskedPrefix(Op->Count)) {
++    // The adapter starts each dispatch with at most 1024 instructions.
++    // The sign bit is the short-reservation predicate. Preserve a copy
++    // for the page filter, which may OR checkpoint hits into TMP2.
++    sub(X, TMP2, Remaining, Op->Count);
++    mov(Remaining, TMP2);
++  } else {
++    sub(X, TMP2, Remaining, 1);
++    bic(X, TMP2, TMP2, Remaining); // bit 63 iff Remaining == 0
++    sub(X, Remaining, Remaining, Op->Count);
++  }
+   if (!Register) str(Remaining, Base, offsetof(State, Remaining));
+
+@@ -253,7 +261,23 @@
+ DEF_OP(BiasCheckedBudget) {
+   constexpr auto X = ARMEmitter::Size::i64Bit;
+-  const auto Delta = GetReg(IROp->C<IR::IROp_BiasCheckedBudget>()->Delta);
++  const auto* Op = IROp->C<IR::IROp_BiasCheckedBudget>();
++  const auto Delta = GetReg(Op->Delta);
+   const auto* Run = CTX->SyscallHandler->GetCheckedRun();
+   LoadConstant(X, TMP1, reinterpret_cast<uint64_t>(&Run->CutIndex));
++  if (Op->Masked) {
++    // For a nonempty short prefix the new reservation is -d, d=1..32.
++    // Rotate by -d to select bit d mod 32. Store the *full* difference
++    // from the ordinary reservation, so all suffix refunds and the final
++    // dispatch restore still use exact 64-bit arithmetic. An empty prefix
++    // immediately takes the existing rejection/refund path.
++    sub(X, TMP2, REG_CHECKED_BUDGET, Delta);
++    LoadConstant(X, TMP3, 1);
++    rorv(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP2);
++    bfi(X, TMP2, TMP3, 32, 32);
++    sub(X, TMP3, REG_CHECKED_BUDGET, TMP2);
++    str(TMP3, TMP1, 0);
++    mov(REG_CHECKED_BUDGET, TMP2);
++    return;
++  }
+   str(Delta.X(), TMP1, 0);
+   sub(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Delta);
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -209,4 +209,15 @@
+     constexpr auto X = ARMEmitter::Size::i64Bit;
+     ldr(TMP1, STATE, offsetof(Core::CPUState, CheckedCancel));
++    if (Run->MaskedPrefix(Op->Index + Op->Suffix)) {
++      static const bool Reported = [] {
++        std::fprintf(stderr, "FEX_CUTMASK 1\n");
++        return true;
++      }();
++      (void)Reported;
++      ldarb(TMP1.W(), TMP1);
++      cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
++      tbnz_OrRestart(REG_CHECKED_BUDGET, 32 + (Op->Suffix & 31), Cold);
++      return;
++    }
+     if (Run->RegisterCut) {
+       // (cut - count) + (count - index) == 0 exactly at the cut.

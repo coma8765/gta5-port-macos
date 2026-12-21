@@ -1,0 +1,144 @@
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -109,3 +109,3 @@
+   uint64_t callret_sp {};
+-  uint64_t _pad1 {};
++  uint64_t CheckedCut {}; // formerly _pad1, private to the active prefix
+
+@@ -250,3 +250,7 @@
+   Core::CPUState::gdt_segment private_gdt[32] {};
+-};
++  // Use the final padding word. Only valid inside checked dispatch.
++  const uint8_t* CheckedCancel {};
++};
++static_assert(offsetof(CPUState, CheckedCut) == 184 && offsetof(CPUState, CheckedCancel) == 1464);
++static_assert(sizeof(CPUState) == 1472);
+ static_assert(std::is_trivially_copyable_v<CPUState>, "Needs to be trivial");
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -85,2 +85,3 @@
+   uint64_t RAMLiveSites{}; // translations with deferred state on the miss edge
++  bool FastCut{}; // fixed at dispatcher creation, requires fast prefix guards
+ };
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -114,3 +114,14 @@
+   HLE::CheckedRun* BudgetRun = nullptr;
++  HLE::CheckedRun* CutRun = nullptr;
+ #if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCHITECTURE_arm64ec)
++  const char* FastCut = std::getenv("PS5_FEX_FASTCUT");
++  if (FastCut && std::strcmp(FastCut, "1") == 0 && CTX->Config.Is64BitMode() &&
++      CTX->SyscallHandler && CTX->SyscallHandler->GetOSABI() == HLE::SyscallOSABI::OS_GENERIC) {
++    auto* Run = CTX->SyscallHandler->GetCheckedRun();
++    if (Run && Run->FastGuards && Run->PrefixPolls && !Run->PrecisePolls) {
++      CutRun = Run;
++      Run->FastCut = true;
++      std::fprintf(stderr, "FEX_FASTCUT 1\n");
++    }
++  }
+   const char* Literal = std::getenv("PS5_FEX_GUARDLIT");
+@@ -162,2 +173,10 @@
+     ldr(REG_CHECKED_BUDGET, TMP1, 0);
++  }
++  // The adapter supplies a live byte for this ExecuteThread interval.
++  // Refresh its address on every dispatch, including after a refill.
++  // Never bake the address into compiled code or cache the byte itself.
++  if (CutRun) {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&CutRun->Cancelled));
++    ldr(TMP1, TMP1, 0);
++    str(TMP1, STATE_PTR(CpuStateFrame, State.CheckedCancel));
+   }
+@@ -341,2 +360,3 @@
+     ThreadStopHandlerAddress = GetCursorAddress<uint64_t>();
++    if (CutRun) str(ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.CheckedCancel));
+     if (BudgetRun) {
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -182,3 +182,4 @@
+   ldarb(TMP3.W(), TMP3);
+-  str(Remaining, Base, offsetof(State, CutIndex));
++  if (CTX->SyscallHandler->GetCheckedRun()->FastCut) str(Remaining, STATE, offsetof(Core::CPUState, CheckedCut));
++  else str(Remaining, Base, offsetof(State, CutIndex));
+   sub(X, TMP2, Remaining, 1);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -213,3 +213,6 @@
+     // A cut at index zero must still stop before entering the block.
+-    if (Prefix) _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
++    if (Prefix) {
++      if (Run->FastCut) _StoreContextGPR(Word, Remaining, offsetof(Core::CPUState, CheckedCut));
++      else _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
++    }
+     auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Prefix ? 1 : Count));
+@@ -245,6 +248,12 @@
+     }
+-    Ref Cut = Constant(reinterpret_cast<uint64_t>(&Run->CutIndex));
+-    Ref Budget = _LoadMemGPR(Word, Cut, Word);
++    // One authoritative cut for both snapshot and oversized CFG guards.
++    Ref Cut {}, Budget {};
++    if (Run->FastCut) Budget = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
++    else {
++      Cut = Constant(reinterpret_cast<uint64_t>(&Run->CutIndex));
++      Budget = _LoadMemGPR(Word, Cut, Word);
++    }
+     Ref First = _Select(Word, Word, CondClass::ULT, Index, Budget, Index, Budget);
+-    _StoreMemGPR(Word, Cut, First, Word);
++    if (Run->FastCut) _StoreContextGPR(Word, First, offsetof(Core::CPUState, CheckedCut));
++    else _StoreMemGPR(Word, Cut, First, Word);
+     Ref Ptr = _LoadMemGPR(Word, Address(), _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
+@@ -307,5 +316,13 @@
+   LastCheckedRAM = {};
+-  auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+-  auto Cancel = _LoadMemGPR(OpSize::i8Bit, Pair.Low, OpSize::i8Bit);
+-  auto AtCut = Select01(Word, CondClass::EQ, Pair.High, Constant(Index));
++  Ref Ptr, Cut;
++  if (Run->FastCut) {
++    Ptr = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCancel));
++    Cut = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
++  } else {
++    auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
++    Ptr = Pair.Low;
++    Cut = Pair.High;
++  }
++  auto Cancel = _LoadMemGPR(OpSize::i8Bit, Ptr, OpSize::i8Bit);
++  auto AtCut = Select01(Word, CondClass::EQ, Cut, Constant(Index));
+   auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -136,2 +136,14 @@
+   const auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  if (Run->FastCut) {
++    // Independent STATE-relative loads. Check the freshly acquired byte
++    // and the exact 64-bit index separately, without touching guest NZCV.
++    constexpr auto X = ARMEmitter::Size::i64Bit;
++    ldr(TMP1, STATE, offsetof(Core::CPUState, CheckedCancel));
++    ldr(TMP2, STATE, offsetof(Core::CPUState, CheckedCut));
++    ldarb(TMP1.W(), TMP1);
++    sub(X, TMP2, TMP2, Op->Index);
++    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
++    cbz_OrRestart(X, TMP2, Cold);
++    return;
++  }
+   if (Run->GuardLiteral) {
+@@ -165,3 +177,3 @@
+   const auto* Checked = CTX->SyscallHandler->GetCheckedRun();
+-  if (Checked->GuardLiteral && !RequiresFarARM64Jumps) {
++  if (Checked->GuardLiteral && !Checked->FastCut && !RequiresFarARM64Jumps) {
+     // One context-local literal outside the hot stream. An out-of-range
+@@ -176,2 +188,8 @@
+     const auto* Op = Pending.Op;
++    // FastCut needs the run address only for a taken edge. Preserve the
++    // existing TMP3 contract for refunds and the common trap epilogue.
++    if (Checked->FastCut && Checked->GuardLiteral) {
++      if (RequiresFarARM64Jumps) LoadConstant(X, TMP3, reinterpret_cast<uint64_t>(Checked));
++      else ldr(TMP3, &GuardRunLiteral);
++    }
+     const auto Run = Checked->GuardLiteral ? TMP3.R() : GetReg(Op->RunOrValue);
+@@ -237,2 +255,7 @@
+   Op_Break(&Exit.Header, nullptr); // resets the original spill stack and enters the normal dispatcher
++  if (Checked->FastCut && Checked->GuardLiteral && !RequiresFarARM64Jumps) {
++    Align(8);
++    BindOrRestart(&GuardRunLiteral);
++    dc64(reinterpret_cast<uint64_t>(Checked));
++  }
+ }

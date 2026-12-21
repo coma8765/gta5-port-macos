@@ -130,7 +130,10 @@ class FallbackTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("PS5_TEST_FEX_FLOAT"), "requires the FEX float test executable")
     def test_packed_execution(self):
-        run = subprocess.run([os.environ["PS5_TEST_FEX_FLOAT"]], capture_output=True, check=True, text=True)
+        # Packed and fused counters belong to the region backend. Continuous
+        # execution has separate vector and region tests and bypasses these counters.
+        run = subprocess.run([os.environ["PS5_TEST_FEX_FLOAT"]], capture_output=True, check=True, text=True,
+                             env={**os.environ, "PS5_FEX_CONTINUOUS": "0"})
         rows = [dict(item.split("=") for item in line.split()[1:])
                 for line in run.stderr.splitlines() if line.startswith("FEX_REGIONS ")]
         self.assertEqual(len(rows), 2)
@@ -140,7 +143,7 @@ class FallbackTests(unittest.TestCase):
     @unittest.skipUnless(REGIONS, "requires the FEX region test executable")
     def test_region_counters(self):
         run = subprocess.run([REGIONS], capture_output=True, check=True, text=True,
-                             env={**os.environ, "PS5_FEX_VEX_PROFILE": "1"})
+                             env={**os.environ, "PS5_FEX_CONTINUOUS": "0", "PS5_FEX_VEX_PROFILE": "1"})
         start = None
         seen = []
         for line in run.stderr.splitlines():

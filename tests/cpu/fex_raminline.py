@@ -1,0 +1,37 @@
+"""Require checked native retirement, exact refunds and ARM64 lowering evidence."""
+import os
+import subprocess
+import sys
+
+for enabled, primary, prefix, fast in ((0, 1, 1, 1), (1, 0, 0, 0), (1, 1, 0, 0),
+                                      (1, 1, 1, 0), (1, 1, 1, 1)):
+    env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
+               PS5_FEX_AOT_CACHE="", PS5_FEX_COVERAGE="0", PS5_FEX_PROFIT="0",
+               PS5_FEX_PRIMARY=str(primary), PS5_FEX_PREFIX_POLLS=str(prefix),
+               PS5_FEX_FAST_GUARDS=str(fast), PS5_FEX_BUDGETREG=str(fast),
+               PS5_FEX_RANGE_REUSE=str(fast), PS5_FEX_RAM_INLINE=str(enabled))
+    result = subprocess.run([sys.argv[1]], stderr=subprocess.PIPE, text=True, env=env)
+    if result.returncode == 77:
+        sys.exit(77)
+    if result.returncode:
+        sys.stderr.write(result.stderr)
+        result.check_returncode()
+    lines = result.stderr.splitlines()
+    sites = [int(s.split()[1]) for s in lines if s.startswith("FEX_RAM_INLINE ")]
+    if (enabled and (len(sites) != 1 or sites[0] < 8)) or (not enabled and any(sites)):
+        raise RuntimeError(f"unexpected inline translation count {sites}, {enabled=}")
+    frames = {}
+    for line in lines:
+        if line.startswith("FEX_FRAME "):
+            seq, charged, native, calls, _, fallback, *_ = map(int, line.split()[1:])
+            if seq in frames:
+                raise RuntimeError(f"duplicate frame {seq}")
+            frames[seq] = charged, native, fallback
+    expected = (5, 3, 5, 1, 2, 2, 1, 2, 1, 1, 2, 4, 3)
+    if set(frames) != set(range(2 * len(expected))):
+        raise RuntimeError("missing RAM profiles")
+    for i, count in enumerate(expected):
+        delta = tuple(b - a for a, b in zip(frames[2*i], frames[2*i+1]))
+        if delta[1] != count or (i in (0, 2, 5, 7, 10, 11) and delta != (count + 1, count, 0)):
+            raise RuntimeError(f"case {i} {enabled=} {primary=} {prefix=} {fast=} got {delta}")
+    print(f"{enabled=} {primary=} {prefix=} {fast=} translated sites={sum(sites)}")

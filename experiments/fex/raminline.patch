@@ -1,0 +1,156 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -81,2 +81,5 @@
+   bool FastGuards{}; // immutable translation policy, requires PrefixPolls
++#define FEXCORE_CHECKED_RAM_INLINE_V1 1
++  bool RAMInline{}; // fixed before translation
++  uint64_t RAMInlineSites{}; // translation count only
+ };
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -581,2 +581,7 @@
+-      "GPR = CheckedAcquire OpSize:#Size, GPR:$Addr": {
++      "GPR = CheckedTLB OpSize:#Size, GPR:$Addr, GPR:$Table, u64:$PCOffset, u32:$Suffix, u8:$Width, u8:$Access": {
++        "Desc": ["Return the checked host address or exit with the faulting guest state."],
++        "DestSize": "Size",
++        "HasSideEffects": true
++      },
++      "GPR = CheckedAcquire OpSize:#Size, GPR:$Addr": {
+         "Desc": ["Ordered integer load from a checked host pointer of unknown alignment."],
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -602,3 +602,3 @@
+         // DecodeSRANode returns nullptr for the guard, blocking hoisting.
+-        if (IROp->Op == OP_CHECKEDGUARD) {
++        if (IROp->Op == OP_CHECKEDGUARD || IROp->Op == OP_CHECKEDTLB) {
+           for (auto Kind : {RegClass::GPRFixed, RegClass::FPRFixed}) {
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -303,2 +303,3 @@
+-  case OP_CHECKEDGUARD: return FlagInfo::Pack({.Read = FLAG_ALL});
++  case OP_CHECKEDGUARD:
++  case OP_CHECKEDTLB: return FlagInfo::Pack({.Read = FLAG_ALL});
+   case OP_LOADNZCV: return FlagInfo::Pack({.Read = FLAG_NZCV});
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -261,3 +261,2 @@
+ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Suffix) {
+-  LastCheckedRAM = {};
+   constexpr auto Word = OpSize::i64Bit;
+@@ -288,4 +287,8 @@
+                   Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI);
++    // The fast guard only branches away on exit. Reuse the SSA pointer
++    // on fallthrough only while the address and block still match.
++    if (!Run->RAMInline || LastCheckedRAM.Block != GetCurrentBlock()) LastCheckedRAM = {};
+     return;
+   }
++  LastCheckedRAM = {};
+   auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+@@ -6703,2 +6706,16 @@
+   Ref Addr = LoadEffectiveAddress(this, Mode, Word, false);
++  const auto Refund = Run->PrecisePolls ? 1 : CheckedSuffix;
++  if (Run->RAMInline && Is64BitMode && Refund <= 4095) {
++    // The side exit observes the architectural state immediately before
++    // this access. Commit dirty registers, lazy flags and ABI carry first.
++    FlushRegisterCache();
++    Ref Pointer = _CheckedTLB(Word, Addr, Constant(Table), Op->PC - Entry, Refund, Width, Permission | (Unaligned ? 8 : 0));
++    ++Run->RAMInlineSites;
++    LastCheckedRAM = {GetCurrentBlock(), Decode(), Pointer, Width, Write, Unaligned};
++    if (Run->RangeReuse) {
++      CheckedRanges[1] = CheckedRanges[0];
++      CheckedRanges[0] = Current;
++    }
++    return Pointer;
++  }
+   Ref Tag = _LoadMemGPR(Word, Slot(Addr, 0), Word);
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -141,2 +141,8 @@
+   fextl::vector<PendingGuard> PendingGuards;
++  struct PendingRAMMiss {
++    const IR::IROp_CheckedTLB* Op;
++    ARMEmitter::ForwardLabel Label;
++  };
++  fextl::vector<PendingRAMMiss> PendingRAMMisses;
++  void EmitRAMMisses(uint64_t Entry);
+   void EmitGuardExits(uint64_t Entry);
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -977,2 +977,3 @@
+   PendingGuards.clear();
++  PendingRAMMisses.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+@@ -1143,2 +1144,3 @@
+   EmitGuardExits(Entry);
++  EmitRAMMisses(Entry);
+   ARMEmitter::ForwardLabel l_ExitLink;
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -57,3 +57,67 @@
+   default: LOGMAN_MSG_A_FMT("Unknown Fence: {}", Op->Fence); break;
+   }
++}
++
++DEF_OP(CheckedTLB) {
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  const auto* Op = IROp->C<IR::IROp_CheckedTLB>();
++  const auto Addr = GetReg(Op->Addr);
++  PendingRAMMisses.push_back({Op, {}});
++  auto* Miss = &PendingRAMMisses.back().Label;
++
++  // One direct-mapped slot, one paired load. The table belongs to the
++  // executing thread and cannot be refilled while this code runs.
++  ubfx(X, TMP1, Addr, 12, 8);
++  add(X, TMP1, GetReg(Op->Table), TMP1, ARMEmitter::ShiftType::LSL, 4);
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
++  and_(X, TMP4, Addr, 4095);
++  if (Op->Width > 1) {
++    if (Op->Access & 8) {
++      add(X, TMP1, TMP4, Op->Width - 1);
++      tbnz_OrRestart(TMP1, 12, Miss);
++    } else {
++      and_(X, TMP1, TMP4, Op->Width - 1);
++      cbnz_OrRestart(X, TMP1, Miss);
++    }
++  }
++  // Compare every page bit and all permission bits except W on reads.
++  // Preserve NZCV and the input address until every miss branch has passed.
++  and_(X, TMP1, Addr, ~4095ULL);
++  if (!(Op->Access & 2)) and_(X, TMP2, TMP2, ~2ULL);
++  eor(X, TMP1, TMP1, TMP2);
++  eor(X, TMP1, TMP1, Op->Access & 7);
++  cbnz_OrRestart(X, TMP1, Miss);
++  add(X, GetReg(Node), TMP3, TMP4);
++}
++
++void Arm64JITCore::EmitRAMMisses(uint64_t EntryRIP) {
++  if (PendingRAMMisses.empty()) return;
++  using RunState = HLE::CheckedRun;
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  ARMEmitter::ForwardLabel Trap;
++  for (auto& Pending : PendingRAMMisses) {
++    BindOrRestart(&Pending.Label);
++    const auto* Op = Pending.Op;
++    LoadConstant(X, TMP2, reinterpret_cast<uintptr_t>(Run));
++    str(GetReg(Op->Addr).X(), TMP2, offsetof(RunState, FaultAddress));
++    LoadConstant(X, TMP1, Op->Width);
++    str(TMP1, TMP2, offsetof(RunState, FaultWidth));
++    LoadConstant(X, TMP1, Op->Access);
++    str(TMP1, TMP2, offsetof(RunState, FaultPermission));
++    if (Run->BudgetRegister) {
++      add(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Op->Suffix);
++    } else {
++      ldr(TMP1, TMP2, offsetof(RunState, Remaining));
++      add(X, TMP1, TMP1, Op->Suffix);
++      str(TMP1, TMP2, offsetof(RunState, Remaining));
++    }
++    LoadConstant(X, TMP1, EntryRIP + Op->PCOffset);
++    str(TMP1, STATE, offsetof(Core::CpuStateFrame, State.rip));
++    b_OrRestart(&Trap);
++  }
++  BindOrRestart(&Trap);
++  IR::IROp_Break Exit{};
++  Exit.Reason = {.ErrorRegister = 0, .Signal = Core::FAULT_SIGSEGV, .TrapNumber = X86State::X86_TRAPNO_PF, .si_code = 0};
++  Op_Break(&Exit.Header, nullptr);
+ }

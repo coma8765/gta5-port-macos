@@ -1,0 +1,127 @@
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -3239,4 +3239,9 @@
+     },
+     "Backend": {
++      "GPR = CheckedReserve OpSize:#Size, GPR:$Run, u64:$GuestPC, u32:$Span, u32:$Count": {
++        "Desc": ["Reserve a checked prefix and return nonzero for the precise cold path."],
++        "DestSize": "Size",
++        "HasSideEffects": true
++      },
+       "GPR = ReadCheckedBudget OpSize:#Size": {
+         "Desc": ["Snapshot the private dispatch budget before reservation."],
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -13,4 +13,5 @@
+ #include "Interface/Core/JIT/JITClass.h"
+ #include "Interface/IR/RegisterAllocationData.h"
++#include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/MathUtils.h>
+@@ -158,4 +159,51 @@
+     LOGMAN_THROW_A_FMT(false, "Unhandled Op->Class {}", Op->Class);
+   }
++}
++
++DEF_OP(CheckedReserve) {
++  using State = HLE::CheckedRun;
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  const auto Op = IROp->C<IR::IROp_CheckedReserve>();
++  const auto Base = GetReg(Op->Run);
++  const auto Bad = GetReg(Node);
++  const bool Register = CTX->SyscallHandler->GetCheckedRun()->BudgetRegister;
++  static_assert(offsetof(State, Service) == offsetof(State, Stop) + 8);
++  static const bool Reported = [] {
++    std::fprintf(stderr, "FEX_ENTRY_FAST 1\n");
++    return true;
++  }();
++  (void)Reported;
++
++  // Do not set NZCV. The first guest instruction can consume all incoming
++  // flags. Keep the original budget as the interior cut, even on wraparound.
++  ldr(TMP3, Base, offsetof(State, Cancelled));
++  if (!Register) ldr(TMP1, Base, offsetof(State, Remaining));
++  const auto Remaining = Register ? REG_CHECKED_BUDGET : TMP1;
++  ldarb(TMP3.W(), TMP3);
++  str(Remaining, Base, offsetof(State, CutIndex));
++  sub(X, TMP2, Remaining, 1);
++  bic(X, TMP2, TMP2, Remaining); // bit 63 iff Remaining == 0
++  sub(X, Remaining, Remaining, Op->Count);
++  if (!Register) str(Remaining, Base, offsetof(State, Remaining));
++
++  // Read both checkpoints once. Bad can alias Base after the last load.
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP4, Base, offsetof(State, Stop));
++  orr(X, Bad, TMP3, TMP2, ARMEmitter::ShiftType::LSR, 63);
++  ARMEmitter::ForwardLabel Done {};
++  orr(X, TMP2, TMP1, TMP4);
++  (void)cbz(X, TMP2, &Done);
++
++  // For 0 < Span < 4096, bit 63 of (D - Span) & ~D is set exactly
++  // when unsigned D < Span. Addresses below GuestPC wrap out of range.
++  LoadConstant(X, TMP2, Op->GuestPC);
++  sub(X, TMP1, TMP1, TMP2);
++  sub(X, TMP4, TMP4, TMP2);
++  sub(X, TMP2, TMP1, Op->Span);
++  bic(X, TMP2, TMP2, TMP1);
++  sub(X, TMP3, TMP4, Op->Span);
++  bic(X, TMP3, TMP3, TMP4);
++  orr(X, TMP2, TMP2, TMP3);
++  orr(X, Bad, Bad, TMP2, ARMEmitter::ShiftType::LSR, 63);
++  (void)Bind(&Done);
+ }
+
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -194,22 +194,34 @@
+   };
+   Ref Base = Address();
+-  Ref CancelPtr = _LoadMemGPR(Word, Base, _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
+-  Ref Remaining;
+-  if (Run->BudgetRegister) Remaining = _ReadCheckedBudget(Word);
+-  else Remaining = _LoadMemGPR(Word, Base, Word);
+-  Ref Cancelled = _LoadMemGPR(OpSize::i8Bit, CancelPtr, OpSize::i8Bit);
+-  // In prefix mode a short reservation is valid up to instruction Remaining.
+-  // A cut at index zero must still stop before entering the block.
+-  if (Prefix) _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
+-  auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Prefix ? 1 : Count));
+-  auto Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
+-  Bad = _Or(Word, Bad, Checkpoints(Base));
+-
+-  // Reserve from the same SSA value used by the bound check. Remaining
+-  // is private until ExecuteThread returns. Rejected entries undo this
+-  // modulo-2^64 subtraction before the trap, even on a short budget.
+-  if (Count) {
+-    if (Run->BudgetRegister) _AdjustCheckedBudget(uint64_t{0} - Count);
+-    else _StoreMemGPR(Word, Base, Sub(Word, Remaining, Constant(Count)), Word);
++  static const bool FastEntry = [] {
++    const char* Flag = std::getenv("PS5_FEX_ENTRY_FAST");
++    return Flag && Flag[0] == '1' && !Flag[1];
++  }();
++  Ref Bad {};
++  if (FastEntry && Prefix && !Run->PrecisePolls && BlockEntry && Is64BitMode &&
++      PC && Size && Size <= 4095 && PC + Size > PC && Count > 1 && Count <= 4095) {
++    // Rejoin the existing cold cut calculation, rejection refund and
++    // Entered counter. No extra guest entry or reconstructed flags.
++    Bad = _CheckedReserve(Word, Base, PC, static_cast<uint32_t>(Size), static_cast<uint32_t>(Count));
++  } else {
++    Ref CancelPtr = _LoadMemGPR(Word, Base, _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
++    Ref Remaining;
++    if (Run->BudgetRegister) Remaining = _ReadCheckedBudget(Word);
++    else Remaining = _LoadMemGPR(Word, Base, Word);
++    Ref Cancelled = _LoadMemGPR(OpSize::i8Bit, CancelPtr, OpSize::i8Bit);
++    // In prefix mode a short reservation is valid up to instruction Remaining.
++    // A cut at index zero must still stop before entering the block.
++    if (Prefix) _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
++    auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Prefix ? 1 : Count));
++    Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
++    Bad = _Or(Word, Bad, Checkpoints(Base));
++
++    // Reserve from the same SSA value used by the bound check. Remaining
++    // is private until ExecuteThread returns. Rejected entries undo this
++    // modulo-2^64 subtraction before the trap, even on a short budget.
++    if (Count) {
++      if (Run->BudgetRegister) _AdjustCheckedBudget(uint64_t{0} - Count);
++      else _StoreMemGPR(Word, Base, Sub(Word, Remaining, Constant(Count)), Word);
++    }
+   }
+   auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());

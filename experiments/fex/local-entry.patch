@@ -1,0 +1,46 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -206,8 +206,25 @@
+   // Remaining < 1 is identical to the nonempty prefix predicate.
+   const bool Compact = (Prefix && Count > 1) || (SingleEntry && !Prefix && Count == 1);
++  static const bool LocalEntry = [] {
++    const char* Flag = std::getenv("PS5_FEX_ENTRY_LOCAL");
++    return Flag && Flag[0] == '1' && !Flag[1];
++  }();
++  bool Precount = false;
+   if (FastEntry && Compact && !Run->PrecisePolls && BlockEntry && Is64BitMode &&
+       PC && Size && Size <= 4095 && PC + Size > PC && Count <= 4095) {
+-    // Rejoin the existing cold cut calculation, rejection refund and
+-    // Entered counter. No extra guest entry or reconstructed flags.
++    // Share the run pointer before the branch splits the SSA block.
++    // Entered is private until the dispatcher returns. Only a completely
++    // rejected entry must undo this increment, never a shortened prefix.
++    if (LocalEntry) {
++      static const bool Reported = [] {
++        std::fprintf(stderr, "FEX_ENTRY_LOCAL 1\n");
++        return true;
++      }();
++      (void)Reported;
++      Precount = true;
++      auto Offset = _InlineConstant(offsetof(State, Entered));
++      auto Entered = _LoadMemGPR(Word, Base, Offset, Word, MemOffsetType::SXTX, 1);
++      _StoreMem(RegClass::GPR, Word, Add(Word, Entered, Constant(1)), Base, Offset, Word, MemOffsetType::SXTX, 1);
++    }
+     Bad = _CheckedReserve(Word, Base, PC, static_cast<uint32_t>(Size), static_cast<uint32_t>(Count));
+   } else {
+@@ -274,4 +291,8 @@
+   // Empty precise blocks reserve nothing. CheckedRefund otherwise
+   // refunds a single instruction in precise mode or the entire block.
++  if (Precount) {
++    Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));
++    _StoreMemGPR(Word, Counter, Sub(Word, _LoadMemGPR(Word, Counter, Word), Constant(1)), Word);
++  }
+   if (Count) CheckedRefund(Count);
+   auto Checkpoint = Checkpoints(Address());
+@@ -281,5 +302,5 @@
+   SetCurrentCodeBlock(Body);
+   StartNewBlock();
+-  if (BlockEntry) {
++  if (BlockEntry && !Precount) {
+     Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));
+     _StoreMemGPR(Word, Counter, Add(Word, _LoadMemGPR(Word, Counter, Word), Constant(1)), Word);

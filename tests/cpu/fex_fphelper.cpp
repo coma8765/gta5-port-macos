@@ -142,6 +142,8 @@ int main() try {
         {0x7f800111,0xff800222,0xffc00222}, {0xffc00222,0x7fc00111,0xffc00222},
         {0xff801234,0x7f801234,0x7fc01234}, {0x7fc01234,0xffc01234,0x7fc01234},
         {0x7fc13579,neg,0x7fc13579}, {inf,0xffc02468,0xffc02468},
+        {huge,tiny,inf}, {tiny,tiny,one}, {neg|tiny,0x40000000,neg},
+        {0x00800000,0x40000000,0x00400000},
     };
     for (auto [num, den, result] : divisions) {
         const uint64_t dest = 0x1234567800000000ULL | num;
@@ -153,7 +155,7 @@ int main() try {
     // must never consume the previous zero divisor or charge another helper.
     const std::vector<uint8_t> div_pair{0xc5,0xf2,0x5e,0x06, 0xc5,0xfa,0x5e,0x46,8};
     probe("div_pair", div_pair, one,0,inf,2,false,false,indefinite);
-    probe("fault", div_pair, one,0,inf,1,false,true);
+    probe("div_fault", div_pair, one,0,inf,1,false,true);
     probe("mode", {0xc5,0xf2,0x5e,0x06}, one,0,one,0,true);
 } catch (const std::exception& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
