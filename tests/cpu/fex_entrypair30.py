@@ -17,6 +17,7 @@ def run(short=None, pair=None, *, pages=1, budget=1, local=0, plan=""):
     env.update(PS5_FEX_BANKS="0", PS5_FEX_PROFIT="0", PS5_FEX_CHECKPAGE=str(pages),
                PS5_FEX_BUDGETREG=str(budget), PS5_FEX_REGCUT=str(budget),
                PS5_FEX_CUTMASK=str(budget), PS5_FEX_ENTRY_LOCAL=str(local),
+               PS5_FEX_RETAIN_FLAGS=str(local),
                PS5_FEX_CHECKED_PLAN=str(plan))
     if short is not None:
         env["PS5_FEX_SHORT_ENTRY"] = str(short)
@@ -30,9 +31,13 @@ def run(short=None, pair=None, *, pages=1, budget=1, local=0, plan=""):
     lines = result.stderr.splitlines()
     for mode, active in (("SINGLE_ENTRY", True), ("BUDGETREG", budget), ("REGCUT", budget),
                          ("CUTMASK", budget), ("CHECKPAGE", pages), ("ENTRY_LOCAL", local),
+                         ("RETAIN_FLAGS", local),
                          ("SHORT_ENTRY", pages and budget and short), ("PAIR_ENTRY", pages and pair)):
         if lines.count(f"FEX_{mode} 1") != int(bool(active)):
             raise RuntimeError(f"{label} unexpected {mode} activation")
+    shared = [int(line.split()[1]) for line in lines if line.startswith("FEX_SHARED_FLAG_GUARDS ")]
+    if (local and not any(shared)) or (not local and shared):
+        raise RuntimeError(f"{label} unexpected flag sharing {shared}")
     rows = {}
     for line in lines:
         if line.startswith("FEX_FRAME "):

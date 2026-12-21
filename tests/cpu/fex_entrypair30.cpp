@@ -39,7 +39,13 @@ int main() {
         // on the far side only after returning from the first service.
         for (auto width : widths) {
             std::vector<uint8_t> bytes;
-            for (unsigned i = 1; i < width; ++i) bytes.insert(bytes.end(), {0x83, 0xc0, 1});
+            // 33 wraps EAX on the final ADD. In the unmasked 34 case
+            // leave shared PF/AF live across the cut before SETP CL.
+            for (unsigned i = 1; i < width; ++i) {
+                if (width == 34 && i == 32) bytes.insert(bytes.end(), {0x48, 0x85, 0xc0});
+                else if (width == 34 && i == 33) bytes.insert(bytes.end(), {0x0f, 0x9a, 0xc1});
+                else bytes.insert(bytes.end(), {0x83, 0xc0, 1});
+            }
             bytes.insert(bytes.end(), {0xeb, 1, 0x90, 0xcc, 0x9c, 0x5a, 0xcc});
             cpu->write(block(width), bytes);
         }
