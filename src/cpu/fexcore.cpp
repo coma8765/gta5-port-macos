@@ -1739,6 +1739,14 @@ bool FexExecutor::write_pending(int reg, uint64_t value) {
 
 bool FexExecutor::detailed_timing() const { return impl->detailed_timing; }
 
+bool fexcore_primary_available() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(FEXCORE_CHECKED_FRONTEND_V1)
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool FexExecutor::primary_execution() const { return impl->primary_execution; }
 
 bool FexExecutor::enable_coverage(uint64_t sequence) {

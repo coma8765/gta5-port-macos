@@ -45,7 +45,11 @@ run.
 
 ## Runtime viewport
 
-**Automatic → Launch** uses a fresh shared mapping for each worker. Click
+**Automatic → Launch** uses the checked FEXCore ARM64 JIT when available.
+Launch the app with `PS5_FEX_AUTO=0` in its environment for legacy Unicorn.
+Diagnostic stops and Prepare retain their original behavior.
+
+Each worker uses a fresh shared mapping. Click
 the viewport for keyboard or controller focus. Pause and Resume suspend
 and resume the worker. Wall-clock limits still apply. Stop or close the
 window to cancel. Launch again after the worker exits to start fresh.

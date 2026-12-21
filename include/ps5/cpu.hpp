@@ -107,6 +107,7 @@ struct Engine {
 std::unique_ptr<Engine> unicorn();
 std::unique_ptr<Engine> fexcore(bool aot = false);
 bool fexcore_available();
+bool fexcore_primary_available();
 void enable_rosetta(Engine&);
 void enable_arm64_batches(Engine&);
 struct NativeBlockStats { uint64_t iterations{}, bytes{}, plain_hits{}; };

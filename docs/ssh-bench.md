@@ -57,7 +57,8 @@ python3 tools/ssh_bench.py user@mac --prepare build-ssh --backend features --fra
 
 Select a single row with `--backend MODE`. The unbatched control retains
 Unicorn's small batches. A counter of zero means the path did no work.
-The `native` option runs the installed default. Current real-time builds
+The SSH runner sets `PS5_FEX_AUTO=0` to preserve its Unicorn comparison.
+With `native`, current real-time builds
 use the same CPU paths as `blocks`. Older builds may predate batching. The `both` option still compares native and Rosetta.
 Use separate builds to compare compiler profiles. Runtime switches cannot
 disable compiler optimizations.

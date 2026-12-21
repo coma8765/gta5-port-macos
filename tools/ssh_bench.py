@@ -384,6 +384,11 @@ def sample_load(pid):
     return dict(time=time.time(), load=os.getloadavg(), other_cpu=other_cpu, other_runners=peers)
 
 
+def live_environment():
+    # Legacy runners predate explicit block selection. Keep their original argv.
+    return dict(os.environ, PS5_FEX_AUTO="0")
+
+
 def measure(root, build, run, mode, args, lock, lease):
     preflight()
     run.mkdir()
@@ -394,7 +399,7 @@ def measure(root, build, run, mode, args, lock, lease):
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
             (run / "load.jsonl").open("w") as log:
         with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                              pass_fds=(lock.fileno(), lease.fileno())) as proc:
+                              env=live_environment(), pass_fds=(lock.fileno(), lease.fileno())) as proc:
             while proc.poll() is None:
                 sample = sample_load(proc.pid)
                 peak_peers = max(peak_peers, sample["other_runners"])
@@ -577,6 +582,7 @@ def parse(argv):
         p.error("--custom-build-args requires --prepare BUILD")
     reserved = {"--benchmark-record", "--benchmark-advance", "--execute-launch", "--shader-library", "--experimental-realtime", "--headless-audio",
                 "--realtime-gameplay", "--realtime-frames", "--realtime-samples",
+                "--unicorn", "--experimental-fexcore", "--experimental-fexcore-aot",
                 "--experimental-rosetta", "--experimental-arm64-batching",
                 "--unset-experimental-arm64-batching", "--experimental-native-blocks"}
     for arg in a.custom_args:

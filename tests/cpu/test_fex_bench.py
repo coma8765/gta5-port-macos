@@ -31,6 +31,13 @@ def sample(seq, a, b=None):
 
 
 class GameplayLagTests(unittest.TestCase):
+    def test_explicit_backend_selectors(self):
+        for backend, expected in (("unicorn", "--experimental-native-blocks"),
+                                  ("fexcore", "--experimental-fexcore"),
+                                  ("fexcore-aot", "--experimental-fexcore-aot")):
+            with self.subTest(backend=backend):
+                self.assertEqual(bench.backend_selector(backend), expected)
+
     def test_fex_elapsed(self):
         # Reverse order and include a first-use frame just above the target.
         rows = {seq: {"fex_ns": ns, "compile_ns": 10}

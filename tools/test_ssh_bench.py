@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -55,8 +56,16 @@ class BenchTests(unittest.TestCase):
                                 (["--frames", "963"], None)]:
             args = bench.parse(["host", *flags])
             cmd = bench.live_command(self.root, self.root, self.root, "native", args)
+            self.assertEqual(cmd[2:4], ["--execute-launch", "--shader-library"])
             self.assertEqual([x for x in cmd if str(x).startswith("--benchmark-")],
                              [expected] if expected else [])
+
+    def test_native_control_disables_auto_only_in_child(self):
+        with patch.dict(os.environ, {"PS5_FEX_AUTO": "1", "PS5_BENCH_TEST": "keep"}):
+            env = bench.live_environment()
+            self.assertEqual(env["PS5_FEX_AUTO"], "0")
+            self.assertEqual(env["PS5_BENCH_TEST"], "keep")
+            self.assertEqual(os.environ["PS5_FEX_AUTO"], "1")
 
     def test_exact_checkpoint_pairs(self):
         bench.check_samples(bench.CHECKPOINTS)

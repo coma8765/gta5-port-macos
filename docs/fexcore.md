@@ -1,14 +1,23 @@
-# Experimental FEXCore execution on Apple Silicon
+# FEXCore execution on Apple Silicon
 
-Unicorn remains the default. Both experimental modes are hybrids. A logged
-`CPU_BACKEND` identifies the selected adapter. Its native component executes
-a subset of x86-64. The rest of the program runs in the existing checked
-engine. These experiments measure the cost of crossing that boundary.
+On macOS ARM64 with the checked FEX frontend, Automatic and
+`ps5_live IMAGE --execute-launch` select the primary continuous FEX JIT.
+This includes the window and shared runtime channel. FEX translates guest
+code to ARM64 and retains checked Unicorn fallback. The worker logs
+`CPU_BACKEND fexcore` when it constructs the engine. Prepare, diagnostic
+stops and scoped execution keep their own paths.
+
+Use `--execute-launch --unicorn` or set `PS5_FEX_AUTO=0` in the launching
+process for the legacy backend. Builds without the checked frontend keep
+the previous default. An explicit selector always wins. Automatic selection
+supplies missing `PS5_FEX_CONTINUOUS=1` and `PS5_FEX_PRIMARY=1` settings,
+respects explicit overrides and avoids adding primary mode during coverage.
+It does not enable the optional restored experiments.
 
 ## Build and selection
 
 Use the normal Release CPU prerequisites and the same private collector as
-for the control. Build the optional dependency outside the checkout.
+for the control. To provide a prebuilt dependency, build it outside the checkout.
 
 ```sh
 experiments/fex/build.sh "$PREFIX"
@@ -30,8 +39,9 @@ take the exclusive lock themselves. Unwrapped jobs can still contend.
 python3 tools/bench_peer.py --wait 300 -- cmake --build "$BUILD" --parallel 8
 ```
 
-Put exactly one selector immediately after `--execute-launch`. Without a
-FEX-enabled build either request fails before guest startup.
+To override automatic selection, put one selector immediately after
+`--execute-launch`. Explicit FEX requests on a build without FEX fail before
+guest startup. The original FEX flags retain their explicit mode behavior.
 
 * `--experimental-fexcore` translates on demand.
 * `--experimental-fexcore-aot` calls FEXCore CompileRIP ahead of the first
@@ -453,8 +463,7 @@ A mismatched wrapper can fail before the first frame is submitted.
 
 ## Checked runtime experiments
 
-Unicorn remains the default. In `ps5_live`, select the experimental primary JIT
-with `PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1` and `--experimental-fexcore`.
+To reproduce the automatic primary JIT with an explicit selector, use `PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1` and `--experimental-fexcore`.
 This enables `PS5_FEX_MULTIBLOCK`, `PS5_FEX_PREFIX_POLLS` and the switches
 below except `PS5_FEX_LARGE_REGIONS`. It leaves the TCG configuration unchanged.
 
