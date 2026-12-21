@@ -45,6 +45,13 @@ inline void publish_releases(std::span<const ReleaseWrite> writes, auto&& store)
 // and DecodeLabelWrite. Scoped queues have no outstanding work. Only
 // timestamp and immediate releases without interrupts can retire inline.
 namespace scoped_detail {
+inline bool inline_release(const uint32_t* p) {
+    // Event 0x28, index 5, no GCR operations, memory destination.
+    // Cache policy does not alter the label value on shared host memory.
+    return p[0] == 0xc0064900 && (p[1] & ~0x06000000u) == 0x528 &&
+           (p[2] == (3u << 29) || p[2] == (2u << 29)) && !p[7];
+}
+
 inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMap& mappings,
                                       const gpu::SubmissionCapture& capture, auto&& clock_ticks,
                                       uint64_t descriptor, size_t first) {
@@ -74,11 +81,8 @@ inline size_t execute_release_tail(cpu::Engine& engine, const services::ScopedMa
                                 std::span(words).subspan(i, 8)))
             throw std::runtime_error("stale_scoped_commands");
         const auto* p = words.data() + i;
-        // Event 0x28, index 5, no GCR operations, memory destination.
-        // Cache policy does not alter the label value on shared host memory.
         const bool timestamp = p[2] == (3u << 29);
-        if (p[0] != 0xc0064900 || (p[1] & ~0x06000000u) != 0x528 ||
-            (!timestamp && p[2] != (2u << 29)) || p[7])
+        if (!inline_release(p))
             throw std::runtime_error("unsupported_scoped_submission");
         const auto address = combine(p[3], p[4]);
         if (!address) continue;
@@ -117,30 +121,46 @@ struct ScopedQueueRegisters {
 
     template<class A> void checkpoint(A& ar) { ar(words, present); }
 
+    // Mixed graphics streams can begin with the same register writes.
+    // Select this path only for a complete, non-interrupting release tail.
+    static bool matches(const gpu::SubmissionCapture& capture) {
+        const auto& commands = capture.commands.words;
+        const size_t first = register_prefix(capture, nullptr);
+        if (!first || first == commands.size() || (commands.size() - first) % 8) return false;
+        for (size_t i = first; i < commands.size(); i += 8)
+            if (!scoped_detail::inline_release(commands.data() + i)) return false;
+        return true;
+    }
+
     size_t execute(cpu::Engine& engine, const services::ScopedMap& mappings,
                    const gpu::SubmissionCapture& capture, auto&& clock_ticks,
                    uint64_t descriptor = 0) {
-        const auto& commands = capture.commands.words;
-        if (capture.queue_id != 1 || commands.size() > gpu::max_submission_words)
-            throw std::runtime_error("unsupported_scoped_submission");
         auto pending = *this;
+        const auto first = register_prefix(capture, &pending);
+        if (!first) throw std::runtime_error("unsupported_scoped_submission");
+        const auto releases = scoped_detail::execute_release_tail(engine, mappings, capture, clock_ticks, descriptor, first);
+        *this = pending;
+        return releases;
+    }
+
+private:
+    static size_t register_prefix(const gpu::SubmissionCapture& capture, ScopedQueueRegisters* pending) {
+        const auto& commands = capture.commands.words;
+        if (capture.queue_id != 1 || commands.size() > gpu::max_submission_words) return 0;
         size_t i = 0;
         while (i < commands.size() && (commands[i] & 0xc000ffffu) == 0xc0007600u) {
             const size_t count = (commands[i] >> 16) & 0x3fffu;
-            if (!count || count + 2 > commands.size() - i)
-                throw std::runtime_error("unsupported_scoped_submission");
+            if (!count || count + 2 > commands.size() - i) return 0;
             const auto reg = commands[i + 1];
-            if (reg < 0x240 || reg >= 0x250 || count > 0x250 - reg)
-                throw std::runtime_error("unsupported_scoped_submission");
-            const auto slot = reg - 0x240;
-            std::copy_n(commands.begin() + i + 2, count, pending.words.begin() + slot);
-            std::fill_n(pending.present.begin() + slot, count, true);
+            if (reg < 0x240 || reg >= 0x250 || count > 0x250 - reg) return 0;
+            if (pending) {
+                const auto slot = reg - 0x240;
+                std::copy_n(commands.begin() + i + 2, count, pending->words.begin() + slot);
+                std::fill_n(pending->present.begin() + slot, count, true);
+            }
             i += count + 2;
         }
-        if (!i) throw std::runtime_error("unsupported_scoped_submission");
-        const auto releases = scoped_detail::execute_release_tail(engine, mappings, capture, clock_ticks, descriptor, i);
-        *this = pending;
-        return releases;
+        return i;
     }
 };
 }

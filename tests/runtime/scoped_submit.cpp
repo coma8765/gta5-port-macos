@@ -212,10 +212,28 @@ int main() try {
         };
         store(labels - 8, initial);
         samples = 0;
-        check(run(capture_releases(stream, stream.size())) == 3 && samples == 2);
+        auto candidate = capture_releases(stream, stream.size());
+        check(registers.matches(candidate));
+        check(run(candidate) == 3 && samples == 2);
         engine->read(labels - 8, result);
         check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, tick + 1, payload, sentinel});
         check(registers.words == expected && std::ranges::all_of(registers.present, [](bool b) { return b; }));
+
+        // A prefix alone cannot distinguish a label update from a mixed stream.
+        // Keep a later release intact and replace only the middle eight words.
+        auto& mixed = candidate.commands.words;
+        mixed[36] = 0x42000000; // terminal interrupt belongs to graphics
+        check(!registers.matches(candidate));
+        mixed[36] = immediate;
+        std::ranges::copy(std::array<uint32_t, 8>{0xc0031500, 1, 1, 1, 0x41, 0xc0017600, 0x240, 7},
+                          mixed.begin() + 26);
+        check(!registers.matches(candidate));
+        mixed = {0xc0017600, 0x240, 0xc0031500, 0xc0017600, 0x24f, 0xc0064900};
+        check(!registers.matches(candidate));
+        mixed.insert(mixed.end(), stream.begin() + 18, stream.end());
+        check(registers.matches(candidate)); // opcode-like register values are data
+        candidate.queue_id = 2;
+        check(!registers.matches(candidate));
 
         // A late label failure must not publish a replacement register set.
         stream[2] ^= 1;
@@ -228,6 +246,7 @@ int main() try {
                                  std::string_view reason = "unsupported_scoped_submission") {
             store(labels - 8, initial);
             const auto capture = capture_releases(words, count);
+            check(registers.matches(capture) == (reason != "unsupported_scoped_submission"));
             if (reason == "stale_scoped_commands") store(dcb + 8, expected[0]);
             const auto before = page_bytes();
             const auto saved = registers;
