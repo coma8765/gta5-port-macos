@@ -1,0 +1,56 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -730,6 +730,7 @@
+     // existing path. No hidden memory access through the decoded handler.
+     const unsigned FPIndex = Ext | ((~Bytes[1] & 128) >> 4);
+     const unsigned Merge = (~Ctrl >> 3) & 15;
++    const bool AddSSMemory = Memory && Map == 1 && (Ctrl & 7) == 2 && Opcode == 0x58;
+     const bool LegacyScalar = !Map2 && (Ctrl & 7) == 2 && !(C4 && (Ctrl & 128)) &&
+                         (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c || Opcode == 0x5e) &&
+                         (Memory || C4 || Opcode == 0x5c || (Opcode == 0x5e && FPIndex == Merge));
+@@ -967,6 +968,9 @@
+       // SSE status updates never change the MXCSR field visible to STMXCSR.
+       // Bitwise operations consume the old destination in every mode.
+       Inputs = Logic ? Outputs : (1ULL << 18) | Outputs;
++      // VADDSS uses VEX.vvvv for the addend and retained lanes. As for
++      // register arithmetic, require sticky precision before native lowering.
++      if (AddSSMemory) Inputs = (1ULL << 16) | (1ULL << Merge);
+       if (Memory) {
+         if (!CTX->SyscallHandler->CheckedMemoryTable() ||
+             !(Right.IsGPRDirect() || Right.IsGPRIndirect() || Right.IsSIB() || Right.IsRIPRelative())) return Stop();
+@@ -1473,7 +1477,7 @@
+         if (Denominator) return Outside;
+         return _And(Word, Outside, Select01(Word, CondClass::NEQ, Mag, Constant(0)));
+       };
+-      auto Left = LoadXMMRegister((Legacy ? Dst : Src) - X86State::REG_XMM_0);
++      auto Left = LoadXMMRegister((Legacy && !AddSSMemory ? Dst : Src) - X86State::REG_XMM_0);
+       constexpr auto V = OpSize::i128Bit;
+       const auto Element = PP ? OpSize::i64Bit : OpSize::i32Bit;
+       Ref Bad {};
+@@ -1511,7 +1515,7 @@
+         AVX128_StoreXMMRegister(FPIndex, Result, false);
+       } else if (Legacy) {
+         const auto S = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+-        Ref A = LoadXMMRegister(FPIndex), B = Right(), Result {};
++        Ref A = LoadXMMRegister(AddSSMemory ? Merge : FPIndex), B = Right(), Result {};
+         switch (Opcode) {
+         case 0x58: Result = _VFAddScalarInsert(V, S, A, B, false); break;
+         case 0x59: Result = _VFMulScalarInsert(V, S, A, B, false); break;
+@@ -1519,6 +1523,7 @@
+         case 0x5e: Result = _VFDivScalarInsert(V, S, A, B, false); break;
+         }
+         AVX128_StoreXMMRegister(FPIndex, Result, false);
++        if (AddSSMemory) AVX128_StoreXMMRegister(FPIndex, LoadZeroVector(V), true);
+       }
+     }
+     if (Outputs) {
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -52,6 +52,7 @@
+   uint64_t Entered{}, GuardExit{};
+ #define FEXCORE_CHECKED_VEX_V1 1
+ #define FEXCORE_CHECKED_VMULSD_V1 1
++#define FEXCORE_CHECKED_VADDSS_MEM_V1 1
+   uint64_t VectorLive{}, VectorDirty{}, VectorRequest{};
+ #define FEXCORE_CHECKED_METRICS_V1 1
+   uint64_t CompileNS{}, EmittedBytes{};

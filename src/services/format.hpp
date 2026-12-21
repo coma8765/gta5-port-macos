@@ -7,6 +7,11 @@
 
 namespace ps5::services {
 // https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/aerolib.csv
+inline constexpr auto swprintf_nid = "nJz16JE1txM";
+inline bool swprintf_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, swprintf_nid);
+}
+
 inline constexpr auto snprintf_nid = "eLdDw6l0-bU";
 
 inline bool snprintf_binding(const loader::Binding& binding, uint64_t trap) {
