@@ -250,20 +250,22 @@ There was one blank flip and no draw. This verifies registration capture and
 synchronization only. Reaching that boundary depends on the services in the
 capture build.
 
-An isolated integration build based on scoped runtime `dda00eb` used a local
-synchronous adapter to run the supported mixed submission, record actual clock
-samples and retire a surface flip. The adapter is outside this offline PR.
-The normal scoped hook alone can record a pending submission but cannot retire
-new GPU work. Use a capture from a runtime that executed the commands for
-strict replay. An earlier trial without these clocks failed explicitly with
-`missing_release_timestamp`. A mid-queue capture without the shader history
-failed the depth check.
+An isolated integration based on the parallel scoped runtime's mixed graphics
+implementation (rebased as `e388547`) restored the 89-million-call checkpoint.
+The build included the stream hook, a read-only post-commit checksum check,
+and local CPU and math extensions for later guest execution. These runtime
+changes are outside this PR. The recorder alone cannot retire new GPU work.
+A pending submission without time samples failed strict replay with
+`missing_release_timestamp`. A separate mid-queue probe without the initial
+graphics history failed with `unproven_depth_shader_state`.
 
-Strict replay of the continuous capture completed 17 submissions. The last
-contained 13 dispatches, 23 barriers and two predicated indirect buffers.
-The first branch performed depth maintenance and the second predicate was
-false. All 80 output records matched independent label checks and isolated
-kernel probes. The registered 3840 × 2160 slot 0 readback matched its
-captured backing, including zero RGB for every pixel. The next live stop
-was an unsupported CPU instruction after 93,839,584 services. No non-black
-Pathless frame has been verified.
+Static analysis recognized all 13 dispatches without Metal execution. Strict
+replay of the continuous capture completed 17 submissions. The last one
+contained 23 barriers and two predicated indirect buffers. The first performed
+depth maintenance and the second predicate was false. All 80 output records
+matched independent label checks and isolated kernel probes. After live
+retirement, the guest CRC32 values matched replay for 18 written ranges and
+the original observations for 53 untouched ranges. The registered 3840 × 2160
+slot 0 PNG matched its zero backing byte for byte. The next stop was an
+unresolved resolver import before another submission. No non-black Pathless
+frame has been verified.
