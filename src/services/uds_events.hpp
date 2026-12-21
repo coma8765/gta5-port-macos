@@ -28,6 +28,9 @@ class OfflineUdsEvents {
 public:
     template<class A> void checkpoint(A& ar) { ar(next_, event_, array_); }
 
+    uint64_t properties() const { return event_ ? event_ + 8 : 0; }
+    void retire() { event_ = array_ = 0; }
+
     uint32_t call(const Uds& uds, cpu::GuestMemory& mem, UdsOp op, const cpu::Registers& r) {
         if (op == UdsOp::stats) {
             // GetMemoryStat returns three zero size_t fields in AnyPS5's offline model.

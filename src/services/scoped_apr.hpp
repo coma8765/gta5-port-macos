@@ -4,6 +4,7 @@
 #include "services/scoped_file_meta.hpp"
 
 #include "services/scoped_equeue.hpp"
+#include "services/ampr_markers.hpp"
 #include <variant>
 #include <algorithm>
 
@@ -105,6 +106,10 @@ class ScopedApr {
         std::vector<Operation> ops;
         uint64_t budget = 64u << 20; // session work cap per submit
         while (!commands.empty()) {
+            if (const auto n = ampr_marker_size(commands)) {
+                commands = commands.subspan(n);
+                continue;
+            }
             if (commands.size() < 4) throw std::runtime_error("truncated_apr_command");
             const content::detail::View view{commands};
             const auto first = view.get<uint32_t>(0);
