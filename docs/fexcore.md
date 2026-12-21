@@ -482,6 +482,12 @@ On the continuous primary backend, set one or more of these variables to
 * `PS5_FEX_RAM_INLINE` emits a paired tag and host-pointer load for checked
   RAM. Misses leave at the faulting instruction. The `FEX_RAM_INLINE` log
   counts translation sites. A site may serve many guest accesses.
+* `PS5_FEX_BLOCK_GUARDS` is an experiment for prefix polling. It takes
+  precedence over `PS5_FEX_ENTRY_FAST`. At entry, the entire block must
+  fit the budget and contain no stop or service address. Otherwise the
+  adapter resumes at the original guest PC and may fall back to Unicorn.
+  Interior polls still check cancellation. Short budgets can increase
+  fallback frequency. No gameplay speedup has been established.
 
-All three settings are part of the checked-plan identity. Restart the
+These settings are part of the checked-plan identity. Restart the
 process after changing any of them.

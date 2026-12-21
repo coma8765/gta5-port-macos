@@ -1,0 +1,75 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -170,8 +170,21 @@
+ }
+
++static bool UseBlockGuards() {
++  static const bool Enabled = [] {
++    const char* Value = std::getenv("PS5_FEX_BLOCK_GUARDS");
++    if (!Value || Value[0] != '1' || Value[1]) return false;
++    std::fprintf(stderr, "FEX_BLOCK_GUARDS 1\n");
++    return true;
++  }();
++  return Enabled;
++}
++
+ // Reserve once per linked block, or per instruction for precise polls.
+ // CondJump flushes register and lazy flag state on both outgoing edges.
+ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry,
+                                      const X86Tables::DecodedInst* Prefix) {
++  // Admit only complete blocks. A short budget or interior checkpoint
++  // refunds the reservation and hands the original RIP to the adapter.
++  if (Prefix && UseBlockGuards()) Prefix = nullptr;
+   LastCheckedRAM = {}; // IR node addresses can be recycled between translations.
+   // Every guest entry (including re-entry after a miss) starts unproved.
+@@ -298,6 +311,7 @@
+       Values[N++] = Slot == 18 ? CachedNZCV : RegCache.Value[Slot];
+     }
++    // Zero denotes a cancellation-only poll. Interior indices start at one.
+     _CheckedGuard(Values[0], Values[1], Values[2], Values[3], Values[4],
+-                  Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI);
++                  Snapshot, PC - Entry, UseBlockGuards() ? 0 : Index, Suffix, CFInverted != CFInvertedABI);
+     // The fast guard only branches away on exit. Reuse the SSA pointer
+     // on fallthrough only while the address and block still match.
+@@ -306,7 +320,14 @@
+   }
+   LastCheckedRAM = {};
+-  auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+-  auto Cancel = _LoadMemGPR(OpSize::i8Bit, Pair.Low, OpSize::i8Bit);
+-  auto AtCut = Select01(Word, CondClass::EQ, Pair.High, Constant(Index));
++  Ref CancelPtr, AtCut;
++  if (UseBlockGuards()) {
++    CancelPtr = _LoadMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Cancelled)), Word);
++    AtCut = Constant(0);
++  } else {
++    auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
++    CancelPtr = Pair.Low;
++    AtCut = Select01(Word, CondClass::EQ, Pair.High, Constant(Index));
++  }
++  auto Cancel = _LoadMemGPR(OpSize::i8Bit, CancelPtr, OpSize::i8Bit);
+   auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+   auto Stop = CreateNewCodeBlockAfter(Body);
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -141,4 +141,10 @@
+     if (RequiresFarARM64Jumps) LoadConstant(X, TMP3, reinterpret_cast<uint64_t>(Run));
+     else ldr(TMP3, &GuardRunLiteral);
++    if (!Op->Index) {
++      ldr(TMP1, TMP3, offsetof(RunState, Cancelled));
++      ldarb(TMP1.W(), TMP1);
++      cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
++      return;
++    }
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, TMP3, offsetof(RunState, Cancelled));
+     ldarb(TMP1.W(), TMP1);
+@@ -149,4 +155,10 @@
+     and_(X, TMP2, TMP2, TMP1, ARMEmitter::ShiftType::ASR, 63);
+     cbz_OrRestart(X, TMP2, Cold);
++    return;
++  }
++  if (!Op->Index) {
++    ldr(TMP1, GetReg(Op->RunOrValue), offsetof(RunState, Cancelled));
++    ldarb(TMP1.W(), TMP1);
++    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
+     return;
+   }
