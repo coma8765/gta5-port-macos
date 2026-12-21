@@ -30,7 +30,7 @@ struct Progress {
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
-    uint64_t retired_submissions{}, retired_releases{};
+    uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
     std::string nid;
@@ -50,6 +50,7 @@ struct Progress {
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"agc_version\":" << agc_version << ",\"defaults_queries\":" << defaults_queries
+                  << ",\"suspend_points\":" << suspend_points
                   << ",\"retired_submissions\":" << retired_submissions << ",\"retired_releases\":" << retired_releases
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
@@ -251,7 +252,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (b.required.module == "libSceAgcDriver.prx" && nid == submit_dcb_nid) {
                 progress.submission = "rejected";
                 auto capture = scoped_submit(engine, mappings, b, pc, progress.caller, regs);
-                capture.sequence = uint32_t(progress.retired_submissions + 1);
+                capture.sequence = uint32_t(progress.retired_submissions + progress.suspend_points + 1);
                 progress.submission = "captured";
                 progress.command_words = capture.commands.words.size();
                 if (progress.capture_path) {
@@ -265,6 +266,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }, regs.rdi);
                 ++progress.retired_submissions;
                 progress.submission = "release_only";
+                value = 0;
+            } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
+                       nid == agc_suspend_point_nid) {
+                // AnyPS5 7251c7a8 Driver/Queues/Submission.cpp:1131. A suspend
+                // boundary consumes a queue serial. All prior scoped work has
+                // retired synchronously, so no worker wait or interrupt is due.
+                check(agc.initialized(), "invalid_agc_setup");
+                ++progress.suspend_points;
                 value = 0;
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs))
