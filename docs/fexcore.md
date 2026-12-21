@@ -473,6 +473,15 @@ context saves, thread changes and reference execution materialize it first.
 The `FEX_LAZY_STATE` diagnostic counts reused imports and bank spills.
 Leave the variable unset or set it to `0` for eager handoff.
 
+The separate `PS5_FEX_ADMIT=1` experiment requires prefix polls and a fresh
+FEX build. It is off by default. For blocks of 2–64 instructions, a full
+budget with no checkpoint in the block clears the cut mask. Short budgets
+and in-block checkpoints use the same native body up to the earliest cut.
+Each interior poll still reads cancellation. Fast guards combine that byte
+and the shifted cut mask in one branch without changing host flags.
+Longer blocks retain numeric cuts. Set `PS5_FEX_ADMIT=0` to restore numeric
+cuts everywhere. Look for `FEX_ADMIT 1` at startup to confirm activation.
+
 While GPU writes are pending, primary execution evicts overlapping data
 pages and denies native refills until publication. Unrelated pages stay
 eligible for native execution. The existing Unicorn hooks still determine
