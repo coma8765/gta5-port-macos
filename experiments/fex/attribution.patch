@@ -116,11 +116,10 @@ index 69bebfe..7994a7f 100644
      // This is a ExitFunctionLinkData struct
      BindOrRestart(&l_ExitLink);
      dc64(0);                                                                   // HostCode
-@@ -1322,6 +1379,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1322,5 +1379,6 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
    }
  #endif
 
 +  if (Map) PublishCodeMap(Map, reinterpret_cast<uintptr_t>(CodeData.BlockBegin), Entry, Rows);
    DebugData->HostCodeSize = CodeData.Size;
    DebugData->Relocations = &Relocations;
-
