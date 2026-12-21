@@ -96,7 +96,7 @@
 +#endif
 --- /dev/null
 +++ b/include/unicorn/x86-resident-dispatch.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,66 @@
 +#ifndef UC_X86_RESIDENT_DISPATCH_H
 +#define UC_X86_RESIDENT_DISPATCH_H
 +
@@ -109,6 +109,11 @@
 +#define UC_X86_OWNED_CODE_RAM 1
 +#define UC_X86_RESIDENT_RAX 1
 +
++#define UC_X86_CHECKED_BANKS 1
++/* Paused, exclusive x86-64 context. Copy 16 GPRs and selected split YMMs.
++ * Control state and flags continue through the public register API. */
++UNICORN_EXPORT bool uc_x86_checked_banks(uc_engine *uc, void *gpr, void *low,
++    void *high, unsigned mask, bool exporting);
 +#define UC_X86_SCALAR_REGS 1
 +/* For the exclusive owner of an initialized x86-64 engine at an instruction
 + * hook or while paused. Each output holds 16 bytes (c may be NULL). The
@@ -532,7 +537,7 @@
      return s->pc;
 --- a/qemu/target/i386/unicorn.c
 +++ b/qemu/target/i386/unicorn.c
-@@ -2087,3 +2087,183 @@
+@@ -2087,3 +2087,208 @@
  }
 
  /* vim: set ts=4 sts=4 sw=4 et:  */
@@ -553,6 +558,31 @@
 +#endif
 +}
 +
++bool uc_x86_checked_banks(uc_engine *uc, void *gpr, void *low,
++    void *high, unsigned mask, bool exporting)
++{
++    CPUX86State *env = scalar_regs_env(uc);
++    if (!env || !uc->init_done || uc->nested_level || !gpr || !low || !high ||
++        mask > 0xffffu) return false;
++    QEMU_BUILD_BUG_ON(sizeof(env->regs) != 16 * sizeof(uint64_t));
++    if (exporting) memcpy(env->regs, gpr, sizeof(env->regs));
++    else memcpy(gpr, env->regs, sizeof(env->regs));
++    while (mask) {
++        unsigned i = __builtin_ctz(mask);
++        uint8_t *v = (uint8_t *)&env->xmm_regs[i];
++        uint8_t *lo = (uint8_t *)low + i * 16;
++        uint8_t *hi = (uint8_t *)high + i * 16;
++        if (exporting) {
++            memcpy(v, lo, 16);
++            memcpy(v + 16, hi, 16);
++        } else {
++            memcpy(lo, v, 16);
++            memcpy(hi, v + 16, 16);
++        }
++        mask &= mask - 1;
++    }
++    return true;
++}
 +bool uc_x86_read_scalar_regs(uc_engine *uc, uint32_t *mxcsr,
 +    unsigned i, void *a, unsigned j, void *b, unsigned k, void *c)
 +{

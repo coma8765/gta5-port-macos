@@ -266,7 +266,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
     FexMemory* shared_memory{};
 protected:
     FexExecutor* executor{};
-    bool reenter{}, mixed_loop{}, coverage{};
+    bool reenter{}, mixed_loop{}, single_fallback{};
     uint64_t fallback_start{}, reentry_pc{};
     std::array<uint64_t, 16> recent_exits{};
     unsigned exits_seen{};
@@ -348,10 +348,11 @@ private:
     }
 
     uc_err resume_execution(std::optional<uint64_t> retry_pc) {
-        if (retry_pc) return uc_emu_start(engine.get(), *retry_pc, UINT64_MAX, 0, 0);
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
+        // Invalid-instruction recovery has already committed the next RIP.
         if (resident) return uc_x86_resume_resident_dispatch(engine.get());
 #endif
+        if (retry_pc) return uc_emu_start(engine.get(), *retry_pc, UINT64_MAX, 0, 0);
         uint64_t pc{};
         check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
         return uc_emu_start(engine.get(), pc, UINT64_MAX, 0, 0);
@@ -657,7 +658,7 @@ private:
         if (!self.remaining) return self.halt(Reason::budget);
         if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
 #ifdef PS5_FEXCORE
-        if (self.coverage) {
+        if (self.single_fallback) {
             // One unit was lent to the fallback. Keep the real quantum's
             // deadline cadence, even though every slice ends at zero.
             --self.remaining;
@@ -1211,7 +1212,7 @@ public:
                 }
                 using Policy = FexExecutor::Policy;
                 auto policy = Policy::normal;
-                if (!coverage) {
+                if (!single_fallback) {
                     // Profitable loops still obey the hard handoff limit.
                     if (!run.profitable_reentry)
                         for (unsigned i = 0; i < exits_seen; ++i)
@@ -1230,7 +1231,7 @@ public:
                 // The existing TCG guard and ordinary hook both stop on
                 // zero. Keep the rest of the quantum out of reach of batch
                 // helpers without installing a second Unicorn count hook.
-                const auto reserved = coverage && remaining ? remaining - 1 : 0;
+                const auto reserved = single_fallback && remaining ? remaining - 1 : 0;
                 remaining -= reserved;
                 result = resume_execution(std::nullopt);
                 remaining += reserved;
@@ -1264,7 +1265,7 @@ public:
                 // If our slice was spent, offer that new PC to FEX before
                 // charging or correcting a second instruction.
                 if constexpr (PrimaryFex)
-                    if (coverage && remaining < fallback_start) continue;
+                    if (single_fallback && remaining < fallback_start) continue;
 #endif
                 --remaining;
 #ifdef PS5_FEXCORE
@@ -1476,14 +1477,14 @@ public:
 #endif
     void profile_frame(uint64_t sequence) override {
         native.frame(sequence);
-        if (!coverage) coverage = native.enable_coverage(sequence);
+        if (!single_fallback) single_fallback = native.enable_coverage(sequence);
 #ifdef PS5_FEX_REPLAY
         replay.boundary(sequence);
 #endif
     }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
-        coverage = native.enable_coverage(0);
+        single_fallback = native.primary_execution() || native.enable_coverage(0);
         enable_batches(rosetta::Backend::arm64);
         enable_native_blocks();
         std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");

@@ -627,6 +627,7 @@ struct FexExecutor::Impl {
     size_t retained_bucket = size_t(Decline::profit); // private adapter has no guest probe
     Cost* current{};
     std::optional<uint64_t> coverage_after;
+    bool primary_execution{}, banks{};
     bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
@@ -1058,7 +1059,7 @@ struct FexExecutor::Impl {
                 fesetenv(&env);
                 if (r.remaining != initial) {
                     FexExit out{r.pc, flags, nullptr};
-                    FexRegs outputs{.write = 0xffff, .flags = true};
+                    FexRegs outputs{.write = 0xffff, .flags = true, .banks = banks};
 #ifdef FEXCORE_CHECKED_VEX_V1
                     outputs.vwrite = static_cast<uint16_t>(run.VectorDirty);
 #endif
@@ -1076,6 +1077,7 @@ struct FexExecutor::Impl {
             return leave(Boundary::fallback);
         };
         unsigned retries = 0;
+        uint64_t first_page = 0;
         for (;;) {
             const auto* code = r.pc ? memory.text(r.pc) : nullptr;
             if (!code) return decline(Decline::code_fetch);
@@ -1117,7 +1119,14 @@ struct FexExecutor::Impl {
                     }
                 }
                 fegetenv(&env);
-                if (!transfer(uc, *ctx, thread, {.read = 0xffff}, nullptr))
+                // One paused-context transfer avoids repeated vector-import
+                // exits. The dirty mask still limits export to written lanes.
+                FexRegs inputs{.read = 0xffff, .banks = banks};
+#ifdef FEXCORE_CHECKED_VEX_V1
+                if (banks) inputs.vread = 0xffff;
+                run.VectorLive = inputs.vread;
+#endif
+                if (!transfer(uc, *ctx, thread, inputs, nullptr))
                     throw std::runtime_error("fex_guest_import");
                 ctx->SetFlagsFromCompactedEFLAGS(thread, flags);
                 imported = true;
@@ -1177,7 +1186,11 @@ struct FexExecutor::Impl {
                 // Refill only ordinary memory. Never replay a committed
                 // prefix or continue after a second miss without progress.
                 ++refused;
-                if (++retries > 1 || !(store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size)))
+                // A checked indirect call or push can read one page and
+                // write a different stack page. Never retry a stale hit.
+                const uint64_t page = addr >> 12;
+                if (!retries) first_page = page;
+                if (++retries > 2 || (retries == 2 && page == first_page) || !(store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size)))
                     return decline(store ? Decline::memory_write : Decline::memory_read);
                 ++refills;
                 continue;
@@ -1214,6 +1227,11 @@ struct FexExecutor::Impl {
             if (!next) return decline(Decline::code_fetch);
             const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
             if (*next == 0xcc) continue;
+            if (run.GuardExit == 3) {
+                // A data-dependent arithmetic refusal is not a decoder miss.
+                if (profile_vex) declined_key = leading_key(next, span);
+                return decline(Decline::unsupported);
+            }
             if (run.GuardExit) {
                 ++short_span;
                 if (run.GuardExit == 2)
@@ -1250,8 +1268,19 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+            const auto* primary = std::getenv("PS5_FEX_PRIMARY");
+            primary_execution = primary && std::string_view(primary) == "1";
+            const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
+            banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
+            if (primary_execution) {
+                profit = false;
+#ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
+                hooks.run.PrecisePolls = true;
+#endif
+            }
             const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
             if (coverage && std::string_view(coverage) == "1") {
+                if (primary_execution) throw std::invalid_argument("conflicting_fex_execution_modes");
                 uint64_t after = 0;
                 if (const auto* value = std::getenv("PS5_FEX_COVERAGE_AFTER")) {
                     const auto* end = value + std::strlen(value);
@@ -1325,6 +1354,8 @@ void FexExecutor::invalidate() {
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
 #endif
 }
+
+bool FexExecutor::primary_execution() const { return impl->primary_execution; }
 
 bool FexExecutor::enable_coverage(uint64_t sequence) {
     if (!impl->coverage_after || sequence < *impl->coverage_after) return false;
