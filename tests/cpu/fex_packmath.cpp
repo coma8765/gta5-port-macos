@@ -36,7 +36,7 @@ int main() try {
         const bool mem = form & 1, pd = form & 2;
         const auto op = ops[form / 4];
         const auto pc = code + 128 * form;
-        // Seed the destructive destination, ignored vvvv and register RHS.
+        // Seed the destination, vvvv source and register RHS separately.
         // The second entry uses C4 and aliases the register RHS to the destination.
         constexpr uint8_t setup_bytes[]{
             0x0f,0xae,0x57,96, 0x83,0xc0,1,
@@ -92,16 +92,22 @@ int main() try {
             trial->read(data, right);
             if (left != right) throw std::runtime_error(label + " lanes or MXCSR");
             const auto result = std::bit_cast<State>(right);
-            for (unsigned i = 2; i < 12; ++i)
+            // Only delegated SSE preserves YMMH. The corrected 128-bit
+            // path clears it even when the high source lanes are nonzero.
+            const bool corrected = !pd && (input[12] & ~63ULL) == 0x1f80;
+            if (corrected && (result[2] || result[3])) throw std::runtime_error(label + " YMMH");
+            for (unsigned i = corrected ? 4 : 2; i < 12; ++i)
                 if (result[i] != input[i]) throw std::runtime_error(label + " preserved lanes");
-            if (result[12] >> 32 != input[12]) throw std::runtime_error(label + " visible MXCSR");
+            const auto status = result[12] >> 32;
+            if ((!corrected && status != input[12]) || (corrected && (status & ~63ULL) != 0x1f80) ||
+                (status & input[12]) != input[12]) throw std::runtime_error(label + " visible MXCSR");
         };
 
         const uint64_t one = pd ? 0x3ff0000000000000ULL : 0x3f800000ULL;
         const uint64_t infinity = pd ? 0x7ff0000000000000ULL : 0x7f800000ULL;
         auto pair = [&](uint64_t low, uint64_t high) { return pd ? low : low | (high << 32); };
-        // Last lane is negative zero. Nonzero YMMH and an exceptional ignored
-        // source distinguish the pinned SSE behavior from normal AVX semantics.
+        // Poison only the ignored source. Keep PS arithmetic eligible for
+        // the same sticky-precision native path as scalar VEX operations.
         const auto rhs = pd && op != 0x59 ? 0x3c80000000000000ULL : one + 1;
         State input{
             pair(one + 1, one), pair(1ULL << (pd ? 63 : 31), 0x80000000), 11, 12,
@@ -109,6 +115,13 @@ int main() try {
             pair(rhs, 0x33000000), pair(one, 0xbf800000), 31, 32,
             0x1f80,
         };
+        if (!pd) {
+            input[4] = input[0];
+            input[5] = input[1];
+            input[0] = one;
+            input[1] = pair(one, one);
+            input[12] = 0x1fa0;
+        }
         const auto addr = data + 257;
         probe(input, addr);
         auto sticky = input;
@@ -118,19 +131,24 @@ int main() try {
         bad[9] = pd ? infinity | 1 : pair(one, infinity | 1);
         probe(bad, addr);
         bad = input;
-        bad[1] = 1;
+        bad[pd ? 1 : 5] = 1;
         probe(bad, addr);
         bad = input;
         bad[8] = infinity;
         probe(bad, addr);
         bad = input;
-        bad[0] = infinity - 1;
+        bad[pd ? 0 : 4] = infinity - 1;
         probe(bad, addr);
         bad = input;
         bad[12] = 0x5f80;
         probe(bad, addr);
         bad[12] = 0x9f80;
         probe(bad, addr);
+        if (!pd) {
+            auto clear = input;
+            clear[12] = 0x1f80;
+            probe(clear, addr);
+        }
         if (mem) probe(input, end - 15);
     }
 } catch (const std::runtime_error& error) {

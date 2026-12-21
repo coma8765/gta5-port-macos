@@ -99,7 +99,8 @@ int main() try {
         ref->read(data, left);
         trial->read(data, right);
         if (left != right) throw std::runtime_error("packed conversion differential");
-        if (std::string_view(kind) == "native") seed[0] = lanes == limits ? integers : rounded;
+        if (chain) seed[1] = {}; // VMULPS clears YMMH before the conversion.
+        if (std::string_view(kind) == "native" || std::string_view(kind) == "clear") seed[0] = lanes == limits ? integers : rounded;
         else seed[0] = std::bit_cast<State>(left)[0];
         if (std::bit_cast<State>(right) != seed) throw std::runtime_error("conversion, source, YMMH or MXCSR mismatch");
     };
@@ -114,12 +115,13 @@ int main() try {
             probe(form, input, 0x1f84, "unsafe");
         }
     }
-    probe(2, ties, 0x1f80, "native");
+    probe(2, ties, 0x1fa0, "native");
+    probe(2, ties, 0x1f80, "clear");
     probe(2, ties, 0x1fbf, "native", end - 16);
     probe(2, ties, 0x1f80, "fault", end - 15);
     auto large = ties;
     large[3] = 0x4f000000; // VMULPS succeeds, only VCVTPS2DQ must refund.
-    probe(2, large, 0x1f80, "unsafe");
+    probe(2, large, 0x1fa0, "unsafe");
     return 0;
 } catch (const std::exception& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

@@ -30,7 +30,7 @@ void differential(bool aot) {
 
     uint64_t pc = code;
     auto memory_op = [&](const char* name, std::initializer_list<uint8_t> op, Vector dst,
-                      Vector src, uint32_t mode, Vector expected = {}, unsigned offset = 0) {
+                      Vector src, uint32_t mode, Vector expected = {}, unsigned offset = 0, std::string_view fault = {}, uint32_t raised = 0) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
             0xc5,0xfe,0x6f,0x4f,0x20,  // vmovdqu ymm1,[rdi+32]
@@ -53,6 +53,13 @@ void differential(bool aot) {
             auto before = cpu->run(id, 3, deadline);
             check(before.reason == Reason::budget && before.state.rip == entry, "before arithmetic");
             auto after = cpu->run(id, 1, deadline);
+            if (!fault.empty()) {
+                check(after.reason == Reason::fault && after.state.rip == entry && after.detail == fault, name);
+                Bytes saved{};
+                cpu->read(data + offset, saved);
+                check(saved == std::bit_cast<Bytes>(initial), name);
+                continue;
+            }
             check(after.reason == Reason::budget && after.state.rip == entry + op.size(), name);
             auto end = cpu->run(id, 4, deadline);
             check(end.reason == Reason::service && end.state.rip == pc + program.size(), "arithmetic return");
@@ -64,6 +71,7 @@ void differential(bool aot) {
             if (expected != Vector{}) {
                 auto exact = initial;
                 exact[0] = expected;
+                exact[3][0] |= raised;
                 check(result == exact, name);
             }
         }
@@ -89,28 +97,28 @@ void differential(bool aot) {
     memory_op("VMULPS exact tiny", mul, {0x00800000}, {0x3f000000}, 0x1fa0);
     memory_op("VMULPS rounded tiny", mul, {0x00800001}, {0x3f000000}, 0x1fa0);
 
-    // For memory operands still delegated to SSE_HELPER_S, pin the
-    // destructive result, all preserved lanes and visible MXCSR, including
-    // inexact arithmetic with a clear precision flag and a distinct vvvv.
+    // VEX.vvvv selects XMM1, independent of the dirty destination.
     const Vector dirty{0xbeefbeef3f800001, 0x42, 0x43, 0x44};
-    memory_op("VMULSS destructive inexact", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1f80,
-              {0xbeefbeef3f800002, 0x42, 0x43, 0x44});
-    memory_op("VMULSS destructive sticky C4", {0xc4,0xe1,0x72,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1fa4,
-              {0xbeefbeef3f800002, 0x42, 0x43, 0x44});
+    memory_op("VMULSS distinct exact", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1f80,
+              {0x3f800001, 0, 0, 0});
+    memory_op("VMULSS distinct sticky C4", {0xc4,0xe1,0x72,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1fa4,
+              {0x3f800001, 0, 0, 0});
+    memory_op("VMULSS inexact", {0xc5,0xfa,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1f80,
+              {0xbeefbeef3f800002, 0x42, 0, 0}, 0, {}, 0x20);
     memory_op("VADDSS memory unaligned", {0xc5,0xf2,0x58,0x47,0x40}, dirty, {0x40000000}, 0x1f80,
               {0x40400000, 0, 0, 0}, 1);
-    memory_op("VSUBSS destructive", {0xc5,0xf2,0x5c,0x47,0x40}, dirty, {0x3f800000}, 0x1f84,
-              {0xbeefbeef34000000, 0x42, 0x43, 0x44});
+    memory_op("VSUBSS distinct", {0xc5,0xf2,0x5c,0x47,0x40}, dirty, {0x40000000}, 0x1f84,
+              {0xbf800000, 0, 0, 0});
     memory_op("VDIVSS destructive", {0xc5,0xf2,0x5e,0x47,0x40}, dirty, {0x40000000}, 0x1f84,
               {0xbeefbeef3f000001, 0x42, 0x43, 0x44});
     memory_op("VMULSS dirty high sNaN", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x7f812345}, 0x1f80);
-    memory_op("VMULSS dirty high rounding", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x5f80);
-    memory_op("VMULPS destructive inexact", {0xc5,0xf0,0x59,0x47,0x40},
+    memory_op("VMULSS dirty high rounding", {0xc5,0xf2,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x5f80, {}, 0, "unsupported_vmulss");
+    memory_op("VMULPS distinct", {0xc5,0xf0,0x59,0x47,0x40},
               {0xbf8000003f800001, 0x8000000000000000, 12, 13},
               {0x3f8000003f800001, 0x80000000bf800000}, 0x1f80,
-              {0xbf8000003f800002, 0x80000000, 12, 13});
-    memory_op("VADDPS destructive high", {0xc5,0xf0,0x58,0x47,0x40},
-              {a[0], a[1], 12, 13}, b, 0x1f80, {0, 0x80000000bf800000, 12, 13});
+              {0x3f800001, 0x8000000080000000, 0, 0});
+    memory_op("VADDPS distinct high", {0xc5,0xf0,0x58,0x47,0x40},
+              {a[0], a[1], 12, 13}, b, 0x1f80, {0x3f800000bf800000, 0xbf800000, 0, 0});
 
     auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
                      uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,
@@ -150,6 +158,11 @@ void differential(bool aot) {
             auto before = cpu->run(id, 4, deadline);
             check(before.reason == Reason::budget && before.state.rip == entry, "before scalar");
             auto after = cpu->run(id, pair ? 2 : 1, deadline);
+            if (mode == 0x1f04) {
+                check(after.reason == Reason::fault && after.state.rip == entry &&
+                      after.detail == "unsupported_vsubss", name);
+                continue;
+            }
             check(after.reason == Reason::budget && after.state.rip == entry + op.size(), "after scalar");
             auto end = cpu->run(id, 5, deadline);
             check(end.reason == Reason::service && end.state.rip == pc + program.size(), "scalar return");
@@ -188,12 +201,11 @@ void differential(bool aot) {
           0xbf800000, 0, 0, false, false, true);
     trial("VSUBSS unmasked invalid with exact inputs", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0,
           0x3f800000, 0x40000000, 0, 0, false, false, true, false, 0x1f04);
-    // Legacy SUBSS can retain YMMH, use the old destination as lhs or
-    // select a different NaN payload. Compare the full state after fallback.
+    // SUBSS captures both inputs before writing the aliased destination.
     trial("VSUBSS alias rhs", {0xc5,0xf2,0x5c,0xc0}, 0x40000000, 0x40400000, 0,
-          0, 0, 0, false, false, true, false, 0x1f84, true);
+          0x3f800000, 0, 1);
     trial("VSUBSS dirty upper", {0xc5,0xfa,0x5c,0xc2}, 0x40400000, 0, 0x3f800000,
-          0x40000000, 0, 0, false, true);
+          0x40000000, 0);
     trial("VSUBSS sNaN", {0xc5,0xfa,0x5c,0xc2}, 0xff812345, 0, 0x7fc54321,
           0, 0, 0, false, false, true, false, 0x1f84, true);
     trial("VSUBSS infinite memory", {0xc5,0xfa,0x5c,0x47,0x40}, 0x7f800000, 0, 0x7f800000,

@@ -29,6 +29,8 @@ for mnemonic in ("VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD"):
     for source in ("xmm", "m128"):
         accepted = ["C5 distinct", "C4 page end" if source == "m128" else "C4 alias"]
         declined = ["last lane sNaN", "subnormal", "infinity", "large finite", "rounding", "FTZ"]
+        if mnemonic.endswith("PS"):
+            declined.append("clear precision")
         if source == "m128":
             declined.append("page fault")
         for case in accepted + declined:

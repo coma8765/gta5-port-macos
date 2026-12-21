@@ -50,7 +50,7 @@ int main() try {
         const bool fused = form.opcode == 0xa9;
         const bool packed = !fused && form.pp != 2;
         const bool pd = packed && form.pp;
-        const bool corrected = !packed && (form.opcode == 0x58 || (!memory && form.opcode != 0x5c));
+        const bool corrected = !pd && !(memory && form.opcode == 0x5e);
         const unsigned width = packed ? 16 : 4;
         const bool fault = std::string_view(kind) == "fault";
         const auto address = fault ? end - width + 1 : data + 257;
@@ -67,9 +67,10 @@ int main() try {
             initial[0][0] |= 11ULL << 32;
             initial[0][1] = 10;
         }
-        if (corrected) initial[1][0] = (21ULL << 32) | (fused ? right : left);
+        if (corrected && packed) { initial[1][0] = a0[0]; initial[1][1] = a0[1]; }
+        if (corrected && !packed) initial[1][0] = (21ULL << 32) | (fused ? right : left);
         if (!memory) initial[2] = {fused ? 0 : b0[0],b0[1],33,34};
-        if (corrected && !memory && form.opcode != 0x5e) {
+        if (corrected && !packed && !memory && form.opcode != 0x5e) {
             // Unused upper lanes must never participate in a scalar guard.
             for (unsigned i = 0; i < 3; ++i)
                 initial[i][0] = 0x7f80004200000000ULL | uint32_t(initial[i][0]);

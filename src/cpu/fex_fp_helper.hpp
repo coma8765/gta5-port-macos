@@ -27,8 +27,10 @@ struct FexFPHelper {
         // FEX checks bit 16 before the corrected register arithmetic guard.
         // FexFloat stages the result and flags until every input qualifies.
         FexOperand address{};
-        const auto op = memory ? decode_legacy_float(bytes, address) : decode_float(bytes);
-        if (op.length && (!memory || op.memory_add)) {
+        auto op = memory ? decode_legacy_float(bytes, address) : decode_float(bytes);
+        if (!memory && !op.length && bytes[i - 1] == 0x5c && (bytes[i - 2] & 7) == 2)
+            op = decode_legacy_float(bytes, address);
+        if (op.length && (!memory || op.memory_binary)) {
             if (!(run.VectorLive & (1ULL << 16)) || (live & op.inputs) != op.inputs ||
                 (mxcsr & ~31u) != 0x1fa0) return 0;
             const auto before = mxcsr;
@@ -51,16 +53,22 @@ struct FexFPHelper {
         // Only legacy arithmetic populates LegacyFPSource immediately
         // before this guard. Exclude the other scalar and packed opcodes,
         // which use different scratch slots or have no captured operand.
-        if (!(run.VectorLive & (1ULL << 18)) || (c4 && ((bytes[1] & 31) != 1 || (bytes[2] & 128)))) return 0;
+        if (c4 && ((bytes[1] & 31) != 1 || (bytes[2] & 128))) return 0;
         const auto ctrl = bytes[i - 2], opcode = bytes[i - 1];
         const unsigned pp = ctrl & 3;
+        // Never reinterpret a failed corrected scalar decode as destructive SSE.
+        if (pp == 2 && (opcode == 0x5c || (memory && (opcode == 0x58 || opcode == 0x59)))) return 0;
         const bool packed = pp < 2;
         if ((ctrl & 4) || (opcode != 0x58 && opcode != 0x59 && opcode != 0x5c &&
                            !(opcode == 0x5e && !packed))) return 0;
         const unsigned rex = (~bytes[1] >> 5) & (c4 ? 7 : 4);
         const unsigned dest = ((bytes[i] >> 3) & 7) | ((rex & 4) << 1);
         const unsigned rhs = (bytes[i] & 7) | ((rex & 1) << 3);
-        if (!(live & (1u << dest))) return 0;
+        const unsigned lhs = (~ctrl >> 3) & 15;
+        if (!pp) {
+            if (!(run.VectorLive & (1ULL << 16)) || !(live & (1u << lhs)) ||
+                (mxcsr & ~31u) != 0x1fa0) return 0;
+        } else if (!(run.VectorLive & (1ULL << 18)) || !(live & (1u << dest))) return 0;
         unsigned length = i + 1;
         const void* source = xmm[rhs];
         if (memory) {
@@ -72,7 +80,18 @@ struct FexFPHelper {
                 source = &run.LegacyFPSource;
             } else return 0;
         } else if (!(live & (1u << rhs))) return 0;
-        if (memory && pp == 2 && opcode == 0x5e) {
+        if (!pp) {
+            // Keep nonfinite packed cases on the original fallback route.
+            uint32_t a[4], b[4];
+            std::memcpy(a, xmm[lhs], sizeof(a));
+            std::memcpy(b, source, sizeof(b));
+            for (unsigned j = 0; j < 4; ++j)
+                if ((a[j] & 0x7fffffff) >= 0x7f800000 || (b[j] & 0x7fffffff) >= 0x7f800000) return 0;
+            const auto before = mxcsr;
+            if (!FexFloat::packed_single(xmm[dest], xmm[lhs], source, opcode, mxcsr)) return 0;
+            changed |= before != mxcsr;
+            std::memset(cpu.avx_high[dest], 0, 16);
+        } else if (memory && pp == 2 && opcode == 0x5e) {
             // The checked FEX read populated LegacyFPSource for this RIP.
             // Unicorn delegates m32 to SSE even if VEX.vvvv differs from d.
             divide_ss_memory(xmm[dest], source);
