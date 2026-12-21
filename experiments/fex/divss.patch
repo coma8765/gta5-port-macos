@@ -1,0 +1,55 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -93,4 +93,6 @@
+ #define FEXCORE_CHECKED_VECTOR_PROOFS_V1 1
+   bool VectorProofs{};
++#define FEXCORE_CHECKED_DIVSS_V1 1
++  bool InlineDivSS{};
+   uint64_t VectorGuardElisions{}, VectorDirtyElisions{}; // translation sites only
+   bool RAMLive{}; // immutable translation policy, requires RAMInline
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1190,4 +1190,5 @@
+       if (Run->VectorProofs) CheckedVectorValid |= Inputs;
+     }
++    const bool InlineDiv = Run->InlineDivSS && LegacyScalar && Memory && Opcode == 0x5e;
+     if (Compare || MinMax) {
+       const bool FP64 = PP & 1;
+@@ -1480,4 +1481,30 @@
+       }
+       AVX128_StoreXMMRegister(FPIndex, Result, false);
++    } else if (InlineDiv) {
++      // Mode bit 18 proves masked exceptions, round-to-nearest and no
++      // flushing. Pinned SSE updates private status, never guest MXCSR.
++      // Load exactly once after the complete permission and width check.
++      CheckedSuffix = Suffix;
++      constexpr auto V = OpSize::i128Bit;
++      constexpr auto S = OpSize::i32Bit;
++      Ref Host = CheckedRAM(Op, Op->Src[1], 4, false, true);
++      Ref B = _LoadMemFPRAutoTSO(S, Host);
++      Ref A = AVX128_LoadXMMRegister(FPIndex, false);
++      Ref Q = _VFDivScalarInsert(V, S, A, B, false);
++      auto Bits = [&](Ref Value) { return _VExtractToGPR(V, S, Value, 0); };
++      auto Abs = [&](Ref Value) { return _Bfe(Word, 31, 0, Value); };
++      Ref X = Bits(A), Y = Bits(B), Quotient = Bits(Q);
++      Ref AX = Abs(X), AY = Abs(Y);
++      // SoftFloat ranks NaNs by magnitude before quieting. With equal
++      // payload and signaling status the positive encoding wins.
++      Ref Tie = _Select(S, S, CondClass::ULT, X, Y, X, Y);
++      Ref Larger = _Select(S, S, CondClass::UGT, AX, AY, X, Y);
++      Ref Pick = _Select(S, S, CondClass::EQ, AX, AY, Tie, Larger);
++      Ref Inf = Constant(0x7f800000);
++      Ref Quiet = _Or(S, Pick, Constant(0x00400000));
++      // A NaN quotient without a NaN operand is 0/0 or infinity/infinity.
++      Ref Exceptional = _Select(S, S, CondClass::UGT, Abs(Pick), Inf, Quiet, Constant(0xffc00000));
++      Ref Result = _Select(S, S, CondClass::UGT, Abs(Quotient), Inf, Exceptional, Quotient);
++      AVX128_StoreXMMRegister(FPIndex, _VInsGPR(V, S, 0, A, Result), false);
+     } else if (Memory && Legacy) {
+       CheckedSuffix = Suffix;
+@@ -1519,5 +1546,5 @@
+       if (Wide) AVX128_StoreXMMRegister(Dst, AVX128_LoadXMMRegister(Src, true), true);
+     }
+-    if (Arithmetic || Legacy) {
++    if (!InlineDiv && (Arithmetic || Legacy)) {
+       // Choose bounds at translation time. Both zero signs are allowed
+       // except for divisors. Nonzero magnitudes are in [2^Low,2^High).

@@ -1376,6 +1376,11 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+#ifdef FEXCORE_CHECKED_DIVSS_V1
+            const auto* divss = std::getenv("PS5_FEX_INLINE_DIVSS");
+            hooks.run.InlineDivSS = fp_helper && divss && std::string_view(divss) == "1";
+            if (hooks.run.InlineDivSS) std::fprintf(stderr, "FEX_INLINE_DIVSS 1\n");
+#endif
 #ifdef FEXCORE_CHECKED_RAM_LIVE_V1
             const auto* live = std::getenv("PS5_FEX_RAM_LIVE");
             hooks.run.RAMLive = live && std::string_view(live) == "1";
@@ -1621,7 +1626,8 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
                                  "PS5_FEX_RAM_INLINE", "PS5_FEX_ENTRY_FAST", "PS5_FEX_RAM_LIVE",
                                  "PS5_FEX_FASTCUT", "PS5_FEX_CHECKPAGE", "PS5_FEX_SINGLE_ENTRY",
                                  "PS5_FEX_ENTRY_LOCAL", "PS5_FEX_ADJACENT", "PS5_FEX_REGCUT",
-                                 "PS5_FEX_CUTMASK", "PS5_FEX_VECTOR_PROOFS"}) {
+                                 "PS5_FEX_CUTMASK", "PS5_FEX_VECTOR_PROOFS", "PS5_FEX_COLD_UNALIGNED",
+                                 "PS5_FEX_INLINE_DIVSS"}) {
             const auto* option = std::getenv(name);
             if (option && std::string_view(option) == "1") settings |= 1u << bit;
             ++bit;
