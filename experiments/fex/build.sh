@@ -40,6 +40,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
         "$here/single-entry.patch"
         "$here/local-entry.patch"
         "$here/adjacent.patch"
+        "$here/fast-tlb.patch"
         "$here/regcut.patch"
         "$here/cutmask.patch"
         "$here/vecproof.patch"

@@ -38,7 +38,7 @@ class FexCheckedPlan {
     }
 
     template<class Stop>
-    bool identify(const FexMemory& memory, unsigned settings, Stop stop) {
+    bool identify(const FexMemory& memory, uint64_t settings, Stop stop) {
         // Bind to the linked executable (including the patched static FEX),
         // host model, checked configuration and all immutable text mappings.
         const auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
@@ -55,11 +55,16 @@ class FexCheckedPlan {
         size_t length = sizeof(model);
         if (sysctlbyname("machdep.cpu.brand_string", model, &length, nullptr, 0)) return false;
         CC_SHA256_Init(&image);
-        constexpr char version[] = "checked-pcs-v1";
-        CC_SHA256_Update(&image, version, sizeof(version));
+        // Preserve the original digest stream for the original 32-bit settings.
+        constexpr char original[] = "checked-pcs-v1", extended[] = "checked-pcs-v2";
+        static_assert(sizeof(original) == sizeof(extended));
+        const bool wide = (settings >> 32) != 0;
+        CC_SHA256_Update(&image, wide ? extended : original, sizeof(original));
         CC_SHA256_Update(&image, command, sizeof(uuid_command));
         CC_SHA256_Update(&image, model, sizeof(model));
-        CC_SHA256_Update(&image, &settings, sizeof(settings));
+        const auto low = static_cast<uint32_t>(settings);
+        if (wide) CC_SHA256_Update(&image, &settings, sizeof(settings));
+        else CC_SHA256_Update(&image, &low, sizeof(low));
         bool interrupted = false;
         memory.executable_regions([&](uint64_t base, auto bytes) {
             uint64_t size = bytes.size();
@@ -110,7 +115,7 @@ public:
     bool recording = false;
 
     template<class Stop, class Compile>
-    bool prepare(const FexMemory& memory, unsigned settings, Stop stop, Compile compile) {
+    bool prepare(const FexMemory& memory, uint64_t settings, Stop stop, Compile compile) {
         pending = false;
         const char* name = std::getenv("PS5_FEX_CHECKED_PLAN");
         if (!name || !*name) return false;

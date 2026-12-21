@@ -1394,6 +1394,11 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_RAM_INLINE_V1
             const auto* ram = std::getenv("PS5_FEX_RAM_INLINE");
             hooks.run.RAMInline = ram && std::string_view(ram) == "1";
+#ifdef FEXCORE_CHECKED_FAST_TLB_V1
+            const auto* fast = std::getenv("PS5_FEX_FAST_TLB");
+            hooks.run.FastTLB = hooks.run.RAMInline && fast && std::string_view(fast) == "1";
+            if (hooks.run.FastTLB) std::fprintf(stderr, "FEX_FAST_TLB 1\n");
+#endif
 #endif
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
             const auto* jumps = std::getenv("PS5_FEX_JUMPMEM");
@@ -1638,7 +1643,12 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
             if (option && std::string_view(option) == "1") settings |= 1u << bit;
             ++bit;
         }
-        return x.checked_plan.prepare(x.memory, settings, stop, [&](uint64_t pc) {
+        uint64_t all_settings = settings;
+#ifdef FEXCORE_CHECKED_FAST_TLB_V1
+        // Keep bits 0..31 stable, including bit 31 reserved for finite legacy FP.
+        if (x.hooks.run.FastTLB) all_settings |= uint64_t{1} << 32;
+#endif
+        return x.checked_plan.prepare(x.memory, all_settings, stop, [&](uint64_t pc) {
             x.ctx->CompileRIP(x.thread, pc);
             x.used = x.hooks.run.CompiledBlocks; // Include warmed code in invalidation.
         });

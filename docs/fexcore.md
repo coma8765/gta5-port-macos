@@ -506,8 +506,12 @@ On the continuous primary backend, set one or more of these variables to
 * `PS5_FEX_RAM_INLINE` emits a paired tag and host-pointer load for checked
   RAM. Misses leave at the faulting instruction. The `FEX_RAM_INLINE` log
   counts translation sites. A site may serve many guest accesses.
+* `PS5_FEX_FAST_TLB` requires `PS5_FEX_RAM_INLINE`. It prepares the expected
+  page tag independently of the paired load and folds natural alignment into
+  the final miss branch. Unaligned accesses retain their cross-page check.
+  The startup log prints `FEX_FAST_TLB 1` when active.
 
-All three settings are part of the checked-plan identity. Restart the
+All four settings are part of the checked-plan identity. Restart the
 process after changing any of them.
 
 The following switches are opt-in extensions of the checked lowering

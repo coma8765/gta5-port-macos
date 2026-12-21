@@ -1,0 +1,42 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -90,4 +90,6 @@
+ #define FEXCORE_CHECKED_RAM_INLINE_V1 1
+   bool RAMInline{}; // fixed before translation
++#define FEXCORE_CHECKED_FAST_TLB_V1 1
++  bool FastTLB{}; // immutable ARM64 lowering policy for CheckedTLB
+   uint64_t RAMInlineSites{}; // translation count only
+   bool GuardLiteral{}; // fixed at dispatcher creation, requires FastGuards
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -138,9 +138,11 @@
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
+   and_(X, TMP4, Addr, 4095);
++  const bool Fast = CTX->SyscallHandler->GetCheckedRun()->FastTLB;
++  const bool FoldAlignment = Fast && !(Op->Access & 8) && Op->Width > 1 && std::has_single_bit(unsigned(Op->Width));
+   if (Op->Width > 1) {
+     if (Op->Access & 8) {
+       add(X, TMP1, TMP4, Op->Width - 1);
+       tbnz_OrRestart(TMP1, 12, Miss);
+-    } else {
++    } else if (!FoldAlignment) {
+       and_(X, TMP1, TMP4, Op->Width - 1);
+       cbnz_OrRestart(X, TMP1, Miss);
+@@ -150,7 +152,16 @@
+   // Preserve NZCV and the input address until every miss branch has passed.
+   and_(X, TMP1, Addr, ~4095ULL);
++  // Build the expected tag independently of LDP. All guest page bits
++  // participate, and a zero tag cannot satisfy either R or RW.
++  if (Fast) orr(X, TMP1, TMP1, Op->Access & 7);
+   if (!(Op->Access & 2)) and_(X, TMP2, TMP2, ~2ULL);
+   eor(X, TMP1, TMP1, TMP2);
+-  eor(X, TMP1, TMP1, Op->Access & 7);
++  if (!Fast) eor(X, TMP1, TMP1, Op->Access & 7);
++  if (FoldAlignment) {
++    // Shift only the low log2(width) address bits into the top of the
++    // mismatch. OR cannot cancel a page or permission mismatch. A natural
++    // alignment of these power-of-two widths also proves page containment.
++    orr(X, TMP1, TMP1, Addr, ARMEmitter::ShiftType::LSL, 64 - std::countr_zero(unsigned(Op->Width)));
++  }
+   cbnz_OrRestart(X, TMP1, Miss);
+   add(X, GetReg(Node), TMP3, TMP4);
