@@ -1,0 +1,71 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -55,4 +55,7 @@
+   uint32_t LegacyFPSource{};
+   uint64_t CompareOperand{};
++#define FEXCORE_CHECKED_PRECISE_POLLS_V1 1
++  // Compile-time policy. Invalidate old code before changing it.
++  bool PrecisePolls{};
+ };
+
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -610,5 +610,5 @@
+       uint64_t InstsInBlock = Block.NumInstructions;
+
+-      if (Checked) {
++      if (Checked && (!Checked->PrecisePolls || !InstsInBlock)) {
+         Thread->OpDispatcher->CheckedStart(Block.Entry, Block.Size, InstsInBlock);
+       }
+@@ -628,4 +628,9 @@
+         auto Admission = Mode::Native;
+         if (Checked) {
++          // Diagnostic coverage needs the longest native prefix even at an
++          // interior budget cut. Keep the structural suffix for CALL/RET.
++          if (Checked->PrecisePolls) {
++            Thread->OpDispatcher->CheckedStart(InstAddress, DecodedInfo->InstSize, 1, i == 0);
++          }
+           Admission = Thread->OpDispatcher->CheckedFrontendOp(DecodedInfo, InstsInBlock - i);
+           if (Admission == Mode::Stop) {
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -127,5 +127,5 @@
+   uint64_t CheckedSuffix {};
+   void CheckedRefund(uint64_t Count);
+-  void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count);
++  void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry = true);
+   void CheckedLogicalFlags(FEXCore::X86Tables::DecodedOp Op) {
+     // OPRaw also holds the second byte of near Jcc. Only accumulator
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -169,7 +169,7 @@
+ }
+
+-// Reserve once per basic block, including branches reached from the native
+-// linker. No caller-provided code address is a host pointer.
+-void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count) {
++// Reserve once per linked block, or per instruction for precise polls.
++// CondJump flushes register and lazy flag state on both outgoing edges.
++void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry) {
+   constexpr auto Word = OpSize::i64Bit;
+   const auto Run = CTX->SyscallHandler->GetCheckedRun();
+@@ -195,5 +195,7 @@
+   SetCurrentCodeBlock(Body);
+   StartNewBlock();
+-  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Entered)), Add(Word, Read(&Run->Entered), Constant(1)), Word);
++  if (BlockEntry) {
++    _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Entered)), Add(Word, Read(&Run->Entered), Constant(1)), Word);
++  }
+   _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Remaining)), Sub(Word, Read(&Run->Remaining), Constant(Count)), Word);
+ }
+@@ -201,5 +203,9 @@
+ void OpDispatchBuilder::CheckedRefund(uint64_t Count) {
+   constexpr auto Word = OpSize::i64Bit;
+-  auto Address = Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->Remaining));
++  const auto Run = CTX->SyscallHandler->GetCheckedRun();
++  // Every side exit refunds exactly the unexecuted reservation. This also
++  // covers checked RAM misses and lazy vector imports in the block tail.
++  if (Run->PrecisePolls) Count = 1;
++  auto Address = Constant(reinterpret_cast<uint64_t>(&Run->Remaining));
+   _StoreMemGPR(Word, Address, Add(Word, _LoadMemGPR(Word, Address, Word), Constant(Count)), Word);
+ }

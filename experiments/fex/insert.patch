@@ -1,0 +1,79 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -284,3 +284,5 @@
+     const unsigned N = C4 ? 3 : 2;
+-    if (!Is64BitMode || Op->InstSize < N + 2 || (C4 && (Bytes[1] & 31) != 1 && (Bytes[1] & 31) != 2)) return Stop();
++    if (!Is64BitMode || Op->InstSize < N + 2) return Stop();
++    const unsigned Map = C4 ? Bytes[1] & 31 : 1;
++    if (Map < 1 || Map > 3) return Stop();
+     const unsigned Ctrl = Bytes[N - 1];
+@@ -289,3 +291,4 @@
+     const bool Map2 = C4 && (Bytes[1] & 31) == 2;
+-    const bool WordShift = !Map2 && PP == 1 && Opcode == 0x71;
++    const bool LaneOp = Map == 3 || (Map == 1 && !PP && Opcode == 0xc6);
++    const bool WordShift = Map == 1 && PP == 1 && Opcode == 0x71;
+     const bool ShuffleD = !Map2 && PP == 1 && Opcode == 0x70;
+@@ -296,3 +299,3 @@
+       if ((Ext != 2 && Ext != 6) || Op->OP != (8 | Ext)) return Stop();
+-    } else if (Op->OP != ((Map2 << 10) | (PP << 8) | Opcode)) return Stop();
++    } else if (Op->OP != (((Map - 1) << 10) | (PP << 8) | Opcode)) return Stop();
+     const bool Fused = Map2 && (Ctrl & 7) == 1 && (Opcode & 0xf9) == 0xa9;
+@@ -324,3 +327,42 @@
+     const auto& Operand = Op->Src[ToFloat ? 1 : 0];
+-    if (Convert) {
++    if (LaneOp) {
++      using namespace X86Tables::DecodeFlags;
++      // Map 3 is admitted only here. In particular, 0x20 is VPINSRB,
++      // which the pinned correction treats as a dword insert.
++      const bool Extract = Map == 3 && Opcode == 0x16;
++      const bool Pin = Map == 3 && Opcode == 0x22;
++      const bool Half = Map == 3 && (Opcode == 0x18 || Opcode == 0x38);
++      if (Map == 3 && (PP != 1 || (Ctrl & 128) || Wide != Half ||
++                       (!Extract && !Pin && !Half && Opcode != 0x21))) return Stop();
++      if (!(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE)) ||
++          Op->InstSize < N + 3 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
++          GetDstSize(Op) != (Extract ? 4 : Width) || GetSrcSize(Op) != (Pin ? 4 : Width)) return Stop();
++      const auto& Imm = Op->Src[Extract ? 1 : 2];
++      if (!Imm.IsLiteral() || Imm.Data.Literal.Size != 1 || Imm.Literal() != Bytes[Op->InstSize - 1]) return Stop();
++      const unsigned D = Ext | ((~Bytes[1] & 128) >> 4);
++      const unsigned V = (~Ctrl >> 3) & 15;
++      const unsigned R = (Op->ModRM & 7) | (C4 ? (~Bytes[1] & 32) >> 2 : 0);
++      const auto Dst = Op->Dest.Data.GPR.GPR;
++      const auto Src = VectorBit(Op->Src[0].Data.GPR.GPR);
++      if (!Memory && (Op->InstSize != N + 3 || (C4 && !(Bytes[1] & 64)))) return Stop();
++      if (Extract) {
++        if (Memory || V || Dst != R || Src != (1ULL << D) || !Op->Src[2].IsNone()) return Stop();
++        Inputs = Src;
++      } else {
++        if (VectorBit(Dst) != (1ULL << D) || Src != (1ULL << V)) return Stop();
++        Inputs = Src;
++        Outputs = VectorBit(Dst);
++        const auto& Right = Op->Src[1];
++        if (Memory) {
++          if (Pin || !CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
++              !(Right.IsGPRDirect() || Right.IsGPRIndirect() || Right.IsSIB() || Right.IsRIPRelative())) return Stop();
++        } else {
++          if (!Right.IsGPR()) return Stop();
++          const auto RegNum = Right.Data.GPR.GPR;
++          if (Pin ? RegNum != R : VectorBit(RegNum) != (1ULL << R)) return Stop();
++          if (!Pin) Inputs |= VectorBit(RegNum);
++        }
++      }
++    } else if (Convert) {
+       using namespace X86Tables::DecodeFlags;
+@@ -442,3 +484,13 @@
+     }
+-    if (Convert) {
++    if (Memory && LaneOp) {
++      // Guard even a masked-out VINSERTPS load. A miss refunds this
++      // instruction before any destination lane or dirty bit changes.
++      CheckedSuffix = Suffix;
++      const unsigned LoadWidth = Map == 1 ? Width : Wide ? 16 : 4;
++      CheckedMemoryPointer = CheckedRAM(Op, Op->Src[1], LoadWidth, false, true);
++      if (Map == 1) AVX128_VSHUF(Op, OpSize::i32Bit);
++      else if (Wide) AVX128_VINSERT(Op);
++      else AVX128_VINSERTPS(Op);
++      CheckedMemoryPointer = {};
++    } else if (Convert) {
+       constexpr auto Single = OpSize::i32Bit;

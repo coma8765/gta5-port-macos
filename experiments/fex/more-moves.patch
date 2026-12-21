@@ -1,0 +1,151 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -392,5 +392,5 @@
+   void LEAOp(OpcodeArgs);
+   Ref CheckedMemoryPointer {};
+-  Ref CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write);
++  Ref CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write, bool Unaligned = false);
+   bool CheckedMemoryOp(OpcodeArgs, unsigned Opcode);
+   bool CheckedMoveOp(OpcodeArgs);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -240,10 +240,19 @@
+     const bool Memory = Bytes[N + 1] < 0xc0;
+     const bool Scalar = (Opcode == 0x10 || Opcode == 0x11) && PP >= 2;
+-    const bool Write = Opcode == 0x11 || Opcode == 0x29 || Opcode == 0x7f;
++    const bool LowStore = Opcode == 0x13 && PP <= 1 && !(C4 && (Ctrl & 128));
++    const bool Write = Opcode == 0x11 || Opcode == 0x29 || Opcode == 0x7f || LowStore;
+     const auto& Source = Op->Src[Scalar ? 1 : 0];
+     const auto& Mem = Write ? Op->Dest : Source;
+     const auto& Reg = Write ? Source : Op->Dest;
+     const bool Wide = Ctrl & 4;
+-    const unsigned Width = Scalar ? (PP == 2 ? 4 : 8) : (Wide ? 32 : 16);
++    const unsigned Width = LowStore ? 8 : Scalar ? (PP == 2 ? 4 : 8) : (Wide ? 32 : 16);
++    const bool Packed = (PP <= 1 && (Opcode == 0x10 || Opcode == 0x11)) ||
++                        ((PP == 0 || (!Wide && PP == 1)) && (Opcode == 0x28 || Opcode == 0x29)) ||
++                        ((PP == 2 || (!Wide && PP == 1)) && (Opcode == 0x6f || Opcode == 0x7f)) ||
++                        (Wide && PP == 1 && Opcode == 0x6f && Memory && Mem.IsRIPRelative());
++    // The checked reference delegates narrow moves to SSE, preserving
++    // YMMH, except for VMOVDQU with a SIB, which its AVX hook corrects.
++    const bool KeepHigh = !Wide && !(Memory && (Bytes[N + 1] & 7) == 4 && PP == 2 && Opcode == 0x6f);
++    const bool RegisterMove = !Memory && (Scalar || Packed);
+     uint64_t Inputs = 0, Outputs = 0;
+     if (Memory) {
+@@ -254,14 +263,9 @@
+           !Op->Src[2].IsNone() || (!Scalar && !Op->Src[1].IsNone()) ||
+           !(Mem.IsGPRDirect() || Mem.IsGPRIndirect() || Mem.IsSIB() || Mem.IsRIPRelative()) || !Reg.IsGPR()) return Stop();
+-      // Restrict packed forms to moves explicitly corrected by the reference.
+-      const bool Packed = (PP == 2 && (Opcode == 0x6f || Opcode == 0x7f) && (Wide || Mem.IsSIB())) ||
+-                          (Wide && PP <= 1 && (Opcode == 0x10 || Opcode == 0x11)) ||
+-                          (Wide && PP == 0 && (Opcode == 0x28 || Opcode == 0x29)) ||
+-                          (Wide && PP == 1 && Opcode == 0x6f && Mem.IsRIPRelative());
+-      if (Scalar ? Wide : (!Packed || GetSrcSize(Op) != Width || GetDstSize(Op) != Width)) return Stop();
++      if ((Scalar || LowStore) ? Wide : (!Packed || GetSrcSize(Op) != Width || GetDstSize(Op) != Width)) return Stop();
+       const auto Mask = VectorBit(Reg.Data.GPR.GPR);
+       const unsigned Index = ((Op->ModRM >> 3) & 7) | ((~Bytes[1] & 128) >> 4);
+       if (Mask != (1ULL << Index)) return Stop();
+-      if (Write || Scalar) Inputs = Mask;
++      if (Write || KeepHigh) Inputs = Mask;
+       if (!Write) Outputs = Mask;
+     } else {
+@@ -270,5 +274,17 @@
+       const auto Dst = Op->Dest.Data.GPR.GPR;
+       const auto Src = Op->Src[0].Data.GPR.GPR;
+-      if (Arithmetic) {
++      if (RegisterMove) {
++        if (!Source.IsGPR() || !Op->Src[2].IsNone() || Op->ModRM != Bytes[N + 1]) return Stop();
++        const auto From = Source.Data.GPR.GPR;
++        if (!VectorBit(Dst) || !VectorBit(From)) return Stop();
++        if (Scalar) {
++          // SSE merges with the old destination. Only admit VEX forms
++          // whose explicit merge operand agrees with that behavior.
++          if (Wide || Src != Dst) return Stop();
++        } else if ((Ctrl & 0x78) != 0x78 || !Op->Src[1].IsNone() ||
++                   GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
++        Inputs = VectorBit(From) | (KeepHigh ? VectorBit(Dst) : 0);
++        Outputs = VectorBit(Dst);
++      } else if (Arithmetic) {
+         using namespace X86Tables::DecodeFlags;
+         if (!Op->Src[1].IsGPR() || !Op->Src[2].IsNone() || !(Op->Flags & FLAG_DECODED_MODRM) ||
+@@ -315,14 +331,16 @@
+     if (Memory) {
+       CheckedSuffix = Suffix;
+-      CheckedMemoryPointer = CheckedRAM(Op, Mem, Width, Write);
+-      if (Scalar) {
+-        // Reference MOVSS/MOVSD memory loads clear the remaining XMM
+-        // lanes and preserve YMMH, so the previous register is an input.
++      const bool Unaligned = Scalar || LowStore || Opcode == 0x10 || Opcode == 0x11 ||
++                             (PP == 2 && (Opcode == 0x6f || Opcode == 0x7f));
++      CheckedMemoryPointer = CheckedRAM(Op, Mem, Width, Write, Unaligned);
++      if (Scalar || LowStore || (KeepHigh && !Write)) {
+         const auto Index = Reg.Data.GPR.GPR - X86State::REG_XMM_0;
+-        const auto Size = Width == 4 ? OpSize::i32Bit : OpSize::i64Bit;
++        const auto Size = Width == 4 ? OpSize::i32Bit : Width == 8 ? OpSize::i64Bit : OpSize::i128Bit;
++        // Use FPR memory operations with byte alignment. Their TSO
++        // lowering uses SIMD LDR/STR and barriers, never LDAR/STLR.
+         if (Write) {
+-          StoreResultFPR_WithOpSize(Op, Mem, AVX128_LoadXMMRegister(Index, false), Size);
++          _StoreMemFPRAutoTSO(Size, CheckedMemoryPointer, AVX128_LoadXMMRegister(Index, false));
+         } else {
+-          AVX128_StoreXMMRegister(Index, LoadSourceFPR_WithOpSize(Op, Mem, Size, Op->Flags), false);
++          AVX128_StoreXMMRegister(Index, _LoadMemFPRAutoTSO(Size, CheckedMemoryPointer), false);
+         }
+       } else {
+@@ -330,4 +348,14 @@
+       }
+       CheckedMemoryPointer = {};
++    } else if (RegisterMove) {
++      const auto Dst = Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0;
++      const auto Src = Source.Data.GPR.GPR - X86State::REG_XMM_0;
++      Ref Low = AVX128_LoadXMMRegister(Src, false);
++      if (Scalar) {
++        const auto Size = Width == 4 ? OpSize::i32Bit : OpSize::i64Bit;
++        Low = _VInsElement(OpSize::i128Bit, Size, 0, 0, AVX128_LoadXMMRegister(Dst, false), Low);
++      }
++      AVX128_StoreXMMRegister(Dst, Low, false);
++      if (Wide) AVX128_StoreXMMRegister(Dst, AVX128_LoadXMMRegister(Src, true), true);
+     }
+     if (Arithmetic) {
+@@ -359,5 +387,5 @@
+       _StoreMemGPR(Word, Address(&Run->VectorDirty), _Or(Word, Read(&Run->VectorDirty), Constant(Outputs)), Word);
+     }
+-    return Memory ? CheckedMode::Memory : CheckedMode::Native;
++    return Memory || RegisterMove ? CheckedMode::Memory : CheckedMode::Native;
+   }
+   const unsigned I = (Bytes[0] & 0xf0) == 0x40;
+@@ -4762,6 +4790,6 @@
+ }
+
+-// Emit a single aligned RAM access guard shared by integer and vector operations.
+-Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write) {
++// Emit a single-page RAM access guard shared by integer and vector operations.
++Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write, bool Unaligned) {
+   auto* Run = CTX->SyscallHandler->GetCheckedRun();
+   const auto Table = CTX->SyscallHandler->CheckedMemoryTable();
+@@ -4779,10 +4807,16 @@
+   Ref Tag = _LoadMemGPR(Word, Slot(Addr), Word);
+   // Read permission accepts only ordinary R or RW data. Require RW for
+-  // stores and read-modify-write. Alignment proves single-page containment.
++  // stores and read-modify-write. Never translate across a page boundary.
+   if (!Write) {
+     Tag = _And(Word, Tag, Constant(~2ULL));
+   }
+   Ref Expected = _Or(Word, _And(Word, Addr, Constant(~4095ULL)), Constant(Permission));
+-  Ref Bad = _Or(Word, _Xor(Word, Tag, Expected), _And(Word, Addr, Constant(Width - 1)));
++  Ref Bounds {};
++  if (Unaligned) {
++    Bounds = Select01(Word, CondClass::UGT, _Bfe(Word, 12, 0, Addr), Constant(4096 - Width));
++  } else {
++    Bounds = _And(Word, Addr, Constant(Width - 1));
++  }
++  Ref Bad = _Or(Word, _Xor(Word, Tag, Expected), Bounds);
+   auto Miss = CreateNewCodeBlockAfter(GetCurrentBlock());
+   auto Hit = CreateNewCodeBlockAfter(Miss);
+@@ -4792,5 +4826,6 @@
+   _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultAddress)), Address(), Word);
+   _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultWidth)), Constant(Width), Word);
+-  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultPermission)), Constant(Permission), Word);
++  // Bit 3 permits an unaligned refill only. It is never part of the TLB tag.
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->FaultPermission)), Constant(Permission | (Unaligned ? 8 : 0)), Word);
+   CheckedRefund(CheckedSuffix);
+   _StoreContextGPR(Word, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));

@@ -1,0 +1,52 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -273,2 +273,6 @@
+       break;
++    case 0xf7: // TEST r16, imm16
++      if (Ext != 0 || !Op->Dest.IsGPR() || !Op->Src[1].IsLiteral() || GetSrcSize(Op) != 2) return Stop();
++      Length += 2;
++      break;
+     case 0x81: case 0xc7: // CMP, MOV with imm16
+@@ -596,2 +600,7 @@
+   }
++  if ((Opcode & 0xf8) == 0xb0) { // MOV r8, imm8
++    if (!Is64BitMode || Op->InstSize != I + 2 || (Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        !Op->Dest.IsGPR() || !Op->Src[0].IsLiteral() || GetDstSize(Op) != 1) return Stop();
++    return CheckedMode::Native;
++  }
+   if ((Opcode & 0xf8) == 0xb8) return CheckedMode::Native;
+@@ -613,2 +622,10 @@
+   switch (Opcode) {
++  case 0xf6: case 0xf7: { // TEST r8/32/64, imm8/32. REX.W sign-extends imm32.
++    const unsigned Width = Opcode == 0xf6 ? 1 : (I && (Bytes[0] & 8) ? 8 : 4);
++    if (!Is64BitMode || Group != 0 || ModRM < 0xc0 || Op->ModRM != ModRM ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        Op->InstSize != I + 2 + (Width == 1 ? 1 : 4) || !Op->Dest.IsGPR() ||
++        !Op->Src[1].IsLiteral() || GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
++    return CheckedMode::Native;
++  }
+   case 0x00: case 0x02: case 0x28: case 0x2a: // ADD, SUB
+@@ -624,3 +641,3 @@
+     if (Opcode == 0x80) {
+-      if ((Group != 0 && Group != 5 && Group != 7) || Op->InstSize != I + 3 ||
++      if ((Group == 2 || Group == 3) || Op->InstSize != I + 3 ||
+           !Op->Src[1].IsLiteral()) return Stop();
+@@ -638,2 +655,8 @@
+   case 0x88: case 0x8a:
++    if (ModRM >= 0xc0) {
++      if (!Is64BitMode || Op->InstSize != I + 2 || Op->ModRM != ModRM ||
++          !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++          !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() || GetDstSize(Op) != 1 || GetSrcSize(Op) != 1) return Stop();
++      return CheckedMode::Native;
++    }
+ #ifdef FEXCORE_CHECKED_MEMORY_V1
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -144,3 +144,6 @@
+     switch (Op->OPRaw) {
+-    case 0x81: case 0x83: {
++    case 0xf6: case 0xf7: // Only TEST /0, never NOT or NEG.
++      if (!(Op->ModRM & 0x38) && Op->Src[1].IsLiteral()) SetAFAndFixup(Constant(0));
++      return;
++    case 0x80: case 0x81: case 0x83: {
+       const auto Group = (Op->ModRM >> 3) & 7;

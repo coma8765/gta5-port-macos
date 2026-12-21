@@ -1,0 +1,34 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -223,2 +223,31 @@
+   const auto* Bytes = Page + Offset;
++  if (Bytes[0] == 0x66) {
++    // One operand-size override, optionally followed by REX without W.
++    if (!Is64BitMode || Op->InstSize < 3) return Stop();
++    const unsigned Index = (Bytes[1] & 0xf8) == 0x40 ? 2 : 1;
++    if (Index + 1 >= Op->InstSize) return Stop();
++    const unsigned Code = Bytes[Index];
++    const unsigned RM = Bytes[Index + 1];
++    if (Code != Op->OPRaw || RM < 0xc0 || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        RM != Op->ModRM) return Stop();
++
++    const unsigned Ext = (RM >> 3) & 7;
++    unsigned Length = Index + 2;
++    switch (Code) {
++    case 0x01: case 0x03: case 0x29: case 0x2b: // ADD, SUB
++    case 0x39: case 0x3b: case 0x85:           // CMP, TEST
++    case 0x89: case 0x8b:                     // MOV
++      break;
++    case 0x83: // ADD, SUB, CMP with sign-extended imm8
++      if (Ext != 0 && Ext != 5 && Ext != 7) return Stop();
++      ++Length;
++      break;
++    case 0x81: case 0xc7: // CMP, MOV with imm16
++      if (Ext != (Code == 0x81 ? 7 : 0)) return Stop();
++      Length += 2;
++      break;
++    default: return Stop();
++    }
++    return Op->InstSize == Length && GetDstSize(Op) == 2 ? CheckedMode::Native : Stop();
++  }
+   if (Bytes[0] == 0xc4 || Bytes[0] == 0xc5) {

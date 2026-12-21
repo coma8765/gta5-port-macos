@@ -213,7 +213,7 @@ def score(args, peers, rss):
     run = args.output
     log = run / "stderr.log"
     lines = log.read_text().splitlines()
-    require(not any(x.startswith("FEX_REPLAY ") for x in lines), "diagnostic replay is unscored")
+    require(not any(x.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")) for x in lines), "diagnostic execution is unscored")
     records = frames(log)
     require(len(records) == args.frames, "incomplete frames")
     # Reject any peer activity or CPU contention from loading through gameplay.
@@ -266,6 +266,76 @@ def score(args, peers, rss):
     if "fallback_reasons" in report.get("steady", {}):
         write_fallback_csv(run / "fallback.csv", report["steady"])
     bench.save(run / "gameplay.json", report)
+    print(json.dumps(report, indent=2))
+
+
+def coverage_metrics(sample, per_frame):
+    """Report diagnostic shares separately from any scored frame times."""
+    require("fallback_reasons" in sample, "missing coverage fallback counters")
+    require(per_frame and all(0 <= row[2] <= row[1] and row[1] > 0 for row in per_frame),
+            "invalid frame coverage")
+    fields = ("charged", "native", "fallback_instructions", "services", "fp_helpers",
+              "direct_jumps", "calls", "fallback_calls", "runs", "budget", "callbacks",
+              "compiled_regions", "compile_ns", "emitted_bytes", "checked_refills")
+    return dict(timing="excluded", first=per_frame[0][0], last=per_frame[-1][0],
+                native_fraction=sample["native_fraction"],
+                minimum_fraction=min(row[-1] for row in per_frame),
+                instructions_per_call=sample["instructions_per_fex_call"],
+                frames_at_95=sum(row[2] * 100 >= 95 * row[1] for row in per_frame),
+                diagnostic_fex_time_fraction=sample["fex_time_fraction"],
+                diagnostic_fallback_time_fraction=sample["fallback_time_fraction"],
+                per_frame={key: sample[key] for key in fields if key in sample})
+
+
+def coverage_report(args):
+    """Check guest work and state without creating a performance score."""
+    run, ref = args.output, args.reference
+    log = run / "stderr.log"
+    lines = log.read_text().splitlines()
+    require([x for x in lines if x.startswith("FEX_COVERAGE ")] ==
+            [f"FEX_COVERAGE after={args.warmup} timing=excluded"], "wrong coverage boundary")
+    require(not any(x.startswith(("FEX_REPLAY ", "RT_SHADER_REQUEST")) for x in lines),
+            "unexpected replay or cold shader")
+    check_backend(lines, "fexcore")
+    require((run / "exit.txt").read_text().strip() == "0", "incomplete coverage run")
+    require(json.loads((ref / "gameplay.json").read_text())["backend"] == "unicorn",
+            "coverage requires a scored Unicorn control")
+    require((run / "inputs.json").read_bytes() == (ref / "inputs.json").read_bytes(), "inputs changed")
+    base = ref / "stderr.log"
+    cpu_bench.compare(base, log, args.marker, args.skip, args.count, *args.dispatches)
+    expected, actual = frames(base), frames(log)
+    require(len(expected) == len(actual) == args.frames, "frame count changed")
+    for a, b in zip(expected, actual):
+        for key in FRAME_KEYS:
+            require(a[key] == b[key], f"{key} diverged at frame {a['sequence']}")
+    require(all(x["nonblack_pixels"] for x in actual[args.warmup:]), "black gameplay frame")
+
+    def captures(directory):
+        return {p.name: bench.digest(p) for p in (directory / "samples").glob("*.rgba")}
+
+    def guest(directory):
+        return stable_guest(json.loads((directory / "stdout.log").read_text()))
+
+    require(captures(ref) == captures(run), "capture mismatch")
+    require(guest(ref) == guest(run), "guest state mismatch")
+    sample = steady(lines, args.warmup, args.frames)
+    rows = {}
+    for line in lines:
+        if line.startswith("FEX_FRAME "):
+            seq, total, native, *_ = map(int, line.split()[1:])
+            rows[seq] = total, native
+    per_frame = []
+    for seq in range(args.warmup + 1, args.frames + 1):
+        total, native = (b - a for a, b in zip(rows[seq - 1], rows[seq]))
+        require(0 <= native <= total and total > 0, "invalid frame coverage")
+        per_frame.append([seq, total, native, native / total])
+    report = coverage_metrics(sample, per_frame)
+    with (run / "coverage.csv").open("w", newline="") as out:
+        writer = csv.writer(out)
+        writer.writerow(("frame", "charged", "native", "native_fraction"))
+        writer.writerows(per_frame)
+    write_fallback_csv(run / "fallback.csv", sample)
+    bench.save(run / "coverage.json", report)
     print(json.dumps(report, indent=2))
 
 
@@ -326,6 +396,8 @@ def main():
     parser.add_argument("--skip", type=int, required=True)
     parser.add_argument("--frames", dest="count", type=int, default=120)
     parser.add_argument("--dispatches", type=int, nargs=2, required=True)
+    parser.add_argument("--coverage-only", action="store_true",
+                        help="diagnostic single-instruction reentry after warmup, never score timing")
     args = parser.parse_args()
     if (args.backend == "fexcore-aot") != bool(args.plan):
         parser.error("provide --plan only for fexcore-aot")
@@ -335,6 +407,11 @@ def main():
         parser.error("require a load marker after frame one and at least 120 steady frames")
     args.warmup = args.load + args.skip - 1
     args.frames = args.warmup + args.count
+    if args.coverage_only:
+        if args.backend != "fexcore":
+            parser.error("coverage diagnostics require --backend fexcore")
+        os.environ.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_COVERAGE="1",
+                          PS5_FEX_COVERAGE_AFTER=str(args.warmup))
     args.within_ms = 32
     args.capture_unique = False
     args.custom_args = ["--benchmark-advance", "--long-frame-after", str(args.load - 1),
@@ -385,6 +462,8 @@ def run_locked(args, power_source, lease):
                     pass
     (run / "exit.txt").write_text(str(proc.returncode))
     require(proc.returncode == 0, f"ps5_live exited {proc.returncode}, see {run}")
+    if args.coverage_only:
+        return coverage_report(args)
     require(not contention(proc.pid, idle), "concurrent runner at exit")
     score(args, peers, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
 

@@ -9,6 +9,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <charconv>
 #include <chrono>
 #include <mach/mach_time.h>
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <string_view>
 #include <string>
@@ -623,7 +626,8 @@ struct FexExecutor::Impl {
     std::array<std::array<Cost, 2 * reason_count>, size_t(Policy::count)> costs{};
     size_t retained_bucket = size_t(Decline::profit); // private adapter has no guest probe
     Cost* current{};
-    const bool profit = [] {
+    std::optional<uint64_t> coverage_after;
+    bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
     }();
@@ -650,7 +654,7 @@ struct FexExecutor::Impl {
 
     // Only classify the instruction at the declined PC. For a high-lane
     // guard the guarded move itself can be later in that fragment.
-    static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22;
+    static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22, map_0f = 1u << 24;
     static uint32_t leading_key(const uint8_t* src, unsigned span) {
         const unsigned end = std::min(span, 15u);
         unsigned mov_map = 1;
@@ -730,7 +734,8 @@ struct FexExecutor::Impl {
         row.clear();
         for (const auto& [key, cost] : opcode_costs)
             append(key, cost, key & high_guard ? ".vex_move.high_guard" :
-                   key & unhandled_move ? ".vex_move.unhandled" : ".unsupported");
+                   key & unhandled_move ? ".vex_move.unhandled" :
+                   key & map_0f ? ".unsupported_0f" : ".unsupported");
         std::fprintf(stderr, "FEX_OPCODES %s {%s}\n", label.c_str(), row.c_str());
     }
 
@@ -772,7 +777,10 @@ struct FexExecutor::Impl {
                 if (profile_vex && slot)
                     slot->encoding = vex_key(src, span) | (decline == Decline::vex_move ? unhandled_move : 0);
                 break;
-            case 0x0f: decline = Decline::unsupported_0f; break;
+            case 0x0f:
+                decline = Decline::unsupported_0f;
+                if (profile_vex && slot) slot->encoding = leading_key(src, span);
+                break;
             case 0xf0: decline = Decline::unsupported_lock; break;
             default:
                 decline = Decline::unsupported;
@@ -1145,10 +1153,14 @@ struct FexExecutor::Impl {
             const auto trap = frame.SynchronousFaultData.TrapNo;
             if (trap == 14) {
                 const auto addr = run.FaultAddress, size = run.FaultWidth;
-                const bool store = run.FaultPermission == 6;
-                if (!std::has_single_bit(size) || size > 32 || (!store && run.FaultPermission != 4))
+                const auto access = run.FaultPermission & ~8ULL;
+                const bool store = access == 6;
+                const bool unaligned = run.FaultPermission & 8;
+                if (!std::has_single_bit(size) || size > 32 || (!store && access != 4))
                     throw std::runtime_error("fex_guest_fault");
-                if (addr & (size - 1)) {
+                // The opt-in bit applies only to IR which emits a checked
+                // unaligned operation. Every refill still fits one page.
+                if ((addr & 4095) > 4096 - size || (!unaligned && (addr & (size - 1)))) {
                     // Pointer alignment varies with guest inputs. Throttle
                     // only failed probes from live TCG after two misses at
                     // this entry. Never cache an address or a fault, and
@@ -1175,15 +1187,20 @@ struct FexExecutor::Impl {
             if (run.VectorRequest) {
                 const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
                 if (missing == (1ULL << 17)) return decline(Decline::fp_input);
-                if (missing & (1ULL << 16)) {
+                // Corrected operations require sticky precision. The
+                // reference delegates legacy SSE operations without writing
+                // MXCSR, so those require only the common control mode.
+                constexpr uint64_t sticky = 1ULL << 16, legacy = 1ULL << 18;
+                if (missing & (sticky | legacy)) {
                     uint32_t mxcsr{};
                     uint64_t fpcr{};
                     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
                     if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
                         throw std::runtime_error("fex_guest_mxcsr");
-                    if (fpcr || (mxcsr & ~31u) != 0x1fa0) return decline(Decline::fp_mode);
+                    if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
+                        return decline(Decline::fp_mode);
                 }
-                if (!missing || missing > 0x1ffff ||
+                if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
                     !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
                     throw std::runtime_error("fex_guest_vector_import");
                 run.VectorLive |= missing;
@@ -1233,6 +1250,17 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+            const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
+            if (coverage && std::string_view(coverage) == "1") {
+                uint64_t after = 0;
+                if (const auto* value = std::getenv("PS5_FEX_COVERAGE_AFTER")) {
+                    const auto* end = value + std::strlen(value);
+                    const auto result = std::from_chars(value, end, after);
+                    if (result.ec != std::errc{} || result.ptr != end)
+                        throw std::invalid_argument("invalid_fex_coverage_after");
+                }
+                coverage_after = after;
+            }
 #else
             throw std::runtime_error("fex_checked_frontend_unavailable");
 #endif
@@ -1296,6 +1324,23 @@ void FexExecutor::invalidate() {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
 #endif
+}
+
+bool FexExecutor::enable_coverage(uint64_t sequence) {
+    if (!impl->coverage_after || sequence < *impl->coverage_after) return false;
+    // A diagnostic sample must probe even historically unprofitable PCs.
+    impl->profit = false;
+#ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
+    const auto* precise = std::getenv("PS5_FEX_PRECISE_POLLS");
+    if (!precise || std::string_view(precise) != "0") {
+        // Reservations are baked into the generated code. At delayed
+        // activation discard every old link before compiling precise guards.
+        if (impl->used) impl->ctx->ClearCodeCache(impl->thread);
+        impl->hooks.run.PrecisePolls = true;
+    }
+#endif
+    std::fprintf(stderr, "FEX_COVERAGE after=%llu timing=excluded\n", sequence);
+    return true;
 }
 
 void FexExecutor::frame(uint64_t sequence) {
@@ -1407,6 +1452,7 @@ void FexExecutor::select_fallback(Decline why, Policy policy) {
     if (impl->profile_vex) {
         const auto key = impl->declined_key | (uint32_t(policy) << 20);
         impl->current_vex = why == Decline::unsupported_vex ? &impl->vex_costs[key] :
+            why == Decline::unsupported_0f ? &impl->opcode_costs[key | Impl::map_0f] :
             (why == Decline::unsupported || why == Decline::vex_move) ? &impl->opcode_costs[key] : nullptr;
     }
 }

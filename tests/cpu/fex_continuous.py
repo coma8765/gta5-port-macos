@@ -34,7 +34,8 @@ if fused[:2] != (9, 6):
 # A retained interval's historical cause must not also appear in the
 # opcode breakdown, which reports observed refusals only.
 probe = subprocess.run([sys.argv[1], "--retained"], stderr=subprocess.PIPE, text=True,
-                       env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_VEX_PROFILE": "1"})
+                       env={**os.environ, "PS5_FEX_COVERAGE": "0", "PS5_FEX_PROFIT": "1",
+                            "PS5_FEX_VEX_PROFILE": "1"})
 sys.stderr.write(probe.stderr)
 probe.check_returncode()
 
@@ -51,7 +52,8 @@ expected = {"normal." + mode + cause for mode in ("", "profit.")
             for cause in ("unsupported", "unsupported_0f")}
 if set(costs) != expected or any(c[1] != 2 for c in costs.values()):
     raise RuntimeError(f"incorrect retained probe attribution {costs}")
-if opcodes != {"normal.unsupported.op9f": costs["normal.unsupported"]}:
+if opcodes != {"normal.unsupported.op9f": costs["normal.unsupported"],
+               "normal.unsupported_0f.op0fc8": costs["normal.unsupported_0f"]}:
     raise RuntimeError(f"historical probe leaked into observed opcodes {opcodes}")
 for index, key in enumerate(("fallback_calls", "fallback_instructions", "fallback_ns")):
     if sum(c[index] for c in costs.values()) != stats[key]:
@@ -68,3 +70,30 @@ emitted = next(int(line.split()[4]) for line in roll.stderr.splitlines()
                if line.startswith("FEX_COMPILE "))
 if emitted <= 16 * 1024 * 1024 or counters["native_instructions"] != 192 * 1024 or counters["fallback_calls"]:
     raise RuntimeError("missing native code cache rollover")
+
+# Exercise ordinary hooks immediately and checked TCG after warming retention.
+for option, after in (("--coverage", 0), ("--coverage-guarded", 2)):
+    diagnostic = subprocess.run(
+        [sys.argv[1], option], stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_COVERAGE": "1",
+             "PS5_FEX_COVERAGE_AFTER": str(after), "PS5_FEX_PRECISE_POLLS": "1"})
+    sys.stderr.write(diagnostic.stderr)
+    diagnostic.check_returncode()
+    lines = diagnostic.stderr.splitlines()
+    if [s for s in lines if s.startswith("FEX_COVERAGE ")] != [
+            f"FEX_COVERAGE after={after} timing=excluded"]:
+        raise RuntimeError("coverage activation boundary")
+    samples = {}
+    for line in lines:
+        if line.startswith("FEX_FRAME "):
+            seq, *values = map(int, line.split()[1:])
+            samples[seq] = values[0], values[1], values[18]  # charged, native, fallback calls
+    for seq, expected in ((3, (201, 120, 80)), (4, (4, 1, 2)), (5, (22, 19, 0))):
+        delta = tuple(b - a for a, b in zip(samples[seq-1], samples[seq]))
+        if delta != expected:
+            raise RuntimeError(f"coverage sample {seq} got {delta}, expected {expected}")
+    totals = next(json.loads(s[10:]) for s in lines if s.startswith("FEX_STATS "))
+    costs = next(json.loads(s.split(" ", 2)[2]) for s in lines if s.startswith("FEX_FALLBACK total "))
+    for i, key in enumerate(("fallback_calls", "fallback_instructions", "fallback_ns")):
+        if sum(c[i] for c in costs.values()) != totals[key]:
+            raise RuntimeError(f"coverage fallback mismatch for {key}")

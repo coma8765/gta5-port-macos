@@ -1,0 +1,33 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -440,13 +440,22 @@
+   const unsigned Opcode = Bytes[I];
+-  // CMOVcc reads the old destination and flags. Leave both paths to CMOVOp,
+-  // including zero extension on a false 32-bit move. Never admit a memory
+-  // source here, even when the condition is false.
+-  if (Is64BitMode && Opcode == 0x0f && Op->InstSize == I + 3 && (Bytes[I + 1] & 0xf0) == 0x40) {
++  // CMOVOp handles selection and zero extension even on a false r32 move.
++  if (Is64BitMode && Opcode == 0x0f && Op->InstSize >= I + 3 && (Bytes[I + 1] & 0xf0) == 0x40) {
+     const unsigned Width = I && (Bytes[0] & 8) ? 8 : 4;
+     const auto Mod = Bytes[I + 2];
+-    if (Mod < 0xc0 || Op->OP != Bytes[I + 1] || Op->ModRM != Mod ||
++    const auto& Src = Op->Src[0];
++    if (Op->OP != Bytes[I + 1] || Op->ModRM != Mod ||
+         !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
+-        !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
+-        GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
+-    return CheckedMode::Native;
++        !Op->Dest.IsGPR() || GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
++    if (Mod >= 0xc0) return Op->InstSize == I + 3 && Src.IsGPR() ? CheckedMode::Native : Stop();
++
++    // O through NP. Guard and load the full operand before testing flags,
++    // including when the old destination will be selected.
++    if (Bytes[I + 1] > 0x4b || !CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
++        Op->Dest.Data.GPR.GPR >= 16 || !Op->Src[1].IsNone() || !Op->Src[2].IsNone() ||
++        !(Src.IsGPRDirect() || Src.IsGPRIndirect() || Src.IsSIB() || Src.IsRIPRelative())) return Stop();
++    CheckedSuffix = Suffix;
++    CheckedMemoryPointer = CheckedRAM(Op, Src, Width, false);
++    CMOVOp(Op);
++    CheckedMemoryPointer = {};
++    return CheckedMode::Memory;
+   }
