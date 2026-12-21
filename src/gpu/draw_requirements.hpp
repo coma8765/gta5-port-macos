@@ -48,8 +48,9 @@ inline Float4Buffer parameter_buffer(const CommandEvent& draw) {
     return modulation_buffer(draw, 0x2c1c, 1);
 }
 
+inline constexpr Word phase_buffer_records = 91;
 inline Float4Buffer phase_buffer(const CommandEvent& draw) {
-    return modulation_buffer(draw, 0x2c18, 91);
+    return modulation_buffer(draw, 0x2c18, phase_buffer_records);
 }
 
 namespace draw_detail {
