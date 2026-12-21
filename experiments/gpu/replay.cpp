@@ -96,7 +96,17 @@ int play(const char* path, Mode mode, Report& report, Address descriptors) {
 }
 }
 
+#ifdef PS5_ARCHIVE_METAL
+#include "archive_replay.hpp"
+#endif
+
 int main(int argc, char** argv) {
+#ifdef PS5_ARCHIVE_METAL
+    if (argc == 3 && std::string_view(argv[2]) == "--probe-graphics")
+        return archive_graphics::replay(argv[1]);
+    if (argc == 3 && std::string_view(argv[2]) == "--check-graphics")
+        return archive_graphics::scan(argv[1]);
+#endif
     if (argc == 3 && std::string_view(argv[2]) == "--analyze-all")
         return offline_stream(argv[1], nullptr);
     if (argc == 5 && std::string_view(argv[2]) == "--render" && std::string_view(argv[3]) == "--output")
