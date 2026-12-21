@@ -2,6 +2,7 @@
 
 #include "scoped_fallback.hpp"
 #include "scoped_video.hpp"
+#include "services/scoped_event_flag.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_app_content.hpp"
 #include "services/scoped_playgo.hpp"
@@ -299,6 +300,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             static_assert(0x300 + 2 * services::scoped_pthread_nids.size() <= 0x340);
             install_group(std::array{scoped_usleep_nid}, 0x340);
             install_group(std::array{scoped_kernel_join_nid, scoped_kernel_exit_nid}, 0x350);
+            install_group(services::scoped_event_flag_nids, 0x360);
             install_group(services::scoped_direct_nids, 0x400);
             install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid, scoped_query_nid}, 0x410);
             dep.exports.push_back({std::string(services::reserve_virtual_range_nid),

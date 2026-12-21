@@ -238,12 +238,12 @@ int main() try {
     using namespace services::scoped_posix;
     check(!sync(mutex_lock), "lock before wait");
     expect([&] { sync(cond_wait); }, "scoped_cond_release");
-    schedule.sleep_on_condition(resumed, 43);
-    schedule.notify_conditions(conditions);
+    schedule.sleep_until_ready(resumed, 43);
+    schedule.notify_sleepers([&](uint64_t fs) { return conditions.condition_signalled(fs); });
     schedule.wake();
     expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
     check(!conditions.dispatch(cond_signal, memory, {.rdi = cond_slot}, third.fs), "signal parked worker");
-    schedule.notify_conditions(conditions);
+    schedule.notify_sleepers([&](uint64_t fs) { return conditions.condition_signalled(fs); });
     schedule.wake();
     const auto notified = schedule.next(traps);
     schedule.validate(43);

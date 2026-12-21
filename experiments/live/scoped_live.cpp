@@ -167,6 +167,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
     services::ScopedPosix posix;
+    services::ScopedEventFlag flags;
     services::ScopedThreadAttrs attrs;
     services::ScopedAppContent app;
     services::ScopedPlayGo playgo(tree);
@@ -242,7 +243,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ar(progress, pending, initialized, workers, schedule, recent, window,
            cxx, vm, direct, mappings, video, audio, pad, users, web, offline, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, agc, shaders, system, dialogs,
-           posix, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
+           posix, flags, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
     };
     auto transfer = [&](bool load) {
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
@@ -700,6 +701,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                        (nid == scoped_usleep_nid || nid == scoped_posix_usleep_nid)) {
                 if (schedule.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
                 value = 0;
+            } else if (b.required.module == "libkernel.prx" &&
+                       std::ranges::count(services::scoped_event_flag_nids, nid)) {
+                value = flags.dispatch(nid, engine.memory(), regs, regs.fs);
+                if (!value && (nid == services::scoped_event_flag_nids[1] || nid == services::scoped_event_flag_nids[2]))
+                    schedule.notify_sleepers([&](uint64_t fs) { return flags.ready(fs); });
             } else if (const auto worker_op = scoped_worker_operation(nid);
                        b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, worker_op)) {
                 if (worker_op == scoped_worker_nids[3]) {
@@ -774,7 +780,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                   : posix.dispatch_kernel(nid, engine.memory(), regs, regs.fs);
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
-                    schedule.notify_conditions(posix);
+                    schedule.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
             } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
                 value = cxx.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
@@ -846,12 +852,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         } catch (const std::runtime_error& error) {
             const std::string_view reason(error.what());
             if (reason == "scoped_cond_release") schedule.wake();
-            else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
+            else if (reason == "event_flag_wait" && nid == services::scoped_event_flag_nids[3]) {
+                schedule.sleep_until_ready(event, progress.caller, flags.deadline(regs.fs));
+                continue;
+            } else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
                 reason != "equeue_would_block") throw;
             if (reason == "scoped_cond_release" &&
                 (services::scoped_posix::operation(nid) == services::scoped_posix::cond_wait ||
                  nid == services::scoped_posix::cond_timedwait))
-                schedule.sleep_on_condition(event, progress.caller, posix.condition_deadline(regs.fs));
+                schedule.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
             else if (reason == "equeue_would_block" && !regs.r8)
                 schedule.sleep_on_queue(event, progress.caller);
             else schedule.park(event, progress.caller);
@@ -902,7 +911,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services9-workers/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services10-eventflags/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

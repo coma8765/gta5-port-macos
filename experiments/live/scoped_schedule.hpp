@@ -154,18 +154,18 @@ public:
         session.retire(e.thread);
         waiting.push_back({e, caller});
     }
-    // An unsignalled condition cannot progress on an unrelated service.
+    // An unsignalled wait cannot progress on an unrelated service.
     // After notification, normal retries still revalidate the saved return,
     // guest tokens and mutex ownership before resuming the thread.
-    void sleep_on_condition(const Event& e, uint64_t caller,
+    void sleep_until_ready(const Event& e, uint64_t caller,
                             std::optional<Clock::time_point> deadline = {}) {
         session.retire(e.thread);
         if (deadline) timers.emplace(*deadline, Pending{e, caller});
         else sleeping.push_back({e, caller});
     }
-    void notify_conditions(const services::ScopedPosix& posix) {
+    template<class Ready> void notify_sleepers(Ready ready) {
         for (auto it = timers.begin(); it != timers.end();) {
-            if (!posix.condition_signalled(it->second.event.exit.state.fs)) {
+            if (!ready(it->second.event.exit.state.fs)) {
                 ++it;
                 continue;
             }
@@ -173,7 +173,7 @@ public:
             it = timers.erase(it);
         }
         for (auto it = sleeping.begin(); it != sleeping.end();) {
-            if (!posix.condition_signalled(it->event.exit.state.fs)) {
+            if (!ready(it->event.exit.state.fs)) {
                 ++it;
                 continue;
             }

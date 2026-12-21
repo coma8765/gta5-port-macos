@@ -666,6 +666,8 @@ int main() try {
                   !std::ranges::count(other, nid, &NativeExport::nid) && locations.insert(address).second,
                   "worker trap identity");
         };
+        for (size_t i = 0; i < services::scoped_event_flag_nids.size(); ++i)
+            binding(true, services::scoped_event_flag_nids[i], scoped_services + 0x360 + 2 * i);
         binding(true, "6UgtwV+0zb4", user_trap + 36);
         binding(true, "onNY9Byn-W8", scoped_services + 0x350);
         binding(true, "3kg7rT0NQIs", scoped_services + 0x352);
