@@ -1677,6 +1677,8 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
         settings |= x.hooks.run.PrefixPolls << 5;
 #endif
+        if (const auto* bounds = std::getenv("PS5_FEX_VECTOR_BOUNDS");
+            bounds && std::string_view(bounds) == "1") settings |= 1u << 30;
         unsigned bit = 6;
         for (const char* name : {"PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
                                  "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",

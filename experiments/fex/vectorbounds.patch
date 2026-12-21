@@ -1,0 +1,51 @@
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 5870805..f738fba 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1479,13 +1479,18 @@ OpDispatchBuilder::CheckedMode OpDispatchBuilder::CheckedFrontendOp(OpcodeArgs,
+       };
+       auto Left = LoadXMMRegister((Legacy && !AddSSMemory ? Dst : Src) - X86State::REG_XMM_0);
+       constexpr auto V = OpSize::i128Bit;
+-      const auto Element = PP ? OpSize::i64Bit : OpSize::i32Bit;
++      static const bool VectorBounds = [] {
++        const char* Flag = std::getenv("PS5_FEX_VECTOR_BOUNDS");
++        return Flag && Flag[0] == '1' && !Flag[1];
++      }();
++      const bool ScalarBounds = VectorBounds && Arithmetic && !Legacy && !Memory && !FP64 && !Division;
++      const auto Element = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+       Ref Bad {};
+-      if (PackedMath) {
++      if (PackedMath || ScalarBounds) {
+         // Strip signs so signed integer comparisons order the magnitudes.
+         // Admit either zero sign, or the same bounded exponents as above.
+         auto Splat = [&](uint64_t Bits) { return _VDupFromGPR(V, Element, Constant(Bits)); };
+-        auto Mask = Splat(PP ? 0x7fffffffffffffffULL : 0x7fffffffULL);
++        auto Mask = Splat(FP64 ? 0x7fffffffffffffffULL : 0x7fffffffULL);
+         auto Min = Splat(First << Fraction);
+         auto Max = Splat((Limit << Fraction) - 1);
+         auto Invalid = [&](Ref Value) {
+@@ -1493,12 +1498,22 @@ OpDispatchBuilder::CheckedMode OpDispatchBuilder::CheckedFrontendOp(OpcodeArgs,
+           auto Tiny = _VAnd(V, Element, _VCMPGT(V, Element, Min, Mag), _VCMPGTZ(V, Element, Mag));
+           return _VOr(V, Element, Tiny, _VCMPGT(V, Element, Mag, Max));
+         };
+-        auto Any = _VOr(V, Element, Invalid(Left), Invalid(Right()));
++        Ref Any {};
++        if (ScalarBounds) {
++          // Only the low words participate. Duplicate the pair to exclude
++          // arbitrary upper lanes, then include the old FMA destination once.
++          Ref Pair = _VZip(V, Element, Left, Right());
++          Ref Args = _VZip(V, OpSize::i64Bit, Pair, Pair);
++          if (Fused) Args = _VInsElement(V, Element, 2, 0, Args, LoadXMMRegister(Dst - X86State::REG_XMM_0));
++          Any = Invalid(Args);
++        } else {
++          Any = _VOr(V, Element, Invalid(Left), Invalid(Right()));
++        }
+         Bad = _VExtractToGPR(V, OpSize::i32Bit, _VUMaxV(V, OpSize::i32Bit, Any), 0);
+       } else {
+         Bad = _Or(Word, Unsafe(Left), Unsafe(Right(), Division));
++        if (Fused) Bad = _Or(Word, Bad, Unsafe(LoadXMMRegister(Dst - X86State::REG_XMM_0)));
+       }
+-      if (Fused) Bad = _Or(Word, Bad, Unsafe(LoadXMMRegister(Dst - X86State::REG_XMM_0)));
+       auto Reject = CreateNewCodeBlockAfter(GetCurrentBlock());
+       auto Accept = CreateNewCodeBlockAfter(Reject);
+       CondJump(Bad, Reject, Accept, CondClass::NEQ);

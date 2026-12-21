@@ -482,6 +482,16 @@ and the shifted cut mask in one branch without changing host flags.
 Longer blocks retain numeric cuts. Set `PS5_FEX_ADMIT=0` to restore numeric
 cuts everywhere. Look for `FEX_ADMIT 1` at startup to confirm activation.
 
+An independent experiment, `PS5_FEX_VECTOR_BOUNDS=1`, packs the low words
+of register VADDSS, VMULSS and scalar single-precision FMA inputs into one
+integer SIMD bounds test. Rebuild FEX with the current patch series first.
+The sign-free magnitude must be zero or in the same half-open interval
+as the scalar check. Duplicating the low pair excludes unused upper lanes.
+FMA also checks the old destination. Each operation retains its original
+poll, exit and result handling, including when registers alias. No loads or
+stores move across iterations. Leave the option unset or set it to `0` to
+use scalar checks. Restart the process when switching modes.
+
 While GPU writes are pending, primary execution evicts overlapping data
 pages and denies native refills until publication. Unrelated pages stay
 eligible for native execution. The existing Unicorn hooks still determine

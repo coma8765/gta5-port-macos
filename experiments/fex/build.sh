@@ -37,6 +37,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
         patches+=("$here/hotregions.patch")
     fi
     patches+=("$here/admission.patch")
+    patches+=("$here/vectorbounds.patch")
     for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then
         # Only patch a clean pinned checkout. In particular, reject stale
