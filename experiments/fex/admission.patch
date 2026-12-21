@@ -1,0 +1,73 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index e3dfac6..6d9f989 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -73,2 +73,10 @@ DEF_OP(CheckedGuard) {
+   ldarb(TMP1.W(), TMP1);
++  if (CTX->SyscallHandler->GetCheckedRun()->UsesSuffixMask(Op->Index + Op->Suffix)) {
++    // The bit at Count - First shifts out before First and becomes 1
++    // exactly at First. LDARB zero-extends, so one branch tests both.
++    constexpr auto X = ARMEmitter::Size::i64Bit;
++    orr(X, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSR, Op->Suffix);
++    cbnz_OrRestart(X, TMP1, Cold);
++    return;
++  }
+   sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, Op->Index);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 5870805..6bf1e42 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -202,4 +202,10 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   // A cut at index zero must still stop before entering the block.
+-  if (Prefix) _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
+-  auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Prefix ? 1 : Count));
++  const bool Mask = Prefix && Run->UsesSuffixMask(Count);
++  if (Prefix) {
++    // Clear stale cuts even on linked entries. Only cold admissions set a bit.
++    Ref Cut = Constant(reinterpret_cast<uint64_t>(&Run->CutIndex));
++    if (Mask) _StoreMemGPR(Word, Cut, Constant(0), Word);
++    else _StoreMemGPR(Word, Cut, Remaining, Word);
++  }
++  auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Prefix && !Mask ? 1 : Count));
+   auto Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
+@@ -234,5 +240,21 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+     Ref Cut = Constant(reinterpret_cast<uint64_t>(&Run->CutIndex));
+-    Ref Budget = _LoadMemGPR(Word, Cut, Word);
++    Ref Budget;
++    if (Mask) {
++      // A short budget alone can take this edge. Restore the pre-reservation
++      // value modulo 2^64 without changing the live budget or any refunds.
++      Index = _Select(Word, Word, CondClass::ULT, Distance, Constant(Size), Index, Constant(Count));
++      if (Run->BudgetRegister) Budget = _ReadCheckedBudget(Word);
++      else Budget = _LoadMemGPR(Word, Address(), Word);
++      Budget = Add(Word, Budget, Constant(Count));
++    } else {
++      Budget = _LoadMemGPR(Word, Cut, Word);
++    }
+     Ref First = _Select(Word, Word, CondClass::ULT, Index, Budget, Index, Budget);
+-    _StoreMemGPR(Word, Cut, First, Word);
++    Ref Marker = First;
++    if (Mask) {
++      // First == 0 is rejected below. Bound the shift even for that case.
++      Ref Bit = _Bfe(Word, 6, 0, Sub(Word, Constant(Count), First));
++      Marker = _Lshl(Word, Constant(1), Bit);
++    }
++    _StoreMemGPR(Word, Cut, Marker, Word);
+     Ref Ptr = _LoadMemGPR(Word, Address(), _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
+@@ -292,3 +314,5 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+   auto Cancel = _LoadMemGPR(OpSize::i8Bit, Pair.Low, OpSize::i8Bit);
+-  auto AtCut = Select01(Word, CondClass::EQ, Pair.High, Constant(Index));
++  Ref AtCut;
++  if (Run->UsesSuffixMask(Index + Suffix)) AtCut = _Bfe(Word, 1, Suffix, Pair.High);
++  else AtCut = Select01(Word, CondClass::EQ, Pair.High, Constant(Index));
+   auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index caf156d..b783fea 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -83,2 +83,5 @@ struct CheckedRun {
+   bool FastGuards{}; // immutable translation policy, requires PrefixPolls
++#define FEXCORE_CHECKED_ADMISSION_V1 1
++  bool Admit{}; // immutable for the lifetime of compiled code
++  bool UsesSuffixMask(uint64_t Count) const { return Admit && PrefixPolls && Count > 1 && Count <= 64; }
+ };
