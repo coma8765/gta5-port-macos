@@ -10,6 +10,8 @@
 #include "scoped_patch.hpp"
 #include "scoped_video.hpp"
 #include "scoped_shader_image.hpp"
+#include "scoped_capture.hpp"
+#include "scoped_graphics_plan.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
@@ -427,6 +429,28 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture, video.registration(1));
                 if (progress.capture_path) {
+                    try {
+                        capture_scoped_state(engine, mappings, shaders, compute ? regs.rsi : regs.rdi, capture,
+                            [&](uint64_t at, uint64_t bytes, bool code) {
+                                return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                            });
+                        std::cerr << "scoped_capture_resources=" << capture.resources.size() << '\n';
+                    } catch (const gpu::Error& e) {
+                        std::cerr << "scoped_capture_state=" << e.reason << '\n';
+                    } catch (const std::runtime_error& e) {
+                        std::cerr << "scoped_capture_state=" << e.what() << '\n';
+                    }
+                    if (!compute && !capture.resources.empty()) {
+                        try {
+                            const auto units = plan_scoped_graphics(capture.commands.words, capture.commands.address);
+                            std::cerr << "scoped_graphics_units=" << units.size()
+                                      << " dispatches=" << std::ranges::count(units, ScopedGraphicsUnit::dispatch, &ScopedGraphicsUnit::kind)
+                                      << " conditional=" << std::ranges::count(units, ScopedGraphicsUnit::conditional, &ScopedGraphicsUnit::kind)
+                                      << '\n';
+                        } catch (const std::runtime_error& e) {
+                            std::cerr << "scoped_graphics_plan=" << e.what() << '\n';
+                        }
+                    }
                     gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
                     progress.saved = true;
                     throw std::runtime_error("scoped_submission_pending_execution");

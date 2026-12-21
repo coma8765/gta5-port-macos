@@ -1,7 +1,10 @@
 #include "scoped_patch.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_dma.hpp"
+#include "scoped_indirect.hpp"
+#include "scoped_graphics_plan.hpp"
 #include "services/memory.hpp"
+#include <algorithm>
 #include <iostream>
 #include <string_view>
 
@@ -15,6 +18,150 @@ using Words = std::array<uint32_t, 16>;
 
 void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped patch mismatch");
+}
+
+void predicated_jump() {
+    constexpr std::array<uint32_t, 12> commands{
+        0xc0022000, 0x31100, 0x10000, 0x1234,
+        0xc0023f01, 0x23404, 0x4567, 0x0f200004,
+        0xc0022000, 0x1100, 0, 0};
+    const auto jump = scoped_predicated_jump(commands);
+    check(jump.predicate == packet && jump.child == 0x456700023404ull && jump.count == 4);
+    // Nested packet headers in data words do not affect the packet walk.
+    validate_scoped_jump_child(std::array<uint32_t, 4>{0x80000000, 0xffff1000, 0xc0001000, 0xc0023f01});
+    auto invalid = [](auto fn, std::span<const uint32_t> words, std::string_view why) {
+        try { (void)fn(words); }
+        catch (const std::runtime_error& e) { check(e.what() == why); return; }
+        throw std::runtime_error("invalid scoped jump accepted");
+    };
+    auto reject = [&](std::span<const uint32_t> words) {
+        invalid(scoped_predicated_jump, words, "invalid_scoped_jump");
+    };
+    reject(std::span(commands).first(11));
+    auto mutate = [&](size_t index, uint32_t value) {
+        auto copy = commands;
+        copy[index] = value;
+        reject(copy);
+    };
+    mutate(0, 0xc0022001);
+    mutate(1, 0x11100);
+    mutate(2, 8);
+    mutate(4, 0xc0023f00);
+    mutate(5, 2);
+    mutate(6, 0x10000);
+    mutate(7, 0x0f200000);
+    mutate(7, 0x0f300004); // chained
+    mutate(9, 0x31100);
+    mutate(10, 1);
+    mutate(11, 1);
+    for (size_t index : {2, 5}) {
+        auto copy = commands;
+        copy[index] = copy[index + 1] = 0;
+        reject(copy);
+    }
+    auto overflow = commands;
+    overflow[5] = 0xfffffffc;
+    overflow[6] = 0xffff;
+    reject(overflow);
+    auto reject_child = [&](std::span<const uint32_t> words) {
+        invalid(validate_scoped_jump_child, words, "invalid_scoped_jump_child");
+    };
+    reject_child({});
+    for (uint32_t head : {0u, 0x40000000u, 0xc0001001u, 0xc0002000u, 0xc0002200u,
+                          0xc0003300u, 0xc0003f00u, 0xc0005900u, 0xc0001018u, 0xc000105cu})
+        reject_child(std::array<uint32_t, 2>{head, 0});
+    reject_child(std::array<uint32_t, 3>{0x80000000, 0xc0017600, 0x8c});
+}
+
+// Validate only the ordered packet plan. No guest writes or DMA are executed.
+void graphics_sync() {
+    constexpr uint64_t target = packet + (20 + 2) * 4;
+    constexpr uint32_t lo = uint32_t(target), hi = uint32_t(target >> 32);
+    constexpr std::array<uint32_t, 75> stream{
+        0xc0004600, 0x407,
+        0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103c0,
+        0xc0004600, 0x2c,
+        0xc0065800, 0x4000, 0xfffffffe, 0xff, 1, 0, 0x19, 0,
+        0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xc0055000, 0xc0000000, 0, 0, lo, hi, 4,
+        0xc0064900, 0x06000514, 0x20000000, lo, hi, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000 | hi, lo,
+        0xc0053c00, 0x06000013, lo, hi, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103e0,
+        0xc0064900, 0x06000528, 0x42000000, uint32_t(label), uint32_t(label >> 32), 7, 0, 0};
+    using Unit = ScopedGraphicsUnit;
+    std::vector<uint32_t> mixed(stream.begin(), stream.end() - 8);
+    mixed.insert(mixed.end(), {0xc0031500, 2, 2, 1, 0x41, 0xc0021018, 2, 1, 0,
+                               0xc004105c, 2, 1, 1, 0, 0});
+    mixed.insert(mixed.end(), stream.end() - 8, stream.end());
+    const auto units = plan_scoped_graphics(mixed, packet);
+    check(units.size() == 9 && units[4].effects.back().offset == 59 &&
+          units[5].kind == Unit::dispatch && units[5].offset == 67 &&
+          units[6].kind == Unit::render_wait && units[7].kind == Unit::flip &&
+          units[8].effects.back().interrupt);
+    for (auto pos : {68u, 74u, 78u, 79u, 76u}) {
+        auto invalid = mixed;
+        invalid[pos] = 0;
+        bool rejected = false;
+        try { (void)plan_scoped_graphics(invalid, packet); }
+        catch (const std::runtime_error&) { rejected = true; }
+        check(rejected);
+    }
+    const auto words = std::span(stream);
+    check(scoped_graphics_sync_words(words) == 2 &&
+          scoped_graphics_sync_words(words.subspan(2)) == 8 &&
+          scoped_graphics_sync_words(words.subspan(20)) == 47 &&
+          scoped_graphics_sync_words(words.subspan(67)) == 8 &&
+          scoped_graphics_sync_words(std::array<uint32_t, 1>{0xc0031500}) == 0);
+    constexpr std::array kinds{SyncStep::event, SyncStep::acquire, SyncStep::event, SyncStep::acquire,
+                               SyncStep::nop, SyncStep::dma, SyncStep::release, SyncStep::wait,
+                               SyncStep::acquire, SyncStep::release};
+    constexpr std::array<size_t, 11> offsets{0, 2, 10, 12, 20, 30, 37, 45, 59, 67, 75};
+    for (auto gcr : {0x103c0u, 0x103e0u}) {
+        auto input = stream;
+        input[66] = gcr;
+        const auto steps = decode_scoped_graphics_sync(input, packet);
+        check(steps.size() == kinds.size());
+        for (size_t i = 0; i < kinds.size(); ++i)
+            check(steps[i].kind == kinds[i] && steps[i].offset == offsets[i] &&
+                  steps[i].length == offsets[i + 1] - offsets[i]);
+        check(steps[0].value == 0x407 && steps[1].value == 0x103c0 && steps[2].value == 0x2c &&
+              steps[3].value == 0 && steps[5].address == target && steps[6].address == target &&
+              steps[7].address == target && steps[8].value == gcr && input[66] == gcr &&
+              steps.back().interrupt && steps.back().address == label && steps.back().value == 7);
+    }
+    auto invalid = [](std::span<const uint32_t> input, uint64_t base = packet) {
+        try { (void)decode_scoped_graphics_sync(input, base); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "unsupported_scoped_submission");
+            return;
+        }
+        throw std::runtime_error("invalid graphics sync accepted");
+    };
+    invalid({});
+    invalid(words, packet + 1);
+    invalid(words, UINT64_MAX - 3);
+    invalid(words.first(66));
+    invalid(words.first(74));
+    invalid(words, packet + 8); // label aliases the NOP header
+    invalid(std::array<uint32_t, 6>{0xc004105c, 1, UINT32_MAX, 1, 0, 0});
+    auto mutate = [&](size_t index, uint32_t value) {
+        auto input = stream;
+        input[index] = value;
+        invalid(input);
+    };
+    mutate(1, 0x408);
+    mutate(9, 0x103e0);
+    mutate(13, 0);
+    mutate(32, 1); // nonzero immediate
+    mutate(36, 8); // oversized scratch write
+    mutate(51, lo + 4);
+    mutate(66, 0);
+    std::array<uint32_t, 10> early{};
+    std::copy_n(stream.begin() + 67, 8, early.begin());
+    std::copy_n(stream.begin(), 2, early.begin() + 8);
+    invalid(early);
 }
 
 Words snapshot(cpu::Engine& engine) {
@@ -190,6 +337,8 @@ void exercise(cpu::Engine& engine) {
 }
 
 int main() try {
+    graphics_sync();
+    predicated_jump();
     auto engine = cpu::unicorn();
     exercise(*engine);
     scratch_copy(*engine);

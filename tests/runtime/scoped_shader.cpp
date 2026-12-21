@@ -1,3 +1,4 @@
+#include "scoped_image_store.hpp"
 #include "scoped_shader_image.hpp"
 #include "services/heap.hpp"
 #include "services/protection.hpp"
@@ -22,6 +23,52 @@ using Image = std::array<uint8_t, 512>;
 
 void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+void image_store_plan() {
+    using runtime::live_profile::scoped_image_store_input;
+    // Assemble a straight-line GFX1010 fixture from instruction fields.
+    auto shift_add = [](uint32_t group, uint32_t local) {
+        return group | ((128u + 3) << 9) | ((256u + local) << 18);
+    };
+    auto move = [](uint32_t dst, uint32_t src) {
+        return (0x3fu << 25) | (dst << 17) | (1u << 9) | src;
+    };
+    std::array<uint32_t, 16> program{
+        0xd7460000u | 4, shift_add(12, 0),
+        0xf4000000u | (10u << 18) | (16u << 6) | (8u / 2), 125u << 25,
+        0xd7460000u | 5, shift_add(13, 1), move(6, 14),
+        0xbf8c0000u | 0xc07f, // wait for scalar loads
+        move(0, 16), move(1, 17), move(2, 18), move(3, 19),
+        0xf0000000u | (8u << 18) | (15u << 8) | (5u << 3), 4,
+        0xbf810000u, 0xdecafbadU // inert allocation tail after S_ENDPGM
+    };
+    constexpr uint64_t address = 0x456789abc040ull;
+    std::array<uint32_t, 12> user{};
+    user[8] = uint32_t(address);
+    user[9] = (16u << 16) | uint32_t(address >> 32);
+    user[10] = 1;
+    user[11] = (77u << 12) | 0xfac;
+    const auto range = scoped_image_store_input(program, user);
+    check(range && range->address == address && range->bytes == 16, "image store source range");
+    for (size_t i = 0; i < 15; ++i) {
+        check(!scoped_image_store_input(std::span(program).first(i), user), "truncated image shader");
+        auto modified = program;
+        modified[i] ^= 1u;
+        check(!scoped_image_store_input(modified, user), "changed image instruction accepted");
+    }
+    auto expect_error = [&](std::span<const uint32_t> constants, std::string_view reason) {
+        try {
+            (void)scoped_image_store_input(program, constants);
+        } catch (const gpu::Error& error) {
+            check(reason == error.reason, "wrong image store planning error");
+            return;
+        }
+        throw std::runtime_error("invalid image constants accepted");
+    };
+    expect_error(std::span(user).first(11), "missing_compute_user_data");
+    user[9] ^= 1u << 16;
+    expect_error(user, "unsupported_buffer_stride");
 }
 
 void rejects(std::string_view reason, auto operation) {
@@ -160,10 +207,16 @@ void protected_compute_image(cpu::Engine& engine) {
     check(record && record->header == meta && record->code == program && record->type == 0 &&
           read<uint64_t>(engine, output) == meta && read<Image>(engine, meta) == bytes &&
           !engine.began_execution(), "image compute relocation");
+    const services::Shader::ProgramPair pair{0x20c, uint32_t(program >> 8), 0x20d, 0x12340000};
+    const auto verified = shaders.verified_program(engine.memory(), pair, owned);
+    check(verified && verified->record.header == meta && verified->record.code == program &&
+          verified->record.type == 0 && verified->sizes.header == 304 && verified->sizes.code == 512,
+          "compute shader program proof");
 }
 }
 
 int main() try {
+    image_store_plan();
     auto guest = cpu::unicorn();
     auto& memory = guest->memory();
     guest->map(slot, page, 6);
@@ -237,10 +290,18 @@ int main() try {
     negative(bad, "invalid_shader_program");
     negative(fixture(), "shader_output_unwritable", denied);
 
+    using Pair = services::Shader::ProgramPair;
+    constexpr Pair original_pair{8, 0x34567801, 9, 0xcafe1212};
+    constexpr Pair rebased_pair{8, 0x45678901, 9, 0xcafe1223};
+    check(!shaders.verified_program(memory, original_pair, owned), "unregistered shader matched");
     auto verify = [&](uint64_t base) {
         const auto* record = shaders.lookup(header);
         check(record && record->header == header && record->code == base && record->type == 1 &&
               read<Image>(*guest, header) == relocated(base), "shader relocation or registration");
+        const auto verified = shaders.verified_program(memory, base == code ? original_pair : rebased_pair, owned);
+        check(verified && verified->record.header == header && verified->record.code == base &&
+              verified->record.type == 1 && verified->sizes.header == 512 && verified->sizes.code == 0x704,
+              "pixel program exact extents");
     };
     for (int i = 0; i < 2; ++i) {
         store(output, sentinel);
@@ -253,9 +314,23 @@ int main() try {
     check(read<uint64_t>(*guest, denied) == sentinel, "failed rebase overwrote output");
     check(!create(output, replacement) && read<uint64_t>(*guest, output) == header, "shader rebase");
     verify(replacement);
+    check(!shaders.verified_program(memory, original_pair, owned), "old program after rebase");
+    for (auto pair : {Pair{0x20c, rebased_pair[1], 0x20d, rebased_pair[3]},
+                      Pair{8, rebased_pair[1], 10, rebased_pair[3]},
+                      Pair{8, rebased_pair[1] - 1, 9, rebased_pair[3]},
+                      Pair{8, rebased_pair[1], 9, rebased_pair[3] ^ 0x100}})
+        check(!shaders.verified_program(memory, pair, owned), "incorrect program pair matched");
+    for (bool deny_code : {false, true}) {
+        auto truncated = [&](uint64_t address, uint64_t length, bool is_code) {
+            return owned(address, length, is_code) &&
+                   (is_code != deny_code || length < (is_code ? 0x704u : 512u));
+        };
+        check(!shaders.verified_program(memory, rebased_pair, truncated), "partial ownership accepted");
+    }
     auto changed = relocated(replacement);
     changed.back() ^= 1;
     guest->write(header, changed);
+    check(!shaders.verified_program(memory, rebased_pair, owned), "changed program header matched");
     store(output, sentinel);
     rejects("shader_changed", [&] { create(output, replacement); });
     check(read<Image>(*guest, header) == changed && read<uint64_t>(*guest, output) == sentinel,
@@ -292,6 +367,12 @@ int main() try {
           read<uint64_t>(*guest, reverse + 320) == reverse + 256 &&
           read<uint64_t>(*guest, output) == reverse && !guest->began_execution(),
           "backward shader metadata reference");
+    constexpr auto duplicate = reverse + 512;
+    guest->write(duplicate, fixture());
+    check(!shaders.create(memory, output, duplicate, replacement, owned) &&
+          !shaders.verified_program(memory, rebased_pair, owned) &&
+          read<Image>(*guest, header) == relocated(replacement) && read<uint64_t>(*guest, output) == duplicate,
+          "ambiguous shared program matched or mutated guest state");
     return 0;
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

@@ -1,6 +1,7 @@
 #include "scoped_submit.hpp"
 #include "scoped_release.hpp"
 #include "scoped_packets.hpp"
+#include "scoped_capture.hpp"
 
 using namespace ps5;
 
@@ -300,6 +301,111 @@ int main() try {
     reject_acb(desc, "invalid_dcb_range");
     store(desc, Packet{foreign, 8, 0});
     reject_acb(desc, "unowned_dcb_range");
+    {
+        constexpr uint64_t cx = base + 0x1000, uc = base + 0x1100, sh = base + 0x1200;
+        constexpr uint64_t code = base + 0x2000;
+        constexpr std::array<uint32_t, 4> context{0x1b6, 0x8000, 0x203, 0x01234567};
+        constexpr std::array<uint32_t, 2> config{0x24a, 0x1234};
+        constexpr std::array<uint32_t, 4> program{8, uint32_t(code >> 8), 9, 0xcafe0000};
+        store(cx, context);
+        store(uc, config);
+        store(sh, program);
+        services::ScopedShader shaders;
+        auto owned = [&](uint64_t at, size_t bytes, bool) {
+            return mappings.owns_virtual(at, bytes) && engine->gpu_readable(at, bytes);
+        };
+        auto indirect = [](uint32_t header, uint64_t table, uint32_t count) {
+            return std::array<uint32_t, 5>{
+                header, uint32_t(table), uint32_t(table >> 32), 0x80000000, count};
+        };
+        const auto cx_packet = indirect(0xc0039f00, cx, 2);
+        const auto uc_packet = indirect(0xc0036400, uc, 1);
+        const auto sh_packet = indirect(0xc0036300, sh, 2);
+        auto root = [&](auto last) {
+            const std::array stream{cx_packet, uc_packet, cx_packet, uc_packet, last};
+            store(dcb, stream);
+            store(desc, Packet{dcb, sizeof(stream) / sizeof(uint32_t), 0});
+            return submit(mappings);
+        };
+        auto capture_state = [&](gpu::SubmissionCapture& capture) {
+            runtime::live_profile::capture_scoped_state(*engine, mappings, shaders, desc, capture, owned);
+        };
+        auto exact = [](const auto& capture, uint64_t at, const auto& value) {
+            const auto bytes = std::bit_cast<std::array<uint8_t, sizeof(value)>>(value);
+            return std::ranges::count(capture.resources, gpu::Resource{at, {bytes.begin(), bytes.end()}}) == 1;
+        };
+        auto tables = root(uc_packet);
+        const auto original = tables.commands;
+        capture_state(tables);
+        check(tables.commands == original && tables.resources.size() == 2 &&
+              exact(tables, cx, context) && exact(tables, uc, config));
+        // Fail only after two valid tables have been visited. Neither may
+        // leak into the caller's capture if the final packet is invalid.
+        auto reject_table = [&](auto last, std::string_view reason) {
+            auto candidate = root(last);
+            const auto before = candidate;
+            bool failed = false;
+            try { capture_state(candidate); }
+            catch (const gpu::Error& e) { failed = reason == e.reason; }
+            catch (const std::runtime_error& e) { failed = reason == e.what(); }
+            check(failed && candidate == before);
+        };
+        for (uint64_t address : {cpu_only, foreign, base + 3 * page})
+            reject_table(indirect(0xc0039f00, address, 2), "unowned_scoped_resource");
+        reject_table(indirect(0xc0039f00, desc, 2), "invalid_scoped_resource");
+        reject_table(indirect(0xc0039f00, dcb + 8, 2), "overlapping_submission_buffers");
+        reject_table(sh_packet, "unverified_scoped_shader");
+
+        // A minimal pixel header with its only relative SH pair at byte 96.
+        // Register it through the service and compare the relocated image.
+        constexpr uint64_t header = base + 0x1800;
+        constexpr std::array<uint32_t, 2> image{0xbf800000, 0xbf810000};
+        std::array<uint32_t, 28> metadata{};
+        metadata[0] = 0x34333231;
+        metadata[1] = 0x18;
+        metadata[8] = 96 - 32;
+        metadata[16] = sizeof(metadata);
+        metadata[17] = sizeof(image);
+        metadata[22] = 1u << 16; // type at byte 90
+        metadata[23] = 2;        // SH pair count at byte 92
+        metadata[24] = 8;
+        metadata[26] = 9;
+        metadata[27] = program[3];
+        store(header, metadata);
+        store(code, image);
+        check(!shaders.create(engine->memory(), slot + 64, header, code, owned));
+        std::array<uint8_t, sizeof(metadata)> relocated{};
+        engine->read(header, relocated);
+        auto registered = root(sh_packet);
+        capture_state(registered);
+        check(registered.resources.size() == 5 && exact(registered, cx, context) &&
+              exact(registered, uc, config) && exact(registered, sh, program) &&
+              exact(registered, header, relocated) && exact(registered, code, image));
+        auto direct = root(std::array<uint32_t, 5>{0xc0037600, 8, program[1], program[3], 0});
+        capture_state(direct);
+        check(direct.resources.size() == 4 && exact(direct, header, relocated) && exact(direct, code, image));
+        for (auto first : {6u, 9u})
+            reject_table(std::array<uint32_t, 5>{0xc0037600, first, 0, 0, 0}, "invalid_scoped_shader_pair");
+        reject_table(indirect(0xc0036300, sh + 8, 1), "invalid_scoped_shader_pair");
+        store(header, 0u);
+        reject_table(sh_packet, "unverified_scoped_shader");
+
+        // Retain the child and its table even with a zero predicate. Capture
+        // records the dependencies without deciding whether the child runs.
+        constexpr uint64_t pred = base + 0x2400, child = base + 0x2500;
+        constexpr std::array<uint32_t, 12> jump{
+            0xc0022000, 0x31100, uint32_t(pred), uint32_t(pred >> 32),
+            0xc0023f01, uint32_t(child), uint32_t(child >> 32), 0x0f200005,
+            0xc0022000, 0x1100, 0, 0};
+        store(pred, uint64_t{0});
+        store(child, uc_packet);
+        store(dcb, jump);
+        store(desc, Packet{dcb, 12, 0});
+        auto nested = submit(mappings);
+        capture_state(nested);
+        check(nested.resources.size() == 3 && exact(nested, pred, uint64_t{0}) &&
+              exact(nested, child, uc_packet) && exact(nested, uc, config));
+    }
     check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& e) {
