@@ -316,7 +316,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool dup_high = map == 1 && pp == 2 && !lhs && opcode == 0x16;
     // VPBLENDD and VBLENDPS select identical 32-bit lanes without conversion.
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
-    const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b && (wide || direct);
+    const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&

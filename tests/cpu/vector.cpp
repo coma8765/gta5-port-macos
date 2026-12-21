@@ -2160,6 +2160,22 @@ void blend_variable_pd() {
     trial(0x00, {0x0000000080000000, UINT64_MAX, 1, 2}, {left[0], right[1]});
     trial(0x30, {0x7fffffffffffffff, 0x8000000000000000, 1, 2}, {left[0], right[1]});
     for (bool guarded : {false, true}) {
+        // Signed RIP-relative displacement includes the trailing mask byte.
+        const auto disp = std::bit_cast<std::array<uint8_t,4>>(uint32_t(data + 32 - (code + 19)));
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07, 0xc5,0xfe,0x6f,0x57,64,
+            0xc4,0xe3,0x69,0x4b,0x05,disp[0],disp[1],disp[2],disp[3],0x00,
+            0xc5,0xfe,0x7f,0x07,0xcc});
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Lanes{0,UINT64_MAX,5,6}));
+        cpu->write(data + 32, std::bit_cast<Ymm>(right));
+        cpu->write(data + 64, std::bit_cast<Ymm>(left));
+        auto id = cpu->create({.rip = code, .rdi = data});
+        check(run(*cpu, id).reason == Reason::service &&
+              read(*cpu, data) == std::bit_cast<Ymm>(Lanes{left[0],right[1]}),
+              "VBLENDVPD RIP-relative m128 and aliased mask");
+    }
+    for (bool guarded : {false, true}) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x17,       // ymm2 = left
             0xc5, 0xfe, 0x6f, 0x0e,       // ymm1 = right
