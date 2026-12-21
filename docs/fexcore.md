@@ -456,6 +456,7 @@ not apply to AOT, coverage, retained execution or standalone CPU tests.
 | Switch | Effect |
 |---|---|
 | `PS5_FEX_FUSE_TEST` | Opt in before launch to ARM64 ANDS for checked 32/64-bit memory TEST with immediate masks and CMP with lazy parity reuse for nonconstant self-tests. Unset or use `0` for baseline. `FEX_FUSE_TEST` logs the first translation of each form per process. |
+| `PS5_FEX_RETAIN_FLAGS` | Opt in to sharing the lazy parity value when clearing auxiliary carry. Fast guards can pass one raw value for both flags and restore both on exit. Unset or use `0` for the baseline. `FEX_SHARED_FLAG_GUARDS` counts translations, including recompilations. |
 | `PS5_FEX_FAST_GUARDS` | Keep eligible register and flag values live across interior polls. Materialize snapshots on exit. |
 | `PS5_FEX_BUDGETREG` | Reserve x24 across dispatch and refund the unused suffix on precise exits. Limit guard inputs to leave a spill register. |
 | `PS5_FEX_RANGE_REUSE` | Reuse validated spans within a block while address inputs and permissions remain valid. |
