@@ -49,13 +49,15 @@ bool continuous_requested() {
     return v && std::string_view(v) == "1";
 }
 struct ConfigLifetime {
+    inline static bool multiblock{};
     ConfigLifetime() {
         Config::Initialize();
         Config::Load();
         Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
         if (continuous_requested()) {
             const auto* multi = std::getenv("PS5_FEX_MULTIBLOCK");
-            Config::Set(Config::CONFIG_MULTIBLOCK, multi && std::string_view(multi) == "1" ? "1" : "0");
+            multiblock = multi && std::string_view(multi) == "1";
+            Config::Set(Config::CONFIG_MULTIBLOCK, multiblock ? "1" : "0");
         }
     }
     ~ConfigLifetime() { Config::Shutdown(); }
@@ -1518,8 +1520,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     auto& x = *impl;
     if (x.hooks.guest && x.checked_plan.pending && !x.coverage_after) {
-        const auto multi = FEXCore::Config::Get(FEXCore::Config::CONFIG_MULTIBLOCK);
-        unsigned settings = (multi && **multi == "1") | (x.primary_execution << 1) |
+        unsigned settings = unsigned(ConfigLifetime::multiblock) | (x.primary_execution << 1) |
                             (x.banks << 2) | (x.profit << 3);
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
         settings |= x.hooks.run.PrecisePolls << 4;
