@@ -46,7 +46,7 @@
 +#include <bit>
  #include <FEXCore/Debug/InternalThreadState.h>
  #include <FEXCore/Utils/EnumUtils.h>
-@@ -55,4 +57,82 @@
+@@ -55,4 +57,86 @@
    default: LOGMAN_MSG_A_FMT("Unknown Fence: {}", Op->Fence); break;
    }
 +}
@@ -80,9 +80,13 @@
 +    const auto* Op = Pending.Op;
 +    const auto Run = GetReg(Op->Run);
 +    // Refund the structural suffix modulo 2^64, just like CheckedRefund.
-+    ldr(TMP1, Run, offsetof(RunState, Remaining));
-+    add(X, TMP1, TMP1, Op->Suffix);
-+    str(TMP1, Run, offsetof(RunState, Remaining));
++    if (CTX->SyscallHandler->GetCheckedRun()->BudgetRegister) {
++      add(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Op->Suffix);
++    } else {
++      ldr(TMP1, Run, offsetof(RunState, Remaining));
++      add(X, TMP1, TMP1, Op->Suffix);
++      str(TMP1, Run, offsetof(RunState, Remaining));
++    }
 +    LoadConstant(X, TMP1, 2);
 +    str(TMP1, Run, offsetof(RunState, GuardExit));
 +    LoadConstant(X, TMP1, EntryRIP + Op->PCOffset);
@@ -196,8 +200,8 @@
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 @@ -69,3 +69,5 @@
-   alignas(16) uint64_t RootOperand[2]{};
-   alignas(16) uint64_t DivisionResult[2]{}; // quotient and remainder across the guard
+   uint64_t RangeElisions{}; // translation count, never charged as guest instructions
+   bool RangeReuse{}; // immutable for the lifetime of compiled code
 +#define FEXCORE_CHECKED_FAST_GUARDS_V1 1
 +  bool FastGuards{}; // immutable translation policy, requires PrefixPolls
  };
