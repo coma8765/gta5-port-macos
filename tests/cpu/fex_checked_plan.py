@@ -8,10 +8,20 @@ import sys
 import tempfile
 
 
-def run(path, mode="", *, warm=False, multi="1"):
+# Train one option at a time, including the two moved from bits 29 and 30.
+OPTIONS = ("GUARDLIT", "ENTRY_FAST", "FASTCUT", "CHECKPAGE", "SINGLE_ENTRY",
+           "ENTRY_LOCAL", "REGCUT", "CUTMASK", "RAM_INLINE", "RAM_LIVE",
+           "ADJACENT", "COLD_UNALIGNED", "VECTOR_PROOFS", "INLINE_DIVSS",
+           "BYTE_ADD", "VECTOR_BOUNDS")
+
+
+def run(path, mode="", *, warm=False, multi="1", option=None):
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1",
                PS5_FEX_COVERAGE="0", PS5_FEX_PREFIX_POLLS="0", PS5_FEX_BANKS="1",
                PS5_FEX_MULTIBLOCK=multi, PS5_FEX_CHECKED_PLAN=str(path))
+    env["PS5_FEX_TRAIN_EDGES"] = "0"
+    for name in OPTIONS:
+        env["PS5_FEX_" + name] = "1" if name == option else "0"
     result = subprocess.run([sys.argv[1], mode], env=env, capture_output=True, text=True)
     if result.returncode == 77:
         sys.exit(77)
@@ -57,3 +67,18 @@ with tempfile.TemporaryDirectory() as folder:
     plan.write_bytes(original)
     link.symlink_to(plan)
     run(link)
+
+    # A truncated settings word or overlapping bits would produce equal
+    # digests since all other inputs, including the guest PCs, are identical.
+    seen = {original[:32]}
+    for option in OPTIONS:
+        single = Path(folder) / option
+        run(single, "train", option=option)
+        record = single.read_bytes()
+        if record[32:] != original[32:] or record[:32] in seen:
+            raise RuntimeError(f"checked plan identity collision for {option}")
+        seen.add(record[:32])
+        run(single, warm=True, option=option)
+        run(single)
+    run(Path(folder) / "RAM_INLINE", option="BYTE_ADD")
+    run(Path(folder) / "RAM_LIVE", option="VECTOR_BOUNDS")

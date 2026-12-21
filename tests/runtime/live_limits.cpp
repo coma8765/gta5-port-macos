@@ -261,6 +261,48 @@ void primary_fex_defaults() {
                                 "VECTOR_HINTS", "DIRTY_GPRS", "FP_HELPER", "JUMPMEM"})
         expected[std::string("PS5_FEX_") + feature] = "1";
     if (run(jit, primary) != expected) throw std::logic_error("unexpected primary FEX feature set");
+    auto preset = primary;
+    preset["PS5_FEX_GOAL30"] = "1";
+    auto enabled = expected;
+    enabled["PS5_FEX_GOAL30"] = "1";
+    constexpr const char* options[]{"GUARDLIT", "ENTRY_FAST", "FASTCUT", "CHECKPAGE", "SINGLE_ENTRY",
+                                    "ENTRY_LOCAL", "REGCUT", "CUTMASK", "RAM_INLINE", "RAM_LIVE",
+                                    "ADJACENT", "COLD_UNALIGNED", "VECTOR_PROOFS", "INLINE_DIVSS"};
+    for (auto option : options) enabled[std::string("PS5_FEX_") + option] = "1";
+    if (run(jit, preset) != enabled || run(jit, enabled) != enabled ||
+        run({}, preset) != preset || run({.fexcore = true, .fexcore_aot = true}, preset) != preset)
+        throw std::logic_error("unexpected Goal30 preset");
+    for (auto value : {"0", "", "true"}) {
+        auto off = primary, unchanged = expected;
+        off["PS5_FEX_GOAL30"] = unchanged["PS5_FEX_GOAL30"] = value;
+        if (run(jit, off) != unchanged) throw std::logic_error("implicit Goal30 opt-in");
+        for (auto option : options) {
+            auto supplied = preset, result = enabled;
+            const auto key = std::string("PS5_FEX_") + option;
+            supplied[key] = result[key] = value;
+            if (run(jit, supplied) != result) throw std::logic_error("overrode " + key);
+        }
+    }
+    for (const auto& [name, value] : Env{{"PS5_FEX_PRIMARY", "0"}, {"PS5_FEX_CONTINUOUS", "0"},
+                                        {"PS5_FEX_COVERAGE", "1"}, {"PS5_FEX_PRIMARY_DEFAULTS", "0"}}) {
+        auto excluded = preset;
+        excluded[name] = value;
+        if (run(jit, excluded) != excluded) throw std::logic_error("unexpected Goal30 defaults");
+    }
+    auto conflict = preset;
+    conflict["PS5_FEX_ADMIT"] = "1";
+    auto get = [&](const char* name) -> const char* {
+        auto it = conflict.find(name);
+        return it == conflict.end() ? nullptr : it->second.c_str();
+    };
+    if (live_profile::configure_primary_fex(jit, get, [](const char*) -> bool {
+            throw std::logic_error("changed defaults before rejecting ADMIT");
+        }))
+        throw std::logic_error("accepted conflicting Goal30 admission");
+    conflict["PS5_FEX_ADMIT"] = "0";
+    if (live_profile::configure_primary_fex(jit, get, [](const char*) { return false; }))
+        throw std::logic_error("ignored Goal30 setter failure");
+
     auto env = primary;
     env["PS5_FEX_FAST_GUARDS"] = expected["PS5_FEX_FAST_GUARDS"] = "0";
     env["PS5_FEX_LINK_REGIONS"] = expected["PS5_FEX_LINK_REGIONS"] = "";
