@@ -1,0 +1,9 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 121199d..4af2a81 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -288,3 +288,3 @@ DEF_OP(CheckedGuard) {
+     if (!Op->SharedCancel) ldr(TMP1, STATE, offsetof(Core::CPUState, CheckedCancel));
+-    const auto Cancel = Op->SharedCancel ? GetReg(Op->Header.Args[std::popcount(Op->Snapshot)]) : TMP1.R();
++    const auto Cancel = Op->SharedCancel ? GetReg(Op->Header.Args[std::popcount(Op->Snapshot & CheckedSlots)]) : TMP1.R();
+     if (Run->MaskedPrefix(Op->Index + Op->Suffix)) {

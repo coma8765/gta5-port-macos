@@ -1483,6 +1483,10 @@ struct FexExecutor::Impl {
             if (const char* value = std::getenv("PS5_FEX_VALIDATED_RANGE"))
                 hooks.run.ValidatedRange = std::string_view(value) == "1";
 #endif
+#ifdef FEXCORE_CHECKED_LAZY_FLAGS_V1
+            if (const char* value = std::getenv("PS5_FEX_LAZY_FLAGS"))
+                hooks.run.LazyFlags = std::string_view(value) == "1";
+#endif
             hooks.guest = &m;
 #ifdef FEXCORE_CHECKED_DIVSS_V1
             const auto* divss = std::getenv("PS5_FEX_INLINE_DIVSS");
@@ -1629,6 +1633,10 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_VALIDATED_RANGE_V1
         if (hooks.guest && hooks.run.ValidatedRange)
             std::fprintf(stderr, "FEX_VALIDATED_RANGE %llu\n", hooks.run.ValidatedRangeSites);
+#endif
+#ifdef FEXCORE_CHECKED_LAZY_FLAGS_V1
+        if (hooks.guest && hooks.run.LazyFlags)
+            std::fprintf(stderr, "FEX_LAZY_FLAGS %llu\n", hooks.run.LazyFlagsSites);
 #endif
         if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING_SKIPPED_RUNS %llu\n", dispatches);
         if (byte_sums) std::fprintf(stderr, "FEX_BYTE_ADD chunks=%llu\n", sum_chunks);
@@ -1865,6 +1873,9 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #endif
 #ifdef FEXCORE_CHECKED_VALIDATED_RANGE_V1
         if (x.hooks.run.ValidatedRange) settings |= uint64_t{1} << 43;
+#endif
+#ifdef FEXCORE_CHECKED_LAZY_FLAGS_V1
+        if (x.hooks.run.LazyFlags) settings |= uint64_t{1} << 44;
 #endif
         unsigned bit = 6;
         auto add_option = [&](const char* name) {

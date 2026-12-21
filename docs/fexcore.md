@@ -886,3 +886,6 @@ Each switch has its own checked-plan key bit.
 * `VALIDATED_RANGE` (43) extends short-lived memory proofs to deeper
   reuse and descending fields. Crossings of a 4 KiB guest page return to
   the normal probe. DIRECT_PAGE can be controlled independently.
+* `LAZY_FLAGS` (44) lets eligible guard and memory exits recover raw
+  parity and auxiliary carry inputs from restored guest registers. The
+  snapshot retains ordinary values where the source cannot be proven.

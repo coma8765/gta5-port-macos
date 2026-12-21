@@ -335,6 +335,11 @@ if(PS5_FEXCORE)
                 if(fex_validatedrange)
                     ps5_continuous_case(fex_validatedrange)
                 endif()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_lazyflags
+                    REGEX "^#define FEXCORE_CHECKED_LAZY_FLAGS_V1 ")
+                if(fex_lazyflags)
+                    ps5_continuous_case(fex_lazyflags)
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
                     REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
                 if(poll_share)

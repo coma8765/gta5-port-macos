@@ -1,0 +1,134 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -105,2 +105,3 @@ struct CheckedRun {
+   bool LazyFlags{};
++#define FEXCORE_CHECKED_LAZY_FLAGS_V1 1
+   uint64_t LazyFlagsSites{};
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index a61149a..cddd203 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -147,2 +147,4 @@ private:
+   fextl::vector<PendingRAMMiss> PendingRAMMisses;
++  static constexpr uint64_t CheckedSlots = 0xffffffff0007ffffULL;
++  void RestoreCheckedFlags(uint64_t Snapshot);
+   void EmitCheckedSnapshot(const IR::IROp_Header& Header, unsigned First, uint64_t Snapshot, bool FlipCarry);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 10d42f0..121199d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -71,2 +71,14 @@ DEF_OP(Fence) {
+
++// Restore only after the parallel copy. The selected guest GPR then
++// contains its original SSA value regardless of RA cycles and spills.
++// Neither MOV modifies NZCV. SharedAF, if present, consumes the restored PF.
++void Arm64JITCore::RestoreCheckedFlags(uint64_t Snapshot) {
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  for (unsigned I = 0; I < 2; ++I) {
++    const unsigned Source = (Snapshot >> (19 + I * 5)) & 31;
++    if (Source == 17) mov(X, StaticRegisters[16 + I], ARMEmitter::Reg::zr);
++    else if (Source) mov(X, StaticRegisters[16 + I], StaticRegisters[Source - 1]);
++  }
++}
++
+ void Arm64JITCore::EmitCheckedSnapshot(const IR::IROp_Header& Header, unsigned First, uint64_t Snapshot, bool FlipCarry) {
+@@ -249,3 +261,4 @@ void Arm64JITCore::EmitRAMMisses(uint64_t EntryRIP) {
+     // Capture the fault address above before restoring a possibly aliased GPR.
+-    EmitCheckedSnapshot(Op->Header, Op->ScratchTable ? 1 : 2, Op->Snapshot, Op->FlipCarry);
++    EmitCheckedSnapshot(Op->Header, Op->ScratchTable ? 1 : 2, Op->Snapshot & CheckedSlots, Op->FlipCarry);
++    RestoreCheckedFlags(Op->Snapshot);
+     b_OrRestart(&Trap);
+@@ -373,6 +386,7 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     // separate from both the guest stack and the current RA spill slots.
+-    const auto Bytes = 16 * std::popcount(Op->Snapshot);
++    const auto Slots = Op->Snapshot & CheckedSlots;
++    const auto Bytes = 16 * std::popcount(Slots);
+     if (Bytes) sub(X, SP, SP, Bytes);
+     unsigned I = 0;
+-    for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
++    for (auto Bits = Slots; Bits; Bits &= Bits - 1, ++I) {
+       auto Src = Op->Header.Args[I + (Checked->GuardLiteral ? 0 : 1)];
+@@ -382,3 +396,3 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     I = 0;
+-    for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
++    for (auto Bits = Slots; Bits; Bits &= Bits - 1, ++I) {
+       const auto Slot = std::countr_zero(Bits);
+@@ -397,2 +411,3 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     }
++    RestoreCheckedFlags(Op->Snapshot);
+     // All sources have been saved and PF has been restored. This copy
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 4f206f1..09feb35 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -359,2 +359,29 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+
++// A cold exit can recover a raw flag from a GPR already in its parallel
++// copy. Only use identical SSA values at this cut, never a previous alias.
++// The checked ABI excludes slots 19..31. Store two five-bit selectors there:
++// 0 = ordinary slot, 1..16 = restored GPR+1, 17 = constant zero.
++uint64_t OpDispatchBuilder::DeferCheckedFlags(uint64_t& Snapshot) {
++  uint64_t Selectors = 0;
++  for (unsigned Flag = PFIndex; Flag <= AFIndex; ++Flag) {
++    if (!(Snapshot & (1ULL << Flag))) continue;
++    const auto Value = RegCache.Value[Flag];
++    uint64_t Source = 0;
++    for (auto Bits = Snapshot & 0xffffULL; Bits; Bits &= Bits - 1) {
++      const auto Slot = std::countr_zero(Bits);
++      if (RegCache.Value[Slot] == Value) {
++        Source = Slot + 1;
++        break;
++      }
++    }
++    uint64_t ConstantValue;
++    if (!Source && IsValueConstant(WrapNode(Value), &ConstantValue) && ConstantValue == 0) Source = 17;
++    if (Source) {
++      Snapshot &= ~(1ULL << Flag);
++      Selectors |= Source << (19 + 5 * (Flag - PFIndex));
++    }
++  }
++  return Selectors;
++}
++
+ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Suffix) {
+@@ -377,3 +404,5 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+                         RegCache.Value[PFIndex] == RegCache.Value[AFIndex];
+-  const auto Snapshot = (Dirty & ~(SharedAF ? AFBit : 0)) | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
++  auto Snapshot = (Dirty & ~(SharedAF ? AFBit : 0)) | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
++  const auto Deferred = Run->LazyFlags && Run->FastGuards && !(Dirty & ~Supported) && !(Dirty & RegCache.Partial)
++                          ? DeferCheckedFlags(Snapshot) : 0;
+   // Five RA inputs including the optional run pointer. With x24 pinned,
+@@ -411,2 +440,6 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+     if (SharedAF) ++Run->SharedFlagGuards;
++    if (Deferred) {
++      ++Run->LazyFlagsSites;
++      Snapshot |= Deferred; // after counting all physical inputs, including a shared poll
++    }
+     _CheckedGuard(Values[0], Values[1], Values[2], Values[3], Values[4],
+@@ -6969,2 +7002,4 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+     uint64_t Snapshot = Dirty | (NZCVDirty && CachedNZCV ? 1ULL << 18 : 0);
++    uint64_t Deferred = Run->LazyFlags && Live && !(Dirty & ~Supported) && !(Dirty & RegCache.Partial)
++                          ? DeferCheckedFlags(Snapshot) : 0;
+     const auto GPRs = std::popcount(Snapshot & 0x7ffffULL);
+@@ -6979,5 +7014,7 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+       FlipCarry = CFInverted != CFInvertedABI;
+-      if (Snapshot || FlipCarry) ++Run->RAMLiveSites;
++      if (Snapshot || FlipCarry || Deferred) ++Run->RAMLiveSites;
++      if (Deferred) ++Run->LazyFlagsSites;
+     } else {
+       FlushRegisterCache();
++      Deferred = 0;
+       Snapshot = 0;
+@@ -7019,3 +7056,3 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+     Ref Pointer = _CheckedTLB(Word, Addr, Values[0], Values[1], Values[2], Values[3], Op->PC - Entry,
+-                              Refund, Width, Permission | (Unaligned ? 8 : 0), Snapshot, FlipCarry, ScratchTable, Adjacent, Mirror);
++                              Refund, Width, Permission | (Unaligned ? 8 : 0), Snapshot | Deferred, FlipCarry, ScratchTable, Adjacent, Mirror);
+     ++Run->RAMInlineSites;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index d50ab75..bd78608 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -136,2 +136,3 @@ public:
+                     const X86Tables::DecodedInst* Prefix = nullptr);
++  uint64_t DeferCheckedFlags(uint64_t& Snapshot);
+   void CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Suffix);
