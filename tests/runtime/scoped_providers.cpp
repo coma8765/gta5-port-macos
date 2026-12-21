@@ -978,6 +978,10 @@ int main() try {
                                           &NativeDependency::dependency);
     check(driver != actual.native_dependencies.end() &&
           std::ranges::count(driver->exports, agc_nid, &NativeExport::nid) == 1, "AGC event export");
+    const auto compute = std::ranges::find(driver->exports, submit_acb_nid, &NativeExport::nid);
+    check(compute != driver->exports.end() && compute->kind == SymbolKind::function &&
+          compute->address == submit_acb_trap && compute->address < fallback_end,
+          "AGC compute queue fallback");
     const auto offer = std::ranges::find(driver->exports, agc_nid, &NativeExport::nid);
     check(offer->kind == SymbolKind::function && offer->address >= fallback_base &&
           offer->address < fallback_end, "AGC event fallback");

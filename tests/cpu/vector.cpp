@@ -220,6 +220,21 @@ void packed_differential() {
         wide({0xc5, 0xf5, 0xd2}, -1, 16, {}, "VPSRLD high count bits");
         memory.operand = initial[2] = {32};
         wide({0xc5, 0xf5, 0xf2}, -1, 16, {}, "VPSLLD overshift");
+        initial[1] = {0x80000000, 0x7fffffff, 0x80000001, 1, m, 64, 0x80000000, 0x40000000};
+        memory.operand = initial[2] = {1, 31, 32, 33, 0, 3, 256, m};
+        wide({0xc4, 0xe2, 0x71, 0x46}, -1, 16, {0xc0000000, 0, m, 0}, "VPSRAVD XMM signed counts");
+        wide({0xc4, 0xe2, 0x75, 0x46}, -1, 32, {0xc0000000, 0, m, 0, m, 8, m, 0},
+             "VPSRAVD YMM sign and overshift");
+        // Variable qword counts are independent, unsigned and never masked.
+        // The second lane would shift by one if the count were narrowed.
+        initial[1].fill(m);
+        memory.operand = initial[2] = {63, 0, 1, 1, 64, 0, 1, 0};
+        wide({0xc4, 0xe2, 0xf1, 0x47}, -1, 16, {0, 0x80000000}, "VPSLLVQ XMM counts");
+        wide({0xc4, 0xe2, 0xf1, 0x45}, -1, 16, {1}, "VPSRLVQ XMM counts");
+        wide({0xc4, 0xe2, 0xf5, 0x47}, -1, 32, {0, 0x80000000, 0, 0, 0, 0, m - 1, m},
+             "VPSLLVQ YMM counts");
+        wide({0xc4, 0xe2, 0xf5, 0x45}, -1, 32, {1, 0, 0, 0, 0, 0, m, m >> 1},
+             "VPSRLVQ YMM counts");
         // Full unsigned counts, including values whose low byte would act
         // as an in-range count if the implementation truncated them.
         initial[1] = {m, 0x80000001, m, 0x80000001, m, m, m, 0x12345678};
@@ -898,6 +913,73 @@ void scalar_fma_double(bool guarded) {
     trial(0x1p-1074, 1, 0, 0x1p-1074, 2);
 }
 
+void scalar_fma_memory(bool guarded) {
+    constexpr uint64_t edge = data + page;
+    const Words dst{0x40000000, 1, 2, 3, 4, 5, 6, 7}, lhs{0x40400000, 11, 12, 13, 14, 15, 16, 17};
+    auto single = [&](uint8_t opcode, float expected, bool crosses = false) {
+        // At the end of the instruction RIP is code+22. Read exactly the
+        // last float in the page, or start one byte too late.
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20,
+            0x0f, 0xae, 0x57, 0x40,
+            0xc4, 0xe2, 0x71, opcode, 0x05, uint8_t(crosses ? 0xe7 : 0xe6), 0x1f, 0, 0,
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+            0x0f, 0xae, 0x5f, 0x40, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(dst));
+        cpu->write(data + 32, std::bit_cast<Ymm>(lhs));
+        cpu->write(data + 64, std::bit_cast<Ymm>(Words{0x1f84}));
+        cpu->write(edge - 4, std::bit_cast<std::array<uint8_t, 4>>(5.f));
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        const auto step = run(*cpu, id, 4);
+        if (crosses) {
+            check(step.reason == Reason::fault && step.state.rip == code + 13 &&
+                  step.detail == "read_unmapped" && step.fault_address == edge - 3 &&
+                  cpu->scalar_args(id) == std::array<float, 2>{2.f, 3.f}, "VFNMSUB213SS read fault");
+            return;
+        }
+        check(step.reason == Reason::budget && step.state.rip == code + 22, "FMA213SS RIP-relative length");
+        const auto resumed = run(*cpu, id);
+        check(resumed.reason == Reason::service && resumed.trap_pc == code + 35, "FMA213SS memory resume");
+        check(read(*cpu, data) == std::bit_cast<Ymm>(Words{std::bit_cast<uint32_t>(expected), 1, 2, 3}) &&
+              read(*cpu, data + 32) == std::bit_cast<Ymm>(lhs) &&
+              std::bit_cast<Words>(read(*cpu, data + 64))[0] == 0x1f84, "FMA213SS memory sign and lanes");
+    };
+    single(0xa9, 11);
+    single(0xab, 1);
+    single(0xad, -1);
+    single(0xaf, -11);
+    single(0xaf, -11, true);
+
+    // (1 + 2^-52)^2 - (1 + 2^-51) leaves 2^-104 only with a fused operation.
+    using Lanes = std::array<uint64_t, 4>;
+    constexpr double a = 1 + 0x1p-52;
+    for (bool crosses : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc4, 0xe2, 0xf9, 0xa9, 0x44, 0xce, 0xe8, // vfmadd213sd -24(%rsi,%rcx,8),%xmm0,%xmm0
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(a), 11, 12, 13}));
+        cpu->write(edge - 8, std::bit_cast<std::array<uint8_t, 8>>(-1 - 0x1p-51));
+        const auto id = cpu->create({.rip = code, .rdi = data, .rsi = edge - 24 + crosses, .rcx = 5});
+        const auto result = run(*cpu, id);
+        if (crosses) {
+            check(result.reason == Reason::fault && result.state.rip == code + 4 &&
+                  result.detail == "read_unmapped" && result.fault_address == edge - 7 &&
+                  cpu->double_arg(id) == a, "VFMADD213SD indexed read fault");
+        } else {
+            check(result.reason == Reason::service && result.trap_pc == code + 15 &&
+                  read(*cpu, data) == std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(0x1p-104), 11}),
+                  "VFMADD213SD indexed memory, alias and lanes");
+        }
+    }
+}
+
 void integer_lanes() {
     // RIP-relative operands point at data+32. Every destination starts dirty.
     const Words sum{UINT32_MAX, 0x80000020, 64, 44};
@@ -1024,6 +1106,100 @@ void aligned_integer_moves() {
     check(denied.reason == Reason::fault && denied.detail == "write_protected" &&
           denied.state.rip == code + 6 && denied.fault_address == source && read(*cpu, source) == Ymm{},
           "VMOVDQA protected store");
+}
+
+void signed_dword_shifts(bool guarded) {
+    constexpr Words input{0x80000000, 0x7fffffff, 2, UINT32_MAX, 0, 0x80000001, 3, 0xc0000000};
+    for (bool wide : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc4, 0xe2, uint8_t(wide ? 0x7d : 0x79), 0x46, 0x05, 0x33, 0x10, 0, 0,
+            0xc5, 0xfe, 0x7f, 0x47, 32,
+            0xc5, uint8_t(wide ? 0xfd : 0xf9), 0x72, 0xe0, 255,
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(input));
+        cpu->write(data + 64, std::bit_cast<Ymm>(Words{1, 31, 0, 65, 2, 30, 0, 256}));
+        auto id = cpu->create({.rip = code, .rdi = data});
+        constexpr auto m = UINT32_MAX;
+        const Words shifted{0xc0000000, 0, 2, m, 0, wide ? m - 1 : 0, wide ? 3u : 0, wide ? m : 0};
+        const Words signs{m, 0, 0, m, 0, wide ? m : 0, 0, wide ? m : 0};
+        check(run(*cpu, id).reason == Reason::service &&
+              read(*cpu, data + 32) == std::bit_cast<Ymm>(shifted) &&
+              read(*cpu, data) == std::bit_cast<Ymm>(signs), "VPSRAVD RIP and VPSRAD overshift");
+    }
+}
+
+void variable_qword_shifts(bool guarded) {
+    using Quads = std::array<uint64_t, 4>;
+    constexpr Quads values{0x8123456789abcdef, 3, UINT64_MAX, 5};
+    constexpr Quads counts{4, 0x100, 64, 0};
+    for (bool wide : {false, true}) {
+        const uint8_t vex = wide ? 0xf5 : 0xf1;
+        const size_t width = wide ? 32 : 16;
+        for (uint8_t op : {0x45, 0x47}) {
+            auto cpu = program({
+                0xc5, 0xfe, 0x6f, 0x0f,       // data in ymm1
+                0xc5, 0xfe, 0x6f, 0x57, 0x20, // counts in ymm2
+                0xc4, 0xe2, vex, op, 0xd2,     // destination aliases counts
+                0xc5, 0xfe, 0x7f, 0x57, 0x40,
+                // RIP after this instruction is code+28. Counts end at the page boundary.
+                0xc4, 0xe2, vex, op, 0x0d, uint8_t(wide ? 0xc4 : 0xd4), 0x1f, 0, 0,
+                0xc5, 0xfe, 0x7f, 0x0f, 0xcc,
+            });
+            if (guarded) enable_native_instruction_guard(*cpu);
+            const auto bytes = std::bit_cast<Ymm>(counts);
+            cpu->write(data, std::bit_cast<Ymm>(values));
+            cpu->write(data + 32, bytes);
+            cpu->write(data + page - width, {bytes.data(), width});
+            const auto id = cpu->create({.rip = code, .rdi = data});
+            const auto step = run(*cpu, id, 5);
+            check(step.reason == Reason::budget && step.state.rip == code + 28, "VPSLLVQ/VPSRLVQ RIP length");
+            const auto expected = std::bit_cast<Ymm>(Quads{
+                op == 0x47 ? values[0] << 4 : values[0] >> 4, 0, 0, wide ? values[3] : 0});
+            check(run(*cpu, id).reason == Reason::service && read(*cpu, data) == expected &&
+                  read(*cpu, data + 64) == expected, "VPSLLVQ/VPSRLVQ register and memory aliases");
+        }
+    }
+}
+
+void immediate_xmm_shifts(bool guarded) {
+    using Quads = std::array<uint64_t, 4>;
+    constexpr Words seed{1, 0x80000000, 0x12345678, 0xabcdef01, 4, 5, 6, 7};
+    for (uint8_t n : {0, 1, 31, 32, 63, 64, 255}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xf5, 0x76, 0xc9,    // dirty both halves of ymm1
+            0xc5, 0xf1, 0x72, 0xf0, n, // vpslld $n, %xmm0, %xmm1
+            0xc5, 0xfe, 0x7f, 0x4f, 32,
+            0xc5, 0xfe, 0x6f, 0x0f,
+            0xc5, 0xf1, 0x72, 0xd1, n, // vpsrld $n, %xmm1, %xmm1
+            0xc5, 0xfe, 0x7f, 0x4f, 64,
+            0xc5, 0xf5, 0x76, 0xc9,
+            0xc5, 0xf1, 0x73, 0xf0, n, // vpsllq $n, %xmm0, %xmm1
+            0xc5, 0xfe, 0x7f, 0x4f, 96,
+            0xc5, 0xf9, 0x73, 0xd0, n, // vpsrlq $n, %xmm0, %xmm0
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(seed));
+        Words dl{}, dr{};
+        Quads ql{}, qr{};
+        const auto q = std::bit_cast<Quads>(seed);
+        for (size_t i = 0; i < 4 && n < 32; ++i) {
+            dl[i] = seed[i] << n;
+            dr[i] = seed[i] >> n;
+        }
+        for (size_t i = 0; i < 2 && n < 64; ++i) {
+            ql[i] = q[i] << n;
+            qr[i] = q[i] >> n;
+        }
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        check(run(*cpu, id).reason == Reason::service && read(*cpu, data + 32) == std::bit_cast<Ymm>(dl) &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(dr) && read(*cpu, data + 96) == std::bit_cast<Ymm>(ql) &&
+              read(*cpu, data) == std::bit_cast<Ymm>(qr), "XMM immediate shifts and upper clearing");
+    }
 }
 
 void immediate_integer_shifts() {
@@ -2317,6 +2493,10 @@ int main(int argc, char** argv) try {
         scalar_multiply_rhs_alias(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);
+        scalar_fma_memory(guarded);
+        signed_dword_shifts(guarded);
+        variable_qword_shifts(guarded);
+        immediate_xmm_shifts(guarded);
     }
     integer_lanes();
     packed_float_boundaries();
