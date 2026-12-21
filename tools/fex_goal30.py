@@ -11,9 +11,10 @@ SWITCHES = {
 COUNTERS = {"RAM_INLINE": 1, "RAM_LIVE": 1, "VECTOR_PROOFS": 2}
 
 
-def check(path, enabled):
+def check(path, enabled, *, counters_only=False):
     seen = set()
     guest = False
+    timing = False
     with path.open(encoding="utf-8", errors="replace") as stream:
         for number, line in enumerate(stream, 1):
             fields = line.split()
@@ -24,6 +25,9 @@ def check(path, enabled):
                 if guest or not re.fullmatch(r"compiled=[1-9][0-9]* refills=[0-9]+", " ".join(values)):
                     raise SystemExit(f"{path}:{number} duplicate or invalid FEX guest")
                 guest = True
+                continue
+            if name == "TIMING" and counters_only and not timing and values == ["counters_only"]:
+                timing = True
                 continue
             if name in {"ADMIT", "TIMING"}:
                 raise SystemExit(f"{path}:{number} incompatible {line.strip()}")
@@ -40,6 +44,8 @@ def check(path, enabled):
             seen.add(name)
     if not guest:
         raise SystemExit(f"{path} missing compiled FEX guest")
+    if timing != counters_only:
+        raise SystemExit(f"{path} missing counters-only marker")
     if enabled and seen != SWITCHES:
         raise SystemExit(f"{path} missing {sorted(SWITCHES - seen)}")
 
