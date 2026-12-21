@@ -1,0 +1,85 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -49,4 +49,10 @@
+ #define FEXCORE_CHECKED_PREFIX_POLLS_V1 1
+   uint64_t CutIndex{};
++  // Dispatch-private negative filter. Keep this beside the hot reservation
++  // fields. Zero addresses are disabled, collisions require exact checks.
++  uint64_t CheckpointPages{~uint64_t{0}};
++  static bool CheckPageEnabled();
++  static constexpr unsigned PageBit(uint64_t PC) { return (PC >> 12) & 63; }
++  static constexpr uint64_t PageMask(uint64_t PC) { return PC ? uint64_t{1} << PageBit(PC) : 0; }
+   uint64_t FaultAddress{}, FaultWidth{}, FaultPermission{}, CompiledBlocks{};
+   uint64_t Entered{}, GuardExit{};
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -78,4 +78,15 @@
+ #include <utility>
+ #include <xxhash.h>
++
++bool FEXCore::HLE::CheckedRun::CheckPageEnabled() {
++  static const bool Enabled = [] {
++    const auto On = [](const char* Name) {
++      const char* Value = std::getenv(Name);
++      return Value && Value[0] == '1' && !Value[1];
++    };
++    return On("PS5_FEX_ENTRY_FAST") && On("PS5_FEX_CHECKPAGE");
++  }();
++  return Enabled;
++}
+
+ namespace FEXCore::Context {
+@@ -381,4 +392,12 @@
+
+ void ContextImpl::ExecuteThread(FEXCore::Core::InternalThreadState* Thread) {
++  // Stop and Service are fixed for this dispatch, unlike cancellation.
++  // Refresh even on warm re-entry with the same compiled guest address.
++  if (HLE::CheckedRun::CheckPageEnabled() && SyscallHandler) {
++    if (auto* Run = SyscallHandler->GetCheckedRun()) {
++      Run->CheckpointPages = Run->PageMask(Run->Stop) | Run->PageMask(Run->Service);
++    }
++  }
++
+   // Anchor the trusted Thread for this host thread so Arm64JITCore::ExitFunctionLink (a static entry
+   // reached from JIT link thunks) can validate the Frame/Record it is handed without dereferencing a
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -177,4 +177,13 @@
+   // Do not set NZCV. The first guest instruction can consume all incoming
+   // flags. Keep the original budget as the interior cut, even on wraparound.
++  const bool Filter = State::CheckPageEnabled() && (Op->GuestPC & 4095) + Op->Span <= 4096;
++  if (Filter) {
++    static const bool ReportedPage = [] {
++      std::fprintf(stderr, "FEX_CHECKPAGE 1\n");
++      return true;
++    }();
++    (void)ReportedPage;
++    ldr(TMP4, Base, offsetof(State, CheckpointPages));
++  }
+   ldr(TMP3, Base, offsetof(State, Cancelled));
+   if (!Register) ldr(TMP1, Base, offsetof(State, Remaining));
+@@ -186,4 +195,24 @@
+   sub(X, Remaining, Remaining, Op->Count);
+   if (!Register) str(Remaining, Base, offsetof(State, Remaining));
++
++  if (Filter) {
++    // The mask load overlaps the cancel dependency. On a negative test,
++    // only TBZ and the usual final ORR remain. Keep TMP2's short-budget
++    // bit live across exact checks. Bad can alias Base after LDP.
++    ARMEmitter::ForwardLabel Finish {};
++    (void)tbz(TMP4, State::PageBit(Op->GuestPC), &Finish);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP4, Base, offsetof(State, Stop));
++    LoadConstant(X, Bad, Op->GuestPC);
++    sub(X, TMP1, TMP1, Bad);
++    sub(X, TMP4, TMP4, Bad);
++    for (auto Distance : {TMP1, TMP4}) {
++      sub(X, Bad, Distance, Op->Span);
++      bic(X, Bad, Bad, Distance);
++      orr(X, TMP2, TMP2, Bad);
++    }
++    (void)Bind(&Finish);
++    orr(X, Bad, TMP3, TMP2, ARMEmitter::ShiftType::LSR, 63);
++    return;
++  }
+
+   // Read both checkpoints once. Bad can alias Base after the last load.
