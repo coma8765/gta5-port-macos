@@ -55,18 +55,25 @@ public:
     std::optional<bool> call(uint64_t pc, const DynamicImport& import, const unsigned& checked, auto invoke) {
         if (!enabled) return invoke();
         Row sample;
+        struct Reset {
+            Row*& active;
+            ~Reset() { active = nullptr; }
+        } reset{current};
         current = &sample;
         const auto initial = checked;
         const auto start = Clock::now();
         auto handled = invoke();
         const auto elapsed = Clock::now() - start;
-        current = nullptr;
         if (handled && *handled) {
             auto& row = rows[pc];
-            if (!row.calls)
+            if (!row.calls) {
+                auto symbol = import.binding->symbol;
+                for (auto& ch : symbol)
+                    if (static_cast<unsigned char>(ch) <= 32 || ch == 127) ch = '_';
                 std::fprintf(stderr, "SERVICE_ID pc=%llx service=%u operation=%llu symbol=%s\n",
                              static_cast<unsigned long long>(pc), static_cast<unsigned>(*import.service),
-                             static_cast<unsigned long long>(import.operation), import.binding->symbol.c_str());
+                             static_cast<unsigned long long>(import.operation), symbol.c_str());
+            }
             ++row.calls;
             row.total += elapsed;
             row.checked += checked - initial;

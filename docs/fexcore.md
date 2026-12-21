@@ -563,7 +563,7 @@ export. No Processor Trace support is required.
 Set `PS5_SERVICE_PROFILE=1` to emit diagnostic stderr rows for successful
 dynamic imports on either backend. Leave unset for comparisons. Join
 `SERVICE_ID` to `SERVICE_PROFILE` by hexadecimal trap PC within one session.
-Identity includes the loader symbol, runtime service enum and operation.
+Identity includes the loader symbol, import service enum and operation.
 Counts and nanoseconds accumulate until the dispatch scope exits, including
 warmup. Total time starts after import lookup, includes validation and return,
 and excludes guest execution to the next trap. Register time counts explicit
