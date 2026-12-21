@@ -1076,8 +1076,11 @@ struct FexExecutor::Impl {
             if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
                 return leave(Boundary::cancelled);
             const uint64_t until_poll = (r.remaining - 1) & 1023;
+            // Unicorn charges the instruction before testing the deadline,
+            // without retiring it. Hand off at the unchanged RIP and budget
+            // so its poll owns both the charge and the fallback counters.
             if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
-                return leave(Boundary::deadline);
+                return decline(Decline::poll);
             if (r.gpu_pending) return decline(Decline::memory_gpu);
             if (*code == 0xcc) {
                 // A service needs the guest RIP advanced even on first entry.
@@ -1532,8 +1535,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
             return finish(Boundary::cancelled);
         const uint64_t until_poll = (r.remaining - 1) & 1023;
+        // As in continuous(), let the reference charge the expired poll.
         if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
-            return finish(Boundary::deadline);
+            return decline(Decline::poll);
         if (*code == 0xcc) {
             ++x.services;
             --r.remaining;

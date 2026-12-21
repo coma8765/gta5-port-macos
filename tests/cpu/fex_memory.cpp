@@ -1,4 +1,5 @@
 #include "../../src/cpu/fex_memory.hpp"
+#include "../../src/cpu/fexcore.hpp"
 #include "../../src/cpu/fex_code.hpp"
 #include "../../src/cpu/fex_operand.hpp"
 
@@ -17,6 +18,36 @@ void check(bool ok, const char* message) {
 
 constexpr uint64_t page = 4096;
 constexpr uint64_t base = 0x1000020000;
+
+// Enter dispatch directly to expire the deadline *after* run_quantum's
+// entry check, without a clock race. INT3 would consume a charge and advance
+// RIP if either dispatcher ran the instruction before the poll.
+void expired_poll() {
+    FexMemory memory;
+    *memory.map(base, page, 5) = 0xcc;
+    uc_engine* raw{};
+    check(uc_open(UC_ARCH_X86, UC_MODE_64, &raw) == UC_ERR_OK, "poll engine");
+    std::unique_ptr<uc_engine, decltype(&uc_close)> engine(raw, uc_close);
+    check(uc_reg_write(raw, UC_X86_REG_RIP, &base) == UC_ERR_OK, "poll RIP");
+    FexExecutor executor(memory, false);
+    using B = FexExecutor::Boundary;
+    auto probe = [&](uint64_t budget, uint64_t stop, uint8_t cancel, B expected) {
+        FexExecutor::Run run{0, budget, stop, 0, cancel,
+                             std::chrono::steady_clock::time_point::min(), false, true};
+        check(executor.dispatch(raw, run) == expected, "poll precedence");
+        if (expected == B::fallback)
+            check(run.decline == FexExecutor::Decline::poll, "poll attribution");
+        uint64_t rip{};
+        check(run.remaining == budget && run.pc == base &&
+              uc_reg_read(raw, UC_X86_REG_RIP, &rip) == UC_ERR_OK && rip == base,
+              "poll charged or advanced before handoff");
+    };
+    probe(1, 0, 0, B::fallback);
+    probe(1025, 0, 0, B::fallback);
+    probe(1025, 0, 1, B::cancelled);
+    probe(0, 0, 1, B::budget);
+    probe(0, base, 1, B::stop);
+}
 
 void private_code() {
     FexCode code;
@@ -367,6 +398,7 @@ void guest_store() {
 }
 
 int main() try {
+    expired_poll();
     private_code();
     translations();
     backing();

@@ -1152,7 +1152,7 @@ public:
                     } else if (boundary == B::budget) reason = Reason::budget;
                     else if (boundary != B::stop) {
                         reason = Reason::cancelled;
-                        detail = boundary == B::deadline ? "deadline" : "cancelled";
+                        detail = "cancelled";
                     }
                     break;
                 }

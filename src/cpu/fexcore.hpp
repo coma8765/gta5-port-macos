@@ -12,7 +12,7 @@ class FexExecutor {
 public:
     explicit FexExecutor(FexMemory&, bool);
     ~FexExecutor();
-    enum class Boundary { fallback, service, stop, budget, cancelled, deadline };
+    enum class Boundary { fallback, service, stop, budget, cancelled };
     enum class Decline : uint8_t {
         unsupported, unsupported_vex, unsupported_0f, unsupported_lock, code_fetch,
         mutable_code, changed_code, cache_full, single_step, checkpoint, budget, poll,
