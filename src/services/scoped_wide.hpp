@@ -44,7 +44,9 @@ inline uint64_t scoped_wide(std::string_view nid, cpu::GuestMemory& memory, cons
     // AnyPS5 libc/src/Strings.cpp counts bytes for strlen and char16_t
     // units for wcslen. Never read past the terminator.
     const uint64_t width = narrow ? 1 : 2;
-    for (uint64_t i = 0; i < 4096; ++i) {
+    // Bound the byte scan by fallback_libc's binary budget, including NUL.
+    const uint64_t limit = narrow ? (1u << 20) : 4096u;
+    for (uint64_t i = 0; i < limit; ++i) {
         std::array<uint8_t, 2> unit{};
         if (!r.rdi || r.rdi > UINT64_MAX - width * i - (width - 1) ||
             memory.read(r.rdi + width * i, std::span(unit).first(width)) != cpu::CopyResult::ok)
