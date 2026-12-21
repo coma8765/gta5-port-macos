@@ -259,6 +259,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
     // VEXTRACTF128 and VEXTRACTI128 copy the same 128 bits without conversion.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && (opcode == 0x19 || opcode == 0x39);
+    const bool equal_bytes = map == 1 && pp == 1 && opcode == 0x74;
     const bool compare_words = pp == 1 && ((map == 2 && opcode == 0x3e) ||
         (map == 1 && (opcode == 0x75 || (!wide && opcode == 0x65))));
     const bool compare_qwords = map == 2 && pp == 1 && opcode == 0x37;
@@ -296,7 +297,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
-        !shuffle_bytes && !widen_words && !compare_words && !compare_qwords && !extract_small && !blend_vpd) return delegate;
+        !shuffle_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_vpd) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
@@ -378,6 +379,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs || wide) return {};
         kind = direct ? Kind::from_gpr : Kind::load;
         length = 4;
+    } else if (equal_bytes) {
+        kind = Kind::equal_bytes;
     } else if (compare_qwords) {
         kind = Kind::greater_signed;
     } else if (compare_words) {
@@ -917,6 +920,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             case Kind::unpack_low: value[i] = (i & 1 ? rhs : x)[i / 2]; break;
             case Kind::xor_bits: value[i] = x[i] ^ rhs[i]; break;
             case Kind::equal: value[i] = x[i] == rhs[i] ? UINT32_MAX : 0; break;
+            case Kind::equal_bytes: {
+                const auto different = x[i] ^ rhs[i];
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    if (!(different & (0xffu << shift))) value[i] |= 0xffu << shift;
+                break;
+            }
             case Kind::add: value[i] = x[i] + rhs[i]; break;
             case Kind::minimum: value[i] = std::min(x[i], rhs[i]); break;
             case Kind::maximum: value[i] = std::max(x[i], rhs[i]); break;

@@ -1287,6 +1287,45 @@ void signed_dword_shifts(bool guarded) {
     }
 }
 
+void packed_byte_equality(bool guarded) {
+    const auto lhs = pattern(211);
+    auto rhs = lhs;
+    for (unsigned i : {0u, 3u, 7u, 14u, 16u, 19u, 23u, 30u}) rhs[i] ^= 0x80;
+    for (bool wide : {false, true}) {
+        const size_t width = wide ? 32 : 16;
+        const auto edge = data + page - width;
+        Ymm expected{};
+        for (size_t i = 0; i < width; ++i) expected[i] = lhs[i] == rhs[i] ? 0xff : 0;
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07, // vmovdqu ymm0, [rdi]
+            0xc5, 0xfe, 0x6f, 0x4f, 32,
+            0xc5, uint8_t(wide ? 0xfd : 0xf9), 0x74, 0xc9, // vpcmpeqb v1, v0, v1
+            0xc5, 0xfe, 0x7f, 0x4f, 64,
+            0xc4, 0xe1, uint8_t(wide ? 0xfd : 0xf9), 0x74, 0x44, 0x8a, 0xf8, // v0, v0, [rdx+rcx*4-8]
+            0xc5, 0xfe, 0x7f, 0x47, 96, 0xcc
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, lhs);
+        cpu->write(data + 32, rhs);
+        cpu->write(edge, std::span(rhs).first(width));
+        auto start = [&](uint64_t at) {
+            return cpu->create({.rip = code, .rdi = data, .rdx = at - 4, .rcx = 3});
+        };
+        const auto result = run(*cpu, start(edge));
+        check(result.reason == Reason::service && result.trap_pc == code + 30 &&
+              read(*cpu, data + 64) == expected && read(*cpu, data + 96) == expected,
+              "VPCMPEQB byte masks, aliased sources and VEX upper clearing");
+        cpu->write(data + 96, lhs);
+        const auto id = start(edge + 1);
+        const auto fault = run(*cpu, id);
+        check(fault.reason == Reason::fault && fault.detail == "read_unmapped" &&
+              fault.state.rip == code + 18 && fault.fault_address == edge + 1 &&
+              read(*cpu, data + 96) == lhs &&
+              std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == std::bit_cast<std::array<uint32_t, 8>>(lhs)[0],
+              "VPCMPEQB truncated memory operand preserves destination");
+    }
+}
+
 void packed_byte_add_memory(bool guarded) {
     constexpr Ymm lhs{255, 0, 128, 63, 127, 255, 1, 2, 0, 1, 2, 3, 4, 5, 6, 255,
                       17, 18, 19, 20, 21, 22, 23, 24, 240, 241, 242, 243, 244, 245, 246, 247};
@@ -2840,6 +2879,7 @@ int main(int argc, char** argv) try {
         signed_dword_shifts(guarded);
         unsigned_dword_products(guarded);
         packed_byte_add_memory(guarded);
+        packed_byte_equality(guarded);
         stack_xor(guarded);
         variable_qword_shifts(guarded);
         signed_qword_compare(guarded);
