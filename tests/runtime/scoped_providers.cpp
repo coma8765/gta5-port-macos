@@ -978,6 +978,23 @@ int main() try {
                                           &NativeDependency::dependency);
     check(driver != actual.native_dependencies.end() &&
           std::ranges::count(driver->exports, agc_nid, &NativeExport::nid) == 1, "AGC event export");
+    const auto agc_module = std::ranges::find(actual.native_dependencies, "libSceAgc.prx",
+                                              &NativeDependency::dependency);
+    check(agc_module != actual.native_dependencies.end(), "missing scoped AGC");
+    for (auto nid : scoped_dma_nids) {
+        const auto symbol = std::ranges::find(agc_module->exports, nid, &NativeExport::nid);
+        check(symbol != agc_module->exports.end() && symbol->kind == SymbolKind::function &&
+              std::ranges::count(agc_module->exports, nid, &NativeExport::nid) == 1,
+              "DMA export must be unique");
+        auto binding = seed;
+        binding.symbol = std::string(nid) + "#A#B";
+        binding.required = {"libSceAgc.prx", 0x209, "257/1", SymbolKind::function, binding.symbol};
+        binding.value = symbol->address;
+        binding.selected = Provider{binding.required, ProviderSource::runtime, binding.value};
+        check(checked_fallback_offer(binding.value, binding).nid == nid, "DMA binding");
+        binding.selected->identity.module = "libSceAgcDriver.prx";
+        stops("invalid_fallback_binding", [&] { checked_fallback_offer(binding.value, binding); });
+    }
     const auto compute = std::ranges::find(driver->exports, submit_acb_nid, &NativeExport::nid);
     check(compute != driver->exports.end() && compute->kind == SymbolKind::function &&
           compute->address == submit_acb_trap && compute->address < fallback_end,

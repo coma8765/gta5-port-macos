@@ -119,10 +119,15 @@ struct FallbackOffer {
 inline constexpr std::array<std::string_view, 3> scoped_double_nids{
     "pKwslsMUmSk", "HUbZmOnT-Dg", "nlaojL9hDtA" // fmod, atan2, round
 };
+// libSceAgc DcbDmaData, DmaDataPatchSetDstAddressOrOffset and
+// DmaDataPatchSetSrcAddressOrOffsetOrImmediate (ps5rs, 6122a08e).
+inline constexpr std::array<std::string_view, 3> scoped_dma_nids{
+    "WmAc2MEj6Io", "IxYiarKlXxM", "cdDRpqcFGbU"
+};
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + readonly_mutation_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + 10> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + scoped_dma_nids.size() + 10> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -157,6 +162,7 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : scoped_double_nids) out[i++] = {"libc.prx", "libc", nid};
     out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", scoped_agc_add_eq_event_nid};
     out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", submit_acb_nid};
+    for (auto nid : scoped_dma_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
     return out;
 }();
 inline constexpr uint64_t submit_acb_trap = fallback_base + 2 *
@@ -186,14 +192,7 @@ inline void offer_missing_calls(loader::LinkOptions& options) {
 
 // Called only after the live dispatcher has checked both the slot and
 // the guest return address. The trap index is the cached provider choice.
-inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMemory& memory,
-                                  uint64_t pc, const loader::Binding& b, const cpu::Registers& regs,
-                                  services::FallbackFiles* files = nullptr,
-                                  cpu::Engine* engine = nullptr, unsigned thread = 0,
-                                  services::Random* random = nullptr, uint64_t stdout_address = 0,
-                                  services::ScopedThreadAttrs* attrs = nullptr,
-                                  services::ScopedApr* apr = nullptr, services::ScopedEqueue* queues = nullptr,
-                                  uint64_t errno_address = scoped_errno_address) {
+inline const FallbackOffer& checked_fallback_offer(uint64_t pc, const loader::Binding& b) {
     using namespace loader;
     if (pc < fallback_base || pc >= fallback_end || (pc & 1))
         throw std::runtime_error("invalid_fallback_trap");
@@ -210,6 +209,19 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     if (provider.identifier != id.identifier || provider.module != id.module ||
         provider.kind != id.kind || provider.version != id.version || provider.abi != id.abi)
         throw std::runtime_error("invalid_fallback_binding");
+    return f;
+}
+
+inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMemory& memory,
+                                  uint64_t pc, const loader::Binding& b, const cpu::Registers& regs,
+                                  services::FallbackFiles* files = nullptr,
+                                  cpu::Engine* engine = nullptr, unsigned thread = 0,
+                                  services::Random* random = nullptr, uint64_t stdout_address = 0,
+                                  services::ScopedThreadAttrs* attrs = nullptr,
+                                  services::ScopedApr* apr = nullptr, services::ScopedEqueue* queues = nullptr,
+                                  uint64_t errno_address = scoped_errno_address) {
+    using namespace loader;
+    const auto& f = checked_fallback_offer(pc, b);
     if (f.library == "libSceSystemService") return scoped_system(f.nid, memory, regs);
     if (f.nid == services::scoped_agc_add_eq_event_nid ||
         std::ranges::count(services::scoped_equeue_nids, f.nid)) {

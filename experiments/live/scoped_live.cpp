@@ -1,6 +1,8 @@
 #include "scoped_live.hpp"
 #include "scoped_release.hpp"
 #include "scoped_packets.hpp"
+#include "scoped_dma.hpp"
+#include "scoped_patch.hpp"
 #include "scoped_video.hpp"
 #include "scoped_shader_image.hpp"
 #include "../gpu/save.hpp"
@@ -358,28 +360,40 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         return owns_shader_range(engine, mappings, heap, plan, address, length, code);
                     });
                 if (!value) ++progress.shader_calls;
-            } else if (b.required.module == "libSceAgc.prx" &&
-                       ((pc == user_trap + 198 && nid == event_write_nid) ||
-                        (pc == user_trap + 200 && nid == scratch_nop_nid) ||
-                        (pc == user_trap + 204 && nid == scratch_release_nid) ||
-                        (pc == user_trap + 214 && nid == acquire_nid))) {
-                // Scoped startup has no active scratch transaction. Encode into
-                // the guest DCB only. Execution and label writes belong to submit.
-                check(agc.initialized(), "invalid_agc_setup");
-                if (nid == event_write_nid) {
-                    value = scoped_event_write(engine, regs);
-                } else if (nid == scratch_nop_nid) {
-                    value = scoped_nop(engine, regs);
-                } else if (nid == scratch_release_nid) {
-                    value = agc_release_standalone(engine, regs);
-                    ++progress.release_packets;
-                } else {
-                    value = agc_acquire_standalone(engine, regs);
-                    ++progress.acquire_packets;
-                }
             } else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
                 value = agc.trinity(engine.memory(), regs.rdi);
-            else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
+            else if (b.required.module == "libSceAgc.prx") {
+                check(agc.initialized(), "invalid_agc_setup");
+                const ScopedStackBounds stack{context.worker.bottom, context.worker.top};
+                if (pc >= fallback_base && pc < fallback_end) {
+                    const auto& offer = checked_fallback_offer(pc, b);
+                    if (offer.nid == scoped_dma_nids[0]) value = scoped_dma_data(engine, regs, stack);
+                    else if (offer.nid == scoped_dma_nids[1]) value = scoped_patch_dma_dst(engine, regs);
+                    else if (offer.nid == scoped_dma_nids[2]) value = scoped_patch_dma_src(engine, regs);
+                    else throw std::runtime_error("unsupported_scoped_service");
+                    ++progress.fallback_calls;
+                } else if (pc == user_trap + 182 && nid == payload_nid)
+                    value = scoped_payload(engine, regs);
+                else if (pc == user_trap + 198 && nid == event_write_nid)
+                    value = scoped_event_write(engine, regs);
+                else if (pc == user_trap + 200 && nid == scratch_nop_nid)
+                    value = scoped_nop(engine, regs, stack);
+                else if (pc == user_trap + 202 && nid == scratch_write_nid)
+                    value = scoped_write_data(engine, regs, stack);
+                else if (pc == user_trap + 204 && nid == scratch_release_nid) {
+                    value = scoped_release_mem(engine, regs, stack);
+                    ++progress.release_packets;
+                } else if (pc == user_trap + 206 && nid == scratch_wait_nid)
+                    value = scoped_wait_reg_mem(engine, regs, stack);
+                else if (pc == user_trap + 210 && nid == patch_wait_nid)
+                    value = scoped_patch_wait(engine, regs);
+                else if (pc == user_trap + 212 && nid == patch_release_nid)
+                    value = scoped_patch_release(engine, regs);
+                else if (pc == user_trap + 214 && nid == acquire_nid) {
+                    value = agc_acquire_standalone(engine, regs);
+                    ++progress.acquire_packets;
+                } else throw std::runtime_error("unsupported_scoped_service");
+            } else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
                 value = video.dispatch(engine, mappings, nid, regs);
             else if (b.required.module == "libkernel.prx" && nid == scoped_usleep_nid) {
                 if (schedule.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
