@@ -301,6 +301,11 @@ if(PS5_FEXCORE)
                     "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regionsopt.py" "$<TARGET_FILE:fex_regionsopt_test>" --hot)
                 set_tests_properties(cpu.continuous_fex_hotregions PROPERTIES TIMEOUT 30)
             endif()
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" entrypair30
+                REGEX "^#define FEXCORE_CHECKED_ENTRYPAIR30_V1 ")
+            if(entrypair30)
+                ps5_continuous_case(fex_entrypair30)
+            endif()
             ps5_continuous_case(fex_guardcache)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" admission
                 REGEX "^#define FEXCORE_CHECKED_ADMISSION_V1 ")
