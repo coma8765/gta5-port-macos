@@ -1303,7 +1303,24 @@ struct FexExecutor::Impl {
             if (!next) return decline(Decline::code_fetch);
             const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
             if (*next == 0xcc) continue;
-            if (run.GuardExit == 3) {
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+            if (run.GuardExit == 4) {
+                // Checked FF /4 completed its single ordered RAM read and
+                // refunded the jump. Commit that exact target only after
+                // proving immutable guest text. Noncanonical, mutable and
+                // unbacked targets retain the reference fetch/fault order.
+                const auto target = run.BranchOperand;
+                if (target >= 4096 && target < (1ULL << 47) && memory.text(target)) {
+                    run.JumpPages[(target >> 12) & 63] = target & ~4095ULL;
+                    ++native;
+                    --r.remaining;
+                    r.pc = target;
+                    retries = 0;
+                    continue;
+                }
+            }
+#endif
+            if (run.GuardExit == 3 || run.GuardExit == 4) {
                 // A data-dependent refusal is not a decoder miss.
                 if (profile_vex) declined_key = leading_key(next, span);
                 return decline(Decline::unsupported);
@@ -1457,7 +1474,14 @@ struct FexExecutor::Impl {
 
 FexExecutor::FexExecutor(FexMemory& mem, bool aot) : impl(std::make_unique<Impl>(mem, aot)) {}
 FexExecutor::~FexExecutor() = default;
+void FexExecutor::invalidate_jump_pages() {
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+    std::memset(impl->hooks.run.JumpPages, 0, sizeof(impl->hooks.run.JumpPages));
+#endif
+}
+
 void FexExecutor::invalidate() {
+    invalidate_jump_pages();
     // Content-interned private bytes stay valid. Both positive and negative
     // guest-PC lookups, including cached branch edges, must be discarded.
     impl->slots.fill({});

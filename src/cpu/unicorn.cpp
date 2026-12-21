@@ -867,6 +867,7 @@ public:
         unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
 #ifdef PS5_FEXCORE
         if (shared_memory) {
+            if (executor) executor->invalidate_jump_pages();
             auto* bytes = shared_memory->map(address, size, flags);
             auto result = uc_mem_map_ptr(engine.get(), address, size, prot, bytes);
             if (result != UC_ERR_OK) {
@@ -962,6 +963,7 @@ public:
         finish_gpu_writes();
         checked.protect_data(engine.get(), address, size, flags);
 #ifdef PS5_FEXCORE
+        if (executor) executor->invalidate_jump_pages();
         if (shared_memory) shared_memory->protect(address, size, flags);
 #endif
     }

@@ -34,6 +34,7 @@ public:
     void select_fallback(Decline, Policy);
     void record_fallback(uint64_t instructions, uint64_t ns);
     void charge_invalid();
+    void invalidate_jump_pages();
     void invalidate();
     void frame(uint64_t);
     bool primary_execution() const;

@@ -1,0 +1,43 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -62,4 +62,7 @@
+   // One indirect operand across checked control-flow and stack guards.
+   uint64_t BranchOperand{};
++#define FEXCORE_CHECKED_JUMP_PAGES_V1 1
++  // Positive immutable guest text page bases. Zero is never a hit.
++  uint64_t JumpPages[64]{};
+ #define FEXCORE_CHECKED_PRECISE_POLLS_V1 1
+   // Compile-time policy. Invalidate old code before changing it.
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1883,9 +1883,28 @@
+       auto Hit = CreateNewCodeBlockAfter(GetCurrentBlock());
+       auto Miss = CreateNewCodeBlockAfter(Hit);
+-      CondJump(Bad, Miss, Hit, CondClass::NEQ);
++      const bool MemoryJump = Group == 4 && !Src.IsGPR();
++      auto* Run = CTX->SyscallHandler->GetCheckedRun();
++      if (MemoryJump) {
++        // Keep the local interval fast path. Outside it, compare the
++        // freshly loaded guest target with a positive page proof. Index
++        // only this private table, never host code or a guest address.
++        auto Probe = CreateNewCodeBlockAfter(Hit);
++        CondJump(Bad, Probe, Hit, CondClass::NEQ);
++        SetCurrentCodeBlock(Probe);
++        StartNewBlock();
++        Ref Target = _LoadMemGPR(Word, OperandSlot(), Word);
++        Ref Page = _And(Word, Target, Constant(~4095ULL));
++        Ref Slot = _Lshl(Word, _Bfe(Word, 6, 12, Target), Constant(3));
++        Ref Base = Constant(reinterpret_cast<uint64_t>(Run->JumpPages));
++        Ref Known = _LoadMemGPR(Word, Add(Word, Base, Slot), Word);
++        Ref Unknown = _Or(Word, _Xor(Word, Known, Page), Select01(Word, CondClass::EQ, Page, Constant(0)));
++        CondJump(Unknown, Miss, Hit, CondClass::NEQ);
++      } else {
++        CondJump(Bad, Miss, Hit, CondClass::NEQ);
++      }
+       SetCurrentCodeBlock(Miss);
+       StartNewBlock();
+       CheckedRefund(CheckedSuffix);
+-      _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->GuardExit)), Constant(3), Word);
++      _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->GuardExit)), Constant(MemoryJump ? 4 : 3), Word);
+       _StoreContextGPR(Word, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));
+       Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0});
