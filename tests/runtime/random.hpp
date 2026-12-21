@@ -19,6 +19,14 @@ inline void test_guest_rand() {
     b.symbol = b.required.identifier = b.selected->identity.identifier = "VPbJwTCgME0#A#B";
     if (services::rand_binding(b, trap)) throw std::runtime_error("srand accepted as rand");
 
+    if (!services::srand_binding(b, trap) || services::srand_binding(b, trap + 1))
+        throw std::runtime_error("wrong guest srand trap");
+    services::Random seeded;
+    seeded.seed(120);
+    if (seeded.next() != 644511035) throw std::runtime_error("wrong seeded guest rand");
+    seeded.seed(0);
+    if (seeded.next() != 0) throw std::runtime_error("wrong zero seed");
+
     // First six outputs from the default seed. Start another session midway.
     constexpr std::array<uint64_t, 6> expected{
         408024109, 11635919, 196474438, 117649705, 812669700, 553475508};

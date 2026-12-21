@@ -302,6 +302,7 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
     };
     static constexpr Import libc_and_platform[] = {
         {Service::random, services::rand_binding},
+        {Service::seed_random, services::srand_binding},
         {Service::port_info, services::ngs2_voice_get_port_info_binding},
         {Service::sampler_gain, services::ngs2_voice_run_binding},
         {Service::fill, services::memset_binding},
@@ -674,7 +675,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::powf:
             return run(services::powf_binding, [&](const auto& args) {
                 const auto [base, exponent] = engine.scalar_args(event.thread);
-                engine.set_scalar_result(event.thread, services::guest_powf(base, exponent));
+                // Live gameplay uses libc powf semantics, including zero bases and
+                // signed integer powers. Keep the bounded constructor checks separate.
+                engine.set_scalar_result(event.thread, dynamic_agc ? std::pow(base, exponent)
+                                                                  : services::guest_powf(base, exponent));
                 return args.rax;
             });
         case Service::sinf:
@@ -848,6 +852,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_dynamic_interpolant_shader");
                 return agc_pixel_mapping(engine, args.rdi, geometry, args.rdx);
             });
+        }
+        case Service::seed_random: {
+            const auto ok = run([&](const auto& args) {
+                random.seed(static_cast<uint32_t>(args.rdi));
+                return args.rax;
+            });
+            if (ok) ++continued_calls;
+            return ok;
         }
         case Service::random: {
             const auto ok = run([&](const auto&) { return random.next(); });

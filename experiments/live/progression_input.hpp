@@ -3,7 +3,7 @@
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
-enum class StepControl { invalid, advance, cross, stop, right, jump_right, left, hold_cross };
+enum class StepControl { invalid, advance, cross, stop, right, jump_right, left, hold_cross, wiggle };
 
 inline StepControl step_control(std::string_view text, std::string_view receipt) {
     const auto newline = text.find('\n');
@@ -12,6 +12,7 @@ inline StepControl step_control(std::string_view text, std::string_view receipt)
     const auto action = text.substr(0, newline);
     if (action == "advance") return StepControl::advance;
     if (action == "cross") return StepControl::cross;
+    if (action == "wiggle") return StepControl::wiggle;
     if (action == "left") return StepControl::left;
     if (action == "hold-cross") return StepControl::hold_cross;
     if (action == "right") return StepControl::right;
@@ -25,6 +26,10 @@ struct PadHold {
     unsigned remaining{};
     bool active() const { return remaining != 0; }
     void start(StepControl command) { action = command; remaining = 24; }
+    bool left() const {
+        return action == StepControl::left ||
+               (action == StepControl::wiggle && ((24 - remaining) / 4) % 2 == 0);
+    }
     bool retire() { return active() && --remaining == 0; }
 };
 

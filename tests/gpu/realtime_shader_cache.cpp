@@ -40,6 +40,56 @@ bool test_requests(const std::filesystem::path& directory) {
 }
 
 int main() {
+    // A legacy shader subtracts the exact original start. A smaller ID
+    // would wrap before modulo, even for a matching residue.
+    RealtimeShaderCacheEntries phases;
+    OrderedReplayArtifact legacy{};
+    legacy.draw.first_vertex = 10;
+    legacy.draw.vertex_count = 6;
+    legacy.basis_offset = 10;
+    phases.remember("old", legacy);
+    phases.index_range("triangles", "old");
+    if (!phases.lookup_range("triangles", 13, 9) || phases.lookup_range("triangles", 7, 6) ||
+        phases.lookup_range("triangles", 11, 6) || phases.lookup_range("triangles", 10, 4) ||
+        phases.lookup_range("triangles", 10, 0) || phases.lookup_range("other", 10, 6) ||
+        phases.lookup_range("triangles", INT32_MAX, 3)) return 23;
+    auto canonical = legacy;
+    canonical.basis_offset = 1;
+    phases.remember("canonical", canonical);
+    phases.index_range("triangles", "canonical");
+    phases.index_range("triangles", "old");
+    std::string source;
+    if (!phases.lookup_range("triangles", 1, 3, &source) || source != "canonical") return 24;
+    canonical.basis_offset = 2;
+    phases.remember("wrong", canonical);
+    phases.index_range("triangles", "wrong");
+    if (phases.lookup_range("triangles", 2, 3)) return 25;
+    canonical.draw.first_vertex = 5;
+    phases.remember("second", canonical);
+    phases.index_range("triangles", "second");
+    if (!phases.lookup_range("triangles", 2, 3) || !phases.lookup_range("triangles", 4, 3)) return 26;
+    canonical.storage = OrderedStorageRange{};
+    if (canonical.accepts_range(5, 6)) return 27;
+
+    // Unrecognized rewrites and storage proofs remain exact-only.
+    RealtimeShaderCacheEntries ranges;
+    ranges.reserve_seeds(1023);
+    OrderedReplayArtifact fixed{};
+    ranges.remember("lowered", fixed);
+    ranges.index_range("family", "lowered");
+    if (ranges.lookup_range("family")) return 19;
+    fixed.range_independent = true;
+    fixed.storage = OrderedStorageRange{};
+    ranges.remember("proof", fixed);
+    ranges.index_range("family", "proof");
+    if (ranges.lookup_range("family")) return 20;
+    fixed.storage.reset();
+    ranges.remember("ordinary", fixed);
+    ranges.index_range("family", "ordinary");
+    if (!ranges.lookup_range("family") || ranges.lookup_range("different")) return 21;
+    ranges.remember("other", {});
+    if (ranges.lookup_range("family")) return 22;
+
     RealtimeShaderCacheEntries cache;
     for (size_t i = 0; i < 1022; ++i)
         if (!cache.seed(std::to_string(i), {})) return 1;
@@ -79,6 +129,15 @@ int main() {
     const auto* replacement = extended.lookup("replacement");
     if (extended.lookup("cold") || !extended.lookup("4094") || !replacement ||
         replacement->shared_draw != shared.shared_draw || extended.size() != 4096) return 15;
+
+    RealtimeShaderCacheEntries lazy;
+    lazy.reserve_seeds(1023);
+    lazy.remember("a", {});
+    lazy.remember("b", {});
+    if (lazy.lookup("a") || !lazy.lookup("b")) return 16;
+    for (size_t i=0; i<1023; ++i)
+        if (!lazy.seed(std::to_string(i), {})) return 17;
+    if (lazy.size() != 1024 || !lazy.lookup("b")) return 18;
 
     char root[] = "shader-cache-XXXXXX";
     if (!mkdtemp(root)) return 10;

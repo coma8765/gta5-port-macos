@@ -1,4 +1,6 @@
 #include "live.hpp"
+#include "window.hpp"
+#include "window_audio.hpp"
 #include "ps5/cpu.hpp"
 #include "scoped_live.hpp"
 #include "gpu_launch.hpp"
@@ -72,9 +74,10 @@ bool qualify(bool pad) {
 }
 
 ps5::runtime::live_profile::RealtimeOptions realtime_options(
-        int argc, char** argv, const ps5::runtime::live_profile::GpuLaunch& launch) {
+        int argc, char** argv, const ps5::runtime::live_profile::GpuLaunch& launch, bool window) {
     ps5::runtime::live_profile::RealtimeOptions options;
     options.shader_library = launch.library;
+    std::optional<bool> shader_prep;
     bool frame_limit_set = false, lag_set = false;
     for (int index = launch.first_option; index < argc; ++index) {
         const std::string_view option{argv[index]};
@@ -99,6 +102,15 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
             if (parsed.ec != std::errc{} || parsed.ptr != end || !options.frames)
                 throw std::invalid_argument("invalid_realtime_frame_limit");
             frame_limit_set = true;
+        } else if ((option == "--experimental-shader-prep" || option == "--no-shader-prep") &&
+                   !shader_prep.has_value()) {
+            shader_prep = option != "--no-shader-prep";
+        } else if (option == "--shader-store" && options.shader_store.empty() &&
+                   index + 1 < argc && std::filesystem::path(argv[index + 1]).is_absolute()) {
+            options.shader_store = argv[++index];
+        } else if (option == "--shader-exporter" && options.shader_exporter.empty() &&
+                   index + 1 < argc && *argv[index+1] && !std::string_view(argv[index+1]).starts_with("--")) {
+            options.shader_exporter = argv[++index];
         } else if (option == "--shader-requests" && options.shader_requests.empty() &&
                    index + 1 < argc && *argv[index + 1] &&
                    !std::string_view(argv[index + 1]).starts_with("--")) {
@@ -131,6 +143,9 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
     if ((!options.gameplay_directory.empty() && (!options.headless_audio || options.pad_stdin)) ||
         ((options.extended_after || options.compact_readbacks || options.benchmark_advance) && options.gameplay_directory.empty()))
         throw std::invalid_argument("invalid_realtime_gameplay_configuration");
+    options.prepare_shaders = ps5::runtime::live_profile::shader_preparation(
+        options.worker_optimizations, !options.shader_exporter.empty(),
+        window && options.shader_requests.empty(), shader_prep);
     return options;
 }
 
@@ -381,7 +396,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 }
 }
 
-int main(int argc, char** argv) {
+static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window* window) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
     if ((argc == 3 || (argc == 5 && std::string_view(argv[3]) == "--capture-submission")) &&
@@ -401,10 +416,20 @@ int main(int argc, char** argv) {
         launch = ps5::runtime::live_profile::select_launch(argc, argv, LIVE_BUILD);
         if (launch.fexcore && !ps5::cpu::fexcore_available())
             throw std::invalid_argument("fexcore_unavailable");
-        if (launch.realtime) realtime_config = realtime_options(argc, argv, launch);
+        if (launch.realtime) realtime_config = realtime_options(argc, argv, launch, window != nullptr);
     } catch (const std::invalid_argument& error) {
         std::cerr << "reason=" << error.what() << '\n';
         return 2;
+    }
+    if (!realtime_config.shader_store.empty() && !realtime_config.prepare_shaders) return 2;
+    if (!realtime_config.shader_exporter.empty() && ((!window && !realtime_config.benchmark_advance) || realtime_config.shader_requests.empty()))
+        return 2;
+    if (window) {
+        if (!launch.realtime || realtime_config.pad_stdin || !realtime_config.gameplay_directory.empty())
+            return 2;
+        realtime_config.window = window;
+        if (std::find(argv + launch.first_option, argv + argc, std::string_view("--realtime-frames")) == argv + argc)
+            realtime_config.frames = 1'000'000;
     }
     if (launch.legacy) {
         // Remove only the selector, preserving the original positional parser and argv terminator.
@@ -443,7 +468,8 @@ int main(int argc, char** argv) {
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
         std::cerr << "usage: ps5_live IMAGE --execute-scoped [--capture-submission NEW_FILE]\n       ps5_live IMAGE MODE [--experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
-        std::cerr << "  --execute-launch [--experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--headless-audio] [--pad-stdin]\n";
+        std::cerr << "  --execute-launch [--experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--no-shader-prep] [--headless-audio] [--pad-stdin]\n";
+        std::cerr << "  --window IMAGE --execute-launch [--experimental-fexcore] --shader-library DIR [--headless-audio] [--shader-requests NEW_DIR --shader-exporter DIR] [--shader-store ABS_DIR | --no-shader-prep] [--realtime-frames N]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";
         std::cerr << "  --execute-launch [--experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] --legacy-gpu-support [original launch options]\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
@@ -460,6 +486,7 @@ int main(int argc, char** argv) {
     limits.experimental_arm64_batches = launch.arm64_batches;
     limits.experimental_native_blocks = launch.native_blocks;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
+    if (window) limits.pad_input = ps5::macos::pad_source(window->pad);
     if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;
         if (runtime) {
@@ -484,7 +511,7 @@ int main(int argc, char** argv) {
     std::stop_source cancel;
     std::jthread monitor([&](std::stop_token done) {
         while (!done.stop_requested()) {
-            if (interrupted || (channel && channel->cancelled())) {
+            if (interrupted || (window && window->closed) || (channel && channel->cancelled())) {
                 cancel.request_stop();
                 break;
             }
@@ -539,6 +566,14 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    std::optional<ps5::runtime::live_profile::WindowAudio> audio;
+    if (window && !limits.headless_audio) {
+        audio.emplace(*window);
+        if (audio->ready()) {
+            limits.audio_room = [&] { return audio->room(); };
+            limits.audio_sink = [&](std::span<const int16_t> pcm) { audio->submit(pcm); };
+        } else limits.headless_audio = true;
+    }
     auto report = ps5::runtime::live(argv[1], mode, limits);
     const char* file_status = "none";
     std::string receipt;
@@ -554,6 +589,8 @@ int main(int argc, char** argv) {
         }
     }
     print(report, file_status, user_initiated, receipt);
+    if (window && window->closed && report.unchanged == true && report.result.reason == "cancelled")
+        return 0;
     if (realtime)
         return std::cout && report.unchanged == true && report.result.reason == "live_frame_limit" &&
                (report.result.submissions_returned == realtime_config.frames ||
@@ -562,4 +599,14 @@ int main(int argc, char** argv) {
         return std::cout && report.unchanged == true && report.result.reason == "live_submission_stopped" ? 0 : 1;
     return std::cout && report.unchanged == true &&
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--window") {
+        std::move(argv + 2, argv + argc + 1, argv + 1);
+        return ps5::runtime::live_profile::run_window([&](auto& window) {
+            return launch_live(argc - 1, argv, &window);
+        });
+    }
+    return launch_live(argc, argv, nullptr);
 }

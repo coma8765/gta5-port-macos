@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/bounded.hpp"
+#include "window.hpp"
 #include "runtime/submission_registration.hpp"
 
 #include <memory>
@@ -49,10 +50,12 @@ struct RealtimeCompletion {
     uint64_t prefix_encode_us{}, gpu_overlap_us{};
     bool split{};
     uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
+    DisplayFrame display{};
 };
 
 // Called on a serial worker. The submission and its bytes remain valid until
 // this function returns. Return only after Metal has completed successfully.
+using RealtimePrepare = std::function<void(const RealtimeSubmission&, std::stop_token)>;
 using RealtimeRender = std::function<RealtimeCompletion(const RealtimeSubmission&, std::stop_token)>;
 
 struct RealtimeFrameTiming {
@@ -67,6 +70,8 @@ struct RealtimeFrameTiming {
     bool split{};
     uint64_t join_ns{};
     uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
+    DisplayFrame display{};
+    uint64_t shader_prepare_us{};
 };
 using RealtimeFrameObserver = std::function<void(const RealtimeFrameTiming&, std::span<const uint8_t>, const Result&)>;
 
@@ -77,7 +82,7 @@ class RealtimeProgression {
     std::shared_ptr<State> state;
 
 public:
-    explicit RealtimeProgression(RealtimeRender, RealtimeFrameObserver = {});
+    explicit RealtimeProgression(RealtimeRender, RealtimeFrameObserver = {}, RealtimePrepare = {});
     ~RealtimeProgression();
     SubmissionDisposition submit(const Result&, cpu::Engine&, std::stop_token, bool defer = false);
 };

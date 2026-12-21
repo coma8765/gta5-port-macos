@@ -32,9 +32,11 @@ struct FrameCpuSlice {
     std::chrono::milliseconds timeout;
 };
 
+inline constexpr FrameCpuSlice loading_slice{2'000'000, std::chrono::seconds(120)};
+
 inline FrameCpuSlice frame_cpu_slice(FrameCpuSlice regular, std::optional<gpu::Word> extended_after,
                                      gpu::Word completed_sequence) {
-    if (extended_after == completed_sequence) return {2'000'000, std::chrono::seconds(120)};
+    if (extended_after == completed_sequence) return loading_slice;
     return regular;
 }
 
@@ -59,10 +61,14 @@ struct Limits {
     bool experimental_arm64_batches{};
     bool experimental_native_blocks{};
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
+    // On the guest thread only. Signed stereo 48 kHz, borrowed for this call.
+    std::function<void(std::span<const int16_t>)> audio_sink;
+    std::function<size_t()> audio_room;
     bool optimize_guest_cpu{}; // Enable guarded loop batching after the first live submission.
     bool fast_live_service_ret{}; // Opt in only with the experimental realtime launch.
     bool optimize_live_capture{}; // Reuse reduction of identical, freshly captured inputs.
     bool profile_live_cpu{}; // Collect phase timings in the synchronous submission callback.
+    bool interactive_loading{}; // A manual level transition can occur at any frame.
     std::optional<gpu::Word> extended_cpu_after_submission; // One verified stepped continuation.
 };
 

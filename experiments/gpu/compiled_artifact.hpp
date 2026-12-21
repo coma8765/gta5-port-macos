@@ -26,13 +26,27 @@ struct OrderedReplayArtifact {
     // For shared replay only, draw holds the live packet identity and
     // shared_draw owns both immutable modules from the validated import.
     std::shared_ptr<const CompiledDraw> shared_draw{};
+    // Only set by the verified pack importer for unmodified, range-independent modules.
+    bool range_independent{};
+    // Validated constant in the triangle basis expression, including legacy packs.
+    std::optional<Word> basis_offset{};
+
+    bool accepts_range(Word first, Word count) const {
+        if (storage) return false;
+        if (!basis_offset) return range_independent;
+        // VertexID starts at first. Unsigned subtraction must not wrap:
+        // 2^32 is not divisible by three.
+        return !range_independent && count && count % 3 == 0 && first <= INT32_MAX &&
+               count <= INT32_MAX - first && first >= *basis_offset && (first - *basis_offset) % 3 == 0;
+    }
 };
 
 // Import verified shader artifacts before live replay begins. The resolver
 // checks draw identity and guest resources again for every live submission.
 std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
     const SubmissionCapture&, std::span<const uint8_t> bytes, const char* manifest_path,
-    const char* pack_path, const char* storage_proof_path = nullptr);
+    const char* pack_path, const char* storage_proof_path = nullptr,
+    const char* expected_pack = nullptr, const char* expected_toolchain = nullptr);
 
 struct OrderedReplayBacking {
     std::array<Word, 8> descriptor;
@@ -52,6 +66,7 @@ struct OrderedReplayInput {
     std::span<const OrderedReplayAttachment> initial_attachments;
     bool async_gpu{};
     const metal::AdmittedFrame* admitted{};
+    bool display{};
 };
 
 struct OrderedReplayResource {
@@ -76,6 +91,8 @@ struct OrderedReplayCompletion {
     std::span<const uint8_t> rgba;
     // Owns RGBA and guest resource bytes for as long as they can be observed.
     std::shared_ptr<const void> byte_storage;
+    std::shared_ptr<const void> display_buffer;
+    size_t display_offset{};
     uint64_t plan_us{}, encode_us{}, wait_us{}, gpu_us{}, readback_us{};
     uint64_t gpu_commit_ns{}, gpu_complete_ns{};
     uint64_t prefix_encode_us{}, gpu_overlap_us{};

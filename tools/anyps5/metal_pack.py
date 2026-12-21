@@ -289,7 +289,7 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
     if assembler is not None:
         toolchain["spirv_assembler_sha256"] = sha(assembler.read_bytes())
         toolchain["spirv_disassembler_sha256"] = sha(disassembler.read_bytes())
-        toolchain["barycentric_lowering"] = "perspective_triangle_list_basis"
+        toolchain["barycentric_lowering"] = "perspective_triangle_list_phase_v1"
     if inline_precise:
         toolchain["precise_arithmetic"] = "inline_no_contraction_v1"
     if constant_fragment_buffers:
@@ -349,7 +349,11 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
             return state
 
         def lower(stage, result, lowering):
-            recipe = sha(json_bytes([stage, result["module_sha256"], lowering]))
+            # Keep exact ranges in both manifests, outside the shader recipe.
+            shape = {k: v for k, v in lowering.items() if k not in ("vertex_start", "vertex_count")}
+            if stage == "fragment":
+                del shape["basis_offset"]
+            recipe = sha(json_bytes([stage, result["module_sha256"], shape]))
             if recipe not in lowered:
                 text_in, text_out = (snapshot / f"{recipe}-{ext}.spvasm" for ext in ("in", "out"))
                 run(disassembler, "--raw-id", snapshot / result["module"], "-o", text_in)

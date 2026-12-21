@@ -11,12 +11,18 @@ void check(bool ok) {
 
 struct Memory : cpu::GuestMemory {
     std::vector<uint8_t> bytes = std::vector<uint8_t>(80);
+    uint64_t pcm_base{};
+    std::array<int16_t, 528> pcm{};
     uint64_t protected_address{};
     bool writable{true};
     unsigned writes{};
 
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
         if (address > UINT64_MAX - out.size()) return cpu::CopyResult::overflow;
+        if (pcm_base && address >= pcm_base && address + out.size() - pcm_base <= sizeof(pcm)) {
+            std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(pcm.data()) + (address - pcm_base), out.size());
+            return cpu::CopyResult::ok;
+        }
         if (address + out.size() > bytes.size()) return cpu::CopyResult::unmapped;
         std::copy_n(bytes.data() + address, out.size(), out.data());
         return cpu::CopyResult::ok;
@@ -770,6 +776,47 @@ void create_checks() {
     check(!headless_run());
     check(!system.voice_get_port_info(mem, 0x1000, 0, scratch + 160, 24));
     check(uint32_t(word(scratch + 160)) == UINT32_MAX);
+
+    // The optional host mix reads the checked direct blocks, while guest
+    // output stays silent. Mono runs at 1.5x and the stereo loop at 1x.
+    mem.pcm_base = data - 1024;
+    mem.pcm[0] = 1000;
+    mem.pcm[1] = 2000;
+    mem.pcm[2] = 4000;
+    mem.pcm[512] = 100;
+    mem.pcm[513] = -100;
+    mem.pcm[514] = INT16_MAX;
+    mem.pcm[515] = INT16_MIN;
+    put(event, uint64_t{0x400} << 32 | 2);
+    put(event + 8, 1);
+    check(!headless_run());
+    std::vector<int16_t> stereo;
+    system.set_audio_sink([&](std::span<const int16_t> pcm) { stereo.assign(pcm.begin(), pcm.end()); });
+    put(scratch + 200, 1023);
+    fails("invalid_ngs2_silent_output", render_silence);
+    check(stereo.empty());
+    put(scratch + 200, 1024);
+    check(!render_silence());
+    check(std::ranges::all_of(std::span(mem.bytes).subspan(scratch + 256, 1024), [](auto v) { return !v; }));
+    check(stereo.empty());
+    check(!headless_run());
+    system.render_audio(mem, direct);
+    check(system.voice_playing(0x1000));
+    check(stereo.size() == 512 && stereo[0] == 768 && stereo[1] == 512);
+    check(stereo[2] == INT16_MAX && stereo[3] == INT16_MIN);
+    check(stereo[16] == 128 && stereo[17] == -128);
+    mem.pcm[514] = mem.pcm[515] = 0;
+    check(!headless_run());
+    system.render_audio(mem, direct);
+    check(stereo[2] == 1920 && stereo[3] == 1920);
+    put(event + 8, 16);
+    check(!headless_run());
+    system.render_audio(mem, direct);
+    check(stereo[0] == 128 && stereo[1] == -128 && stereo[2] == 0 && stereo[3] == 0);
+    mem.pcm_base = 0;
+    system.render_audio(mem, direct);
+    check(std::ranges::all_of(stereo, [](auto v) { return !v; }));
+    system.set_audio_sink({});
 
     Ngs2 fresh;
     check(!fresh.mastering_gain(0));

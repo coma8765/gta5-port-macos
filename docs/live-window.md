@@ -1,0 +1,150 @@
+# Native interactive window on Apple silicon
+
+From the repository root, point REALTIME_ROOT at the prepared realtime-33ms
+bundle with the optimized, patched ARM64 Unicorn archive, collector and Vorbis
+sources. The default is ../realtime-33ms. The helper pins the include and
+library paths and checks required ARM64 symbols. Use a trusted Release bundle
+since symbol checks alone cannot establish how a prebuilt library was optimized.
+
+```sh
+JOBS=6 tools/build_live_window.sh
+build-live-window/ps5_live --window "$IMAGE" --execute-launch --shader-library "$SHADERS"
+```
+
+For shader misses, optionally supply a **trusted local exporter**. This
+executes the exporter's Python and shell tools with your permissions. Use a
+fresh private requests directory under an existing parent for each run.
+
+```sh
+RUN=$(mktemp -d)
+build-live-window/ps5_live --window "$IMAGE" --execute-launch \
+  --shader-library "$SHADERS" --shader-requests "$RUN/requests" \
+  --shader-exporter "$EXPORTER" >"$RUN/guest.json" 2>"$RUN/live.log"
+```
+
+The window prefers the built-in display. It starts with manual input, stereo audio,
+ARM64 batching, asynchronous GPU execution and one frame of lag. The normal
+build qualification runs at launch and can take several minutes. The first
+WINDOW first_presented line in stderr confirms a displayed drawable. For a
+bounded measurement append `--realtime-frames 1050`. The interactive default
+limit is 1,000,000 frames. Close the window to stop.
+
+Use arrows or WASD to move. Space, Return and Z confirm or jump. X backs out,
+C and V trigger actions, and Escape opens options. Losing focus clears keys.
+Input events go directly to the pad channel.
+
+The display borrows the packed guest writeback buffer until Metal completes.
+Its preview is capped at 960 × 540 and scaled to the window. A full display
+queue or occlusion can skip a preview while guest execution continues. There
+are no frame files or per-frame child processes on the normal path. Indexed
+shader packs load and validate on demand unless the index is prepared.
+
+## Shader preparation
+
+Optimized windows and scripted realtime runs with a trusted exporter prepare
+shaders before rendering by default. A window with only a shader library
+can also preload a prepared index. Manual request directories without an
+exporter retain the original full-frame handoff.
+
+To prewarm a library from trusted earlier runs, create a separate index.
+Use a reference frame directory containing `pack/pack.json` from the same
+exporter you plan to use. Repeat `--store` for additional private stores.
+
+```sh
+python3 -B tools/anyps5/prepare_shader_index.py --base "$SHADERS" \
+  --reference "$TRUSTED_EXPORT_DIRECTORY" --store "$HOME/.ps5-live-shaders" \
+  --output "$PREPARED_INDEX"
+SHADERS="$PREPARED_INDEX"
+```
+
+The prepared index moves pack validation to startup. It references the
+original files, so keep the source directories. Metal still creates pipeline
+states on demand. Regenerate the index if its pinned packs change.
+
+Use a trusted exporter, a fresh private request directory per run and a persistent
+private directory owned by the current user. Keep both the saved requests and
+their exporter workspaces. The store indexes their files by reference.
+
+```sh
+umask 077
+RUN=$(mktemp -d)
+build-live-window/ps5_live --window "$IMAGE" --execute-launch \
+  --shader-library "$SHADERS" --shader-requests "$RUN/requests" \
+  --shader-exporter "$EXPORTER" \
+  --shader-store "$HOME/.ps5-live-shaders"
+```
+
+The optional store uses absolute paths. It preloads verified packs in the
+background. To start from a completed full-export session, build the
+`realtime_shader_keys` target and run
+
+```sh
+python3 tools/anyps5/seed_window_store.py \
+  --keys build-live-window/experiments/gpu/realtime_shader_keys \
+  --index "$SHADERS" --requests "$PREVIOUS_RUN/requests" \
+  --store "$HOME/.ps5-live-shaders"
+```
+
+Only index trusted local artifacts. A digest check detects a changed file
+but cannot authenticate a library. Missing or stale entries fall back to
+normal resolution. Startup keys take priority. Reuse across vertex ranges
+requires matching compiler inputs. Storage proofs and unrecognized rewrites
+stay exact-only. Triangle-list basis reuse also checks the generated expression,
+interpolation, complete triangles, starting residue and unsigned bounds.
+Only prepared sources pinned to the selected compiler can supply sibling
+ranges at startup. When a fresh export
+serves an additional range, the store records that specific target and the
+source pack digest. Restoring it requires revalidating both the compiler
+inputs and the current draw. Restored targets cannot create new aliases.
+
+A preparation thread resolves each submission before handing it to Metal.
+For a miss it requests only distinct missing draws, preserving command offsets
+and verifying each selected shader key against the original. A failed projection
+falls back to the original full-frame exporter. Only the original commands
+are rendered. A genuinely new shader can still stall the dependent frame.
+The single outstanding ticket and guest write fences remain in force.
+
+Use `--no-shader-prep` without `--shader-store` for the original path.
+Disabling worker optimizations also disables automatic preparation.
+The older `--experimental-shader-prep` spelling remains available for
+explicit opt-in. Verification mode retains its existing renderer. For
+scripted measurements use the same exporter and requests options with
+`--realtime-gameplay` and `--benchmark-advance` in headless realtime mode.
+Set `PS5_BENCHMARK_FRAME_DIGEST=1` for SHA-256 readback checks from frame 1804.
+Include `shader_prepare_us` alongside `renderer_us` when comparing worker
+times. `RT_SHADER_PREP` reports the number of exported draws and preparation
+time on misses. Measure fresh FPS from completion timestamps.
+
+## Audio
+
+Window sessions use the default macOS output device. Pass `--headless-audio`
+to run silently. If Core Audio cannot start, the app reports the failure and
+continues silently. The game’s 48 kHz sampler voices feed a bounded stereo
+queue with pitch, looping, per-voice and submixer gains. Spatial processing
+and reverb are not implemented. The guest-side output buffer remains silent.
+
+Audio pending changes to Stereo 48 kHz once the device callback has consumed
+the first nonzero sample. Slow guest execution and shader stalls can cause
+gaps. On exit, the AUDIO summary reports stereo frames accepted, consumed,
+dropped on overflow and filled with silence on underrun.
+
+## Timing
+
+- FPS counts actual drawable presentations over elapsed wall time, including stalls.
+- Guest CPU is elapsed guest and service time, including waits. GPU is the
+  renderer's reported Metal duration. Neither is a utilization percentage.
+- Shader stalls include pack validation and shader requests. The HUD shows
+  active wait time separately from the cumulative completed wait time.
+- The final WINDOW line on stderr gives average CPU enqueue, encode, drawable
+  wait and amortized HUD update costs in microseconds per encoded frame.
+  The p95 covers encoding plus drawable wait in 10 µs buckets capped at 10 ms.
+  The two ge_2ms counters count slow CPU encode/wait and display GPU samples.
+  Display GPU duration uses valid Metal command timestamps. These workloads
+  overlap. They exclude OS composition and do not measure input-to-photon latency.
+
+After closing a continuously visible session, run
+`awk -f tests/integration/animal_well/check_window.awk "$RUN/live.log"`.
+Exit 0 means average CPU and display GPU work summed to less than 2 ms.
+Exit 1 means the mean missed that budget. Exit 2 indicates an incomplete
+measurement or skipped/failed encoding. Check the shown count separately
+since a committed drawable may never reach the display.

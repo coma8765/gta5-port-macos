@@ -213,7 +213,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                            sampler + sampler_create + rack_info + voice + control + run +
                            std::ranges::count_if(adapters, [&](const Adapter& a) {
                                return a.since > Through::voice_run && a.since <= through && a.since != Through::reader_free &&
-                                      (a.nid != wait_safe_nid || prep.limits.dynamic_agc);
+                                      (prep.limits.dynamic_agc ||
+                                       (a.nid != wait_safe_nid && a.nid != services::srand_nid));
                            });
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
@@ -222,7 +223,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
     auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression,
-                                                         prep.limits.headless_audio));
+                                                         prep.limits.headless_audio || bool(prep.limits.audio_sink)));
     constexpr std::array optional_progression_imports{
         std::pair{pad_reset_light_bar_trap, services::pad_reset_light_bar_binding},
         std::pair{ngs2_voice_state_flags_trap, services::ngs2_voice_get_state_flags_binding},
@@ -283,6 +284,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         require(opcode == 0xcc && binding->type == 7, "invalid_stop_trap");
     }
     if (prep.limits.dynamic_agc) {
+        const auto seed = startup.targets.find(srand_trap);
+        require(seed != startup.targets.end() && !startup.targets.contains(srand_trap + 1) &&
+                    services::srand_binding(*seed->second, srand_trap), "unexpected_srand_import");
+        engine->write(srand_trap + 1, std::array<uint8_t, 1>{0xc3});
         const auto it = startup.targets.find(user_trap + 224);
         require(it != startup.targets.end() && it->second->symbol == std::string(wait_safe_nid) + "#B#C" &&
                     wait_safe_binding(*it->second, user_trap + 224),

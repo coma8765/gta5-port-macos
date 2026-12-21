@@ -98,6 +98,14 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator):
             assert row[name] == source[name]
         assert row["source_status"] == source["status"]
         assert row["input_diagnostics"] == source["missing_or_unsupported_inputs"]
+        if "barycentric_lowering" in row:
+            rule = row["barycentric_lowering"]
+            assert rule["vertex_start"] == source["first_vertex"]
+            assert rule["vertex_count"] == source["vertex_count"]
+            assert rule["kind"] == "perspective_triangle_list_basis"
+            assert rule["interpolation"] == "center_perspective"
+            if pack["toolchain"]["barycentric_lowering"] == "perspective_triangle_list_phase_v1":
+                assert rule["basis_offset"] == source["first_vertex"] % 3
         stages.update(row.get("unlowered_stage_keys", []))
         for stage in ("vertex", "fragment"):
             result = row[stage]
