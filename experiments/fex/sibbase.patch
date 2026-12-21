@@ -1,0 +1,11 @@
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -333,3 +333,8 @@
+       Operand->Data.SIB.Index = MapModRMToReg(IndexREX, SIB.index, false, false, IsIndexVector, false, InvalidSIBIndex);
+       Operand->Data.SIB.Base = MapModRMToReg(BaseREX, SIB.base, false, false, false, false, ModRM.mod == 0 ? 0b101 : 16);
++      // The disp32-only base sentinel is decoded before REX.B/VEX.B.
++      // The index extension remains independent, including R12.
++      if (BaseREX && ModRM.mod == 0 && SIB.base == 0b101 && CTX->SyscallHandler->GetCheckedRun()) {
++        Operand->Data.SIB.Base = FEXCore::X86State::REG_INVALID;
++      }
+     }
