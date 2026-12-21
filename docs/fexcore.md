@@ -124,6 +124,13 @@ and the destructive divide alias stay on the compatibility path. Helper
 instructions, direct jump bookkeeping and runtime services are excluded
 from the FEX instruction numerator.
 
+Rebuild the checked FEX dependency in a fresh prefix for the corrected
+VEX.128 ADDPS, SUBPS and MULPS forms, VSUBSS and memory VMULSS. These
+use VEX.vvvv for the left operand, merge scalar lanes from that register
+and clear the destination YMM high half. Native lowering requires sticky
+precision and bounded inputs. A declined operation retains the original
+MXCSR and fault checks on the compatibility path.
+
 ## Ahead-of-time experiment
 
 [The AOT fork](https://github.com/nikitaclicks/FEX-AOT/tree/8456f86d0acb6d542adf6fce4ee30f48709cf785)

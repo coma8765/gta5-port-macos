@@ -19,6 +19,9 @@
 #if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VADDSS_MEM_V1)
 #error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for memory VADDSS support"
 #endif
+#if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VEX_FLOAT_V1)
+#error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for VEX single arithmetic"
+#endif
 #include <charconv>
 #include <chrono>
 #include <mach/mach_time.h>
@@ -538,7 +541,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                     b.fp = decode_legacy_float({p, left}, access);
                     if (b.fp.length) {
                         b.regs.read = access.inputs;
-                        if (!b.fp.legacy_arithmetic) b.zero_high = 1u << b.fp.dest;
+                        if (b.fp.opcode == 0x2a) b.zero_high = 1u << b.fp.dest;
                         if (access.length) b.accesses[b.nmem++].op = access;
                     }
                 }
@@ -2173,10 +2176,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if ((mxcsr & ~63u) != 0x1f80) return decline(Decline::fp_mode);
             if (b.fp.packed) {
                 const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
-                if (!b.fp.packed_memory(s.xmm.sse.data, host)) return decline(Decline::fp_input);
+                if (!b.fp.packed_memory(s.xmm.sse.data, host, mxcsr)) return decline(Decline::fp_input);
                 ++x.packed_ops;
                 ++x.loads;
-            } else if (b.fp.memory_add) {
+            } else if (b.fp.memory_binary) {
                 // A direct m32 source has no temporary XMM register to retire.
                 const uint64_t loaded = FexAddress::capture(reinterpret_cast<const uint8_t*>(values[0]), false);
                 if (!b.fp.execute(s.xmm.sse.data, mxcsr, &loaded)) return decline(Decline::fp_input);
