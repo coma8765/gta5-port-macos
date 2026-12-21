@@ -100,7 +100,7 @@ int main() try {
             }
             if (fault) {
                 if (result.reason != Reason::fault || result.state.rip != entry + 3 || result.state.rax ||
-                    !result.fault_address) throw std::runtime_error("double fault");
+                    result.fault_address != address) throw std::runtime_error("double fault");
                 return;
             }
             if (result.reason != Reason::service || result.trap_pc != trap || result.state.rax)
