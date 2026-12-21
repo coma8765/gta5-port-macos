@@ -149,6 +149,22 @@ class FallbackTests(unittest.TestCase):
                          dict(calls=1, instructions=4.5, ns=10, instruction_fraction=.75,
                               time_fraction=.5))
 
+    def test_coverage_metrics(self):
+        stats = bench.steady(self.legacy + self.samples, 1, 3)
+        rows = [[2, 15, 6, .4], [3, 15, 6, .4]]
+        report = bench.coverage_metrics(stats, rows)
+        self.assertEqual(report["timing"], "excluded")
+        self.assertEqual(report["native_fraction"], .4)
+        self.assertEqual(report["diagnostic_fex_time_fraction"], .25)
+        self.assertEqual(report["diagnostic_fallback_time_fraction"], .5)
+        self.assertEqual(report["per_frame"]["charged"], 15)
+        self.assertEqual(report["frames_at_95"], 0)
+        self.assertEqual(bench.coverage_metrics(stats, [[2, 20, 19, .95]])["frames_at_95"], 1)
+        with self.assertRaises(ValueError):
+            bench.coverage_metrics(stats, [[2, 0, 0, 0]])
+        with self.assertRaises(ValueError):
+            bench.coverage_metrics(bench.steady(self.legacy, 1, 3), rows)
+
     def test_dispatch(self):
         legacy = bench.steady(self.legacy, 1, 3)
         self.assertNotIn("chained", legacy)

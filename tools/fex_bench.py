@@ -269,6 +269,24 @@ def score(args, peers, rss):
     print(json.dumps(report, indent=2))
 
 
+def coverage_metrics(sample, per_frame):
+    """Report diagnostic shares separately from any scored frame times."""
+    require("fallback_reasons" in sample, "missing coverage fallback counters")
+    require(per_frame and all(0 <= row[2] <= row[1] and row[1] > 0 for row in per_frame),
+            "invalid frame coverage")
+    fields = ("charged", "native", "fallback_instructions", "services", "fp_helpers",
+              "direct_jumps", "calls", "fallback_calls", "runs", "budget", "callbacks",
+              "compiled_regions", "compile_ns", "emitted_bytes", "checked_refills")
+    return dict(timing="excluded", first=per_frame[0][0], last=per_frame[-1][0],
+                native_fraction=sample["native_fraction"],
+                minimum_fraction=min(row[-1] for row in per_frame),
+                instructions_per_call=sample["instructions_per_fex_call"],
+                frames_at_95=sum(row[2] * 100 >= 95 * row[1] for row in per_frame),
+                diagnostic_fex_time_fraction=sample["fex_time_fraction"],
+                diagnostic_fallback_time_fraction=sample["fallback_time_fraction"],
+                per_frame={key: sample[key] for key in fields if key in sample})
+
+
 def coverage_report(args):
     """Check guest work and state without creating a performance score."""
     run, ref = args.output, args.reference
@@ -311,11 +329,7 @@ def coverage_report(args):
         total, native = (b - a for a, b in zip(rows[seq - 1], rows[seq]))
         require(0 <= native <= total and total > 0, "invalid frame coverage")
         per_frame.append([seq, total, native, native / total])
-    report = dict(timing="excluded", first=args.warmup + 1, last=args.frames,
-                  native_fraction=sample["native_fraction"],
-                  minimum_fraction=min(row[-1] for row in per_frame),
-                  instructions_per_call=sample["instructions_per_fex_call"],
-                  frames_at_95=sum(row[-1] >= .95 for row in per_frame))
+    report = coverage_metrics(sample, per_frame)
     with (run / "coverage.csv").open("w", newline="") as out:
         writer = csv.writer(out)
         writer.writerow(("frame", "charged", "native", "native_fraction"))
