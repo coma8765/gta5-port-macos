@@ -104,6 +104,8 @@ public:
         return internal ? internal_base : public_base;
     }
 
+    bool initialized() const { return initialized7 || original.initialized(); }
+
     uint32_t trinity(cpu::GuestMemory& memory, uint64_t output) const {
         if (!initialized7) return original.trinity(memory, output);
         if (!output || memory.write(output, std::array<uint8_t, 1>{}) != cpu::CopyResult::ok)
