@@ -417,3 +417,32 @@ writable pages compared after every pair. Timings exclude register and page
 reset. No guest bytes are persisted by the replay. This does not reproduce
 x87 state or OS scheduling. Diagnostic logs cannot qualify as gameplay
 timings. Use a separate build with replay disabled for acceptance runs.
+
+## Checked runtime experiments
+
+Use the Release backend with `--experimental-fexcore` and
+`PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1 PS5_FEX_MULTIBLOCK=1 PS5_FEX_PREFIX_POLLS=1`
+for prefix reservations. Set a switch below to 1 to enable it, or leave
+it unset for comparison. Restart after changing translation settings.
+
+| Switch | Effect |
+|---|---|
+| `PS5_FEX_FAST_GUARDS` | Keep eligible register and flag values live across interior polls. Materialize snapshots on exit. |
+| `PS5_FEX_BUDGETREG` | Reserve x24 across dispatch and refund the unused suffix on precise exits. Limit guard inputs to leave a spill register. |
+| `PS5_FEX_RANGE_REUSE` | Reuse validated spans within a block while address inputs and permissions remain valid. |
+| `PS5_FEX_ALIGN_LOADS`, `PS5_FEX_ALIGN_STORES` | Select ordered aligned scalar accesses and retain fences on unaligned addresses. |
+| `PS5_FEX_LARGE_REGIONS`, `PS5_FEX_LINK_REGIONS` | Raise the checked decoder cap to 128 instructions or expose bounded secondary entries for linking. |
+| `PS5_FEX_VECTOR_HINTS`, `PS5_FEX_DIRTY_GPRS` | Predict vector imports from the paused context and export changed integer values. |
+| `PS5_FEX_FP_HELPER` | Handle eligible FP input exits on resident state. Count host completions separately from translated instructions. |
+| `PS5_FEX_JUMPMEM` | Cache immutable destination page proofs. Cold host completions share the historical direct_jumps counter. |
+
+Use `PS5_FEX_TIMING=0` to omit detailed clocks in primary execution.
+Deadline polling and aggregate counts remain active. The scoring harness
+rejects counters-only runs. Leave timing enabled for engine time shares.
+
+Set `PS5_FEX_CHECKED_PLAN` to a private file to train on recurring guest
+entries. A compatible launch recompiles selected guest PCs after checking
+executable mappings, host and translation settings. Keep profiles out of
+source control. Generated code embeds process-local addresses for run
+state, memory and the dispatcher. Reusing those bytes would require
+relocation records and validation for every binding.
