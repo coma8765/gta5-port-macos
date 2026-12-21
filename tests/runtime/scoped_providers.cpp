@@ -787,7 +787,12 @@ int main() try {
               !call(services::uds_create_handle_nid, params + 20) &&
               !call(services::uds_register_context_nid, load<uint32_t>(*engine, params + 16),
                     load<uint32_t>(*engine, params + 20)), "scoped UDS lifecycle");
-        check(!call("su7jW3VDDb4", params) && !load<uint64_t>(*engine, params), "scoped UDS memory stat");
+        constexpr auto stats = params + 32;
+        engine->write(stats, std::bit_cast<std::array<uint8_t, 24>>(
+            std::array<uint64_t, 3>{1, 2, 3}));
+        check(!call("su7jW3VDDb4", stats) && !load<uint64_t>(*engine, stats) &&
+              !load<uint64_t>(*engine, stats + 8) && !load<uint64_t>(*engine, stats + 16),
+              "scoped UDS memory stat");
         stops("unsupported_scoped_service", [&] { call("unknown", 0); });
         ScopedUds initial;
         constexpr uint64_t high = 0xdeadbeef00000000ULL;
