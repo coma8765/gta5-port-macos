@@ -60,8 +60,10 @@ def verify(large, link, prefix, profile="", selected=False, train=False):
 
 targets = (("190403", "190409"), ("190483", "190489"), ("19048c", "19048f"),
            ("190503", "190505"), ("190508", "19050b"))
-for large, link, prefix in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (1, 1, 1)):
-    verify(large, link, prefix)
+if "--hot" not in sys.argv:
+    for large, link, prefix in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (1, 1, 1)):
+        verify(large, link, prefix)
+    sys.exit(0)
 
 with tempfile.NamedTemporaryFile(mode="w") as profile:
     for src, dst in targets:

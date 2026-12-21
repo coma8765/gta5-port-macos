@@ -583,8 +583,9 @@ indexed dynamic call in the session.
 
 ### Profile-guided checked regions
 
-Rebuild FEX in a fresh prefix and rebuild the adapter against its matching
-headers. Both training and consumption are off by default. Use continuous
+Use `PS5_FEX_BUILD_HOT_REGIONS=1 experiments/fex/build.sh "$PREFIX"` in a
+fresh prefix and rebuild the adapter against its matching headers. Default
+builds omit the entire patch and ignore these runtime settings. Both training and consumption are off by default. Use continuous
 checked FEX with multiblock and either precise or prefix polling. Keep the
 same guest layout for both runs.
 

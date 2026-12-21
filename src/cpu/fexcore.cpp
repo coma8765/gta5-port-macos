@@ -18,9 +18,6 @@
 #if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VADDSS_MEM_V1)
 #error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for memory VADDSS support"
 #endif
-#if defined(FEXCORE_CHECKED_FRONTEND_V1) && !defined(FEXCORE_CHECKED_HOT_REGIONS_V1)
-#error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for checked hot regions"
-#endif
 #include <charconv>
 #include <chrono>
 #include <mach/mach_time.h>
