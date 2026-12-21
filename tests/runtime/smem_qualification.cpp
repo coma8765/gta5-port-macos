@@ -65,6 +65,7 @@ void controls() {
             const Word op = width == 32 ? 3 : 2;
             shader.insert(shader.end(), {(0x3du << 26) | (op << 18) | (32u << 6) | 10u,
                                          (125u << 25) | offset});
+            shader.push_back(0xbf8cc07fu); // s_waitcnt lgkmcnt(0) before reusing s32
             expected.push_back({root + offset, width, root});
         }
         shader.push_back(0xbf810000);
