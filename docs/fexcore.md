@@ -643,3 +643,33 @@ translation owns the private code and its page dependencies. Normal text
 invalidation retires it together with links to the root. Hints contain no
 native addresses or executable bytes. Replacing the profile takes effect
 on the next engine construction.
+
+### Profiling backward branches in a steady window
+
+Use the hot-region training build above. In an unscored continuous run with
+CPU frame reports enabled, set `PS5_FEX_TRAIN_EDGES=1`,
+`PS5_FEX_LOOP_AFTER=1820` and `PS5_FEX_LOOP_THROUGH=1940` to isolate frames
+1821 through 1940. Choose boundaries from the validated replay. Both must
+produce frame reports. Keep the log private and let the engine shut down
+normally. Analyze one engine per log.
+
+```sh
+python3 tools/fex_loops.py run.log --after 1820 --through 1940 > private-loops.csv
+```
+
+The adapter copies both direct branch counters at each boundary. New sites
+start at zero. On shutdown each active site emits `FEX_ARMS` with hexadecimal
+branch, taken and fallthrough addresses followed by decimal counts for the
+two arms. A direct JMP uses the target for both addresses. `FEX_WINDOW`
+records the requested boundaries, row count and completion status.
+Missing frames, counter regression, site conflicts, exhausted counter
+capacity or text replacement during the window invalidate the profile.
+Ordinary whole-run `FEX_EDGE` records remain available for trace selection.
+
+The CSV ranks observed direct backward transfers including self-jumps and
+infrequent taken arms. Indirect jumps, fallback execution and uninstrumented
+branches are outside its scope. A backward transfer can be a tail jump.
+Confirm the decoded control flow and check loop-carried values, overlapping
+memory, arithmetic exceptions and every possible polling exit before
+proposing a transformation. Counts alone establish neither execution time
+nor independence between iterations.
