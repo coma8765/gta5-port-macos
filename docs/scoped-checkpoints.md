@@ -123,3 +123,15 @@ guest mapping. This path uses no host DMA engine or GPU copy queue.
 Recapture earlier archives after changes to the allocator callback ABI
 or to the mapping records used by `sceKernelVirtualQuery`. The query
 provider covers scoped VM reservations and their installed direct mappings.
+
+The scoped graphics epoch records the active display slot, flip argument,
+timestamp and whether the initial graphics state has been consumed. Recreate
+older archives from startup. A submission checkpoint follows publication of
+all validated stores and the virtual flip. It does not prove that any visible
+pixel changed. The synchronous executor rejects further mixed work that
+would require reconstructing inherited graphics state.
+
+An explicit submission capture stops before publication. Resource collection
+and write planning are diagnostic in that mode. A raw command buffer can
+still be saved when a dependency is missing. Check the capture diagnostics
+before using a snapshot for offline analysis.
