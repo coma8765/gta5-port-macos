@@ -247,6 +247,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
     const bool add_qwords = map == 1 && pp == 1 && wide && opcode == 0xd4;
+    const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
     const bool variable_shift = map == 2 && pp == 1 &&
         (opcode == 0x47 || opcode == 0x45 || (!w && opcode == 0x46));
     const bool shared_shift = map == 1 && pp == 1 && wide && (opcode == 0xd2 || opcode == 0xf2);
@@ -286,7 +287,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !scalar_add && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
-        !load_dword && !insert_dword && !insert_byte &&
+        !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
@@ -385,6 +386,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::pack_unsigned_words;
     } else if (add_words) {
         kind = Kind::add_words;
+    } else if (multiply_even_unsigned) {
+        kind = Kind::multiply_even_unsigned;
     } else if (pack_unsigned) {
         kind = Kind::pack_unsigned_bytes;
     } else if (signed_bytes) {
@@ -686,6 +689,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         } else {
             for (unsigned i = 0; i < 8; ++i) value[i] = static_cast<uint32_t>(bytes[i]);
         }
+    } else if (kind == Kind::multiply_even_unsigned) {
+        // VPMULUDQ (VEX.66.0F.WIG F4) widens only the even dwords.
+        // Keep the full product and clear the upper half for VEX.128.
+        alignas(uint64_t) Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        std::array<uint64_t, 4> products{};
+        for (unsigned i = 0; i < length / 8; ++i)
+            products[i] = uint64_t(left[2 * i]) * rhs[2 * i];
+        value = std::bit_cast<Vector>(products);
     } else if (add_qwords) {
         // Kind::add's packed fast path uses 32-bit lanes. Keep carries within
         // each unsigned 64-bit lane, including for aliased register operands.

@@ -155,7 +155,7 @@ void packed_differential() {
         // VEX.vvvv = 1, r/m = 2. Cover both source aliases and a distinct destination.
         for (unsigned dst = 0; dst < 3; ++dst) {
             const auto modrm = uint8_t(0xc2 | dst << 3);
-            for (uint8_t opcode : {0x62, 0xef, 0x76, 0xfe, 0xdb, 0xfa, 0xdf}) {
+            for (uint8_t opcode : {0x62, 0xef, 0x76, 0xfe, 0xdb, 0xfa, 0xdf, 0xf4}) {
                 memory.bytes = {0xc5, 0xf1, opcode, modrm};
                 compare(dst, 4);
                 if (opcode == 0x62 || opcode == 0xfa || opcode == 0xdf) continue;
@@ -220,6 +220,13 @@ void packed_differential() {
         wide({0xc5, 0xf5, 0xd2}, -1, 16, {}, "VPSRLD high count bits");
         memory.operand = initial[2] = {32};
         wide({0xc5, 0xf5, 0xf2}, -1, 16, {}, "VPSLLD overshift");
+        // Odd dwords are deliberately unrelated to the unsigned products.
+        initial[1] = {m, 7, 0x80000000, 11, 0x80000001, 13, m, 17};
+        memory.operand = initial[2] = {m, 19, 3, 23, 0x80000001, 29, 2, 31};
+        wide({0xc5, 0xf1, 0xf4}, -1, 16, {1, 0xfffffffe, 0x80000000, 1},
+             "VPMULUDQ XMM aliases and upper clearing");
+        wide({0xc5, 0xf5, 0xf4}, -1, 32, {1, 0xfffffffe, 0x80000000, 1, 1, 0x40000001, 0xfffffffe, 1},
+             "VPMULUDQ YMM even dwords");
         initial[1] = {0x80000000, 0x7fffffff, 0x80000001, 1, m, 64, 0x80000000, 0x40000000};
         memory.operand = initial[2] = {1, 31, 32, 33, 0, 3, 256, m};
         wide({0xc4, 0xe2, 0x71, 0x46}, -1, 16, {0xc0000000, 0, m, 0}, "VPSRAVD XMM signed counts");
@@ -1149,6 +1156,43 @@ void signed_dword_shifts(bool guarded) {
         check(run(*cpu, id).reason == Reason::service &&
               read(*cpu, data + 32) == std::bit_cast<Ymm>(shifted) &&
               read(*cpu, data) == std::bit_cast<Ymm>(signs), "VPSRAVD RIP and VPSRAD overshift");
+    }
+}
+
+void unsigned_dword_products(bool guarded) {
+    // W=1, with extended registers in the destination, first source and SIB.
+    constexpr Words lhs{0x80000000, 17, UINT32_MAX, 19, 0x80000001, 23, 0, 29};
+    constexpr Words rhs{2, 7, 3, 11, UINT32_MAX, 13, UINT32_MAX, 17};
+    constexpr auto end = data + page;
+    for (bool wide : {false, true}) {
+        auto cpu = program({
+            0xc5, 0x7e, 0x6f, 0x0f, // vmovdqu (%rdi), ymm9
+            0xc4, 0x01, uint8_t(wide ? 0xb5 : 0xb1), 0xf4, 0x4c, 0x48, 5,
+            // vpmuludq 5(%r8,%r9,2), xmm9/ymm9, xmm9/ymm9
+            0xc5, 0x7e, 0x7f, 0x4f, 32, 0xcc
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        const auto bytes = std::bit_cast<Ymm>(rhs);
+        const size_t width = wide ? 32 : 16;
+        auto start = [&](uint64_t address) {
+            return cpu->create({.rip=code, .rdi=data, .r8=address - 11, .r9=3});
+        };
+        cpu->write(data, std::bit_cast<Ymm>(lhs));
+        const Words expected{0, 1, 0xfffffffd, 2, wide ? 0x7fffffffu : 0u,
+                             wide ? 0x80000000u : 0u, 0, 0};
+        for (auto address : {end - width, data + 99}) {
+            cpu->write(address, std::span(bytes).first(width));
+            auto id = start(address);
+            const auto step = run(*cpu, id, 2);
+            check(step.reason == Reason::budget && step.state.rip == code + 11, "VPMULUDQ SIB length");
+            check(run(*cpu, id).reason == Reason::service &&
+                  read(*cpu, data + 32) == std::bit_cast<Ymm>(expected), "VPMULUDQ WIG and SIB");
+        }
+        const auto short_operand = end - width + 1;
+        const auto fault = run(*cpu, start(short_operand));
+        check(fault.reason == Reason::fault && fault.state.rip == code + 4 &&
+              fault.detail == "read_unmapped" && fault.fault_address == short_operand,
+              "VPMULUDQ full memory width");
     }
 }
 
@@ -2517,6 +2561,7 @@ int main(int argc, char** argv) try {
         scalar_fma_double(guarded);
         scalar_fma_memory(guarded);
         signed_dword_shifts(guarded);
+        unsigned_dword_products(guarded);
         variable_qword_shifts(guarded);
         immediate_xmm_shifts(guarded);
     }
