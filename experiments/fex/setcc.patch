@@ -1,7 +1,7 @@
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -365,2 +365,10 @@
-   const unsigned Opcode = Bytes[I];
+   }
 +  // SETcc r8. Leave high-byte selection and partial writes to SETccOp.
 +  if (Is64BitMode && Opcode == 0x0f && Op->InstSize == I + 3 && (Bytes[I + 1] & 0xf0) == 0x90 &&
 +      Bytes[I + 2] >= 0xc0) {
