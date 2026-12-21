@@ -33,6 +33,8 @@ class FexMemory final {
         uint8_t* host{};
     };
     mutable std::array<Translation, 256> tlb{};
+    // Sorted, disjoint byte ranges copied at a paused-engine boundary.
+    std::vector<GpuWriteRange> gpu_ranges;
     uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
     uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
         if (!size || !required || required > 7) return nullptr;
@@ -63,6 +65,10 @@ public:
     // Rollback only, before the backing was accepted by uc_mem_map_ptr.
     void discard_unpublished(uint64_t address, uint64_t size);
     void protect(uint64_t address, uint64_t size, unsigned elf);
+    void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
+    void release_gpu_pages() { gpu_ranges.clear(); }
+    bool has_gpu_fences() const { return !gpu_ranges.empty(); }
+    bool gpu_page(uint64_t address) const;
     [[nodiscard]] uint8_t* lookup(uint64_t address, uint64_t size, unsigned elf) const {
         // Executable writes must take the invalidating backend path.
         if ((elf & 3) == 3) return nullptr;

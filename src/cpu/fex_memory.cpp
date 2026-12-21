@@ -60,6 +60,23 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
     }
 }
 
+bool FexMemory::gpu_page(uint64_t address) const {
+    const auto base = address - address % page;
+    const auto it = std::partition_point(gpu_ranges.begin(), gpu_ranges.end(), [base](const auto& range) {
+        return range.address + range.size <= base;
+    });
+    return it != gpu_ranges.end() && it->address <= (base | (page - 1));
+}
+
+void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
+    // defer_gpu_writes has validated RW data and coalesced these intervals.
+    // A single cached tag grants access to the entire guest page. Evict
+    // even partial overlaps, including an outstanding virtual ticket.
+    gpu_ranges.assign(ranges.begin(), ranges.end());
+    for (auto& entry : tlb)
+        if (entry.tag && gpu_page(entry.tag)) entry = {};
+}
+
 uint8_t* FexMemory::fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
     if (size > UINT64_MAX - address) return nullptr;
     auto& region = cache[address / page % cache.size()];
@@ -72,6 +89,9 @@ uint8_t* FexMemory::fill(uint64_t address, uint64_t size, unsigned required, uns
     if (size > region->permissions.size() * page - offset) return nullptr;
     const auto last = (offset + size - 1) / page;
     for (auto i = offset / page; i <= last; ++i) {
+        // No alias or narrower access can republish a pending page. Only
+        // Unicorn's ordinary byte-range hooks may service these operands.
+        if (!gpu_ranges.empty() && gpu_page(region->start + i * page)) return nullptr;
         const auto flags = region->permissions[i];
         if ((flags & required) != required || (flags & forbidden)) return nullptr;
     }

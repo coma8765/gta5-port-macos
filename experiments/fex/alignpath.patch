@@ -1,0 +1,251 @@
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -575,4 +575,18 @@
+       },
+
++      "GPR = CheckedAcquire OpSize:#Size, GPR:$Addr": {
++        "Desc": ["Ordered integer load from a checked host pointer of unknown alignment."],
++        "HasSideEffects": true,
++        "DestSize": "Size",
++        "EmitValidation": ["Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit"]
++      },
++      "CheckedRelease OpSize:#Size, GPR:$Value, GPR:$Addr": {
++        "Desc": ["Ordered integer store to a checked host pointer of unknown alignment."],
++        "HasSideEffects": true,
++        "Inline": ["Zero"],
++        "DestSize": "Size",
++        "EmitValidation": ["Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit"]
++      },
++
+       "SSA = LoadMemTSO RegisterClass:$Class, OpSize:#Size, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
+         "Desc": ["Does a x86 TSO compatible load from memory. Offset must be Invalid()."
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -15,4 +15,6 @@
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/MathUtils.h>
++#include <cstdio>
++#include <cstdlib>
+
+ namespace FEXCore::CPU {
+@@ -763,4 +765,69 @@
+     }
+   }
++}
++
++// Translation diagnostics only. No counters or callbacks in guest code.
++static void TraceCheckedAccess(const char* Kind, IR::OpSize Size) {
++  static const bool Trace = [] {
++    const auto* Flag = std::getenv("PS5_FEX_ALIGN_TRACE");
++    return Flag && Flag[0] == '1' && !Flag[1];
++  }();
++  if (Trace) std::fprintf(stderr, "FEX_ALIGN_EMIT %s %u\n", Kind, unsigned(IR::OpSizeToSize(Size)));
++}
++
++// Keep both arms in one IR instruction. Test the final checked pointer,
++// without modifying NZCV or assuming the guest offset implies alignment.
++// Unaligned addresses retain the original LDR + DMB LD / DMB SY + STR.
++DEF_OP(CheckedAcquire) {
++  const auto Addr = GetReg(IROp->C<IR::IROp_CheckedAcquire>()->Addr);
++  const auto Dst = GetReg(Node);
++  const auto Size = IROp->Size;
++  TraceCheckedAccess("load", Size);
++  ARMEmitter::ForwardLabel Slow {}, Done {};
++  and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Slow);
++  switch (Size) {
++  case IR::OpSize::i16Bit: ldarh(Dst, Addr); break;
++  case IR::OpSize::i32Bit: ldar(Dst.W(), Addr); break;
++  case IR::OpSize::i64Bit: ldar(Dst.X(), Addr); break;
++  default: FEX_UNREACHABLE;
++  }
++  (void)b(&Done);
++  (void)Bind(&Slow);
++  switch (Size) {
++  case IR::OpSize::i16Bit: ldrh(Dst, Addr, 0); break;
++  case IR::OpSize::i32Bit: ldr(Dst.W(), Addr, 0); break;
++  case IR::OpSize::i64Bit: ldr(Dst.X(), Addr, 0); break;
++  default: FEX_UNREACHABLE;
++  }
++  dmb(ARMEmitter::BarrierScope::LD);
++  (void)Bind(&Done);
++}
++
++DEF_OP(CheckedRelease) {
++  const auto Op = IROp->C<IR::IROp_CheckedRelease>();
++  const auto Addr = GetReg(Op->Addr);
++  const auto Src = GetZeroableReg(Op->Value);
++  const auto Size = IROp->Size;
++  TraceCheckedAccess("store", Size);
++  ARMEmitter::ForwardLabel Slow {}, Done {};
++  and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Slow);
++  switch (Size) {
++  case IR::OpSize::i16Bit: stlrh(Src, Addr); break;
++  case IR::OpSize::i32Bit: stlr(Src.W(), Addr); break;
++  case IR::OpSize::i64Bit: stlr(Src.X(), Addr); break;
++  default: FEX_UNREACHABLE;
++  }
++  (void)b(&Done);
++  (void)Bind(&Slow);
++  dmb(ARMEmitter::BarrierScope::SY);
++  switch (Size) {
++  case IR::OpSize::i16Bit: strh(Src, Addr, 0); break;
++  case IR::OpSize::i32Bit: str(Src.W(), Addr, 0); break;
++  case IR::OpSize::i64Bit: str(Src.X(), Addr, 0); break;
++  default: FEX_UNREACHABLE;
++  }
++  (void)Bind(&Done);
+ }
+
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -419,4 +419,6 @@
+   RAMRange CheckedRanges[2] {};
+   Ref CheckedALUValue {};
++  Ref CheckedOrderedLoad(IR::OpSize Size, Ref Host);
++  void CheckedOrderedStore(IR::OpSize Size, Ref Host, Ref Value);
+   Ref CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& Mem, unsigned Width, bool Write, bool Unaligned = false);
+   bool CheckedMemoryOp(OpcodeArgs, unsigned Opcode);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -29,4 +29,5 @@
+ #include <array>
+ #include <cstdint>
++#include <cstdlib>
+
+ namespace FEXCore::IR {
+@@ -385,6 +386,5 @@
+       CheckedSuffix = Suffix;
+       CheckedMemoryPointer = CheckedRAM(Op, Operand, Width, true, true);
+-      Dest = CheckedALUValue = _LoadMemGPR(Size, CheckedMemoryPointer, OpSize::i8Bit);
+-      _Fence(FenceType::Load);
++      Dest = CheckedALUValue = CheckedOrderedLoad(Size, CheckedMemoryPointer);
+     }
+     if (Group <= 1) {
+@@ -521,6 +521,5 @@
+       CheckedSuffix = Suffix;
+       Ref Host = CheckedRAM(Op, Src, Width, false, true);
+-      CheckedALUValue = _LoadMemGPR(IR::SizeToOpSize(Width), Host, OpSize::i8Bit);
+-      _Fence(FenceType::Load);
++      CheckedALUValue = CheckedOrderedLoad(IR::SizeToOpSize(Width), Host);
+       if (PP) BMI2Shift(Op);
+       else BEXTRBMIOp(Op);
+@@ -553,6 +552,5 @@
+         CheckedSuffix = Suffix;
+         Ref Host = CheckedRAM(Op, Src, Width, false, true);
+-        CheckedALUValue = _LoadMemGPR(IR::SizeToOpSize(Width), Host, OpSize::i8Bit);
+-        _Fence(FenceType::Load);
++        CheckedALUValue = CheckedOrderedLoad(IR::SizeToOpSize(Width), Host);
+       }
+       if (Rotate) {
+@@ -1327,6 +1325,5 @@
+       CheckedSuffix = Suffix;
+       Ref Host = CheckedRAM(Op, Src, Width, false, true);
+-      Value = _LoadMemGPR(Size, Host, OpSize::i8Bit);
+-      _Fence(FenceType::Load);
++      Value = CheckedOrderedLoad(Size, Host);
+     }
+     // Unicorn 2.1.4 uses CC_OP_LOGIC on the input. On zero it writes
+@@ -1560,13 +1557,10 @@
+       const bool Write = Group == 2 || Group == 3;
+       Ref Host = CheckedRAM(Op, RM, Width, Write, true);
+-      // Byte-aligned ordinary RAM only. As for MOV, avoid LDAR/STLR.
+-      Right = _LoadMemGPR(Size, Host, OpSize::i8Bit);
+-      _Fence(FenceType::Load);
++      Right = CheckedOrderedLoad(Size, Host);
+       if (Write) {
+         Ref Result {};
+         if (Group == 2) Result = _Not(ALU, Right);
+         else Result = CalculateFlags_SUB(Size, Constant(0), Right);
+-        _Fence(FenceType::LoadStore);
+-        _StoreMemGPR(Size, Host, Result, OpSize::i8Bit);
++        CheckedOrderedStore(Size, Host, Result);
+         return CheckedMode::Memory;
+       }
+@@ -1875,6 +1869,5 @@
+     } else {
+       Ref Ptr = CheckedRAM(Op, Src, 8, false, true);
+-      Operand = _LoadMemGPR(Word, Ptr, OpSize::i8Bit);
+-      _Fence(FenceType::Load);
++      Operand = CheckedOrderedLoad(Word, Ptr);
+     }
+     _StoreMemGPR(Word, OperandSlot(), Operand, Word);
+@@ -1920,8 +1913,5 @@
+     Ref NewSP = Sub(Word, SP, Constant(8));
+     if (Immediate) {
+-      // CheckedRAM allows byte alignment for these stores. STLR can
+-      // fault on an unaligned address, so order an ordinary STR instead.
+-      _Fence(FenceType::LoadStore);
+-      _StoreMemGPR(Word, Host, Value, OpSize::i8Bit);
++      CheckedOrderedStore(Word, Host, Value);
+     } else {
+       _StoreMemGPRAutoTSO(Word, Host, Value, Word);
+@@ -1955,6 +1945,5 @@
+   // hint can cross modules. A cold, overwritten or colliding slot must
+   // instead prove the current target lies in the checked text interval.
+-  Ref Value = _LoadMemGPR(Word, Host, OpSize::i8Bit);
+-  _Fence(FenceType::Load);
++  Ref Value = CheckedOrderedLoad(Word, Host);
+   _StoreMemGPR(Word, OperandSlot(), Value, Word);
+   Ref Expected = _LoadMemGPR(Word, ReturnSlot(SP), Word);
+@@ -6236,4 +6225,29 @@
+ };
+
++// Process-wide translation policy, fixed before the first checked access.
++// These helpers accept only ordinary RAM pointers returned by CheckedRAM.
++static bool CheckedAlignmentEnabled(const char* Name) {
++  const char* Flag = std::getenv(Name);
++  return Flag && Flag[0] == '1' && !Flag[1];
++}
++
++Ref OpDispatchBuilder::CheckedOrderedLoad(IR::OpSize Size, Ref Host) {
++  static const bool Split = CheckedAlignmentEnabled("PS5_FEX_ALIGN_LOADS");
++  if (Split && Size != OpSize::i8Bit) return _CheckedAcquire(Size, Host);
++  Ref Value = _LoadMemGPR(Size, Host, OpSize::i8Bit);
++  _Fence(FenceType::Load);
++  return Value;
++}
++
++void OpDispatchBuilder::CheckedOrderedStore(IR::OpSize Size, Ref Host, Ref Value) {
++  static const bool Split = CheckedAlignmentEnabled("PS5_FEX_ALIGN_STORES");
++  if (Split && Size != OpSize::i8Bit) {
++    _CheckedRelease(Size, Value, Host);
++    return;
++  }
++  _Fence(FenceType::LoadStore);
++  _StoreMemGPR(Size, Host, Value, OpSize::i8Bit);
++}
++
+ // Preflight FEX's decoded effective address before the opcode changes guest
+ // registers or flags. Restrict the set to handlers which use DecodeAddress
+@@ -6308,9 +6322,7 @@
+     if (Write) {
+       Ref Value = LoadSourceGPR(Op, Op->Src[MoveImmediate ? 1 : 0], Op->Flags, {.AllowUpperGarbage = true});
+-      _Fence(FenceType::LoadStore);
+-      _StoreMemGPR(Size, Host, Value, OpSize::i8Bit);
++      CheckedOrderedStore(Size, Host, Value);
+     } else {
+-      Ref Value = _LoadMemGPR(Size, Host, OpSize::i8Bit);
+-      _Fence(FenceType::Load);
++      Ref Value = CheckedOrderedLoad(Size, Host);
+       if (SignDword || Opcode == 0xbf) {
+         Value = _Sbfe(OpSizeFromDst(Op), Width * 8, 0, Value);
+@@ -6333,6 +6345,5 @@
+     Ref Host = CheckedRAM(Op, Mem, Width, Write, true);
+     if (Write) CheckedMemoryPointer = Host;
+-    CheckedALUValue = _LoadMemGPR(IR::SizeToOpSize(Width), Host, OpSize::i8Bit);
+-    _Fence(FenceType::Load);
++    CheckedALUValue = CheckedOrderedLoad(IR::SizeToOpSize(Width), Host);
+     (this->*Op->TableInfo->OpcodeDispatcher.OpDispatch)(Op);
+     CheckedALUValue = {};
+@@ -6679,8 +6690,5 @@
+
+   if (CheckedALUValue && CheckedMemoryPointer) {
+-    // Checked, unlocked immediate RMW. STLR can fault on byte-aligned
+-    // addresses, so pair the exact-width STR with a release barrier.
+-    _Fence(FenceType::LoadStore);
+-    _StoreMemGPR(OpSize, CheckedMemoryPointer, Src, IR::OpSize::i8Bit);
++    CheckedOrderedStore(OpSize, CheckedMemoryPointer, Src);
+     return;
+   }

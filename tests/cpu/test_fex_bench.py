@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import fex_bench as bench
@@ -29,6 +30,47 @@ def sample(seq, a, b=None):
     return f"FEX_FALLBACK {seq} " + json.dumps(buckets)
 
 
+class GameplayLagTests(unittest.TestCase):
+    def test_lag_manifest_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "image").write_bytes(b"test")
+            (root / "index.json").write_text("{}")
+            args = SimpleNamespace(image=root / "image", shaders=root, load=1804, count=120,
+                                   marker=[1, 2], skip=17, dispatches=[3, 4], reference=None,
+                                   async_gameplay=False)
+            control = root / "control"
+            control.mkdir()
+            bench.save_inputs(args, control)
+            original = dict(image=bench.bench.digest(args.image), shaders=bench.bench.digest(root / "index.json"),
+                            load=1804, frames=120, marker=[1, 2], skip=17, dispatches=[3, 4])
+            self.assertEqual((control / "inputs.json").read_text(), json.dumps(original, indent=2) + "\n")
+            prefix = ["--benchmark-advance", "--long-frame-after", "1803"]
+            self.assertEqual(bench.gameplay_options(args), prefix + ["--experimental-frame-lag=0"])
+            args.async_gameplay = True
+            args.reference = control
+            self.assertEqual(bench.gameplay_options(args), prefix + ["--experimental-frame-lag=1"])
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                bench.save_inputs(args, root)
+            args.reference = None
+            bench.save_inputs(args, control)
+            args.reference = control
+            bench.save_inputs(args, root)
+            args.async_gameplay = False
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                bench.save_inputs(args, root)
+
+    def test_reported_lag(self):
+        bench.check_lag([dict(frame_lag=0)], 0)
+        cross = dict(frame_lag=1, cross_frame=True)
+        bench.check_lag([cross, dict(frame_lag=1)], 1)
+        for bad in ({}, dict(frame_lag=0), dict(frame_lag=True)):
+            with self.assertRaisesRegex(ValueError, "wrong frame lag"):
+                bench.check_lag([cross, bad], 1)
+        with self.assertRaisesRegex(ValueError, "no cross-frame progress"):
+            bench.check_lag([dict(frame_lag=1)], 1)
+
+
 class FallbackTests(unittest.TestCase):
     def setUp(self):
         self.legacy = ["CPU_BACKEND fexcore", frame(1), frame(2), frame(3),
@@ -37,6 +79,22 @@ class FallbackTests(unittest.TestCase):
         self.samples = [sample(1, [2, 6, 20]), sample(2, [3, 8, 22], [1, 4, 18]),
                         sample(3, [4, 9, 40], [2, 9, 20]),
                         sample("total", [4, 9, 40], [2, 9, 20])]
+
+    def test_checked_lookup_counters(self):
+        samples = ["FEX_LOOKUP 1 10 120", "FEX_LOOKUP 2 10 120", "FEX_LOOKUP 3 15 172"]
+        stats = bench.steady(self.legacy + samples, 1, 3)
+        self.assertEqual(stats["lookup_probes"], 2.5)
+        self.assertEqual(stats["lookup_ns"], 26)
+        legacy = bench.steady(self.legacy, 1, 3)
+        self.assertNotIn("lookup_probes", legacy)
+        self.assertNotIn("lookup_ns", legacy)
+        for bad in (samples[1:], samples + samples[:1], samples + ["FEX_LOOKUP 4 15 172"],
+                    ["FEX_LOOKUP 1 -1 0", *samples[1:]],
+                    [samples[0], "FEX_LOOKUP 2 9 130", samples[2]],
+                    [samples[0], "FEX_LOOKUP 2 11 119", samples[2]],
+                    [*samples[:2], "FEX_LOOKUP 3 15"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.steady(self.legacy + bad, 2, 3)
 
     def check_opcodes(self, lines):
         buckets = bench.fallback_rows([line.replace("FEX_OPCODES ", "FEX_FALLBACK ", 1)

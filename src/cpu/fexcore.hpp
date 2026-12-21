@@ -34,9 +34,12 @@ public:
     void select_fallback(Decline, Policy);
     void record_fallback(uint64_t instructions, uint64_t ns);
     void charge_invalid();
+    void invalidate_jump_pages();
+    void after_reference_resume(bool invalid_instruction);
     void invalidate();
     void frame(uint64_t);
     bool primary_execution() const;
+    bool detailed_timing() const;
     bool enable_coverage(uint64_t sequence);
     bool prepare(uint8_t&, std::chrono::steady_clock::time_point);
     void begin();

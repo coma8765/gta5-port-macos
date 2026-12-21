@@ -1,0 +1,124 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -67,2 +67,4 @@
+   bool PrefixPolls{};
++  // Fixed by dispatcher emission before thread creation. Never toggle in place.
++  bool BudgetRegister{};
+   // One checked scalar or packed load across the square-root guard.
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -3222,2 +3222,11 @@
+     "Backend": {
++      "GPR = ReadCheckedBudget OpSize:#Size": {
++        "Desc": ["Snapshot the private dispatch budget before reservation."],
++        "DestSize": "Size",
++        "HasSideEffects": true
++      },
++      "AdjustCheckedBudget u64:$Delta": {
++        "Desc": ["Adjust the private dispatch budget modulo 2^64."],
++        "HasSideEffects": true
++      },
+       "Last": {
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -33,2 +33,3 @@
+ constexpr auto STATE = ARMEmitter::XReg::x28;
++constexpr auto REG_CHECKED_BUDGET = ARMEmitter::XReg::x24;
+
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -29,2 +29,3 @@
+ #include <bit>
++#include <cstdio>
+ #include <cstdlib>
+@@ -110,2 +111,16 @@
+
++  // Only the macOS checked adapter routes every synchronous exit through
++  // ThreadStopHandlerSpillSRA. Keep the ABI fixed for the context lifetime.
++  HLE::CheckedRun* BudgetRun = nullptr;
++#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCHITECTURE_arm64ec)
++  const char* Option = std::getenv("PS5_FEX_BUDGETREG");
++  if (Option && std::strcmp(Option, "1") == 0 && CTX->Config.Is64BitMode() &&
++      CTX->SyscallHandler && CTX->SyscallHandler->GetOSABI() == HLE::SyscallOSABI::OS_GENERIC) {
++    BudgetRun = CTX->SyscallHandler->GetCheckedRun();
++    if (BudgetRun) {
++      BudgetRun->BudgetRegister = true;
++      std::fprintf(stderr, "FEX_BUDGETREG 1\n");
++    }
++  }
++#endif
+   DispatchPtr = GetCursorAddress<AsmDispatch>();
+@@ -133,2 +148,8 @@
+
++  // x24 is saved by PushCalleeSavedRegisters and survives ABI calls,
++  // including compilation and link misses. Backedges bypass this load.
++  if (BudgetRun) {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&BudgetRun->Remaining));
++    ldr(REG_CHECKED_BUDGET, TMP1, 0);
++  }
+   ARMEmitter::ForwardLabel CompileSingleStep;
+@@ -311,2 +332,6 @@
+     ThreadStopHandlerAddress = GetCursorAddress<uint64_t>();
++    if (BudgetRun) {
++      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&BudgetRun->Remaining));
++      str(REG_CHECKED_BUDGET, TMP1, 0);
++    }
+
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -708,2 +708,9 @@
+
++  if (auto* Run = ctx->SyscallHandler ? ctx->SyscallHandler->GetCheckedRun() : nullptr; Run && Run->BudgetRegister) {
++    // Preserve both aligned register pairs. Exclude x24 and Darwin's
++    // platform register x18. x30 is already a dynamic temporary.
++    static constexpr std::array<ARMEmitter::Register, 5> BudgetRA = {
++      ARMEmitter::Reg::r20, ARMEmitter::Reg::r21, ARMEmitter::Reg::r22, ARMEmitter::Reg::r23, ARMEmitter::Reg::r30};
++    GeneralRegisters = BudgetRA;
++  }
+   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -159,2 +159,19 @@
+
++DEF_OP(ReadCheckedBudget) {
++  mov(GetReg(Node).X(), REG_CHECKED_BUDGET);
++}
++
++DEF_OP(AdjustCheckedBudget) {
++  // Never touch NZCV. Short prefix reservations intentionally wrap.
++  const uint64_t Delta = IROp->C<IR::IROp_AdjustCheckedBudget>()->Delta;
++  if (Delta < 4096) {
++    add(ARMEmitter::Size::i64Bit, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Delta);
++  } else if (-Delta < 4096) {
++    sub(ARMEmitter::Size::i64Bit, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, -Delta);
++  } else {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Delta);
++    add(ARMEmitter::Size::i64Bit, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, TMP1);
++  }
++}
++
+ DEF_OP(LoadPF) {
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -192,3 +192,5 @@
+   Ref CancelPtr = _LoadMemGPR(Word, Base, _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
+-  Ref Remaining = _LoadMemGPR(Word, Base, Word);
++  Ref Remaining;
++  if (Run->BudgetRegister) Remaining = _ReadCheckedBudget(Word);
++  else Remaining = _LoadMemGPR(Word, Base, Word);
+   Ref Cancelled = _LoadMemGPR(OpSize::i8Bit, CancelPtr, OpSize::i8Bit);
+@@ -204,3 +206,6 @@
+   // modulo-2^64 subtraction before the trap, even on a short budget.
+-  if (Count) _StoreMemGPR(Word, Base, Sub(Word, Remaining, Constant(Count)), Word);
++  if (Count) {
++    if (Run->BudgetRegister) _AdjustCheckedBudget(uint64_t{0} - Count);
++    else _StoreMemGPR(Word, Base, Sub(Word, Remaining, Constant(Count)), Word);
++  }
+   auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+@@ -284,2 +289,6 @@
+   if (Run->PrecisePolls) Count = 1;
++  if (Run->BudgetRegister) {
++    _AdjustCheckedBudget(Count);
++    return;
++  }
+   auto Address = Constant(reinterpret_cast<uint64_t>(&Run->Remaining));

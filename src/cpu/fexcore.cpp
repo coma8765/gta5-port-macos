@@ -1,9 +1,10 @@
 #include "fexcore.hpp"
 #include "fex_code.hpp"
 #include "fex_profile.hpp"
+#include "fex_checked_plan.hpp"
 #include "fex_state.hpp"
 #include "fex_address.hpp"
-#include "fex_fp.hpp"
+#include "fex_fp_helper.hpp"
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Config/Config.h>
@@ -48,13 +49,15 @@ bool continuous_requested() {
     return v && std::string_view(v) == "1";
 }
 struct ConfigLifetime {
+    inline static bool multiblock{};
     ConfigLifetime() {
         Config::Initialize();
         Config::Load();
         Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
         if (continuous_requested()) {
             const auto* multi = std::getenv("PS5_FEX_MULTIBLOCK");
-            Config::Set(Config::CONFIG_MULTIBLOCK, multi && std::string_view(multi) == "1" ? "1" : "0");
+            multiblock = multi && std::string_view(multi) == "1";
+            Config::Set(Config::CONFIG_MULTIBLOCK, multiblock ? "1" : "0");
         }
     }
     ~ConfigLifetime() { Config::Shutdown(); }
@@ -610,13 +613,16 @@ struct FexExecutor::Impl {
         uint32_t encoding{};
     };
     std::array<Slot, 131072> slots{};
+    bool jump_recovery{};
     uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
              fallback_ns{}, fallback_calls{}, fex_ticks{}, block_exits{};
     uint64_t used{}, hits{}, native{}, calls{}, total{}, dispatches{}, fallback{}, elapsed{},
              start{}, before{}, native_ns{}, cold_ticks{}, budgets{}, callbacks{}, rejected{}, short_span{};
-    uint64_t refills{};
+    uint64_t refills{}, lookup_probes{}, lookup_ticks{};
+    bool profile_refills{};
     bool aot{}, prepared{};
     FexProfile profile;
+    FexCheckedPlan checked_plan;
     uint64_t compiled{}, precompiled_insns{};
     struct Cost { uint64_t calls{}, instructions{}, ns{}; };
     // The second half labels retained intervals with the historical probe
@@ -627,7 +633,16 @@ struct FexExecutor::Impl {
     size_t retained_bucket = size_t(Decline::profit); // private adapter has no guest probe
     Cost* current{};
     std::optional<uint64_t> coverage_after;
-    bool primary_execution{}, banks{};
+    bool primary_execution{}, banks{}, detailed_timing{true};
+    bool fp_helper = [] {
+        const auto* option = std::getenv("PS5_FEX_FP_HELPER");
+        return option && std::string_view(option) == "1";
+    }();
+    bool dirty_gprs{};
+    // Advisory YMM input masks only. Even a collision or changed code can
+    // only prefetch extra fresh registers. The IR guards still catch misses.
+    using VectorHints = std::array<uint16_t, 4096>;
+    std::unique_ptr<VectorHints> vector_hints;
     bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
@@ -1061,12 +1076,17 @@ struct FexExecutor::Impl {
         const auto initial = r.remaining;
         const auto entry = r.pc;
         bool train = false;
-        const auto start = now();
+        const auto start = detailed_timing ? now() : 0;
         bool imported = false;
+        // Valid only after import and only until this continuous call exits.
+        uint64_t entry_gprs[16];
 #ifdef FEXCORE_CHECKED_VEX_V1
         // Keep full YMM values across linked blocks, deadline polls and
         // checked refills. A fresh Unicorn handoff invalidates that residency.
+        FexFPHelper fp;
         run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
+        auto* const vector_hint = vector_hints
+            ? &(*vector_hints)[(entry ^ (entry >> 12)) % vector_hints->size()] : nullptr;
 #endif
         fenv_t env;
         auto leave = [&](Boundary boundary) {
@@ -1075,14 +1095,22 @@ struct FexExecutor::Impl {
                 if (r.remaining != initial) {
                     FexExit out{r.pc, flags, nullptr};
                     FexRegs outputs{.write = 0xffff, .flags = true, .banks = banks};
+                    if (dirty_gprs) {
+                        // Unicorn is paused for this entire interval. A GPR
+                        // restored to its entry bits needs no write either.
+                        outputs.write = 0;
+                        for (unsigned i = 0; i < 16; ++i)
+                            if (cpu.gregs[i] != entry_gprs[i]) outputs.write |= 1u << i;
+                    }
 #ifdef FEXCORE_CHECKED_VEX_V1
                     outputs.vwrite = static_cast<uint16_t>(run.VectorDirty);
+                    if (fp.changed) out.mxcsr = &fp.mxcsr;
 #endif
                     if (!transfer(uc, *ctx, thread, outputs, &out))
                         throw std::runtime_error("fex_guest_export");
                 }
             }
-            const auto elapsed = now() - start;
+            const auto elapsed = detailed_timing ? now() - start : 0;
             native_ns += elapsed;
             if (profit && train) train_guest_span(r, entry, initial - r.remaining, elapsed);
             return boundary;
@@ -1106,7 +1134,9 @@ struct FexExecutor::Impl {
             // so its poll owns both the charge and the fallback counters.
             if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
                 return decline(Decline::poll);
-            if (r.gpu_pending) return decline(Decline::memory_gpu);
+            // The engine owner invalidates the affected TLB tags before
+            // publication. Absent that proof, retain the global handoff.
+            if (r.gpu_pending && !memory.has_gpu_fences()) return decline(Decline::memory_gpu);
             if (*code == 0xcc) {
                 // A service needs the guest RIP advanced even on first entry.
                 if (!imported) {
@@ -1134,15 +1164,20 @@ struct FexExecutor::Impl {
                     }
                 }
                 fegetenv(&env);
-                // One paused-context transfer avoids repeated vector-import
-                // exits. The dirty mask still limits export to written lanes.
+                // Fetch hinted inputs alongside GPRs from this paused context.
+                // Without hints, keep the existing eager bank or lazy batch policy.
                 FexRegs inputs{.read = 0xffff, .banks = banks};
 #ifdef FEXCORE_CHECKED_VEX_V1
-                if (banks) inputs.vread = 0xffff;
-                run.VectorLive = inputs.vread;
+                if (vector_hint) inputs.vread = *vector_hint;
+                else if (banks) inputs.vread = 0xffff;
 #endif
                 if (!transfer(uc, *ctx, thread, inputs, nullptr))
                     throw std::runtime_error("fex_guest_import");
+#ifdef FEXCORE_CHECKED_VEX_V1
+                run.VectorLive = inputs.vread;
+#endif
+                static_assert(sizeof(entry_gprs) == sizeof(cpu.gregs));
+                if (dirty_gprs) std::memcpy(entry_gprs, cpu.gregs, sizeof(entry_gprs));
                 ctx->SetFlagsFromCompactedEFLAGS(thread, flags);
                 imported = true;
             }
@@ -1157,9 +1192,9 @@ struct FexExecutor::Impl {
             frame.SynchronousFaultData = {};
             cpu.rip = r.pc;
             const auto compiled = run.CompiledBlocks;
-            const auto t = mach_absolute_time();
+            const auto t = detailed_timing ? mach_absolute_time() : 0;
             ctx->ExecuteThread(thread);
-            const auto ticks = mach_absolute_time() - t;
+            const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
             fex_ticks += ticks;
             ++calls;
             if (compiled == run.CompiledBlocks) ++hits;
@@ -1169,6 +1204,7 @@ struct FexExecutor::Impl {
             if (run.Entered) chained += run.Entered - 1;
             if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
             const auto retired = limit - run.Remaining;
+            if (retired && checked_plan.recording) checked_plan.observe(r.pc);
             native += retired;
             r.remaining -= retired;
             r.pc = cpu.rip;
@@ -1204,9 +1240,18 @@ struct FexExecutor::Impl {
                 // A checked indirect call or push can read one page and
                 // write a different stack page. Never retry a stale hit.
                 const uint64_t page = addr >> 12;
+                if (r.gpu_pending && memory.gpu_page(addr)) return decline(Decline::memory_gpu);
                 if (!retries) first_page = page;
-                if (++retries > 2 || (retries == 2 && page == first_page) || !(store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size)))
+                if (++retries > 2 || (retries == 2 && page == first_page))
                     return decline(store ? Decline::memory_write : Decline::memory_read);
+                // Count attempted host lookups, including permission and mapping failures.
+                const auto lookup_start = profile_refills ? mach_absolute_time() : 0;
+                const auto* mapped = store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size);
+                if (profile_refills) {
+                    lookup_ticks += mach_absolute_time() - lookup_start;
+                    ++lookup_probes;
+                }
+                if (!mapped) return decline(store ? Decline::memory_write : Decline::memory_read);
                 ++refills;
                 continue;
             }
@@ -1215,6 +1260,24 @@ struct FexExecutor::Impl {
             if (run.VectorRequest) {
                 const auto missing = run.VectorRequest & ~(run.VectorLive | run.VectorDirty);
                 if (missing == (1ULL << 17)) {
+                    // This instruction was refunded, including at a linked
+                    // successor. Retire it only within the current poll slice.
+                    if (fp_helper && run.Remaining && r.remaining && r.pc && r.pc != r.stop && r.pc != r.service &&
+                        !std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) {
+                        // The helper uses only registers or the previously
+                        // checked source snapshot, never a fresh guest read.
+                        if (const auto* bytes = memory.text(r.pc)) {
+                            const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
+                            if (auto length = fp.retire(cpu, run, {bytes, span})) {
+                                ++fp_insns;
+                                --r.remaining;
+                                r.pc += length;
+                                retries = 0;
+                                run.VectorRequest = 0;
+                                continue;
+                            }
+                        }
+                    }
                     // The refusing instruction may be in a linked successor.
                     // Attribute the live exit RIP, never the original entry.
                     if (profile_vex) {
@@ -1236,10 +1299,14 @@ struct FexExecutor::Impl {
                         throw std::runtime_error("fex_guest_mxcsr");
                     if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
                         return decline(Decline::fp_mode);
+                    if (missing & sticky) fp.mxcsr = mxcsr;
                 }
                 if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
                     !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
                     throw std::runtime_error("fex_guest_vector_import");
+                // Never predict MXCSR/FPCR guards or mark an unimported
+                // register live. Dirty outputs already satisfy their reads.
+                if (vector_hint) *vector_hint |= static_cast<uint16_t>(missing);
                 run.VectorLive |= missing;
                 run.VectorRequest = 0;
                 continue;
@@ -1251,7 +1318,24 @@ struct FexExecutor::Impl {
             if (!next) return decline(Decline::code_fetch);
             const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
             if (*next == 0xcc) continue;
-            if (run.GuardExit == 3) {
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+            if (run.GuardExit == 4 && !jump_recovery) {
+                // Checked FF /4 completed its single ordered RAM read and
+                // refunded the jump. Commit that exact target only after
+                // proving immutable guest text. Noncanonical, mutable and
+                // unbacked targets retain the reference fetch/fault order.
+                const auto target = run.BranchOperand;
+                if (target >= 4096 && target < (1ULL << 47) && memory.text(target)) {
+                    run.JumpPages[(target >> 12) & 63] = target & ~4095ULL;
+                    ++jumps; // Host completion after the translated jump refunded its budget.
+                    --r.remaining;
+                    r.pc = target;
+                    retries = 0;
+                    continue;
+                }
+            }
+#endif
+            if (run.GuardExit == 3 || run.GuardExit == 4) {
                 // A data-dependent refusal is not a decoder miss.
                 if (profile_vex) declined_key = leading_key(next, span);
                 return decline(Decline::unsupported);
@@ -1292,12 +1376,33 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+            const auto* jumps = std::getenv("PS5_FEX_JUMPMEM");
+            hooks.run.EnableJumpPages = jumps && std::string_view(jumps) == "1";
+#endif
+#ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
+            const auto* range = std::getenv("PS5_FEX_RANGE_REUSE");
+            hooks.run.RangeReuse = range && std::string_view(range) == "1";
+#endif
             const auto* primary = std::getenv("PS5_FEX_PRIMARY");
             primary_execution = primary && std::string_view(primary) == "1";
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
             banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
+            const auto* dirty = std::getenv("PS5_FEX_DIRTY_GPRS");
+            dirty_gprs = dirty && std::string_view(dirty) == "1";
+#ifdef FEXCORE_CHECKED_VEX_V1
+            const auto* lazy = std::getenv("PS5_FEX_VECTOR_HINTS");
+            if (lazy && std::string_view(lazy) == "1") vector_hints = std::make_unique<VectorHints>();
+#endif
+            if (dirty_gprs || vector_hints)
+                std::fprintf(stderr, "FEX_BANK_REUSE vector_hints=%d dirty_gprs=%d\n", !!vector_hints, dirty_gprs);
             if (primary_execution) {
                 profit = false;
+                // Deadline polls and the outer engine timer are independent.
+                // Never disable clocks used to train the retention policy.
+                const auto* timing = std::getenv("PS5_FEX_TIMING");
+                detailed_timing = !timing || std::string_view(timing) != "0";
+                if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING counters_only\n");
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
                 hooks.run.PrecisePolls = true;
 #ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
@@ -1305,11 +1410,18 @@ struct FexExecutor::Impl {
                 if (prefix && std::string_view(prefix) == "1") {
                     hooks.run.PrecisePolls = false;
                     hooks.run.PrefixPolls = true;
+#ifdef FEXCORE_CHECKED_FAST_GUARDS_V1
+                    const auto* guards = std::getenv("PS5_FEX_FAST_GUARDS");
+                    hooks.run.FastGuards = guards && std::string_view(guards) == "1";
+                    if (hooks.run.FastGuards) std::fprintf(stderr, "FEX_FAST_GUARDS 1\n");
+#endif
                     std::fprintf(stderr, "FEX_PREFIX_POLLS 1\n");
                 }
 #endif
 #endif
             }
+            const auto* refill_profile = std::getenv("PS5_FEX_PROFILE_REFILLS");
+            profile_refills = detailed_timing && refill_profile && std::string_view(refill_profile) == "1";
             const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
             if (coverage && std::string_view(coverage) == "1") {
                 if (primary_execution) throw std::invalid_argument("conflicting_fex_execution_modes");
@@ -1351,6 +1463,11 @@ struct FexExecutor::Impl {
             std::fprintf(stderr, "FEX_AOT instructions=%llu\n", precompiled_insns);
         }
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
+        try { checked_plan.save(); } catch (...) { std::fprintf(stderr, "FEX_CHECKED_PLAN save_failed\n"); }
+#ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
+        if (hooks.guest && hooks.run.RangeReuse)
+            std::fprintf(stderr, "FEX_RANGE_REUSE %llu\n", hooks.run.RangeElisions);
+#endif
         if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
 #endif
         ctx->DestroyThread(thread);
@@ -1378,14 +1495,38 @@ struct FexExecutor::Impl {
 
 FexExecutor::FexExecutor(FexMemory& mem, bool aot) : impl(std::make_unique<Impl>(mem, aot)) {}
 FexExecutor::~FexExecutor() = default;
+void FexExecutor::after_reference_resume(bool invalid_instruction) {
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+    if (!impl->hooks.run.EnableJumpPages) return;
+    // A rejected instruction can leave a private exception pending until
+    // the next TCG entry. Keep cross-region memory jumps on the reference
+    // path until another reference entry. Never modify the exception record.
+    if (invalid_instruction && !impl->jump_recovery) invalidate_jump_pages();
+    impl->jump_recovery = invalid_instruction;
+#else
+    (void)invalid_instruction;
+#endif
+}
+
+void FexExecutor::invalidate_jump_pages() {
+#ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
+    std::memset(impl->hooks.run.JumpPages, 0, sizeof(impl->hooks.run.JumpPages));
+#endif
+}
+
 void FexExecutor::invalidate() {
+    invalidate_jump_pages();
     // Content-interned private bytes stay valid. Both positive and negative
     // guest-PC lookups, including cached branch edges, must be discarded.
     impl->slots.fill({});
+    if (impl->vector_hints) impl->vector_hints->fill(0);
+    impl->checked_plan.recording = false; // Text no longer matches the training digest.
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
 #endif
 }
+
+bool FexExecutor::detailed_timing() const { return impl->detailed_timing; }
 
 bool FexExecutor::primary_execution() const { return impl->primary_execution; }
 
@@ -1409,6 +1550,8 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
     x.report(std::to_string(sequence));
+    if (x.profile_refills)
+        std::fprintf(stderr, "FEX_LOOKUP %llu %llu %llu\n", sequence, x.lookup_probes, ticks_to_ns(x.lookup_ticks));
 #ifdef FEXCORE_CHECKED_METRICS_V1
     if (x.hooks.guest) {
         const auto& run = x.hooks.run;
@@ -1432,10 +1575,37 @@ void FexExecutor::frame(uint64_t sequence) {
     );
 }
 bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
-    if (!impl->aot || impl->prepared) return false;
-    impl->precompile([&] {
+    auto stop = [&] {
         return std::atomic_ref(cancelled).load() || std::chrono::steady_clock::now() >= limit;
-    });
+    };
+#ifdef FEXCORE_CHECKED_FRONTEND_V1
+    auto& x = *impl;
+    if (x.hooks.guest && x.checked_plan.pending && !x.coverage_after) {
+        unsigned settings = unsigned(ConfigLifetime::multiblock) | (x.primary_execution << 1) |
+                            (x.banks << 2) | (x.profit << 3);
+#ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
+        settings |= x.hooks.run.PrecisePolls << 4;
+#endif
+#ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
+        settings |= x.hooks.run.PrefixPolls << 5;
+#endif
+        unsigned bit = 6;
+        for (const char* name : {"PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
+                                 "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
+                                 "PS5_FEX_LINK_REGIONS", "PS5_FEX_JUMPMEM", "PS5_FEX_FP_HELPER",
+                                 "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS"}) {
+            const auto* option = std::getenv(name);
+            if (option && std::string_view(option) == "1") settings |= 1u << bit;
+            ++bit;
+        }
+        return x.checked_plan.prepare(x.memory, settings, stop, [&](uint64_t pc) {
+            x.ctx->CompileRIP(x.thread, pc);
+            x.used = x.hooks.run.CompiledBlocks; // Include warmed code in invalidation.
+        });
+    }
+#endif
+    if (!impl->aot || impl->prepared) return false;
+    impl->precompile(stop);
     return true;
 }
 void FexExecutor::begin() {

@@ -1,0 +1,86 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -70,2 +70,5 @@
+   alignas(16) uint64_t DivisionResult[2]{}; // quotient and remainder across the guard
++#define FEXCORE_CHECKED_RANGE_REUSE_V1 1
++  uint64_t RangeElisions{}; // translation count, never charged as guest instructions
++  bool RangeReuse{}; // immutable for the lifetime of compiled code
+ };
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -419,2 +419,10 @@
+   } LastCheckedRAM {};
++  // Structural facts only. No IR nodes or host pointers survive a poll.
++  struct RAMRange {
++    int64_t Offset {};
++    unsigned Width {};
++    uint8_t Base {X86State::REG_INVALID}, Index {X86State::REG_INVALID}, Scale {1};
++    bool Write {}, Unaligned {};
++  };
++  RAMRange CheckedRanges[2] {};
+   Ref CheckedALUValue {};
+@@ -2173,2 +2181,8 @@
+-    RegCache.Value[Index] = Value;
++    // Includes partial writes and implicit destinations, but not cache flushes.
++    if (Index <= GPR15Index) {
++      for (auto& Range : CheckedRanges) {
++        if (Range.Base == Index - GPR0Index || Range.Index == Index - GPR0Index) Range.Width = 0;
++      }
++    }
++    RegCache.Value[Index] = Value;
+     RegCache.Cached |= Bit;
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -175,2 +175,5 @@
+   LastCheckedRAM = {}; // IR node addresses can be recycled between translations.
++  // Every guest entry (including re-entry after a miss) starts unproved.
++  // Interior polls either leave execution or continue on the dominated edge.
++  if (BlockEntry) CheckedRanges[0] = CheckedRanges[1] = {};
+   constexpr auto Word = OpSize::i64Bit;
+@@ -6371,2 +6374,39 @@
+   }
++  RAMRange Current {};
++  if (Run->RangeReuse && Mode.AddrSize == Word && !Mode.Segment &&
++      !(Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE)) {
++    if (Mem.IsGPRDirect()) {
++      Current.Base = Mem.Data.GPR.GPR;
++    } else if (Mem.IsGPRIndirect()) {
++      Current.Base = Mem.Data.GPRIndirect.GPR;
++    } else if (Mem.IsSIB()) {
++      Current.Base = Mem.Data.SIB.Base;
++      Current.Index = Mem.Data.SIB.Index;
++      Current.Scale = Mode.IndexScale;
++    }
++    if (Current.Base < 16 && (Current.Index < 16 || Current.Index == X86State::REG_INVALID)) {
++      Current.Offset = Mode.Offset; // sign-extended disp32, so subtraction fits int64_t
++      Current.Width = Width;
++      Current.Write = Write;
++      Current.Unaligned = Unaligned;
++      for (const auto& Prior : CheckedRanges) {
++        if (Prior.Width < Width || Prior.Base != Current.Base || Prior.Index != Current.Index ||
++            Prior.Scale != Current.Scale || (Write && !Prior.Write)) continue;
++        const uint64_t Delta = Current.Offset - Prior.Offset;
++        if (Delta > Prior.Width - Width || (!Unaligned && Width > 1 && (Prior.Unaligned || Delta % Width))) continue;
++
++        // Only full guards populate the two slots. Slot zero corresponds to
++        // Last when still in its hit block. Never cache guest data itself.
++        ++Run->RangeElisions;
++        if (&Prior == &CheckedRanges[0] && Last.Block == GetCurrentBlock()) {
++          return Delta ? Add(Word, Last.Host, Delta) : Last.Host;
++        }
++        // No TLB refill, permission change or GPU callback can return to an
++        // interior edge. Rebuild the pointer locally from the proven page.
++        Ref Addr = LoadEffectiveAddress(this, Mode, Word, false);
++        Ref Host = _LoadMemGPR(Word, Slot(Addr, 8), Word);
++        return Add(Word, Host, _Bfe(Word, 12, 0, Addr));
++      }
++    }
++  }
+   Ref Addr = LoadEffectiveAddress(this, Mode, Word, false);
+@@ -6410,2 +6450,6 @@
+   LastCheckedRAM = {GetCurrentBlock(), CheckedModeAddr, Pointer, Width, Write, Unaligned};
++  if (Run->RangeReuse) {
++    CheckedRanges[1] = CheckedRanges[0];
++    CheckedRanges[0] = Current;
++  }
+   return Pointer;

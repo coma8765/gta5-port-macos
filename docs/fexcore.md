@@ -417,3 +417,55 @@ writable pages compared after every pair. Timings exclude register and page
 reset. No guest bytes are persisted by the replay. This does not reproduce
 x87 state or OS scheduling. Diagnostic logs cannot qualify as gameplay
 timings. Use a separate build with replay disabled for acceptance runs.
+
+## Checked runtime experiments
+
+Unicorn remains the default. In `ps5_live`, select the experimental primary JIT
+with `PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1` and `--experimental-fexcore`.
+This enables `PS5_FEX_MULTIBLOCK`, `PS5_FEX_PREFIX_POLLS` and the switches
+below except `PS5_FEX_LARGE_REGIONS`. It leaves the TCG configuration unchanged.
+
+Set any switch to `0` to disable it, or set `PS5_FEX_PRIMARY_DEFAULTS=0` to
+disable the launch preset. Explicit settings take precedence.
+Disabling prefix polls restores precise instruction polls and disables fast
+interior guards. Restart after changing translation settings. The preset does
+not apply to AOT, coverage, retained execution or standalone CPU tests.
+
+| Switch | Effect |
+|---|---|
+| `PS5_FEX_FAST_GUARDS` | Keep eligible register and flag values live across interior polls. Materialize snapshots on exit. |
+| `PS5_FEX_BUDGETREG` | Reserve x24 across dispatch and refund the unused suffix on precise exits. Limit guard inputs to leave a spill register. |
+| `PS5_FEX_RANGE_REUSE` | Reuse validated spans within a block while address inputs and permissions remain valid. |
+| `PS5_FEX_ALIGN_LOADS`, `PS5_FEX_ALIGN_STORES` | Select ordered aligned scalar accesses and retain fences on unaligned addresses. |
+| `PS5_FEX_LARGE_REGIONS`, `PS5_FEX_LINK_REGIONS` | Raise the checked decoder cap to 128 instructions or expose bounded secondary entries for linking. |
+| `PS5_FEX_VECTOR_HINTS`, `PS5_FEX_DIRTY_GPRS` | Predict vector imports from the paused context and export changed integer values. |
+| `PS5_FEX_FP_HELPER` | Handle eligible FP input exits on resident state. Count host completions separately from translated instructions. |
+| `PS5_FEX_JUMPMEM` | Cache immutable destination page proofs. Cold host completions share the historical direct_jumps counter. |
+
+While GPU writes are pending, primary execution evicts overlapping data
+pages and denies native refills until publication. Unrelated pages stay
+eligible for native execution. The existing Unicorn hooks still determine
+exact overlap, virtual ticket behavior and synchronization. This safety
+policy has a separate opt-out, `PS5_FEX_GPU_PAGES=0`, which returns the
+entire pending interval to the reference engine.
+
+Use `PS5_FEX_TIMING=0` to omit detailed clocks in primary execution.
+Deadline polling and aggregate counts remain active. The scoring harness
+rejects counters-only runs. Leave timing enabled for engine time shares.
+
+For continuous FEX with detailed timing, set `PS5_FEX_PROFILE_REFILLS=1`
+to emit `FEX_LOOKUP sequence probes ns`. The benchmark reports per-frame
+means as `lookup_probes` and `lookup_ns`. Each probe times one host data
+lookup after the checked refill guards, including unsuccessful lookups.
+`checked_refills` counts successes only. The clock excludes native TLB
+checks, side exits, retry decisions and reentry. Its intervals already
+contribute to dispatch time. Clock overhead, thread scheduling and tick
+resolution can distort short probes. Use separate diagnostic runs and
+leave this option off for performance comparisons.
+
+Set `PS5_FEX_CHECKED_PLAN` to a private file to train on recurring guest
+entries. A compatible launch recompiles selected guest PCs after checking
+executable mappings, host and translation settings. Keep profiles out of
+source control. Generated code embeds process-local addresses for run
+state, memory and the dispatcher. Reusing those bytes would require
+relocation records and validation for every binding.

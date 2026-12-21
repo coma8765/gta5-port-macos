@@ -20,8 +20,8 @@ for line in run.stderr.splitlines():
         _, seq, form, kind = line.split()
         cases[int(seq)] = int(form), kind
     elif line.startswith("FEX_FRAME "):
-        seq, charged, native, calls, _, fallback, *_ = map(int, line.split()[1:])
-        frames[seq] = charged, native, calls, fallback
+        row = list(map(int, line.split()[1:]))
+        frames[row[0]] = row[1], row[2], row[3], row[5], row[21]
     elif line.startswith("FEX_FALLBACK "):
         _, seq, payload = line.split(" ", 2)
         if seq != "total":
@@ -36,12 +36,18 @@ for form in range(16):
         expected["fault"] = 2
     if Counter(kind for f, kind in cases.values() if f == form) != expected:
         raise RuntimeError(f"missing form {form}")
+helper_enabled = env.get("PS5_FEX_FP_HELPER") == "1"
+helper_count = 0
 for seq, (form, kind) in cases.items():
-    charged, native, calls, fallback = (b-a for a, b in zip(frames[seq], frames[seq+1]))
+    charged, native, calls, fallback, helpers = (b-a for a, b in zip(frames[seq], frames[seq+1]))
     if (native != 1 + (kind == "native") or calls < 1 or
-            fallback != (kind != "native") or (kind != "fault" and charged != 3)):
-        raise RuntimeError(f"{seq=} {form=} {kind=} {charged=} {native=} {calls=} {fallback=}")
+            helpers not in (0, 1) or (helpers and (not helper_enabled or kind != "unsafe")) or
+            fallback + helpers != (kind != "native") or (kind != "fault" and charged != 3)):
+        raise RuntimeError(f"{seq=} {form=} {kind=} {charged=} {native=} {calls=} {fallback=} {helpers=}")
+    helper_count += helpers
     if kind in ("unsafe", "mode"):
         reason = "normal.fp_input" if kind == "unsafe" else "normal.fp_mode"
-        if reasons[seq+1] - reasons[seq] != Counter({reason: 1}):
-            raise RuntimeError(f"expected {reason} at {seq}")
+        if reasons[seq+1] - reasons[seq] != (Counter() if helpers else Counter({reason: 1})):
+            raise RuntimeError(f"wrong {reason} accounting at {seq} with {helpers=}")
+if helper_enabled and not helper_count:
+    raise RuntimeError("no unsafe double inputs handled by the enabled FP helper")

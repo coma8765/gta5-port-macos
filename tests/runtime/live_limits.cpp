@@ -1,11 +1,14 @@
 #include "live.hpp"
 #include "gpu_launch.hpp"
+#include "fex_defaults.hpp"
 #include "profile.hpp"
 #include "progression.hpp"
 #include "macos/pad_channel.hpp"
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <sstream>
+#include <string>
 #include <tuple>
 
 using namespace ps5::runtime;
@@ -228,6 +231,41 @@ static void post_join_timing() {
         throw std::logic_error("post-join timing report");
 }
 
+void primary_fex_defaults() {
+    using Env = std::map<std::string, std::string>;
+    const Env primary{{"PS5_FEX_PRIMARY", "1"}, {"PS5_FEX_CONTINUOUS", "1"}};
+    const live_profile::GpuLaunch jit{.fexcore = true};
+    auto run = [](const live_profile::GpuLaunch& launch, Env env) {
+        auto get = [&](const char* name) -> const char* {
+            auto it = env.find(name);
+            return it == env.end() ? nullptr : it->second.c_str();
+        };
+        if (!live_profile::configure_primary_fex(launch, get,
+                [&](const char* name) { return env.emplace(name, "1").second; }))
+            throw std::logic_error("attempted to overwrite an explicit FEX setting");
+        return env;
+    };
+    if (run({}, primary) != primary || run({.fexcore = true, .fexcore_aot = true}, primary) != primary ||
+        !run(jit, {}).empty())
+        throw std::logic_error("changed reference or AOT defaults");
+    for (const auto& [name, value] : Env{{"PS5_FEX_PRIMARY", "0"}, {"PS5_FEX_CONTINUOUS", "0"},
+                                        {"PS5_FEX_COVERAGE", "1"}, {"PS5_FEX_PRIMARY_DEFAULTS", "0"}}) {
+        auto env = primary;
+        env[name] = value;
+        if (run(jit, env) != env) throw std::logic_error("unexpected primary FEX defaults");
+    }
+    auto expected = primary;
+    for (const char* feature : {"MULTIBLOCK", "PREFIX_POLLS", "FAST_GUARDS", "BUDGETREG",
+                                "RANGE_REUSE", "ALIGN_LOADS", "ALIGN_STORES", "LINK_REGIONS",
+                                "VECTOR_HINTS", "DIRTY_GPRS", "FP_HELPER", "JUMPMEM"})
+        expected[std::string("PS5_FEX_") + feature] = "1";
+    if (run(jit, primary) != expected) throw std::logic_error("unexpected primary FEX feature set");
+    auto env = primary;
+    env["PS5_FEX_FAST_GUARDS"] = expected["PS5_FEX_FAST_GUARDS"] = "0";
+    env["PS5_FEX_LINK_REGIONS"] = expected["PS5_FEX_LINK_REGIONS"] = "";
+    if (run(jit, env) != expected) throw std::logic_error("overrode individual FEX opt-out");
+}
+
 void cpu_gpu_selection() {
     char bin[] = "ps5_live", image[] = "image", mode[] = "--execute-launch";
     char rosetta[] = "--experimental-rosetta", native[] = "--experimental-arm64-batching";
@@ -390,6 +428,7 @@ int main() {
     gameplay_policies();
     gpu_selection();
     cpu_gpu_selection();
+    primary_fex_defaults();
     stepped_frame_limits();
     using namespace ps5::runtime::live_profile;
     PadHold hold;

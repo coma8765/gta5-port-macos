@@ -88,11 +88,12 @@ for option, after, primary, banks in (("--coverage", 0, False, False),
                                      ("--prefix", 0, True, False),
                                      ("--prefix", 0, True, True)):
     prefix = option == "--prefix"
+    counters_only = primary and not banks
     diagnostic = subprocess.run(
         [sys.argv[1], option], stderr=subprocess.PIPE, text=True,
         env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_COVERAGE": str(int(not primary)),
              "PS5_FEX_PRIMARY": str(int(primary)), "PS5_FEX_BANKS": str(int(banks)),
-             "PS5_FEX_PREFIX_POLLS": str(int(prefix)),
+             "PS5_FEX_PREFIX_POLLS": str(int(prefix)), "PS5_FEX_TIMING": "0" if counters_only else "1",
              "PS5_FEX_COVERAGE_AFTER": str(after), "PS5_FEX_PRECISE_POLLS": "1"})
     sys.stderr.write(diagnostic.stderr)
     diagnostic.check_returncode()
@@ -121,3 +122,8 @@ for option, after, primary, banks in (("--coverage", 0, False, False),
     for i, key in enumerate(("fallback_calls", "fallback_instructions", "fallback_ns")):
         if sum(c[i] for c in costs.values()) != totals[key]:
             raise RuntimeError(f"coverage fallback mismatch for {key}")
+
+    if lines.count("FEX_TIMING counters_only") != int(counters_only):
+        raise RuntimeError("wrong timing policy")
+    if counters_only and (totals["fallback_ns"] or totals["native_ns"] or totals["cold_ns"]):
+        raise RuntimeError("unexpected per-dispatch clock data")
