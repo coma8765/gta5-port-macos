@@ -1,0 +1,137 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -342,2 +342,84 @@
+   }
++  // Group 2 shifts. Call only after matching the primary opcode and
++  // ModRM position, with at most one REX and no addressing overrides.
++  auto CheckedShift = [&](unsigned Index, unsigned Width, bool Rex) {
++    const unsigned Code = Bytes[Index];
++    const unsigned RM = Bytes[Index + 1];
++    const unsigned Group = (RM >> 3) & 7;
++    const bool Immediate = (Code & 0xfe) == 0xc0;
++    const bool Variable = (Code & 0xfe) == 0xd2;
++    const auto& Amount = Op->Src[1];
++    if (!Is64BitMode || Group < 4 || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        Op->OPRaw != Code || Op->ModRM != RM || GetDstSize(Op) != Width || GetSrcSize(Op) != Width ||
++        !Op->Src[2].IsNone() || Op->InstSize < Index + 2 + Immediate) return Stop();
++    if (Variable) {
++      if (!Amount.IsGPR() || Amount.Data.GPR.GPR != X86State::REG_RCX) return Stop();
++    } else if (Immediate) {
++      if (!Amount.IsLiteral() || Amount.Literal() != Bytes[Op->InstSize - 1]) return Stop();
++    } else if (!Amount.IsNone()) return Stop();
++    const auto& Operand = Op->Dest;
++    const auto Size = IR::SizeToOpSize(Width);
++    Ref Dest {};
++    if (RM >= 0xc0) {
++      const bool High = Width == 1 && !Rex && (RM & 4);
++      const unsigned Reg = (RM & (High ? 3 : 7)) | (Rex && (Bytes[Index - 1] & 1) ? 8 : 0);
++      if (Op->InstSize != Index + 2 + Immediate || !Operand.IsGPR() || Operand.Data.GPR.GPR != Reg ||
++          Operand.Data.GPR.HighBits != High) return Stop();
++      if (Width >= 4) Dest = LoadGPRRegister(Reg);
++      else Dest = LoadGPRRegister(Reg, Size, High ? 8 : 0);
++    } else {
++      // Even a masked count of zero reads and writes the operand in TCG.
++      // Check the full writable span before changing flags or memory.
++      if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++          !(Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsSIB() || Operand.IsRIPRelative())) return Stop();
++      CheckedSuffix = Suffix;
++      CheckedMemoryPointer = CheckedRAM(Op, Operand, Width, true, true);
++      Dest = CheckedALUValue = _LoadMemGPR(Size, CheckedMemoryPointer, OpSize::i8Bit);
++      _Fence(FenceType::Load);
++    }
++    // Use a 32-bit intermediate for narrow shifts. Keep the carry bit
++    // above the byte/word result for SHL and sign-extend only for SAR.
++    constexpr auto DWord = OpSize::i32Bit;
++    const auto ALU = Width == 8 ? OpSize::i64Bit : DWord;
++    const unsigned Mask = Width == 8 ? 63 : 31;
++    const unsigned Bits = Width * 8;
++    const auto Dir = Group == 7 ? ShiftType::ASR : Group == 5 ? ShiftType::LSR : ShiftType::LSL;
++    const unsigned Fixed = Immediate ? Amount.Literal() & Mask : 1;
++    if (Fixed == 0) {
++      StoreResultGPR(Op, Dest);
++      CheckedMemoryPointer = {};
++      CheckedALUValue = {};
++      return CheckedMode::Memory;
++    }
++    if (Width < 4 && Dir == ShiftType::ASR) Dest = _Sbfe(DWord, Bits, 0, Dest);
++    Ref Count {};
++    if (Variable) Count = _And(DWord, LoadGPRRegister(X86State::REG_RCX), Constant(Mask));
++    else Count = Constant(Fixed);
++    auto Shift = [&](Ref K) -> Ref {
++      if (Dir == ShiftType::ASR) return _Ashr(ALU, Dest, K);
++      if (Dir == ShiftType::LSR) return _Lshr(ALU, Dest, K);
++      return _Lshl(ALU, Dest, K);
++    };
++    Ref Result = Shift(Count);
++    // AF is stored xor raw parity. The pinned TCG backend clears AF and
++    // computes OF from the final two signs for every nonzero count.
++    Ref AF = Result;
++    if (Variable) AF = _Select(DWord, DWord, CondClass::EQ, Count, Constant(0), GetRFLAG(X86State::RFLAG_AF_RAW_LOC), Result);
++    Ref OF {};
++    if (Dir != ShiftType::ASR) {
++      Ref Previous {};
++      if (Variable) Previous = Sub(DWord, Count, Constant(1));
++      else Previous = Constant(Fixed - 1);
++      Ref Prior = Shift(Previous);
++      Ref Change = _Bfe(ALU, 1, Bits - 1, _Xor(ALU, Prior, Result));
++      OF = Change;
++      if (Variable) OF = _Select(DWord, DWord, CondClass::EQ, Count, Constant(0), GetRFLAG(X86State::RFLAG_OF_RAW_LOC), Change);
++    }
++    HandleShift(Op, Result, Dest, Dir, Count);
++    CheckedMemoryPointer = {};
++    CheckedALUValue = {};
++    SetRFLAG<X86State::RFLAG_AF_RAW_LOC>(AF);
++    if (OF) SetRFLAG<X86State::RFLAG_OF_RAW_LOC>(OF);
++    return CheckedMode::Memory;
++  };
+   if (Bytes[0] == 0x66) {
+@@ -360,2 +442,3 @@
+         RM != Op->ModRM) return Stop();
++    if (Code == 0xc1 || Code == 0xd1 || Code == 0xd3) return CheckedShift(Index, 2, Index == 2);
+     if (RM < 0xc0) {
+@@ -1207,2 +1290,5 @@
+   const unsigned Group = (ModRM >> 3) & 7;
++  if (Opcode == 0xc0 || Opcode == 0xd0 || Opcode == 0xd2) return CheckedShift(I, 1, I != 0);
++  if ((Opcode == 0xd3 && Group >= 4) || ((Opcode == 0xc1 || Opcode == 0xd1) && ModRM < 0xc0))
++    return CheckedShift(I, I && (Bytes[0] & 8) ? 8 : 4, I != 0);
+   if (Opcode == 0xd3) {
+@@ -1210,3 +1296,3 @@
+     const unsigned Reg = (ModRM & 7) | (I && (Bytes[0] & 1) ? 8 : 0);
+-    if (!Is64BitMode || Group == 2 || Group == 3 || ModRM < 0xc0 || Op->InstSize != I + 2 ||
++    if (!Is64BitMode || Group > 1 || ModRM < 0xc0 || Op->InstSize != I + 2 ||
+         !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) || Op->ModRM != ModRM ||
+@@ -1215,33 +1301,3 @@
+         GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
+-    // FEX RotateFlags matches Unicorn's CF and OF even for counts > 1.
+-    if (Group <= 1) return CheckedMode::Native;
+-
+-    // Capture CL before a potentially aliased ECX/RCX write. The native
+-    // shift helper handles zero counts, CF, SF, ZF, and deferred parity.
+-    constexpr auto DWord = OpSize::i32Bit;
+-    const auto Size = OpSizeFromDst(Op);
+-    const unsigned Bits = Width * 8;
+-    Ref Dest = LoadGPRRegister(Reg);
+-    Ref Count = _And(DWord, LoadGPRRegister(X86State::REG_RCX), Constant(Bits - 1));
+-    const auto Dir = Group == 7 ? ShiftType::ASR : Group == 5 ? ShiftType::LSR : ShiftType::LSL;
+-    auto Shift = [&](Ref K) -> Ref {
+-      if (Dir == ShiftType::ASR) return _Ashr(Size, Dest, K);
+-      if (Dir == ShiftType::LSR) return _Lshr(Size, Dest, K);
+-      return _Lshl(Size, Dest, K);
+-    };
+-    Ref Result = Shift(Count);
+-    // FEX represents AF as bit 4 of raw AF xor raw PF. A nonzero shift
+-    // clears AF in the pinned backend, so use the same bits as the new PF.
+-    Ref AF = _Select(DWord, DWord, CondClass::EQ, Count, Constant(0), GetRFLAG(X86State::RFLAG_AF_RAW_LOC), Result);
+-    Ref OF {};
+-    if (Dir != ShiftType::ASR) {
+-      // Pinned OF compares the signs after count-1 and count shifts.
+-      Ref Prior = Shift(Sub(DWord, Count, Constant(1)));
+-      Ref Change = _Bfe(Size, 1, Bits - 1, _Xor(Size, Prior, Result));
+-      OF = _Select(DWord, DWord, CondClass::EQ, Count, Constant(0), GetRFLAG(X86State::RFLAG_OF_RAW_LOC), Change);
+-    }
+-    HandleShift(Op, Result, Dest, Dir, Count);
+-    SetRFLAG<X86State::RFLAG_AF_RAW_LOC>(AF);
+-    if (OF) SetRFLAG<X86State::RFLAG_OF_RAW_LOC>(OF);
+-    return CheckedMode::Memory;
++    return CheckedMode::Native; // ROL/ROR r32/64, CL
+   }

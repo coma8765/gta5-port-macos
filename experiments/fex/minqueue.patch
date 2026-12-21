@@ -1,0 +1,76 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -485,2 +485,4 @@
+     const bool Legacy = LegacyScalar || PackedMath;
++    const bool MinMax = Map == 1 && !Wide && PP >= 2 && !(C4 && (Ctrl & 128)) &&
++                        (Opcode == 0x5d || Opcode == 0x5f);
+     const bool Compare = !Map2 && PP <= 1 && (Opcode == 0x2e || Opcode == 0x2f);
+@@ -623,7 +625,9 @@
+       }
+-    } else if (Legacy) {
++    } else if (Legacy || MinMax) {
+       using namespace X86Tables::DecodeFlags;
++      if (MinMax && (!CTX->SyscallHandler->GetCheckedRun() || (!Memory && C4 && !(Bytes[1] & 64)))) return Stop();
++      const unsigned FPWidth = PackedMath ? 16 : (MinMax && PP == 3 ? 8 : 4);
+       if (!(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
+           (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
+-          GetSrcSize(Op) != (PackedMath ? 16 : 4) || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
++          GetSrcSize(Op) != FPWidth || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
+           !Op->Src[2].IsNone() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) ||
+@@ -761,6 +765,8 @@
+     }
+-    if (Compare) {
+-      const auto Size = PP ? OpSize::i64Bit : OpSize::i32Bit;
++    if (Compare || MinMax) {
++      const bool FP64 = PP & 1;
++      const auto& Input = MinMax ? Op->Src[1] : Source;
++      const auto Size = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
+       auto Left = [&]() { return AVX128_LoadXMMRegister(Reg.Data.GPR.GPR - X86State::REG_XMM_0, false); };
+-      auto Right = [&]() { return AVX128_LoadXMMRegister(Source.Data.GPR.GPR - X86State::REG_XMM_0, false); };
++      auto Right = [&]() { return AVX128_LoadXMMRegister(Input.Data.GPR.GPR - X86State::REG_XMM_0, false); };
+       Ref RHS {};
+@@ -768,3 +774,3 @@
+         CheckedSuffix = Suffix;
+-        auto Ptr = CheckedRAM(Op, Mem, PP ? 8 : 4, false, true);
++        auto Ptr = CheckedRAM(Op, Input, FP64 ? 8 : 4, false, true);
+         RHS = _LoadMemFPRAutoTSO(Size, Ptr);
+@@ -777,8 +783,9 @@
+         auto Lane = _VExtractToGPR(OpSize::i128Bit, Size, Value, 0);
+-        auto Mag = _Bfe(Word, PP ? 63 : 31, 0, Lane);
+-        // Signed zero and infinities compare exactly. Delegate all NaNs
+-        // and subnormals before FCMP can affect status or guest flags.
+-        auto Tiny = Select01(Word, CondClass::ULT, Sub(Word, Mag, Constant(1)), Constant((1ULL << (PP ? 52 : 23)) - 1));
+-        auto NaN = Select01(Word, CondClass::UGT, Mag, Constant(PP ? 0x7ff0000000000000ULL : 0x7f800000ULL));
+-        return _Or(Word, Tiny, NaN);
++        auto Mag = _Bfe(Word, FP64 ? 63 : 31, 0, Lane);
++        // Both zero signs are valid. Comparisons accept infinity, while
++        // scalar min/max delegates all nonfinite and subnormal operands.
++        auto Tiny = Select01(Word, CondClass::ULT, Sub(Word, Mag, Constant(1)), Constant((1ULL << (FP64 ? 52 : 23)) - 1));
++        auto Limit = Constant(FP64 ? 0x7ff0000000000000ULL : 0x7f800000ULL);
++        auto Large = Select01(Word, MinMax ? CondClass::UGE : CondClass::UGT, Mag, Limit);
++        return _Or(Word, Tiny, Large);
+       };
+@@ -795,6 +802,14 @@
+       Ref CheckedRHS = Memory ? _LoadMemFPR(Size, Address(&Run->CompareOperand), Size) : Right();
+-      Comiss(Size, Left(), CheckedRHS);
+-      return CheckedMode::Memory;
+-    }
+-    if (UnaryFP) {
++      if (Compare) {
++        Comiss(Size, Left(), CheckedRHS);
++        return CheckedMode::Memory;
++      }
++      // Pinned SSE compares the old destination with r/m and chooses r/m
++      // on ties, including opposite zero signs. Compare only the low lane.
++      constexpr auto V = OpSize::i128Bit;
++      Ref Old = Left();
++      Ref TakeOld = Opcode == 0x5d ? _VFCMPGT(Size, Size, CheckedRHS, Old) : _VFCMPGT(Size, Size, Old, CheckedRHS);
++      Ref Selected = _VBSL(V, TakeOld, Old, CheckedRHS);
++      AVX128_StoreXMMRegister(FPIndex, _VInsElement(V, Size, 0, 0, Old, Selected), false);
++    } else if (UnaryFP) {
+       constexpr auto V = OpSize::i128Bit;
+@@ -1057,3 +1072,3 @@
+     }
+-    return UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
++    return MinMax || UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
+   }

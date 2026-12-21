@@ -1,0 +1,65 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -495,5 +495,22 @@
+     const auto& UnarySource = Op->Src[ScalarRoot ? 1 : 0];
+     const unsigned UnaryWidth = ScalarRoot ? (PP == 2 ? 4 : 8) : 16;
+-    if (UnaryFP) {
++    // Admit only memory widths covered by the pinned vector corrections.
++    const bool PackedIntegerMemory = Memory && Map == 1 && PP == 1 &&
++      (Opcode == 0xfd || Opcode == 0xdb || Opcode == 0xeb || Opcode == 0x75 ||
++       Opcode == 0x64 || Opcode == 0x66 || Opcode == 0x6c || Opcode == 0x67 ||
++       (Wide ? (Opcode == 0xd4 || Opcode == 0xfe || Opcode == 0xfa) : Opcode == 0x65));
++    if (PackedIntegerMemory) {
++      using namespace X86Tables::DecodeFlags;
++      const auto& Right = Op->Src[1];
++      if (!CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
++          Int64 || !(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
++          GetSrcSize(Op) != Width || GetDstSize(Op) != Width || !Op->Src[2].IsNone() ||
++          !Op->Dest.IsGPR() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) ||
++          !Op->Src[0].IsGPR() || VectorBit(Op->Src[0].Data.GPR.GPR) != (1ULL << Merge) ||
++          !(Right.IsGPRDirect() || Right.IsGPRIndirect() || Right.IsSIB() || Right.IsRIPRelative())) return Stop();
++      Inputs = 1ULL << Merge;
++      Outputs = 1ULL << FPIndex;
++    } else if (UnaryFP) {
+       using namespace X86Tables::DecodeFlags;
+       if (!CTX->SyscallHandler->GetCheckedRun() || Wide || Int64 || !(Op->Flags & FLAG_DECODED_MODRM) ||
+@@ -929,4 +946,38 @@
+         StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, Single, false));
+       }
++    } else if (PackedIntegerMemory) {
++      // Validate the entire operand before either ordered lane load. Keep
++      // pack and unpack local to each 128-bit half, including when D == A.
++      CheckedSuffix = Suffix;
++      Ref Ptr = CheckedRAM(Op, Op->Src[1], Width, false, true);
++      constexpr auto V = OpSize::i128Bit;
++      auto Compute = [&](Ref A, Ref B) -> Ref {
++        switch (Opcode) {
++        case 0xfd: return _VAdd(V, OpSize::i16Bit, A, B);
++        case 0xfe: return _VAdd(V, OpSize::i32Bit, A, B);
++        case 0xd4: return _VAdd(V, OpSize::i64Bit, A, B);
++        case 0xfa: return _VSub(V, OpSize::i32Bit, A, B);
++        case 0xdb: return _VAnd(V, OpSize::i8Bit, A, B);
++        case 0xeb: return _VOr(V, OpSize::i8Bit, A, B);
++        case 0x75: return _VCMPEQ(V, OpSize::i16Bit, A, B);
++        case 0x64: return _VCMPGT(V, OpSize::i8Bit, A, B);
++        case 0x65: return _VCMPGT(V, OpSize::i16Bit, A, B);
++        case 0x66: return _VCMPGT(V, OpSize::i32Bit, A, B);
++        case 0x6c: return _VZip(V, OpSize::i64Bit, A, B);
++        case 0x67: return _VSQXTUNPair(V, OpSize::i16Bit, A, B);
++        default: FEX_UNREACHABLE;
++        }
++      };
++      // VectorTSOEnabled defaults off. Order each byte-aligned load explicitly.
++      auto LoadLane = [&](Ref LanePtr) -> Ref {
++        Ref Value = _LoadMemFPR(V, LanePtr, OpSize::i8Bit);
++        _Fence(FenceType::Load);
++        return Value;
++      };
++      Ref Low = Compute(AVX128_LoadXMMRegister(Merge, false), LoadLane(Ptr));
++      Ref High = Wide ? Compute(AVX128_LoadXMMRegister(Merge, true), LoadLane(Add(Word, Ptr, Constant(16))))
++                      : LoadZeroVector(V);
++      AVX128_StoreXMMRegister(FPIndex, Low, false);
++      AVX128_StoreXMMRegister(FPIndex, High, true);
+     } else if (Memory && Legacy) {
+       CheckedSuffix = Suffix;

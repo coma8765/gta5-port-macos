@@ -1,0 +1,31 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1106,7 +1106,7 @@
+     if (Mod >= 0xc0) return Op->InstSize == I + 3 && Src.IsGPR() ? CheckedMode::Native : Stop();
+
+-    // O through NP. Guard and load the full operand before testing flags,
++    // O through G. Guard and load the full operand before testing flags,
+     // including when the old destination will be selected.
+-    if (Bytes[I + 1] > 0x4b || !CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
++    if (!CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
+         Op->Dest.Data.GPR.GPR >= 16 || !Op->Src[1].IsNone() || !Op->Src[2].IsNone() ||
+         !(Src.IsGPRDirect() || Src.IsGPRIndirect() || Src.IsSIB() || Src.IsRIPRelative())) return Stop();
+@@ -1114,4 +1114,18 @@
+     CheckedMemoryPointer = CheckedRAM(Op, Src, Width, false);
+     CMOVOp(Op);
++    CheckedMemoryPointer = {};
++    return CheckedMode::Memory;
++  }
++  // SETcc m8 always writes one byte and preserves arithmetic flags.
++  if (Is64BitMode && Opcode == 0x0f && Op->InstSize >= I + 3 && (Bytes[I + 1] & 0xf0) == 0x90 &&
++      Bytes[I + 2] < 0xc0) {
++    const auto& Mem = Op->Dest;
++    if (Op->OPRaw != Bytes[I + 1] || Op->ModRM != Bytes[I + 2] || GetDstSize(Op) != 1 ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        !CTX->SyscallHandler->GetCheckedRun() || !CTX->SyscallHandler->CheckedMemoryTable() ||
++        !(Mem.IsGPRDirect() || Mem.IsGPRIndirect() || Mem.IsSIB() || Mem.IsRIPRelative())) return Stop();
++    CheckedSuffix = Suffix;
++    CheckedMemoryPointer = CheckedRAM(Op, Mem, 1, true);
++    SETccOp(Op);
+     CheckedMemoryPointer = {};
+     return CheckedMode::Memory;
