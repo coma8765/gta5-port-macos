@@ -1,0 +1,231 @@
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -148,4 +148,15 @@
+   void EmitCheckedSnapshot(const IR::IROp_Header& Header, unsigned First, uint64_t Snapshot, bool FlipCarry);
+   void EmitRAMMisses(uint64_t Entry);
++  struct PendingUnaligned {
++    ARMEmitter::Register Addr, Data;
++    IR::OpSize Size;
++    uint64_t PCOffset;
++    bool Store;
++    ARMEmitter::ForwardLabel Slow;
++    ARMEmitter::BackwardLabel Resume;
++  };
++  fextl::vector<PendingUnaligned> UnalignedAccesses;
++  void EmitUnalignedAccess(const PendingUnaligned& Access);
++  void EmitUnalignedPaths();
+   void EmitGuardExits(uint64_t Entry);
+
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -949,4 +949,6 @@
+
+   const auto PrevNumAllocations = Relocations.size();
++  const auto PrevOpcodes = DebugData->GuestOpcodes.size();
++  const auto PrevSubblocks = DebugData->Subblocks.size();
+
+   this->Entry = Entry;
+@@ -974,7 +976,11 @@
+   JumpTargets.clear();
+   CallReturnTargets.clear();
++  // Discard stale PC offsets if branch range or buffer space forced a retry.
++  DebugData->GuestOpcodes.resize(PrevOpcodes);
++  DebugData->Subblocks.resize(PrevSubblocks);
+   PendingJumpThunks.clear();
+   PendingGuards.clear();
+   PendingRAMMisses.clear();
++  UnalignedAccesses.clear();
+   GuardRunLiteral = {}; // discard fixups into any abandoned code buffer
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+@@ -1145,4 +1151,5 @@
+   EmitGuardExits(Entry);
+   EmitRAMMisses(Entry);
++  EmitUnalignedPaths();
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -12,4 +12,5 @@
+ #include "Interface/Core/CPUID.h"
+ #include "Interface/Core/JIT/JITClass.h"
++#include "Interface/Core/JIT/DebugData.h"
+ #include "Interface/IR/RegisterAllocationData.h"
+ #include <FEXCore/HLE/SyscallHandler.h>
+@@ -887,7 +888,48 @@
+ }
+
+-// Keep both arms in one IR instruction. Test the final checked pointer,
+-// without modifying NZCV or assuming the guest offset implies alignment.
+-// Unaligned addresses retain the original LDR + DMB LD / DMB SY + STR.
++static bool ColdUnaligned() {
++  static const bool Enabled = [] {
++    const auto* Flag = std::getenv("PS5_FEX_COLD_UNALIGNED");
++    if (!Flag || Flag[0] != '1' || Flag[1]) return false;
++    std::fprintf(stderr, "FEX_COLD_UNALIGNED 1\n");
++    return true;
++  }();
++  return Enabled;
++}
++
++// Both paths use the same allocated registers at the same IR position.
++// The side path may not clobber flags, scratch registers or other live
++// values. In particular, a load destination can alias its own address.
++void Arm64JITCore::EmitUnalignedAccess(const PendingUnaligned& Access) {
++  const auto Addr = Access.Addr;
++  const auto Data = Access.Data;
++  if (Access.Store) {
++    dmb(ARMEmitter::BarrierScope::SY);
++    switch (Access.Size) {
++    case IR::OpSize::i16Bit: strh(Data, Addr, 0); break;
++    case IR::OpSize::i32Bit: str(Data.W(), Addr, 0); break;
++    case IR::OpSize::i64Bit: str(Data.X(), Addr, 0); break;
++    default: FEX_UNREACHABLE;
++    }
++  } else {
++    switch (Access.Size) {
++    case IR::OpSize::i16Bit: ldrh(Data, Addr, 0); break;
++    case IR::OpSize::i32Bit: ldr(Data.W(), Addr, 0); break;
++    case IR::OpSize::i64Bit: ldr(Data.X(), Addr, 0); break;
++    default: FEX_UNREACHABLE;
++    }
++    dmb(ARMEmitter::BarrierScope::LD);
++  }
++}
++
++void Arm64JITCore::EmitUnalignedPaths() {
++  for (auto& Access : UnalignedAccesses) {
++    BindOrRestart(&Access.Slow);
++    DebugData->GuestOpcodes.push_back({Access.PCOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    EmitUnalignedAccess(Access);
++    b_OrRestart(&Access.Resume);
++  }
++}
++
+ DEF_OP(CheckedAcquire) {
+   const auto Addr = GetReg(IROp->C<IR::IROp_CheckedAcquire>()->Addr);
+@@ -895,7 +937,15 @@
+   const auto Size = IROp->Size;
+   TraceCheckedAccess("load", Size);
+-  ARMEmitter::ForwardLabel Slow {}, Done {};
+-  and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Slow);
++  const auto PC = IROp->C<IR::IROp_CheckedAcquire>()->PCOffset;
++  PendingUnaligned Local {Addr, Dst, Size, PC, false, {}, {}};
++  const bool Cold = ColdUnaligned();
++  if (Cold) DebugData->GuestOpcodes.push_back({PC, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++  auto& Access = Cold ? UnalignedAccesses.emplace_back(std::move(Local)) : Local;
++  if (Cold && Size == IR::OpSize::i16Bit) {
++    tbnz_OrRestart(Addr, 0, &Access.Slow);
++  } else {
++    and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
++    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Access.Slow);
++  }
+   switch (Size) {
+   case IR::OpSize::i16Bit: ldarh(Dst, Addr); break;
+@@ -904,13 +954,12 @@
+   default: FEX_UNREACHABLE;
+   }
++  if (Cold) {
++    (void)Bind(&Access.Resume);
++    return;
++  }
++  ARMEmitter::ForwardLabel Done {};
+   (void)b(&Done);
+-  (void)Bind(&Slow);
+-  switch (Size) {
+-  case IR::OpSize::i16Bit: ldrh(Dst, Addr, 0); break;
+-  case IR::OpSize::i32Bit: ldr(Dst.W(), Addr, 0); break;
+-  case IR::OpSize::i64Bit: ldr(Dst.X(), Addr, 0); break;
+-  default: FEX_UNREACHABLE;
+-  }
+-  dmb(ARMEmitter::BarrierScope::LD);
++  (void)Bind(&Access.Slow);
++  EmitUnalignedAccess(Access);
+   (void)Bind(&Done);
+ }
+@@ -922,7 +971,15 @@
+   const auto Size = IROp->Size;
+   TraceCheckedAccess("store", Size);
+-  ARMEmitter::ForwardLabel Slow {}, Done {};
+-  and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Slow);
++  const auto PC = IROp->C<IR::IROp_CheckedRelease>()->PCOffset;
++  PendingUnaligned Local {Addr, Src, Size, PC, true, {}, {}};
++  const bool Cold = ColdUnaligned();
++  if (Cold) DebugData->GuestOpcodes.push_back({PC, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++  auto& Access = Cold ? UnalignedAccesses.emplace_back(std::move(Local)) : Local;
++  if (Cold && Size == IR::OpSize::i16Bit) {
++    tbnz_OrRestart(Addr, 0, &Access.Slow);
++  } else {
++    and_(ARMEmitter::Size::i64Bit, TMP1, Addr, IR::OpSizeToSize(Size) - 1);
++    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Access.Slow);
++  }
+   switch (Size) {
+   case IR::OpSize::i16Bit: stlrh(Src, Addr); break;
+@@ -931,13 +988,12 @@
+   default: FEX_UNREACHABLE;
+   }
++  if (Cold) {
++    (void)Bind(&Access.Resume);
++    return;
++  }
++  ARMEmitter::ForwardLabel Done {};
+   (void)b(&Done);
+-  (void)Bind(&Slow);
+-  dmb(ARMEmitter::BarrierScope::SY);
+-  switch (Size) {
+-  case IR::OpSize::i16Bit: strh(Src, Addr, 0); break;
+-  case IR::OpSize::i32Bit: str(Src.W(), Addr, 0); break;
+-  case IR::OpSize::i64Bit: str(Src.X(), Addr, 0); break;
+-  default: FEX_UNREACHABLE;
+-  }
++  (void)Bind(&Access.Slow);
++  EmitUnalignedAccess(Access);
+   (void)Bind(&Done);
+ }
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -584,5 +584,5 @@
+         "HasSideEffects": true
+       },
+-      "GPR = CheckedAcquire OpSize:#Size, GPR:$Addr": {
++      "GPR = CheckedAcquire OpSize:#Size, GPR:$Addr, u64:$PCOffset": {
+         "Desc": ["Ordered integer load from a checked host pointer of unknown alignment."],
+         "HasSideEffects": true,
+@@ -590,5 +590,5 @@
+         "EmitValidation": ["Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit"]
+       },
+-      "CheckedRelease OpSize:#Size, GPR:$Value, GPR:$Addr": {
++      "CheckedRelease OpSize:#Size, GPR:$Value, GPR:$Addr, u64:$PCOffset": {
+         "Desc": ["Ordered integer store to a checked host pointer of unknown alignment."],
+         "HasSideEffects": true,
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -128,4 +128,5 @@
+   uint64_t CheckedTextLow {}, CheckedTextEnd {};
+   uint64_t CheckedSuffix {};
++  uint64_t CheckedAccessOffset {};
+   void CheckedRefund(uint64_t Count);
+   void CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry = true,
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -404,4 +404,5 @@
+
+ OpDispatchBuilder::CheckedMode OpDispatchBuilder::CheckedFrontendOp(OpcodeArgs, uint64_t Suffix) {
++  CheckedAccessOffset = Op->PC - Entry;
+   auto Stop = [&]() {
+     CalculateDeferredFlags();
+@@ -6604,5 +6605,5 @@
+ Ref OpDispatchBuilder::CheckedOrderedLoad(IR::OpSize Size, Ref Host) {
+   static const bool Split = CheckedAlignmentEnabled("PS5_FEX_ALIGN_LOADS");
+-  if (Split && Size != OpSize::i8Bit) return _CheckedAcquire(Size, Host);
++  if (Split && Size != OpSize::i8Bit) return _CheckedAcquire(Size, Host, CheckedAccessOffset);
+   Ref Value = _LoadMemGPR(Size, Host, OpSize::i8Bit);
+   _Fence(FenceType::Load);
+@@ -6613,5 +6614,5 @@
+   static const bool Split = CheckedAlignmentEnabled("PS5_FEX_ALIGN_STORES");
+   if (Split && Size != OpSize::i8Bit) {
+-    _CheckedRelease(Size, Value, Host);
++    _CheckedRelease(Size, Value, Host, CheckedAccessOffset);
+     return;
+   }

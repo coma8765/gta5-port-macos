@@ -437,6 +437,7 @@ not apply to AOT, coverage, retained execution or standalone CPU tests.
 | `PS5_FEX_BUDGETREG` | Reserve x24 across dispatch and refund the unused suffix on precise exits. Limit guard inputs to leave a spill register. |
 | `PS5_FEX_RANGE_REUSE` | Reuse validated spans within a block while address inputs and permissions remain valid. |
 | `PS5_FEX_ALIGN_LOADS`, `PS5_FEX_ALIGN_STORES` | Select ordered aligned scalar accesses and retain fences on unaligned addresses. |
+| `PS5_FEX_COLD_UNALIGNED=1` | Move the fenced unaligned paths for those scalar accesses to the end of the compiled region. Aligned accesses fall through. Both paths use the same checked pointer and record the original guest instruction address. Off by default. |
 | `PS5_FEX_LARGE_REGIONS`, `PS5_FEX_LINK_REGIONS` | Raise the checked decoder cap to 128 instructions or expose bounded secondary entries for linking. |
 | `PS5_FEX_VECTOR_HINTS`, `PS5_FEX_DIRTY_GPRS` | Predict vector imports from the paused context and export changed integer values. |
 | `PS5_FEX_FP_HELPER` | Handle eligible FP input exits on resident state. Count host completions separately from translated instructions. |
