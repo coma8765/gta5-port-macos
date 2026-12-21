@@ -9,7 +9,7 @@
 +  // addresses even if the IR alignment hint is set to one byte.
 +  const bool PlainMove = (Opcode == 0x89 || Opcode == 0x8b) && Width >= 2;
 +  const bool WidenWord = (Opcode == 0xb7 || Opcode == 0xbf) && Width == 2;
-+  const bool SignDword = Opcode == 0x63 && Width == 4 && GetDstSize(Op) == 8;
++  const bool SignDword = Opcode == 0x63 && Width == 4 && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REX_WIDENING);
 +  if (PlainMove || WidenWord || SignDword || (Opcode == 0xc7 && Width >= 4)) {
 +    Ref Host = CheckedRAM(Op, Mem, Width, Write, true);
 +    const auto Size = IR::SizeToOpSize(Width);
