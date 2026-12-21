@@ -89,7 +89,7 @@ void differential(bool aot) {
     memory_op("VMULPS exact tiny", mul, {0x00800000}, {0x3f000000}, 0x1fa0);
     memory_op("VMULPS rounded tiny", mul, {0x00800001}, {0x3f000000}, 0x1fa0);
 
-    // Unicorn delegates these VEX memory operands to SSE_HELPER_S. Pin the
+    // For memory operands still delegated to SSE_HELPER_S, pin the
     // destructive result, all preserved lanes and visible MXCSR, including
     // inexact arithmetic with a clear precision flag and a distinct vvvv.
     const Vector dirty{0xbeefbeef3f800001, 0x42, 0x43, 0x44};
@@ -97,8 +97,8 @@ void differential(bool aot) {
               {0xbeefbeef3f800002, 0x42, 0x43, 0x44});
     memory_op("VMULSS destructive sticky C4", {0xc4,0xe1,0x72,0x59,0x47,0x40}, dirty, {0x3f800001}, 0x1fa4,
               {0xbeefbeef3f800002, 0x42, 0x43, 0x44});
-    memory_op("VADDSS destructive", {0xc5,0xf2,0x58,0x47,0x40}, dirty, {0xbf800000}, 0x1f80,
-              {0xbeefbeef34000000, 0x42, 0x43, 0x44});
+    memory_op("VADDSS memory unaligned", {0xc5,0xf2,0x58,0x47,0x40}, dirty, {0x40000000}, 0x1f80,
+              {0x40400000, 0, 0, 0}, 1);
     memory_op("VSUBSS destructive", {0xc5,0xf2,0x5c,0x47,0x40}, dirty, {0x3f800000}, 0x1f84,
               {0xbeefbeef34000000, 0x42, 0x43, 0x44});
     memory_op("VDIVSS destructive", {0xc5,0xf2,0x5e,0x47,0x40}, dirty, {0x40000000}, 0x1f84,
@@ -145,7 +145,7 @@ void differential(bool aot) {
         for (auto* cpu : {ref.get(), fex.get()}) {
             cpu->write(pc, program);
             cpu->write(data, std::bit_cast<Bytes>(initial));
-            auto id = cpu->create({.rip = pc, .rax = rhs, .rdi = data, .r9 = rhs});
+            auto id = cpu->create({.rip = pc, .rsp = data + 84, .rax = rhs, .rdi = data, .r9 = rhs});
             const auto deadline = std::chrono::steady_clock::now() + 3s;
             auto before = cpu->run(id, 4, deadline);
             check(before.reason == Reason::budget && before.state.rip == entry, "before scalar");
@@ -202,6 +202,11 @@ void differential(bool aot) {
           0, 0, 0, false, false, true, false, 0x1f84, true);
     trial("VADDSS memory", {0xc5,0xfa,0x58,0x47,0x40}, 0x3f800000, 0, 0x40400000,
           0x40800000, 0, 0, false, false, true);
+    // Floor right edge, XMM1 + [rsp-20]. Varying the old destination
+    // must leave 152 + 16 = 168, the XMM1 merge lanes and zero YMMH intact.
+    for (uint32_t old : {0u, 0x41800000u, 0x43180000u})
+        trial("VADDSS stack edge", {0xc5,0xf2,0x58,0x44,0x24,0xec}, old, 0x43180000,
+              0x41800000, 0x43280000, 0, 1);
     trial("VMULSS memory", {0xc5,0xfa,0x59,0x47,0x40}, 0x40000000, 0, 0x40400000,
           0x40c00000, 0, 0, false, false, true);
     trial("VDIVSS memory", {0xc5,0xfa,0x5e,0x47,0x40}, 0x40c00000, 0, 0x40400000,

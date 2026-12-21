@@ -429,6 +429,17 @@ reset. No guest bytes are persisted by the replay. This does not reproduce
 x87 state or OS scheduling. Diagnostic logs cannot qualify as gameplay
 timings. Use a separate build with replay disabled for acceptance runs.
 
+### Private collector compatibility
+
+The prebuilt SMEM wrapper calls virtual methods on `cpu::Engine`. The
+original method order through `cancel()` is preserved. If the wrapper was
+compiled while `checkpoint_state()` preceded `memory()`, rebuild it against
+the current headers. Rebuild the runtime after changing the wrapper.
+Before timing, build `dynamic_vertex_capture_engine_test` and run
+`ctest -R '^runtime\.dynamic_vertex_capture_engine$' --output-on-failure`
+from the build directory configured with `PS5_PRIVATE_SMEM_COLLECTOR`.
+A mismatched wrapper can fail before the first frame is submitted.
+
 ## Checked runtime experiments
 
 Unicorn remains the default. In `ps5_live`, select the experimental primary JIT

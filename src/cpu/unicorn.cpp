@@ -477,6 +477,7 @@ private:
             case 0x5b: case 0x5c: case 0x5f: case 0xc2:
                 return (op[prefix - 1] & 4) != 0;
             case 0x58: case 0x59:
+                if (opcode == 0x58 && (op[prefix - 1] & 7) == 2 && op[prefix + 1] < 0xc0) return true;
                 if ((op[prefix - 1] & 7) == 4) return true;
                 if (!vex3 && opcode == 0x59 && (op[1] & 7) == 3 && op[3] >= 0xc0) return true;
                 [[fallthrough]];

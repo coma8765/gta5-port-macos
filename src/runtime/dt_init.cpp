@@ -55,6 +55,7 @@
 #include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
+#include "services/fallback_libc.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
 #include "services/protection.hpp"
@@ -303,6 +304,8 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
     static constexpr Import libc_and_platform[] = {
         {Service::random, services::rand_binding},
         {Service::seed_random, services::srand_binding},
+        {Service::wide_format, services::swprintf_binding},
+        {Service::wide_copy, services::wcscpy_binding},
         {Service::port_info, services::ngs2_voice_get_port_info_binding},
         {Service::sampler_gain, services::ngs2_voice_run_binding},
         {Service::fill, services::memset_binding},
@@ -856,6 +859,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_dynamic_interpolant_shader");
                 return agc_pixel_mapping(engine, args.rdi, geometry, args.rdx);
             });
+        }
+        case Service::wide_copy: {
+            const auto ok = run([&](const auto& args) {
+                return services::fallback_libc(services::wcscpy_nid, engine.memory(), args);
+            });
+            if (ok) ++continued_calls;
+            return ok;
+        }
+        case Service::wide_format: {
+            const auto ok = run([&](const auto& args) {
+                return services::guest_swprintf(engine.memory(), args);
+            });
+            if (ok) ++continued_calls;
+            return ok;
         }
         case Service::seed_random: {
             const auto ok = run([&](const auto& args) {

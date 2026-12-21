@@ -9,8 +9,8 @@
 
 namespace ps5::cpu {
 // Unicorn 2.1.4 executes two-byte VEX VDIVSS and VADDSS as SSE, ignoring
-// VEX.vvvv. Correct the register form at the instruction boundary. Guest
-// memory operands and other instruction lengths remain with the backend.
+// VEX.vvvv. Correct the register form here. The memory form of VADDSS
+// uses vector_step for checked addressing, operand reads and writeback.
 inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t, 4>& op, bool accelerated) {
     const int dst = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
     const int lhs = (~op[1] & 120) >> 3;

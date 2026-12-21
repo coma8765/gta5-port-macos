@@ -13,6 +13,9 @@
 #if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VMULSD_V1)
 #error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for VMULSD support"
 #endif
+#if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VADDSS_MEM_V1)
+#error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for memory VADDSS support"
+#endif
 #include <charconv>
 #include <chrono>
 #include <mach/mach_time.h>
@@ -2051,6 +2054,11 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
                 if (!b.fp.packed_memory(s.xmm.sse.data, host)) return decline(Decline::fp_input);
                 ++x.packed_ops;
+                ++x.loads;
+            } else if (b.fp.memory_add) {
+                // A direct m32 source has no temporary XMM register to retire.
+                const uint64_t loaded = FexAddress::capture(reinterpret_cast<const uint8_t*>(values[0]), false);
+                if (!b.fp.execute(s.xmm.sse.data, mxcsr, &loaded)) return decline(Decline::fp_input);
                 ++x.loads;
             } else if (b.fp.legacy_arithmetic) {
                 const uint32_t word = b.nmem

@@ -14,7 +14,7 @@ struct FexFloat {
     unsigned length{}, dest{};
     uint16_t inputs{};
     unsigned lhs{}, rhs{}, opcode{};
-    bool fp64{}, packed{}, legacy_arithmetic{};
+    bool fp64{}, packed{}, legacy_arithmetic{}, memory_add{};
 
     // The pinned Unicorn SSE_HELPER_S writes d = op(d,s), leaving all other
     // lanes (including YMMH) untouched. SoftFloat records exceptions in
@@ -224,7 +224,7 @@ inline FexFloat decode_legacy_float(std::span<const uint8_t> bytes, FexOperand& 
     const unsigned dst = ((bytes[i] >> 3) & 7) | ((rex & 4) << 1);
     const unsigned lhs = (~bytes[i - 2] & 120) >> 3;
     const unsigned rhs = (bytes[i] & 7) | ((rex & 1) << 3);
-    // Only conversion checks the VEX merge source. Destructive arithmetic
+    // Memory VADDSS has a separate addend and merge source. Legacy arithmetic
     // reads the old destination including all retained lanes.
     unsigned inputs = 1u << dst;
     if (op == 0x2a) inputs |= 1u << lhs;
@@ -238,6 +238,8 @@ inline FexFloat decode_legacy_float(std::span<const uint8_t> bytes, FexOperand& 
     } else {
         inputs |= 1u << rhs; // VSUBSS reads an XMM register
     }
+    if (!packed && op == 0x58)
+        return {length, dst, uint16_t(1u << lhs), lhs, rhs, op, false, false, false, true};
     return {length, dst, uint16_t(inputs), lhs, rhs, op, false, packed, op != 0x2a};
 }
 
