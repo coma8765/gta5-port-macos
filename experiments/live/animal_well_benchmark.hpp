@@ -40,12 +40,12 @@ public:
         // Verify a complete reference pair. Never accept a tolerance or a
         // mixture of the two devices' intro and menu readbacks.
         const bool known_pair =
-            (intro_digest == "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91" &&
-             digest == "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1") ||
-            (intro_digest == "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2" &&
+            (nonblack_pixels == 4245138 && intro_digest == "e62226092c9a57e85584300ef312ba34a98ab5fcc7a22cf7beb51563b93e1f9a" &&
+             digest == "e7b5410b7f7c214510f4e9a35c007c8e3427ecc67e138af3841cc97d17c5ec40") ||
+            (nonblack_pixels == 4233724 && intro_digest == "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2" &&
              digest == "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad");
         if (!(timing.sequence == 963 && timing.queue == 1 && timing.slot == 0 && timing.display_ticket == 482 &&
-                nonblack_pixels == 4233724 && known_pair))
+                known_pair))
             throw std::runtime_error("realtime_menu_did_not_match");
         menu_seen = true;
         return StepControl::cross;

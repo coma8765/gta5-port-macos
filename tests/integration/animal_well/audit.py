@@ -147,7 +147,8 @@ def audit(run: Path, frames: int, actions: dict[int, str]) -> dict:
             hashes[str(seq)], pixels = readback(root / str(seq))
             if check_start and seq == 1899:
                 lighting = dict(sequence=seq, lit_pixels=check_light(pixels))
-        require(hashes["963"] == samples[963] and rows[962]["nonblack_pixels"] == 4233724,
+        menu_pixels = 4233724 if samples[963] == bench["M1_MENU"] else 4245138
+        require(hashes["963"] == samples[963] and rows[962]["nonblack_pixels"] == menu_pixels,
                 "wrong menu readback")
         return dict(frames=frames, reason=guest["reason"], source_unchanged=True,
                     checkpoints=samples, decisions=len(decisions), holds=holds,

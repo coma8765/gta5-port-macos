@@ -1,0 +1,41 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -772,7 +772,9 @@
+     const bool ResizeFP = ScalarReg && Opcode == 0x5a;
+     const bool MaskFP = ScalarReg && Opcode == 0xc2;
+     if (Map2 && !Expand && ((!Fused && !ShuffleB) || Bytes[N + 1] < 0xc0)) return Stop();
+-    const bool Arithmetic = Fused || Divide || (!C4 && (Ctrl & 7) == 2 && (Opcode == 0x58 || Opcode == 0x59));
++    // Register VMULSD uses VEX.vvvv, even when ModRM aliases the destination.
++    const bool MulSD = !C4 && (Ctrl & 7) == 3 && Opcode == 0x59 && Bytes[N + 1] >= 0xc0;
++    const bool Arithmetic = Fused || Divide || MulSD || (!C4 && (Ctrl & 7) == 2 && (Opcode == 0x58 || Opcode == 0x59));
+     auto VectorBit = [](unsigned R) -> uint64_t {
+       const unsigned Index = R - X86State::REG_XMM_0;
+       return Index < 16 ? 1ULL << Index : 0;
+@@ -816,7 +818,7 @@
+                         (Memory || C4 || Opcode == 0x5c || (Opcode == 0x5e && FPIndex == Merge));
+     // The pinned SD arithmetic helpers read the old destination, ignore
+     // vvvv and write only the low double, even for two-byte VEX.
+-    const bool LegacySD = Map == 1 && (Ctrl & 7) == 3 && !(C4 && (Ctrl & 128)) &&
++    const bool LegacySD = !MulSD && Map == 1 && (Ctrl & 7) == 3 && !(C4 && (Ctrl & 128)) &&
+                           (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c || Opcode == 0x5e);
+     const bool Legacy = LegacyScalar || LegacySD || PackedMath;
+     const unsigned LegacyWidth = PackedMath ? 16 : LegacySD ? 8 : 4;
+@@ -1525,7 +1527,7 @@
+       // quotients above the smallest normal and below overflow.
+       // FMA: product and addend share the 2^-126 (double 2^-904) grid,
+       // and their sum is below 2^127 (double 2^1001).
+-      const bool FP64 = Double || LegacySD || (PackedMath && PP);
++      const bool FP64 = MulSD || Double || LegacySD || (PackedMath && PP);
+       const bool Division = Opcode == 0x5e;
+       struct Bounds { int Low, High; };
+       const auto Range = [&]() -> Bounds {
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -57,6 +57,7 @@
+   uint64_t FaultAddress{}, FaultWidth{}, FaultPermission{}, CompiledBlocks{};
+   uint64_t Entered{}, GuardExit{};
+ #define FEXCORE_CHECKED_VEX_V1 1
++#define FEXCORE_CHECKED_VMULSD_V1 1
+   uint64_t VectorLive{}, VectorDirty{}, VectorRequest{};
+ #define FEXCORE_CHECKED_METRICS_V1 1
+   uint64_t CompileNS{}, EmittedBytes{};

@@ -47,7 +47,9 @@ int main() try {
         };
         const auto entry = pc + bytes.size();
         bytes.insert(bytes.end(), {0x83,0xc0,1}); // seed CF, AF, PF and ZF
-        // Distinct vvvv is ignored by the pinned scalar SSE helper.
+        // C5 register VMULSD uses the encoded LHS. Other forms still use
+        // the pinned scalar SSE helper's destructive destination.
+        const bool vex_multiply = form == 4;
         // XMM8,XMM9,XMM10 or [R8+R9*4-3], XMM0,XMM1,XMM2 or [RSI].
         if (high) bytes.insert(bytes.end(), {0xc4,uint8_t(memory ? 0x01 : 0x41),0x33});
         else bytes.insert(bytes.end(), {0xc5,0xf3});
@@ -65,10 +67,13 @@ int main() try {
         });
         for (auto* cpu : {ref.get(), trial.get()}) cpu->write(pc, bytes);
         auto probe = [&](std::string_view kind, uint64_t a, uint64_t b, uint64_t address = data + 257) {
-            const uint64_t mode = kind == "mode" ? 0x3f80 : 0x1f84;
+            // AVX arithmetic requires sticky precision for the native fast path.
+            const uint64_t mode = vex_multiply ? (kind == "mode" ? 0x1f84 : 0x1fa4)
+                                               : (kind == "mode" ? 0x3f80 : 0x1f84);
             const bool fault = kind == "fault";
             State seed{{{a,0x7ff0000000000001,3,4}, {0x7ff8000000000001,12,13,14},
                         {memory ? 1 : b,22,23,24}, {mode}}};
+            if (vex_multiply) std::swap(seed[0][0], seed[1][0]);
             for (auto* cpu : {ref.get(), trial.get()}) {
                 cpu->write(data, std::bit_cast<Bytes>(seed));
                 if (memory && !fault) cpu->write(address, std::bit_cast<std::array<uint8_t,8>>(b));
@@ -101,6 +106,10 @@ int main() try {
             ref->read(data, left);
             trial->read(data, right);
             if (left != right) throw std::runtime_error("double lanes or MXCSR");
+            if (vex_multiply) {
+                seed[0] = {0, seed[1][1], 0, 0};
+                if (kind == "unsafe") seed[3][0] |= std::bit_cast<State>(left)[3][0] & 0x3f;
+            }
             seed[0][0] = std::bit_cast<State>(left)[0][0];
             if (kind == "native" && a == one && b == three) {
                 constexpr uint64_t expected[]{0x4010000000000000,0x4008000000000000,0xc000000000000000,0x3fd5555555555555};

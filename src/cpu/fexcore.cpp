@@ -10,6 +10,9 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VMULSD_V1)
+#error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for VMULSD support"
+#endif
 #include <charconv>
 #include <chrono>
 #include <mach/mach_time.h>
