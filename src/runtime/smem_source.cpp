@@ -9,9 +9,27 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     first_draw_capture_detail::validate_authority(engine, direct, capture, state, authority);
     gpu::fragment_resource::validate_capture(capture);
 
+    // Only the prefix inventoried by capture_dynamic_submission may
+    // establish indirect register state and registered shader identity.
+    const auto prefix = authority.provenance_resources;
+    if (!prefix || prefix > capture.resources.size())
+        throw gpu::Error{"smem_invalid_authority", 0};
+    std::vector<uint8_t> live;
+    for (std::size_t i = 0; i < prefix; ++i) {
+        const auto& r = capture.resources[i];
+        live.resize(r.bytes.size());
+        if (engine.memory().read(r.address, live) != cpu::CopyResult::ok || live != r.bytes)
+            throw gpu::Error{"smem_stale_provenance", 0, r.address, r.bytes.size(), "resource"};
+    }
+
     // Reconstruct every event from this paused submission. The reduced
     // register stream must never come from another command buffer or frame.
-    const auto frame = gpu::draw_detail::reduce_draw_frame(capture);
+    std::vector<gpu::Snapshot> memory;
+    memory.reserve(prefix);
+    for (std::size_t i = 0; i < prefix; ++i)
+        memory.push_back({capture.resources[i].address, capture.resources[i].bytes});
+    const auto frame = gpu::CommandReducer{}.reduce_frame({capture.commands.words, memory},
+        capture.commands.address, gpu::FramePolicy::generic);
     const auto ranges = plan(capture, frame);
     if (ranges.size() > 8192) throw gpu::Error{"smem_range_budget", 0};
     auto staged = materialize(engine, direct, capture, state, authority, frame, ranges);
@@ -24,7 +42,10 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
         staged.commands != capture.commands || staged.vertex != capture.vertex ||
         staged.fragment != capture.fragment)
         throw gpu::Error{"smem_submission_changed", 0};
-    std::vector<gpu::Snapshot> memory;
+    if (staged.resources.size() < prefix ||
+        !std::equal(capture.resources.begin(), capture.resources.begin() + prefix, staged.resources.begin()))
+        throw gpu::Error{"smem_provenance_changed", 0};
+    memory.clear();
     memory.reserve(staged.resources.size());
     for (const auto& r : staged.resources) memory.push_back({r.address, r.bytes});
     for (const auto& r : capture.resources) {
