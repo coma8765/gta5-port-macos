@@ -81,11 +81,15 @@ public:
         return 0;
     }
 
+    enum class ContextPolicy { profiled, scoped };
     uint32_t create_context(cpu::GuestMemory& memory, uint64_t output, uint64_t user,
-                            uint64_t label, uint64_t options) {
+                            uint64_t label, uint64_t options, ContextPolicy policy = ContextPolicy::profiled) {
         if (!initialized()) throw std::runtime_error("uds_not_initialized");
         if (context_created()) throw std::runtime_error("uds_context_exists");
-        if (user != 1 || label || options) throw std::runtime_error("unsupported_uds_context");
+        // AnyPS5 7251c7a8 Context.cpp stores the caller's int user and
+        // uint32_t service label. Neither context operation consumes options.
+        if (policy == ContextPolicy::profiled && (user != 1 || label || options))
+            throw std::runtime_error("unsupported_uds_context");
         write_id(memory, output, context_id);
         state_->context = Context{context_id, static_cast<uint32_t>(user), static_cast<uint32_t>(label)};
         return 0;
@@ -101,9 +105,10 @@ public:
 
     // The public emulator's src/Context.cpp:65-67 only reports success.
     // Model the local association explicitly. No online status is inferred.
-    uint32_t register_context(uint64_t context, uint64_t handle, uint64_t options) {
+    uint32_t register_context(uint64_t context, uint64_t handle, uint64_t options,
+                              ContextPolicy policy = ContextPolicy::profiled) {
         if (!context_created() || !handle_created() || context != state_->context->id ||
-            handle != state_->handle->id || options)
+            handle != state_->handle->id || (policy == ContextPolicy::profiled && options))
             throw std::runtime_error("invalid_uds_registration");
         if (registered()) throw std::runtime_error("uds_already_registered");
         state_->handle->context = state_->context->id;

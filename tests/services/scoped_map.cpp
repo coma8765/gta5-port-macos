@@ -261,6 +261,50 @@ int main() try {
     check(!engine->gpu_readable(pair, page) && engine->gpu_writable(pair + page, page));
     check(!mapped.release_direct(*engine, direct, offset + page, page));
     check(mapped.mapped_bytes() == 5*page && !mapped.overlaps_virtual(pair, 2*page));
+
+    // Large CPU-only memcpy uses two real direct mappings. Adjacent mappings
+    // are legal operands, but neither operand can straddle their boundary.
+    constexpr auto span = 65*page, src = pair + 2*page, dst = src + span;
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(src));
+    check(!vm.reserve(memory, slot, 2*span, 0x10, page));
+    allocate_at(offset, 2*span, 3);
+    map_at(src, offset, span, 0xc2);
+    map_at(dst, offset + span, span, 0xc2);
+    check(!engine->gpu_readable(src, span) && !engine->gpu_writable(dst, span));
+    std::vector<uint8_t> pattern(span), actual(span);
+    for (size_t i = 0; i < pattern.size(); ++i)
+        pattern[i] = static_cast<uint8_t>(i + i/page);
+    check(memory.write(src, pattern) == cpu::CopyResult::ok);
+    check(mapped.copy(memory, dst, src, span) == dst);
+    check(memory.read(dst, actual) == cpu::CopyResult::ok && actual == pattern);
+    const std::vector<uint8_t> sentinel(span, 0x5a);
+    check(memory.write(dst, sentinel) == cpu::CopyResult::ok);
+    auto reject_copy = [&](uint64_t to, uint64_t from, uint64_t size, std::string_view reason) {
+        try { (void)mapped.copy(memory, to, from, size); }
+        catch (const std::runtime_error& e) {
+            check(e.what() == reason);
+            check(memory.read(dst, actual) == cpu::CopyResult::ok && actual == sentinel);
+            return;
+        }
+        throw std::runtime_error("unexpected_copy");
+    };
+    reject_copy(dst, src, 0, "unowned_direct_copy");
+    reject_copy(dst, src, services::ScopedMap::fill_limit + 1, "unowned_direct_copy");
+    reject_copy(dst, UINT64_MAX - 3, 8, "unowned_direct_copy");
+    reject_copy(UINT64_MAX - 3, src, 8, "unowned_direct_copy");
+    reject_copy(dst, slot, 8, "unowned_direct_copy");
+    reject_copy(dst, dst - 4, 8, "unowned_direct_copy");
+    reject_copy(dst - 4, src, 8, "unowned_direct_copy");
+    reject_copy(src + 1, src, span - 1, "overlapping_direct_copy");
+    reject_copy(src, src + 1, span - 1, "overlapping_direct_copy");
+    check(memory.read(src, actual) == cpu::CopyResult::ok && actual == pattern);
+    // A protected final page must prevent even the writable prefix changing.
+    engine->protect_data(dst + span - page, page, 4);
+    reject_copy(dst, src, span, "memcpy_write_denied");
+    engine->protect_data(dst + span - page, page, 6);
+    // Simulate stale metadata after backend access is revoked independently.
+    engine->unmap_data(src + span - page, page);
+    reject_copy(dst, src, span, "memcpy_read_denied");
     check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& e) {

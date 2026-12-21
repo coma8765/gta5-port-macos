@@ -52,6 +52,21 @@ public:
         return start;
     }
 
+    // Scoped libc memcpy. Each operand must fit a single mapping. Snapshot
+    // the entire source before the one permission-checked destination write.
+    uint64_t copy(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t size) const {
+        if (!size || size > fill_limit || dst > limit - size || src > limit - size ||
+            !owns_virtual(dst, size) || !owns_virtual(src, size))
+            throw std::runtime_error("unowned_direct_copy");
+        if (overlaps(dst, size, src, size)) throw std::runtime_error("overlapping_direct_copy");
+        std::vector<uint8_t> snapshot(size);
+        if (memory.read(src, snapshot) != cpu::CopyResult::ok)
+            throw std::runtime_error("memcpy_read_denied");
+        if (memory.write(dst, snapshot) != cpu::CopyResult::ok)
+            throw std::runtime_error("memcpy_write_denied");
+        return dst;
+    }
+
     bool overlaps_physical(uint64_t start, uint64_t size) const {
         return std::ranges::any_of(mappings, [&](auto m) { return overlaps(start, size, m.physical, m.size); });
     }

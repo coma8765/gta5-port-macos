@@ -687,6 +687,28 @@ int main() try {
                     load<uint32_t>(*engine, params + 20)), "scoped UDS lifecycle");
         check(!call("su7jW3VDDb4", params) && !load<uint64_t>(*engine, params), "scoped UDS memory stat");
         stops("unsupported_scoped_service", [&] { call("unknown", 0); });
+        ScopedUds initial;
+        constexpr uint64_t high = 0xdeadbeef00000000ULL;
+        constexpr auto context_out = params + 24, handle_out = params + 28;
+        engine->write(context_out, std::array<uint8_t, 8>{});
+        auto invoke = [&](auto nid, cpu::Registers regs) {
+            return initial.dispatch(nid, engine->memory(), regs);
+        };
+        check(!initial.load(0x105) && !invoke(services::uds_initialize_nid, {.rdi = params}) &&
+              !invoke(services::uds_create_context_nid, {.rdi = context_out, .rsi = high | 0x10000000,
+                                                        .rdx = high | 7, .rcx = params}) &&
+              !invoke(services::uds_create_handle_nid, {.rdi = handle_out}), "initial user UDS context");
+        const auto context = load<uint32_t>(*engine, context_out);
+        const auto handle = load<uint32_t>(*engine, handle_out);
+        check(context == services::Uds::context_id && handle == services::Uds::handle_id, "UDS issued IDs");
+        auto associate = [&](uint32_t ctx, uint32_t request) {
+            return invoke(services::uds_register_context_nid,
+                          {.rdi = high | ctx, .rsi = high | request, .rdx = params});
+        };
+        stops("invalid_uds_registration", [&] { associate(context + 1, handle); });
+        stops("invalid_uds_registration", [&] { associate(context, handle + 1); });
+        check(!associate(context, handle), "UDS low 32-bit registration");
+        stops("uds_already_registered", [&] { associate(context, handle); });
     }
     {
         services::ScopedNp np;
@@ -746,6 +768,7 @@ int main() try {
         constexpr std::array cases{
             Case{ldexp_nid, 0x1.0000000000001p0, 0x1.0000000000001p-2},
             Case{log_nid, 1., 0.}, Case{exp_nid, 0., 1.}, Case{pow_nid, 2., 8.},
+            Case{pow_nid, -2., -8.}, Case{pow_nid, -0., -0.}, Case{pow_nid, 0., 0.},
             Case{cos_nid, 0., 1.}, Case{sin_nid, -0., -0.}
         };
         const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
@@ -768,6 +791,11 @@ int main() try {
             }
         }
     }
+    check(scoped_pow(0., 0.) == 1. && scoped_pow(0., .5) == 0. &&
+          scoped_pow(-2., -2.) == .25, "finite scoped pow");
+    stops("unsupported_math_argument", [] { scoped_pow(-2., .5); });
+    stops("unsupported_math_argument", [] { scoped_pow(-0., -1.); });
+    stops("unsupported_math_result", [] { scoped_pow(2., 1024.); });
     check(!scoped_system_param(engine->memory(), 400, output) && load<uint32_t>(*engine, output) == 1, "locale");
     check(scoped_system_param(engine->memory(), 1000, output) == 0x80a10003 &&
           load<uint32_t>(*engine, output) == 1, "PS4 setting mutated output");

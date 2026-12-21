@@ -115,11 +115,12 @@ public:
         if (nid == services::uds_initialize_nid)
             return uds.initialize(mem, r.rdi, services::Uds::PoolPolicy::offline);
         if (nid == services::uds_create_context_nid)
-            return uds.create_context(mem, r.rdi, r.rsi, r.rdx, r.rcx);
+            return uds.create_context(mem, r.rdi, uint32_t(r.rsi), uint32_t(r.rdx), r.rcx,
+                                      services::Uds::ContextPolicy::scoped);
         if (nid == services::uds_create_handle_nid) return uds.create_handle(mem, r.rdi);
-        if (nid == services::uds_register_context_nid) return uds.register_context(r.rdi, r.rsi, r.rdx);
-        for (auto [id, op] : services::uds_events)
-            if (nid == id) return events.call(uds, mem, op, r);
+        if (nid == services::uds_register_context_nid)
+            return uds.register_context(uint32_t(r.rdi), uint32_t(r.rsi), r.rdx,
+                                        services::Uds::ContextPolicy::scoped);
         throw std::runtime_error("unsupported_scoped_service");
     }
 };
@@ -296,6 +297,18 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     return options;
 }
 
+// Keep the profiled launcher's positive-base restriction separate. A
+// scoped caller can also raise a signed zero to a nonnegative exponent
+// or a finite negative number to an integral exponent.
+inline double scoped_pow(double base, double exponent) {
+    if (!std::isfinite(base) || !std::isfinite(exponent) ||
+        (base == 0 && exponent < 0) || (base < 0 && std::trunc(exponent) != exponent))
+        throw std::runtime_error("unsupported_math_argument");
+    const double result = std::pow(base, exponent);
+    if (!std::isfinite(result)) throw std::runtime_error("unsupported_math_result");
+    return result;
+}
+
 // The startup catalog and live slot checks have already qualified the
 // importer. Keep primary XMM services on their original trap addresses.
 inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
@@ -322,8 +335,9 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
     };
     for (auto [id, operation] : doubles) {
         if (nid != id) continue;
-        const auto exponent = operation == MathOp::pow ? engine.double_arg(thread, 1) : 0.;
-        engine.set_double_result(thread, guest_math(operation, engine.double_arg(thread), exponent));
+        const auto base = engine.double_arg(thread);
+        engine.set_double_result(thread, operation == MathOp::pow
+            ? scoped_pow(base, engine.double_arg(thread, 1)) : guest_math(operation, base));
         return true;
     }
     auto op = std::ranges::find(float_math_imports, nid, &FloatMathImport::nid);

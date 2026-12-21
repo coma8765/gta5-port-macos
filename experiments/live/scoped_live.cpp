@@ -715,6 +715,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 check(vm.contains(regs.rdi, regs.rdx), "cross_reservation_fill");
                 value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
                 progress.fill_bytes = 0;
+            } else if (b.required.module == "libc.prx" && nid == services::memcpy_nid &&
+                       regs.rdx > (1u << 20) && mappings.owns_virtual(regs.rdi, regs.rdx) &&
+                       mappings.owns_virtual(regs.rsi, regs.rdx)) {
+                check(vm.contains(regs.rdi, regs.rdx) && vm.contains(regs.rsi, regs.rdx),
+                      "cross_reservation_copy");
+                value = mappings.copy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
             } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
                 value = services::scoped_memory(nid, heap, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
