@@ -23,7 +23,7 @@ if(APPLE)
   if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME metal.composition COMMAND Python3::Interpreter -B -m unittest
-      test_rt16_composition test_metal_pack test_metal_artifact_cache)
+      test_metal_regions test_rt16_composition test_metal_pack test_metal_artifact_cache)
     set_tests_properties(metal.composition PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
     add_executable(precise_arithmetic_test precise_arithmetic_test.cpp)
     target_compile_features(precise_arithmetic_test PRIVATE cxx_std_20)
