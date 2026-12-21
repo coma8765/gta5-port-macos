@@ -1,4 +1,5 @@
 #include "scoped_submit.hpp"
+#include "scoped_release.hpp"
 
 using namespace ps5;
 
@@ -103,6 +104,107 @@ int main() try {
     reject(mappings, {base, gpu::max_submission_words + 1, 0}, "invalid_dcb_range");
     args.rdi++;
     reject(mappings, {commands, 2, 0}, "invalid_dcb_descriptor");
+
+    // Keep both the descriptor and DCB in writable GPU memory so overlap
+    // failures cannot be explained by a missing mapping or access right.
+    constexpr uint64_t dcb = base + 0x100, desc = base + 0x400, labels = base + 0x800;
+    constexpr uint64_t cpu_only = base + page, foreign = base + 2 * page;
+    args.rdi = desc;
+    engine->map(foreign, page, 6);
+    engine->protect_data(foreign, page, 6);
+    check(mappings.owns_virtual(cpu_only, 8) && !engine->gpu_writable(cpu_only, 8) &&
+          !mappings.owns_virtual(foreign, 8) && engine->gpu_writable(foreign, 8));
+    using Release = std::array<uint32_t, 8>;
+    auto release = [](uint32_t select, uint64_t address, uint64_t value) -> Release {
+        return {0xc0064900, 0x06000528, select, uint32_t(address), uint32_t(address >> 32),
+                uint32_t(value), uint32_t(value >> 32), 0};
+    };
+    constexpr uint32_t timestamp = 0x60000000, immediate = 0x40000000;
+    constexpr uint64_t payload = 0xfedcba9876543210, sentinel = 0xaaaaaaaaaaaaaaaa;
+    const std::array packets{
+        release(timestamp, labels, payload),
+        release(immediate, labels + 8, payload),
+        release(immediate, labels + 16, 1),
+        release(timestamp, labels + 16, 0),
+    };
+    auto capture_releases = [&](const auto& stream, uint32_t count = 32) {
+        store(dcb, stream);
+        store(desc, Packet{dcb, count, 0});
+        return submit(mappings);
+    };
+    using Labels = std::array<uint64_t, 5>;
+    constexpr Labels initial{sentinel, sentinel, sentinel, sentinel, sentinel};
+    store(labels - 8, initial);
+    constexpr uint64_t tick = 0xabcdef12ffffffff;
+    unsigned samples = 0;
+    auto execute = [&](const gpu::SubmissionCapture& capture) {
+        return runtime::live_profile::execute_scoped_releases(
+            *engine, mappings, capture, [&] { return tick + samples++; }, desc);
+    };
+    check(execute(capture_releases(packets)) == packets.size() && samples == 2);
+    std::array<uint8_t, sizeof(Labels)> result{};
+    engine->read(labels - 8, result);
+    check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, tick + 1, sentinel});
+
+    // A bad final packet must reject the entire stream before even sampling
+    // a clock. Compare all mapped bytes, including both protected inputs.
+    auto rejected_release = [&](Release last, uint32_t count = 32, bool stale = false) {
+        auto stream = packets;
+        stream.back() = last;
+        store(labels - 8, initial);
+        const auto capture = capture_releases(stream, count);
+        if (stale) store(dcb + 13 * 4, 0x89abcdefu); // still a valid immediate
+        auto snapshot_pages = [&] {
+            std::array<std::array<uint8_t, page>, 3> bytes{};
+            for (size_t i = 0; i < bytes.size(); ++i) engine->read(base + i * page, bytes[i]);
+            return bytes;
+        };
+        const auto before = snapshot_pages();
+        samples = 0;
+        try { execute(capture); }
+        catch (const std::runtime_error&) {
+            check(!samples && before == snapshot_pages());
+            return;
+        }
+        throw std::runtime_error("accepted invalid scoped release");
+    };
+    for (auto address : {dcb + 8, desc + 8, labels + 4, cpu_only, foreign})
+        rejected_release(release(immediate, address, payload));
+    for (size_t field : {0, 1, 2, 7}) {
+        auto altered = packets.back();
+        altered[field] ^= 1;
+        rejected_release(altered);
+    }
+    rejected_release(release(0x20000000, labels, payload));
+    rejected_release({0xc0001200, 0}, 26);
+    rejected_release(packets.back(), 31);
+    rejected_release(packets.back(), 32, true);
+    // Exercise the same commit loop against live memory with a failure
+    // injected after the second label has already changed.
+    namespace detail = runtime::live_profile::scoped_detail;
+    const auto old = std::bit_cast<detail::ReleaseBytes>(sentinel);
+    const std::array staged{detail::ReleaseWrite{labels, 1, old, false},
+                            detail::ReleaseWrite{labels + 8, 2, old, false}};
+    for (bool throws : {false, true}) {
+        unsigned calls = 0;
+        bool rejected = false;
+        try {
+            detail::publish_releases(staged, [&](uint64_t address, const auto& bytes) {
+                const auto status = engine->memory().write(address, bytes);
+                if (++calls == 2) {
+                    if (throws) throw std::runtime_error("injected_write_error");
+                    return cpu::CopyResult::protected_access;
+                }
+                return status;
+            });
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()) ==
+                       (throws ? "injected_write_error" : "scoped_release_write_failed");
+        }
+        std::array<uint8_t, sizeof(initial)> restored{};
+        engine->read(labels - 8, restored);
+        check(rejected && calls == 4 && std::bit_cast<Labels>(restored) == initial);
+    }
     check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& e) {

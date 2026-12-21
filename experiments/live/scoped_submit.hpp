@@ -33,8 +33,7 @@ inline gpu::SubmissionCapture scoped_submit(cpu::Engine& engine, const services:
         error.draw_index = 0;
         throw error;
     }
-    // First submission only. Stop with owned bytes before any guest return,
-    // GPU execution, fence update or display retirement.
+    // Snapshot while paused. The dispatcher owns execution and sequencing.
     return snapshot_submission(engine.memory(), gpu::Origin::live, pc, 1, ranges);
 }
 }

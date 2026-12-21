@@ -1,5 +1,5 @@
 #include "scoped_live.hpp"
-#include "scoped_submit.hpp"
+#include "scoped_release.hpp"
 #include "scoped_video.hpp"
 #include "scoped_shader_image.hpp"
 #include "../gpu/save.hpp"
@@ -30,6 +30,7 @@ struct Progress {
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
+    uint64_t retired_submissions{}, retired_releases{};
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
     std::string nid;
@@ -49,6 +50,7 @@ struct Progress {
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"agc_version\":" << agc_version << ",\"defaults_queries\":" << defaults_queries
+                  << ",\"retired_submissions\":" << retired_submissions << ",\"retired_releases\":" << retired_releases
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
@@ -153,7 +155,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // Startup can generate sample buffers with tens of millions of scalar
     // imports while workers run. Keep the independent wall-clock deadline.
     Session session(engine, threads, 100000, 100'000'000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(240));
+                    std::chrono::steady_clock::now() + std::chrono::seconds(360));
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted)
@@ -245,19 +247,26 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             continue;
         }
         uint64_t value;
-        if (b.required.module == "libSceAgcDriver.prx" && nid == submit_dcb_nid) {
-            progress.submission = "rejected";
-            const auto capture = scoped_submit(engine, mappings, b, pc, progress.caller, regs);
-            progress.submission = "captured";
-            progress.command_words = capture.commands.words.size();
-            if (progress.capture_path) {
-                gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
-                progress.saved = true;
-            }
-            throw std::runtime_error("scoped_submission_pending_execution");
-        }
         try {
-            if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
+            if (b.required.module == "libSceAgcDriver.prx" && nid == submit_dcb_nid) {
+                progress.submission = "rejected";
+                auto capture = scoped_submit(engine, mappings, b, pc, progress.caller, regs);
+                capture.sequence = uint32_t(progress.retired_submissions + 1);
+                progress.submission = "captured";
+                progress.command_words = capture.commands.words.size();
+                if (progress.capture_path) {
+                    gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
+                    progress.saved = true;
+                    throw std::runtime_error("scoped_submission_pending_execution");
+                }
+                progress.retired_releases += execute_scoped_releases(engine, mappings, capture, [] {
+                    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+                    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+                }, regs.rdi);
+                ++progress.retired_submissions;
+                progress.submission = "release_only";
+                value = 0;
+            } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs))
                 value = regs.rax;
             else if (pc == intent_trap && b.required.module == "libSceNpGameIntent.prx" &&
