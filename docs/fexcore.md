@@ -516,3 +516,11 @@ experiments. Set each to `1` to enable it and restart after changes.
   retains the signed budget for guards with larger register snapshots.
   Longer blocks use the ordinary register cut. Cancellation still loads
   the live byte before every instruction.
+* `PS5_FEX_VECTOR_PROOFS` uses earlier vector checks in a guest block
+  to skip repeated input checks and repeated dirty-mask stores. It requires
+  primary execution with prefix polling. A direct or linked block entry
+  starts with no assumptions about imported registers. Partial matches
+  request the original full input set. Floating-point value guards and
+  guest memory checks remain in place. The two `FEX_VECTOR_PROOFS` counts
+  report omitted input guards and omitted dirty updates during translation.
+  They do not count dynamic guest instructions.

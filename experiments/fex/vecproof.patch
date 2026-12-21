@@ -1,0 +1,64 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -91,4 +91,7 @@
+   bool GuardLiteral{}; // fixed at dispatcher creation, requires FastGuards
+ #define FEXCORE_CHECKED_RAM_LIVE_V1 1
++#define FEXCORE_CHECKED_VECTOR_PROOFS_V1 1
++  bool VectorProofs{};
++  uint64_t VectorGuardElisions{}, VectorDirtyElisions{}; // translation sites only
+   bool RAMLive{}; // immutable translation policy, requires RAMInline
+   uint64_t RAMLiveSites{}; // translations with deferred state on the miss edge
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -426,4 +426,6 @@
+   };
+   RAMRange CheckedRanges[2] {};
++  // Guest-block facts, never IR references or copies of guest values.
++  uint64_t CheckedVectorValid {}, CheckedVectorDirty {};
+   Ref CheckedALUValue {};
+   Ref CheckedOrderedLoad(IR::OpSize Size, Ref Host);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -174,4 +174,7 @@
+ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count, bool BlockEntry,
+                                      const X86Tables::DecodedInst* Prefix) {
++  // Every possible entry (including a retry at an interior RIP) starts
++  // without assumptions about the paused Unicorn context.
++  CheckedVectorValid = CheckedVectorDirty = 0;
+   LastCheckedRAM = {}; // IR node addresses can be recycled between translations.
+   // Every guest entry (including re-entry after a miss) starts unproved.
+@@ -1164,6 +1167,12 @@
+     auto Address = [&](const auto* Field) { return Constant(reinterpret_cast<uint64_t>(Field)); };
+     auto Read = [&](const auto* Field) { return _LoadMemGPR(Word, Address(Field), Word); };
+-    if (Inputs) {
+-      CalculateDeferredFlags();
++    // Live and dirty bits only accumulate inside this checked block.
++    // A miss exits before the operation. Any path reaching the next
++    // instruction has satisfied the entire request, including FP mode.
++    // Keep the complete request on partial hits for exact lazy imports.
++    if (Inputs) CalculateDeferredFlags();
++    if (Inputs && Run->VectorProofs && !(Inputs & ~CheckedVectorValid)) {
++      ++Run->VectorGuardElisions;
++    } else if (Inputs) {
+       Ref Valid = _Or(Word, Read(&Run->VectorLive), Read(&Run->VectorDirty));
+       Ref Missing = _Xor(Word, _And(Word, Valid, Constant(Inputs)), Constant(Inputs));
+@@ -1178,4 +1187,5 @@
+       SetCurrentCodeBlock(Hit);
+       StartNewBlock();
++      if (Run->VectorProofs) CheckedVectorValid |= Inputs;
+     }
+     if (Compare || MinMax) {
+@@ -1596,6 +1606,12 @@
+       }
+     }
+-    if (Outputs) {
++    if (Outputs && Run->VectorProofs && !(Outputs & ~CheckedVectorDirty)) {
++      ++Run->VectorDirtyElisions;
++    } else if (Outputs) {
+       _StoreMemGPR(Word, Address(&Run->VectorDirty), _Or(Word, Read(&Run->VectorDirty), Constant(Outputs)), Word);
++      if (Run->VectorProofs) {
++        CheckedVectorDirty |= Outputs;
++        CheckedVectorValid |= Outputs;
++      }
+     }
+     if (LegacyDup) return CheckedMode::Memory;

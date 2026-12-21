@@ -1418,6 +1418,10 @@ struct FexExecutor::Impl {
                 if (prefix && std::string_view(prefix) == "1") {
                     hooks.run.PrecisePolls = false;
                     hooks.run.PrefixPolls = true;
+#ifdef FEXCORE_CHECKED_VECTOR_PROOFS_V1
+                    const auto* proofs = std::getenv("PS5_FEX_VECTOR_PROOFS");
+                    hooks.run.VectorProofs = proofs && std::string_view(proofs) == "1";
+#endif
 #ifdef FEXCORE_CHECKED_FAST_GUARDS_V1
                     const auto* guards = std::getenv("PS5_FEX_FAST_GUARDS");
                     hooks.run.FastGuards = guards && std::string_view(guards) == "1";
@@ -1472,6 +1476,10 @@ struct FexExecutor::Impl {
         }
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
         try { checked_plan.save(); } catch (...) { std::fprintf(stderr, "FEX_CHECKED_PLAN save_failed\n"); }
+#ifdef FEXCORE_CHECKED_VECTOR_PROOFS_V1
+        if (hooks.guest && hooks.run.VectorProofs)
+            std::fprintf(stderr, "FEX_VECTOR_PROOFS %llu %llu\n", hooks.run.VectorGuardElisions, hooks.run.VectorDirtyElisions);
+#endif
 #ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
         if (hooks.guest && hooks.run.RangeReuse)
             std::fprintf(stderr, "FEX_RANGE_REUSE %llu\n", hooks.run.RangeElisions);
@@ -1613,7 +1621,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
                                  "PS5_FEX_RAM_INLINE", "PS5_FEX_ENTRY_FAST", "PS5_FEX_RAM_LIVE",
                                  "PS5_FEX_FASTCUT", "PS5_FEX_CHECKPAGE", "PS5_FEX_SINGLE_ENTRY",
                                  "PS5_FEX_ENTRY_LOCAL", "PS5_FEX_ADJACENT", "PS5_FEX_REGCUT",
-                                 "PS5_FEX_CUTMASK"}) {
+                                 "PS5_FEX_CUTMASK", "PS5_FEX_VECTOR_PROOFS"}) {
             const auto* option = std::getenv(name);
             if (option && std::string_view(option) == "1") settings |= 1u << bit;
             ++bit;
