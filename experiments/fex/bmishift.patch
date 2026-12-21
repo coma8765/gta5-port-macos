@@ -1,0 +1,59 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -387,2 +387,33 @@
+     const bool Map2 = C4 && (Bytes[1] & 31) == 2;
++    if (Map2 && Opcode == 0xf7) {
++      // VEX.LZ.0F38.F7 encodes GPR operations, never vector accesses.
++      const unsigned Width = Ctrl & 128 ? 8 : 4;
++      const unsigned RM = Bytes[4];
++      const unsigned Dest = ((RM >> 3) & 7) | ((~Bytes[1] & 128) >> 4);
++      const unsigned Count = (~Ctrl >> 3) & 15;
++      const auto& Src = Op->Src[0];
++      if ((Ctrl & 4) || Op->OP != (0x4f7 | (PP << 8)) ||
++          !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) || Op->ModRM != RM ||
++          !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != Dest || !Op->Src[1].IsGPR() ||
++          Op->Src[1].Data.GPR.GPR != Count || !Op->Src[2].IsNone() ||
++          GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
++      // bmi_step corrects only 32-bit BEXTR with a register or disp8
++      // non-SIB source. Other forms have different TCG masks and flags.
++      if (!PP && (Width != 4 || (RM < 0xc0 && (RM >> 6 != 1 || (RM & 7) == 4 || Op->InstSize != 6)))) return Stop();
++      if (RM >= 0xc0) {
++        const unsigned Reg = (RM & 7) | ((~Bytes[1] & 32) >> 2);
++        if (Op->InstSize != 5 || !Src.IsGPR() || Src.Data.GPR.GPR != Reg) return Stop();
++        return CheckedMode::Native;
++      }
++      if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++          !(Src.IsGPRDirect() || Src.IsGPRIndirect() || Src.IsSIB())) return Stop();
++      CheckedSuffix = Suffix;
++      Ref Host = CheckedRAM(Op, Src, Width, false, true);
++      CheckedALUValue = _LoadMemGPR(IR::SizeToOpSize(Width), Host, OpSize::i8Bit);
++      _Fence(FenceType::Load);
++      if (PP) BMI2Shift(Op);
++      else BEXTRBMIOp(Op);
++      CheckedALUValue = {};
++      return CheckedMode::Memory;
++    }
+     const bool LaneOp = Map == 3 || (Map == 1 && !PP && Opcode == 0xc6);
+@@ -3165,1 +3196,3 @@
++  Ref Sign {};
++  if (CTX->SyscallHandler->GetCheckedRun()) Sign = GetRFLAG(X86State::RFLAG_SF_RAW_LOC);
+   // Shift the operand down to the starting bit
+@@ -3190,4 +3223,11 @@
+   // AF are undefined.
+-  SetNZ_ZeroCV(GetOpSize(Dest), Dest);
+-  InvalidatePF_AF();
++  if (Sign) {
++    // The pinned BEXTR correction preserves SF, PF and AF. Neither
++    // NZCV operation touches the deferred parity or auxiliary values.
++    SetNZ_ZeroCV(GetOpSize(Dest), Dest);
++    SetRFLAG<X86State::RFLAG_SF_RAW_LOC>(Sign);
++  } else {
++    SetNZ_ZeroCV(GetOpSize(Dest), Dest);
++    InvalidatePF_AF();
++  }
+ }
+@@ -3261,2 +3301,3 @@
+-  auto* Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], SrcSize, Op->Flags);
++  Ref Src = CheckedALUValue;
++  if (!Src) Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], SrcSize, Op->Flags);
+   auto* Shift = LoadSourceGPR_WithOpSize(Op, Op->Src[1], GPRSize, Op->Flags, {.AllowUpperGarbage = true});

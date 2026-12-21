@@ -1,0 +1,98 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -647,5 +647,5 @@
+
+ #ifdef ZYDIS_DISASSEMBLER
+-        if (FEXCore::Config::Get_X86DISASSEMBLE()) {
++        if (FEXCore::Config::Get_X86DISASSEMBLE() && (!Checked || (InstAddress & 4095) + DecodedInfo->InstSize <= 4096)) {
+           const uint8_t* InstBytes = Checked ? SyscallHandler->CheckedCodePage(InstAddress & ~4095ULL) + (InstAddress & 4095) :
+                                               reinterpret_cast<const uint8_t*>(InstAddress);
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -130,6 +130,11 @@
+     const auto Base = EntryPoint & ~4095ULL;
+     const auto* Page = CTX->SyscallHandler->CheckedCodePage(Base);
+-    if (!Page || ByteAddress - Base >= 4096) return std::nullopt;
+-    return Page[ByteAddress - Base];
++    if (!Page) return std::nullopt;
++    if (ByteAddress - Base < 4096) return Page[ByteAddress - Base];
++    const auto PC = reinterpret_cast<uint64_t>(InstStream.InstStream);
++    if (PC - Base >= 4096 || ByteAddress < PC || ByteAddress - PC >= 15) return std::nullopt;
++    const auto* Tail = CTX->SyscallHandler->CheckedMoveContinuation(PC);
++    if (!Tail) return std::nullopt;
++    return Tail[ByteAddress - Base - 4096];
+   }
+   if (CheckRangeExecutable(ByteAddress, 1)) {
+@@ -151,5 +156,14 @@
+       std::memcpy(&Res, Page + (Address - Base), Size);
+     } else {
+-      HitNonExecutableRange = true;
++      // Includes a displacement or immediate wholly in the next page.
++      // PeekByte rechecks both immutable mappings and the opcode class.
++      for (uint8_t I = 0; I < Size; ++I) {
++        auto Byte = PeekByte(I);
++        if (!Byte) {
++          HitNonExecutableRange = true;
++          break;
++        }
++        Res |= uint64_t(*Byte) << (8 * I);
++      }
+     }
+   } else if (CheckRangeExecutable(Address, Size)) {
+@@ -1579,5 +1593,6 @@
+       // Check if we need to end the entire multiblock
+       FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DefaultDecodedBufferSize || TotalInstructions >= MaxInst;
+-      if (CTX->SyscallHandler->GetCheckedRun() && (OpEndAddress & 4095) == 0) break;
++      // Never decode a following instruction on the continuation page.
++      if (CTX->SyscallHandler->GetCheckedRun() && OpEndAddress - (EntryPoint & ~4095ULL) >= 4096) break;
+       if (FinalInstruction) {
+         break;
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -298,5 +298,5 @@
+   const auto Offset = Op->PC & 4095;
+   if (!Page || !Op->InstSize || !Op->TableInfo || !Op->TableInfo->OpcodeDispatcher.OpDispatch ||
+-      Offset + Op->InstSize > 4096 || Op->PC + Op->InstSize < Op->PC) return Stop();
++      Op->InstSize > 15 || Op->PC + Op->InstSize < Op->PC) return Stop();
+   // An implicit fallthrough edge can reach a different code page even
+   // when the explicit target is local. Delegate the last instruction
+@@ -304,4 +304,13 @@
+   if (Offset + Op->InstSize == 4096 && !CTX->SyscallHandler->CheckedCodePage(Op->PC + Op->InstSize)) return Stop();
+   const auto* Bytes = Page + Offset;
++  uint8_t Split[15];
++  if (Offset + Op->InstSize > 4096) {
++    const auto* Tail = CTX->SyscallHandler->CheckedMoveContinuation(Op->PC);
++    if (!Tail || Suffix != 1 || (Op->OPRaw != 0x8b && (Op->OPRaw & 0xf8) != 0xb8)) return Stop();
++    const unsigned First = 4096 - Offset;
++    for (unsigned I = 0; I < Op->InstSize; ++I)
++      Split[I] = I < First ? Bytes[I] : Tail[I - First];
++    Bytes = Split;
++  }
+   // Accumulator-immediate forms have no ModRM. Match the actual bytes
+   // before dispatching FEX's existing arithmetic and partial-register ops.
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -96,4 +96,23 @@
+   virtual CheckedRun* GetCheckedRun() { return nullptr; }
+   virtual const uint8_t* CheckedCodePage(uint64_t Page) { return nullptr; }
++  // Permit a second immutable page only to finish a canonical B8+rd or
++  // 8B MOV. Each mapping has its own host allocation. No other decoder
++  // gains access to continuation bytes, including on speculative paths.
++  const uint8_t* CheckedMoveContinuation(uint64_t PC) {
++    const auto Base = PC & ~4095ULL;
++    const auto Offset = PC & 4095;
++    if (Offset <= 4096 - 15 || Base + 4096 < Base) return nullptr;
++    const auto* Head = CheckedCodePage(Base);
++    const auto* Tail = CheckedCodePage(Base + 4096);
++    if (!Head || !Tail) return nullptr;
++    auto Byte = [&](unsigned I) {
++      return Offset + I < 4096 ? Head[Offset + I] : Tail[Offset + I - 4096];
++    };
++    const bool Word = Byte(0) == 0x66;
++    unsigned I = Word;
++    if ((Byte(I) & (Word ? 0xf8 : 0xf0)) == 0x40) ++I;
++    const auto Op = Byte(I);
++    return Op == 0x8b || (Op & 0xf8) == 0xb8 ? Tail : nullptr;
++  }
+
+   virtual uint64_t HandleSyscall(FEXCore::Core::CpuStateFrame* Frame, FEXCore::HLE::SyscallArguments* Args) = 0;

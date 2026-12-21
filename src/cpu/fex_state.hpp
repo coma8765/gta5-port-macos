@@ -12,7 +12,7 @@ namespace ps5::cpu {
 // are supported. No instruction may depend on the input condition codes.
 struct FexRegs {
     uint16_t read{}, write{}, vread{}, vwrite{};
-    bool flags{}, logical{};
+    bool flags{}, logical{}, banks{};
 };
 
 // Non-null on export. No Unicorn code executes inside a FEX dispatch,

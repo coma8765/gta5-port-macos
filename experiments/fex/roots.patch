@@ -1,0 +1,99 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -62,2 +62,4 @@
+   bool PrecisePolls{};
++  // One checked scalar or packed load across the square-root guard.
++  alignas(16) uint64_t RootOperand[2]{};
+ };
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -350,3 +350,30 @@
+     const auto& Operand = Op->Src[ToFloat ? 1 : 0];
+-    if (LaneOp) {
++    const bool Sqrt = Map == 1 && Opcode == 0x51;
++    const bool UnaryFP = Sqrt || (Map == 1 && Opcode == 0x5b && !PP);
++    const bool ScalarRoot = Sqrt && PP >= 2;
++    const auto& UnarySource = Op->Src[ScalarRoot ? 1 : 0];
++    const unsigned UnaryWidth = ScalarRoot ? (PP == 2 ? 4 : 8) : 16;
++    if (UnaryFP) {
++      using namespace X86Tables::DecodeFlags;
++      if (!CTX->SyscallHandler->GetCheckedRun() || Wide || Int64 || !(Op->Flags & FLAG_DECODED_MODRM) ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
++          Op->ModRM != Bytes[N + 1] || GetDstSize(Op) != 16 || GetSrcSize(Op) != UnaryWidth ||
++          !Op->Dest.IsGPR() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) || !Op->Src[2].IsNone()) return Stop();
++      if (ScalarRoot) {
++        if (!Op->Src[0].IsGPR() || VectorBit(Op->Src[0].Data.GPR.GPR) != (1ULL << Merge)) return Stop();
++      } else if (Merge || !Op->Src[1].IsNone()) return Stop();
++      // Legacy SSE keeps YMMH and the old destination's unused scalar lanes.
++      // Its softfloat status is separate from stored MXCSR (request bit 18).
++      Outputs = 1ULL << FPIndex;
++      Inputs = Outputs | (1ULL << 18);
++      if (Memory) {
++        if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++            !(UnarySource.IsGPRDirect() || UnarySource.IsGPRIndirect() || UnarySource.IsSIB() || UnarySource.IsRIPRelative())) return Stop();
++      } else {
++        const unsigned R = (Op->ModRM & 7) | (C4 ? (~Bytes[1] & 32) >> 2 : 0);
++        if (Op->InstSize != N + 2 || (C4 && !(Bytes[1] & 64)) || !UnarySource.IsGPR() ||
++            VectorBit(UnarySource.Data.GPR.GPR) != (1ULL << R)) return Stop();
++        Inputs |= 1ULL << R;
++      }
++    } else if (LaneOp) {
+       using namespace X86Tables::DecodeFlags;
+@@ -610,3 +637,51 @@
+     }
+-    if (Memory && LaneOp) {
++    if (UnaryFP) {
++      constexpr auto V = OpSize::i128Bit;
++      const bool FP64 = PP & 1;
++      const auto Element = FP64 ? OpSize::i64Bit : OpSize::i32Bit;
++      const auto Size = ScalarRoot ? Element : V;
++      auto Register = [&]() { return AVX128_LoadXMMRegister(UnarySource.Data.GPR.GPR - X86State::REG_XMM_0, false); };
++      Ref Value {};
++      if (Memory) {
++        CheckedSuffix = Suffix;
++        auto Ptr = CheckedRAM(Op, UnarySource, UnaryWidth, false, true);
++        Value = _LoadMemFPRAutoTSO(Size, Ptr);
++      } else {
++        Value = Register();
++      }
++      Ref Result {};
++      if (Sqrt) {
++        if (Memory) _StoreMemFPR(Size, Address(&Run->RootOperand), Value, Size);
++        // Only positive normals and either signed zero are safe. Test raw
++        // bits in every consumed lane before doing any floating-point work.
++        const uint64_t MinNormal = FP64 ? 0x0010000000000000ULL : 0x00800000;
++        const uint64_t Infinity = FP64 ? 0x7ff0000000000000ULL : 0x7f800000;
++        Ref Bad {};
++        for (unsigned i = 0; i < UnaryWidth / (FP64 ? 8 : 4); ++i) {
++          auto Bits = _VExtractToGPR(V, Element, Value, i);
++          auto Mag = _Bfe(Word, FP64 ? 63 : 31, 0, Bits);
++          auto Outside = Select01(Word, CondClass::UGE, Sub(Word, Bits, Constant(MinNormal)), Constant(Infinity - MinNormal));
++          Ref Unsafe = _And(Word, Outside, Select01(Word, CondClass::NEQ, Mag, Constant(0)));
++          Bad = Bad ? _Or(Word, Bad, Unsafe) : Unsafe;
++        }
++        auto Reject = CreateNewCodeBlockAfter(GetCurrentBlock());
++        auto Accept = CreateNewCodeBlockAfter(Reject);
++        CondJump(Bad, Reject, Accept, CondClass::NEQ);
++        SetCurrentCodeBlock(Reject);
++        StartNewBlock();
++        _StoreMemGPR(Word, Address(&Run->VectorRequest), Constant(1ULL << 17), Word);
++        Stop();
++        SetCurrentCodeBlock(Accept);
++        StartNewBlock();
++        Value = Memory ? _LoadMemFPR(Size, Address(&Run->RootOperand), Size) : Register();
++        if (ScalarRoot) {
++          Result = _VFSqrtScalarInsert(V, Element, AVX128_LoadXMMRegister(FPIndex, false), Value, false);
++        } else {
++          Result = _VFSqrt(V, Element, Value);
++        }
++      } else {
++        Result = _Vector_SToF(V, Element, Value);
++      }
++      AVX128_StoreXMMRegister(FPIndex, Result, false);
++    } else if (Memory && LaneOp) {
+       // Guard even a masked-out VINSERTPS load. A miss refunds this
+@@ -727,3 +802,3 @@
+     }
+-    return Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
++    return UnaryFP || Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
+   }

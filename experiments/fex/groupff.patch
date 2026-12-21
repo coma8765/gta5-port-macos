@@ -1,0 +1,127 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -58,4 +58,6 @@
+   alignas(16) uint32_t LegacyFPSource[4]{};
+   uint64_t CompareOperand{};
++  // One indirect operand across checked control-flow and stack guards.
++  uint64_t BranchOperand{};
+ #define FEXCORE_CHECKED_PRECISE_POLLS_V1 1
+   // Compile-time policy. Invalidate old code before changing it.
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -125,4 +125,6 @@
+   enum class CheckedMode { Native, Memory, Stack, Stop };
+   void CheckedStackOp(FEXCore::X86Tables::DecodedOp Op);
++  // Positive-only cache of immutable executable guest pages in this context.
++  uint64_t CheckedTextLow {}, CheckedTextEnd {};
+   uint64_t CheckedSuffix {};
+   void CheckedRefund(uint64_t Count);
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -975,4 +975,27 @@
+     return CheckedMode::Native;
+   }
++  if (Opcode == 0xff && (Group == 2 || Group == 4 || Group == 6 || (Group <= 1 && ModRM < 0xc0))) {
++    const bool Arithmetic = Group <= 1;
++    const unsigned Width = Arithmetic && !(I && (Bytes[0] & 8)) ? 4 : 8;
++    if (!Is64BitMode || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++        Op->ModRM != ModRM || !Op->Src[1].IsNone() || !Op->Src[2].IsNone() ||
++        GetSrcSize(Op) != Width || GetDstSize(Op) != Width || !CTX->SyscallHandler->CheckedMemoryTable()) return Stop();
++    const auto& Operand = Arithmetic ? Op->Dest : Op->Src[0];
++    if (ModRM >= 0xc0) {
++      if (Op->InstSize != I + 2 || !Operand.IsGPR() || Operand.Data.GPR.GPR >= 16) return Stop();
++    } else if (!(Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsSIB() || Operand.IsRIPRelative())) {
++      return Stop();
++    }
++    CheckedSuffix = Suffix;
++    if (Arithmetic) {
++      CheckedMemoryPointer = CheckedRAM(Op, Operand, Width, true);
++      if (Group == 0) INCOp(Op);
++      else DECOp(Op);
++      CheckedMemoryPointer = {};
++      return CheckedMode::Memory;
++    }
++    if (Group != 6 && (Suffix != 1 || Op->PC >= (1ULL << 47))) return Stop();
++    return CheckedMode::Stack;
++  }
+   // FE/FF /0,/1 INC/DEC and F6/F7 /2,/3 NOT/NEG. The native
+   // INC/DEC handlers preserve CF, including across deferred flags.
+@@ -1115,6 +1138,56 @@
+ void OpDispatchBuilder::CheckedStackOp(OpcodeArgs) {
+   constexpr auto Word = OpSize::i64Bit;
+-  const bool Call = Op->OPRaw == 0xe8;
+-  const bool Push = Call || (Op->OPRaw & 0xf8) == 0x50;
++  const bool Indirect = Op->OPRaw == 0xff;
++  const unsigned Group = Indirect ? (Op->ModRM >> 3) & 7 : 0;
++  const bool Call = Op->OPRaw == 0xe8 || (Indirect && Group == 2);
++  const bool Push = Call || (Indirect && Group == 6) || (Op->OPRaw & 0xf8) == 0x50;
++  auto OperandSlot = [&]() { return Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->BranchOperand)); };
++  if (Indirect) {
++    // Read before decrementing RSP, even for [rsp-8] aliasing the push.
++    // No cross-block SSA or duplicate guest load across either guard.
++    CalculateDeferredFlags();
++    const auto& Src = Op->Src[0];
++    Ref Operand;
++    if (Src.IsGPR()) {
++      Operand = LoadGPRRegister(Src.Data.GPR.GPR);
++    } else {
++      Ref Ptr = CheckedRAM(Op, Src, 8, false, true);
++      Operand = _LoadMemGPR(Word, Ptr, OpSize::i8Bit);
++      _Fence(FenceType::Load);
++    }
++    _StoreMemGPR(Word, OperandSlot(), Operand, Word);
++    if (Group != 6) {
++      // Checked text pages cannot be removed or made writable. Prove a
++      // contiguous interval once at translation time, bounding the scan
++      // per direction. Delegate out-of-range targets, including other
++      // modules, before changing any guest state. Exclude guest RIP zero.
++      if (Op->PC < CheckedTextLow || Op->PC >= CheckedTextEnd) {
++        CheckedTextLow = Op->PC & ~4095ULL;
++        CheckedTextEnd = CheckedTextLow + 4096;
++        for (unsigned N = 0; N < 16384 && CheckedTextLow &&
++             CTX->SyscallHandler->CheckedCodePage(CheckedTextLow - 4096); ++N) CheckedTextLow -= 4096;
++        for (unsigned N = 0; N < 16384 && CheckedTextEnd < (1ULL << 47) &&
++             CTX->SyscallHandler->CheckedCodePage(CheckedTextEnd); ++N) CheckedTextEnd += 4096;
++      }
++      const uint64_t Low = CheckedTextLow ? CheckedTextLow : 1;
++      Ref Bad = Select01(Word, CondClass::UGE, Sub(Word, Operand, Constant(Low)), Constant(CheckedTextEnd - Low));
++      auto Hit = CreateNewCodeBlockAfter(GetCurrentBlock());
++      auto Miss = CreateNewCodeBlockAfter(Hit);
++      CondJump(Bad, Miss, Hit, CondClass::NEQ);
++      SetCurrentCodeBlock(Miss);
++      StartNewBlock();
++      CheckedRefund(CheckedSuffix);
++      _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->GuardExit)), Constant(3), Word);
++      _StoreContextGPR(Word, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));
++      Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0});
++      SetCurrentCodeBlock(Hit);
++      StartNewBlock();
++      if (!Call) {
++        BlockSetRIP = true;
++        ExitFunction(_LoadMemGPR(Word, OperandSlot(), Word));
++        return;
++      }
++    }
++  }
+   X86Tables::DecodedOperand Stack {};
+   Stack.Type = X86Tables::DecodedOperand::OpType::GPRIndirect;
+@@ -1130,5 +1202,8 @@
+     // PUSH RSP reads the old SP. Commit neither RSP nor a target hint
+     // until a successful stack write.
+-    Ref Value = Call ? GetRelocatedPC(Op) : LoadGPRRegister(Op->Dest.Data.GPR.GPR);
++    Ref Value;
++    if (Call) Value = GetRelocatedPC(Op);
++    else if (Indirect) Value = _LoadMemGPR(Word, OperandSlot(), Word);
++    else Value = LoadGPRRegister(Op->Dest.Data.GPR.GPR);
+     Ref NewSP = Sub(Word, SP, Constant(8));
+     _StoreMemGPRAutoTSO(Word, Host, Value, Word);
+@@ -1136,4 +1211,9 @@
+     if (Call) {
+       _StoreMemGPR(Word, ReturnSlot(NewSP), Value, Word);
++      if (Indirect) {
++        BlockSetRIP = true;
++        ExitFunction(_LoadMemGPR(Word, OperandSlot(), Word));
++        return;
++      }
+       // The decoder may continue in this block for CALL +0.
+       if (Op->Src[0].Literal()) {

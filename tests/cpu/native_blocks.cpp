@@ -11,6 +11,7 @@
 using namespace ps5::cpu;
 namespace ps5::cpu {
 unsigned translated_span_edges_for_test(const Engine&);
+unsigned translated_memory_guards_for_test(const Engine&);
 }
 using Clock = std::chrono::steady_clock;
 constexpr uint64_t code = 0x100000, data = 0x200000;
@@ -232,6 +233,67 @@ void immediate_span_boundaries() {
     }
 }
 
+void memory_boundaries() {
+    // The store feeds a pointer load, then a dependent RMW and reload.
+    // Capture its flags after a store, and CMP flags after another load.
+    const Bytes program{
+        0x48,0x89,0x3e,      // mov [rsi],rdi
+        0x48,0x8b,0x0e,      // mov rcx,[rsi]
+        0x48,0x8b,0x01,      // mov rax,[rcx]
+        0x48,0x01,0x11,      // add [rcx],rdx
+        0x4c,0x8b,0x01,      // mov r8,[rcx]
+        0x4c,0x89,0x46,0x08, // mov [rsi+8],r8
+        0x9c,0x41,0x59,      // pushfq, pop r9
+        0x48,0x3b,0x01,      // cmp rax,[rcx]
+        0x48,0x8b,0x56,0x08, // mov rdx,[rsi+8]
+        0x9c,0x5f,0xcc,      // pushfq, pop rdi, int3
+    };
+    Machine ref(false,false), checked(true,true);
+    ref.cpu->write(code,program);
+    checked.cpu->write(code,program);
+    constexpr unsigned offsets[]{0,3,6,9,12,15,19,20,22,25,29,30,31};
+    for (auto dst : {data+128, data+4093}) {
+        const auto warm = ref.step(ref.prepare({},1,dst),512);
+        if (warm.reason != Reason::service || warm != checked.step(checked.prepare({},1,dst),512))
+            throw std::runtime_error("memory reuse warm run");
+        if (!translated_memory_guards_for_test(*checked.cpu))
+            throw std::runtime_error("no memory reuse guard emitted");
+        for (unsigned i = 0; i < std::size(offsets); ++i) {
+            const auto pc = code + offsets[i];
+            for (unsigned mode = 0; mode < 4; ++mode) {
+                auto a = ref.prepare({},1,dst), b = checked.prepare({},1,dst);
+                if (mode == 0) {
+                    ref.cpu->set_service_stop(a,pc);
+                    checked.cpu->set_service_stop(b,pc);
+                }
+                const auto stop = mode == 1 ? pc : 0;
+                const auto budget = mode == 2 ? i : mode == 3 ? 1025+i : 512;
+                auto x = ref.step(a,budget,stop), y = checked.step(b,budget,stop);
+                if (mode < 3) {
+                    if (x != y || x.regs[0] != pc || x.reason != (mode == 2 ? Reason::budget : Reason::stopped))
+                        throw std::runtime_error("memory reuse boundary");
+                    ref.cpu->set_service_stop(a,0);
+                    checked.cpu->set_service_stop(b,0);
+                    x = ref.step(a,512);
+                    y = checked.step(b,512);
+                }
+                if (x != warm || y != warm) throw std::runtime_error("memory reuse flags or resume");
+            }
+        }
+    }
+    // Fault after a committed prefix. Compare even partially written bytes
+    // at the end of a mapping with unguarded Unicorn.
+    for (uint8_t opcode : {0x8b,0x89}) {
+        const Bytes fault{0x48,0x89,0x3e,0x48,0x8b,0x0e,0x48,opcode,0x01,0xcc};
+        for (auto dst : {data+8189, data+8192, code}) {
+            const auto x = ref.step(ref.prepare(fault,1,dst),1027);
+            const auto y = checked.step(checked.prepare(fault,1,dst),1027);
+            if (x != y || x.reason != Reason::fault || !x.fault || x.regs[0] != code+6)
+                throw std::runtime_error("memory reuse fault");
+        }
+    }
+}
+
 void register_boundaries() {
     immediate_span_boundaries();
     register_span_service();
@@ -406,6 +468,10 @@ void bench(const char* name, const Bytes& program, unsigned count, bool fast, un
 }
 
 int main(int argc,char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--memory-reuse") {
+        memory_boundaries();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--register-reuse") register_boundaries();
     profile_policy();
     warm_loops();

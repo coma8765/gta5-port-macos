@@ -1,0 +1,34 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -5377,4 +5377,31 @@
+   }
+
++  // Plain, single-access integer moves permit byte-aligned data. The
++  // page bound and exact R/RW tag are checked before any guest effect.
++  // Do not use AutoTSO here: GPR LDAR/STLR can fault on unaligned host
++  // addresses even if the IR alignment hint is set to one byte.
++  const bool PlainMove = (Opcode == 0x89 || Opcode == 0x8b) && Width >= 2;
++  const bool WidenWord = (Opcode == 0xb7 || Opcode == 0xbf) && Width == 2;
++  const bool SignDword = Opcode == 0x63 && Width == 4 && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REX_WIDENING);
++  if (PlainMove || WidenWord || SignDword || (Opcode == 0xc7 && Width >= 4)) {
++    Ref Host = CheckedRAM(Op, Mem, Width, Write, true);
++    const auto Size = IR::SizeToOpSize(Width);
++    if (Write) {
++      Ref Value = LoadSourceGPR(Op, Op->Src[MoveImmediate ? 1 : 0], Op->Flags, {.AllowUpperGarbage = true});
++      _Fence(FenceType::LoadStore);
++      _StoreMemGPR(Size, Host, Value, OpSize::i8Bit);
++    } else {
++      Ref Value = _LoadMemGPR(Size, Host, OpSize::i8Bit);
++      _Fence(FenceType::Load);
++      if (SignDword || Opcode == 0xbf) {
++        Value = _Sbfe(OpSizeFromDst(Op), Width * 8, 0, Value);
++      }
++      // LDRH zero extends MOVZX. StoreResultGPR handles AX insertion
++      // and the implicit zero extension of 32-bit destinations.
++      StoreResultGPR(Op, Value);
++    }
++    return true;
++  }
++
+   CheckedMemoryPointer = CheckedRAM(Op, Mem, Width, Write);
+   (this->*Op->TableInfo->OpcodeDispatcher.OpDispatch)(Op);

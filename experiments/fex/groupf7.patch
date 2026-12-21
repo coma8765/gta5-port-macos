@@ -1,0 +1,131 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -64,2 +64,3 @@
+   alignas(16) uint64_t RootOperand[2]{};
++  alignas(16) uint64_t DivisionResult[2]{}; // quotient and remainder across the guard
+ };
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -976,2 +976,122 @@
+   }
++  if (Opcode == 0xf7 && (Group >= 4 || ModRM < 0xc0)) {
++    using namespace X86Tables::DecodeFlags;
++    const bool Wide = I && (Bytes[0] & 8);
++    const unsigned Width = Wide ? 8 : 4;
++    constexpr auto Word = OpSize::i64Bit;
++    const auto Size = Wide ? Word : OpSize::i32Bit;
++    auto* Run = CTX->SyscallHandler->GetCheckedRun();
++    const auto& RM = Op->Dest;
++    if (!Run || !Is64BitMode || Group == 1 || !(Op->Flags & FLAG_DECODED_MODRM) ||
++        (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_REP_PREFIX | FLAG_REPNE_PREFIX)) ||
++        ModRM != Op->ModRM || GetDstSize(Op) != Width || GetSrcSize(Op) != Width ||
++        !Op->Src[2].IsNone() || (Group == 0 ? !Op->Src[1].IsLiteral() : !Op->Src[1].IsNone())) return Stop();
++
++    Ref Right {};
++    if (ModRM < 0xc0) {
++      if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++          !(RM.IsGPRDirect() || RM.IsGPRIndirect() || RM.IsSIB() || RM.IsRIPRelative())) return Stop();
++      CheckedSuffix = Suffix;
++      const bool Write = Group == 2 || Group == 3;
++      Ref Host = CheckedRAM(Op, RM, Width, Write, true);
++      // Byte-aligned ordinary RAM only. As for MOV, avoid LDAR/STLR.
++      Right = _LoadMemGPR(Size, Host, OpSize::i8Bit);
++      _Fence(FenceType::Load);
++      if (Write) {
++        Ref Result {};
++        if (Group == 2) Result = _Not(Size, Right);
++        else Result = CalculateFlags_SUB(Size, Constant(0), Right);
++        _Fence(FenceType::LoadStore);
++        _StoreMemGPR(Size, Host, Result, OpSize::i8Bit);
++        return CheckedMode::Memory;
++      }
++      if (Group == 0) {
++        SetNZP_ZeroCV(Size, _And(Size, Right, Constant(Op->Src[1].Literal())));
++        // CheckedLogicalFlags normalizes AF after the handler.
++        return CheckedMode::Memory;
++      }
++    } else {
++      const unsigned Reg = (ModRM & 7) | (I && (Bytes[0] & 1) ? 8 : 0);
++      if (Op->InstSize != I + 2 || !RM.IsGPR() || RM.Data.GPR.GPR != Reg) return Stop();
++      Right = LoadGPRRegister(Reg, Size);
++    }
++
++    const bool Signed = Group & 1;
++    Ref Low = LoadGPRRegister(X86State::REG_RAX, Size);
++    if (Signed && !Wide) Right = _Sbfe(Word, 32, 0, Right);
++    auto Commit = [&](Ref A, Ref D) {
++      // A 32-bit destination clears the full parent, even for negative results.
++      if (!Wide) {
++        A = _Bfe(Word, 32, 0, A);
++        D = _Bfe(Word, 32, 0, D);
++      }
++      StoreGPRRegister(X86State::REG_RAX, A);
++      StoreGPRRegister(X86State::REG_RDX, D);
++    };
++    if (Group < 6) {
++      if (Signed && !Wide) Low = _Sbfe(Word, 32, 0, Low);
++      Ref Product = _Mul(Word, Low, Right);
++      Ref High {};
++      if (Signed) {
++        if (Wide) High = _MulH(Word, Low, Right);
++        else High = _Sbfe(Word, 32, 32, Product);
++        CalculateFlags_MUL(Size, Product, High);
++      } else {
++        if (Wide) High = _UMulH(Word, Low, Right);
++        else High = _Bfe(Word, 32, 32, Product);
++        // Pinned compute_all_mul derives SF/ZF/PF from the low half and
++        // clears AF. Unsigned overflow tests the high half against zero.
++        Ref Overflow = Select01(Word, CondClass::NEQ, High, Constant(0));
++        SetNZP_ZeroCV(Size, Product);
++        SetAFAndFixup(Constant(0));
++        SetCFDirect(Overflow);
++        SetRFLAG<X86State::RFLAG_OF_RAW_LOC>(Overflow);
++      }
++      Commit(Product, High);
++      return CheckedMode::Memory;
++    }
++
++    // ARM64 SDIV/UDIV with no upper operand never traps or calls the
++    // 128-bit helper. Compute into scratch before changing guest state.
++    CalculateDeferredFlags();
++    Ref High = LoadGPRRegister(X86State::REG_RDX, Size);
++    Ref Dividend = Low;
++    if (!Wide) Dividend = _Bfi(Word, 32, 32, Low, High);
++    Ref Q = _AllocateGPR(true);
++    Ref R = _AllocateGPR(true);
++    if (Signed) _Div(Word, Dividend, Invalid(), Right, Q, R);
++    else _UDiv(Word, Dividend, Invalid(), Right, Q, R);
++    Ref Bad = Select01(Word, CondClass::EQ, Right, Constant(0));
++    if (Wide) {
++      // Delegate genuine 128-bit dividends and INT64_MIN / -1.
++      Ref Expected = Constant(0);
++      if (Signed) {
++        Expected = _Sbfe(Word, 1, 63, Low);
++        auto Min = Select01(Word, CondClass::EQ, Low, Constant(1ULL << 63));
++        auto MinusOne = Select01(Word, CondClass::EQ, Right, Constant(~0ULL));
++        Bad = _Or(Word, Bad, _And(Word, Min, MinusOne));
++      }
++      Bad = _Or(Word, Bad, _Xor(Word, High, Expected));
++    } else {
++      // This also rejects SDIV(INT64_MIN,-1), which returns INT64_MIN.
++      Ref Truncated {};
++      if (Signed) Truncated = _Sbfe(Word, 32, 0, Q);
++      else Truncated = _Bfe(Word, 32, 0, Q);
++      Bad = _Or(Word, Bad, _Xor(Word, Truncated, Q));
++    }
++    auto Scratch = [&]() { return Constant(reinterpret_cast<uint64_t>(Run->DivisionResult)); };
++    _StoreMemPairGPR(Word, Q, R, Scratch(), 0);
++    auto Accept = CreateNewCodeBlockAfter(GetCurrentBlock());
++    auto Reject = CreateNewCodeBlockAfter(Accept);
++    CondJump(Bad, Reject, Accept, CondClass::NEQ);
++    SetCurrentCodeBlock(Reject);
++    StartNewBlock();
++    _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->GuardExit)), Constant(3), Word);
++    Stop();
++    SetCurrentCodeBlock(Accept);
++    StartNewBlock();
++    auto Result = LoadMemPair(RegClass::GPR, Word, Scratch(), 0);
++    Commit(Result.Low, Result.High);
++    return CheckedMode::Memory;
++  }
+   // FE/FF /0,/1 INC/DEC and F6/F7 /2,/3 NOT/NEG. The native

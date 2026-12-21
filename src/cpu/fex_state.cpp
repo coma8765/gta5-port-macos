@@ -3,6 +3,9 @@
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <bit>
+#if __has_include(<unicorn/x86-resident-dispatch.h>)
+#include <unicorn/x86-resident-dispatch.h>
+#endif
 #include <cstring>
 
 namespace ps5::cpu {
@@ -13,6 +16,17 @@ bool transfer(uc_engine* uc, FEXCore::Context::Context& ctx, FEXCore::Core::Inte
                         UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                         UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
     auto& state = thread->CurrentFrame->State;
+#ifdef UC_X86_CHECKED_BANKS
+    if ((out ? regs.write : regs.read) == 0xffff && regs.banks) {
+        static_assert(sizeof(state.gregs) == 16 * 8);
+        static_assert(sizeof(state.xmm.sse.data[0]) == 16 && sizeof(state.avx_high[0]) == 16);
+        if (uc_x86_checked_banks(uc, state.gregs, state.xmm.sse.data, state.avx_high,
+                                 out ? regs.vwrite : regs.vread, out != nullptr)) {
+            if (!out) return true;
+            regs.write = regs.vwrite = 0;
+        }
+    }
+#endif
     if (!out && !regs.vread && std::has_single_bit(regs.read)) {
         const auto i = std::countr_zero(regs.read);
         return uc_reg_read(uc, gpr[i], &state.gregs[i]) == UC_ERR_OK;

@@ -1,0 +1,62 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -174,20 +174,38 @@
+   constexpr auto Word = OpSize::i64Bit;
+   const auto Run = CTX->SyscallHandler->GetCheckedRun();
+-  auto Read = [&](const auto* Field) { return _LoadMemGPR(Word, Constant(reinterpret_cast<uint64_t>(Field)), Word); };
+-  auto Inside = [&](const auto* Field) {
+-    return Select01(Word, CondClass::ULT, Sub(Word, Read(Field), Constant(PC)), Constant(Size));
++  using State = HLE::CheckedRun;
++  static_assert(offsetof(State, Remaining) == 0);
++  static_assert(offsetof(State, Service) == offsetof(State, Stop) + sizeof(uint64_t));
++  auto Address = [&]() { return Constant(reinterpret_cast<uint64_t>(Run)); };
++  auto Checkpoints = [&](Ref Base) {
++    // LDP snapshots both dynamic checkpoints at every entry, including
++    // backedges. Unsigned distances preserve the half-open byte range.
++    auto Pair = LoadMemPair(RegClass::GPR, Word, Base, offsetof(State, Stop));
++    auto Inside = [&](Ref Target) {
++      return Select01(Word, CondClass::ULT, Sub(Word, Target, Constant(PC)), Constant(Size));
++    };
++    return _Or(Word, Inside(Pair.Low), Inside(Pair.High));
+   };
+-  auto Short = Select01(Word, CondClass::ULT, Read(&Run->Remaining), Constant(Count));
+-  auto Cancelled = _LoadMemGPR(OpSize::i8Bit, Read(&Run->Cancelled), OpSize::i8Bit);
++  Ref Base = Address();
++  Ref CancelPtr = _LoadMemGPR(Word, Base, _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
++  Ref Remaining = _LoadMemGPR(Word, Base, Word);
++  Ref Cancelled = _LoadMemGPR(OpSize::i8Bit, CancelPtr, OpSize::i8Bit);
++  auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Count));
+   auto Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
+-  Bad = _Or(Word, Bad, _Or(Word, Inside(&Run->Stop), Inside(&Run->Service)));
+-  auto Stop = CreateNewCodeBlockAfter(GetCurrentBlock());
+-  auto Body = CreateNewCodeBlockAfter(Stop);
++  Bad = _Or(Word, Bad, Checkpoints(Base));
++
++  // Reserve from the same SSA value used by the bound check. Remaining
++  // is private until ExecuteThread returns. Rejected entries undo this
++  // modulo-2^64 subtraction before the trap, even on a short budget.
++  if (Count) _StoreMemGPR(Word, Base, Sub(Word, Remaining, Constant(Count)), Word);
++  auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
++  auto Stop = CreateNewCodeBlockAfter(Body);
+   CondJump(Bad, Stop, Body, CondClass::NEQ);
+   SetCurrentCodeBlock(Stop);
+   StartNewBlock();
+-  // Recompute only on the cold exit. A nearby checkpoint outside this
+-  // particular block did not cause it to stop.
+-  auto Checkpoint = _Or(Word, Inside(&Run->Stop), Inside(&Run->Service));
++  // Empty precise blocks reserve nothing. CheckedRefund otherwise
++  // refunds a single instruction in precise mode or the entire block.
++  if (Count) CheckedRefund(Count);
++  auto Checkpoint = Checkpoints(Address());
+   _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->GuardExit)), Add(Word, Checkpoint, Constant(1)), Word);
+   _StoreContextGPR(Word, _EntrypointOffset(Word, PC - Entry), offsetof(Core::CPUState, rip));
+@@ -196,6 +214,6 @@
+   StartNewBlock();
+   if (BlockEntry) {
+-    _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Entered)), Add(Word, Read(&Run->Entered), Constant(1)), Word);
+-  }
+-  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->Remaining)), Sub(Word, Read(&Run->Remaining), Constant(Count)), Word);
++    Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));
++    _StoreMemGPR(Word, Counter, Add(Word, _LoadMemGPR(Word, Counter, Word), Constant(1)), Word);
++  }
+ }
