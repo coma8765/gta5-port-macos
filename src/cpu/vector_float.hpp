@@ -5,6 +5,42 @@
 #include <cstdint>
 
 namespace ps5::cpu::detail {
+// VCVTPD2PS under the default masked round-to-nearest-even mode. Work
+// with the source bits to avoid host flush modes and NaN canonicalization.
+inline uint32_t narrow_binary64(uint64_t raw, uint32_t& status) {
+    const auto sign = uint32_t(raw >> 32) & 0x80000000u;
+    const int exponent = int((raw >> 52) & 0x7ff) - 1023;
+    const uint64_t fraction = raw & ((uint64_t{1} << 52) - 1);
+    if (exponent == 1024) {
+        if (!fraction) return sign | 0x7f800000;
+        if (!(fraction >> 51)) status |= 1;
+        return sign | 0x7fc00000 | uint32_t(fraction >> 29);
+    }
+    if (exponent == -1023) {
+        if (!fraction) return sign;
+        status |= 2;
+    }
+    if (exponent < -150) {
+        status |= 0x30;
+        return sign;
+    }
+    if (exponent > 127) {
+        status |= 0x28;
+        return sign | 0x7f800000;
+    }
+    const uint64_t mantissa = (uint64_t{1} << 52) | fraction;
+    const int shift = 29 + (exponent < -126 ? -126 - exponent : 0);
+    const uint64_t half = uint64_t{1} << (shift - 1);
+    const auto tail = mantissa & (2 * half - 1);
+    uint32_t rounded = uint32_t(mantissa >> shift);
+    if (tail > half || (tail == half && (rounded & 1))) ++rounded;
+    if (tail) status |= 0x20;
+    if (tail && rounded < 0x800000) status |= 0x10;
+    if (exponent == 127 && rounded == 0x1000000) status |= 8;
+    const uint32_t scale = exponent < -126 ? 0 : uint32_t(exponent + 126) << 23;
+    return sign | (scale + rounded);
+}
+
 // VCVTDQ2PS. Work in unsigned magnitudes, including INT32_MIN. A carry
 // from rounding the 24-bit significand increments the packed exponent.
 inline uint32_t dword_to_binary32(uint32_t bits, uint32_t& status) {

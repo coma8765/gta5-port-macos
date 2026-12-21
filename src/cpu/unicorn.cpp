@@ -493,15 +493,17 @@ private:
             switch (opcode) {
             case 0x54:
                 return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM
+            case 0xe6: return (op[prefix - 1] & 3) == 2;
+            case 0x5a: return (op[prefix - 1] & 3) == 1;
             case 0x5c:
-                if ((op[prefix - 1] & 3) == 0) return true; // VSUBPS XMM/YMM
+                if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
                 if ((op[prefix - 1] & 7) == 2) return true; // VSUBSS
                 [[fallthrough]];
             case 0x5b: case 0x5f: case 0xc2:
                 return (op[prefix - 1] & 4) != 0;
             case 0x58: case 0x59:
                 if ((op[prefix - 1] & 7) == 2 && op[prefix + 1] < 0xc0) return true;
-                if ((op[prefix - 1] & 3) == 0) return true; // VADDPS/VMULPS XMM/YMM
+                if ((op[prefix - 1] & 3) <= 1) return true; // VADDPS/PD, VMULPS/PD XMM/YMM
                 if (!vex3 && opcode == 0x59 && (op[1] & 7) == 3 && op[3] >= 0xc0) return true;
                 [[fallthrough]];
             case 0x5e:
@@ -518,6 +520,9 @@ private:
         case 2:
             switch (opcode) {
             case 0x00: case 0x18: case 0x19: case 0x1a: case 0x20: case 0x21: case 0x2b: case 0x31: case 0x33: case 0x35: case 0x37: case 0x3b: case 0x3e: case 0x3f: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x78: case 0x79:
+            case 0x98: case 0x9a: case 0x9c: case 0x9e:
+            case 0xa8: case 0xaa: case 0xac: case 0xae:
+            case 0xb8: case 0xba: case 0xbc: case 0xbe:
             case 0xa9: case 0xab: case 0xad: case 0xaf:
                 return true;
             default:
