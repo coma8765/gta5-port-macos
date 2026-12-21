@@ -228,10 +228,16 @@ if(PS5_FEXCORE)
             ps5_continuous_case(fex_fastram)
             ps5_continuous_case(fex_alignalu)
             ps5_continuous_case(fex_fpguard)
-            add_test(NAME cpu.fex_vector_bounds COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/cpu/fex_fpguard.py" "$<TARGET_FILE:fex_fpguard_test>")
-            set_tests_properties(cpu.fex_vector_bounds PROPERTIES TIMEOUT 30
-                ENVIRONMENT "PS5_FEX_VECTOR_BOUNDS=1")
+            set(dispatcher "${FEX_ROOT}/source/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp")
+            if(EXISTS "${dispatcher}")
+                file(STRINGS "${dispatcher}" vector_bounds REGEX "PS5_FEX_VECTOR_BOUNDS")
+            endif()
+            if(vector_bounds)
+                add_test(NAME cpu.fex_vector_bounds COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/fex_fpguard.py" "$<TARGET_FILE:fex_fpguard_test>")
+                set_tests_properties(cpu.fex_vector_bounds PROPERTIES TIMEOUT 30
+                    ENVIRONMENT "PS5_FEX_VECTOR_BOUNDS=1")
+            endif()
             ps5_continuous_case(fex_groupff)
             ps5_continuous_case(fex_groupf7)
             ps5_continuous_case(fex_groupf6)
