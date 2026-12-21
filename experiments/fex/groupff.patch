@@ -46,7 +46,7 @@
 +  }
    // FE/FF /0,/1 INC/DEC and F6/F7 /2,/3 NOT/NEG. The native
    // INC/DEC handlers preserve CF, including across deferred flags.
-@@ -1115,6 +1138,55 @@
+@@ -1115,6 +1138,56 @@
  void OpDispatchBuilder::CheckedStackOp(OpcodeArgs) {
    constexpr auto Word = OpSize::i64Bit;
 -  const bool Call = Op->OPRaw == 0xe8;
@@ -91,6 +91,7 @@
 +      SetCurrentCodeBlock(Miss);
 +      StartNewBlock();
 +      CheckedRefund(CheckedSuffix);
++      _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->GuardExit)), Constant(3), Word);
 +      _StoreContextGPR(Word, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));
 +      Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0});
 +      SetCurrentCodeBlock(Hit);

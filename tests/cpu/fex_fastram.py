@@ -17,7 +17,7 @@ for line in result.stderr.splitlines():
     if line.startswith("FEX_FRAME "):
         seq, charged, native, calls, _, fallback, *_ = map(int, line.split()[1:])
         frames[seq] = native, fallback
-expected = [(2, 0)] * 5 + [(1, 1)] * 3 + [(2, 1)] * 2 + [(1, 1), (2, 0)]
+expected = [(2, 0)] * 6 + [(1, 1)] * 2 + [(2, 1)] * 2 + [(1, 1), (2, 0)]
 for i, want in enumerate(expected):
     got = tuple(b - a for a, b in zip(frames[2*i], frames[2*i+1]))
     if got != want:

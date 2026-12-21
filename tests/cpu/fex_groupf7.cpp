@@ -13,7 +13,7 @@ using namespace ps5::cpu;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t code = 0x190000, stack = code + 8192, data = 0x100020000, end = data + 4096;
+constexpr uint64_t code = 0x190000, stack = code + 8192, data = 0x100020000, extent = 16384, end = data + extent;
 auto state(const Exit& e) {
     const auto& r = e.state;
     return std::tie(e.reason, e.detail, e.trap_pc, e.fault_address, r.rip, r.rsp, r.fs,
@@ -26,7 +26,7 @@ int main() try {
     for (auto* cpu : {ref.get(), trial.get()}) {
         cpu->map(code, 4096, 5);
         cpu->map(stack - 4096, 4096, 6);
-        cpu->map(data, 4096, 6);
+        cpu->map(data, extent, 6);
     }
     unsigned frame = 0;
     uint64_t pc = code;
@@ -61,7 +61,7 @@ int main() try {
                     const auto start = addr + 9 <= end ? addr - 1 : end - 10;
                     for (auto* cpu : {ref.get(), trial.get()}) {
                         cpu->write(start, before);
-                        if (kind == "protected") cpu->protect_data(data, 4096, 4);
+                        if (kind == "protected") cpu->protect_data(data, extent, 4);
                     }
                     auto a = ref->create(regs), b = trial->create(regs);
                     auto compare = [&] {
@@ -92,7 +92,7 @@ int main() try {
                     if (left != right || ((fault || group < 2 || group > 3) && left != before))
                         throw std::runtime_error("F7 memory differential");
                     if (kind == "protected")
-                        for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(data, 4096, 6);
+                        for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(data, extent, 6);
                 };
                 if (group < 6) {
                     probe(0, 0, 0);

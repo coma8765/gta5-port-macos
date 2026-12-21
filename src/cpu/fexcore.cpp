@@ -1228,7 +1228,7 @@ struct FexExecutor::Impl {
             const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
             if (*next == 0xcc) continue;
             if (run.GuardExit == 3) {
-                // A data-dependent arithmetic refusal is not a decoder miss.
+                // A data-dependent refusal is not a decoder miss.
                 if (profile_vex) declined_key = leading_key(next, span);
                 return decline(Decline::unsupported);
             }

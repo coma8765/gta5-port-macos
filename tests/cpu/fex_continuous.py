@@ -72,16 +72,20 @@ if emitted <= 16 * 1024 * 1024 or counters["native_instructions"] != 192 * 1024 
     raise RuntimeError("missing native code cache rollover")
 
 # Exercise ordinary hooks immediately and checked TCG after warming retention.
-for option, after in (("--coverage", 0), ("--coverage-guarded", 2)):
+for option, after, primary, banks in (("--coverage", 0, False, False),
+                                     ("--coverage-guarded", 2, False, False),
+                                     ("--coverage-guarded", 0, True, True),
+                                     ("--coverage", 0, True, False)):
     diagnostic = subprocess.run(
         [sys.argv[1], option], stderr=subprocess.PIPE, text=True,
-        env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_COVERAGE": "1",
+        env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_COVERAGE": str(int(not primary)),
+             "PS5_FEX_PRIMARY": str(int(primary)), "PS5_FEX_BANKS": str(int(banks)),
              "PS5_FEX_COVERAGE_AFTER": str(after), "PS5_FEX_PRECISE_POLLS": "1"})
     sys.stderr.write(diagnostic.stderr)
     diagnostic.check_returncode()
     lines = diagnostic.stderr.splitlines()
-    if [s for s in lines if s.startswith("FEX_COVERAGE ")] != [
-            f"FEX_COVERAGE after={after} timing=excluded"]:
+    markers = [s for s in lines if s.startswith("FEX_COVERAGE ")]
+    if markers != ([] if primary else [f"FEX_COVERAGE after={after} timing=excluded"]):
         raise RuntimeError("coverage activation boundary")
     samples = {}
     for line in lines:
