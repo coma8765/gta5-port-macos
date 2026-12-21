@@ -781,8 +781,13 @@ int main() try {
           formatter->address % 16 == 0 &&
           std::ranges::count(libc_dep->exports, formatter->address, &NativeExport::address) == 1,
           "vsnprintf needs a unique primary libc slot");
-    const auto seed_export = std::ranges::find(libc_dep->exports, services::srand_nid, &NativeExport::nid);
-    check(seed_export != libc_dep->exports.end(), "missing srand offer");
+    const auto primary_seed = std::ranges::find(libc_dep->exports, services::srand_nid, &NativeExport::nid);
+    check(primary_seed != libc_dep->exports.end() && primary_seed->address == srand_trap,
+          "primary srand binding");
+    // Only the synthetic catalog omits the primary provider.
+    const auto seed_export = std::ranges::find(dep.exports, services::srand_nid, &NativeExport::nid);
+    check(seed_export != dep.exports.end() && seed_export->address >= fallback_base &&
+          seed_export->address < fallback_end, "missing fallback srand offer");
     Binding seed;
     seed.symbol = "VPbJwTCgME0#A#B";
     seed.type = 7;

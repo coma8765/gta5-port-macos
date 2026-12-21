@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -14,8 +15,15 @@ class RealtimeShaderCacheEntries {
     struct Entry {
         OrderedReplayArtifact artifact;
         uint64_t last_use;
+        // Set only after validating a retained range-compatible pack. This
+        // is never inserted into families and disappears on normal eviction.
+        std::string persisted_family{}, pack_digest{};
     };
     std::unordered_map<std::string, Entry> entries;
+    // Secondary entries retain no code. An evicted exact entry cannot be
+    // resurrected by a family lookup and cannot reserve capacity.
+    std::unordered_map<std::string, std::string> families;
+    size_t reserved_{};
     uint64_t clock = 0;
     const size_t capacity_;
 
@@ -29,8 +37,18 @@ public:
     size_t capacity() const { return capacity_; }
     size_t size() const { return entries.size(); }
 
+    // Index keys are pinned before their source packs are read. Dynamic
+    // entries may only use the remainder of the configured budget.
+    void reserve_seeds(size_t count) {
+        if (size() || reserved_ || count > capacity()) throw std::logic_error("invalid seed reservation");
+        reserved_ = count;
+    }
+
     bool seed(const std::string& key, OrderedReplayArtifact&& artifact) {
-        return size() < capacity() && entries.try_emplace(key, Entry{std::move(artifact), 0}).second;
+        if (size() == capacity() || !entries.try_emplace(key, Entry{std::move(artifact), 0}).second)
+            return false;
+        if (reserved_) --reserved_;
+        return true;
     }
 
     const OrderedReplayArtifact* lookup(const std::string& key) {
@@ -40,9 +58,51 @@ public:
         return &it->second.artifact;
     }
 
+    void index_range(const std::string& family, const std::string& key) {
+        if (family.empty()) return;
+        const auto it = entries.find(key);
+        if (it == entries.end()) return;
+        const auto& artifact = it->second.artifact;
+        if (!artifact.accepts_range(artifact.draw.first_vertex, artifact.draw.vertex_count)) return;
+        // Retain the lowest safe legacy offset per phase. Ordinary families
+        // have fixed-length digests, distinct from the tagged phase keys.
+        auto slot = family;
+        if (artifact.basis_offset) {
+            slot.push_back(static_cast<char>(*artifact.basis_offset % 3));
+            auto current = families.find(slot);
+            if (current != families.end() &&
+                entries.at(current->second).artifact.basis_offset <= artifact.basis_offset) return;
+        }
+        families.insert_or_assign(std::move(slot), key);
+    }
+
+    const OrderedReplayArtifact* lookup_range(const std::string& family, Word first = 0, Word count = 0,
+                                               std::string* source = nullptr) {
+        auto it = families.find(family);
+        if (it == families.end()) it = families.find(family + static_cast<char>(first % 3));
+        if (it == families.end() || !entries.at(it->second).artifact.accepts_range(first, count)) return nullptr;
+        if (source) *source = it->second;
+        return lookup(it->second);
+    }
+
+    void retain_provenance(const std::string& key, std::string family, std::string digest) {
+        auto it = entries.find(key);
+        if (it == entries.end() || !it->second.last_use) return;
+        it->second.persisted_family = std::move(family);
+        it->second.pack_digest = std::move(digest);
+    }
+
+    const OrderedReplayArtifact* retained(const std::string& source, const std::string& family,
+                                          const std::string& digest) {
+        const auto it = entries.find(source);
+        if (it == entries.end() || family.empty() || digest.empty() ||
+            it->second.persisted_family != family || it->second.pack_digest != digest) return nullptr;
+        return lookup(source);
+    }
+
     void remember(std::string key, const OrderedReplayArtifact& artifact) {
         if (lookup(key)) return;
-        if (size() == capacity()) {
+        if (size() + reserved_ == capacity()) {
             // Scan only on cold admission. A hit needs no extra allocation.
             auto oldest = entries.end();
             for (auto it = entries.begin(); it != entries.end(); ++it) {
@@ -51,6 +111,7 @@ public:
                     oldest = it;
             }
             if (oldest == entries.end()) return;
+            std::erase_if(families, [&](const auto& item) { return item.second == oldest->first; });
             entries.erase(oldest);
         }
         entries.try_emplace(std::move(key), Entry{artifact, ++clock});

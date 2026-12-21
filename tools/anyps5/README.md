@@ -203,8 +203,12 @@ to the three weights. The pack declines custom or per-vertex payloads and
 any other synthetic interpolation input it cannot prove.
 
 A lowered pair records `barycentric_lowering` and both original and transformed
-SPIR-V digests. The renderer must issue a non-indexed triangle list using the
-recorded `vertex_start` and `vertex_count`. The transformed stages require
+SPIR-V digests. Exact verification checks the recorded `vertex_start` and
+`vertex_count`. The generated basis uses `basis_offset = vertex_start % 3`.
+Experimental shader preparation can reuse the pipeline for another complete
+non-indexed triangle list with the same shader inputs and starting residue.
+For earlier packs the offset equals the original start, so the new start must
+also be at least that large to prevent unsigned wrap. The transformed stages require
 no additional textures or buffers. They add one interpolated varying, and
 the vertex receives Metal's vertex ID. Keep source reflection associated with
 the original module; use the derived Metal sidecar for transformed linkage.
@@ -243,3 +247,29 @@ identities. The Metal translation has to preserve the SPIR-V guard and bind
 the proved range at that array element. Its size-table entry must use exactly
 `range_bytes`, even if the host allocation is padded. Do not treat an arbitrary
 dynamic buffer diagnostic as covered by this proof.
+
+### Preparing a realtime shader index
+
+For a trusted local v2 index and private stores from earlier sessions, run
+
+```sh
+python3 -B tools/anyps5/prepare_shader_index.py --base "$BASE_INDEX" \
+    --reference "$TRUSTED_EXPORT_DIRECTORY" --store "$SHADER_STORE" \
+    --output "$PREPARED_INDEX"
+```
+
+The reference directory contains `pack/pack.json` from the exporter you want
+to reuse. Repeat `--store` for additional private stores. Keep the referenced
+frame directories intact. The index pins the pack digests and does not copy
+or compile the libraries. A changed pack fails import. Rebuild the index
+after moving or regenerating the inputs.
+
+Use `--shader-library "$PREPARED_INDEX"` for windowed gameplay.
+Optimized windows prepare shaders by default. Use `--no-shader-prep`
+without a store to disable this behavior. Preparation loads these packs before the first draw.
+The runtime reproduces exact keys from each captured submission. Only packs
+matching the selected toolchain can supply compatible ranges, subject to
+the same translation and range checks as a fresh export. Other toolchains
+remain exact-only. The renderer still creates Metal pipeline states on
+demand. A previously unseen incompatible draw may still trigger an export.
+With preparation disabled, lookup stays exact.

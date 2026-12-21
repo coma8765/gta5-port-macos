@@ -1,4 +1,5 @@
 #include "runtime/agc_draw_inputs.hpp"
+#include "runtime/agc_attachment_capture.hpp"
 #include "runtime/agc_dynamic_capture.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #include "runtime/bounded.hpp"
@@ -917,6 +918,41 @@ void append_draw(Fixture& f, std::span<const gpu::Word> writes = {}) {
     f.capture.commands.words.insert(f.capture.commands.words.end(), {0xc0012d00, 6, 2});
 }
 
+void test_retained_tiled_sample() {
+    Fixture f(true);
+    DynamicVertexAuthority authority;
+    require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+            "missing submission authority");
+    std::vector<gpu::Snapshot> memory;
+    for (const auto& r : f.capture.resources) memory.push_back({r.address, r.bytes});
+    auto frame = gpu::CommandReducer{}.reduce_frame({f.capture.commands.words, memory},
+                                                    f.capture.commands.address, gpu::FramePolicy::generic);
+    auto capture = [&] {
+        return capture_tiled_attachment_loads(f.engine, f.direct, f.capture, frame, authority);
+    };
+    require(capture().empty(), "filled images must not be loaded from prior memory");
+    // Keep the target clear but remove the compute producer of the sampled image.
+    std::erase_if(frame.events, [&](const auto& event) {
+        const auto* packet = std::get_if<gpu::CommandEvent>(&event);
+        return packet && packet->kind == gpu::CommandKind::dispatch &&
+               gpu::FillDispatch(*packet, gpu::FillBudget::ordered_frame).destination().address == f.sample;
+    });
+    const auto surface = gpu::rgba_tiles(f.sample, 320, 180);
+    std::vector<uint8_t> data(surface.size, 0x5a);
+    data.back() = 0xab;
+    put_bytes(f.engine, f.sample, data);
+    const auto loads = capture();
+    require(loads.size() == 1 && loads.front().surface == surface && loads.front().bytes == data,
+            "missing retained sample or tiled padding");
+    f.capture.resources.push_back({f.sample + 16, {1, 2, 3, 4}});
+    try {
+        (void)capture();
+        throw std::runtime_error("retained sample aliased another resource");
+    } catch (const gpu::Error& error) {
+        require(std::string_view(error.reason) == "initial_attachment_alias", "wrong alias diagnostic");
+    }
+}
+
 void test_paused_frame_reuse() {
     Fixture f(true);
     for (unsigned i = 0; i < 7; ++i) append_draw(f);
@@ -1170,6 +1206,7 @@ int main() {
         test_enabled_collector_captures_paused_descriptor();
         test_cached_collector_uses_current_draw_words();
 #endif
+        test_retained_tiled_sample();
         test_paused_frame_reuse();
         test_frame_cache_uses_fresh_authority_and_resources();
         test_first_draw_scalar_zero_dimensions_and_transactional_guards();

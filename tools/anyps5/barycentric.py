@@ -25,7 +25,10 @@ def plan(vertex, fragment, parameters, topology, first_vertex, vertex_count):
     used = {p["location"] for p in fragment["inputs"] + vertex["outputs"]}
     location = next((i for i in range(32) if i not in used), None)
     require(location is not None, "no_free_barycentric_varying_location")
+    # Every vertex ID is >= first_vertex. Subtracting its residue instead
+    # preserves the triangle ordinal without unsigned wrap, even for phase 1/2.
     return {"kind": "perspective_triangle_list_basis", "location": location,
+            "basis_offset": first_vertex % 3,
             "source_fragment_location": target["location"], "vertex_start": first_vertex,
             "vertex_count": vertex_count, "interpolation": "center_perspective"}
 
@@ -43,6 +46,7 @@ def find_type(lines, opcode, operands):
 
 
 def vertex_module(source, lowering):
+    require(lowering["basis_offset"] == lowering["vertex_start"] % 3, "invalid_barycentric_basis_offset")
     lines = source.splitlines()
     require(sum(line.lstrip().startswith("OpEntryPoint ") for line in lines) == 1,
             "unsupported_vertex_entry_count")
@@ -70,7 +74,7 @@ def vertex_module(source, lowering):
     declarations.extend([
         f"%ps5_zero = OpConstant {f32} 0",
         f"%ps5_one = OpConstant {f32} 1",
-        f"%ps5_first = OpConstant {u32} {lowering['vertex_start']}",
+        f"%ps5_first = OpConstant {u32} {lowering['basis_offset']}",
         f"%ps5_vertex0 = OpConstant {u32} 0",
         f"%ps5_vertex1 = OpConstant {u32} 1",
         f"%ps5_vertex2 = OpConstant {u32} 2",

@@ -61,6 +61,7 @@ inline constexpr uint64_t service_base = traps + 32;
 inline constexpr uint64_t intent_trap = service_base + 2 * constructor_nids.size();
 inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
+inline constexpr auto srand_trap = user_trap + 242 + 2 * services::float_math_imports.size();
 inline constexpr uint64_t pad_reset_light_bar_trap = user_trap + 228;
 inline constexpr uint64_t ngs2_voice_state_flags_trap = user_trap + 230;
 inline constexpr std::array headless_audio_imports{
@@ -271,6 +272,7 @@ inline constexpr std::array base_adapters{
     Adapter{Through::launch, "libSceAgc", compute_dispatch_nid, user_trap + 220, compute_dispatch_binding},
     Adapter{Through::launch, "libSceAgc", draw_auto_nid, user_trap + 222, draw_auto_binding},
     Adapter{Through::launch, "libSceAgc", wait_safe_nid, user_trap + 224, wait_safe_binding},
+    Adapter{Through::launch, "libc", services::srand_nid, srand_trap, services::srand_binding},
     Adapter{Through::launch, "libc", services::remainderf_nid, user_trap + 240, services::remainderf_binding},
 };
 inline constexpr auto adapters = [] {
@@ -305,7 +307,7 @@ inline loader::LinkOptions profile(Through through = Through::first_call, bool d
                    std::vector<NativeExport> exports = {}) {
         for (const auto& entry : adapters)
             if (through >= entry.since && entry.module == name &&
-                (entry.nid != wait_safe_nid || dynamic_agc))
+                (dynamic_agc || (entry.nid != wait_safe_nid && entry.nid != services::srand_nid)))
                 exports.push_back({std::string(entry.nid), SymbolKind::function, entry.trap});
         if (progression && through == Through::launch && name == "libSceAgc")
             exports.push_back({agc_suspend_point_nid, SymbolKind::function, user_trap + 226});

@@ -10,7 +10,7 @@
 #include <stdexcept>
 
 namespace {
-constexpr unsigned width = 64, height = 48, first_vertex = 1;
+constexpr unsigned width = 64, height = 48;
 struct Point { double x, y, w; };
 constexpr std::array<Point, 6> points{{
     {5, 7, 0.7}, {26, 9, 1.8}, {11, 38, 3},
@@ -53,8 +53,8 @@ std::array<double, 3> weights(const Point* p, double x, double y) {
     return {1 - v - w, v, w};
 }
 
-void generated(id<MTLDevice> device, const char* path) {
-    auto pso = pipeline(device, path, MTLPixelFormatRGBA32Float, false, ps5::gpu::BlendMode::disabled);
+template<unsigned first_vertex>
+void generated(id<MTLDevice> device, id<MTLRenderPipelineState> pso) {
     std::array<Pixel, points.size() + first_vertex> data{};
     for (std::size_t i = 0; i < points.size(); ++i) {
         const auto [x, y, w] = points[i];
@@ -120,14 +120,17 @@ void generated(id<MTLDevice> device, const char* path) {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        if (argc != 4) return 2;
+        if (argc != 2 && argc != 4) return 2;
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) {
             std::fputs("Metal device unavailable\n", stderr);
             return 77;
         }
         try {
-            generated(device, argv[1]);
+            auto pso = pipeline(device, argv[1], MTLPixelFormatRGBA32Float, false, ps5::gpu::BlendMode::disabled);
+            generated<1>(device, pso);
+            generated<100>(device, pso);
+            if (argc == 2) return 0;
             if (!pipeline(device, argv[2], MTLPixelFormatRGBA8Unorm, true, ps5::gpu::BlendMode::max_alpha))
                 return 1;
             std::puts("genuine draw=20 topology=triangle_list attachment=RGBA8Unorm pso=true");

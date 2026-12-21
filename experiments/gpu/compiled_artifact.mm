@@ -399,8 +399,9 @@ uint64_t elapsed_us(ReplayClock::time_point since) {
     return std::chrono::duration_cast<std::chrono::microseconds>(ReplayClock::now() - since).count();
 }
 
+struct PackedBuffer { id<MTLBuffer> metal; };
 struct CompletionBytes {
-    id<MTLBuffer> packed;
+    std::shared_ptr<PackedBuffer> packed;
     id<MTLBuffer> tiled_flip;
     // When a completion is held, keep its fill allocations out of the
     // reusable pool just like the packed and tiled output buffers.
@@ -447,6 +448,9 @@ struct ReplayCache {
     std::map<Address, id<MTLTexture>> textures;
     Address previous_flip{};
     std::shared_ptr<CompletionBytes> completion_bytes;
+    // One producer plus two asynchronous display leases. Guest payloads
+    // are separate and can be reused immediately after retirement.
+    std::array<std::shared_ptr<PackedBuffer>, 3> display_pool{};
 
     using PipelineKey = std::tuple<MTLPixelFormat, size_t, Word, Word, PipelineVariant, std::string>;
     struct Program {
@@ -1438,10 +1442,79 @@ void validate_pack_stage(const CompiledModule& module, NSDictionary* stage) {
         if (word(indices[i]) != i + storage_base) fail("unsupported_ordered_pack_size_abi");
 }
 
+// Optional evidence for range sharing. An old/minimal pack without the
+// supporting files is still usable for its exact draw.
+std::optional<Word> triangle_basis(const std::filesystem::path& root, NSDictionary* row,
+                                   NSDictionary* translation, const CompiledDraw& draw) {
+    try {
+        const auto rule = object(row[@"barycentric_lowering"]);
+        const bool phased = rule[@"basis_offset"] != nil;
+        if (rule.count != (phased ? 7 : 6) || ![rule isEqual:translation[@"barycentric_lowering"]] ||
+            ![@"perspective_triangle_list_basis" isEqual:rule[@"kind"]] ||
+            ![@"center_perspective" isEqual:rule[@"interpolation"]] ||
+            word(rule[@"vertex_start"]) != draw.first_vertex || word(rule[@"vertex_count"]) != draw.vertex_count ||
+            !draw.vertex_count || draw.vertex_count % 3 || uint64_t(draw.first_vertex) + draw.vertex_count > INT32_MAX)
+            return {};
+        const Word offset = phased ? word(rule[@"basis_offset"]) : draw.first_vertex;
+        if (phased && offset != draw.first_vertex % 3) return {};
+        const auto location = word(rule[@"location"]);
+        if (location >= 32 || word(rule[@"source_fragment_location"]) >= 32 ||
+            location == word(rule[@"source_fragment_location"])) return {};
+        for (NSString* stage in @[@"vertex", @"fragment"]) {
+            const bool vertex = [stage isEqual:@"vertex"];
+            const auto packed = object(row[stage]), variant = object(translation[stage]);
+            id spv = variant[@"translated_spirv_path"];
+            if (![spv isEqual:packed[@"translated_spirv_path"]] ||
+                ![variant[@"translated_spirv_sha256"] isEqual:packed[@"translated_spirv_sha256"]] ||
+                ![digest(read(artifact_path(root, spv).c_str())) isEqual:variant[@"translated_spirv_sha256"]])
+                return {};
+            auto ports = array(object(packed[@"binding_remap"])[vertex ? @"outputs" : @"inputs"]);
+            unsigned matches = 0;
+            for (id value in ports) {
+                auto port = object(value);
+                if (word(port[@"location"]) != location) continue;
+                NSString* name = vertex ? @"ps5_perspective_barycentric" : @"gl_BaryCoordKHR";
+                if (![name isEqual:port[@"name"]] || ![@"float" isEqual:port[@"scalar"]] ||
+                    word(port[@"components"]) != 3 || word(port[@"width"]) != 32 ||
+                    ![@"center_perspective" isEqual:port[@"metal_interpolation"]]) return {};
+                for (NSString* flag in @[@"flat", @"centroid", @"sample", @"per_vertex", @"no_perspective"])
+                    if (![@NO isEqual:port[flag]]) return {};
+                ++matches;
+            }
+            if (matches != 1) return {};
+            if (!vertex) continue;
+            const auto bytes = read(artifact_path(root, packed[@"msl_path"]).c_str());
+            if (![digest(bytes) isEqual:packed[@"msl_sha256"]]) return {};
+            std::string_view code(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            // Only the pinned, single-return lowering is recognized. Other
+            // vertex-ID consumers or compiler spellings stay exact-only.
+            constexpr std::string_view parameter = "uint gl_VertexIndex [[vertex_id]]";
+            const auto declaration = code.find(parameter);
+            const std::string expression = " = (uint(int(gl_VertexIndex)) - " + std::to_string(offset) + "u) % 3u;";
+            const auto use = code.find(expression);
+            if (declaration == code.npos || use == code.npos || declaration >= use ||
+                code.find("gl_VertexIndex") != declaration + 5 ||
+                code.find("gl_VertexIndex", declaration + parameter.size()) != use + expression.find("gl_VertexIndex") ||
+                code.find("gl_VertexIndex", use + expression.size()) != code.npos) return {};
+            const auto binding = code.rfind("uint _", use);
+            if (binding == code.npos || binding + 6 >= use) return {};
+            const std::string id(code.substr(binding + 5, use - binding - 5));
+            if (id.find_first_not_of("0123456789", 1) != id.npos) return {};
+            const auto output = "out.ps5_perspective_barycentric = float3(float(" + id +
+                " == 0u), float(" + id + " == 1u), float(" + id + " == 2u));";
+            if (code.find(output, use) == code.npos) return {};
+        }
+        return offset;
+    } catch (const Error&) {
+        return {};
+    }
+}
+
 std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDictionary* pack,
                                       NSDictionary* packed_row, NSDictionary* export_row,
                                       const std::filesystem::path& export_root, const CompiledDraw& draw,
-                                      const StorageProof* proof) {
+                                      const StorageProof* proof, bool* range_independent = nullptr,
+                                      std::optional<Word>* basis = nullptr) {
     if (word(packed_row[@"ordinal"]) != word(export_row[@"ordinal"]) ||
         word(packed_row[@"packet_word_offset"]) != draw.packet_word_offset ||
         word(packed_row[@"first_vertex"]) != draw.first_vertex || word(packed_row[@"vertex_count"]) != draw.vertex_count ||
@@ -1463,9 +1536,15 @@ std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDict
         ![packed_row[@"pair_id"] isEqual:translation[@"pair_id"]])
         fail("ordered_pack_translation_manifest_mismatch");
 
+    bool reusable = !proof && !packed_row[@"barycentric_lowering"] && !translation[@"barycentric_lowering"];
     const auto verify = [&](NSString* name, const CompiledModule& module) {
         const auto exported = object(export_row[name]), packed = object(packed_row[name]);
         const auto variant = object(translation[name]);
+        // Barycentric lowering bakes the starting vertex into the rewritten SPIR-V.
+        // Fail closed on either stage, including an unknown future rewrite.
+        if (variant[@"translated_spirv_path"] || variant[@"translated_spirv_sha256"] ||
+            packed[@"translated_spirv_path"] || packed[@"translated_spirv_sha256"])
+            reusable = false;
         const auto reflection = artifact_path(export_root, exported[@"reflection"]);
         if (![digest(module.spirv) isEqual:variant[@"module_sha256"]] ||
             ![exported[@"request_sha256"] isEqual:variant[@"request_sha256"]] ||
@@ -1487,6 +1566,9 @@ std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDict
     const auto path = artifact_path(root, translation[@"artifact_path"]);
     auto bytes = read(path.c_str());
     if (![digest(bytes) isEqual:translation[@"artifact_sha256"]]) fail("ordered_pack_library_hash_mismatch");
+    if (basis && !proof && packed_row[@"barycentric_lowering"])
+        *basis = triangle_basis(root, packed_row, translation, draw);
+    if (range_independent) *range_independent = reusable;
     return bytes;
 }
 
@@ -1620,7 +1702,8 @@ struct OrderedReadback {
     OrderedReadback(ReplayCache& cache, const OrderedFrameReplay& plan, id<MTLCommandBuffer> commands) {
         size_t bytes = 0;
         for (const auto& [address, surface] : plan.textures) {
-            if (plan.final_writers.at(address).writer != SurfaceWriter::draw) continue;
+            const auto writer = plan.final_writers.find(address);
+            if (writer == plan.final_writers.end() || writer->second.writer != SurfaceWriter::draw) continue;
             if (surface.row_bytes() % 256)
                 throw Error{"unsupported_ordered_readback_pitch", 0, address, 0, "renderer"};
             offsets.emplace(address, bytes);
@@ -1630,7 +1713,16 @@ struct OrderedReadback {
         // its published bytes, even if replay is invoked again before release.
         if (cache.completion_bytes.use_count() != 1)
             cache.completion_bytes = std::make_shared<CompletionBytes>();
-        auto& packed = cache.completion_bytes->packed;
+        auto& lease = cache.completion_bytes->packed;
+        {
+            lease.reset();
+            for (auto& item : cache.display_pool) {
+                if (!item) item = std::make_shared<PackedBuffer>();
+                if (item.use_count() == 1) { lease = item; break; }
+            }
+            if (!lease) lease = std::make_shared<PackedBuffer>();
+        }
+        auto& packed = lease->metal;
         if (!packed || packed.length < bytes)
             packed = [cache.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         buffer = packed;
@@ -1667,7 +1759,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
                          NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images,
                          std::span<const OrderedReplayAttachment> initial_attachments = {},
-                         ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false) {
+                         ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false, bool display = false) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -2042,10 +2134,17 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     cache.previous_flip = output.address;
     if (completion) {
         completion->rgba = readback.pixels(output);
+        if (display) {
+            completion->display_buffer = std::shared_ptr<const void>(
+                cache.completion_bytes->packed, (__bridge const void*)readback.buffer);
+            completion->display_offset = readback.offsets.at(output.address);
+        }
         auto& payloads = cache.completion_bytes->resources;
         std::vector<const OrderedReplayAttachment*> drawn_without_fill;
         for (const auto& backing : initial_attachments) {
             const auto address = backing.surface.address;
+            // An initial texture used only for sampling has no guest write.
+            if (!plan.final_writers.contains(address)) continue;
             if (std::ranges::none_of(encoder.destinations(), [&](const FillEncoder::Destination& item) {
                     return item.address == address;
                 }))
@@ -2437,8 +2536,8 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
             }, 0, initial, state->cache.optimized ? input.admitted : nullptr);
         for (const auto& surface : initial) {
             const auto actual = plan.textures.find(surface.address);
-            const auto writer = plan.final_writers.find(surface.address);
-            if (actual == plan.textures.end() || actual->second != surface || writer == plan.final_writers.end())
+            // plan.textures includes both validated samples and render targets.
+            if (actual == plan.textures.end() || actual->second != surface)
                 fail("unused_initial_attachment");
         }
         const bool after_suspend = plan.reset_state == no_frame_reset_packet && input.after_suspend;
@@ -2458,7 +2557,7 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         output.writer = plan.flip_writer;
         output.plan_us = elapsed_us(start);
         const int rc = run_ordered_compiled(plan, capture, artifacts, nullptr, nullptr, nil, nil, nil,
-                                            after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu);
+                                            after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu, input.display);
         if (rc) throw Error{rc == 77 ? "metal_unavailable" : "ordered_execution_failed", 0, 0, 0, "renderer"};
         return output;
     }
@@ -2468,13 +2567,18 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
 namespace ps5::gpu {
 std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
     const SubmissionCapture& capture, std::span<const uint8_t> bytes, const char* manifest_path,
-    const char* pack_path, const char* storage_proof_path) {
+    const char* pack_path, const char* storage_proof_path,
+    const char* expected_pack, const char* expected_toolchain) {
     @autoreleasepool {
         const auto root = std::filesystem::path(manifest_path).parent_path();
         const auto pack_root = std::filesystem::path(pack_path).parent_path();
         const auto manifest_bytes = read(manifest_path);
         const auto manifest = json_bytes(manifest_bytes);
-        const auto pack = json_file(pack_path);
+        const auto pack_bytes = read(pack_path);
+        const auto pack = json_bytes(pack_bytes);
+        if ((expected_pack && ![digest(pack_bytes) isEqual:[NSString stringWithUTF8String:expected_pack]]) ||
+            (expected_toolchain && ![[NSString stringWithUTF8String:expected_toolchain] isEqual:pack[@"toolchain_sha256"]]))
+            fail("realtime_prewarm_identity_mismatch");
         const auto manifest_hash = digest(manifest_bytes);
         const auto capture_hash = digest(bytes);
         // The input bytes are immutable for the whole import. Use the very
@@ -2523,14 +2627,17 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
             if (![digest(draw.vertex.spirv) isEqual:vertex[@"module_sha256"]] ||
                 ![digest(draw.fragment.spirv) isEqual:fragment[@"module_sha256"]])
                 fail("ordered_frame_artifact_identity_mismatch");
-            auto library = load_pack_library(pack_root, pack, object(packed[i]), entry, root, draw, range_proof);
+            bool reusable = false;
+            std::optional<Word> basis;
+            auto library = load_pack_library(pack_root, pack, object(packed[i]), entry, root, draw, range_proof, &reusable,
+                packet->get(0xc242) == 4 ? &basis : nullptr);
             const size_t code_bytes = (draw.vertex.spirv.size() + draw.fragment.spirv.size()) * sizeof(Word);
             if (code_bytes > budget || library.size() > budget - code_bytes) fail("ordered_frame_artifact_budget");
             budget -= code_bytes + library.size();
             std::optional<OrderedStorageRange> storage;
             if (range_proof) storage = OrderedStorageRange{range_proof->array_element, range_proof->bytes};
             result.push_back({std::move(draw), std::make_shared<const std::vector<uint8_t>>(std::move(library)),
-                              storage});
+                              storage, {}, reusable, basis});
         }
         if (result.size() != entries.count) fail("extra_ordered_draw_artifact");
         return result;

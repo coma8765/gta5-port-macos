@@ -4,6 +4,9 @@
 #include "services/direct_memory.hpp"
 #include "services/libc_binding.hpp"
 
+#include <algorithm>
+#include <functional>
+#include <span>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -456,7 +459,7 @@ public:
     }
 
     // AnyPS5 Ngs2Types.hpp:560-569,579-585. Only a single checked I16
-    // block is accepted. The silent service neither reads nor retains PCM.
+    // block is accepted. Keep only its validated guest address for optional playback.
     uint32_t sampler_block(cpu::GuestMemory& memory, uint64_t handle, uint64_t command,
                            uint64_t expected_block, const DirectMemory& direct, bool headless = false) {
         auto& sample = checked_sample(memory, handle);
@@ -484,10 +487,11 @@ public:
             block.skip || block.reserved || block.user_data || !stride || block.size % stride ||
             block.frames != block.size / stride || !direct.cpu_contains(p.data, block.size))
             throw std::runtime_error("invalid_ngs2_sampler_block");
+        sample.data = p.data;
         sample.queued = true;
         sample.block_frames = block.frames;
         sample.looping = block.repeats == UINT32_MAX;
-        sample.playhead_q14 = 0;
+        sample.host_q14 = sample.playhead_q14 = 0;
         return 0;
     }
 
@@ -513,7 +517,7 @@ public:
     }
 
     // Headless continuation uses the same owned handles, typed records and
-    // metadata as startup. A block supplies availability, never PCM samples.
+    // metadata as startup. The guest render buffer stays silent.
     uint32_t headless_voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command,
                                     const DirectMemory& direct) {
         const auto header = sampler_command<std::array<uint32_t, 2>>(memory, command);
@@ -639,7 +643,6 @@ public:
         const auto output = sampler_command<Output>(memory, buffers);
         const auto width = output.format == 0x12 || output.format == 0x13 ? 2u :
                            output.format == 0x18 || output.format == 0x19 ? 4u : 0u;
-        constexpr uint32_t grain = 256;
         const uint64_t size = uint64_t(output.channels) * width * grain;
         if (!size || output.channels > 8 || size > output.bytes || overlap(buffers, sizeof(Output), output.address, size))
             throw std::runtime_error("invalid_ngs2_silent_output");
@@ -661,7 +664,38 @@ public:
         return 0;
     }
 
+    static constexpr uint32_t grain = 256;
+    using AudioSink = std::function<void(std::span<const int16_t>)>;
+    void set_audio_sink(AudioSink sink) { audio_sink_ = std::move(sink); }
+
+    // Render on the guest thread. The host sink must consume or copy this
+    // 48 kHz interleaved stereo grain before returning.
+    void render_audio(cpu::GuestMemory& memory, const DirectMemory& direct) {
+        std::array<float, grain * 2> mix{};
+        const auto* rack = lookup_rack(sampler_handle);
+        for (size_t i = 0; rack && i < rack->voices; ++i) {
+            auto& sample = samples_[i];
+            const auto voice = rack->first_voice + i;
+            if (!sample.block_frames || (sample.host_q14 >> 14) >= sample.block_frames ||
+                !voice_playing(voice)) continue;
+            const auto step = std::min(uint32_t(sample.pitch * 16384.0f), 65535u);
+            const float level = gain(voice) * gain(voice_destination(voice));
+            if (level && direct.cpu_contains(sample.data, uint64_t(sample.block_frames) * sample.channels * 2))
+                mix_voice(memory, sample, step, level, mix);
+            // The host device clock must never expire or restart a guest voice.
+            sample.host_q14 += uint64_t(step) * grain;
+            if (sample.looping) sample.host_q14 %= uint64_t(sample.block_frames) << 14;
+        }
+        if (audio_sink_) {
+            std::array<int16_t, grain * 2> output;
+            for (size_t i = 0; i < output.size(); ++i)
+                output[i] = static_cast<int16_t>(std::lround(std::clamp(mix[i], -32768.f, 32767.f)));
+            audio_sink_(output);
+        }
+    }
+
 private:
+    AudioSink audio_sink_;
     struct PanWork { std::array<float, 8> angles; float unit; uint32_t speakers; };
     static_assert(sizeof(PanWork) == 40);
     static size_t pan_layout(uint64_t speakers) {
@@ -686,14 +720,48 @@ private:
         uint32_t channels{};
         float pitch{1.0f};
         int32_t matrix{};
+        uint64_t data{};
         uint32_t block_frames{};
-        uint64_t playhead_q14{};
+        uint64_t playhead_q14{}, host_q14{};
         bool queued{};
         bool looping{};
         bool paused{};
         bool stopped{};
     };
     std::array<Sample, sampler_voices> samples_{};
+
+    static void mix_voice(cpu::GuestMemory& memory, const Sample& sample, uint32_t step,
+                          float level, std::array<float, grain * 2>& mix) {
+        // A 4x pitch bound limits each voice to 1024 source frames including
+        // interpolation. Read a short loop only once and wrap within the copy.
+        std::array<int16_t, grain * 4 * 2> pcm;
+        const size_t channels = sample.channels;
+        const size_t start = sample.host_q14 >> 14;
+        const uint32_t fraction = sample.host_q14 & 0x3fff;
+        const size_t needed = ((fraction + step * (grain - 1)) >> 14) + 2;
+        const size_t frames = std::min<size_t>(needed, sample.block_frames);
+        const size_t first = std::min<size_t>(frames, sample.block_frames - start);
+        auto read = [&](size_t src, size_t dst, size_t count) {
+            return memory.read(sample.data + src * channels * sizeof(int16_t),
+                {reinterpret_cast<uint8_t*>(pcm.data() + dst * channels), count * channels * sizeof(int16_t)})
+                == cpu::CopyResult::ok;
+        };
+        if (!read(start, 0, first)) return;
+        if (sample.looping && first < frames && !read(0, first, frames - first)) return;
+        for (size_t i = 0; i < grain; ++i) {
+            const auto phase = fraction + i * step;
+            size_t src = phase >> 14;
+            if (sample.looping) src %= frames;
+            else if (src >= first) break;
+            const auto next = sample.looping ? (src + 1) % frames : std::min(src + 1, first - 1);
+            const float t = float(phase & 0x3fff) / 16384.f;
+            for (size_t c = 0; c < 2; ++c) {
+                const size_t channel = channels == 1 ? 0 : c;
+                const float a = pcm[src * channels + channel], b = pcm[next * channels + channel];
+                mix[2 * i + c] += level * (a + (b - a) * t);
+            }
+        }
+    }
 
     Sample& checked_sample(cpu::GuestMemory& memory, uint64_t handle) {
         if (checked_sampler(memory, handle) != SamplerStage::ready)
@@ -749,7 +817,7 @@ private:
         switch (words[2]) {
         case 1: // PLAY
             if (!sample.block_frames) throw std::runtime_error("invalid_ngs2_sampler_sequence");
-            sample.playhead_q14 = 0;
+            sample.host_q14 = sample.playhead_q14 = 0;
             sample.queued = sample.paused = false;
             sample.stopped = false;
             playing_.insert(handle);

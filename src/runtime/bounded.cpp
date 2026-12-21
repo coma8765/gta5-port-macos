@@ -522,13 +522,20 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         if (live_progression) {
             if (limits.fast_live_service_ret) session.enable_fast_service_ret();
             if (limits.profile_live_cpu) session.measure_engine_time(engine_time);
-            session.set_frame_budget(limits.max_dispatches, limits.timeout, limits.extended_cpu_after_submission);
+            // Only extend verified post-submit slices. Startup and scripted runs
+            // retain their original budgets.
+            const auto slice = limits.interactive_loading ? loading_slice :
+                FrameCpuSlice{limits.max_dispatches, limits.timeout};
+            session.set_frame_budget(slice.dispatches, slice.timeout, limits.extended_cpu_after_submission);
             if (limits.headless_audio) session.enable_headless_audio();
+            else if (limits.audio_sink) session.bind_audio(limits.audio_sink);
             session.stop_after_dcb_return = limits.stop_after_submission_return;
             session.on_dcb = [&](const Event& event, gpu::Word sequence) {
                 // Capture, display ownership and queue reuse cannot pass the
                 // preceding submission, even with disjoint guest accesses.
                 engine.finish_gpu_writes();
+                if (!limits.headless_audio && limits.audio_sink && limits.audio_room)
+                    session.pump_audio(limits.audio_room());
                 if (limits.profile_live_cpu) {
                     engine.profile_frame(sequence);
                     auto& timing = result.live_cpu_timing.emplace();

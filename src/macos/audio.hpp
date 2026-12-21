@@ -22,6 +22,7 @@ public:
     // Always fills the supplied stereo buffer. No allocation, locks or waits.
     void render(std::span<int16_t> stereo) noexcept;
     void pause(bool paused) noexcept { paused_.store(paused); }
+    uint64_t consumed_frames() const noexcept { return read_.load(std::memory_order_acquire); }
     uint64_t underrun_frames() const noexcept { return missing_.load(std::memory_order_relaxed); }
 
 private:
@@ -44,6 +45,7 @@ public:
         return queue_.submit(pcm, channels, rate);
     }
     void pause(bool paused) noexcept { queue_.pause(paused); }
+    uint64_t consumed_frames() const noexcept { return queue_.consumed_frames(); }
     uint64_t underrun_frames() const noexcept { return queue_.underrun_frames(); }
 
 private:

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <zlib.h>
 #include <chrono>
+#include <charconv>
 #include <condition_variable>
 #include <iomanip>
 #include <iostream>
@@ -511,7 +512,8 @@ struct RealtimeProgression::State {
         std::stop_token cancel;
         RealtimeCompletion completion;
         std::exception_ptr error;
-        uint64_t renderer_us{};
+        uint64_t renderer_us{}, prepare_us{};
+        bool prepared{};
         bool done{};
     };
 
@@ -524,26 +526,31 @@ struct RealtimeProgression::State {
     std::condition_variable changed;
     std::shared_ptr<Work> active;
     bool closing{};
-    std::thread worker;
+    RealtimePrepare prepare;
+    std::thread preparer, worker;
 
-    State(RealtimeRender renderer, RealtimeFrameObserver observer)
-        : render(std::move(renderer)), observe(std::move(observer)), worker([this] { run(); }) {}
+    State(RealtimeRender renderer, RealtimeFrameObserver observer, RealtimePrepare prep)
+        : render(std::move(renderer)), observe(std::move(observer)), prepare(std::move(prep)),
+          worker([this] { run(false); }) {}
 
     ~State() {
         {
             std::lock_guard lock(mutex);
             closing = true;
         }
-        changed.notify_one();
+        changed.notify_all();
+        if (preparer.joinable()) preparer.join();
         worker.join();
     }
 
-    void run() {
+    void run(bool preparing) {
         // Match the guest launch thread's advisory QoS while running Metal work.
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         std::unique_lock lock(mutex);
         for (;;) {
-            changed.wait(lock, [&] { return closing || active; });
+            changed.wait(lock, [&] {
+                return active ? active->prepared != preparing : closing;
+            });
             if (!active) return;
             auto request = active;
             auto& work = *request;
@@ -552,24 +559,32 @@ struct RealtimeProgression::State {
                 const auto start = Clock::now();
                 try {
                     require(!work.cancel.stop_requested(), "cancelled");
-                    work.completion = render(*work.submission, work.cancel);
+                    if (preparing) prepare(*work.submission, work.cancel);
+                    else work.completion = render(*work.submission, work.cancel);
                 } catch (...) {
                     work.error = std::current_exception();
                 }
-                work.renderer_us = us(Clock::now() - start);
+                (preparing ? work.prepare_us : work.renderer_us) = us(Clock::now() - start);
             }
             lock.lock();
-            work.done = true;
-            active = nullptr;
-            changed.notify_one();
+            // Handoff only after binding validation. Never publish a partial
+            // frame or release the guest write fence on a preparation error.
+            if (preparing && !work.error) work.prepared = true;
+            else {
+                work.done = true;
+                active = nullptr;
+            }
+            changed.notify_all();
         }
     }
 
     void enqueue(const std::shared_ptr<Work>& work) {
         std::unique_lock lock(mutex);
         require(!active && !closing, "realtime_submission_queue_busy");
+        if (prepare && !preparer.joinable()) preparer = std::thread([this] { run(true); });
+        work->prepared = !prepare;
         active = work;
-        changed.notify_one();
+        changed.notify_all();
     }
 
     void await(Work& work) {
@@ -579,9 +594,9 @@ struct RealtimeProgression::State {
     }
 };
 
-RealtimeProgression::RealtimeProgression(RealtimeRender render, RealtimeFrameObserver observer) {
+RealtimeProgression::RealtimeProgression(RealtimeRender render, RealtimeFrameObserver observer, RealtimePrepare prepare) {
     require(bool(render), "realtime_renderer_missing");
-    state = std::make_shared<State>(std::move(render), std::move(observer));
+    state = std::make_shared<State>(std::move(render), std::move(observer), std::move(prepare));
 }
 
 RealtimeProgression::~RealtimeProgression() = default;
@@ -692,7 +707,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
                        completed.wait_us, completed.readback_us, completed.gpu_commit_ns,
                        completed.gpu_complete_ns, slot_ticket, wait_ticket, completed.prefix_encode_us, completed.gpu_overlap_us,
                        completed.split, ns(join), completed.terminal_draws,
-                       completed.inline_draws, completed.zero_draws}, completed.rgba, submission.result);
+                       completed.inline_draws, completed.zero_draws, completed.display, work.prepare_us}, completed.rgba, submission.result);
         }
     };
     s.enqueue(request);
@@ -787,7 +802,13 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
             std::this_thread::sleep_for(50ms);
         }
         const auto control = read_file(command, 96);
-        action = step_control({reinterpret_cast<const char*>(control.data()), control.size()}, receipt_digest);
+        const std::string_view text{reinterpret_cast<const char*>(control.data()), control.size()};
+        manual_buttons = 0;
+        if (text.starts_with("pad-") && text.size() == 74 && text.substr(8) == "\n" + receipt_digest + "\n") {
+            const auto result = std::from_chars(text.data() + 4, text.data() + 8, manual_buttons, 16);
+            require(result.ec == std::errc{} && result.ptr == text.data() + 8, "invalid_manual_pad");
+            action = StepControl::advance;
+        } else action = step_control(text, receipt_digest);
     }
     if (action == StepControl::stop) {
         finish = true;
@@ -800,10 +821,11 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
         cross_pulse = CrossPulse::press;
     }
     if (action == StepControl::right || action == StepControl::jump_right ||
-        action == StepControl::left || action == StepControl::hold_cross) {
+        action == StepControl::left || action == StepControl::hold_cross || action == StepControl::wiggle) {
         hold.start(action);
         hold_samples = 0;
-        const auto label = action == StepControl::left ? "PAD_LEFT " :
+        const auto label = action == StepControl::wiggle ? "PAD_WIGGLE " :
+                           action == StepControl::left ? "PAD_LEFT " :
                            action == StepControl::hold_cross ? "PAD_CROSS " : "PAD_RIGHT ";
         std::clog << label << timing.sequence << std::endl;
     }
@@ -811,12 +833,19 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
 
 services::Pad::Input RealtimeGameplay::sample_script() {
     services::Pad::Input input{};
+    if (manual_buttons) {
+        input.buttons = manual_buttons;
+        if (manual_buttons & 0x80) input.left_x = 0;
+        if (manual_buttons & 0x20) input.left_x = 255;
+        if (manual_buttons & 0x10) input.left_y = 0;
+        if (manual_buttons & 0x40) input.left_y = 255;
+    }
     if (hold.active()) {
         ++hold_samples;
         if (hold.action == StepControl::hold_cross) {
             input.buttons = 0x4000;
         } else {
-            const bool left = hold.action == StepControl::left;
+            const bool left = hold.left();
             input.buttons = left ? 0x80 : 0x20;
             input.left_x = left ? 0 : 255;
         }

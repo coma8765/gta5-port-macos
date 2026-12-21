@@ -99,6 +99,19 @@ void coverage() {
 }
 
 void initial_attachments() {
+    SurfaceHistory retained;
+    retained.initial(left);
+    retained.clear(extent(b), solid, 1);
+    retained.acquire({SyncOp::acquire_global, 2, b, size});
+    reject("missing_batch_acquire", 3, [&]{ retained.draw({left}, right, 3); });
+    retained.acquire(global(3));
+    for (auto offset : {4u, 6u}) {
+        const auto draw = retained.draw({left}, right, offset);
+        check(draw.sampled[0] == SurfaceState{a, 0, SurfaceWriter::initial, 0});
+        check(draw.after.address == b && draw.after.writer == SurfaceWriter::draw);
+        retained.acquire(global(offset + 1));
+    }
+
     SurfaceHistory history;
     history.initial(left);
     reject("invalid_initial_attachment", 0, [&]{ history.initial(rgba_tiles(a + 65536, 320, 180)); });

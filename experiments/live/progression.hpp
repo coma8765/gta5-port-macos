@@ -37,6 +37,7 @@ class RealtimeGameplay {
     services::Pad::Source source;
     std::stop_token stop;
     bool compact{};
+    uint32_t manual_buttons{};
     PadHold hold;
     unsigned hold_samples{};
 public:

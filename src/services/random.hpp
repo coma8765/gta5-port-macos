@@ -9,6 +9,10 @@ inline bool rand_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, rand_nid);
 }
 
+inline bool srand_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, srand_nid);
+}
+
 // One sequence per session, shared by its serialized guest threads.
 // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/docs/dev/debt/libc.md#L122
 // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libc/src/Math.cpp#L6295-L6312

@@ -2,10 +2,21 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
+// Manual request directories use the original full-frame handoff. A window
+// with just a library can still validate and preload its prepared index.
+inline bool shader_preparation(bool optimized, bool exporter, bool library_only_window,
+                               std::optional<bool> choice) {
+    const bool supported = optimized && (exporter || library_only_window);
+    if (choice.value_or(false) && !supported)
+        throw std::invalid_argument("unsupported_shader_preparation");
+    return choice.value_or(supported);
+}
+
 struct GpuLaunch {
     bool realtime{};
     bool legacy{};

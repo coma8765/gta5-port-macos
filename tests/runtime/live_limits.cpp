@@ -279,6 +279,18 @@ void cpu_gpu_selection() {
             launch.native_blocks != (action == mode) || argc != 3)
             throw std::logic_error("incorrect CPU default");
     }
+    using live_profile::shader_preparation;
+    if (!shader_preparation(true, true, false, {}) ||
+        !shader_preparation(true, false, true, {}) ||
+        shader_preparation(true, false, false, {}) ||
+        shader_preparation(false, true, false, {}) ||
+        shader_preparation(true, true, false, false) ||
+        !shader_preparation(true, true, false, true))
+        throw std::logic_error("incorrect shader preparation policy");
+    try {
+        shader_preparation(false, true, false, true);
+        throw std::logic_error("shader preparation requires worker optimizations");
+    } catch (const std::invalid_argument&) {}
     char legacy[] = "--legacy-gpu-support";
     char agc[] = "--dynamic-agc", library[] = "--shader-library", dir[] = "cache";
     auto check = [&](int count, char* first, char* second, bool realtime, bool old) {
@@ -433,6 +445,13 @@ int main() {
     using namespace ps5::runtime::live_profile;
     PadHold hold;
     if (hold.active() || hold.retire()) return 1;
+    if (step_control("wiggle\nreceipt\n", "receipt") != StepControl::wiggle) return 1;
+    hold.start(StepControl::wiggle);
+    for (char direction : std::string_view("LLLLRRRRLLLLRRRRLLLLRRRR")) {
+        if (!hold.active() || hold.left() != (direction == 'L')) return 1;
+        hold.retire();
+    }
+    if (hold.active()) return 1;
     hold.start(StepControl::right);
     for (int i = 0; i < 24; ++i)
         if (!hold.active() || hold.retire() != (i == 23)) return 1;

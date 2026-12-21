@@ -74,7 +74,7 @@ RealtimeShaderKeys::RealtimeShaderKeys(const SubmissionCapture& capture, std::sp
 
 RealtimeShaderKeys::~RealtimeShaderKeys() = default;
 
-std::string RealtimeShaderKeys::key(const CommandEvent& draw) {
+std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range_family) {
     auto& [capture, snapshots, prefixes, bytes, prefilter] = *state;
     const auto& commands = capture.commands.words;
     if (!draw.is_reduced_draw() || draw.offset > commands.size() || commands.size() - draw.offset < 3 ||
@@ -123,6 +123,13 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw) {
                      0xa200, 0xa203, 0xa2d5, 0xc242})
         context(reg);
     for (Word slot = 0; slot < 8; ++slot) context(0xa31c + slot * 0xf);
+    if (range_family) {
+        auto hash = prefix->second;
+        CC_SHA256_Update(&hash, bytes.data(), static_cast<CC_LONG>(bytes.size()));
+        std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> family;
+        CC_SHA256_Final(family.data(), &hash);
+        range_family->assign(reinterpret_cast<const char*>(family.data()), family.size());
+    }
     // Offline barycentric lowering embeds the guest's first vertex in MSL.
     append(bytes, draw.first_vertex());
     append(bytes, draw.count);

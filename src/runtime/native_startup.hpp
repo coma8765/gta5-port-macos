@@ -51,7 +51,7 @@ enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy
                      direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
                      video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, float_math, ldexp, memcmp, powf, fmodf, remainderf, sampler_gain, mixer_gain, sampler_pitch, sampler_block, sampler_play, pad_light_bar, pad_reset_light_bar, hide_splash, counter_read, pad_read, dialog_update, reset_queue, set_flip,
                      cx_indirect, cx_address, cx_copy, cx_add, sh_indirect, sh_address, sh_copy, sh_add,
-                     uc_indirect, uc_address, uc_copy, uc_add, prim, interpolant, sh_direct, pixel_direct, payload, guard_acquire, guard_release, random, sinf, cosf, port_info, voice_state_flags, voice_query, pan_init, pan_matrix, audio_render, pad_vibration, event_write, scratch, scratch_copy, scratch_patch, acquire, embedded_shader, register_owner, sh_upload, compute_list, compute_dispatch, draw_auto, wait_safe };
+                     uc_indirect, uc_address, uc_copy, uc_add, prim, interpolant, sh_direct, pixel_direct, payload, guard_acquire, guard_release, random, sinf, cosf, port_info, voice_state_flags, voice_query, pan_init, pan_matrix, audio_render, pad_vibration, event_write, scratch, scratch_copy, scratch_patch, acquire, embedded_shader, register_owner, sh_upload, compute_list, compute_dispatch, draw_auto, wait_safe, seed_random };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;

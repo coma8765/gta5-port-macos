@@ -45,12 +45,14 @@ int main(int argc, char** argv) try {
     require(queue.submit(stereo, 2, 48000) == 2, "stereo frame count");
     std::array<int16_t, 4> out{};
     queue.render(out);
+    require(queue.consumed_frames() == 2, "consumed frame count");
     require(out == stereo, "submitted stereo PCM was not rendered in order");
 
     require(!queue.submit(stereo, 2, 44100) && !queue.submit(stereo, 0, 48000) &&
             !queue.submit(stereo, 4, 48000) && !queue.submit(std::span(stereo).first(3), 2, 48000),
             "unsupported PCM");
     queue.render(out);
+    require(queue.consumed_frames() == 2, "underrun counted as played PCM");
     require(out == decltype(out){} && queue.underrun_frames() == 2, "silence on empty queue");
 
     std::array<int16_t, 1> mono{-32768};
