@@ -1,0 +1,30 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1712,2 +1712,4 @@
+   }
++  case 0x10: case 0x11: case 0x12: case 0x13: // ADC
++  case 0x18: case 0x19: case 0x1a: case 0x1b: // SBB
+   case 0x00: case 0x02: case 0x28: case 0x2a: // ADD, SUB
+@@ -1716,2 +1718,4 @@
+   case 0x84: { // TEST
++    // Only ADC/SBB here have odd (dword or REX.W qword) opcodes.
++    const unsigned Width = !(Opcode & 1) ? 1 : (I && (Bytes[0] & 8) ? 8 : 4);
+     // Keep the decoder's HighBits for AH..BH distinct from SPL..DIL.
+@@ -1720,3 +1724,3 @@
+         !Op->Src[1].IsNone() || !Op->Src[2].IsNone() ||
+-        GetDstSize(Op) != 1 || GetSrcSize(Op) != 1) return Stop();
++        GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
+     if (ModRM >= 0xc0) {
+@@ -6251,2 +6255,4 @@
+   case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x63: // MOV and MOVSXD
++  case 0x10: case 0x11: case 0x12: case 0x13: // ADC
++  case 0x18: case 0x19: case 0x1A: case 0x1B: // SBB
+   case 0x00: case 0x02: case 0x08: case 0x0A: // Byte ADD, OR
+@@ -6331,3 +6337,6 @@
+                        Opcode == 0x3b || Opcode == 0x85;
+-  if (GroupOne || (ReadALU && !Write && Width >= 2)) {
++  // Non-immediate ADC/SBB share the checked, unaligned Group 1 path.
++  // The handler consumes incoming CF only after the R or RW guard.
++  const bool CarryALU = (Opcode & 0xfc) == 0x10 || (Opcode & 0xfc) == 0x18;
++  if (GroupOne || CarryALU || (ReadALU && !Write && Width >= 2)) {
+     Ref Host = CheckedRAM(Op, Mem, Width, Write, true);
