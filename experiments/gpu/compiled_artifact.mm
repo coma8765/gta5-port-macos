@@ -1232,6 +1232,36 @@ std::string artifact_path(const std::filesystem::path& root, id value) {
     return (root / relative).string();
 }
 
+struct InitialAttachments {
+    std::vector<TiledSurface> surfaces;
+    std::vector<std::vector<uint8_t>> storage;
+    std::vector<OrderedReplayAttachment> views;
+
+    void read(NSArray* records, const std::filesystem::path& root) {
+        size_t remaining = 8u * 1024 * 1024;
+        for (id value in array(records, 8)) {
+            const auto row = object(value);
+            const auto surface = color_tiles(integer(row[@"address"], (Address{1} << 48) - 1),
+                word(row[@"width"]), word(row[@"height"]),
+                static_cast<TiledPixelFormat>(integer(row[@"format"], 2)));
+            if (surface.size > remaining || integer(row[@"bytes"], remaining) != surface.size)
+                fail("invalid_initial_attachment_extent");
+            const auto path = root / ("initial-attachment-" + std::to_string(views.size()) + ".tiled");
+            if (![[NSString stringWithUTF8String:path.filename().c_str()] isEqual:row[@"file"]] ||
+                !std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
+                fail("invalid_initial_attachment_path");
+            auto& bytes = storage.emplace_back(surface.size);
+            std::ifstream file(path, std::ios::binary);
+            if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
+                file.peek() != std::char_traits<char>::eof() || ![digest(bytes) isEqual:row[@"sha256"]])
+                fail("initial_attachment_hash_mismatch");
+            remaining -= surface.size;
+            surfaces.push_back(surface);
+            views.push_back({surface, bytes});
+        }
+    }
+};
+
 LinearImages read_linear_images(NSArray* records, const std::filesystem::path& root) {
     LinearImages result;
     size_t remaining = max_linear_image_bytes;
@@ -1615,31 +1645,24 @@ void export_completion(const char* directory_name, const OrderedFrameReplay& pla
                        const SubmissionCapture& capture, std::span<const OrderedReplayLabel> labels,
                        NSString* capture_hash, NSString* manifest_hash, NSString* receipt_hash,
                        const std::map<Address, id<MTLTexture>>& textures,
-                       const FillEncoder& encoder) {
+                       const FillEncoder& encoder, std::span<const OrderedReplayAttachment> initial) {
     std::filesystem::path directory{directory_name};
     std::error_code error;
     if (!std::filesystem::create_directory(directory, error))
         fail("ordered_completion_directory_must_be_new");
     auto resources = [NSMutableArray<NSDictionary*> array];
-    for (std::size_t slot = 0; slot < encoder.destinations().size(); ++slot) {
-        const auto& output = encoder.destinations()[slot];
-        const auto extent = plan.fills.extent(slot);
-        const auto& state = plan.final_writers.at(extent.address);
-        if (output.address != extent.address || output.buffer.length != extent.size)
-            fail("ordered_completion_extent_mismatch");
-        const auto* contents = static_cast<const uint8_t*>(output.buffer.contents);
-        if (!contents) fail("ordered_completion_inaccessible_buffer");
+    const auto emit = [&](Address address, std::span<const uint8_t> payload) {
+        const auto& state = plan.final_writers.at(address);
         std::vector<uint8_t> tiled;
-        std::span<const uint8_t> payload(contents, extent.size);
         auto entry = [NSMutableDictionary dictionary];
         entry[@"layout"] = @"raw";
-        const auto it = plan.textures.find(extent.address);
+        const auto it = plan.textures.find(address);
         if (it != plan.textures.end()) {
             const auto& surface = it->second;
-            if (surface.size != extent.size) fail("ordered_completion_extent_mismatch");
+            if (surface.size != payload.size()) fail("ordered_completion_extent_mismatch");
             if (state.writer == SurfaceWriter::draw) {
                 std::vector<uint8_t> packed(std::size_t(surface.row_bytes()) * surface.height);
-                [textures.at(extent.address) getBytes:packed.data() bytesPerRow:surface.row_bytes()
+                [textures.at(address) getBytes:packed.data() bytesPerRow:surface.row_bytes()
                      fromRegion:MTLRegionMake2D(0,0,surface.width,surface.height) mipmapLevel:0];
                 tiled.assign(payload.begin(), payload.end());
                 write_guest_surface(surface, packed, tiled);
@@ -1655,16 +1678,31 @@ void export_completion(const char* directory_name, const OrderedFrameReplay& pla
             case TiledPixelFormat::rgba16_float: entry[@"format"] = @"rgba16_float"; break;
             }
         }
-        const auto name = "resource-" + std::to_string(slot) + ".bin";
+        const auto name = "resource-" + std::to_string(resources.count) + ".bin";
         completion_file(directory / name, payload);
-        entry[@"address"] = @(extent.address);
-        entry[@"bytes"] = @(extent.size);
+        entry[@"address"] = @(address);
+        entry[@"bytes"] = @(payload.size());
         entry[@"version"] = @(state.version);
         entry[@"writer_packet_word_offset"] = @(state.offset);
         entry[@"writer"] = state.writer == SurfaceWriter::draw ? @"draw" : @"fill";
         entry[@"file"] = [NSString stringWithUTF8String:name.c_str()];
         entry[@"sha256"] = digest(payload);
         [resources addObject:entry];
+    };
+    for (std::size_t slot = 0; slot < encoder.destinations().size(); ++slot) {
+        const auto& output = encoder.destinations()[slot];
+        const auto extent = plan.fills.extent(slot);
+        if (output.address != extent.address || output.buffer.length != extent.size)
+            fail("ordered_completion_extent_mismatch");
+        const auto* contents = static_cast<const uint8_t*>(output.buffer.contents);
+        if (!contents) fail("ordered_completion_inaccessible_buffer");
+        emit(extent.address, {contents, extent.size});
+    }
+    for (const auto& backing : initial) {
+        const auto address = backing.surface.address;
+        if (plan.final_writers.contains(address) && std::ranges::none_of(encoder.destinations(),
+                [&](const auto& item) { return item.address == address; }))
+            emit(address, backing.bytes);
     }
     auto writes = [NSMutableArray<NSDictionary*> array];
     for (const auto& label : labels) {
@@ -1811,7 +1849,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
             id<MTLRenderPipelineState> alpha_only = nil;
             const auto& target = plan.draws[i].target;
-            if (completion && target.format == TiledPixelFormat::rgba8_unorm &&
+            // Lighting and mask coverage affect pixels even without a realtime completion sink.
+            if (target.format == TiledPixelFormat::rgba8_unorm &&
                 target.width == 320 && target.height == 180 &&
                 is_light_pass(draw.require(0xa08e) & draw.require(0xa08f), draw.require(0xa1e0),
                               compiled.vertex_count, compiled.fragment.guest_entry, snapshots,
@@ -1821,7 +1860,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                     artifacts[i].stable_library, PipelineVariant::alpha_only).pipeline;
             }
             id<MTLRenderPipelineState> coverage = nil;
-            if (completion && i && draw.require(0xa08e) == 14) {
+            if (i && draw.require(0xa08e) == 14) {
                 const auto pass = [&](size_t index) {
                     const auto& item = plan.draws[index];
                     const auto& packet = item.packet;
@@ -1852,6 +1891,12 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     std::vector<OrderedReplayLabel> labels;
     if (completion_dir || completion) {
         labels = resolve_completion_labels(plan, capture);
+        for (const auto& input : initial_attachments) {
+            const auto writer = plan.final_writers.find(input.surface.address);
+            if (writer != plan.final_writers.end())
+                plan.writes.require_unchanged(input.surface.address, input.surface.size,
+                                              capture.commands.words.size(), writer->second.offset);
+        }
         for (std::size_t i = 0; i < plan.fills.destinations(); ++i) {
             const auto extent = plan.fills.extent(i);
             plan.writes.require_unchanged(extent.address, extent.size, capture.commands.words.size(),
@@ -2204,7 +2249,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     }
     if (completion_dir)
         export_completion(completion_dir, plan, capture, labels, capture_hash, manifest_hash,
-                          receipt_hash, textures, encoder);
+                          receipt_hash, textures, encoder, initial_attachments);
     return 0;
 }
 }
@@ -2247,6 +2292,13 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 fail("linear_sampled_backing_requires_full_live_receipt");
             linear_images = read_linear_images(registered[@"sampled_backings"],
                                                std::filesystem::path(registration_path).parent_path());
+        }
+        InitialAttachments initial;
+        if (registered[@"initial_attachments"]) {
+            if (!receipt || !receipt->after_suspend || capture.origin != Origin::live || profile_control ||
+                diagnostic_prefix || validate_storage_only || ![capture_hash isEqual:registered[@"capture_sha256"]])
+                fail("initial_attachments_require_full_live_receipt");
+            initial.read(registered[@"initial_attachments"], std::filesystem::path(registration_path).parent_path());
         }
         if (completion_dir && (capture.origin != Origin::live || profile_control || !has_receipt ||
                                plan_only || diagnostic_prefix || validate_storage_only))
@@ -2376,7 +2428,11 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 artifact.linear = sampled.linear;
                 artifacts.push_back(std::move(artifact));
                 return sampled.images;
-            }, diagnostic_prefix);
+            }, diagnostic_prefix, initial.surfaces);
+        for (const auto& surface : initial.surfaces) {
+            const auto actual = plan.textures.find(surface.address);
+            if (actual == plan.textures.end() || actual->second != surface) fail("unused_initial_attachment");
+        }
         if (plan.complete && !profile_control && plan.draws.size() != entries.count) fail("extra_ordered_draw_artifact");
         const bool after_suspend = plan.reset_state == no_frame_reset_packet && receipt && receipt->after_suspend;
         if (plan.reset_state == no_frame_reset_packet && (!after_suspend || profile_control))
@@ -2414,7 +2470,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             rc = batch.run_target(renderer, plan.flip_target.address, rgba);
         } else {
             rc = run_ordered_compiled(plan, capture, artifacts, &rgba, completion_dir,
-                                      capture_hash, manifest_hash, digest(receipt_bytes), after_suspend, linear_images);
+                                      capture_hash, manifest_hash, digest(receipt_bytes), after_suspend, linear_images, initial.views);
         }
         if (rc) {
             std::cerr << "reason=" << (rc == 77 ? "metal_unavailable" : "ordered_execution_failed") << " stage=renderer\n";

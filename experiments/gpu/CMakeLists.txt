@@ -420,6 +420,33 @@ if(APPLE)
         endif()
     endif()
     if(BUILD_TESTING)
+        set(PS5_GAMEPLAY_CAPTURES "" CACHE PATH "Private Animal Well gameplay submission directories")
+        if(PS5_GAMEPLAY_CAPTURES)
+            add_test(NAME gpu.offline.gameplay COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/gpu/gameplay_replay.py"
+                "$<TARGET_FILE:gpu_observed_metal>" "${PS5_GAMEPLAY_CAPTURES}")
+            set_tests_properties(gpu.offline.gameplay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 260)
+        endif()
+        if(PS5_ARCHIVE_SPIRV)
+            set(PS5_ARCHIVE_CASES "" CACHE PATH "Private validated shader replay modules")
+            if(PS5_ARCHIVE_CASES)
+                add_test(NAME gpu.archive.readback COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/gpu/archive_readback.py"
+                    "$<TARGET_FILE:gpu_replay>" "${PS5_ARCHIVE_CASES}")
+                set_tests_properties(gpu.archive.readback PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+            endif()
+            find_program(SPIRV_AS spirv-as)
+            if(SPIRV_AS)
+                set(ballot "${CMAKE_CURRENT_BINARY_DIR}/replay_ballot.spv")
+                add_test(NAME gpu.archive.assemble COMMAND "${SPIRV_AS}" --target-env vulkan1.1
+                    "${bridge_dir}/vertex_ballot.spvasm" -o "${ballot}")
+                set_tests_properties(gpu.archive.assemble PROPERTIES FIXTURES_SETUP replay_ballot)
+                add_test(NAME gpu.archive.ballot COMMAND gpu_replay --probe-vertex-wave --measure "${ballot}")
+                set_tests_properties(gpu.archive.ballot PROPERTIES FIXTURES_REQUIRED replay_ballot
+                    SKIP_RETURN_CODE 77 TIMEOUT 60)
+            endif()
+        endif()
+
         add_executable(gpu_realtime_shader_cache_test ../../tests/gpu/realtime_shader_cache.cpp)
         target_link_libraries(gpu_realtime_shader_cache_test PRIVATE gpu_compiled_artifact)
         add_test(NAME gpu.realtime.shader_cache COMMAND gpu_realtime_shader_cache_test)
