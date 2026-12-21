@@ -82,6 +82,31 @@ class GameplayLagTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no cross-frame progress"):
             bench.check_lag([dict(frame_lag=1)], 1)
 
+    def test_extended_index_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ("image", "index.json", "metal-cache.conf", "prepare_live_shader_handoff.py",
+                         "inspect_continuation_export.py", "regenerate_frame_pack.sh"):
+                (root / name).write_text("fixture")
+            args = SimpleNamespace(image=root / "image", shaders=root, load=1804, count=120,
+                                   marker=[1, 2], skip=17, dispatches=[3, 4], reference=None,
+                                   async_gameplay=False, shader_exporter=root, output=root / "control")
+            self.assertEqual(bench.gameplay_options(args)[-5:], [
+                "--shader-exporter", str(root), "--shader-requests",
+                str(args.output / "observations" / "shader-requests"), "--no-shader-prep"])
+            args.output.mkdir()
+            bench.save_inputs(args, args.output)
+            args.reference = args.output
+            args.output = root / "candidate"
+            args.output.mkdir()
+            bench.save_inputs(args, args.output)
+            (root / "metal-cache.conf").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                bench.save_inputs(args, args.output)
+            args.shader_exporter = None
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                bench.save_inputs(args, args.output)
+
 
 class FallbackTests(unittest.TestCase):
     def setUp(self):
