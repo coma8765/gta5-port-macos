@@ -174,7 +174,8 @@ public:
                       ui->shader_stall(active);
                   }) : std::function<void(bool)>{}, options.prepare_shaders),
           replay(options.worker_optimizations), async_gpu(options.async_gpu), window(options.window), shader_requests(requests),
-          exporter(options.shader_exporter), store(options.shader_store), preparing(options.prepare_shaders) {
+          exporter(options.shader_exporter, options.prepare_shaders, options.shader_store),
+          store(options.shader_store), preparing(options.prepare_shaders) {
         if (preparing) store.preload();
     }
 

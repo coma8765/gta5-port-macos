@@ -272,7 +272,7 @@ def constant_storage_address_space(msl, abi):
 
 
 def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
-         inline_precise=False, constant_fragment_buffers=False):
+         inline_precise=False, constant_fragment_buffers=False, artifact_cache_dir=None):
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
     frame_data = json.loads(frame_bytes)
@@ -295,6 +295,13 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
     if constant_fragment_buffers:
         toolchain["fragment_storage"] = "constant_readonly_v1"
     toolchain_sha = sha(json_bytes(toolchain))
+    artifact_cache = None
+    if artifact_cache_dir is not None:
+        from metal_artifact_cache import ArtifactCache
+        source = Path(__file__).resolve()
+        artifact_cache = ArtifactCache(artifact_cache_dir, toolchain, Path(run(metal, "-print-resource-dir")),
+                                       [source, source.with_name("barycentric.py"), source.with_name("frame_manifest.py"),
+                                        source.with_name("metal_artifact_cache.py")])
     with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
         snapshot = Path(scratch)
         snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
@@ -322,23 +329,33 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 if replacement:
                     state.update(translated_spirv_path=replacement[0], translated_spirv_sha256=effective)
                     source = output / replacement[0]
-                run(helper, source, stage, msl, abi)
+                constant_storage = stage == "fragment" and digest in constant_modules
+                inputs = ["stage", stage, digest, effective, constant_storage]
+                outputs = {"msl": msl, "air": air, "abi": abi}
+                restored = artifact_cache and artifact_cache.restore(inputs, outputs)
+                if not restored:
+                    run(helper, source, stage, msl, abi)
                 source_text = msl.read_text()
                 bindings = json.loads(abi.read_bytes())
-                if inline_precise:
-                    source_text = inline_precise_arithmetic(source_text)
-                constant_storage = stage == "fragment" and digest in constant_modules
-                if constant_storage:
-                    source_text = constant_storage_address_space(source_text, bindings)
-                if inline_precise or constant_storage:
-                    msl.write_text(source_text)
+                if not restored:
+                    if inline_precise:
+                        source_text = inline_precise_arithmetic(source_text)
+                    if constant_storage:
+                        source_text = constant_storage_address_space(source_text, bindings)
+                    if inline_precise or constant_storage:
+                        msl.write_text(source_text)
+                # Recheck the MSL signature even on a hit. Per-draw reflection
+                # and varying checks still run below against the fresh manifest.
                 remap = stage_abi(bindings, source_text)
                 save_json(abi, remap)
-                result_log = run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={cache}",
-                                 "-c", msl, "-o", air)
-                if result_log:
-                    (output / f"diagnostics/{key}.log").write_text(result_log + "\n")
+                if not restored:
+                    result_log = run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={cache}",
+                                     "-c", msl, "-o", air)
+                    if result_log:
+                        (output / f"diagnostics/{key}.log").write_text(result_log + "\n")
                 require(air.stat().st_size > 0, "empty_metal_air")
+                if artifact_cache and not restored:
+                    artifact_cache.store(inputs, outputs)
                 state.update(status="translated", entry_point=remap["entry_point"], binding_remap=remap,
                              msl_path=stem + ".metal", msl_sha256=sha(msl.read_bytes()),
                              air_path=stem + ".air", air_sha256=sha(air.read_bytes()),
@@ -356,12 +373,17 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
             recipe = sha(json_bytes([stage, result["module_sha256"], shape]))
             if recipe not in lowered:
                 text_in, text_out = (snapshot / f"{recipe}-{ext}.spvasm" for ext in ("in", "out"))
-                run(disassembler, "--raw-id", snapshot / result["module"], "-o", text_in)
-                patch = vertex_module if stage == "vertex" else fragment_module
-                text_out.write_text(patch(text_in.read_text(), lowering))
                 binary = snapshot / f"{recipe}.spv"
-                run(assembler, "--target-env", "vulkan1.1", "--preserve-numeric-ids", text_out, "-o", binary)
+                inputs, outputs = ["lower", recipe], {"spirv": binary}
+                restored = artifact_cache and artifact_cache.restore(inputs, outputs)
+                if not restored:
+                    run(disassembler, "--raw-id", snapshot / result["module"], "-o", text_in)
+                    patch = vertex_module if stage == "vertex" else fragment_module
+                    text_out.write_text(patch(text_in.read_text(), lowering))
+                    run(assembler, "--target-env", "vulkan1.1", "--preserve-numeric-ids", text_out, "-o", binary)
                 run(validator, "--target-env", "vulkan1.1", binary)
+                if artifact_cache and not restored:
+                    artifact_cache.store(inputs, outputs)
                 data = binary.read_bytes()
                 digest = sha(data)
                 path = f"artifacts/{digest}.spv"
@@ -374,9 +396,15 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
             if key not in pair_cache:
                 path = f"artifacts/{sha(''.join(key).encode('ascii'))}.metallib"
                 artifact = output / path
-                run(metallib, output / vertex["air_path"], output / fragment["air_path"], "-o", artifact)
+                inputs = ["link", *key, vertex["air_sha256"], fragment["air_sha256"]]
+                outputs = {"metallib": artifact}
+                restored = artifact_cache and artifact_cache.restore(inputs, outputs)
+                if not restored:
+                    run(metallib, output / vertex["air_path"], output / fragment["air_path"], "-o", artifact)
                 library = artifact.read_bytes()
                 require(library.startswith(b"MTLB"), "invalid_metal_library_header")
+                if artifact_cache and not restored:
+                    artifact_cache.store(inputs, outputs)
                 pair_cache[key] = path, sha(library)
             return pair_cache[key]
 
@@ -462,6 +490,8 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         })
         print(f"ordered Metal pack draws={len(rows)} translated_pairs={translated} "
               f"stage_attempts={len(stage_cache)} linked_libraries={len(pair_cache)}")
+        if artifact_cache:
+            print(f"Metal artifact cache hits={artifact_cache.hits} misses={artifact_cache.misses}")
         return 0 if rows and translated == len(rows) else 3
 
 
@@ -469,6 +499,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("capture", "frame", "output", "helper", "validator"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--artifact-cache", type=Path, help="Private directory for reusable verified compiler artifacts")
     parser.add_argument("--metal", type=Path)
     parser.add_argument("--metallib", type=Path)
     parser.add_argument("--spirv-as", type=Path, help="Enable verified triangle-list barycentric lowering")
@@ -488,7 +519,8 @@ def main():
                     args.spirv_as.resolve() if args.spirv_as else None,
                     args.spirv_dis.resolve() if args.spirv_dis else None,
                     inline_precise=args.inline_precise_metal_ops,
-                    constant_fragment_buffers=args.constant_fragment_buffers)
+                    constant_fragment_buffers=args.constant_fragment_buffers,
+                    artifact_cache_dir=args.artifact_cache)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"metal_pack_error={error}", file=sys.stderr)
         return 1

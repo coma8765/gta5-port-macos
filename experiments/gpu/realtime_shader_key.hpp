@@ -21,7 +21,8 @@ class RealtimeShaderKeys {
 public:
     RealtimeShaderKeys(const SubmissionCapture&, std::span<const Snapshot>, bool prefilter = false);
     ~RealtimeShaderKeys();
-    // The optional secondary identifier omits only first/count. It cannot
+    // The secondary identifier permits range changes and proven table
+    // relocations while retaining the complete table bytes. It cannot
     // authorize a binding without a range-independent pack import.
     std::string key(const CommandEvent&, std::string* range_family = nullptr);
 };

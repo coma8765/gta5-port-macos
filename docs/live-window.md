@@ -97,6 +97,20 @@ serves an additional range, the store records that specific target and the
 source pack digest. Restoring it requires revalidating both the compiler
 inputs and the current draw. Restored targets cannot create new aliases.
 
+Prepared exports use the checkout's generator and checker for full and
+projected requests, including cold retries. The optional shader store keeps
+Metal build products in `artifacts-v1` across sessions. Without a store the
+artifact cache lives in the request workspace. Use trusted private storage.
+Keep the export workspaces referenced by the index even if you clear the
+rebuildable compiler cache.
+
+The exact shader key retains all user registers. For the decoded plain
+vertex program and selectors `{0,1}`, compatible draws can move the vertex
+descriptor table when both records are identical. Fragment table relocation
+also requires an explicit [local instruction audit](../tools/anyps5/README.md#reviewed-fragment-tables).
+All other user words, table contents and program identities still participate
+in matching. The normal range and storage-proof restrictions still apply.
+
 A preparation thread resolves each submission before handing it to Metal.
 For a miss it requests only distinct missing draws, preserving command offsets
 and verifying each selected shader key against the original. A failed projection

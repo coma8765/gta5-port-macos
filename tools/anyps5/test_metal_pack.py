@@ -80,6 +80,8 @@ class AbiTests(unittest.TestCase):
 
 
 def verify_pack(directory, capture_path, frame_path, metal_nm, validator):
+    if not __debug__:
+        raise RuntimeError("metal_pack_verification_requires_assertions")
     capture_sha = sha(capture_path.read_bytes())
     frame_bytes = frame_path.read_bytes()
     frame = json.loads(frame_bytes)
@@ -179,9 +181,11 @@ def main():
     if args.pack is not None:
         if args.capture is None or args.frame is None:
             parser.error("pack verification requires CAPTURE and FRAME")
-        metal = Path(subprocess.check_output(["xcrun", "--find", "metal"], text=True).strip())
-        verify_pack(args.pack, args.capture, args.frame, args.metal_nm or metal.with_name("metal-nm"),
-                    args.air_validate or metal.with_name("air-validate"))
+        if args.metal_nm is None or args.air_validate is None:
+            metal = Path(subprocess.check_output(["xcrun", "--find", "metal"], text=True).strip())
+            args.metal_nm = args.metal_nm or metal.with_name("metal-nm")
+            args.air_validate = args.air_validate or metal.with_name("air-validate")
+        verify_pack(args.pack, args.capture, args.frame, args.metal_nm, args.air_validate)
     return 0
 
 

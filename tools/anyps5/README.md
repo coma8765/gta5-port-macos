@@ -273,3 +273,32 @@ the same translation and range checks as a fresh export. Other toolchains
 remain exact-only. The renderer still creates Metal pipeline states on
 demand. A previously unseen incompatible draw may still trigger an export.
 With preparation disabled, lookup stays exact.
+
+### Reviewed fragment tables
+
+Prepared gameplay accepts an optional trusted audit file named by
+`PS5_REVIEWED_SRT_CERTIFICATES`. Leave it unset to retain exact fragment
+pointers. Use an owner-controlled regular file with mode 0400, outside the
+game tree. The first token is `gfx1010-srt-v1`. Each following record gives
+the decimal executable length in bytes, minimum table span in bytes and
+lowercase SHA-256 of the little-endian executable from entry through its
+final S_ENDPGM. Include every reachable exit block. The file is a local
+assertion about instruction semantics. A matching digest alone cannot
+establish those semantics.
+
+Audit every control-flow path and overlapping register tuple. The incoming
+s28 and s29 values must be used only as the base of constant-offset scalar
+loads within the declared span. Reject unbounded branches, indirect uses,
+pointer arithmetic and pointer export. Never derive this file from cache
+hits or matching screenshots. The matcher requires the reviewed user-data
+mode, complete identical table bytes and the vertex-fetch checks. Only
+the low pointer word can vary. A missing proof keeps that word in the key.
+
+### Metal build cache
+
+Pass `--artifact-cache DIR` to `metal_pack.py` to retain validated lowering,
+stage and library outputs. Use an owner-only directory. The cache checks
+the toolchain, compiler resources, environment, generator sources, stage
+inputs and output digests. The exporter still verifies the pack and the
+live importer validates the actual draw. An incompatible entry triggers
+recompilation. A new shader may still require synchronous work.

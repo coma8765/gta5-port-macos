@@ -348,6 +348,11 @@ if(APPLE)
         target_compile_definitions(ps5_live PRIVATE
             LIVE_PROJECTION_SCRIPT="${PROJECT_SOURCE_DIR}/tools/anyps5/export_shader_projection.py")
         if(BUILD_TESTING)
+            add_executable(window_export_test ../../tests/live/window_export.cpp)
+            target_compile_definitions(window_export_test PRIVATE
+                LIVE_PYTHON="${Python3_EXECUTABLE}"
+                LIVE_PROJECTION_SCRIPT="${PROJECT_SOURCE_DIR}/tools/anyps5/export_shader_projection.py")
+            add_test(NAME live.window.export COMMAND window_export_test)
             add_executable(window_shader_store_test ../../tests/live/window_shader_store.cpp)
             target_link_libraries(window_shader_store_test PRIVATE gpu_realtime_shaders)
             add_test(NAME live.window.shader_store COMMAND window_shader_store_test)
