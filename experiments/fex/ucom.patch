@@ -1,0 +1,75 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -56,2 +56,3 @@
+   uint64_t ReturnTargets[64]{};
++  uint64_t CompareOperand{};
+ };
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -324,3 +324,24 @@
+     uint64_t Inputs = 0, Outputs = 0;
+-    if (Memory) {
++    const bool Compare = !Map2 && PP <= 1 && (Opcode == 0x2e || Opcode == 0x2f);
++    if (Compare) {
++      using namespace X86Tables::DecodeFlags;
++      // V(U)COMISS/SD reads ModRM.reg as well as r/m. No vector write.
++      if (Wide || (Ctrl & 0x78) != 0x78 || (C4 && (Ctrl & 128)) ||
++          !(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE)) ||
++          !Reg.IsGPR() || !Op->Src[1].IsNone() || !Op->Src[2].IsNone() ||
++          GetDstSize(Op) != 16 || GetSrcSize(Op) != (PP ? 8 : 4)) return Stop();
++      const unsigned L = Ext | ((~Bytes[1] & 128) >> 4);
++      if (VectorBit(Reg.Data.GPR.GPR) != (1ULL << L)) return Stop();
++      // Bit 18 validates FPCR/MXCSR without requiring sticky precision.
++      Inputs = (1ULL << 18) | (1ULL << L);
++      if (Memory) {
++        if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++            !(Mem.IsGPRDirect() || Mem.IsGPRIndirect() || Mem.IsSIB() || Mem.IsRIPRelative())) return Stop();
++      } else {
++        const unsigned R = (Op->ModRM & 7) | (C4 ? (~Bytes[1] & 32) >> 2 : 0);
++        if (Op->InstSize != N + 2 || !Source.IsGPR() || VectorBit(Source.Data.GPR.GPR) != (1ULL << R)) return Stop();
++        Inputs |= 1ULL << R;
++      }
++    } else if (Memory) {
+       using namespace X86Tables::DecodeFlags;
+@@ -442,3 +463,40 @@
+     }
++    if (Compare) {
++      const auto Size = PP ? OpSize::i64Bit : OpSize::i32Bit;
++      auto Left = [&]() { return AVX128_LoadXMMRegister(Reg.Data.GPR.GPR - X86State::REG_XMM_0, false); };
++      auto Right = [&]() { return AVX128_LoadXMMRegister(Source.Data.GPR.GPR - X86State::REG_XMM_0, false); };
++      Ref RHS {};
++      if (Memory) {
++        CheckedSuffix = Suffix;
++        auto Ptr = CheckedRAM(Op, Mem, PP ? 8 : 4, false, true);
++        RHS = _LoadMemFPRAutoTSO(Size, Ptr);
++        // Carry exactly one checked read across the guard's IR block boundary.
++        _StoreMemFPR(Size, Address(&Run->CompareOperand), RHS, Size);
++      } else {
++        RHS = Right();
++      }
++      auto Unsafe = [&](Ref Value) {
++        auto Lane = _VExtractToGPR(OpSize::i128Bit, Size, Value, 0);
++        auto Mag = _Bfe(Word, PP ? 63 : 31, 0, Lane);
++        // Signed zero and infinities compare exactly. Delegate all NaNs
++        // and subnormals before FCMP can affect status or guest flags.
++        auto Tiny = Select01(Word, CondClass::ULT, Sub(Word, Mag, Constant(1)), Constant((1ULL << (PP ? 52 : 23)) - 1));
++        auto NaN = Select01(Word, CondClass::UGT, Mag, Constant(PP ? 0x7ff0000000000000ULL : 0x7f800000ULL));
++        return _Or(Word, Tiny, NaN);
++      };
++      auto Bad = _Or(Word, Unsafe(Left()), Unsafe(RHS));
++      auto Reject = CreateNewCodeBlockAfter(GetCurrentBlock());
++      auto Accept = CreateNewCodeBlockAfter(Reject);
++      CondJump(Bad, Reject, Accept, CondClass::NEQ);
++      SetCurrentCodeBlock(Reject);
++      StartNewBlock();
++      _StoreMemGPR(Word, Address(&Run->VectorRequest), Constant(1ULL << 17), Word);
++      Stop();
++      SetCurrentCodeBlock(Accept);
++      StartNewBlock();
++      Ref CheckedRHS = Memory ? _LoadMemFPR(Size, Address(&Run->CompareOperand), Size) : Right();
++      Comiss(Size, Left(), CheckedRHS);
++      return CheckedMode::Memory;
++    }
+     if (Memory) {
+       CheckedSuffix = Suffix;
