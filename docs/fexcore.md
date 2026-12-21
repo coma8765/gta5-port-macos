@@ -504,3 +504,8 @@ experiments. Set each to `1` to enable it and restart after changes.
 * `PS5_FEX_ADJACENT` with inline RAM checks lets a nearby field use a
   previously checked host pointer in the same block. A page crossing
   takes the full TLB path. A read proof cannot authorize a write.
+* `PS5_FEX_REGCUT` requires `PS5_FEX_FASTCUT` and `PS5_FEX_BUDGETREG`.
+  The interior guard tests x24 plus the unexecuted instruction count.
+  An earlier checkpoint temporarily reduces the budget to the legal
+  prefix length. The dispatcher restores the difference after any exit,
+  including an earlier TLB miss. Cancellation is polled independently.

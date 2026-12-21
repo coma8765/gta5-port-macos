@@ -1,0 +1,128 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -93,4 +93,5 @@
+   bool RAMLive{}; // immutable translation policy, requires RAMInline
+   uint64_t RAMLiveSites{}; // translations with deferred state on the miss edge
++  bool RegisterCut{}; // With x24 cuts, CutIndex holds the withheld dispatch budget.
+   bool FastCut{}; // fixed at dispatcher creation, requires fast prefix guards
+ };
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -3254,4 +3254,8 @@
+         "HasSideEffects": true
+       },
++      "BiasCheckedBudget GPR:$Delta": {
++        "Desc": ["Shorten a reservation at a dynamic checkpoint until dispatch returns."],
++        "HasSideEffects": true
++      },
+       "AdjustCheckedBudget u64:$Delta": {
+         "Desc": ["Adjust the private dispatch budget modulo 2^64."],
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -140,4 +140,9 @@
+     if (BudgetRun) {
+       BudgetRun->BudgetRegister = true;
++      const char* RegCut = std::getenv("PS5_FEX_REGCUT");
++      if (CutRun == BudgetRun && RegCut && std::strcmp(RegCut, "1") == 0) {
++        BudgetRun->RegisterCut = true;
++        std::fprintf(stderr, "FEX_REGCUT 1\n");
++      }
+       std::fprintf(stderr, "FEX_BUDGETREG 1\n");
+     }
+@@ -172,4 +177,5 @@
+     LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&BudgetRun->Remaining));
+     ldr(REG_CHECKED_BUDGET, TMP1, 0);
++    if (BudgetRun->RegisterCut) str(ARMEmitter::XReg::zr, TMP1, offsetof(HLE::CheckedRun, CutIndex));
+   }
+   // The adapter supplies a live byte for this ExecuteThread interval.
+@@ -362,4 +368,10 @@
+     if (BudgetRun) {
+       LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&BudgetRun->Remaining));
++      if (BudgetRun->RegisterCut) {
++        // Every exit, including a fault before a checkpoint, has already
++        // refunded its unexecuted suffix. Restore withheld budget once.
++        ldr(TMP2, TMP1, offsetof(HLE::CheckedRun, CutIndex));
++        add(ARMEmitter::Size::i64Bit, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, TMP2);
++      }
+       str(REG_CHECKED_BUDGET, TMP1, 0);
+     }
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -236,5 +236,5 @@
+     // In prefix mode a short reservation is valid up to instruction Remaining.
+     // A cut at index zero must still stop before entering the block.
+-    if (Prefix) {
++    if (Prefix && !Run->RegisterCut) {
+       if (Run->FastCut) _StoreContextGPR(Word, Remaining, offsetof(Core::CPUState, CheckedCut));
+       else _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
+@@ -273,5 +273,6 @@
+     // One authoritative cut for both snapshot and oversized CFG guards.
+     Ref Cut {}, Budget {};
+-    if (Run->FastCut) Budget = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
++    if (Run->RegisterCut) Budget = Add(Word, _ReadCheckedBudget(Word), Constant(Count));
++    else if (Run->FastCut) Budget = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
+     else {
+       Cut = Constant(reinterpret_cast<uint64_t>(&Run->CutIndex));
+@@ -279,5 +280,8 @@
+     }
+     Ref First = _Select(Word, Word, CondClass::ULT, Index, Budget, Index, Budget);
+-    if (Run->FastCut) _StoreContextGPR(Word, First, offsetof(Core::CPUState, CheckedCut));
++    // First lies inside this block. The guard before First precedes
++    // any linked successor. An earlier exit still refunds its suffix.
++    if (Run->RegisterCut) _BiasCheckedBudget(Sub(Word, Budget, First));
++    else if (Run->FastCut) _StoreContextGPR(Word, First, offsetof(Core::CPUState, CheckedCut));
+     else _StoreMemGPR(Word, Cut, First, Word);
+     Ref Ptr = _LoadMemGPR(Word, Address(), _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
+@@ -346,5 +350,6 @@
+   if (Run->FastCut) {
+     Ptr = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCancel));
+-    Cut = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
++    if (Run->RegisterCut) Cut = Add(Word, _ReadCheckedBudget(Word), Constant(Index + Suffix));
++    else Cut = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
+   } else {
+     auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -197,6 +197,8 @@
+     }();
+     (void)ReportedSingle;
+-  } else if (CTX->SyscallHandler->GetCheckedRun()->FastCut) str(Remaining, STATE, offsetof(Core::CPUState, CheckedCut));
+-  else str(Remaining, Base, offsetof(State, CutIndex));
++  } else if (!CTX->SyscallHandler->GetCheckedRun()->RegisterCut) {
++    if (CTX->SyscallHandler->GetCheckedRun()->FastCut) str(Remaining, STATE, offsetof(Core::CPUState, CheckedCut));
++    else str(Remaining, Base, offsetof(State, CutIndex));
++  }
+   sub(X, TMP2, Remaining, 1);
+   bic(X, TMP2, TMP2, Remaining); // bit 63 iff Remaining == 0
+@@ -247,4 +249,13 @@
+ DEF_OP(ReadCheckedBudget) {
+   mov(GetReg(Node).X(), REG_CHECKED_BUDGET);
++}
++
++DEF_OP(BiasCheckedBudget) {
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  const auto Delta = GetReg(IROp->C<IR::IROp_BiasCheckedBudget>()->Delta);
++  const auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  LoadConstant(X, TMP1, reinterpret_cast<uint64_t>(&Run->CutIndex));
++  str(Delta.X(), TMP1, 0);
++  sub(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Delta);
+ }
+
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -209,7 +209,13 @@
+     constexpr auto X = ARMEmitter::Size::i64Bit;
+     ldr(TMP1, STATE, offsetof(Core::CPUState, CheckedCancel));
+-    ldr(TMP2, STATE, offsetof(Core::CPUState, CheckedCut));
++    if (Run->RegisterCut) {
++      // (cut - count) + (count - index) == 0 exactly at the cut.
++      // Neither ADD nor the zero test changes the guest's NZCV.
++      add(X, TMP2, REG_CHECKED_BUDGET, Op->Suffix);
++    } else {
++      ldr(TMP2, STATE, offsetof(Core::CPUState, CheckedCut));
++      sub(X, TMP2, TMP2, Op->Index);
++    }
+     ldarb(TMP1.W(), TMP1);
+-    sub(X, TMP2, TMP2, Op->Index);
+     cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
+     cbz_OrRestart(X, TMP2, Cold);
