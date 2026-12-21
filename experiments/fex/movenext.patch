@@ -1,0 +1,16 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -338,4 +338,13 @@
+     if (Index + 1 >= Op->InstSize) return Stop();
+     const unsigned Code = Bytes[Index];
++    // MOV r16,imm16 names its register in the opcode, not a ModRM byte.
++    if ((Code & 0xf8) == 0xb8) {
++      const unsigned Reg = (Code & 7) | (Index == 2 && (Bytes[1] & 1) ? 8 : 0);
++      if (Op->InstSize != Index + 3 || Op->OPRaw != Code || (Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++          !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != Reg || Op->Dest.Data.GPR.HighBits ||
++          !Op->Src[0].IsLiteral() || Op->Src[0].Data.Literal.Size != 2 || !Op->Src[1].IsNone() ||
++          !Op->Src[2].IsNone() || GetDstSize(Op) != 2 || GetSrcSize(Op) != 2) return Stop();
++      return CheckedMode::Native;
++    }
+     const unsigned RM = Bytes[Index + 1];
+     if (Code != Op->OPRaw || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||

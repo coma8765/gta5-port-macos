@@ -1,0 +1,137 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -253,2 +253,11 @@
+     const unsigned Code = Bytes[AccPrefix];
++    // CBW, CWDE, CDQE. Only canonical 66, no prefix, or REX.W.
++    if (Code == 0x98) {
++      const unsigned Width = !AccPrefix ? 4 : Bytes[0] == 0x66 ? 2 : 8;
++      if (Op->InstSize != AccPrefix + 1 || Op->OPRaw != Code || (Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
++          !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != X86State::REG_RAX ||
++          !Op->Src[0].IsGPR() || Op->Src[0].Data.GPR.GPR != X86State::REG_RAX ||
++          GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
++      return CheckedMode::Native;
++    }
+     switch (Code & 0xfe) {
+@@ -1003,2 +1012,42 @@
+   const unsigned Group = (ModRM >> 3) & 7;
++  if (Opcode == 0xd3) {
++    const unsigned Width = I && (Bytes[0] & 8) ? 8 : 4;
++    const unsigned Reg = (ModRM & 7) | (I && (Bytes[0] & 1) ? 8 : 0);
++    if (!Is64BitMode || Group == 2 || Group == 3 || ModRM < 0xc0 || Op->InstSize != I + 2 ||
++        !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) || Op->ModRM != ModRM ||
++        !Op->Dest.IsGPR() || Op->Dest.Data.GPR.GPR != Reg ||
++        !Op->Src[1].IsGPR() || Op->Src[1].Data.GPR.GPR != X86State::REG_RCX ||
++        GetDstSize(Op) != Width || GetSrcSize(Op) != Width) return Stop();
++    // FEX RotateFlags matches Unicorn's CF and OF even for counts > 1.
++    if (Group <= 1) return CheckedMode::Native;
++
++    // Capture CL before a potentially aliased ECX/RCX write. The native
++    // shift helper handles zero counts, CF, SF, ZF, and deferred parity.
++    constexpr auto DWord = OpSize::i32Bit;
++    const auto Size = OpSizeFromDst(Op);
++    const unsigned Bits = Width * 8;
++    Ref Dest = LoadGPRRegister(Reg);
++    Ref Count = _And(DWord, LoadGPRRegister(X86State::REG_RCX), Constant(Bits - 1));
++    const auto Dir = Group == 7 ? ShiftType::ASR : Group == 5 ? ShiftType::LSR : ShiftType::LSL;
++    auto Shift = [&](Ref K) -> Ref {
++      if (Dir == ShiftType::ASR) return _Ashr(Size, Dest, K);
++      if (Dir == ShiftType::LSR) return _Lshr(Size, Dest, K);
++      return _Lshl(Size, Dest, K);
++    };
++    Ref Result = Shift(Count);
++    // FEX represents AF as bit 4 of raw AF xor raw PF. A nonzero shift
++    // clears AF in the pinned backend, so use the same bits as the new PF.
++    Ref AF = _Select(DWord, DWord, CondClass::EQ, Count, Constant(0), GetRFLAG(X86State::RFLAG_AF_RAW_LOC), Result);
++    Ref OF {};
++    if (Dir != ShiftType::ASR) {
++      // Pinned OF compares the signs after count-1 and count shifts.
++      Ref Prior = Shift(Sub(DWord, Count, Constant(1)));
++      Ref Change = _Bfe(Size, 1, Bits - 1, _Xor(Size, Prior, Result));
++      OF = _Select(DWord, DWord, CondClass::EQ, Count, Constant(0), GetRFLAG(X86State::RFLAG_OF_RAW_LOC), Change);
++    }
++    HandleShift(Op, Result, Dest, Dir, Count);
++    SetRFLAG<X86State::RFLAG_AF_RAW_LOC>(AF);
++    if (OF) SetRFLAG<X86State::RFLAG_OF_RAW_LOC>(OF);
++    return CheckedMode::Memory;
++  }
+   if (Opcode == 0xc1 || Opcode == 0xd1) {
+@@ -1346,2 +1395,16 @@
+   auto OperandSlot = [&]() { return Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->BranchOperand)); };
++  // Prove an immutable executable interval once at translation time for
++  // both indirect branches and cold returns. Exclude guest RIP zero.
++  auto OutsideText = [&](Ref Operand) -> Ref {
++    if (Op->PC < CheckedTextLow || Op->PC >= CheckedTextEnd) {
++      CheckedTextLow = Op->PC & ~4095ULL;
++      CheckedTextEnd = CheckedTextLow + 4096;
++      for (unsigned N = 0; N < 16384 && CheckedTextLow &&
++           CTX->SyscallHandler->CheckedCodePage(CheckedTextLow - 4096); ++N) CheckedTextLow -= 4096;
++      for (unsigned N = 0; N < 16384 && CheckedTextEnd < (1ULL << 47) &&
++           CTX->SyscallHandler->CheckedCodePage(CheckedTextEnd); ++N) CheckedTextEnd += 4096;
++    }
++    const uint64_t Low = CheckedTextLow ? CheckedTextLow : 1;
++    return Select01(Word, CondClass::UGE, Sub(Word, Operand, Constant(Low)), Constant(CheckedTextEnd - Low));
++  };
+   if (Indirect) {
+@@ -1361,16 +1424,3 @@
+     if (Group != 6) {
+-      // Checked text pages cannot be removed or made writable. Prove a
+-      // contiguous interval once at translation time, bounding the scan
+-      // per direction. Delegate out-of-range targets, including other
+-      // modules, before changing any guest state. Exclude guest RIP zero.
+-      if (Op->PC < CheckedTextLow || Op->PC >= CheckedTextEnd) {
+-        CheckedTextLow = Op->PC & ~4095ULL;
+-        CheckedTextEnd = CheckedTextLow + 4096;
+-        for (unsigned N = 0; N < 16384 && CheckedTextLow &&
+-             CTX->SyscallHandler->CheckedCodePage(CheckedTextLow - 4096); ++N) CheckedTextLow -= 4096;
+-        for (unsigned N = 0; N < 16384 && CheckedTextEnd < (1ULL << 47) &&
+-             CTX->SyscallHandler->CheckedCodePage(CheckedTextEnd); ++N) CheckedTextEnd += 4096;
+-      }
+-      const uint64_t Low = CheckedTextLow ? CheckedTextLow : 1;
+-      Ref Bad = Select01(Word, CondClass::UGE, Sub(Word, Operand, Constant(Low)), Constant(CheckedTextEnd - Low));
++      Ref Bad = OutsideText(Operand);
+       auto Hit = CreateNewCodeBlockAfter(GetCurrentBlock());
+@@ -1397,3 +1447,4 @@
+   Stack.Data.GPRIndirect.Displacement = Push ? -8 : 0;
+-  Ref Host = CheckedRAM(Op, Stack, 8, Push);
++  const bool Return = Op->OPRaw == 0xc3 || Op->OPRaw == 0xc2;
++  Ref Host = CheckedRAM(Op, Stack, 8, Push, Return);
+   Ref SP = LoadGPRRegister(X86State::REG_RSP);
+@@ -1430,3 +1481,3 @@
+-  Ref Value = _LoadMemGPRAutoTSO(Word, Host, Word);
+-  if ((Op->OPRaw & 0xf8) == 0x58) {
++  if (!Return) {
++    Ref Value = _LoadMemGPRAutoTSO(Word, Host, Word);
+     const auto Reg = Op->Dest.Data.GPR.GPR;
+@@ -1438,8 +1489,12 @@
+-  // Only link a return to a nonzero RIP published by an admitted CALL.
+-  // An alias, overwritten target or cold return delegates the original
+-  // RET without consuming stack or budget. Text changes clear all hints.
++  // Read the live guest return address exactly once. A verified CALL
++  // hint can cross modules. A cold, overwritten or colliding slot must
++  // instead prove the current target lies in the checked text interval.
++  Ref Value = _LoadMemGPR(Word, Host, OpSize::i8Bit);
++  _Fence(FenceType::Load);
++  _StoreMemGPR(Word, OperandSlot(), Value, Word);
+   Ref Expected = _LoadMemGPR(Word, ReturnSlot(SP), Word);
+-  Ref Bad = _Or(Word, _Xor(Word, Expected, Value), Select01(Word, CondClass::EQ, Value, Constant(0)));
+-  auto Miss = CreateNewCodeBlockAfter(GetCurrentBlock());
+-  auto Hit = CreateNewCodeBlockAfter(Miss);
++  Ref NoHint = _Or(Word, Select01(Word, CondClass::NEQ, Expected, Value), Select01(Word, CondClass::EQ, Value, Constant(0)));
++  Ref Bad = _And(Word, OutsideText(Value), NoHint);
++  auto Hit = CreateNewCodeBlockAfter(GetCurrentBlock());
++  auto Miss = CreateNewCodeBlockAfter(Hit);
+   CondJump(Bad, Miss, Hit, CondClass::NEQ);
+@@ -1447,3 +1502,5 @@
+   StartNewBlock();
++  // Let Unicorn perform the original pop and target fetch, in that order.
+   CheckedRefund(CheckedSuffix);
++  _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&CTX->SyscallHandler->GetCheckedRun()->GuardExit)), Constant(3), Word);
+   _StoreContextGPR(Word, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));
+@@ -1453,6 +1510,4 @@
+   StartNewBlock();
+-  // Reload the validated hint within this IR block. No second read of
+-  // guest RAM, and no dynamic host pointer or unchecked linkage.
+   Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+-  Ref Target = _LoadMemGPR(Word, ReturnSlot(OldSP), Word);
++  Ref Target = _LoadMemGPR(Word, OperandSlot(), Word);
+   const uint64_t Adjustment = Op->OPRaw == 0xc2 ? uint16_t(Op->Src[0].Literal()) : 0;

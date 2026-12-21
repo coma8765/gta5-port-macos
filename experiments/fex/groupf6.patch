@@ -1,0 +1,100 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1036,8 +1036,11 @@
+   }
+-  if (Opcode == 0xf7 && (Group >= 4 || ModRM < 0xc0)) {
++  if ((Opcode == 0xf6 || Opcode == 0xf7) && (Group >= 4 || ModRM < 0xc0)) {
+     using namespace X86Tables::DecodeFlags;
+-    const bool Wide = I && (Bytes[0] & 8);
+-    const unsigned Width = Wide ? 8 : 4;
++    const bool Byte = Opcode == 0xf6;
++    const bool Wide = !Byte && I && (Bytes[0] & 8);
++    const unsigned Width = Byte ? 1 : Wide ? 8 : 4;
++    const unsigned Bits = Width * 8;
+     constexpr auto Word = OpSize::i64Bit;
+-    const auto Size = Wide ? Word : OpSize::i32Bit;
++    const auto Size = IR::SizeToOpSize(Width);
++    const auto ALU = Wide ? Word : OpSize::i32Bit;
+     auto* Run = CTX->SyscallHandler->GetCheckedRun();
+@@ -1061,3 +1064,3 @@
+         Ref Result {};
+-        if (Group == 2) Result = _Not(Size, Right);
++        if (Group == 2) Result = _Not(ALU, Right);
+         else Result = CalculateFlags_SUB(Size, Constant(0), Right);
+@@ -1068,3 +1071,3 @@
+       if (Group == 0) {
+-        SetNZP_ZeroCV(Size, _And(Size, Right, Constant(Op->Src[1].Literal())));
++        SetNZP_ZeroCV(Size, _And(ALU, Right, Constant(Op->Src[1].Literal())));
+         // CheckedLogicalFlags normalizes AF after the handler.
+@@ -1073,5 +1076,9 @@
+     } else {
+-      const unsigned Reg = (ModRM & 7) | (I && (Bytes[0] & 1) ? 8 : 0);
+-      if (Op->InstSize != I + 2 || !RM.IsGPR() || RM.Data.GPR.GPR != Reg) return Stop();
+-      Right = LoadGPRRegister(Reg, Size);
++      // Any REX prefix replaces AH..BH with low bytes. Read the
++      // complete operand before writing AX, including AL or AH aliases.
++      const bool HighByte = Byte && !I && (ModRM & 4);
++      const unsigned Reg = (ModRM & (HighByte ? 3 : 7)) | (I && (Bytes[0] & 1) ? 8 : 0);
++      if (Op->InstSize != I + 2 || !RM.IsGPR() || RM.Data.GPR.GPR != Reg ||
++          RM.Data.GPR.HighBits != HighByte) return Stop();
++      Right = LoadGPRRegister(Reg, Size, HighByte ? 8 : 0);
+     }
+@@ -1079,4 +1086,4 @@
+     const bool Signed = Group & 1;
+-    Ref Low = LoadGPRRegister(X86State::REG_RAX, Size);
+-    if (Signed && !Wide) Right = _Sbfe(Word, 32, 0, Right);
++    Ref Low = LoadGPRRegister(X86State::REG_RAX, Byte && Group >= 6 ? OpSize::i16Bit : Size);
++    if (Signed && !Wide) Right = _Sbfe(Word, Bits, 0, Right);
+     auto Commit = [&](Ref A, Ref D) {
+@@ -1091,4 +1098,18 @@
+     if (Group < 6) {
+-      if (Signed && !Wide) Low = _Sbfe(Word, 32, 0, Low);
++      if (Signed && !Wide) Low = _Sbfe(Word, Bits, 0, Low);
+       Ref Product = _Mul(Word, Low, Right);
++      if (Byte) {
++        // For MULB and IMULB the pinned flags use AL, not AX. A product
++        // fits when extending AL back to the full product recovers it.
++        Ref Extended {};
++        if (Signed) Extended = _Sbfe(Word, 8, 0, Product);
++        else Extended = _Bfe(Word, 8, 0, Product);
++        Ref Overflow = Select01(Word, CondClass::NEQ, Product, Extended);
++        SetNZP_ZeroCV(Size, Product);
++        SetAFAndFixup(Constant(0));
++        SetCFDirect(Overflow);
++        SetRFLAG<X86State::RFLAG_OF_RAW_LOC>(Overflow);
++        StoreGPRRegister(X86State::REG_RAX, Product, OpSize::i16Bit);
++        return CheckedMode::Memory;
++      }
+       Ref High {};
+@@ -1116,5 +1137,10 @@
+     CalculateDeferredFlags();
+-    Ref High = LoadGPRRegister(X86State::REG_RDX, Size);
++    Ref High {};
+     Ref Dividend = Low;
+-    if (!Wide) Dividend = _Bfi(Word, 32, 32, Low, High);
++    if (Byte) {
++      if (Signed) Dividend = _Sbfe(Word, 16, 0, Low);
++    } else {
++      High = LoadGPRRegister(X86State::REG_RDX, Size);
++      if (!Wide) Dividend = _Bfi(Word, 32, 32, Low, High);
++    }
+     Ref Q = _AllocateGPR(true);
+@@ -1137,4 +1163,4 @@
+       Ref Truncated {};
+-      if (Signed) Truncated = _Sbfe(Word, 32, 0, Q);
+-      else Truncated = _Bfe(Word, 32, 0, Q);
++      if (Signed) Truncated = _Sbfe(Word, Bits, 0, Q);
++      else Truncated = _Bfe(Word, Bits, 0, Q);
+       Bad = _Or(Word, Bad, _Xor(Word, Truncated, Q));
+@@ -1153,3 +1179,10 @@
+     auto Result = LoadMemPair(RegClass::GPR, Word, Scratch(), 0);
+-    Commit(Result.Low, Result.High);
++    if (Byte) {
++      // AL gets the quotient and AH the remainder. Preserve bits 16..63
++      // and all of RDX, including when DH supplied the divisor.
++      Ref AX = _Bfi(Word, 8, 8, Result.Low, Result.High);
++      StoreGPRRegister(X86State::REG_RAX, AX, OpSize::i16Bit);
++    } else {
++      Commit(Result.Low, Result.High);
++    }
+     return CheckedMode::Memory;
