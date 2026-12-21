@@ -26,7 +26,8 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     alignas(uint64_t) std::array<float, 4> second{};
     const int inputs[]{UC_X86_REG_MXCSR, UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rhs};
     void* sources[]{&mxcsr, result.data(), second.data()};
-    if (uc_reg_read_batch(uc, inputs, sources, lhs == rhs ? 2 : 3) != UC_ERR_OK ||
+    const bool direct = try_read_scalar_regs(accelerated, uc, mxcsr, lhs, result.data(), rhs, second.data());
+    if ((!direct && uc_reg_read_batch(uc, inputs, sources, lhs == rhs ? 2 : 3) != UC_ERR_OK) ||
         (mxcsr & ~63u) != 0x1f80 || std::fegetround() != FE_TONEAREST) return false;
     const auto original = mxcsr;
     const float a = result[0], b = lhs == rhs ? a : second[0];
@@ -60,6 +61,10 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     auto next = pc + op.size();
     // Precision is sticky. Omit the MXCSR write if no flag changed.
     // Keep RIP separate so Unicorn exits the current translation block.
+#ifdef UC_X86_SCALAR_REGS
+    if (direct && uc_x86_write_scalar_regs(uc, dst, result.data(), mxcsr, mxcsr != original))
+        return uc_reg_write(uc, UC_X86_REG_RIP, &next) == UC_ERR_OK;
+#endif
     return (mxcsr == original || uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr) == UC_ERR_OK) &&
            uc_reg_write(uc, UC_X86_REG_YMM0 + dst, result.data()) == UC_ERR_OK &&
            uc_reg_write(uc, UC_X86_REG_RIP, &next) == UC_ERR_OK;
