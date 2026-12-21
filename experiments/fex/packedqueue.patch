@@ -24,7 +24,7 @@
 +    } else if (UnaryFP) {
        using namespace X86Tables::DecodeFlags;
        if (!CTX->SyscallHandler->GetCheckedRun() || Wide || Int64 || !(Op->Flags & FLAG_DECODED_MODRM) ||
-@@ -929,4 +946,32 @@
+@@ -929,4 +946,38 @@
          StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, Single, false));
        }
 +    } else if (PackedIntegerMemory) {
@@ -50,8 +50,14 @@
 +        default: FEX_UNREACHABLE;
 +        }
 +      };
-+      Ref Low = Compute(AVX128_LoadXMMRegister(Merge, false), _LoadMemFPRAutoTSO(V, Ptr));
-+      Ref High = Wide ? Compute(AVX128_LoadXMMRegister(Merge, true), _LoadMemFPRAutoTSO(V, Add(Word, Ptr, Constant(16))))
++      // VectorTSOEnabled defaults off. Order each byte-aligned load explicitly.
++      auto LoadLane = [&](Ref LanePtr) -> Ref {
++        Ref Value = _LoadMemFPR(V, LanePtr, OpSize::i8Bit);
++        _Fence(FenceType::Load);
++        return Value;
++      };
++      Ref Low = Compute(AVX128_LoadXMMRegister(Merge, false), LoadLane(Ptr));
++      Ref High = Wide ? Compute(AVX128_LoadXMMRegister(Merge, true), LoadLane(Add(Word, Ptr, Constant(16))))
 +                      : LoadZeroVector(V);
 +      AVX128_StoreXMMRegister(FPIndex, Low, false);
 +      AVX128_StoreXMMRegister(FPIndex, High, true);

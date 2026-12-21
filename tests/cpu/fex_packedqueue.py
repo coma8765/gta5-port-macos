@@ -16,8 +16,8 @@ if run.returncode:
 cases, frames = {}, {}
 for line in run.stderr.splitlines():
     if line.startswith("PACKQUEUE_CASE "):
-        seq, opcode, width, alias, fault = map(int, line.split()[1:])
-        cases[seq] = opcode, width, alias, fault
+        seq, opcode, width, mode, fault = map(int, line.split()[1:])
+        cases[seq] = opcode, width, mode, fault
     elif line.startswith("FEX_FRAME "):
         seq, charged, native, calls, _, fallback, *_ = map(int, line.split()[1:])
         frames[seq] = charged, native, calls, fallback
@@ -25,7 +25,7 @@ for line in run.stderr.splitlines():
 forms = {(op, w) for op in (0xfd, 0xdb, 0xeb, 0x75, 0x64, 0x66, 0x6c, 0x67) for w in (16, 32)}
 forms.update({(0xd4, 32), (0xfe, 32), (0xfa, 32), (0x65, 16)})
 if Counter(cases.values()) != Counter((op, w, a, f) for op, w in forms
-                                      for a, f in ((0, 0), (1, 0), (1, 1))):
+                                      for a, f in ((0, 0), (1, 0), (1, 1), (2, 0), (2, 1))):
     raise RuntimeError("missing packed memory cases")
 for seq, case in cases.items():
     fault = case[-1]

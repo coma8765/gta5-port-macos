@@ -43,11 +43,12 @@ int main() try {
         cpu->map(data, 4096, 6);
     }
     unsigned seq = 0;
-    std::array<bool,2 * std::size(forms)> installed{};
-    auto probe = [&](unsigned form, bool alias, uint64_t address) {
+    std::array<bool,3 * std::size(forms)> installed{};
+    auto probe = [&](unsigned form, unsigned mode, uint64_t address) {
         const auto [opcode, width] = forms[form];
-        const unsigned slot = 2 * form + alias;
-        const uint8_t prefix = alias ? 0x7e : 0xfe;
+        const bool alias = mode == 1, extended = mode == 2;
+        const unsigned slot = 3 * form + mode;
+        const uint8_t prefix = mode ? 0x7e : 0xfe;
         const auto pc = code + slot * 64;
         State seed{{alias ? low : high, alias ? high : low, low, high, {0x7fa5}}};
         std::vector<uint8_t> bytes{
@@ -58,9 +59,11 @@ int main() try {
         };
         const auto entry = pc + bytes.size();
         bytes.insert(bytes.end(), {0x83,0xc0,1}); // add eax,1 sets CF, PF, AF and ZF
-        // xmm/ymm0, xmm/ymm1, [rsi] or xmm/ymm8, xmm/ymm8, [rsi+rcx*2-8].
-        const auto ctrl = uint8_t((alias ? 0x39 : 0xf1) | (width == 32 ? 4 : 0));
-        if (alias) bytes.insert(bytes.end(), {0xc5,ctrl,opcode,0x44,0x4e,0xf8});
+        // C5 low registers, C5 aliased high registers, or C4 with R/X/B
+        // extensions selecting xmm/ymm8, xmm/ymm9 and [r8+r9*2-8].
+        const auto ctrl = uint8_t((extended ? 0x31 : alias ? 0x39 : 0xf1) | (width == 32 ? 4 : 0));
+        if (extended) bytes.insert(bytes.end(), {0xc4,0x01,ctrl,opcode,0x44,0x48,0xf8});
+        else if (alias) bytes.insert(bytes.end(), {0xc5,ctrl,opcode,0x44,0x4e,0xf8});
         else bytes.insert(bytes.end(), {0xc5,ctrl,opcode,0x06});
         const auto trap = pc + bytes.size();
         bytes.insert(bytes.end(), {
@@ -79,7 +82,8 @@ int main() try {
             }
         }
         installed[slot] = true;
-        const Registers regs{.rip=pc, .rsp=data + 2048, .rax=0xffffffff, .rdi=data, .rsi=address, .rcx=4};
+        const Registers regs{.rip=pc, .rsp=data + 2048, .rax=0xffffffff, .rdi=data, .rsi=address,
+                             .rcx=extended ? 23u : 4u, .r8=address, .r9=4};
         const auto a = ref->create(regs), b = trial->create(regs);
         auto compare = [&] {
             auto x = ref->run(a, 64, std::chrono::steady_clock::now() + 3s);
@@ -89,17 +93,24 @@ int main() try {
         };
         auto setup = compare();
         if (setup.reason != Reason::service || setup.state.rip != entry) throw std::runtime_error("setup");
-        std::fprintf(stderr, "PACKQUEUE_CASE %u %u %u %u %u\n", seq, opcode, width, unsigned(alias), unsigned(fault));
+        std::fprintf(stderr, "PACKQUEUE_CASE %u %u %u %u %u\n", seq, opcode, width, mode, unsigned(fault));
         trial->profile_frame(seq++);
         auto result = compare();
         trial->profile_frame(seq++);
         if (fault) {
             if (result.reason != Reason::fault || result.state.rip != entry + 3 || result.state.rax)
                 throw std::runtime_error("packed memory fault");
-            return;
+            // Inspect the faulted context without retrying the vector op.
+            // Replace only its first two bytes with JMP to the observer trap.
+            const std::array<uint8_t,2> jump{0xeb,uint8_t(trap - (entry + 3) - 2)};
+            for (auto* cpu : {ref.get(), trial.get()}) cpu->write(entry + 3, jump);
+            installed[slot] = false;
+            result = compare();
         }
         if (result.reason != Reason::service || result.trap_pc != trap || result.state.rax)
             throw std::runtime_error("packed memory exit");
+        // Erase the original seed so a missing observer store cannot pass.
+        for (auto* cpu : {ref.get(), trial.get()}) cpu->write(data, Bytes{});
         auto saved = compare();
         if (saved.reason != Reason::service || saved.state.rip != pc + bytes.size()) throw std::runtime_error("flags");
         Bytes left{}, right{};
@@ -107,15 +118,18 @@ int main() try {
         trial->read(data, right);
         if (left != right) throw std::runtime_error("packed memory differential");
         const auto saved_state = std::bit_cast<State>(right);
-        if (width == 16 && saved_state[1] != Lanes{}) throw std::runtime_error("upper lanes");
+        if (fault && saved_state != seed) throw std::runtime_error("fault changed YMM or MXCSR");
+        if (!fault && width == 16 && saved_state[1] != Lanes{}) throw std::runtime_error("upper lanes");
         if (saved_state[2] != low || saved_state[3] != high || saved_state[4] != seed[4])
             throw std::runtime_error("source or MXCSR clobbered");
     };
     for (unsigned form = 0; form < std::size(forms); ++form) {
         const auto last = end - forms[form].width;
-        probe(form, false, data + 257);
-        probe(form, true, last);
-        probe(form, true, last + 1);
+        probe(form, 0, data + 257);
+        probe(form, 1, last);
+        probe(form, 1, last + 1);
+        probe(form, 2, data + 259);
+        probe(form, 2, last + 1);
     }
     return 0;
 } catch (const std::exception& e) {
