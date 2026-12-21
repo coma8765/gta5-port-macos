@@ -134,6 +134,35 @@ int main() try {
     }
     if (!rejected) throw std::runtime_error("accepted_indexed_rect_effect");
 
+    // At U=0.25 the phased sine is zero. Squaring its biased value
+    // gives 0.25, then a floor of 0.25 raises the scale to 0.4375.
+    auto fixed_uv = vertices;
+    for (size_t i = 0; i < fixed_uv.size(); i += sizeof(Vertex)) {
+        const auto u = bytes(0.25f);
+        std::memcpy(fixed_uv.data() + i, u.data(), u.size());
+    }
+    const auto palette = bytes(std::array<float,36>{
+        0,0,0,0, 0,0,0,0, 0,1,0,0, 1,0,0,0, 0,0,0,0, 0,0,1,0, 2,0.25f});
+    std::vector<uint8_t> small(scoped_small_mip_bytes);
+    settings = bytes(std::array<float, 8>{1, 1, 0, 1});
+    const std::array phased{draws[0], ScopedIndexedDraw{indices, fixed_uv, identity, settings, small, palette}};
+    auto check_palette = [&](uint8_t sample_red, uint8_t sample_green, int green_out, int blue_out) {
+        for (size_t i = 0; i < small.size(); i += 4) {
+            small[i] = 255;
+            small[i+1] = sample_green;
+            small[i+2] = sample_red;
+        }
+        const auto output = render_scoped_indexed(width, height, phased);
+        if (output.size() != pixels.size()) throw std::runtime_error("indexed_palette_extent");
+        for (size_t i = 0; i < output.size(); i += 4)
+            if (std::abs(output[i] - blue_out) > 2 || std::abs(output[i+1] - green_out) > 2 ||
+                std::abs(output[i+2] - 143) > 2 || output[i+3] != 255)
+                throw std::runtime_error("indexed_palette_coverage");
+    };
+    // Blue selects green, then red overrides that result with blue.
+    check_palette(0, 255, 112, 0);
+    check_palette(255, 0, 0, 112);
+
     try {
         (void)render_scoped_indexed(width, height, std::span(draws).last(1));
     } catch (const std::runtime_error& e) {

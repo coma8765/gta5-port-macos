@@ -42,7 +42,10 @@ inline void check_indexed_stage(const gpu::SubmissionCapture& capture, cpu::Engi
     // S_ENDPGM and a separate tint/coverage fragment program.
     constexpr std::string_view tint_vs = "a2d58865e2f8a12374b6a0b476f8736cb0fa6b079aab35220d87a6c0e9c13a21";
     constexpr std::string_view tint_ps = "9ebff5902ca95e76c8ca3c149df0bde91ad2267dd8612ae06da55a3082505770";
-    const auto expected = mask_bytes == 96 ? (slot == 0xc8 ? tint_vs : tint_ps) :
+    constexpr std::string_view gradient_vs = "4c3cd5d2945d5676c637d0f2b7767b6272e991e414adbdd68c9ed2a788b53989";
+    constexpr std::string_view gradient_ps = "40698a119573b07aba8ab0a1febe13bff7dcadc8dcc622adc062cd54bbd416b6";
+    const auto expected = mask_bytes == 144 ? (slot == 0xc8 ? gradient_vs : gradient_ps) :
+                          mask_bytes == 96 ? (slot == 0xc8 ? tint_vs : tint_ps) :
                           mask_bytes == 64 ? (slot == 0xc8 ? coverage_vs : coverage_ps) :
                           mask_bytes == 0 ? (slot == 0xc8 ? primitive : pixel) : std::string_view{};
     if (key != expected)

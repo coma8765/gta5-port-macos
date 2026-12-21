@@ -314,12 +314,14 @@ class Snapshotter {
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
-                } else if (d[3] == 0x90990f2e && bank == 0xc && !i) {
+                } else if ((d[3] == 0x90990f2e || d[3] == 0x90970f2e) && bank == 0xc && !i) {
                     if (auto image = at<8>(state.sh, bank)) {
                         if (gpu::scoped_mip_descriptor(*image))
                             fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
                         else if (gpu::scoped_rect_mip_descriptor(*image))
                             fetch(Address(d[0]) << 8, gpu::scoped_rect_mip_bytes);
+                        else if (gpu::scoped_small_mip_descriptor(*image))
+                            fetch(Address(d[0]) << 8, gpu::scoped_small_mip_bytes);
                     }
                     i += 4;
                 } else if (d[3] == 0x90100fac) {

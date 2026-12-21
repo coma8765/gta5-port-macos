@@ -279,11 +279,14 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
                 std::array<W,8> image{};
                 for (W j = 0; j < image.size(); ++j) image[j] = get(sh,12+j);
                 const bool rectangular = gpu::scoped_rect_mip_descriptor(image);
-                require(rectangular || gpu::scoped_mip_descriptor(image));
+                const bool small = gpu::scoped_small_mip_descriptor(image);
+                require(small || rectangular || gpu::scoped_mip_descriptor(image));
                 require(get(sh,20) == 0x600 && get(sh,21) == 0xfff000 &&
                         get(sh,22) == 0x6f00000 && !get(sh,23));
-                draw.texture = fetch(A(image[0]) << 8, rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes);
-                draw.coverage = uniform(28, rectangular ? 6 : 4);
+                const auto bytes = small ? gpu::scoped_small_mip_bytes :
+                                   rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes;
+                draw.texture = fetch(A(image[0]) << 8, bytes);
+                draw.coverage = uniform(28, small ? 9 : rectangular ? 6 : 4);
                 draw.fragment_uniform = uniform(24,2);
             } else {
                 // One 8x8 standard-256 block, 1x1 RGBA8 image and clamp sampler.

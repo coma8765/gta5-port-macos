@@ -142,63 +142,68 @@ void reject(auto mutate, std::string_view expected = "unsupported_scoped_indexed
     throw std::runtime_error("invalid draw accepted at line " + std::to_string(line));
 }
 
+struct Mask {
+    Word dimensions, layout, levels, records;
+    size_t bytes;
+};
+
 // Change only the second draw to the mask profile. Return the start of
 // its 20 pixel user words so mutations address the descriptor fields.
-size_t bind_mask_inputs(Fixture& f, bool rectangular) {
+size_t bind_mask_inputs(Fixture& f, Mask kind) {
     f.add(0x20000, {0x1e0, 0x61070504});
     f.add(0x21000, {0xb, 0x28});
     f.add(mask_controls, Words(8, 0x12345678));
-    f.add(coverage, Words(rectangular ? 24 : 16, 0x87654321));
-    f.add(mip_texture, Words((rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes) / 4, 0x01234567));
+    f.add(coverage, Words(4 * kind.records, 0x87654321));
+    f.add(mip_texture, Words(kind.bytes / 4, 0x01234567));
     auto& w = f.capture.commands.words;
     w.insert(w.begin() + f.second, {
         0xc0039f00, 0x20000, 0, 0x80000000, 1,
         0xc0036300, 0x21000, 0, 0x80000000, 1,
         0xc0147600, 12,
-        mip_texture >> 8, 0xc8200000, rectangular ? 0x003fc07fu : 0x007fc07fu, 0x90990f2e, 0, 0x00700090, 0, 0,
+        mip_texture >> 8, 0xc8200000, kind.dimensions, kind.layout, 0, kind.levels, 0, 0,
         0x600, 0xfff000, 0x6f00000, 0,
         mask_controls, 16 << 16, 2, 0x4dfac,
-        coverage, 16 << 16, rectangular ? 6u : 4u, 0x4dfac});
+        coverage, 16 << 16, kind.records, 0x4dfac});
     return f.second + 12;
 }
 
-void test_mask_draw(bool rectangular) {
+void test_mask_draw(Mask kind) {
     Fixture f;
-    const auto user = bind_mask_inputs(f, rectangular);
+    const auto user = bind_mask_inputs(f, kind);
     const auto before = f.capture;
     const auto draws = f.bind();
     check(f.capture == before && draws.size() == 2);
     check(draws[0].coverage.empty() && draws[0].texture.size() == 4);
     const auto& d = draws[1];
     check(d.offset == user + 20 && d.indices == Words{2,1,0});
-    check(d.texture.data() == f.bytes(mip_texture).data() && d.texture.size() ==
-          (rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes));
+    check(d.texture.data() == f.bytes(mip_texture).data() && d.texture.size() == kind.bytes);
     check(std::ranges::equal(d.fragment_uniform, f.bytes(mask_controls)));
     check(std::ranges::equal(d.coverage, f.bytes(coverage)));
     // A valid descriptor for the other shape must not select this uniform.
     reject([&](Fixture& x) {
-        const auto at = bind_mask_inputs(x, rectangular);
-        x.capture.commands.words[at + 18] = rectangular ? 4 : 6;
+        const auto at = bind_mask_inputs(x, kind);
+        x.capture.commands.words[at + 18] = kind.records == 6 ? 4 : 6;
     });
     // Format, tile mode, last mip, address mode, LOD, filter, border and both V# counts.
     for (auto [field, bit] : std::array<std::pair<unsigned, unsigned>,9>{{
              {1,20}, {3,20}, {5,4}, {8,0}, {9,12}, {10,20}, {11,0}, {14,0}, {18,0}}}) {
         reject([&](Fixture& x) {
-            const auto at = bind_mask_inputs(x, rectangular);
+            const auto at = bind_mask_inputs(x, kind);
             x.capture.commands.words[at + field] ^= 1u << bit;
         });
     }
     for (auto address : {mip_texture, mask_controls, coverage})
         reject([&](Fixture& x) {
-            bind_mask_inputs(x, rectangular);
+            bind_mask_inputs(x, kind);
             x.bytes(address).pop_back();
         }, "missing_range");
 }
 }
 
 int main() try {
-    test_mask_draw(false);
-    test_mask_draw(true);
+    test_mask_draw({0x007fc07f, 0x90990f2e, 0x700090, 4, gpu::scoped_mip_bytes});
+    test_mask_draw({0x003fc07f, 0x90990f2e, 0x700090, 6, gpu::scoped_rect_mip_bytes});
+    test_mask_draw({0x001fc01f, 0x90970f2e, 0x700070, 9, gpu::scoped_small_mip_bytes});
     {
         Fixture mixed;
         auto& stream = mixed.capture.commands.words;
