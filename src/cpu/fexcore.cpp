@@ -3,6 +3,7 @@
 #include "fex_code.hpp"
 #include "fex_profile.hpp"
 #include "fex_edges.hpp"
+#include "fex_byte_add.hpp"
 #include "fex_checked_plan.hpp"
 #include "fex_state.hpp"
 #include "fex_address.hpp"
@@ -660,6 +661,8 @@ struct FexExecutor::Impl {
         return option && std::string_view(option) == "1";
     }();
     bool dirty_gprs{};
+    bool byte_sums{};
+    uint64_t sum_chunks{};
     // Advisory YMM input masks only. Even a collision or changed code can
     // only prefetch extra fresh registers. The IR guards still catch misses.
     using VectorHints = std::array<uint16_t, 4096>;
@@ -1225,7 +1228,40 @@ struct FexExecutor::Impl {
             }
             // The current deadline poll just succeeded. The next one
             // precedes the instruction 1024 charges from here.
-            const uint64_t limit = until_poll ? until_poll : std::min<uint64_t>(1024, r.remaining);
+            uint64_t limit = until_poll ? until_poll : std::min<uint64_t>(1024, r.remaining);
+            if (byte_sums && !retries && limit >= byte_add::cost && !r.gpu_pending &&
+                !(flags & 0x40100) && r.pc < (1ULL << 47)) {
+                // A poll can land anywhere in the loop. Let FEX execute
+                // the exact suffix before considering a complete chunk.
+                for (unsigned j = 0; j < byte_add::steps; ++j) {
+                    const auto back = byte_add::offset[j];
+                    if ((r.pc & 4095) < back) break;
+                    const auto head = r.pc - back;
+                    if ((head & 4095) > 4096 - byte_add::width ||
+                        r.stop - head < byte_add::width || r.service - head < byte_add::width ||
+                        !byte_add::matches(code - back)) continue;
+                    if (j) {
+                        if (limit >= byte_add::cost + byte_add::steps - j)
+                            limit = byte_add::steps - j;
+                        break;
+                    }
+                    const auto result = byte_add::execute(memory, code, cpu.gregs, [&] {
+                        return std::atomic_ref(r.cancelled).load(std::memory_order_relaxed);
+                    });
+                    if (result.retired >= 2)
+                        ctx->SetFlagsFromCompactedEFLAGS(thread, (flags & ~0x8d5u) | result.flags);
+                    native += result.retired;
+                    r.remaining -= result.retired;
+                    r.pc += result.advance;
+                    if (result.cancelled) return leave(Boundary::cancelled);
+                    if (result.retired) {
+                        ++sum_chunks;
+                        limit = 0;
+                    }
+                    break;
+                }
+                if (!limit) continue;
+            }
             run.Remaining = limit;
             run.Stop = r.stop;
             run.Service = r.service;
@@ -1442,6 +1478,10 @@ struct FexExecutor::Impl {
 #endif
             const auto* primary = std::getenv("PS5_FEX_PRIMARY");
             primary_execution = primary && std::string_view(primary) == "1";
+            const auto* sums = std::getenv("PS5_FEX_BYTE_ADD");
+            const auto* training = std::getenv("PS5_FEX_TRAIN_EDGES");
+            byte_sums = primary_execution && sums && std::string_view(sums) == "1" &&
+                        !(training && std::string_view(training) == "1");
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
             banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
             const auto* dirty = std::getenv("PS5_FEX_DIRTY_GPRS");
@@ -1517,6 +1557,7 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+        if (byte_sums) std::fprintf(stderr, "FEX_BYTE_ADD chunks=%llu\n", sum_chunks);
         const auto fex_ns = ticks_to_ns(fex_ticks);
         const auto cold_ns = ticks_to_ns(cold_ticks);
         if (prepared) {
@@ -1707,6 +1748,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #endif
         if (const auto* bounds = std::getenv("PS5_FEX_VECTOR_BOUNDS");
             bounds && std::string_view(bounds) == "1") settings |= 1u << 30;
+        if (x.byte_sums) settings |= 1u << 29;
         unsigned bit = 6;
         for (const char* name : {"PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
                                  "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
