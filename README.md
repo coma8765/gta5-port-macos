@@ -21,13 +21,21 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
+Fresh native Apple silicon Release builds include checked FEXCore by default.
+The first configure fetches the pinned FEX sources and builds them under
+`build/deps`. For offline configuration, pass `-DFEX_ROOT=/path/to/prefix`
+from `experiments/fex/build.sh`. Keep the Unicorn prerequisites below for
+fallback. Use `-DPS5_FEXCORE=OFF` for a legacy build. Existing CMake caches
+retain their previous choices. To upgrade one, pass `-DPS5_FEXCORE=ON
+-DPS5_FEX_CHECKED_IR=ON` and clear any stale prefix with `-DFEX_ROOT=`.
+
 The Python package supplies the independent synthetic startup test. On Apple silicon, the Release setup above builds the [checked Unicorn backend](experiments/jit-lock/README.md) from the pinned archive. It trains the ARM64 adapter on four generated CPU controls during the first build. Real-time execution selects native blocks, batching and the checked vector paths automatically. No extra runtime flags are required. Supply `-DPS5_UNICORN_ARCHIVE=/absolute/path/to/unicorn-2.1.4.tar.gz` for an existing archive. A build that only has prebuilt Unicorn headers and a library keeps using that external dependency.
 
 On Apple Silicon, Automatic and `ps5_live IMAGE --execute-launch` use the [FEXCore ARM64 JIT](docs/fexcore.md) when the checked frontend is available. Unicorn handles fallback and remains available as a legacy backend.
 
 To disable automatic training use `-DPS5_CPU_AUTO_PGO=OFF`. To compare an externally installed Unicorn, use `-DPS5_OPTIMIZED_UNICORN=OFF -DUNICORN_ROOT=/path/to/prefix`. Check the selected library path in the CMake output. See [CPU profiling](docs/cpu-pgo.md) for manual training and [gameplay timing](docs/native-arm64-batching.md#gameplay-comparisons) for workload selection.
 
-With the prerequisites installed, the default suite needs no network, game files or public captures. For an existing wheel installation set `-DUNICORN_ROOT=/path/to/site-packages/unicorn`. Use `-DPS5_CPU=OFF` for static inspection and GPU tests alone. A missing Unicorn package omits its tests. Check the configure output and CTest test list before interpreting a run.
+After configuration, the default test suite needs no network, game files or public captures. For an existing wheel installation set `-DUNICORN_ROOT=/path/to/site-packages/unicorn`. Use `-DPS5_CPU=OFF` for static inspection and GPU tests alone. A missing Unicorn package omits its tests. Check the configure output and CTest test list before interpreting a run.
 
 For the accelerated startup decoder, supply a local copy of
 [stb_vorbis.c at 21866938](https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_vorbis.c)
