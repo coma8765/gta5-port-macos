@@ -13,7 +13,8 @@ using namespace ps5::cpu;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t code = 0x180000, table = code + 8192, stack = table + 8192;
+constexpr uint64_t table_size = 16 * 1024; // protect_data granularity
+constexpr uint64_t code = 0x180000, table = code + table_size, stack = table + 2 * table_size;
 constexpr uint64_t first = 0x100400000, second = first + 64 * 4096;
 constexpr uint64_t writable = second + 64 * 4096, absent = writable + 64 * 4096;
 using Word = std::array<uint8_t, 8>;
@@ -30,14 +31,14 @@ int main() try {
         for (auto* cpu : {ref.get(), trial.get()})
             cpu->write(pc, std::array<uint8_t,9>{0xb8,value,0,0,0,0xcc,0x9c,0x59,0xcc});
     };
-    constexpr uint64_t slot = table + 4096 - 8;
+    constexpr uint64_t slot = table + table_size - 8;
     for (auto* cpu : {ref.get(), trial.get()}) {
         cpu->map(code, 4096, 5);
-        cpu->map(table, 4096, 6);
+        cpu->map(table, table_size, 6);
         cpu->map(stack, 4096, 6);
         cpu->map(first, 4096, 5);
         cpu->map(second, 4096, 5);
-        cpu->map(writable, 4096, 7);
+        cpu->map(writable, table_size, 7);
         for (unsigned form = 0; form < 3; ++form) {
             const uint64_t pc = code + 16 * form;
             std::vector<uint8_t> bytes{0x48,0x39,0xce}; // CMP RSI, RCX
@@ -105,9 +106,9 @@ int main() try {
             probe(form, first, 0, slot + 8, Reason::fault);
         }
         run(first, 1);
-        for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(table, 4096, 4);
+        for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(table, table_size, 4);
         run(second, 3);
-        for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(table, 4096, 6);
+        for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(table, table_size, 6);
     }
     // Privileged text replacement must flush linked code and page hints.
     install(first, 5);
