@@ -1,22 +1,20 @@
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -485,2 +485,6 @@
-     const bool Legacy = LegacyScalar || PackedMath;
+                         (Opcode == 0x5d || Opcode == 0x5f);
 +    // Narrow register XOR is corrected by vector_step and already uses
 +    // normal AVX lowering. These remaining XMM forms execute as SSE.
 +    const bool Logic = Map == 1 && !Wide && PP <= 1 && !(C4 && (Ctrl & 128)) &&
 +                       (Opcode == 0x54 || Opcode == 0x55 || Opcode == 0x56 || (Memory && Opcode == 0x57));
      const bool Compare = !Map2 && PP <= 1 && (Opcode == 0x2e || Opcode == 0x2f);
-@@ -623,3 +627,3 @@
-       }
--    } else if (Legacy) {
-+    } else if (Legacy || Logic) {
+@@ -624,5 +628,5 @@
+-    } else if (Legacy || MinMax) {
++    } else if (Legacy || MinMax || Logic) {
        using namespace X86Tables::DecodeFlags;
-@@ -627,3 +631,3 @@
-           (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
--          GetSrcSize(Op) != (PackedMath ? 16 : 4) || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
-+          GetSrcSize(Op) != (LegacyScalar ? 4 : 16) || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
-           !Op->Src[2].IsNone() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) ||
+       if (MinMax && (!CTX->SyscallHandler->GetCheckedRun() || (!Memory && C4 && !(Bytes[1] & 64)))) return Stop();
+-      const unsigned FPWidth = PackedMath ? 16 : (MinMax && PP == 3 ? 8 : 4);
++      const unsigned FPWidth = PackedMath || Logic ? 16 : (MinMax && PP == 3 ? 8 : 4);
+       if (!(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
 @@ -634,3 +638,4 @@
        // SSE status updates never change the MXCSR field visible to STMXCSR.
 -      Inputs = (1ULL << 18) | Outputs;
@@ -29,8 +27,8 @@
 +      // The pinned YMM VANDPS/PD correction uses both encoded sources.
 +      if (WordShift || ShuffleD || ShuffleB || (Map == 1 && Wide && PP <= 1 && Opcode == 0x54) ||
            (!Map2 && PP == 1 && (Opcode == 0x6c || (!Wide && Opcode == 0x62)))) {
-@@ -930,2 +936,22 @@
-       }
+@@ -930,2 +936,23 @@
+       AVX128_StoreXMMRegister(FPIndex, High, true);
 +    } else if (Logic) {
 +      constexpr auto V = OpSize::i128Bit;
 +      const auto& Right = Op->Src[1];
@@ -38,7 +36,8 @@
 +      if (Memory) {
 +        CheckedSuffix = Suffix;
 +        auto Host = CheckedRAM(Op, Right, 16, false, true);
-+        B = _LoadMemFPRAutoTSO(V, Host);
++        B = _LoadMemFPR(V, Host, OpSize::i8Bit);
++        _Fence(FenceType::Load);
 +      } else {
 +        B = AVX128_LoadXMMRegister(Right.Data.GPR.GPR - X86State::REG_XMM_0, false);
 +      }
@@ -54,6 +53,6 @@
      } else if (Memory && Legacy) {
 @@ -1057,3 +1083,3 @@
      }
--    return UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
-+    return UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy || Logic ? CheckedMode::Memory : CheckedMode::Native;
+-    return MinMax || UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
++    return MinMax || UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy || Logic ? CheckedMode::Memory : CheckedMode::Native;
    }

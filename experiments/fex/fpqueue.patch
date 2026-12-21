@@ -95,7 +95,7 @@
 +        auto Ptr = CheckedRAM(Op, Operand, Size == Word ? 8 : 4, false, true);
          Loaded = _LoadMemFPRAutoTSO(Size, Ptr);
        }
-@@ -922,10 +938,10 @@
+@@ -922,9 +938,9 @@
          Ref Value = Memory ? _VExtractToGPR(OpSize::i128Bit, Integer, Loaded, 0) : LoadGPRRegister(Operand.Data.GPR.GPR);
          Ref Old = AVX128_LoadXMMRegister(Index, false);
 -        AVX128_StoreXMMRegister(Index, _VSToFGPRInsert(OpSize::i128Bit, Single, Integer, Old, Value, false), false);
@@ -108,11 +108,10 @@
 -        StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, Single, false));
 +        StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, FloatSize, Opcode == 0x2d));
        }
-     } else if (Memory && Legacy) {
 @@ -1056,5 +1072,5 @@
        _StoreMemGPR(Word, Address(&Run->VectorDirty), _Or(Word, Read(&Run->VectorDirty), Constant(Outputs)), Word);
      }
--    return UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
-+    return UnaryFP || ResizeFP || MaskFP || Convert || Memory || RegisterMove || Legacy ? CheckedMode::Memory : CheckedMode::Native;
+-    return MinMax || UnaryFP || WidenSS || Convert || Memory || RegisterMove || Legacy || Logic ? CheckedMode::Memory : CheckedMode::Native;
++    return MinMax || UnaryFP || ResizeFP || MaskFP || Convert || Memory || RegisterMove || Legacy || Logic ? CheckedMode::Memory : CheckedMode::Native;
    }
    const unsigned I = (Bytes[0] & 0xf0) == 0x40;
