@@ -781,3 +781,24 @@ settings or emitter paths. They cannot establish dynamic coverage or
 correctness. Use the focused differentials and compare real verified frames
 1821–1940 at zero lag. Report per-frame ExecuteThread time including cold
 work, with the number at or below 30 ms. Never add overlapping cold time.
+
+### Optional checked TLB lowering
+
+Build a separate FEX prefix with `PS5_FEX_BUILD_FAST_TLB=1`. Use the same
+linked executable in both arms with `PS5_FEX_RAM_INLINE=1`, and change
+only `PS5_FEX_FAST_TLB` from `0` to `1` between launches. Neither switch
+for FAST_TLB is enabled by the restored preset. Restart after changing
+the policy. Effective activation uses bit 39 of the checked plan.
+
+The first translation attempt for an enabled inline probe writes
+`FEX_FAST_TLB 1`. It does not measure dynamic hits. Require positive
+`FEX_RAM_INLINE` translation counts in both arms. Hold direct-page,
+byte helper and all other options fixed. Compare charged and native
+instructions, calls, fallbacks and helper work alongside ExecuteThread
+time. The byte helper runs outside that timer.
+
+On ARM64 the candidate prepares the expected page and permissions
+independently of the paired load. For naturally aligned accesses without
+a page mirror, low address bits join the mismatch before the miss branch.
+Mirrors retain the early alignment exit and compute the offset after
+refill. Unaligned accesses retain the original page-crossing test.

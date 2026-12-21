@@ -13,6 +13,9 @@ for enabled, primary, prefix, fast, direct in (
                PS5_FEX_PRIMARY=str(primary), PS5_FEX_PREFIX_POLLS=str(prefix),
                PS5_FEX_FAST_GUARDS=str(fast), PS5_FEX_BUDGETREG=str(fast),
                PS5_FEX_RANGE_REUSE=str(fast), PS5_FEX_RAM_INLINE=str(enabled))
+    verify = "--fast-tlb" in sys.argv[2:]
+    if verify:
+        env["PS5_FEX_FAST_TLB"] = "1"
     result = subprocess.run([sys.argv[1]], stderr=subprocess.PIPE, text=True, env=env)
     if result.returncode == 77:
         sys.exit(77)
@@ -20,6 +23,19 @@ for enabled, primary, prefix, fast, direct in (
         sys.stderr.write(result.stderr)
         result.check_returncode()
     lines = result.stderr.splitlines()
+    if verify:
+        if lines.count("FEX_FAST_TLB 1") != enabled:
+            raise RuntimeError(f"unexpected fast TLB activation {enabled=} {direct=}")
+        control = subprocess.run([sys.argv[1]], stderr=subprocess.PIPE, text=True, check=True,
+                                 env=dict(env, PS5_FEX_FAST_TLB="0"))
+        def work(log):
+            # Sequence, charged, native, calls, mixed dispatches, actual
+            # fallback calls, FP instructions, services and direct jumps.
+            fields = (1, 2, 3, 4, 6, 20, 22, 23, 24)
+            return [tuple(int(row.split()[i]) for i in fields)
+                    for row in log.splitlines() if row.startswith("FEX_FRAME ")]
+        if "FEX_FAST_TLB" in control.stderr or work(control.stderr) != work(result.stderr):
+            raise RuntimeError("unexpected control activation or changed guest work")
     sites = [int(s.split()[1]) for s in lines if s.startswith("FEX_RAM_INLINE ")]
     if (enabled and (len(sites) != 1 or sites[0] < 8)) or (not enabled and any(sites)):
         raise RuntimeError(f"unexpected inline translation count {sites}, {enabled=}")

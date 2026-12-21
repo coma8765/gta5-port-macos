@@ -1,0 +1,72 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -18,4 +18,6 @@
+
+ namespace FEXCore::HLE {
++#define FEXCORE_CHECKED_FAST_TLB_V2 1
++bool FastTLBEnabled();
+ struct SyscallArguments {
+   static constexpr std::size_t MAX_ARGS = 7;
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -18,6 +18,16 @@
+ #include <bit>
+ #include <cstdio>
++#include <cstdlib>
++#include <string_view>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/EnumUtils.h>
++
++bool FEXCore::HLE::FastTLBEnabled() {
++  static const bool Enabled = [] {
++    const char* Value = std::getenv("PS5_FEX_FAST_TLB");
++    return Value && std::string_view(Value) == "1";
++  }();
++  return Enabled;
++}
+
+ namespace FEXCore::CPU {
+@@ -126,7 +136,26 @@
+   }
+
++  const bool Fast = HLE::FastTLBEnabled();
++  const unsigned Width = Op->Width;
++  const bool Natural = Fast && !(Op->Access & 8) && Width > 1 && Width <= 32 && std::has_single_bit(Width);
++  if (Fast) {
++    static const bool Reported = [] {
++      std::fprintf(stderr, "FEX_FAST_TLB 1\n");
++      return true;
++    }();
++    (void)Reported;
++  }
+   auto Bounds = [&] {
++    // Mirror hits use a bias. Only the refill needs an offset, which
++    // it already recomputes after storing the raw pair.
++    if (Fast && Op->Mirror && (Natural || Width == 1)) {
++      if (Natural) {
++        and_(X, TMP1, Addr, Width - 1);
++        cbnz_OrRestart(X, TMP1, Miss);
++      }
++      return;
++    }
+     and_(X, TMP4, Addr, 4095);
+-    if (Op->Width > 1) {
++    if (Width > 1 && !Natural) {
+       if (Op->Access & 8) {
+         add(X, TMP1, TMP4, Op->Width - 1);
+@@ -142,7 +171,14 @@
+     // Preserve NZCV and the input address until every miss branch has passed.
+     and_(X, TMP1, Addr, ~4095ULL);
++    // Form the expected tag independently of the paired load.
++    if (Fast) orr(X, TMP1, TMP1, Op->Access & 7);
+     if (!(Op->Access & 2)) and_(X, TMP2, TMP2, ~2ULL);
+     eor(X, TMP1, TMP1, TMP2);
+-    eor(X, TMP1, TMP1, Op->Access & 7);
++    if (!Fast) eor(X, TMP1, TMP1, Op->Access & 7);
++    if (Natural && !Op->Mirror) {
++      // Shift only the low log2(width) bits into the mismatch. OR cannot
++      // cancel any page or permission difference. Alignment implies containment.
++      orr(X, TMP1, TMP1, Addr, ARMEmitter::ShiftType::LSL, 64 - std::countr_zero(Width));
++    }
+     cbnz_OrRestart(X, TMP1, Reject);
+   };

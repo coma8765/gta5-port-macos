@@ -15,10 +15,11 @@ OPTIONS = ("GUARDLIT", "ENTRY_FAST", "FASTCUT", "CHECKPAGE", "SINGLE_ENTRY",
            "BYTE_ADD", "VECTOR_BOUNDS")
 
 
-def run(path, mode="", *, warm=False, multi="1", option=None):
+def run(path, mode="", *, warm=False, multi="1", option=None, tlb="0"):
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1",
                PS5_FEX_COVERAGE="0", PS5_FEX_PREFIX_POLLS="0", PS5_FEX_BANKS="1",
                PS5_FEX_MULTIBLOCK=multi, PS5_FEX_CHECKED_PLAN=str(path))
+    env["PS5_FEX_FAST_TLB"] = tlb
     env["PS5_FEX_TRAIN_EDGES"] = "0"
     for name in OPTIONS:
         env["PS5_FEX_" + name] = "1" if name == option else "0"
@@ -82,3 +83,15 @@ with tempfile.TemporaryDirectory() as folder:
         run(single)
     run(Path(folder) / "RAM_INLINE", option="BYTE_ADD")
     run(Path(folder) / "RAM_LIVE", option="VECTOR_BOUNDS")
+
+    if "--fast-tlb" in sys.argv[2:]:
+        # Without RAM_INLINE the switch is inert, including for plan identity.
+        run(plan, warm=True, tlb="1")
+        plain = Path(folder) / "RAM_INLINE"
+        fast = Path(folder) / "FAST_TLB"
+        run(fast, "train", option="RAM_INLINE", tlb="1")
+        run(fast, warm=True, option="RAM_INLINE", tlb="1")
+        run(plain, option="RAM_INLINE", tlb="1")
+        run(fast, option="RAM_INLINE")
+        run(plain, warm=True, option="RAM_INLINE")
+        run(fast, warm=True, option="RAM_INLINE", tlb="1")
