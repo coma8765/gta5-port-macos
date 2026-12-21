@@ -87,7 +87,11 @@ struct Planner {
             return {};
         }
         const Word soffset = ext >> 25;
-        const Address offset = (ext & 0x1fffff) + Address(soffset == 125 ? 0 : user(soffset));
+        // A varying offset has no exact host address here. Permit only
+        // bounded storage with a validated descriptor. The Metal consumer
+        // still has to prove its SPIR-V array-length guard independently.
+        const bool dynamic = storage && op >= 8 && soffset == 106;
+        const Address offset = (ext & 0x1fffff) + Address(soffset == 125 || dynamic ? 0 : user(soffset));
         const std::size_t bytes = width * sizeof(Word);
         if (offset % 4 || offset > UINT32_MAX) throw Error{"invalid_interval", pc};
         Range result{};
@@ -105,7 +109,7 @@ struct Planner {
             // must also cover the complete record used by first-draw capture.
             if (storage) {
                 result = {buffer.address(), std::size_t(offset + bytes)};
-                if (buffer.records() == 91)
+                if (dynamic || buffer.records() == 91)
                     result.bytes = buffer.size_bytes();
             }
         }
