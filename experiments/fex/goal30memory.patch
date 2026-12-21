@@ -6,7 +6,7 @@ index 69bebfe..50704e4 100644
    const auto PrevNumAllocations = Relocations.size();
 +  const auto PrevOpcodes = DebugData->GuestOpcodes.size();
 +  const auto PrevSubblocks = DebugData->Subblocks.size();
- 
+
 @@ -976,2 +978,6 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
    PendingJumpThunks.clear();
 +  DebugData->GuestOpcodes.resize(PrevOpcodes);
@@ -53,7 +53,7 @@ index 6302c6c..fcb7533 100644
 +#include "Interface/Core/JIT/DebugData.h"
  #include "Interface/IR/RegisterAllocationData.h"
 @@ -768,5 +769,46 @@ static void TraceCheckedAccess(const char* Kind, IR::OpSize Size) {
- 
+
 -// Keep both arms in one IR instruction. Test the final checked pointer,
 -// without modifying NZCV or assuming the guest offset implies alignment.
 -// Unaligned addresses retain the original LDR + DMB LD / DMB SY + STR.
@@ -183,7 +183,7 @@ index f0ea2f5..ee3861d 100644
 +#include <cstdio>
  #include <FEXCore/Debug/InternalThreadState.h>
 @@ -60,2 +61,163 @@ DEF_OP(Fence) {
- 
+
 +void Arm64JITCore::EmitCheckedSnapshot(const IR::IROp_Header& Header, unsigned First, uint64_t Snapshot, bool FlipCarry) {
 +  constexpr auto X = ARMEmitter::Size::i64Bit;
 +  constexpr auto SP = ARMEmitter::Reg::rsp;
@@ -476,7 +476,7 @@ index e168772..352829e 100644
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
 @@ -580,3 +580,8 @@
- 
+
 -      "GPR = CheckedAcquire OpSize:#Size, GPR:$Addr": {
 +      "GPR = CheckedTLB OpSize:#Size, GPR:$Addr, SSA:$TableOrValue, SSA:$V1, SSA:$V2, SSA:$V3, u64:$PCOffset, u32:$Suffix, u8:$Width, u8:$Access, u64:$Snapshot, i1:$FlipCarry, i1:$ScratchTable, u16:$Adjacent, u64:$Mirror": {
 +        "Desc": ["Return the checked host address or exit with the faulting guest state."],
@@ -495,7 +495,7 @@ index 3080975..2cc7217 100644
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -302,3 +302,4 @@ constexpr FlagInfo ClassifyConst(IROps Op) {
- 
+
 -  case OP_CHECKEDGUARD: return FlagInfo::Pack({.Read = FLAG_ALL});
 +  case OP_CHECKEDGUARD:
 +  case OP_CHECKEDTLB: return FlagInfo::Pack({.Read = FLAG_ALL});
