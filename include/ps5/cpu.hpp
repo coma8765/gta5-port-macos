@@ -39,10 +39,6 @@ struct GpuWriteRange {
 };
 struct Engine {
     virtual ~Engine() = default;
-    // Paused engine only. Load onto a freshly prepared guest and discard on error.
-    virtual void checkpoint_state(ps5::checkpoint::Archive&) {
-        throw std::runtime_error("unsupported_checkpoint_backend");
-    }
     virtual GuestMemory& memory() = 0;
     // Privileged loader and diagnostic access. Never pass Engine to services.
     // Page-aligned guest mappings. ELF PF_R=4, PF_W=2, PF_X=1.
@@ -89,6 +85,12 @@ struct Engine {
     virtual bool began_execution() const = 0;
     virtual void profile_frame(uint64_t) {}
     virtual void cancel() = 0;
+    // Prebuilt descriptor collectors use the original Engine slots through
+    // cancel(). Append new virtuals here to preserve those call sites.
+    // Paused engine only. Load onto a freshly prepared guest and discard on error.
+    virtual void checkpoint_state(ps5::checkpoint::Archive&) {
+        throw std::runtime_error("unsupported_checkpoint_backend");
+    }
 };
 std::unique_ptr<Engine> unicorn();
 std::unique_ptr<Engine> fexcore(bool aot = false);
