@@ -213,6 +213,7 @@ def score(args, peers, rss):
     run = args.output
     log = run / "stderr.log"
     lines = log.read_text().splitlines()
+    require("FEX_TIMING counters_only" not in lines, "counters-only runs cannot report engine time shares")
     require(not any(x.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")) for x in lines), "diagnostic execution is unscored")
     records = frames(log)
     require(len(records) == args.frames, "incomplete frames")
@@ -294,6 +295,7 @@ def coverage_report(args):
     lines = log.read_text().splitlines()
     require([x for x in lines if x.startswith("FEX_COVERAGE ")] ==
             [f"FEX_COVERAGE after={args.warmup} timing=excluded"], "wrong coverage boundary")
+    require("FEX_TIMING counters_only" not in lines, "counters-only runs cannot report engine time shares")
     require(not any(x.startswith(("FEX_REPLAY ", "RT_SHADER_REQUEST")) for x in lines),
             "unexpected replay or cold shader")
     check_backend(lines, "fexcore")

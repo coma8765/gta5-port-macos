@@ -627,7 +627,7 @@ struct FexExecutor::Impl {
     size_t retained_bucket = size_t(Decline::profit); // private adapter has no guest probe
     Cost* current{};
     std::optional<uint64_t> coverage_after;
-    bool primary_execution{}, banks{};
+    bool primary_execution{}, banks{}, detailed_timing{true};
     bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
@@ -1061,7 +1061,7 @@ struct FexExecutor::Impl {
         const auto initial = r.remaining;
         const auto entry = r.pc;
         bool train = false;
-        const auto start = now();
+        const auto start = detailed_timing ? now() : 0;
         bool imported = false;
 #ifdef FEXCORE_CHECKED_VEX_V1
         // Keep full YMM values across linked blocks, deadline polls and
@@ -1082,7 +1082,7 @@ struct FexExecutor::Impl {
                         throw std::runtime_error("fex_guest_export");
                 }
             }
-            const auto elapsed = now() - start;
+            const auto elapsed = detailed_timing ? now() - start : 0;
             native_ns += elapsed;
             if (profit && train) train_guest_span(r, entry, initial - r.remaining, elapsed);
             return boundary;
@@ -1157,9 +1157,9 @@ struct FexExecutor::Impl {
             frame.SynchronousFaultData = {};
             cpu.rip = r.pc;
             const auto compiled = run.CompiledBlocks;
-            const auto t = mach_absolute_time();
+            const auto t = detailed_timing ? mach_absolute_time() : 0;
             ctx->ExecuteThread(thread);
-            const auto ticks = mach_absolute_time() - t;
+            const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
             fex_ticks += ticks;
             ++calls;
             if (compiled == run.CompiledBlocks) ++hits;
@@ -1298,6 +1298,11 @@ struct FexExecutor::Impl {
             banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
             if (primary_execution) {
                 profit = false;
+                // Deadline polls and the outer engine timer are independent.
+                // Never disable clocks used to train the retention policy.
+                const auto* timing = std::getenv("PS5_FEX_TIMING");
+                detailed_timing = !timing || std::string_view(timing) != "0";
+                if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING counters_only\n");
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
                 hooks.run.PrecisePolls = true;
 #ifdef FEXCORE_CHECKED_PREFIX_POLLS_V1
@@ -1386,6 +1391,8 @@ void FexExecutor::invalidate() {
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
 #endif
 }
+
+bool FexExecutor::detailed_timing() const { return impl->detailed_timing; }
 
 bool FexExecutor::primary_execution() const { return impl->primary_execution; }
 

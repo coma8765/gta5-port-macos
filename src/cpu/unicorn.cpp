@@ -266,7 +266,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
     FexMemory* shared_memory{};
 protected:
     FexExecutor* executor{};
-    bool reenter{}, mixed_loop{}, single_fallback{};
+    bool reenter{}, mixed_loop{}, single_fallback{}, time_fallback{true};
     uint64_t fallback_start{}, reentry_pc{};
     std::array<uint64_t, 16> recent_exits{};
     unsigned exits_seen{};
@@ -1189,10 +1189,10 @@ public:
 #ifdef PS5_FEXCORE
             if (PrimaryFex && mixed_loop) {
                 const auto before = remaining;
-                auto start = Clock::now();
+                const auto start = time_fallback ? Clock::now() : Clock::time_point{};
                 result = resume_execution(retry_pc);
-                executor->record_fallback(before - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    Clock::now() - start).count());
+                executor->record_fallback(before - remaining, time_fallback ?
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count() : 0);
             } else if constexpr (PrimaryFex) {
                 FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline,
                                      bool(retire), exits_seen == 0};
@@ -1230,7 +1230,7 @@ public:
                 executor->select_fallback(run.decline, policy);
                 fallback_start = remaining;
                 reenter = false;
-                auto start = Clock::now();
+                const auto start = time_fallback ? Clock::now() : Clock::time_point{};
                 // dispatch has already materialized RIP, including at a
                 // rejected preflight. Reuse the current context directly.
                 // The existing TCG guard and ordinary hook both stop on
@@ -1240,8 +1240,8 @@ public:
                 remaining -= reserved;
                 result = resume_execution(std::nullopt);
                 remaining += reserved;
-                executor->record_fallback(fallback_start - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    Clock::now() - start).count());
+                executor->record_fallback(fallback_start - remaining, time_fallback ?
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count() : 0);
                 if (gpu_failure) std::rethrow_exception(gpu_failure);
                 if (reserved && remaining == reserved && result == UC_ERR_OK && reason == Reason::budget) {
                     // Only a consumed slice can restart the dispatcher.
@@ -1489,6 +1489,7 @@ public:
     }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
+        time_fallback = native.detailed_timing();
         single_fallback = native.primary_execution() || native.enable_coverage(0);
         enable_batches(rosetta::Backend::arm64);
         enable_native_blocks();
