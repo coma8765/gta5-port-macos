@@ -13,7 +13,7 @@ int main() {
     auto ref = unicorn(), trial = fexcore();
     for (auto* cpu : {ref.get(), trial.get()}) {
         cpu->map(code, 4096, 5);
-        cpu->map(data, 4096, 6);
+        cpu->map(data, 16384, 6);
         cpu->map(stack, 4096, 6);
     }
     unsigned frame = 0;
@@ -28,7 +28,7 @@ int main() {
             std::array<uint8_t,3> initial{0xaa,0xaa,0xaa};
             for (auto* cpu : {ref.get(), trial.get()}) {
                 cpu->write(data+4093, initial);
-                if (fault) cpu->protect_data(data,4096,4);
+                if (fault) cpu->protect_data(data,16384,4);
             }
             Registers r{.rip=pc,.rsp=stack+4096,.rdi=i==3 ? 1ULL<<63 : uint64_t(i==2),
                         .rsi=uint64_t(i==1 || i==3),.rdx=1,.r9=data+4084};
@@ -53,7 +53,7 @@ int main() {
                 outcomes |= 1u << x[1];
                 step(Reason::service);
             } else {
-                for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(data,4096,6);
+                for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(data,16384,6);
             }
         }
         if (outcomes!=3) throw std::runtime_error("SETcc missing outcome");
