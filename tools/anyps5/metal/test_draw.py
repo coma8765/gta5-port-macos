@@ -96,8 +96,8 @@ OpFunctionEnd
         assemble(assembler, vertex(1), vs)
         assemble(assembler, fragment, ps)
 
-        def draw(v=vs, p=ps, reject=None):
-            r = subprocess.run([tool, v, p, tmp], capture_output=True)
+        def draw(v=vs, p=ps, reject=None, flags=()):
+            r = subprocess.run([tool, *flags, v, p, tmp], capture_output=True)
             if r.returncode == 77:
                 sys.exit(77)
             if reject:
@@ -112,6 +112,10 @@ OpFunctionEnd
             ps.with_suffix(".push").write_bytes(struct.pack("<f", factor))
             expected = (factor, 0., factor, 0.)
             assert draw() == [expected if i//8+i%8 < 7 else (0.,)*4 for i in range(64)]
+        ps.with_suffix(".push").write_bytes(struct.pack("<f", 0.))
+        assert draw(flags=("--clear-sentinel",)) == [
+            (0.,)*4 if i//8+i%8 < 7 else (.25,.5,.75,1.) for i in range(64)]
+        ps.with_suffix(".push").write_bytes(struct.pack("<f", factor))
         # Two independent outputs must be returned in increasing MRT order.
         dual = (fragment.replace('%attr %color', '%attr %color %other')
                 .replace('OpDecorate %color Location 0', 'OpDecorate %color Location 0\nOpDecorate %other Location 1')

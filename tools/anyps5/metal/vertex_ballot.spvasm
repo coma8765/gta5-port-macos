@@ -1,0 +1,40 @@
+OpCapability Shader
+OpCapability GroupNonUniform
+OpCapability GroupNonUniformBallot
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %lane %position
+OpDecorate %lane BuiltIn SubgroupLocalInvocationId
+OpDecorate %position BuiltIn Position
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%bool = OpTypeBool
+%mask = OpTypeVector %uint 4
+%float = OpTypeFloat 32
+%v4 = OpTypeVector %float 4
+%input = OpTypePointer Input %uint
+%output = OpTypePointer Output %v4
+%lane = OpVariable %input Input
+%position = OpVariable %output Output
+%scope = OpConstant %uint 3
+%limit = OpConstant %uint 37
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %uint %lane
+%x = OpConvertUToF %float %id
+%a = OpULessThan %bool %id %limit
+%b = OpLogicalNot %bool %a
+%m = OpGroupNonUniformBallot %mask %scope %a
+%n = OpGroupNonUniformBallot %mask %scope %b
+%low = OpCompositeExtract %uint %m 0
+%high = OpCompositeExtract %uint %m 1
+%inv = OpCompositeExtract %uint %n 1
+%lo = OpBitCount %uint %low
+%y = OpConvertUToF %float %lo
+%z = OpConvertUToF %float %high
+%cnt = OpBitCount %uint %inv
+%w = OpConvertUToF %float %cnt
+%pos = OpCompositeConstruct %v4 %x %y %z %w
+OpStore %position %pos
+OpReturn
+OpFunctionEnd

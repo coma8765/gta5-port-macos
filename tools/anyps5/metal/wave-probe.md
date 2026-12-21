@@ -32,7 +32,8 @@ draw registers.
 Of the 96 primitive modules, 46 are ordinary vertex functions. All 50
 subgroup kernels compiled but required wave64 on a 32-lane device and
 had two to six unbound input resources. Of those, 46 also used physical
-addressing. No archive kernel was dispatched.
+addressing. This width probe did not dispatch archive kernels. See
+[wave64 vertex capture](wave-dispatch.md) for two-group execution.
 
 For a compile-only comparison, use a separate output directory.
 

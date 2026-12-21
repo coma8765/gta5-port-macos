@@ -24,7 +24,7 @@ inline std::vector<uint32_t> load_module(const char* file) {
     return words;
 }
 
-inline std::string translate(spirv_cross::CompilerMSL& compiler) {
+inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_vertices = false) {
     const auto entries = compiler.get_entry_points_and_stages();
     if (entries.size() != 1) throw std::runtime_error("expected one entry point");
     const auto model = entries.front().execution_model;
@@ -41,14 +41,14 @@ inline std::string translate(spirv_cross::CompilerMSL& compiler) {
     // vertex-to-buffer kernel ABI for such modules, retaining subgroup ops.
     compiler.update_active_builtins();
     const bool kernel = model == spv::ExecutionModelVertex &&
-        compiler.has_active_builtin(spv::BuiltInSubgroupLocalInvocationId, spv::StorageClassInput);
+        (capture_vertices || compiler.has_active_builtin(spv::BuiltInSubgroupLocalInvocationId, spv::StorageClassInput));
     options.vertex_for_tessellation = kernel;
     compiler.set_msl_options(options);
     return compiler.compile();
 }
 
-inline id<MTLFunction> lower(id<MTLDevice> device, spirv_cross::CompilerMSL& compiler) {
-    const auto source = translate(compiler);
+inline id<MTLFunction> compile_source(id<MTLDevice> device, spirv_cross::CompilerMSL& compiler,
+                                      const std::string& source) {
     const auto model = compiler.get_execution_model();
     const bool kernel = compiler.get_msl_options().vertex_for_tessellation;
     auto opts = [MTLCompileOptions new];
@@ -70,5 +70,9 @@ inline id<MTLFunction> lower(id<MTLDevice> device, spirv_cross::CompilerMSL& com
                                      MTLFunctionTypeVertex : MTLFunctionTypeFragment))
         throw std::runtime_error("missing Metal stage entry");
     return fn;
+}
+
+inline id<MTLFunction> lower(id<MTLDevice> device, spirv_cross::CompilerMSL& compiler) {
+    return compile_source(device,compiler,translate(compiler));
 }
 }

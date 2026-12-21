@@ -102,12 +102,15 @@ int play(const char* path, Mode mode, Report& report, Address descriptors) {
 
 #ifdef PS5_ARCHIVE_SPIRV
 int archive_draw_main(int, char**);
+int archive_wave_main(int, char**);
 #endif
 
 int main(int argc, char** argv) {
 #ifdef PS5_ARCHIVE_SPIRV
     if (argc >= 2 && std::string_view(argv[1]) == "--probe-spirv")
         return archive_draw_main(argc-1,argv+1);
+    if (argc >= 2 && std::string_view(argv[1]) == "--probe-vertex-wave")
+        return archive_wave_main(argc-1,argv+1);
 #endif
 #ifdef PS5_ARCHIVE_METAL
     if (argc == 3 && std::string_view(argv[2]) == "--probe-graphics")

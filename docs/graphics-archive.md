@@ -167,26 +167,24 @@ Use --render for supported captured frames.
 
 ### Compatibility matrix
 
-The [AnyPS5 backend](../tools/anyps5/archive-spirv.md) uses a generated
-wave64 registration profile. Its [Metal check](../tools/anyps5/metal/compile-modules.md)
-compiles individual functions with SPIRV-Cross. The [draw bridge](../tools/anyps5/metal/execution.md)
-executes compatible pairs in gpu_replay. Both readback columns count
-records with exact pixel comparisons under generated inputs. The two paths
-overlap on 221 records. Together they verify 273 distinct records.
+Each readback counts a record with at least one matching GPU export or
+attachment under generated inputs on an Apple M3 Pro. The archive has
+932 records including two repeated pixel allocation hashes. All 222
+direct checks overlap the AnyPS5 column. The previous union was 273.
 
-| Stage | SPIR-V validated | Metal functions | Bridge plans | AnyPS5 readback | Direct readback |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Primitive | 96 | 46 vertex + 50 kernels | 19 | 15 | 11 |
-| Pixel | 836 | 836 fragment | 382 | 257 | 211 |
-| Total | 932 | 932 | 401 | 272 | 222 |
+| Stage | Validated SPIR-V | Metal functions | AnyPS5 readback | Direct readback |
+| --- | ---: | ---: | ---: | ---: |
+| Primitive | 96 | 46 vertex + 50 kernels | 96 | 11 |
+| Pixel | 836 | 836 fragment | 836 | 211 |
+| Total | 932 | 932 | 932 | 222 |
 
-The archive contains 932 records, including two repeated pixel allocation
-hashes. A plan describes an interface. It still needs compatible stages,
-inputs and device support. Of the 531 rejected profiles, 458 require wave
-execution, 73 use physical addressing.
-These are first rejections. A module can have several blockers.
-The [wave probe](../tools/anyps5/metal/wave-probe.md) checks the host width.
-No original vertex kernel was dispatched.
+The [AnyPS5 backend](../tools/anyps5/archive-spirv.md) feeds the
+[draw bridge](../tools/anyps5/metal/execution.md). We checked 15 primitive
+records through draws and 81 via [vertex capture](../tools/anyps5/metal/wave-dispatch.md),
+including 73 with [physical reads](../tools/anyps5/metal/physical-reads.md).
+For pixels we used 379 ordinary draws and 457 [sparse quad](../tools/anyps5/metal/wave-quad.md)
+probes. See the [uniform reference](../tools/anyps5/metal/uniform-reference.md)
+for the subset checked by instruction interpretation.
 
 The direct decoder first rejects 42 primitive records at SBfeU32 and 25 at
 SNop. The most frequent pixel rejections are SMovB32 (110), VCvtU32F32
@@ -208,13 +206,19 @@ probes used native multisample textures. A write-only image probe varied
 its buffer inputs. These are separate invocation profiles. They do not
 establish the original render state.
 
-The FP32 value immediately below one truncates to 0.99951171875 in FP16.
-Instruction-level checks accounted for this in 2178452, 2190101, 2191232
-and 2193722. In 4263118 only the direct translation matched the reference.
-The AnyPS5 trigonometric path differed by one half step in green and blue.
-2076621 produced only clear values and two array slice tests established
-only that output varied. None counts as exact on the AnyPS5 path.
+#### Limits of the checks
 
-659 records lack exact readback on either path. The archive does not
-establish original pairings, draw-time resources or reference pixels for
-a gameplay frame.
+Some inputs take an early exit or export zero against a distinct clear
+color. Nine quad checks needed full triangle coverage. For 138367, 157322,
+196756, 197801, 311932 and 314661 we checked the initial zero color export.
+Later stores and atomics remain unverified.
+
+Other inputs expose differences. At 2426669 the values 0.125, 0.5 and 1
+matched, while 2 differed by one FP32 step. For 4263118 the AnyPS5 path
+matched at 0.125 and 0.25 but differed by one FP16 step at 0.5. Other
+examples include half precision differences at 1685449 and 2332458 and
+signed zero at 886603. At 1813924 and 1882502 zero bounds passed but
+alternate comparison-depth fixtures produced Metal errors.
+
+These results leave general input equivalence, fully populated fragment
+waves, original stage pairings, draw-time resources and gameplay pixels open.

@@ -61,7 +61,7 @@ def lower(text):
     return "\n".join(output) + "\n"
 
 
-def convert(source, destination, tools):
+def convert(source, destination, tools, transform=lower):
     target = ["--target-env", "vulkan1.1"]
     def tool(name):
         return str(tools/name) if tools else name
@@ -69,9 +69,9 @@ def convert(source, destination, tools):
     text = subprocess.check_output([tool("spirv-dis"), "--raw-id", "--no-header",
                                     "--no-indent", source], text=True)
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp)/"layers.spv"
+        path = Path(tmp)/"converted.spv"
         subprocess.run([tool("spirv-as"), *target, "--preserve-numeric-ids", "-o", path, "-"],
-                       input=lower(text), text=True, check=True)
+                       input=transform(text), text=True, check=True)
         subprocess.run([tool("spirv-val"), *target, path], check=True)
         # Keep compiler-owned runtime data paired with this invocation.
         files = [source.with_suffix(s) for s in (".push", ".data") if source.with_suffix(s).exists()]

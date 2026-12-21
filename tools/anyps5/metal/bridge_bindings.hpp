@@ -25,12 +25,14 @@ struct Bindings {
 struct Plan {
     std::array<size_t,31> bytes{};
     std::array<bool,128> textures{};
+    std::array<bool,128> depth_inputs{};
     std::array<MTLTextureType,128> texture_types = [] {
         std::array<MTLTextureType,128> types;
         types.fill(MTLTextureType2D);
         return types;
     }();
     std::array<bool,16> samplers{};
+    int fault = -1, pages = -1, heap = -1;
     int size_table = -1;
     int image_output = -1;
     bool vertex{}, kernel{};
@@ -92,7 +94,8 @@ inline size_t data_bytes(std::span<const uint32_t> words, uint32_t root) {
             if ((op == spv::OpEntryPoint && j == 0) ||
                 (op == spv::OpTypeVector && j == 2) ||
                 (op == spv::OpCapability && j == 0) ||
-                (op == spv::OpTypeInt && j == 1) ||
+                ((op == spv::OpTypeInt || op == spv::OpTypeFloat) && j == 1) ||
+                (op == spv::OpExecutionMode && j >= 1) ||
                 (op == spv::OpExtInst && j == 3) ||
                 (op == spv::OpImageFetch && j == 4)) continue;
             if (x[j] == root) {
@@ -345,9 +348,23 @@ inline Plan reflect(spirv_cross::CompilerMSL& compiler, std::span<const uint32_t
                             compiler.get_decoration(r.id,spv::DecorationBinding) == (p.vertex ? 62u : 127u),
                             "unexpected shader_data ABI");
         }
-        require_binding(data || !runtime || (!push && p.size_table >= 0 && compiler.buffer_requires_array_length(r.id)),
+        // Logical physical_reads.py ABI. Only trusted validated modules.
+        const auto& name = compiler.get_name(r.id);
+        const bool fault = !push && name == "fault_buffer";
+        const bool pages = !push && name == "bda_pagetable";
+        const bool heap = !push && name == "bda_heap";
+        const bool flat = !push && name == "flattened_srt" && !compiler.buffer_requires_array_length(r.id);
+        if (fault || pages || heap || flat) {
+            const auto binding = fault ? 60u : pages ? 59u : heap ? 63u : p.vertex ? 61u : 126u;
+            require_binding((p.vertex || flat) && runtime && compiler.get_type(r.type_id).array.empty() &&
+                            compiler.get_decoration(r.id,spv::DecorationDescriptorSet) == (p.vertex ? 0u : 1u) &&
+                            compiler.get_decoration(r.id,spv::DecorationBinding) == binding &&
+                            compiler.has_decoration(r.id,spv::DecorationNonWritable) == !fault,
+                            "unexpected physical read ABI");
+        }
+        require_binding(fault || flat || data || !runtime || (!push && p.size_table >= 0 && compiler.buffer_requires_array_length(r.id)),
                         "runtime buffer lacks array length");
-        const size_t minimum = data ? data_bytes(module,r.id) :
+        const size_t minimum = fault ? 36 : pages ? 16 : heap ? 8 : (data || flat) ? data_bytes(module,r.id) :
                                runtime ? 4 : compiler.get_declared_struct_size(block);
         require_binding(minimum && minimum <= UINT32_MAX, "invalid declared buffer size");
         slots(r, p.bytes.size(), [&](unsigned slot) {
@@ -361,6 +378,11 @@ inline Plan reflect(spirv_cross::CompilerMSL& compiler, std::span<const uint32_t
                 require_binding(p.data < 0 && p.push < 0, "duplicate shader_data");
                 p.data = int(slot);
             }
+            if (fault || pages || heap) {
+                auto& dest = fault ? p.fault : pages ? p.pages : p.heap;
+                require_binding(dest < 0, "duplicate physical buffer");
+                dest = int(slot);
+            }
             p.bytes[slot] = minimum;
             p.runtime[slot] = runtime && !data;
         });
@@ -368,6 +390,8 @@ inline Plan reflect(spirv_cross::CompilerMSL& compiler, std::span<const uint32_t
     for (const auto& r : res.push_constant_buffers) buffer(r,true);
     for (const auto& r : res.storage_buffers) buffer(r,false);
     for (const auto& r : res.uniform_buffers) buffer(r,false);
+    require_binding((p.pages >= 0) == (p.heap >= 0) && (p.fault >= 0) == (p.heap >= 0),
+                    "incomplete physical read ABI");
     std::unordered_map<unsigned,unsigned> image_slots;
     // One private-to-the-draw, write-only logical output. Never import a
     // guest pointer or alias the input texture slots for the diagnostic.
@@ -398,7 +422,8 @@ inline Plan reflect(spirv_cross::CompilerMSL& compiler, std::span<const uint32_t
         const auto& image = compiler.get_type(r.type_id).image;
         // Descriptor array length and per-descriptor image layers are
         // independent. All expanded slots have the same reflected shape.
-        require_binding(!image.depth && (!image.ms || (image.dim == spv::Dim2D && !image.arrayed)) &&
+        require_binding((!image.depth || (!image.ms && image.dim==spv::Dim2D)) &&
+                        (!image.ms || (image.dim == spv::Dim2D && !image.arrayed)) &&
                         (image.dim == spv::Dim2D || (image.dim == spv::Dim3D && !image.arrayed)) &&
                         compiler.get_type(image.type).basetype == SPIRType::Float,
                         "unsupported sampled image shape");
@@ -411,6 +436,7 @@ inline Plan reflect(spirv_cross::CompilerMSL& compiler, std::span<const uint32_t
             image_slots.emplace(r.id,i);
             p.textures[i] = true;
             p.texture_types[i] = type;
+            p.depth_inputs[i] = image.depth;
         });
     }
     for (const auto& r : res.separate_samplers) {
@@ -454,7 +480,8 @@ inline std::string describe(const Plan& p) {
     std::string text = p.kernel ? "vertex-kernel" : p.vertex ? "vertex" : "fragment";
     for (int i = 0; i < int(p.bytes.size()); ++i) {
         if (!p.bytes[i]) continue;
-        text += (i == p.push ? " push" : i == p.data ? " data" : " buffer") + std::to_string(i) + ">=" +
+        text += (i == p.push ? " push" : i == p.data ? " data" : i == p.heap ? " heap" :
+                 i == p.pages ? " pages" : i == p.fault ? " fault" : " buffer") + std::to_string(i) + ">=" +
                 std::to_string(p.bytes[i]) + (p.runtime[i] ? "+4n" : "");
     }
     if (p.image_output >= 0) text += " image-output" + std::to_string(p.image_output);
@@ -464,6 +491,7 @@ inline std::string describe(const Plan& p) {
         if (p.textures[i]) {
             text += " texture" + std::to_string(i);
             if (p.selectors[i]) text += "[map=" + std::to_string(p.selectors[i]) + "]";
+            if (p.depth_inputs[i]) text += "[depth32]";
             if (p.texture_types[i] == MTLTextureType2DArray) text += "[2d-array]";
             if (p.texture_types[i] == MTLTextureType3D) text += "[3d]";
             if (p.texture_types[i] == MTLTextureType2DMultisample)
@@ -478,6 +506,30 @@ inline std::string describe(const Plan& p) {
 // Supply the logical byte length, without allocator padding. ArrayLength
 // is a compiler ABI requirement. Its presence alone does not prove that
 // every access in arbitrary SPIR-V is guarded. Use verified modules only.
+// Called only before submission or after completion. Never consume output
+// from a draw with unresolved physical reads.
+inline void check_faults(const Plan& p, const Bindings& b) {
+    if (p.fault < 0) return;
+    auto f = b.buffers[p.fault];
+    require_binding(f && f.length == 36 && f.contents &&
+                    !static_cast<const uint32_t*>(f.contents)[7], "physical read fault");
+}
+
+inline void validate_pages(std::span<const uint32_t> table, size_t heap_bytes) {
+    require_binding(table.size() >= 4 && table[0] == 1 && table[2] == 32 && !table[3] &&
+                    (table.size()-4)%8 == 0 && table[1] == (table.size()-4)/8,
+                    "invalid physical table header");
+    uint64_t end = 0;
+    for (size_t i = 4; i < table.size(); i += 8) {
+        auto field = [&](size_t j) { return table[i+j] | (uint64_t(table[i+j+1]) << 32); };
+        auto start = field(0), limit = field(2), offset = field(4);
+        require_binding(start >= end && limit > start && offset >= 4 &&
+                        offset <= heap_bytes && limit-start <= heap_bytes-offset &&
+                        table[i+6] == 1 && !table[i+7], "invalid physical read range");
+        end = limit;
+    }
+}
+
 inline std::array<uint32_t,31> validate(const Plan& p, const Bindings& b, id<MTLDevice> device = nil) {
     std::array<uint32_t,31> lengths{};
     for (unsigned i = 0; i < p.bytes.size(); ++i) {
@@ -489,6 +541,15 @@ inline std::array<uint32_t,31> validate(const Plan& p, const Bindings& b, id<MTL
                         !(buffer.length % 4), "invalid shared buffer " + std::to_string(i));
         lengths[i] = uint32_t(buffer.length);
     }
+    if (p.heap >= 0) {
+        require_binding(p.fault >= 0 && p.pages >= 0, "missing physical read buffers");
+        for (unsigned i = 0; i < p.bytes.size(); ++i)
+            if (p.bytes[i] && int(i) != p.fault)
+                require_binding(b.buffers[i] != b.buffers[p.fault], "aliased fault buffer");
+        check_faults(p,b);
+        validate_pages({static_cast<const uint32_t*>(b.buffers[p.pages].contents),
+                        size_t(lengths[p.pages]/4)}, lengths[p.heap]);
+    }
     for (unsigned i = 0; i < p.textures.size(); ++i) {
         if (!p.textures[i]) continue;
         auto t = b.textures[i];
@@ -499,7 +560,8 @@ inline std::array<uint32_t,31> validate(const Plan& p, const Bindings& b, id<MTL
         } else require_binding(t.sampleCount == 1, "unexpected sample count");
         require_binding(t && (!device || t.device == device) && t.textureType == p.texture_types[i] &&
                         (t.usage == MTLTextureUsageUnknown || (t.usage & MTLTextureUsageShaderRead)) &&
-                        (t.pixelFormat == MTLPixelFormatRGBA8Unorm || t.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+                        (p.depth_inputs[i] ? t.pixelFormat == MTLPixelFormatDepth32Float :
+                         t.pixelFormat == MTLPixelFormatRGBA8Unorm || t.pixelFormat == MTLPixelFormatBGRA8Unorm ||
                          t.pixelFormat == MTLPixelFormatRGBA16Float || t.pixelFormat == MTLPixelFormatRGBA32Float ||
                          t.pixelFormat == MTLPixelFormatR8Unorm || t.pixelFormat == MTLPixelFormatR32Float),
                         "invalid sampled texture " + std::to_string(i));

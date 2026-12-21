@@ -90,9 +90,10 @@ does not simulate multisample rasterization.
 The diagnostic uses normalized nearest clamp
 and one mip. Other sampler states require explicit bindings in the API.
 
-The probe submits a single non-indexed triangle with IDs 0, 1, 2. Each
-color attachment starts transparent. Output is one 1024-byte row-major
-8 by 8 RGBA32Float plane per target in increasing MRT order. For depth-only exports the output is 64
+The probe submits a single non-indexed triangle with IDs 0, 1, 2. By default each
+color attachment starts transparent. With `--clear-sentinel` it starts at
+RGBA (0.25, 0.5, 0.75, 1). Output is one 1024-byte row-major
+8 by 8 RGBA32Float plane per target in increasing MRT order. Depth follows all color planes as 64
 little-endian Depth32Float values, cleared to one with comparison always.
 The private depth attachment transfers once to a shared buffer. A single
 write-only float 2D image produces one zero-cleared RGBA32Float plane.
@@ -134,12 +135,9 @@ still require trusted bounds-checked code. For immutable shader_data the
 probe checks constant word accesses against the supplied byte extent.
 Keep all inputs immutable throughout execution, including across stages.
 
-The diagnostic rejects physical addressing, unresolved vertex fetch,
-unsupported layouts and wave-sensitive code. A narrow fragment exception
-checks a uniform ballot reduced to a boolean any test on an immutable
-condition. A second accepted pattern consumes the ballot only for a
-fragment kill with helper invocation handling. Neither proof can justify arbitrary lane masks or shuffles. The device
-must support the complete render pipeline. Original wave64 vertex kernels
-need additional scheduling, input and output support before dispatch.
-A successful diagnostic draw provides evidence only for its selected
-state and reference values.
+The default draw rejects unresolved physical addresses, vertex fetches,
+unsupported layouts and unproven wave behavior. Narrow exceptions cover
+uniform ballot tests and a checked fragment kill. Separate opt-in probes
+support [sparse fragment quads](wave-quad.md) and [wave64 vertex capture](wave-dispatch.md)
+with [checked physical reads](physical-reads.md). A matching readback
+covers only the supplied state and compared outputs.

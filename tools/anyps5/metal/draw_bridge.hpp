@@ -4,6 +4,7 @@
 #include <span>
 #include <type_traits>
 #include "uniform_vote.hpp"
+#include "wave_quad.hpp"
 
 namespace bridge {
 // Only trusted, validated modules. Reject guest address dereferences and
@@ -32,9 +33,10 @@ struct Stage {
     Plan plan;
     unsigned targets;
     bool depth = false;
+    bool quad = false;
 };
 
-inline unsigned require_interface(spirv_cross::CompilerMSL& compiler, bool vertex) {
+inline unsigned require_interface(spirv_cross::CompilerMSL& compiler, bool vertex, bool quad=false) {
     const auto model = vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
     require_binding(compiler.get_execution_model() == model &&
                     compiler.get_specialization_constants().empty(), "stage or specialization mismatch");
@@ -47,7 +49,10 @@ inline unsigned require_interface(spirv_cross::CompilerMSL& compiler, bool verte
     compiler.update_active_builtins();
     const bool depth = compiler.has_active_builtin(spv::BuiltInFragDepth,spv::StorageClassOutput);
     const bool store = !res.storage_images.empty();
-    require_binding(unsigned(count != 0) + depth + store == 1 && count <= 8,
+    // A discard-only fragment has no color export. In quad diagnostics
+    // read the surviving interpolated depth from the depth attachment.
+    if (quad && !count && !depth && !store) return 0;
+    require_binding((store != (count != 0 || depth)) && count <= 8,
                     "expected color, depth or image output");
     if (store)
         require_binding(compiler.has_active_builtin(spv::BuiltInFragCoord,spv::StorageClassInput),
@@ -66,24 +71,27 @@ inline unsigned require_interface(spirv_cross::CompilerMSL& compiler, bool verte
     return count;
 }
 
-inline Stage prepare(id<MTLDevice> device, std::vector<uint32_t> words, bool vertex) {
-    check_draw_profile(words);
+inline Stage prepare(id<MTLDevice> device, std::vector<uint32_t> words, bool vertex, int quadBase=-1) {
+    if (quadBase>=0) words=wave_quad(words,quadBase);
+    else check_draw_profile(words);
     spirv_cross::CompilerMSL compiler(words);
-    auto targets = require_interface(compiler,vertex);
+    auto targets = require_interface(compiler,vertex,quadBase>=0);
     auto fn = lower(device,compiler);
     auto plan = reflect(compiler,words);
+    require_binding(quadBase<0 || plan.image_output<0, "wave quad image store unsupported");
     require_binding(!plan.kernel, "vertex kernel requires separate dispatch");
-    return {fn,plan,targets,!vertex && !targets && plan.image_output < 0};
+    return {fn,plan,targets,!vertex && plan.image_output < 0 && (!targets || compiler.has_active_builtin(spv::BuiltInFragDepth,spv::StorageClassOutput)),quadBase>=0};
 }
 
 constexpr unsigned extent = 8;
 using Readback = std::array<float,extent*extent*4>;
 template<class T = float>
 inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, const Bindings& vb,
-                        const Stage& ps, const Bindings& pb) {
+                        const Stage& ps, const Bindings& pb, bool clearSentinel = false) {
+    require_binding(!clearSentinel || ps.targets, "clear sentinel requires color targets");
     static_assert(std::is_same_v<T,float> || std::is_same_v<T,Readback>);
     if constexpr (std::is_same_v<T,Readback>)
-        require_binding(ps.targets != 0, "expected color targets");
+        require_binding(ps.targets != 0 && !ps.depth, "expected color-only targets");
     require_binding(vs.plan.vertex && !ps.plan.vertex, "invalid stage pair");
     validate(vs.plan,vb,device);
     validate(ps.plan,pb,device);
@@ -91,7 +99,7 @@ inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, cons
     desc.vertexFunction = vs.function;
     desc.fragmentFunction = ps.function;
     const bool store = ps.plan.image_output >= 0;
-    require_binding(unsigned(ps.targets != 0) + store + ps.depth == 1 && ps.targets <= 8,
+    require_binding((store != (ps.targets != 0 || ps.depth)) && ps.targets <= 8,
                     "invalid target count");
     if (ps.depth) desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     for (unsigned i = 0; i < ps.targets; ++i)
@@ -109,7 +117,8 @@ inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, cons
         color.texture = [device newTextureWithDescriptor:td];
         require_binding(color.texture != nil, "target allocation failed");
         color.loadAction = MTLLoadActionClear;
-        color.clearColor = MTLClearColorMake(0,0,0,0);
+        color.clearColor = clearSentinel ? MTLClearColorMake(0.25,0.5,0.75,1)
+                                         : MTLClearColorMake(0,0,0,0);
         color.storeAction = MTLStoreActionStore;
     }
     id<MTLTexture> image = nil;
@@ -141,15 +150,24 @@ inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, cons
     auto queue = [device newCommandQueue];
     auto cmd = [queue commandBuffer];
     require_binding(cmd != nil, "allocation failed");
-    auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
-    require_binding(enc != nil, "encoder failed");
-    [enc setRenderPipelineState:state];
-    if (ps.depth) [enc setDepthStencilState:depthState];
-    if (store) [enc setFragmentTexture:image atIndex:ps.plan.image_output];
-    bind(vs.plan,vb,enc);
-    bind(ps.plan,pb,enc);
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
+    // Distinct passes keep the Metal driver from coalescing fragments of
+    // different guest waves. Preserve previously rendered pixels via load.
+    const unsigned step = ps.quad ? 2 : extent;
+    for (unsigned y=0; y<extent; y+=step) for (unsigned x=0; x<extent; x+=step) {
+        if ((x || y) && ps.depth) pass.depthAttachment.loadAction = MTLLoadActionLoad;
+        if (x || y) for (unsigned i=0; i<ps.targets; ++i)
+            pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
+        auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        require_binding(enc != nil, "encoder failed");
+        [enc setRenderPipelineState:state];
+        if (ps.depth) [enc setDepthStencilState:depthState];
+        if (store) [enc setFragmentTexture:image atIndex:ps.plan.image_output];
+        bind(vs.plan,vb,enc);
+        bind(ps.plan,pb,enc);
+        if (ps.quad) [enc setScissorRect:MTLScissorRect{x,y,2,2}];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    }
     if (ps.depth) {
         // Metal depth attachments require private storage. Read back the
         // actual depth plane to shared memory in the same command buffer.
@@ -164,13 +182,15 @@ inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, cons
     [cmd commit];
     [cmd waitUntilCompleted];
     require_binding(cmd.status == MTLCommandBufferStatusCompleted, "Metal execution failed");
-    if (ps.depth) {
-        const auto* data = static_cast<const float*>(depth.contents);
-        if constexpr (std::is_same_v<T,float>) return {data,data+extent*extent};
-        else throw std::runtime_error("unexpected depth output");
-    }
+    check_faults(vs.plan,vb);
+    check_faults(ps.plan,pb);
     const unsigned planes = store ? 1 : ps.targets;
-    std::vector<T> result(planes * (std::is_same_v<T,float> ? extent*extent*4 : 1));
+    // Flat readback appends depth after all RGBA planes.
+    std::vector<T> result(std::is_same_v<T,float> ? (planes*4+unsigned(ps.depth))*extent*extent : planes);
+    if constexpr (std::is_same_v<T,float>) {
+        if (ps.depth)
+            std::memcpy(result.data()+planes*4*extent*extent,depth.contents,extent*extent*sizeof(float));
+    }
     for (unsigned i = 0; i < planes; ++i) {
         auto source = store ? image : pass.colorAttachments[i].texture;
         float* dst;
