@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import runpy
 
 
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "fex_goal30.py"
@@ -20,6 +21,19 @@ ON = BASE + "\n".join(MARKERS) + "\n"
 
 
 class ActivationTests(unittest.TestCase):
+    def test_explicit_counters_only(self):
+        check = runpy.run_path(str(TOOL))["check"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "on.log"
+            marker = "FEX_TIMING counters_only\n"
+            path.write_text(ON + marker)
+            check(path, True, counters_only=True)
+            for invalid in (ON, ON + marker * 2, ON + "FEX_TIMING other\n",
+                            ON + marker + "FEX_ADMIT 1\n", BASE + marker):
+                path.write_text(invalid)
+                with self.assertRaises(SystemExit):
+                    check(path, True, counters_only=True)
+
     def verify(self, off=BASE, on=ON, *, accepted=False):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / name for name in ("off.log", "on.log")]

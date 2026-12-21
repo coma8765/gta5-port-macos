@@ -9,6 +9,8 @@ directory on all runs. Shader preparation stays disabled and misses fail scoring
 The existing RT_FRAME unicorn_us field measures the entire CPU engine interval.
 For FEX runs, gameplay.json also reports fex_elapsed from steady fex_ns
 deltas, including first-use calls and any compilation inside the timer.
+Use --counters-only with the JIT to measure outer CPU time without detailed
+FEX timers. This diagnostic writes counters-only.json instead of gameplay.json.
 """
 
 import argparse
@@ -95,10 +97,15 @@ def fallback_report(start, end, record, frames=None):
     return report
 
 
-def check_backend(lines, backend):
+def check_backend(lines, backend, *, counters_only=False):
     selected = [line for line in lines if line.startswith("CPU_BACKEND ")]
     records = [json.loads(line[10:]) for line in lines if line.startswith("FEX_STATS ")]
     reasons = fallback_rows(lines)
+    markers = [line for line in lines if line.startswith("FEX_TIMING")]
+    if counters_only:
+        require(backend == "fexcore", "counters-only requires the FEX JIT")
+    else:
+        require(not markers, "counters-only runs cannot report engine time shares")
     if backend == "unicorn":
         require(not reasons and not records and all(x == "CPU_BACKEND unicorn" for x in selected),
                 "unexpected backend in control")
@@ -113,10 +120,31 @@ def check_backend(lines, backend):
         require("total" in reasons, "missing launch fallback totals")
         validate_fallback(reasons["total"], record, "launch")
         record["fallback_reasons"] = fallback_report({}, reasons["total"], record)
+    if counters_only:
+        require(markers == ["FEX_TIMING counters_only", f"FEX_TIMING_SKIPPED_RUNS {record['dispatches']}"],
+                "unexpected FEX timing mode or skipped run count")
+        require(all(record.get(k) == 0 for k in ("native_ns", "cold_ns", "fallback_ns")),
+                "unexpected launch timing in counters-only run")
+        return without_detail(record)
     return record
 
 
-def steady(lines, first, last, *, per_frame=None):
+DISABLED_TIMERS = {"primary_dispatch_ns", "outside_primary_ns", "first_use_ns", "fex_ns",
+                   "fallback_ns", "engine_ns"}
+
+
+def without_detail(record):
+    """Keep counts and instruction fractions, including per-reason fallback counts."""
+    omitted = DISABLED_TIMERS | {"native_ns", "cold_ns", "dispatcher_overhead_ms", "engine_residual_ms"}
+    result = {k: v for k, v in record.items() if k not in omitted}
+    if "fallback_reasons" in result:
+        result["fallback_reasons"] = {
+            reason: {k: v for k, v in row.items() if k not in ("ns", "time_fraction")}
+            for reason, row in result["fallback_reasons"].items()}
+    return result
+
+
+def steady(lines, first, last, *, per_frame=None, counters_only=False):
     keys = ("charged", "native", "calls", "primary_dispatch_ns", "mixed_or_fallback_runs",
             "outside_primary_ns", "runs", "budget", "callbacks", "fragments", "hits",
             "first_use_ns", "rejected", "boundary", "thread_ns", "precompiled",
@@ -137,6 +165,9 @@ def steady(lines, first, last, *, per_frame=None):
                 if len(values) > len(schema):
                     schema += ir_keys
             row = dict(zip(schema, values, strict=True))
+            if counters_only:
+                require(all(row[k] == 0 for k in DISABLED_TIMERS),
+                        f"unexpected detailed timer at frame {seq}")
             row["fallback_instructions"] = (row["charged"] - row["native"] - row["fp_helpers"]
                                             - row["services"] - row["direct_jumps"])
             rows[seq] = row
@@ -181,6 +212,7 @@ def steady(lines, first, last, *, per_frame=None):
             lookups[seq] = probes, ns
     lookup_keys = ("lookup_probes", "lookup_ns")
     if lookups:
+        require(not counters_only, "lookup timing in counters-only run")
         require(lookups.keys() == rows.keys(), "lookup frame set differs")
         previous = (0, 0)
         for seq in sorted(lookups):
@@ -198,8 +230,9 @@ def steady(lines, first, last, *, per_frame=None):
         for name, a, b in zip(names, compilation[first], compilation[last]):
             result[name] = (b - a) / (last - first)
     result["instructions_per_fex_call"] = delta["native"] / delta["calls"]
-    result["fex_time_fraction"] = delta["fex_ns"] / delta["engine_ns"]
-    result["fallback_time_fraction"] = delta["fallback_ns"] / delta["engine_ns"]
+    if not counters_only:
+        result["fex_time_fraction"] = delta["fex_ns"] / delta["engine_ns"]
+        result["fallback_time_fraction"] = delta["fallback_ns"] / delta["engine_ns"]
     reasons = fallback_rows(lines)
     if reasons:
         require(reasons.keys() - {"total"} == rows.keys(), "fallback frame set differs")
@@ -219,8 +252,8 @@ def steady(lines, first, last, *, per_frame=None):
                 step.update({k: b - a for k, a, b in zip(names, compilation[seq - 1], compilation[seq])})
             if lookups:
                 step.update({k: b - a for k, a, b in zip(lookup_keys, lookups[seq - 1], lookups[seq])})
-            per_frame[seq] = step
-    return result
+            per_frame[seq] = without_detail(step) if counters_only else step
+    return without_detail(result) if counters_only else result
 
 
 def fex_elapsed(per_frame):
@@ -293,7 +326,10 @@ def score(args, peers, rss):
     run = args.output
     log = run / "stderr.log"
     lines = log.read_text().splitlines()
-    require("FEX_TIMING counters_only" not in lines, "counters-only runs cannot report engine time shares")
+    counters_only = getattr(args, "counters_only", False)
+    if counters_only:
+        require(args.backend == "fexcore" and args.reference and not args.coverage_only,
+                "counters-only requires a referenced JIT run")
     require(not any(x.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")) for x in lines), "diagnostic execution is unscored")
     records = frames(log)
     require(len(records) == args.frames, "incomplete frames")
@@ -301,7 +337,7 @@ def score(args, peers, rss):
     require(peers < records[args.load - 1]["resume_ns"],
             "contention at load or during gameplay")
     require(not any(x.startswith("RT_SHADER_REQUEST") for x in lines), "cold shader request")
-    counters = check_backend(lines, args.backend)
+    counters = check_backend(lines, args.backend, counters_only=counters_only)
     result = bench.score(run, "native", args, peak_peers=None)
     if args.backend == "unicorn":
         require(result["blocks"] and result["batches"], "missing optimized Unicorn counters")
@@ -323,8 +359,12 @@ def score(args, peers, rss):
             json.loads(next(monitor))["monotonic_ns"]) / 1e9
     per_frame = {}
     if counters:
-        report["steady"] = steady(lines, args.warmup, args.frames, per_frame=per_frame)
-        report["fex_elapsed"] = fex_elapsed(per_frame)
+        report["steady"] = steady(lines, args.warmup, args.frames, per_frame=per_frame,
+                                  counters_only=counters_only)
+        if counters_only:
+            report["counters_only"] = True
+        else:
+            report["fex_elapsed"] = fex_elapsed(per_frame)
         if args.backend == "fexcore-aot":
             info = next(line for line in lines if line.startswith("FEX_PRECOMPILE "))
             report["precompile"] = {k: int(v) for k, v in
@@ -348,10 +388,10 @@ def score(args, peers, rss):
         def guest(folder):
             return stable_guest(json.loads((folder / "stdout.log").read_text()))
         require(guest(ref) == guest(run), "guest summary changed")
-    if "fallback_reasons" in report.get("steady", {}):
+    if not counters_only and "fallback_reasons" in report.get("steady", {}):
         write_fallback_csv(run / "fallback.csv", report["steady"])
     write_frame_csv(run / "frames.csv", records, args.warmup, per_frame)
-    bench.save(run / "gameplay.json", report)
+    bench.save(run / ("counters-only.json" if counters_only else "gameplay.json"), report)
     print(json.dumps(report, indent=2))
 
 
@@ -495,6 +535,8 @@ def main():
                         help="use normal one-frame CPU lead for both control and candidate")
     parser.add_argument("--coverage-only", action="store_true",
                         help="diagnostic single-instruction reentry after warmup, never score timing")
+    parser.add_argument("--counters-only", action="store_true",
+                        help="disable JIT detail timers and report only outer timings and counters")
     args = parser.parse_args()
     if (args.backend == "fexcore-aot") != bool(args.plan):
         parser.error("provide --plan only for fexcore-aot")
@@ -504,6 +546,10 @@ def main():
         parser.error("require a load marker after frame one and at least 120 steady frames")
     args.warmup = args.load + args.skip - 1
     args.frames = args.warmup + args.count
+    if args.counters_only:
+        if args.backend != "fexcore" or args.coverage_only:
+            parser.error("--counters-only requires --backend fexcore without --coverage-only")
+        os.environ["PS5_FEX_TIMING"] = "0"
     if args.coverage_only:
         if args.backend != "fexcore":
             parser.error("coverage diagnostics require --backend fexcore")

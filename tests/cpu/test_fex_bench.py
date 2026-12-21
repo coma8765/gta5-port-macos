@@ -124,6 +124,41 @@ class FallbackTests(unittest.TestCase):
                         sample(3, [4, 9, 40], [2, 9, 20]),
                         sample("total", [4, 9, 40], [2, 9, 20])]
 
+    def test_counters_only(self):
+        stats = dict(native_instructions=18, dispatches=3, fallback_calls=6,
+                     fallback_instructions=18, fallback_ns=0, native_ns=0, cold_ns=0)
+        lines = ["CPU_BACKEND fexcore", "FEX_TIMING counters_only", "FEX_TIMING_SKIPPED_RUNS 3",
+                 "FEX_STATS " + json.dumps(stats), sample("total", [6, 18, 0])]
+        for seq in range(1, 4):
+            fields = frame(seq).split()
+            for index in (3, 5, 11, 16, 17, 19):
+                fields[2 + index] = "0"
+            lines.extend([" ".join(fields), sample(seq, [2 * seq, 6 * seq, 0]),
+                          f"FEX_COMPILE {seq} {seq} {seq * 7} 80 4"])
+        with self.assertRaisesRegex(ValueError, "counters-only"):
+            bench.check_backend(lines, "fexcore")
+        for bad in (lines[2:], lines[:1] + lines[2:], lines + lines[1:2],
+                    lines[:2] + ["FEX_TIMING_SKIPPED_RUNS 2"] + lines[3:],
+                    lines[:3] + ["FEX_STATS " + json.dumps(dict(stats, cold_ns=1))] + lines[4:]):
+            with self.assertRaises(ValueError):
+                bench.check_backend(bad, "fexcore", counters_only=True)
+        launch = bench.check_backend(lines, "fexcore", counters_only=True)
+        rows = {}
+        summary = bench.steady(lines, 1, 3, counters_only=True, per_frame=rows)
+        for record in (summary, launch):
+            bucket = record["fallback_reasons"]["normal.unsupported_vex"]
+            self.assertEqual(set(bucket), {"calls", "instructions", "instruction_fraction"})
+        for record in (launch, summary, *rows.values()):
+            self.assertFalse(set(record) & (bench.DISABLED_TIMERS | {
+                "native_ns", "cold_ns", "dispatcher_overhead_ms", "engine_residual_ms",
+                "fex_time_fraction", "fallback_time_fraction"}))
+        self.assertEqual(rows[2]["fallback_instructions"], 6)
+        self.assertEqual(rows[3]["compile_ns"], 7)
+        with self.assertRaisesRegex(ValueError, "lookup timing"):
+            bench.steady(lines + ["FEX_LOOKUP 1 0 0"], 1, 3, counters_only=True)
+        with self.assertRaisesRegex(ValueError, "unexpected detailed timer"):
+            bench.steady([frame(1)] + lines[6:], 1, 3, counters_only=True)
+
     def test_steady_frame_csv(self):
         extra = [f"FEX_COMPILE {seq} {seq} {ns} 80 4" for seq, ns in enumerate((3, 8, 10), 1)]
         extra += [f"FEX_LOOKUP {seq} 1 {seq * 2}" for seq in range(1, 4)]
