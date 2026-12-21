@@ -172,6 +172,8 @@ if(PS5_FEXCORE)
             set_tests_properties(cpu.fex_replay PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
                 ENVIRONMENT "PS5_FEX_AOT_CACHE=" PASS_REGULAR_EXPRESSION "FEX_REPLAY status=matched")
         endif()
+        add_test(NAME cpu.fex_goal30 COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_fex_goal30.py")
         add_test(NAME cpu.fex_attribution COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_fex_attribution.py")
         add_test(NAME cpu.fex_profile COMMAND "${Python3_EXECUTABLE}"

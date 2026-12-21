@@ -736,3 +736,48 @@ standalone helper timer. `compile_ns` is nested in FEX calls and
 `first_use_ns` includes execution of calls that compiled code. Do not sum
 overlapping columns. Unicorn rows omit the FEX columns. Coverage-only runs
 skip this export. Exclude instrumented diagnostics from timing comparisons.
+
+### Restored primary FEX experiments
+
+Use a fresh process and the integrated FEXCore prefix. The live launcher
+expands `PS5_FEX_GOAL30=1` only with primary continuous JIT defaults.
+The ordinary preset is unchanged. AOT, coverage and
+`PS5_FEX_PRIMARY_DEFAULTS=0` do not expand this preset. Standalone CPU
+tests set individual options directly. An explicit value takes precedence,
+including `0` to disable one experiment. Set the preset to `0` and unset
+all fourteen overrides to run the original configuration.
+
+| Options (each prefixed with `PS5_FEX_`) | Dependencies and effect |
+|---|---|
+| ENTRY_FAST, SINGLE_ENTRY, ENTRY_LOCAL, CHECKPAGE | Compact entry reservations. The latter three extend ENTRY_FAST with singleton entries, local accounting and a page filter for exact stop checks. |
+| GUARDLIT, FASTCUT | Fast prefix guards with a shared run literal and per-dispatch cancellation pointer. Keep ADMIT off. |
+| REGCUT, CUTMASK | REGCUT needs FASTCUT and BUDGETREG. CUTMASK extends REGCUT for short blocks. |
+| RAM_INLINE, RAM_LIVE, ADJACENT | Inline checked RAM probes. RAM_LIVE and ADJACENT build on RAM_INLINE for live values and nearby checked accesses. |
+| COLD_UNALIGNED | Move unaligned handling out of eligible aligned load/store paths. |
+| VECTOR_PROOFS | Reuse vector checks and dirty updates within a block under primary prefix polling. |
+| INLINE_DIVSS | Translate eligible scalar memory divisions with FP_HELPER enabled. |
+
+For matched runs start with a clean FEX environment and the same signed
+Release binary, guest, frame window and launch arguments. Include
+`--execute-launch --experimental-fexcore` on the live JIT route. Keep the
+same workload-specific verification and contention checks for both arms.
+
+```sh
+export PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1 PS5_FEX_PRIMARY_DEFAULTS=1
+export PS5_FEX_TIMING=1 PS5_FEX_ADMIT=0 PS5_FEX_COVERAGE=0
+# Set to 0 for control, 1 for candidate, before starting each process.
+export PS5_FEX_GOAL30=1
+```
+
+Leave checked plans and training unset for this comparison. Checked plan
+identity v2 includes all fourteen options and separate BYTE_ADD and
+VECTOR_BOUNDS bits. Existing plans are rejected without overwriting them.
+
+Run `python3 tools/fex_goal30.py control.stderr candidate.stderr` on the two
+complete FEX logs. It requires compiled guests and all fourteen markers only
+on the candidate. RAM_INLINE, RAM_LIVE and both VECTOR_PROOFS counts must
+be positive. These are translation counts. Other markers indicate selected
+settings or emitter paths. They cannot establish dynamic coverage or
+correctness. Use the focused differentials and compare real verified frames
+1821–1940 at zero lag. Report per-frame ExecuteThread time including cold
+work, with the number at or below 30 ms. Never add overlapping cold time.

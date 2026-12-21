@@ -5,6 +5,7 @@
 #include "fex_edges.hpp"
 #include "fex_byte_add.hpp"
 #include "fex_checked_plan.hpp"
+#include "fex_goal30.hpp"
 #include "fex_state.hpp"
 #include "fex_address.hpp"
 #include "fex_fp_helper.hpp"
@@ -1462,6 +1463,19 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+#ifdef FEXCORE_CHECKED_DIVSS_V1
+            const auto* divss = std::getenv("PS5_FEX_INLINE_DIVSS");
+            hooks.run.InlineDivSS = fp_helper && divss && std::string_view(divss) == "1";
+            if (hooks.run.InlineDivSS) std::fprintf(stderr, "FEX_INLINE_DIVSS 1\n");
+#endif
+#ifdef FEXCORE_CHECKED_RAM_LIVE_V1
+            const auto* live = std::getenv("PS5_FEX_RAM_LIVE");
+            hooks.run.RAMLive = live && std::string_view(live) == "1";
+#endif
+#ifdef FEXCORE_CHECKED_RAM_INLINE_V1
+            const auto* ram = std::getenv("PS5_FEX_RAM_INLINE");
+            hooks.run.RAMInline = ram && std::string_view(ram) == "1";
+#endif
 #ifdef FEXCORE_CHECKED_DIRECT_PAGE_V1
             const auto* direct = std::getenv("PS5_FEX_DIRECT_PAGE");
             hooks.run.DirectPage = direct && std::string_view(direct) == "1";
@@ -1496,6 +1510,14 @@ struct FexExecutor::Impl {
             if (dirty_gprs || vector_hints)
                 std::fprintf(stderr, "FEX_BANK_REUSE vector_hints=%d dirty_gprs=%d\n", !!vector_hints, dirty_gprs);
             if (primary_execution) {
+#if !defined(FEXCORE_CHECKED_RAM_LIVE_V1) || !defined(FEXCORE_CHECKED_RAM_INLINE_V1) || \
+    !defined(FEXCORE_CHECKED_VECTOR_PROOFS_V1) || !defined(FEXCORE_CHECKED_DIVSS_V1)
+                const auto* preset = std::getenv("PS5_FEX_GOAL30");
+                const auto* defaults = std::getenv("PS5_FEX_PRIMARY_DEFAULTS");
+                if (preset && std::string_view(preset) == "1" &&
+                    (!defaults || std::string_view(defaults) != "0"))
+                    throw std::invalid_argument("fex_goal30_requires_integrated_prefix");
+#endif
                 profit = false;
                 // Deadline polls and the outer engine timer are independent.
                 // Never disable clocks used to train the retention policy.
@@ -1509,10 +1531,21 @@ struct FexExecutor::Impl {
                 if (prefix && std::string_view(prefix) == "1") {
                     hooks.run.PrecisePolls = false;
                     hooks.run.PrefixPolls = true;
+#ifdef FEXCORE_CHECKED_VECTOR_PROOFS_V1
+                    const auto* proofs = std::getenv("PS5_FEX_VECTOR_PROOFS");
+                    hooks.run.VectorProofs = proofs && std::string_view(proofs) == "1";
+#endif
 #ifdef FEXCORE_CHECKED_ADMISSION_V1
                     const auto* admit = std::getenv("PS5_FEX_ADMIT");
                     hooks.run.Admit = admit && std::string_view(admit) == "1";
-                    if (hooks.run.Admit) std::fprintf(stderr, "FEX_ADMIT 1\n");
+                    if (hooks.run.Admit) {
+                        for (const char* name : {"PS5_FEX_ENTRY_FAST", "PS5_FEX_FASTCUT"}) {
+                            const auto* value = std::getenv(name);
+                            if (value && std::string_view(value) == "1")
+                                throw std::invalid_argument("conflicting_fex_admission");
+                        }
+                        std::fprintf(stderr, "FEX_ADMIT 1\n");
+                    }
 #endif
 #ifdef FEXCORE_CHECKED_FAST_GUARDS_V1
                     const auto* guards = std::getenv("PS5_FEX_FAST_GUARDS");
@@ -1572,6 +1605,18 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
         if (hooks.guest && hooks.run.RangeReuse)
             std::fprintf(stderr, "FEX_RANGE_REUSE %llu\n", hooks.run.RangeElisions);
+#endif
+#ifdef FEXCORE_CHECKED_VECTOR_PROOFS_V1
+        if (hooks.guest && hooks.run.VectorProofs)
+            std::fprintf(stderr, "FEX_VECTOR_PROOFS %llu %llu\n", hooks.run.VectorGuardElisions, hooks.run.VectorDirtyElisions);
+#endif
+#ifdef FEXCORE_CHECKED_RAM_INLINE_V1
+        if (hooks.guest && hooks.run.RAMInline)
+            std::fprintf(stderr, "FEX_RAM_INLINE %llu\n", hooks.run.RAMInlineSites);
+#endif
+#ifdef FEXCORE_CHECKED_RAM_LIVE_V1
+        if (hooks.guest && hooks.run.RAMLive)
+            std::fprintf(stderr, "FEX_RAM_LIVE %llu\n", hooks.run.RAMLiveSites);
 #endif
         if (lazy_state)
             std::fprintf(stderr, "FEX_LAZY_STATE resumes=%llu spills=%llu\n", resumes, spills);
@@ -1741,7 +1786,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     auto& x = *impl;
     if (x.hooks.guest && x.checked_plan.pending && !x.coverage_after) {
-        unsigned settings = unsigned(ConfigLifetime::multiblock) | (x.primary_execution << 1) |
+        uint64_t settings = uint64_t(ConfigLifetime::multiblock) | (x.primary_execution << 1) |
                             (x.banks << 2) | (x.profit << 3);
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
         settings |= x.hooks.run.PrecisePolls << 4;
@@ -1750,18 +1795,21 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
         settings |= x.hooks.run.PrefixPolls << 5;
 #endif
         if (const auto* bounds = std::getenv("PS5_FEX_VECTOR_BOUNDS");
-            bounds && std::string_view(bounds) == "1") settings |= 1u << 30;
-        if (x.byte_sums) settings |= 1u << 29;
+            bounds && std::string_view(bounds) == "1") settings |= uint64_t{1} << 36;
+        if (x.byte_sums) settings |= uint64_t{1} << 35;
         unsigned bit = 6;
+        auto add_option = [&](const char* name) {
+            const auto* option = std::getenv(name);
+            if (option && std::string_view(option) == "1") settings |= uint64_t{1} << bit;
+            ++bit;
+        };
         for (const char* name : {"PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
                                  "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
                                  "PS5_FEX_LINK_REGIONS", "PS5_FEX_JUMPMEM", "PS5_FEX_FP_HELPER",
                                  "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS", "PS5_FEX_ADMIT",
-                                 "PS5_FEX_FUSE_TEST", "PS5_FEX_RETAIN_FLAGS", "PS5_FEX_DIRECT_PAGE"}) {
-            const auto* option = std::getenv(name);
-            if (option && std::string_view(option) == "1") settings |= 1u << bit;
-            ++bit;
-        }
+                                 "PS5_FEX_FUSE_TEST", "PS5_FEX_RETAIN_FLAGS", "PS5_FEX_DIRECT_PAGE"})
+            add_option(name);
+        for (const char* name : goal30_options) add_option(name);
         return x.checked_plan.prepare(x.memory, settings, stop, [&](uint64_t pc) {
             x.ctx->CompileRIP(x.thread, pc);
             x.used = x.hooks.run.CompiledBlocks; // Include warmed code in invalidation.
