@@ -110,3 +110,51 @@ with tempfile.TemporaryDirectory() as directory:
     run(path, b"unsupported_compute_layout offset=3",
         program=code[:12] + words(0x7e0802ff, 0x12345678) + code[12:])
     run(path, b"rdna_buffer_order offset=0", program=words(0x7e0002ff, mask, 0x05000001))
+
+
+def check_stream(root):
+    # Dispatch A writes an allocation larger than PS5S v1. Dispatch B has
+    # no local copy and reads A's actual output on another queue. XOR twice
+    # recovers the input dwords. Destination padding must stay untouched.
+    import json
+    journal = b"PS5GPU 1\n"
+    final = dst + (8 << 20)
+    initial = bytes([0x5a]) * (5 << 20)
+    for i, (read, stride, write) in enumerate([(src, 16, dst), (dst, 8, final)], 1):
+        folder = root / str(i)
+        folder.mkdir()
+        output = descriptor(write, 8)
+        if i == 1:
+            output[2] = len(initial) // 8
+        commands = words(0xc0037600, 0x207, lanes, 1, 1,
+                         0xc0027600, 0x20c, (entry >> 8) & 0xffffffff, entry >> 40,
+                         0xc0027600, 0x212, 0, 16,
+                         0xc0087600, 0x240, *descriptor(read, stride), *output,
+                         0xc0031500, 1, 1, 1, 0x41)
+        resources = [(entry, code), (src, source) if i == 1 else (final, original)]
+        data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, 1, i, 1, 0x4000, len(resources)))
+        data += struct.pack("<QI", 0x10000, len(commands)//4) + commands + bytes(24)
+        for base, payload in resources:
+            data += struct.pack("<QI", base, len(payload)) + payload
+        checksum = zlib.crc32(data)
+        (folder / "frame.ps5s").write_bytes(data + words(checksum))
+        ranges = struct.pack("<4Q", 1, 0, dst, len(initial)) + initial if i == 1 else bytes(16)
+        (folder / "ranges.bin").write_bytes(ranges)
+        journal += f"submit {i} {i} 1 {checksum} {zlib.crc32(ranges)}\nretire {i}\n".encode()
+    journal += f"end 2 {zlib.crc32(journal)}\n".encode()
+    (root / "stream.ps5gpu").write_bytes(journal)
+    result = subprocess.run([sys.argv[1], root, "--render", "--output", root / "frames"],
+                            capture_output=True, timeout=20)
+    assert result.returncode == 0, result
+    a, b, summary = map(json.loads, result.stdout.splitlines())
+    reference = bytearray(original)
+    for lane in range(lanes):
+        reference[8*lane:8*lane+4] = source[16*lane:16*lane+4]
+    assert a["writes"] == [dict(address=dst, bytes=len(initial),
+                                crc32=zlib.crc32(expected + initial[len(expected):]))]
+    assert b["writes"] == [dict(address=final, bytes=len(reference), crc32=zlib.crc32(reference))]
+    assert summary["frames"] == 0 and summary["submissions"] == 2
+
+
+with tempfile.TemporaryDirectory() as directory:
+    check_stream(Path(directory))

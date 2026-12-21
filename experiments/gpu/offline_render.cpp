@@ -87,6 +87,7 @@ struct OfflineRenderer::State {
     std::optional<BatchRenderer> batches;
     std::map<Word, FrameQueue> queues;
     std::vector<Resource> writes;
+    std::vector<Write> completed;
 
     // Only completed GPU outputs can supply a range absent from a subsequent
     // snapshot. A fresh CPU observation supersedes any intersecting version.
@@ -99,6 +100,7 @@ struct OfflineRenderer::State {
         for (const auto& r : writes) total += r.bytes.size();
         if (total > 128u << 20 || writes.size() >= 4096)
             throw Error{"offline_write_limit", 0, base, bytes.size(), "resource"};
+        completed.push_back({base, bytes.size(), uint32_t(crc32(0, bytes.data(), bytes.size()))});
         writes.push_back({base, std::move(bytes)});
     }
 
@@ -162,6 +164,7 @@ struct OfflineRenderer::State {
     }
 
     size_t run(const SubmissionCapture& original, const fs::path& source, std::span<const uint64_t> ticks) {
+        completed.clear();
         if (original.commands.words.empty()) throw Error{"empty_submission_buffer", 0};
         auto emit = [&](const OfflineReadback& image) {
             write_png(output / ("frame-" + std::to_string(count + 1) + ".png"), image);
@@ -202,10 +205,10 @@ struct OfflineRenderer::State {
             std::vector<Snapshot> memory;
             for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
             const auto dispatch = indexed_dispatch({words, memory}, capture.commands.address);
-            const auto dst = resolve_buffer(dispatch.descriptor(0x2e44), memory, dispatch.lanes());
+            Address destination{};
             Bytes result;
-            check_metal(replay_rdna(capture, result));
-            publish(dst.address, std::move(result));
+            check_metal(execute_indexed_dispatch(dispatch, memory, destination, result));
+            publish(destination, std::move(result));
             return 0;
         } else if (words.front() == 0xc0067600 && words.size() > 1 && words[1] == 14) {
             Readback rgba;
@@ -243,6 +246,10 @@ OfflineRenderer::OfflineRenderer(const fs::path& output) : state(std::make_uniqu
 }
 OfflineRenderer::~OfflineRenderer() = default;
 size_t OfflineRenderer::blank_flips() const { return state->blanks; }
+std::span<const OfflineRenderer::Write> OfflineRenderer::completed_writes() const {
+    if (state->failed) throw Error{"offline_stream_failed", 0};
+    return state->completed;
+}
 size_t OfflineRenderer::frames() const { return state->count; }
 size_t OfflineRenderer::submit(const SubmissionCapture& capture, const fs::path& source,
                                std::span<const uint64_t> ticks) {

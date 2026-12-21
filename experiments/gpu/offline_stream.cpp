@@ -181,6 +181,7 @@ int offline_stream(const char* input, const char* output) {
             renderer.emplace(output);
         }
         Order legacy;
+        OfflineAnalysis analysis;
         for (const auto& entry : entries) {
             ++index;
             try {
@@ -204,7 +205,15 @@ int offline_stream(const char* input, const char* output) {
                     if (!missing.empty()) throw Error{"missing_capture_dependency", 0, missing[0].address,
                                                       missing[0].bytes, "resource"};
                     auto emitted = renderer->submit(snapshot, entry.file, entry.ticks);
-                    row << R"(,"images":)" << emitted;
+                    row << R"(,"images":)" << emitted << R"(,"writes":[)";
+                    bool comma = false;
+                    for (const auto& write : renderer->completed_writes()) {
+                        if (comma) row << ',';
+                        row << R"({"address":)" << write.address << R"(,"bytes":)" << write.bytes
+                            << R"(,"crc32":)" << write.crc32 << '}';
+                        comma = true;
+                    }
+                    row << ']';
                 } else {
                     row << R"(,"unresolved":[)";
                     for (size_t i = 0; i < missing.size(); ++i) {
@@ -212,7 +221,7 @@ int offline_stream(const char* input, const char* output) {
                         row << R"({"address":)" << missing[i].address << R"(,"bytes":)" << missing[i].bytes << '}';
                     }
                     row << R"(],"analysis":)";
-                    analyze_all(snapshot, row, entry.ticks.size());
+                    analysis.submit(snapshot, row, entry.ticks.size(), index, entry.retired && missing.empty());
                 }
                 std::cout << row.str() << "}\n";
             } catch (const Error& e) {

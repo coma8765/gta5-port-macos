@@ -62,6 +62,39 @@ int main() try {
     c.resources = {{0x8000, std::vector<uint8_t>(8)}};
     check(analyze(c).find(R"("finding_count":0)") != report.npos);
 
+    OfflineAnalysis stream;
+    auto submit = [&](size_t index, bool retired = true, size_t samples = 0) {
+        std::ostringstream out;
+        stream.submit(c, out, samples, index, retired);
+        return out.str();
+    };
+    auto observed = c.resources;
+    check(submit(1).find(R"("finding_count":0)") != report.npos);
+    c.resources.clear();
+    ++c.queue_id;
+    report = submit(2);
+    check(report.find(R"("address":32768,"bytes":8,"producer_index":1)") != report.npos);
+    check(report.find(R"("finding_count":0)") != report.npos);
+    check(submit(3, false).find(R"("producer_index":2)") != report.npos);
+    check(submit(4).find("requires_prior_label") != report.npos);
+    c.resources = observed;
+    submit(5);
+    c.resources.clear();
+    check(submit(7).find("requires_prior_label") != report.npos); // unreadable sixth item
+    c.resources = observed;
+    submit(8);
+    c.resources = {{0x8007, {0}}};
+    check(submit(9).find("requires_prior_label") != report.npos); // partial overlap
+    c.resources = observed;
+    c.commands.words[2] = 0x60000000;
+    check(submit(10).find("missing_release_timestamp") != report.npos);
+    c.resources.clear();
+    check(submit(11, true, 1).find("requires_prior_label") != report.npos);
+    c.resources = observed;
+    submit(12, true, 1);
+    c.resources.clear();
+    check(submit(13, true, 1).find(R"("producer_index":12)") != report.npos);
+
     // Unsorted adjacent snapshots can jointly cover a table starting
     // inside an existing range. Removing the tail locates the missing bytes.
     c.commands.words = {0xc000fe00, 0, 0xc0036300, 0x9004, 0, 0x80000000, 1};

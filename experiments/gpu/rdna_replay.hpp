@@ -7,15 +7,13 @@
 #include <bit>
 #include <cstring>
 
-// Offline, self-contained PS5S. Each capture begins with unknown SH state.
-// The capture origin is metadata and grants no live queue or memory access.
-inline int replay_rdna(const ps5::gpu::SubmissionCapture& capture, std::vector<uint8_t>& output) {
+// The dispatch and views have already passed either standalone PS5S
+// validation or ordered stream validation (including sidecar disjointness).
+inline int execute_indexed_dispatch(const ps5::gpu::IndexedDispatch& dispatch,
+                                    std::span<const ps5::gpu::Snapshot> resources,
+                                    ps5::gpu::Address& destination, std::vector<uint8_t>& output) {
     using namespace ps5::gpu;
     static_assert(std::endian::native == std::endian::little);
-    validate_submission(capture);
-    std::vector<Snapshot> resources;
-    for (const auto& r : capture.resources) resources.push_back({r.address, r.bytes});
-    const auto dispatch = indexed_dispatch({capture.commands.words, resources}, capture.commands.address);
     const auto lanes = dispatch.lanes();
     const auto entry = dispatch.entry();
     // The remainder of one capture range must be the complete program.
@@ -50,6 +48,19 @@ inline int replay_rdna(const ps5::gpu::SubmissionCapture& capture, std::vector<u
     std::vector<uint8_t> result(dst.bytes.begin(), dst.bytes.end());
     for (Word i = 0; i < lanes; ++i)
         std::memcpy(result.data() + i * dst.stride, &packed_out[i], sizeof(Word));
+    destination = dst.address;
     output.swap(result);
     return 0;
+}
+
+// Offline, self-contained PS5S. Each capture begins with unknown SH state.
+// The capture origin is metadata and grants no live queue or memory access.
+inline int replay_rdna(const ps5::gpu::SubmissionCapture& capture, std::vector<uint8_t>& output) {
+    using namespace ps5::gpu;
+    validate_submission(capture);
+    std::vector<Snapshot> resources;
+    for (const auto& r : capture.resources) resources.push_back({r.address, r.bytes});
+    const auto dispatch = indexed_dispatch({capture.commands.words, resources}, capture.commands.address);
+    Address destination{};
+    return execute_indexed_dispatch(dispatch, resources, destination, output);
 }

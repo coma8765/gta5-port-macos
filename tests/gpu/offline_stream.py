@@ -38,10 +38,14 @@ with tempfile.TemporaryDirectory() as temp:
     rows = run(stream)
     assert [r["retired_at_capture"] for r in rows[:-1]] == [True, True, False]
     assert all(not r["analysis"]["executed"] for r in rows[:-1])
-    assert rows[1]["analysis"]["findings"][0]["reason"] == "requires_prior_label"
+    assert rows[1]["analysis"]["finding_count"] == 0
+    assert rows[1]["analysis"]["label_dependencies"] == [
+        {"packet_offset": 0, "address": 0x100002000, "bytes": 8, "producer_index": 1}]
     assert rows[2]["analysis"]["finding_count"] and rows[-1]["submissions"] == 3
     rows = run(stream, root / "partial", 1)
     assert [r["images"] for r in rows[:-1]] == [0, 0]
+    assert rows[0]["writes"][0]["crc32"] == zlib.crc32(struct.pack("<Q", 0x803cf014803c28dc))
+    assert rows[1]["writes"][0]["crc32"] == zlib.crc32(bytes(8))
     assert rows[-1]["reason"] == "unsupported_operation"
     assert not list((root / "partial").iterdir())
     index = stream / "stream.ps5gpu"

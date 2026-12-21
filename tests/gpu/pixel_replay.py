@@ -99,7 +99,8 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
             vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
             rebind=(), second_source=first, table_in_target=False, vertex_prefix=0, counts=(3, 3),
             vs_rsrc1=1, views=None, image=None, attachment=None, write_pixel=None,
-            bases=(None, None), extra_context=()):
+            bases=(None, None), extra_context=(), serial=1,
+            second_image=bytes([4, 8, 12, 255])*4096):
     # For the vertex rebind test, restrict the producer to a single texel
     # and restore the full scissor before issuing the consuming draw.
     tl, br = 0x80000000, 0x00400020
@@ -156,8 +157,9 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
     resources = [(0x1000, cx), (0x2000, pack(0x242, 4)), *base_tables,
                  (0x3000, table),
                  (texture, image),
-                 (first - vertex_prefix, payload[:vertex_prefix] + attachment),
-                 (second, bytes([4, 8, 12, 255])*4096)]
+                 (first - vertex_prefix, payload[:vertex_prefix] + attachment)]
+    if second_image is not None:
+        resources.append((second, second_image))
     vs = (0x8000, pack(0x01030000, 0x01030100, 0x01030001))
     if vertex is not None:
         vs = (vertex_shader, vertex)
@@ -165,7 +167,7 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
             resources.append((vertex_buffer - 16, bytes(16) + payload))
         else:
             resources.append((vertex_buffer, payload))
-    data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, origin, 2, 1, 0x4000, len(resources)))
+    data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, origin, 2, serial, 0x4000, len(resources)))
     for address, body in [(commands, pack(*words)), vs, (shader, pixel)]:
         data += struct.pack("<QI", address, len(body)//4) + body
     for address, body in resources:
@@ -376,6 +378,43 @@ def test_attribute_rebind(path, typed):
         run(path, b"missing_acquire", **options, write_pixel=(x, row), sync=False)
 
 
+def test_submission_chain(root, six, rectangle):
+    # The producer writes the second attachment. A separate command buffer
+    # samples it into the left half of the first, with no copy in its PS5S.
+    chain = root / "chain"
+    chain.mkdir()
+    consumer = dict(six, counts=(6,), sync=False, source=second)
+    (chain / "2.ps5s").write_bytes(capture(**consumer, serial=2, second_image=None))
+
+    def replay(output):
+        return subprocess.run([sys.argv[1], chain, "--render", "--output", output],
+                              capture_output=True, timeout=30)
+
+    missing = root / "missing"
+    failed = replay(missing)
+    if failed.returncode != 1 or b"missing_range" not in failed.stdout or list(missing.glob("*.png")):
+        raise RuntimeError(("consumer ran without a producer", failed))
+
+    (chain / "1.ps5s").write_bytes(capture(**six))
+    # Fresh CPU bytes must override the previous writer at the same address.
+    (chain / "3.ps5s").write_bytes(capture(**consumer, serial=3,
+                                         second_image=bytes((80, 24, 120, 255))*4096))
+    frames = root / "frames"
+    result = replay(frames)
+    if result.returncode or len(list(frames.glob("*.png"))) != 3:
+        raise RuntimeError(("submission chain failed", result))
+
+    # Offline PNGs contain one IDAT with unfiltered RGBA8 rows.
+    untouched = bytes((16, 64, 160, 255))*32
+    for index, expected in enumerate((rectangle,
+            (bytes((30, 16, 8, 255))*32 + untouched)*64,
+            (bytes((40, 12, 60, 255))*32 + untouched)*64), 1):
+        png = (frames / f"frame-{index}.png").read_bytes()
+        rows = b"".join(b"\0" + expected[i:i+256] for i in range(0, len(expected), 256))
+        if png[37:41] != b"IDAT" or zlib.decompress(png[41:]) != rows:
+            raise RuntimeError(("unexpected submission pixels", index))
+
+
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "pixel.ps5s"
     data = run(path)
@@ -420,6 +459,7 @@ with tempfile.TemporaryDirectory() as directory:
     row = bytes((60, 32, 16, 255))*32 + bytes((8, 32, 80, 255))*32
     if rectangle != row*64:
         raise RuntimeError("incomplete six-vertex rectangle")
+    test_submission_chain(path.parent, six, rectangle)
     # With WINDOW_OFFSET_DISABLE clear, an explicit zero offset lets
     # the scissor select the left half. Alpha MAX preserves 192 on the
     # even columns and replaces 64 by 128 on the odd columns.

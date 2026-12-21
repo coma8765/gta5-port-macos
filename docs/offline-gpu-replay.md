@@ -48,7 +48,10 @@ clock observations. Existing single-file modes and raw output remain available.
   Queue ID and sequence identify guest work. The index is global capture order.
 * `--analyze-all` never executes commands. It inventories packet counts, recognized
   programs, descriptor formats, capture-time unresolved ranges and built-in decoder
-  findings. A missing local label may be supplied by an earlier GPU write.
+  findings. For labels supplied by a prior retired synchronization submission,
+  `label_dependencies` identifies
+  its producer by index. A gap, overlapping observation or unknown write breaks
+  that chain. Analysis never runs shaders to infer missing resources.
   Findings do not change exit status. Corrupt files yield errors and nonzero status,
   with further inspection only when the journal order is trustworthy.
   The scanner stops where packet lengths become untrustworthy, caps event probes
@@ -59,7 +62,9 @@ clock observations. Existing single-file modes and raw output remain available.
   `reason`, stage, offset and any address or operation in the error object.
   Earlier completed PNGs may remain after failure. Never count a partial run as
   a verified sequence. A successful compute, synchronization or blank flip can
-  emit zero images. Each completed image is an RGBA8 PNG named `frame-N.png`.
+  emit zero images. The `writes` list gives the guest address, byte count and
+  CRC32 for each output range retained for later reads. It excludes display-only
+  readbacks. Each completed image is an RGBA8 PNG named `frame-N.png`.
   An offline image does not establish live presentation.
 
 ## Integration and limits
@@ -98,8 +103,9 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
 * Live draw replay requires a supported observed batch or ordered frame with
   validated artifacts. The generated-only mixed and pixel fixture paths retain
   their origin checks. Large sidecars are available for analysis and range
-  resolution. Paths that require a self-contained v1 record still enforce its
-  size and resource-count limits.
+  resolution, including indexed compute buffers larger than 4 MiB. Paths that
+  require a self-contained v1 record still enforce its size and resource-count
+  limits.
 * Existing ordered captures require their original `registration.json` and
   `export/frame.json`, plus any associated backing files, `pack/pack.json`
   and storage proof required by the existing validation path. Keep the directory
@@ -107,16 +113,21 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
 
 ## Verification
 
-Run `ctest --test-dir build -R 'gpu.offline|runtime.scoped_resources' --output-on-failure`.
+Run `ctest --test-dir build -R 'gpu.offline|gpu.rdna|runtime.scoped_resources' --output-on-failure`.
 Generated inputs exercise cross-queue label reuse, clock and queue gaps, damaged
 sidecars, valid file substitution, strict failure, shader diagnostics and PNG
-equality with the legacy renderer.
+equality with the legacy renderer. The `gpu.rdna.replay` test checks a 5 MiB
+compute output consumed on a second queue, including unchanged padding. The
+`gpu.rdna.pixel` test samples a prior Metal render target, checks newer CPU
+observations take precedence and rejects a missing producer.
 
 Local Animal Well sequences 1, 21, 963, 965 and 1621 each matched the corresponding
 3840 × 2160 reference over all 33,177,600 decoded RGBA bytes. An isolated integration
 build with scoped runtime revision `7e02e7c` restored a compatible 89-million-call
 Pathless checkpoint. Offline replay consumed 12 submissions across two queues,
-six suspensions and 24 timestamp samples. There was one blank flip and no draw
+six suspensions and 24 timestamp samples. The 38 retained label writes matched
+the addresses, byte counts and CRC32 values computed independently from the
+command packets and recorded timestamps. There was one blank flip and no draw
 before the guest stopped at an unresolved import. This verifies the capture
 boundary and synchronization path only. Reaching that boundary depends on
 the runtime services available in the capture build.

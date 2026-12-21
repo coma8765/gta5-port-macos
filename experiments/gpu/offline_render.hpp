@@ -14,6 +14,12 @@ public:
     ~OfflineRenderer();
     size_t submit(const SubmissionCapture&, const std::filesystem::path& source = {},
                   std::span<const uint64_t> ticks = {});
+    struct Write {
+        Address address;
+        size_t bytes;
+        uint32_t crc32;
+    };
+    std::span<const Write> completed_writes() const;
     size_t frames() const;
     size_t blank_flips() const;
 };

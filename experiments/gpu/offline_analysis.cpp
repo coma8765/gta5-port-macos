@@ -315,22 +315,76 @@ struct Inventory {
         }
     }
 
-    void run(std::ostream& out, size_t samples) {
-        try {
-            const auto steps = offline::decode_scoped_sync(capture.commands.words, capture.commands.address);
-            scoped_sync = true;
-            // This pass sees a single submission. A completed prior GPU
-            // write may provide a label absent from its local observations.
-            for (const auto& step : steps) {
-                if (step.kind != offline::SyncStep::release || !step.address || step.mask != UINT64_MAX)
-                    continue;
-                if (find_resource_range(step.address, 8, memory).empty())
-                    issue("release", step.offset, {"requires_prior_label", step.offset, step.address, 8, "resource"});
-                if (!step.timestamp) continue;
+    std::ostringstream dependencies;
+    std::set<Address> releases;
+
+    void synchronization(size_t samples, const std::map<Address, size_t>& labels) {
+        using enum offline::SyncStep::Kind;
+        const auto& commands = capture.commands;
+        const auto steps = offline::decode_scoped_sync(commands.words, commands.address);
+        scoped_sync = true;
+        Address scratch{};
+        size_t capacity{};
+        Word value{};
+        bool comma = false;
+        for (const auto& step : steps) {
+            switch (step.kind) {
+            case blank_flip:
+                if (capture.queue_id != 1)
+                    issue("blank_flip", step.offset, {"invalid_blank_queue", step.offset, 0, 0, "sync"});
+                break;
+            case nop:
+                scratch = commands.address + (step.offset + 1) * 4;
+                capacity = (step.length - 1) * 4;
+                break;
+            case dma:
+                if (step.address < scratch || step.address - scratch >= capacity)
+                    issue("dma", step.offset, {"invalid_scratch_target", step.offset, step.address, 4, "resource"});
+                value = 0;
+                break;
+            case wait:
+                if ((value & step.mask) != step.value)
+                    issue("wait", step.offset, {"unsatisfied_wait", step.offset, step.address, 4, "sync"});
+                break;
+            case event: case acquire: break;
+            case release:
+                if (step.mask == UINT32_MAX) {
+                    value = Word(step.value);
+                    break; // Scratch dwords never provide independent 64-bit labels.
+                }
+                if (!step.address) break;
+                if (find_resource_range(step.address, 8, memory).empty()) {
+                    if (auto it = labels.find(step.address); it != labels.end()) {
+                        if (comma) dependencies << ',';
+                        dependencies << R"({"packet_offset":)" << step.offset
+                                     << R"(,"address":)" << step.address
+                                     << R"(,"bytes":8,"producer_index":)" << it->second << '}';
+                        comma = true;
+                    } else {
+                        issue("release", step.offset, {"requires_prior_label", step.offset, step.address, 8, "resource"});
+                    }
+                }
+                releases.insert(step.address);
+                if (!step.timestamp) break;
                 if (samples) --samples;
                 else issue("release", step.offset, {"missing_release_timestamp", step.offset, step.address, 8, "sync"});
+                break;
             }
-            if (samples) issue("release", 0, {"extra_release_timestamp", 0, 0, 0, "sync"});
+        }
+        // Match the offline renderer's bound on retained output ranges.
+        auto retained = labels.size();
+        for (Address address : releases) {
+            if (!labels.contains(address) && ++retained > 4096) {
+                issue("release", 0, {"offline_write_limit", 0, address, 8, "resource"});
+                break;
+            }
+        }
+        if (samples) issue("release", 0, {"extra_release_timestamp", 0, 0, 0, "sync"});
+    }
+
+    void run(std::ostream& out, size_t samples, const std::map<Address, size_t>& labels) {
+        try {
+            synchronization(samples, labels);
         } catch (const std::runtime_error&) {
             // Not a synchronization-only submission. Probe the normal decoder.
         }
@@ -375,6 +429,7 @@ struct Inventory {
             out << R"({"stage":")" << stage << R"(","entry":)" << entry << '}';
             comma = true;
         }
+        out << R"(],"label_dependencies":[)" << dependencies.str();
         out << R"(],"finding_count":)" << findings << R"(,"findings_truncated":)"
             << (findings > max_samples ? "true" : "false") << R"(,"findings":[)" << issues.str() << "]}";
     }
@@ -382,6 +437,33 @@ struct Inventory {
 }
 
 void analyze_all(const SubmissionCapture& capture, std::ostream& out, size_t samples) {
-    Inventory{capture}.run(out, samples);
+    Inventory{capture}.run(out, samples, {});
+}
+
+void OfflineAnalysis::submit(const SubmissionCapture& capture, std::ostream& out, size_t samples,
+                             size_t index, bool complete_and_retired) {
+    // Missing or unreadable entries break the chain of evidence. A new
+    // observation supersedes overlapping outputs, even for partial ranges.
+    if (index != previous + 1) labels.clear();
+    previous = 0;
+    auto invalidate = [&](Address address, size_t size) {
+        auto it = labels.lower_bound(address & ~Address{7});
+        while (it != labels.end() && size && (it->first < address || it->first - address < size))
+            it = labels.erase(it);
+    };
+    for (const auto* b : {&capture.commands, &capture.vertex, &capture.fragment})
+        invalidate(b->address, b->words.size() * 4);
+    for (const auto& r : capture.resources) invalidate(r.address, r.bytes.size());
+
+    Inventory inventory{capture};
+    inventory.run(out, samples, labels);
+    // Unknown writes, unresolved inputs or failed probes can invalidate
+    // arbitrary addresses. Never carry provenance through those boundaries.
+    if (!index || !complete_and_retired || !inventory.scoped_sync || inventory.findings) {
+        labels.clear();
+        return;
+    }
+    for (Address address : inventory.releases) labels[address] = index;
+    previous = index;
 }
 }
