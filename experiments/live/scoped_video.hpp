@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "scoped_append.hpp"
 #include "services/scoped_map.hpp"
 
 #include <array>
@@ -26,6 +27,16 @@ class ScopedVideo {
     }
 
 public:
+    // AnyPS5 DcbState/src/Display.cpp and Acb/src/Control.cpp share this packet.
+    uint64_t record_flip(cpu::Engine& engine, const cpu::Registers& r, ScopedStackBounds stack) const {
+        if (r.rdi && !port.lookup(uint32_t(r.rsi))) return 0;
+        return scoped_append(engine, r, std::array<uint32_t, 6>{0xc004105c, uint32_t(r.rsi),
+            uint32_t(r.rdx), uint32_t(r.rcx), uint32_t(r.r8), uint32_t(r.r8 >> 32)}, stack);
+    }
+    uint64_t record_wait(cpu::Engine& engine, const cpu::Registers& r) const {
+        return agc_wait_safe(engine, r, port);
+    }
+
     bool handles(uint64_t pc, std::string_view nid) const {
         if (nid == services::video_out_open_nid) return pc == video_trap;
         for (size_t i = 0; i < scoped_video_nids.size(); ++i)

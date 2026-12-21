@@ -1,7 +1,8 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
-#include "scoped_stream.hpp"
-#include "scoped_release.hpp"
+#include "scoped_sync.hpp"
+#include "scoped_record.hpp"
+#include "scoped_acb.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_dma.hpp"
 #include "scoped_patch.hpp"
@@ -38,6 +39,7 @@ struct Progress {
     bool saved{};
     std::array<uint32_t, compute_end> serials{};
     uint32_t guest_queue{}, first_opcode{};
+    uint64_t retired_dma{}, retired_waits{}, retired_acquires{};
     uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
@@ -87,6 +89,8 @@ struct Progress {
                   << ",\"guest_queue\":" << guest_queue << ",\"first_opcode\":" << first_opcode
                   << ",\"suspend_points\":" << suspend_points
                   << ",\"retired_submissions\":" << retired_submissions << ",\"retired_releases\":" << retired_releases
+                  << ",\"retired_dma\":" << retired_dma << ",\"retired_waits\":" << retired_waits
+                  << ",\"retired_acquires\":" << retired_acquires
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
@@ -347,12 +351,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         uint64_t value;
         try {
             const bool compute = pc == submit_acb_trap && nid == submit_acb_nid;
-            if (b.required.module == "libSceAgcDriver.prx" && (nid == submit_dcb_nid || compute)) {
+            const bool agr = nid == submit_agr_nid && b.required.module == "libSceAgcDriver.prx";
+            if (agr) checked_fallback_offer(pc, b);
+            if (b.required.module == "libSceAgcDriver.prx" && (nid == submit_dcb_nid || compute || agr)) {
                 progress.submission = "rejected";
                 progress.guest_queue = compute ? uint32_t(regs.rdi) : 0;
                 progress.first_opcode = 0;
                 progress.command_words = 0;
                 auto capture = compute ? scoped_submit_acb(engine, mappings, b, pc, progress.caller, regs)
+                                       : agr ? scoped_submit_packet<false, true>(engine, mappings, b, pc, progress.caller, regs)
                                        : scoped_submit(engine, mappings, b, pc, progress.caller, regs);
                 progress.first_opcode = (capture.commands.words.front() >> 8) & 0xff;
                 auto& serial = progress.serials.at(progress.guest_queue);
@@ -371,17 +378,35 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.saved = true;
                     throw std::runtime_error("scoped_submission_pending_execution");
                 }
-                progress.retired_releases += execute_scoped_releases(engine, mappings, capture, [&] {
+                const auto clock_ticks = [] {
                     const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
-                    const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
-                    if (progress.stream) progress.stream->clock(tick);
-                    return tick;
-                }, compute ? regs.rsi : regs.rdi);
+                    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+                };
+                const auto descriptor = compute ? regs.rsi : regs.rdi;
+                const auto& words = capture.commands.words;
+                bool release_only = words.size() % 8 == 0;
+                for (size_t i = 0; release_only && i < words.size(); i += 8)
+                    release_only = words[i] == 0xc0064900;
+                if (release_only && words.size() >= 8 && words[words.size() - 6] == 0x42000000u)
+                    release_only = false; // terminal interrupt requires graphics event delivery
+                if (release_only) {
+                    progress.retired_releases += execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
+                    progress.submission = "release_only";
+                } else {
+                    const auto result = execute_scoped_sync(engine, mappings, capture, clock_ticks, descriptor);
+                    progress.retired_releases += result.releases;
+                    progress.retired_dma += result.dma;
+                    progress.retired_waits += result.waits;
+                    progress.retired_acquires += result.acquires;
+                    if (result.interrupt) {
+                        queues.trigger_graphics(progress.guest_queue, 0);
+                        schedule.notify_queues(queues);
+                    }
+                    progress.submission = "synchronization";
+                }
                 ++serial;
-                if (compute) ++progress.fallback_calls;
+                if (compute || agr) ++progress.fallback_calls;
                 ++progress.retired_submissions;
-                if (progress.stream) progress.stream->retire();
-                progress.submission = "release_only";
                 value = 0;
             } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
                        nid == agc_suspend_point_nid) {
@@ -472,9 +497,37 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (offer.nid == scoped_dma_nids[0]) value = scoped_dma_data(engine, regs, stack);
                     else if (offer.nid == scoped_dma_nids[1]) value = scoped_patch_dma_dst(engine, regs);
                     else if (offer.nid == scoped_dma_nids[2]) value = scoped_patch_dma_src(engine, regs);
+                    else if (offer.nid == acb_acquire_nid) {
+                        value = scoped_acb_acquire(engine, regs, stack);
+                        ++progress.acquire_packets;
+                    } else if (offer.nid == acb_write_nid) value = scoped_acb_write(engine, regs, stack);
+                    else if (offer.nid == acb_dma_nid) value = scoped_acb_dma(engine, regs, stack);
+                    else if (offer.nid == acb_wait_nid) value = scoped_acb_wait(engine, regs, stack);
+                    else if (std::ranges::count(scoped_index_nids, nid)) value = scoped_index(engine, nid, regs, stack);
+                    else if (std::ranges::count(std::span(scoped_register_nids).subspan(1), nid)) value = scoped_registers(engine, nid, regs, stack);
+                    else if (std::ranges::count(scoped_copy_nids, nid)) value = scoped_copy(engine, nid, regs, stack);
+                    else if (std::ranges::count(scoped_flow_nids, nid)) value = scoped_flow(engine, nid, regs, stack);
+                    else if (std::ranges::count(scoped_agc_atomic_nids, nid)) value = scoped_agc_atomic(engine, nid, regs, stack);
+                    else if (std::ranges::count(scoped_info_nids, nid)) value = scoped_info(engine, nid, regs, stack);
+                    else if (nid == scoped_prim_nids[1]) value = scoped_prim(engine, nid, regs, stack);
+                    else if (nid == acb_flip_nid) value = video.record_flip(engine, regs, stack);
+                    else if (offer.nid == context_state_nid) value = scoped_context_state(engine, regs);
+                    else if (offer.nid == instances_nid) value = scoped_instances(engine, regs);
                     else throw std::runtime_error("unsupported_scoped_service");
                     ++progress.fallback_calls;
-                } else if (pc == user_trap + 182 && nid == payload_nid)
+                } else if (const auto operation = scoped_record_operation(pc, nid)) {
+                    value = operation(engine, regs);
+                } else if (pc == user_trap + 218 && nid == compute_list_nid)
+                    value = scoped_sh_pairs(engine, regs);
+                else if (pc == user_trap + 170 && nid == prim_nid)
+                    value = scoped_prim(engine, nid, regs, stack);
+                else if (pc == user_trap + 180 && nid == sh_direct_nid)
+                    value = scoped_registers(engine, nid, regs, stack);
+                else if (pc == user_trap + 156 && nid == set_flip_nid)
+                    value = video.record_flip(engine, regs, stack);
+                else if (pc == user_trap + 224 && nid == wait_safe_nid)
+                    value = video.record_wait(engine, regs);
+                else if (pc == user_trap + 182 && nid == payload_nid)
                     value = scoped_payload(engine, regs);
                 else if (pc == user_trap + 198 && nid == event_write_nid)
                     value = scoped_event_write(engine, regs);
@@ -520,7 +573,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     } else ++progress.worker_create_errors;
                 }
             } else if (pc >= fallback_base && pc < fallback_end) {
-                value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
+                if (nid == scoped_setjmp_nid) {
+                    checked_fallback_offer(pc, b);
+                    value = scoped_setjmp(engine, thread, regs, progress.caller);
+                } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
                 // Both AMPR completions and user events originate in the fallback providers.
                 schedule.notify_queues(queues);
                 ++progress.fallback_calls;

@@ -64,8 +64,19 @@ int main() try {
         }
     };
     closed();
+    engine->protect_data(slot, 0x4000, 6);
+    constexpr uint64_t buffer = slot + 512, words = slot + 768;
+    store(buffer, std::array<uint64_t, 7>{words, words + 512, words, words + 512});
+    const cpu::Registers flip{.rdi = buffer, .rsi = 1, .rdx = 2, .rcx = 3, .r8 = 0x123456789abcdef0};
+    check(!video.record_flip(*engine, flip, {}) && !video.record_wait(*engine, flip));
     const auto handle = call(open, {.rdi = 255});
     check(handle == 1);
+    check(video.record_flip(*engine, flip, {}) == words && video.record_wait(*engine, flip) == words + 24);
+    const std::array<uint32_t, 10> packets{0xc004105c, 1, 2, 3, 0x9abcdef0, 0x12345678,
+                                           0xc0021018, 1, 2, 0};
+    std::array<uint8_t, sizeof(packets)> raw{};
+    check(engine->memory().read(words, raw) == cpu::CopyResult::ok &&
+          std::bit_cast<decltype(packets)>(raw) == packets);
     reject(open, {.rdi = 255}, "video_out_already_open");
     auto status = [&](std::string_view nid, auto expected) {
         constexpr auto bytes = sizeof(expected);

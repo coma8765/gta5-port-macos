@@ -89,7 +89,13 @@ int main() try {
     };
     for (auto type : {1u, 6u, 7u}) {
         b.type = type;
+        auto agr = b;
+        agr.symbol = std::string(runtime::live_profile::submit_agr_nid) + "#a#+";
+        agr.required.identifier = agr.selected->identity.identifier = agr.symbol;
+        const auto alias = runtime::live_profile::scoped_submit_packet<false, true>(
+            *engine, mappings, agr, pc, caller, args);
         const auto capture = submit(mappings, caller);
+        check(alias.queue_id == 1 && alias.commands.words == capture.commands.words);
         check(capture.origin == gpu::Origin::live && capture.queue_id == 1 && capture.sequence == 1 &&
               capture.submit_pc == pc && capture.commands.address == commands &&
               capture.commands.words == std::vector<gpu::Word>{0xc0001200, 9} &&

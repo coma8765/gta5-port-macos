@@ -11,7 +11,8 @@ inline constexpr uint32_t compute_begin = 0x20, compute_end = 0x59;
 
 // The paused scoped dispatcher has qualified the catalog, live relocation
 // and saved continuation. Accept both eager and PLT function references.
-template<bool compute>
+inline constexpr std::string_view submit_agr_nid = "AhGvpITrf4M";
+template<bool compute, bool agr = false>
 inline gpu::SubmissionCapture scoped_submit_packet(cpu::Engine& engine, const services::ScopedMap& mappings,
                                              const loader::Binding& b, uint64_t pc, uint64_t caller,
                                              const cpu::Registers& args) {
@@ -24,7 +25,7 @@ inline gpu::SubmissionCapture scoped_submit_packet(cpu::Engine& engine, const se
         b.deferred || b.addend || (b.type != 1 && b.type != 6 && b.type != 7) ||
         b.decision != loader::BindingDecision::bound || b.value != pc || !b.selected ||
         b.selected->source != loader::ProviderSource::runtime || b.selected->address != pc ||
-        b.symbol.size() != 15 || !b.symbol.starts_with(compute ? submit_acb_nid : std::string_view(submit_dcb_nid)) ||
+        b.symbol.size() != 15 || !b.symbol.starts_with(compute ? submit_acb_nid : agr ? submit_agr_nid : std::string_view(submit_dcb_nid)) ||
         b.symbol[11] != '#' || b.symbol[13] != '#' ||
         alphabet.find(b.symbol[12]) == alphabet.npos || alphabet.find(b.symbol[14]) == alphabet.npos ||
         !matches(b.required) || !matches(b.selected->identity))

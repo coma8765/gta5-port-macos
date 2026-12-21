@@ -1099,6 +1099,19 @@ public:
         write_register(context, UC_X86_REG_RAX, &value);
     }
 
+    JumpState jump_state(unsigned thread) override {
+        auto* context = threads.at(thread).saved.get();
+        JumpState state{};
+        read_register(context, UC_X86_REG_RBX, &state.rbx);
+        read_register(context, UC_X86_REG_R12, &state.r12);
+        read_register(context, UC_X86_REG_R13, &state.r13);
+        read_register(context, UC_X86_REG_R14, &state.r14);
+        read_register(context, UC_X86_REG_R15, &state.r15);
+        read_register(context, UC_X86_REG_FPCW, &state.fpcw);
+        read_register(context, UC_X86_REG_MXCSR, &state.mxcsr);
+        return state;
+    }
+
     std::array<float, 2> scalar_args(unsigned thread) override {
         auto* context = threads.at(thread).saved.get();
         std::array<float, 4> x{}, y{};

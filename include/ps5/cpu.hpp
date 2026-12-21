@@ -15,6 +15,13 @@ namespace ps5::cpu {
 struct Registers {
     uint64_t rip{}, rsp{}, fs{}, rax{}, rdi{}, r11{}, rsi{}, rdx{}, rcx{}, r8{}, r9{}, rbp{};
 };
+// Additional SysV state for a paused guest's setjmp service. RBP and
+// the stack pointer are already part of the ordinary service exit.
+struct JumpState {
+    uint64_t rbx{}, r12{}, r13{}, r14{}, r15{};
+    uint16_t fpcw{};
+    uint32_t mxcsr{};
+};
 enum class Reason { service, fault, cancelled, budget, stopped };
 struct Exit {
     Reason reason;
@@ -66,6 +73,7 @@ struct Engine {
         throw std::runtime_error("unsupported_service_ret");
     }
     virtual void set_rax(unsigned, uint64_t) { throw std::runtime_error("unsupported_rax"); }
+    virtual JumpState jump_state(unsigned) { throw std::runtime_error("unsupported_jump_state"); }
     virtual std::array<float, 2> scalar_args(unsigned) { throw std::runtime_error("unsupported_xmm"); }
     virtual void set_scalar_result(unsigned, float) { throw std::runtime_error("unsupported_xmm"); }
     virtual double double_arg(unsigned, unsigned = 0) { throw std::runtime_error("unsupported_xmm"); }

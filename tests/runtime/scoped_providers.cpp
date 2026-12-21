@@ -578,7 +578,8 @@ int main() try {
     check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + services::scoped_position_nids.size() +
               services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() +
               services::scoped_math_nids.size() + services::scoped_atomic_nids.size() +
-              services::scoped_time_nids.size() + services::scoped_integer_nids.size() + scoped_double_nids.size() + 4 &&
+              services::scoped_time_nids.size() + services::scoped_integer_nids.size() + scoped_double_nids.size() + 5 &&
+          std::ranges::count(dep.exports, scoped_setjmp_nid, &NativeExport::nid) == 1 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -987,20 +988,30 @@ int main() try {
     const auto agc_module = std::ranges::find(actual.native_dependencies, "libSceAgc.prx",
                                               &NativeDependency::dependency);
     check(agc_module != actual.native_dependencies.end(), "missing scoped AGC");
-    for (auto nid : scoped_dma_nids) {
+    auto check_record_offer = [&](std::string_view nid) {
         const auto symbol = std::ranges::find(agc_module->exports, nid, &NativeExport::nid);
         check(symbol != agc_module->exports.end() && symbol->kind == SymbolKind::function &&
               std::ranges::count(agc_module->exports, nid, &NativeExport::nid) == 1,
-              "DMA export must be unique");
+              "AGC record export must be unique");
         auto binding = seed;
         binding.symbol = std::string(nid) + "#A#B";
         binding.required = {"libSceAgc.prx", 0x209, "257/1", SymbolKind::function, binding.symbol};
         binding.value = symbol->address;
         binding.selected = Provider{binding.required, ProviderSource::runtime, binding.value};
-        check(checked_fallback_offer(binding.value, binding).nid == nid, "DMA binding");
+        check(checked_fallback_offer(binding.value, binding).nid == nid, "AGC record binding");
         binding.selected->identity.module = "libSceAgcDriver.prx";
         stops("invalid_fallback_binding", [&] { checked_fallback_offer(binding.value, binding); });
-    }
+    };
+    for (auto nid : scoped_dma_nids) check_record_offer(nid);
+    for (auto nid : scoped_record_nids) check_record_offer(nid);
+    for (auto nid : scoped_index_nids) check_record_offer(nid);
+    for (auto nid : std::span(scoped_register_nids).subspan(1)) check_record_offer(nid);
+    for (auto nid : scoped_copy_nids) check_record_offer(nid);
+    for (auto nid : scoped_flow_nids) check_record_offer(nid);
+    for (auto nid : scoped_agc_atomic_nids) check_record_offer(nid);
+    for (auto nid : scoped_info_nids) check_record_offer(nid);
+    check_record_offer(acb_flip_nid);
+    check_record_offer(scoped_prim_nids[1]);
     const auto compute = std::ranges::find(driver->exports, submit_acb_nid, &NativeExport::nid);
     check(compute != driver->exports.end() && compute->kind == SymbolKind::function &&
           compute->address == submit_acb_trap && compute->address < fallback_end,

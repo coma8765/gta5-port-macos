@@ -5,6 +5,7 @@
 #include <bit>
 #include <list>
 #include <map>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -17,6 +18,11 @@ inline constexpr std::array<std::string_view, 8> scoped_equeue_nids{
 };
 
 inline constexpr std::string_view scoped_agc_add_eq_event_nid = "w2rJhmD+dsE";
+
+// AnyPS5 7251c7a8 libSceAgcDriver/State/src/Status.cpp and Eq/src/{Query,Event}.cpp.
+inline constexpr std::array<std::string_view, 8> scoped_driver_nids{
+    "+TN0oRTBxJQ", "Ddwk4gLT5j0", "5CdQTZIQPxM", "DL2RXaXOy88",
+    "Zw7uUVPulbw", "SAfhzJPcjuk", "FOwvmNlFLjM", "Xq5WmbwPTnQ"};
 
 // AnyPS5 7251c7a8 libkernel/Equeue/Equeue.cpp:314,528,732-848,869,943.
 // Serialized session. No host descriptors, wall-clock waits or implicit completions.
@@ -36,6 +42,8 @@ class ScopedEqueue {
         int16_t filter;
         uint64_t udata;
         std::vector<uint64_t> pending;
+        // Zero is valid interrupt data on graphics queue 0.
+        std::optional<uint64_t> graphics_data{};
     };
     using Queue = std::list<Registration>;
     std::map<uint64_t, Queue> queues;
@@ -72,6 +80,12 @@ class ScopedEqueue {
         // registrations behind those that still await their first turn.
         for (auto pos = queue.begin(); pos != queue.end() && events.size() < cap;) {
             auto entry = pos++;
+            if (entry->graphics_data) {
+                events.push_back({entry->id, graphics, 0x21, 0, *entry->graphics_data, entry->udata});
+                entry->graphics_data.reset();
+                requeued.splice(requeued.end(), queue, entry);
+                continue;
+            }
             if (entry->pending.empty()) continue;
             const auto n = std::min(entry->pending.size(), cap - events.size());
             for (size_t i = 0; i < n; ++i)
@@ -98,8 +112,19 @@ public:
     bool can_resume(uint64_t handle) const {
         const auto it = queues.find(handle);
         return it == queues.end() || std::ranges::any_of(it->second, [](const auto& entry) {
-            return !entry.pending.empty();
+            return entry.graphics_data.has_value() || !entry.pending.empty();
         });
+    }
+
+    // AnyPS5 7251c7a8 libSceAgcDriver/Eq/src/Event.cpp, AgcDriverDeliverEopInterrupt.
+    // Caller supplies the guest queue index and validated untyped context
+    // after label publication. EV_CLEAR keeps only the most recent interrupt.
+    void trigger_graphics(uint32_t queue, uint32_t context) noexcept {
+        const uint64_t data = uint8_t(queue) | (uint64_t(context) << 16);
+        for (auto& [handle, registrations] : queues) {
+            auto entry = find(registrations, queue, graphics);
+            if (entry != registrations.end()) entry->graphics_data = data;
+        }
     }
 
     uint32_t trigger_ampr(uint64_t handle, uint64_t ident, uint64_t data) {
@@ -148,7 +173,21 @@ public:
         }
         // AnyPS5 7251c7a8 libSceAgcDriver/Eq/src/Event.cpp. Register a
         // single graphics queue by id. Only an EOP interrupt could signal it.
-        const bool agc = nid == scoped_agc_add_eq_event_nid;
+        const auto& [trace, capture, type, remove, context, start, stop, request] = scoped_driver_nids;
+        if (nid == trace || nid == capture) return 0;
+        if (nid == start || nid == stop || nid == request) return 0x8a6c1000u;
+        if (nid == type || nid == context) {
+            std::array<uint8_t, sizeof(Event)> bytes{};
+            if (!r.rdi || r.rdi % alignof(Event) || r.rdi > UINT64_MAX - (bytes.size() - 1) ||
+                m.read(r.rdi, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("invalid_equeue_event");
+            const auto event = std::bit_cast<Event>(bytes);
+            if (event.filter != graphics &&
+                (nid == context || int64_t(event.data) != int32_t(event.data)))
+                throw std::runtime_error("invalid_agc_event");
+            return uint32_t(nid == context ? event.data >> 16 : event.data);
+        }
+        const bool agc = nid == scoped_agc_add_eq_event_nid || nid == remove;
         if (!agc && nid != add_ampr && nid != add_user && nid != trigger)
             throw std::runtime_error("unsupported_equeue_call");
         if (agc && int32_t(r.rsi) < 0) throw std::runtime_error("invalid_agc_event_id");
@@ -159,6 +198,11 @@ public:
         const auto id = uint64_t(int32_t(r.rsi));
         const auto filter = agc ? graphics : nid == add_ampr ? ampr : user;
         auto entry = find(queue, id, filter);
+        if (nid == remove) {
+            if (entry == queue.end()) throw std::runtime_error("unregistered_agc_event");
+            queue.erase(entry);
+            return 0;
+        }
         if (nid == trigger) {
             if (entry == queue.end()) return error + 2;
             if (entry->pending.empty()) queue.splice(queue.end(), queue, entry);
