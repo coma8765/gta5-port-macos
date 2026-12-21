@@ -1,0 +1,82 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -56,4 +56,4 @@
+   uint64_t ReturnTargets[64]{};
+-  // A checked scalar RAM read carried across the FP input guard.
+-  uint32_t LegacyFPSource{};
++  // One checked scalar or packed RAM read across the FP input guard.
++  alignas(16) uint32_t LegacyFPSource[4]{};
+   uint64_t CompareOperand{};
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -337,3 +337,5 @@
+     uint64_t Inputs = 0, Outputs = 0;
+-    // The pinned SSE helper ignores vvvv and updates only the low word.
++    // The pinned SSE helpers ignore vvvv and preserve YMMH.
++    const bool PackedMath = Map == 1 && !Wide && PP <= 1 && !(C4 && (Ctrl & 128)) &&
++                            (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c);
+     // Keep corrected C5 register ADD/MUL and non-destructive DIV on their
+@@ -342,5 +344,6 @@
+     const unsigned Merge = (~Ctrl >> 3) & 15;
+-    const bool Legacy = !Map2 && (Ctrl & 7) == 2 && !(C4 && (Ctrl & 128)) &&
++    const bool LegacyScalar = !Map2 && (Ctrl & 7) == 2 && !(C4 && (Ctrl & 128)) &&
+                         (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c || Opcode == 0x5e) &&
+                         (Memory || C4 || Opcode == 0x5c || (Opcode == 0x5e && FPIndex == Merge));
++    const bool Legacy = LegacyScalar || PackedMath;
+     const bool Compare = !Map2 && PP <= 1 && (Opcode == 0x2e || Opcode == 0x2f);
+@@ -439,3 +442,3 @@
+           (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
+-          GetSrcSize(Op) != 4 || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
++          GetSrcSize(Op) != (PackedMath ? 16 : 4) || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() || !Op->Src[0].IsGPR() ||
+           !Op->Src[2].IsNone() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) ||
+@@ -644,6 +647,7 @@
+       CheckedSuffix = Suffix;
+-      auto Host = CheckedRAM(Op, Op->Src[1], 4, false, true);
+-      // Read once using the same ordered SIMD load as VMOVSS. Keep the
++      const auto Size = PackedMath ? OpSize::i128Bit : OpSize::i32Bit;
++      auto Host = CheckedRAM(Op, Op->Src[1], PackedMath ? 16 : 4, false, true);
++      // Read once using the ordered SIMD load. Keep the
+       // exact bits through the guard without a cross-block SSA dependency.
+-      _StoreMemFPR(OpSize::i32Bit, Address(&Run->LegacyFPSource), _LoadMemFPRAutoTSO(OpSize::i32Bit, Host));
++      _StoreMemFPR(Size, Address(&Run->LegacyFPSource), _LoadMemFPRAutoTSO(Size, Host));
+     } else if (Memory) {
+@@ -686,3 +690,3 @@
+       auto Right = [&]() -> Ref {
+-        if (Memory) return _LoadMemFPR(OpSize::i32Bit, Address(&Run->LegacyFPSource));
++        if (Memory) return _LoadMemFPR(PackedMath ? OpSize::i128Bit : OpSize::i32Bit, Address(&Run->LegacyFPSource));
+         return LoadXMMRegister(Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0);
+@@ -700,3 +704,22 @@
+       auto Left = LoadXMMRegister((Legacy ? Dst : Src) - X86State::REG_XMM_0);
+-      Ref Bad = _Or(Word, Unsafe(Left), Unsafe(Right(), Opcode == 0x5e));
++      constexpr auto V = OpSize::i128Bit;
++      const auto Element = PP ? OpSize::i64Bit : OpSize::i32Bit;
++      Ref Bad {};
++      if (PackedMath) {
++        // Strip signs so signed integer comparisons order the magnitudes.
++        // Admit either zero sign, or the same bounded exponents as above.
++        auto Splat = [&](uint64_t Bits) { return _VDupFromGPR(V, Element, Constant(Bits)); };
++        auto Mask = Splat(PP ? 0x7fffffffffffffffULL : 0x7fffffffULL);
++        auto Min = Splat(PP ? 623ULL << 52 : 95ULL << 23);
++        auto Max = Splat((PP ? 1523ULL << 52 : 188ULL << 23) - 1);
++        auto Invalid = [&](Ref Value) {
++          auto Mag = _VAnd(V, Element, Value, Mask);
++          auto Tiny = _VAnd(V, Element, _VCMPGT(V, Element, Min, Mag), _VCMPGTZ(V, Element, Mag));
++          return _VOr(V, Element, Tiny, _VCMPGT(V, Element, Mag, Max));
++        };
++        auto Any = _VOr(V, Element, Invalid(Left), Invalid(Right()));
++        Bad = _VExtractToGPR(V, OpSize::i32Bit, _VUMaxV(V, OpSize::i32Bit, Any), 0);
++      } else {
++        Bad = _Or(Word, Unsafe(Left), Unsafe(Right(), Opcode == 0x5e));
++      }
+       if (Fused) Bad = _Or(Word, Bad, Unsafe(LoadXMMRegister(Dst - X86State::REG_XMM_0)));
+@@ -711,4 +734,8 @@
+       StartNewBlock();
+-      if (Legacy) {
+-        constexpr auto V = OpSize::i128Bit;
++      if (PackedMath) {
++        Ref A = LoadXMMRegister(FPIndex), B = Right();
++        Ref Result = Opcode == 0x58 ? _VFAdd(V, Element, A, B) :
++                     Opcode == 0x59 ? _VFMul(V, Element, A, B) : _VFSub(V, Element, A, B);
++        AVX128_StoreXMMRegister(FPIndex, Result, false);
++      } else if (Legacy) {
+         constexpr auto S = OpSize::i32Bit;
