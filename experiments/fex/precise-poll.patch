@@ -1,8 +1,8 @@
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 @@ -55,4 +55,7 @@
-   // Guest RIP hints only. Never form a host pointer from a guest stack.
-   uint64_t ReturnTargets[64]{};
+   uint32_t LegacyFPSource{};
+   uint64_t CompareOperand{};
 +#define FEXCORE_CHECKED_PRECISE_POLLS_V1 1
 +  // Compile-time policy. Invalidate old code before changing it.
 +  bool PrecisePolls{};
