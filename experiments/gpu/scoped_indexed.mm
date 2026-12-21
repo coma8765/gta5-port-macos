@@ -1,0 +1,214 @@
+#include "scoped_indexed.hpp"
+#include "gpu/metal/metal_blend.hpp"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <cstring>
+#include <stdexcept>
+
+namespace ps5::gpu {
+namespace {
+void require(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw> draws) {
+    require(width && height && width <= 16384 && height <= 16384 &&
+            uint64_t(width) * height <= (64u << 20), "invalid_indexed_extent");
+    require(!draws.empty() && draws.size() <= 4096, "invalid_indexed_draw_count");
+    size_t remaining = 64u << 20;
+    for (const auto& draw : draws) {
+        require(draw.matrix.size() == 64 && draw.controls.size() == 16 && draw.rgba.size() == 4 &&
+                !draw.vertices.empty() && draw.vertices.size() % 40 == 0 &&
+                !draw.indices.empty() && draw.indices.size() % 3 == 0, "invalid_indexed_inputs");
+        require(draw.vertices.size() <= remaining &&
+                draw.indices.size() <= (remaining - draw.vertices.size()) / sizeof(uint32_t),
+                "indexed_input_budget");
+        remaining -= draw.vertices.size() + draw.indices.size_bytes();
+        for (auto index : draw.indices)
+            require(index < draw.vertices.size() / 40, "indexed_vertex_out_of_range");
+    }
+
+    // UNORM readback can round translucent alpha to 255. Prove opacity
+    // before blending and use the transparent clear only to detect holes.
+    const auto& first = draws.front();
+    uint32_t control_z;
+    std::memcpy(&control_z, first.controls.data() + 8, sizeof(control_z));
+    require(first.rgba[3] == 255 && (control_z & 0x7fffffffu) == 0,
+            "nonopaque_indexed_first_draw");
+    for (auto index : first.indices)
+        require(first.vertices[size_t(index) * 40 + 35] == 255, "nonopaque_indexed_first_draw");
+}
+
+// Source-over modulation with a 2D affine transform and optional contrast
+// and transfer. Preserve the checked profile's binary32 rounding at each step.
+constexpr char source[] = R"msl(
+#include <metal_stdlib>
+using namespace metal;
+struct Vertex {
+    packed_float4 uv;
+    packed_float2 auxiliary;
+    packed_float2 position;
+    uchar4 color;
+    uint padding;
+};
+static_assert(sizeof(Vertex) == 40, "stream layout");
+struct Varyings {
+    float4 position [[position]];
+    float4 tint;
+    float4 uv;
+};
+
+float linearize(float channel) {
+    #pragma clang fp contract(off)
+    float c = max(6.103519991e-05f, channel);
+    if (channel <= 0.04045f) return 0.07739938051f * c;
+    return exp2(2.4f * log2(abs(0.9478673339f * c + 0.05213269964f)));
+}
+
+vertex Varyings transform_vertex(uint index [[vertex_id]],
+                                device const Vertex* vertices [[buffer(0)]],
+                                constant float4x4& matrix [[buffer(1)]]) {
+    #pragma clang fp contract(off)
+    float2 p = float2(vertices[index].position);
+    float4 c = float4(vertices[index].color) / 255.0f;
+    Varyings v;
+    v.position = matrix[0] * p.x + (matrix[1] * p.y + matrix[3]);
+    v.tint = float4(linearize(c.b), linearize(c.g), linearize(c.r), c.a);
+    v.uv = float4(vertices[index].uv);
+    return v;
+}
+
+float encode_channel(float c, float exponent) {
+    #pragma clang fp contract(off)
+    float p = exponent * log2(abs(c));
+    if (p < -8.319313049f) return 12.92f * exp2(p);
+    return 1.055f * exp2(0.4166666567f * p) - 0.055f;
+}
+
+// Widen a binary16 round-toward-zero export without hardware half flushing.
+float export_channel(float x) {
+    uint bits = as_type<uint>(x);
+    uint sign = bits & 0x80000000u;
+    uint e = (bits >> 23) & 255u;
+    if (e < 103u) return as_type<float>(sign);
+    if (e == 255u)
+        return (bits & 0x7fffffu) ? as_type<float>((bits & 0xffffe000u) | 0x400000u) : x;
+    if (e > 142u) return as_type<float>(sign | 0x477fe000u);
+    uint discard = 13u + (113u - min(e, 113u));
+    return as_type<float>(bits & (0xffffffffu << discard));
+}
+
+fragment float4 modulate(Varyings v [[stage_in]], constant float4& control [[buffer(0)]],
+                         texture2d<float> image [[texture(0)]]) {
+    #pragma clang fp contract(off)
+    constexpr sampler nearestSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float4 c = image.sample(nearestSampler, v.uv.xy * v.uv.zw) * v.tint;
+    if (control.w != 1.0f) c.rgb = saturate(control.w * (c.rgb - 0.25f) + 0.25f);
+    if (control.y != 1.0f)
+        c.rgb = float3(encode_channel(c.r, control.x), encode_channel(c.g, control.x),
+                       encode_channel(c.b, control.x));
+    c.a += control.z * (1.0f - 2.0f * c.a);
+    return float4(export_channel(c.r), export_channel(c.g), export_channel(c.b), export_channel(c.a));
+}
+)msl";
+
+struct Pipeline {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> queue;
+    id<MTLRenderPipelineState> state;
+
+    Pipeline() {
+        require(device && device.hasUnifiedMemory, "indexed_uma_unavailable");
+        queue = [device newCommandQueue];
+        require(queue != nil, "indexed_queue_unavailable");
+        auto options = [MTLCompileOptions new];
+        if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+#if __MAC_OS_X_VERSION_MIN_REQUIRED < 150000
+        else options.fastMathEnabled = NO;
+#endif
+        auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
+                                            options:options error:nil];
+        require(library != nil, "indexed_shader_compile_failed");
+        auto desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"transform_vertex"];
+        desc.fragmentFunction = [library newFunctionWithName:@"modulate"];
+        require(desc.vertexFunction && desc.fragmentFunction, "indexed_shader_missing");
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        configure_blend(desc.colorAttachments[0], BlendMode::source_over);
+        state = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        require(state != nil, "indexed_pipeline_unavailable");
+    }
+
+    id<MTLTexture> texture(MTLPixelFormat format, NSUInteger width, NSUInteger height,
+                           MTLTextureUsage usage) const {
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                      width:width height:height mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = usage;
+        auto image = [device newTextureWithDescriptor:desc];
+        require(image != nil, "indexed_texture_unavailable");
+        return image;
+    }
+
+    void render(id<MTLTexture> target, const ScopedIndexedDraw& draw, bool first) const {
+        auto indices = [device newBufferWithBytes:draw.indices.data() length:draw.indices.size_bytes()
+                                          options:MTLResourceStorageModeShared];
+        auto vertices = [device newBufferWithBytes:draw.vertices.data() length:draw.vertices.size()
+                                           options:MTLResourceStorageModeShared];
+        require(indices && vertices, "indexed_buffer_unavailable");
+        auto image = texture(MTLPixelFormatRGBA8Unorm, 1, 1, MTLTextureUsageShaderRead);
+        [image replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0
+                   withBytes:draw.rgba.data() bytesPerRow:4];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto color = pass.colorAttachments[0];
+        color.texture = target;
+        color.loadAction = first ? MTLLoadActionClear : MTLLoadActionLoad;
+        color.clearColor = MTLClearColorMake(0, 0, 0, 0);
+        color.storeAction = MTLStoreActionStore;
+        auto command = [queue commandBuffer];
+        auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+        require(encoder != nil, "indexed_encoder_unavailable");
+        [encoder setRenderPipelineState:state];
+        [encoder setViewport:MTLViewport{0, 0, double(target.width), double(target.height), 0, 1}];
+        [encoder setScissorRect:MTLScissorRect{0, 0, target.width, target.height}];
+        [encoder setCullMode:MTLCullModeNone];
+        [encoder setVertexBuffer:vertices offset:0 atIndex:0];
+        [encoder setVertexBytes:draw.matrix.data() length:draw.matrix.size() atIndex:1];
+        [encoder setFragmentBytes:draw.controls.data() length:draw.controls.size() atIndex:0];
+        [encoder setFragmentTexture:image atIndex:0];
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:draw.indices.size()
+                             indexType:MTLIndexTypeUInt32 indexBuffer:indices indexBufferOffset:0];
+        [encoder endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        require(command.status == MTLCommandBufferStatusCompleted, "indexed_draw_failed");
+    }
+};
+}
+
+std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
+                                          std::span<const ScopedIndexedDraw> draws) {
+    validate(width, height, draws);
+    @autoreleasepool {
+        @try {
+            static const Pipeline pipeline;
+            auto target = pipeline.texture(MTLPixelFormatBGRA8Unorm, width, height, MTLTextureUsageRenderTarget);
+            std::vector<uint8_t> pixels(size_t(width) * height * 4);
+            for (size_t i = 0; i < draws.size(); ++i) @autoreleasepool {
+                pipeline.render(target, draws[i], i == 0);
+                if (!i || i + 1 == draws.size())
+                    [target getBytes:pixels.data() bytesPerRow:width * 4
+                          fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+                // A transparent clear is a coverage sentinel, never a substitute for guest input.
+                if (!i) for (size_t a = 3; a < pixels.size(); a += 4)
+                    require(pixels[a] == 255, "incomplete_indexed_coverage");
+            }
+            return pixels;
+        } @catch (NSException*) {
+            throw std::runtime_error("indexed_metal_exception");
+        }
+    }
+}
+}

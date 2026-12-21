@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <span>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -113,19 +114,39 @@ inline size_t execute_scoped_releases(cpu::Engine& engine, const services::Scope
     return scoped_detail::execute_release_tail(engine, mappings, capture, clock_ticks, descriptor, 0);
 }
 
-// Queue 1 may set COMPUTE_USER_DATA_0..15 before a release-only tail.
+// Queue 1 may set compute, pixel and vertex user data before a release-only tail.
 // No dispatch is implied. Publish the register changes only after the labels.
 struct ScopedQueueRegisters {
     std::array<uint32_t, 16> words{};
     std::array<bool, 16> present{};
 
-    template<class A> void checkpoint(A& ar) { ar(words, present); }
+    std::array<uint32_t, 16> pixel{};
+    std::array<bool, 16> pixel_present{};
+    std::array<uint32_t, 8> vertex{};
+    std::array<bool, 8> vertex_present{};
+
+    template<class A> void checkpoint(A& ar) {
+        ar(words, present, pixel, pixel_present, vertex, vertex_present);
+    }
+
+    bool update(uint32_t reg, std::span<const uint32_t> values) {
+        auto bank = [&](uint32_t base, auto& dst, auto& valid) {
+            if (reg < base || reg - base >= dst.size() || values.empty() ||
+                values.size() > dst.size() - (reg - base)) return false;
+            std::copy(values.begin(), values.end(), dst.begin() + (reg - base));
+            std::fill_n(valid.begin() + (reg - base), values.size(), true);
+            return true;
+        };
+        return bank(0x240, words, present) || bank(0xc, pixel, pixel_present) ||
+               bank(0x8c, vertex, vertex_present);
+    }
 
     // Mixed graphics streams can begin with the same register writes.
     // Select this path only for a complete, non-interrupting release tail.
     static bool matches(const gpu::SubmissionCapture& capture) {
         const auto& commands = capture.commands.words;
-        const size_t first = register_prefix(capture, nullptr);
+        ScopedQueueRegisters scratch;
+        const size_t first = register_prefix(capture, scratch);
         if (!first || first == commands.size() || (commands.size() - first) % 8) return false;
         for (size_t i = first; i < commands.size(); i += 8)
             if (!scoped_detail::inline_release(commands.data() + i)) return false;
@@ -136,7 +157,7 @@ struct ScopedQueueRegisters {
                    const gpu::SubmissionCapture& capture, auto&& clock_ticks,
                    uint64_t descriptor = 0) {
         auto pending = *this;
-        const auto first = register_prefix(capture, &pending);
+        const auto first = register_prefix(capture, pending);
         if (!first) throw std::runtime_error("unsupported_scoped_submission");
         const auto releases = scoped_detail::execute_release_tail(engine, mappings, capture, clock_ticks, descriptor, first);
         *this = pending;
@@ -144,20 +165,14 @@ struct ScopedQueueRegisters {
     }
 
 private:
-    static size_t register_prefix(const gpu::SubmissionCapture& capture, ScopedQueueRegisters* pending) {
+    static size_t register_prefix(const gpu::SubmissionCapture& capture, ScopedQueueRegisters& pending) {
         const auto& commands = capture.commands.words;
         if (capture.queue_id != 1 || commands.size() > gpu::max_submission_words) return 0;
         size_t i = 0;
         while (i < commands.size() && (commands[i] & 0xc000ffffu) == 0xc0007600u) {
             const size_t count = (commands[i] >> 16) & 0x3fffu;
             if (!count || count + 2 > commands.size() - i) return 0;
-            const auto reg = commands[i + 1];
-            if (reg < 0x240 || reg >= 0x250 || count > 0x250 - reg) return 0;
-            if (pending) {
-                const auto slot = reg - 0x240;
-                std::copy_n(commands.begin() + i + 2, count, pending->words.begin() + slot);
-                std::fill_n(pending->present.begin() + slot, count, true);
-            }
+            if (!pending.update(commands[i + 1], std::span(commands).subspan(i + 2, count))) return 0;
             i += count + 2;
         }
         return i;

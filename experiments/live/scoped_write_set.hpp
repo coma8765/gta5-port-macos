@@ -30,6 +30,7 @@ class ScopedWriteSet {
     std::map<uint64_t, size_t> spans;
     std::vector<bool> scratch_nops;
     bool closed{};
+    size_t attachment_bytes{};
 
     static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
         return n && m && (a >= b ? a - b < m : b - a < n);
@@ -73,7 +74,7 @@ class ScopedWriteSet {
     }
     void append(uint64_t address, std::span<const uint8_t> data, bool scratch) {
         const auto n = data.size();
-        if (n > gpu::max_submission_bytes - pending.size())
+        if (n > gpu::max_submission_bytes + attachment_bytes - pending.size())
             throw std::runtime_error("scoped_write_budget");
         check_target(address, n);
         if (!scratch && overlaps(address, n, commands.address, command_bytes()))
@@ -128,6 +129,16 @@ public:
 
     void stage(uint64_t address, std::span<const uint8_t> data) {
         begin();
+        append(address, data, false);
+    }
+    // Permit one checked display attachment in addition to the ordinary
+    // packet budget. Keep the same alias checks and atomic rollback.
+    void stage_attachment(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        if (attachment_bytes || data.empty() || data.size() > (64u << 20) ||
+            address % 65536 || data.size() % 65536)
+            throw std::runtime_error("invalid_scoped_attachment");
+        attachment_bytes = data.size();
         append(address, data, false);
     }
     void stage_scratch(size_t nop_word_offset, uint64_t address, uint32_t value) {

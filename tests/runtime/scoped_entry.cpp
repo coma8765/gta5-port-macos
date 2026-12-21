@@ -1,4 +1,5 @@
 #include "scoped_entry.hpp"
+#include "scoped_live.hpp"
 #include "runtime/session.hpp"
 #include "services/defaults.hpp"
 #include "services/scoped_agc.hpp"
@@ -12,6 +13,54 @@ using namespace ps5::runtime::live_profile;
 namespace {
 void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+void varied_flip_options() {
+    auto parse = [](std::vector<std::string> flags, bool valid) {
+        std::vector<char*> argv(3);
+        for (auto& flag : flags) argv.push_back(flag.data());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()), argv.data()) == valid,
+              "unexpected varied flip parse result");
+        if (valid)
+            check(options.enabled() && options.varied && options.save &&
+                  std::string_view(options.save) == "next", "lost varied flip trigger");
+    };
+    constexpr auto flip = "--checkpoint-on-varied-flip";
+    constexpr auto save = "--checkpoint-save";
+    parse({save, "next", flip}, true);
+    parse({"--checkpoint-load", "previous", flip, save, "next", "--gpu-capture-dir", "stream"}, true);
+    parse({flip}, false);
+    parse({flip, save, "next", flip}, false);
+    for (auto other : {"--checkpoint-after-init", "--checkpoint-before-failure"})
+        parse({flip, save, "next", other}, false);
+    for (auto other : {"--checkpoint-after-calls", "--checkpoint-after-submission", "--checkpoint-before-event"})
+        parse({other, "1", save, "next", flip}, false);
+    parse({flip, "--checkpoint-before-import", "abcdefghijk", save, "next"}, false);
+}
+
+void scoped_flip_interval() {
+    using Clock = std::chrono::steady_clock;
+    constexpr uint64_t pc = 0x100000;
+    auto engine = cpu::unicorn();
+    engine->map(pc, 4096, 1);
+    engine->write(pc, std::array<uint8_t, 3>{0xcc, 0xcc, 0xcc});
+    const auto thread = engine->create({.rip = pc});
+    const std::array<runtime::Trap, 3> traps{{{pc, pc + 1}, {pc + 1, pc + 2}, {pc + 2, pc + 3}}};
+    const auto deadline = Clock::now() + std::chrono::seconds(2);
+    runtime::Session session(*engine, std::array{thread}, 8, 1, deadline);
+    auto next = [&](uint64_t expected) {
+        const auto event = session.dispatch(traps);
+        check(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == expected &&
+              session.ticks() == 1, "wrong scoped flip interval progress");
+    };
+    next(pc);
+    session.begin_scoped_flip_interval();
+    check(!session.ticks() && session.current_deadline() == deadline, "flip changed deadline or retained ticks");
+    next(pc + 1);
+    const auto stop = session.dispatch(traps);
+    check(stop.exit.reason == cpu::Reason::cancelled && stop.exit.detail == "dispatch_limit" &&
+          stop.exit.state.rip == pc + 2 && session.ticks() == 1, "unrenewed flip interval exceeded budget");
 }
 
 // Generated ELF headers, with identity file/virtual offsets.
@@ -385,6 +434,8 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 }
 
 int main() try {
+    varied_flip_options();
+    scoped_flip_interval();
     scoped_defaults();
     const auto objects = backing();
     {

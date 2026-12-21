@@ -1,0 +1,215 @@
+#include "scoped_indexed_draw.hpp"
+
+#include <iostream>
+#include <string>
+#include <string_view>
+
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+using Word = uint32_t;
+using Words = std::vector<Word>;
+constexpr Word width = 1152, height = 640, handle = 7, slot = 0;
+constexpr Word target = 0x10000000, mask = 0x18000000;
+constexpr Word cx = 0x10000, sh = 0x11000, uc = 0x12000;
+constexpr Word vs_header = 0x13000, ps_header = 0x14000, vs_code = 0x15000, ps_code = 0x16000;
+constexpr Word indices = 0x17000, vertices = 0x18000, matrix = 0x19000, controls = 0x1a000;
+constexpr Word table = 0x1b000, metadata = 0x1c000, texture = 0x1d000, predicate = 0x1e000;
+
+void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) throw std::runtime_error("indexed draw assertion at line " + std::to_string(line));
+}
+
+struct Fixture {
+    gpu::SubmissionCapture capture{gpu::Origin::generated, 1, 1, 0x100, {0x1000, {}}, {}, {}, {}};
+    size_t first{}, second{}, pixel{}, flip{};
+
+    void add(Word address, const Words& words) {
+        auto& r = capture.resources.emplace_back();
+        r.address = address;
+        r.bytes.resize(4 * words.size());
+        std::memcpy(r.bytes.data(), words.data(), r.bytes.size());
+    }
+    void emit(std::initializer_list<Word> packet) {
+        auto& w = capture.commands.words;
+        w.insert(w.end(), packet);
+    }
+    void bank(Word opcode, Word address, const Words& pairs) {
+        add(address, pairs);
+        emit({opcode, address, 0, 0x80000000, Word(pairs.size()/2)});
+    }
+    // Synthetic relocated headers. The code is deliberately opaque. The
+    // primitive entry starts one 256-byte block into its allocation.
+    void shader(Word address, Word code, Word type, Word reg, Word offset) {
+        Words header(28);
+        header[0] = 0x34333231;
+        header[1] = 0x18;
+        header[4] = code;
+        header[8] = address + 96;
+        header[16] = 112;
+        header[17] = offset + 16;
+        header[22] = type << 16;
+        header[23] = 2;
+        header[24] = reg;
+        header[25] = (code + offset) >> 8;
+        header[26] = reg+1;
+        add(address, header);
+        Words program(offset/4 + 4);
+        program[offset/4] = type;
+        add(code, program);
+    }
+    Fixture() {
+        shader(vs_header, vs_code, 2, 0xc8, 256);
+        shader(ps_header, ps_code, 1, 8, 0);
+        add(indices, {99, 2,4,3, 3,4,5, 5,4,3});
+        add(vertices + 80, Words(40, 0x55555555));
+        add(matrix, Words(16, 0x01010101));
+        add(controls, Words(4, 0x02020202));
+        add(table + 16, {vertices, 40u << 16, 6, 0x5204});
+        add(metadata, {0x26e1, 0x42021, 0x62021, 0x81c61});
+        add(texture, Words(64, 0x04030201));
+        add(predicate, {0,0});
+        emit({0xc0021018, handle, slot, 0});
+        constexpr Word extent = (height << 16) | width;
+        auto bits = [](float x) { return std::bit_cast<Word>(x); };
+        bank(0xc0039f00, cx, {
+            0x318,target>>8, 0x390,0, 0x31b,0, 0x31c,0xa828, 0x31d,0, 0x31e,0x48,
+            0x31f,mask>>8, 0x398,0, 0x321,target>>8, 0x3a0,0, 0x323,0, 0x324,0, 0x325,0,
+            0x3b8,0x4dc6c000, 0x3b0,((width-1)<<14)|(height-1),
+            0x1e0,0x65010504, 0x8e,15, 0x8f,15, 0x1c5,4,
+            0x200,0, 0x201,0, 0x203,0x10, 0x204,0x1080000, 0x205,0x240, 0x292,2,
+            0x191,0, 0x192,3, 0x1b6,2, 0x1b3,2, 0x1b4,2, 0x1b8,0x1000000,
+            0xc,0, 0xd,extent, 0x94,0, 0x95,extent,
+            0x10f,bits(width*0.5f), 0x110,bits(width*0.5f),
+            0x111,bits(height*-0.5f), 0x112,bits(height*0.5f), 0x113,bits(1.f), 0x114,0});
+        bank(0xc0036300, sh, {0xc8,(vs_code+256)>>8, 0xc9,0, 8,ps_code>>8, 9,0, 0x8b,0x30010, 0xb,0x20});
+        bank(0xc0036400, uc, {0x242,4, 0x24a,0});
+        emit({0xc0087600,0x8c, matrix,16<<16,4,0x4dfac, table,0,metadata,0});
+        pixel = capture.commands.words.size();
+        emit({0xc0107600,12, texture>>8,0x03800000,0,0x90100fac,0,0x700000,0,0,
+              0x92,0xfff000,0x6500000,0, controls,16<<16,1,0x4dfac});
+        emit({0xc0002f00,1, 0xc0012600,indices,0, 0xc0001300,10, 0xc0017a00,0x20000243,0x401});
+        first = capture.commands.words.size();
+        emit({0xc0033500,6,1,6,0});
+        second = capture.commands.words.size();
+        emit({0xc0033500,3,7,3,0});
+        emit({0xc0022000,0x31100,predicate,0, 0xc0023f01,0x20000,0,0x0f200001, 0xc0022000,0x1100,0,0});
+        flip = capture.commands.words.size();
+        emit({0xc004105c,handle,slot,1,0,0});
+    }
+
+    std::vector<uint8_t>& bytes(Word address) {
+        auto it = std::ranges::find(capture.resources, address, &gpu::Resource::address);
+        check(it != capture.resources.end());
+        return it->bytes;
+    }
+    void put(Word address, size_t index, Word value) {
+        auto& b = bytes(address);
+        check((index+1)*4 <= b.size());
+        std::memcpy(b.data()+index*4, &value, 4);
+    }
+    void change(Word address, Word reg, Word value) {
+        auto& b = bytes(address);
+        for (size_t i = 0; i < b.size(); i += 8) {
+            Word key;
+            std::memcpy(&key, b.data()+i, 4);
+            if (key == reg) return put(address, i/4+1, value);
+        }
+        throw std::runtime_error("missing test register");
+    }
+    auto bind() const { return scoped_indexed_draws(capture, handle, slot, target, width, height); }
+    void scissors(Word offset, Word tl, Word br, Word reg, bool restore = true) {
+        add(0x20000, {0x80, offset, reg, tl, reg+1, br});
+        auto& w = capture.commands.words;
+        if (restore) {
+            add(0x21000, {0x80, 0, reg, 0x80000000, reg+1, 0x40004000});
+            w.insert(w.begin()+second+5, {0xc0039f00, 0x21000, 0, 0x80000000, 3});
+        }
+        w.insert(w.begin()+second, {0xc0039f00, 0x20000, 0, 0x80000000, 3});
+    }
+};
+
+void reject(auto mutate, std::string_view expected = "unsupported_scoped_indexed_draw",
+            int line = __builtin_LINE()) {
+    Fixture f;
+    mutate(f);
+    const auto before = f.capture;
+    try { (void)f.bind(); }
+    catch (const gpu::Error& e) { return check(e.reason == expected && before == f.capture, line); }
+    catch (const std::runtime_error& e) { return check(e.what() == expected && before == f.capture, line); }
+    throw std::runtime_error("invalid draw accepted at line " + std::to_string(line));
+}
+}
+
+int main() try {
+    Fixture f;
+    const auto before = f.capture;
+    indexed_detail::Bank final_sh;
+    const auto draws = scoped_indexed_draws(f.capture, handle, slot, target, width, height, &final_sh);
+    check(final_sh.at(0xc8) == (vs_code+256)>>8 && final_sh.at(8) == ps_code>>8);
+    check(final_sh.at(0x8c) == matrix && final_sh.at(12) == texture>>8 && final_sh.at(24) == controls);
+    check(f.capture == before && draws.size() == 2);
+    const auto& a = draws[0];
+    const auto& b = draws[1];
+    check(a.offset == f.first && b.offset == f.second);
+    check(a.indices == Words{0,2,1,1,2,3} && b.indices == Words{2,1,0});
+    check(a.vertices.size() == 160 && a.vertices.data() == f.bytes(vertices+80).data());
+    check(b.vertices.size() == 120 && b.vertices.data() == a.vertices.data()+40);
+    for (const auto& d : draws) {
+        check(d.mask_address == mask && d.mask_bytes == 4*4096);
+        check(std::ranges::equal(d.vertex_uniform, f.bytes(matrix)));
+        check(std::ranges::equal(d.fragment_uniform, f.bytes(controls)));
+        check(std::ranges::equal(d.texture, std::array<uint8_t,4>{1,2,3,4}));
+        check(d.vertex_code.size() == 16 && d.vertex_code.data() == f.bytes(vs_code).data()+256);
+        check(d.fragment_code.size() == 16 && d.fragment_code.data() == f.bytes(ps_code).data());
+    }
+    reject([](Fixture& x) { x.capture.commands.words[2] = 1; });
+    reject([](Fixture& x) { x.capture.commands.words[x.flip+1]++; });
+    reject([](Fixture& x) { x.capture.commands.words[x.flip+2]++; });
+    reject([](Fixture& x) { x.capture.commands.words.pop_back(); });
+    reject([](Fixture& x) { x.put(predicate,1,1); });
+    reject([](Fixture& x) { x.capture.commands.words[x.second+2]++; });
+    reject([](Fixture& x) { x.capture.commands.words[x.first-1] = 0x400; });
+    reject([](Fixture& x) { x.change(uc,0x24a,1); });
+    reject([](Fixture& x) { x.change(cx,0x318,0); });
+    reject([](Fixture& x) { x.change(cx,0x31f,0); });
+    reject([](Fixture& x) { x.change(cx,0x31f,(mask>>8)+1); });
+    reject([](Fixture& x) { x.change(cx,0x31f,target>>8); });
+    reject([](Fixture& x) { x.change(cx,0x31f,matrix>>8); });
+    reject([](Fixture& x) { x.change(cx,0x31c,0x8028); });
+    reject([](Fixture& x) { x.change(cx,0x200,1); });
+    reject([](Fixture& x) { x.change(cx,0x8f,7); });
+    reject([](Fixture& x) { x.change(cx,0x192,1); });
+    reject([](Fixture& x) { x.change(cx,0x111,0); });
+    reject([](Fixture& x) { x.change(cx,0x95,0); });
+    constexpr Word extent = (height << 16) | width;
+    for (Word reg : {0x81u, 0x90u}) {
+        Fixture full;
+        full.scissors(0, 0, extent, reg);
+        check(full.bind().size() == 2);
+        reject([&](Fixture& x) { x.scissors(1, 0, extent, reg); });
+        reject([&](Fixture& x) { x.scissors(0, 0x80000001, extent, reg); });
+        reject([&](Fixture& x) { x.scissors(0, 0, extent-1, reg); });
+        reject([&](Fixture& x) { x.scissors(0, 0, extent-65536, reg); });
+        reject([&](Fixture& x) { x.scissors(0, 0, extent | 0x8000, reg); });
+        reject([&](Fixture& x) { x.scissors(0, 0, extent, reg, false); });
+    }
+    reject([](Fixture& x) { x.change(sh,0xb,0x1e); });
+    reject([](Fixture& x) { x.put(vs_header,8,vs_header+104); });
+    reject([](Fixture& x) { x.put(ps_header,26,10); });
+    reject([](Fixture& x) { x.bytes(vs_code).resize(256); });
+    reject([](Fixture& x) { x.capture.commands.words[x.pixel+10] = 0; });
+    reject([](Fixture& x) { x.bytes(texture).pop_back(); }, "missing_range");
+    reject([](Fixture& x) { x.bytes(controls).pop_back(); }, "missing_range");
+    reject([](Fixture& x) { x.bytes(matrix).pop_back(); }, "missing_range");
+    reject([](Fixture& x) { x.bytes(vertices+80).pop_back(); }, "missing_range");
+    reject([](Fixture& x) { x.put(indices,9,6); }, "invalid_attribute_stream");
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+} catch (const gpu::Error& e) {
+    std::cerr << e.reason << '\n';
+    return 1;
+}

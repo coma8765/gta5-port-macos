@@ -9,7 +9,7 @@ struct Checkpoints {
     const char *load{}, *save{}, *capture{}, *gpu_directory{};
     std::string_view nid;
     uint64_t calls{}, submissions{}, before_event{};
-    bool initialized{}, failure{};
+    bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
 
 
@@ -17,6 +17,7 @@ struct Checkpoints {
     bool parse(int argc, char** argv) {
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
+            if (flag == "--checkpoint-on-varied-flip" && !varied) { varied = true; continue; }
             if (flag == "--checkpoint-after-init" && !initialized) { initialized = true; continue; }
             if (flag == "--checkpoint-before-failure" && !failure) { failure = true; continue; }
             if (++i >= argc || !*argv[i]) return false;
@@ -38,7 +39,7 @@ struct Checkpoints {
                 else return false;
             }
         }
-        return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+        return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
 int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&);

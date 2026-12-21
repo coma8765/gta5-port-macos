@@ -255,7 +255,9 @@ int main() try {
             try { (void)run(capture); }
             catch (const std::runtime_error& e) { failed = e.what() == reason; }
             check(failed && !samples && page_bytes() == before &&
-                  registers.words == saved.words && registers.present == saved.present);
+                  registers.words == saved.words && registers.present == saved.present &&
+                  registers.pixel == saved.pixel && registers.pixel_present == saved.pixel_present &&
+                  registers.vertex == saved.vertex && registers.vertex_present == saved.vertex_present);
         };
         reject_stream(stream, 17); // missing final SET_SH_REG value
         reject_stream(stream, 18); // no label release
@@ -266,6 +268,40 @@ int main() try {
         reject_stream(crossing, crossing.size());
         std::ranges::copy(release(immediate, dcb + 8, payload), stream.begin() + 34);
         reject_stream(stream, stream.size(), "invalid_scoped_release_target");
+
+        // Interleave both graphics banks, touching each end and leaving holes.
+        // A written zero must remain distinguishable from an untouched slot.
+        std::array<uint32_t, 32> graphics{
+            0xc0027600, 0x0c, 0, 11,
+            0xc0027600, 0x8c, 20, 21,
+            0xc0027600, 0x1a, 14, 15,
+            0xc0027600, 0x92, 26, 27};
+        std::ranges::copy(release(timestamp, labels, 0), graphics.begin() + 16);
+        std::ranges::copy(release(immediate, labels + 8, payload), graphics.begin() + 24);
+        store(labels - 8, initial);
+        samples = 0;
+        const auto update = capture_releases(graphics, graphics.size());
+        check(registers.matches(update) && run(update) == 2 && samples == 1);
+        engine->read(labels - 8, result);
+        check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, sentinel, sentinel});
+        check(registers.words == expected && std::ranges::all_of(registers.present, [](bool b) { return b; }));
+        check(registers.pixel == std::array<uint32_t, 16>{0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 15} &&
+              registers.vertex == std::array<uint32_t, 8>{20, 21, 0, 0, 0, 0, 26, 27});
+        for (size_t i = 0; i < registers.pixel_present.size(); ++i)
+            check(registers.pixel_present[i] == (i < 2 || i >= 14));
+        for (size_t i = 0; i < registers.vertex_present.size(); ++i)
+            check(registers.vertex_present[i] == (i < 2 || i >= 6));
+
+        // Pending updates would change both values and presence masks.
+        ++graphics[1];
+        ++graphics[5];
+        for (auto index : {9u, 13u}) {
+            auto overrun = graphics;
+            ++overrun[index]; // two values starting at the final slot
+            reject_stream(overrun, overrun.size());
+        }
+        std::ranges::copy(release(immediate, desc, payload), graphics.begin() + 24);
+        reject_stream(graphics, graphics.size(), "invalid_scoped_release_target");
     }
 
     // A bad final packet must reject the entire stream before even sampling
