@@ -1659,6 +1659,9 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
+#ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
+    x.hooks.edges.frame(sequence);
+#endif
     x.report(std::to_string(sequence));
     if (x.profile_refills)
         std::fprintf(stderr, "FEX_LOOKUP %llu %llu %llu\n", sequence, x.lookup_probes, ticks_to_ns(x.lookup_ticks));
