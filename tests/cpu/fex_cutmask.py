@@ -6,13 +6,15 @@ import sys
 lengths = (2, 3, 8, 16, 31, 32, 33, 34, 65)
 
 
-def run(mask, reg="1", fast="1", budget="1", literal="1", large="1", entry="1", share="0"):
+def run(mask, reg="1", fast="1", budget="1", literal="1", large="1", entry="1", share="0", region=None):
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1",
                PS5_FEX_MULTIBLOCK="1", PS5_FEX_COVERAGE="0", PS5_FEX_PROFIT="0",
                PS5_FEX_PREFIX_POLLS="1", PS5_FEX_AOT_CACHE="", PS5_FEX_CHECKED_PLAN="",
                PS5_FEX_FAST_GUARDS="1", PS5_FEX_ENTRY_FAST=entry, PS5_FEX_LARGE_REGIONS=large,
                PS5_FEX_GUARDLIT=literal, PS5_FEX_FASTCUT=fast, PS5_FEX_BUDGETREG=budget,
                PS5_FEX_REGCUT=reg, PS5_FEX_CUTMASK=mask, PS5_FEX_POLL_SHARE=share)
+    if region is not None:
+        env["PS5_FEX_REGION_POLL"] = region
     p = subprocess.run([sys.argv[1]], env=env, stderr=subprocess.PIPE, text=True, timeout=60)
     if p.returncode == 77:
         sys.exit(77)
@@ -31,6 +33,13 @@ def run(mask, reg="1", fast="1", budget="1", literal="1", large="1", entry="1", 
             lines.count("FEX_REGCUT 1") != int(active) or
             lines.count("FEX_CUTMASK 1") != int(active and mask == "1")):
         raise RuntimeError(f"wrong cut mask activation {mask=} {reg=} {fast=} {budget=}")
+    if region is not None:
+        counts = [int(line.split()[1]) for line in lines if line.startswith("FEX_REGION_POLL ")]
+        expected = region == mask == "1" and active
+        if (len(counts) != int(region == "1") or
+                (counts and counts[0] < 0) or (sum(counts) > 0) != expected):
+            raise RuntimeError(f"wrong region poll activation {region=} {mask=} {active=} {counts=}")
+        print(f"{region=} {mask=} {active=} {share=} translated guards={sum(counts)}")
     rows = {}
     for line in lines:
         if line.startswith("FEX_FRAME "):
@@ -61,3 +70,11 @@ for options in ({}, {"entry": "0"}, {"literal": "0", "large": "0"}, {"reg": "0"}
         for mask in ("0", "1"):
             if reference != run(mask, share="1", **options):
                 raise RuntimeError(f"shared pointer changed accounting {mask=} {options=}")
+
+    if "--region-poll" in sys.argv[2:]:
+        for share in (("0", "1") if "--poll-share" in sys.argv[2:] else ("0",)):
+            for mask in ("0", "1"):
+                control = run(mask, share=share, region="0", **options)
+                candidate = run(mask, share=share, region="1", **options)
+                if control != candidate or control != reference:
+                    raise RuntimeError(f"region polling changed accounting {mask=} {share=} {options=}")

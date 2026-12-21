@@ -1,0 +1,27 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -101,2 +101,3 @@ struct CheckedRun {
+   bool RegionPoll{};
++#define FEXCORE_CHECKED_REGION_POLL_V1 1
+   uint64_t RegionPollSites{};
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -247,4 +247,16 @@ DEF_OP(CheckedGuard) {
+-      cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
+-      tbnz_OrRestart(REG_CHECKED_BUDGET, 32 + (Op->Suffix & 31), Cold);
++      if (Run->RegionPoll && Op->Suffix >= 1 && Op->Suffix <= 31) {
++        // Keep the fresh acquire above. The upper word is zero on full
++        // admission or one-hot at the cut suffix modulo 32. Every earlier
++        // suffix was already polled in descending order, so a larger bit
++        // would have exited before reaching this instruction. Suffix 32
++        // has its own exact test below and its bit shifts out here.
++        // Only inspect the upper word. Neither ORR nor CBNZ writes NZCV.
++        orr(X, TMP1, TMP1, REG_CHECKED_BUDGET, ARMEmitter::ShiftType::LSR, 32 + Op->Suffix);
++        cbnz_OrRestart(X, TMP1, Cold);
++        ++CTX->SyscallHandler->GetCheckedRun()->RegionPollSites;
++      } else {
++        cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
++        tbnz_OrRestart(REG_CHECKED_BUDGET, 32 + (Op->Suffix & 31), Cold);
++      }
+       return;
+     }

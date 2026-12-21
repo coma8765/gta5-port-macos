@@ -880,3 +880,6 @@ Each switch has its own checked-plan key bit.
   entries undo both changes. Admitted faults and guard exits refund only
   the unused suffix. The dispatcher unpacks after restoring the mask bias.
   Cancellation still uses a fresh acquire at every instruction.
+* `REGION_POLL` (42) combines the cancellation byte and eligible CUTMASK
+  suffix bits into one branch for suffixes 1 through 31. It retains every
+  acquire and keeps the exact test for suffix 32.
