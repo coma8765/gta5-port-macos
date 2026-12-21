@@ -1,4 +1,5 @@
 #pragma once
+#include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/vertex_range.hpp"
@@ -40,7 +41,10 @@ class Snapshotter {
     gpu::SubmissionCapture& submission;
     const services::ScopedShader& shaders;
     ScopedResourceState& state;
+    const gpu::OfflineDisplay* display;
     CapturedResources result;
+    size_t indirect_budget = 4ull << 20;
+    std::set<Address> active_buffers;
     std::map<Address, std::vector<uint8_t>> data;
     std::set<std::pair<Address, size_t>> absent;
     std::set<std::pair<Word, Address>> programs;
@@ -176,6 +180,75 @@ class Snapshotter {
         else fetch(base, Address(pitch)*height*4);
     }
 
+    // AnyPS5 TextureTiling.cpp, DescribeSurface and ComputeThickLayout.
+    // Only the byte extent is inferred. Selectors do not change allocation
+    // size, and capturing a view does not imply renderer format support.
+    void storage_image(Words image) {
+        const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
+        const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
+        const Word height = 1 + ((image[2] >> 14) & 0x3fff);
+        const Word format = (image[1] >> 20) & 511;
+        const Word control = image[3] & ~0xfffu;
+        if ((image[1] & ~0xdff000ffu) || (image[2] & ~0x0fffcfffu) ||
+            image[4] > 0x1fff || image[5] != 0x700000 || image[6] || image[7]) {
+            missing(base, 4);
+            return;
+        }
+        const Address layers = image[4] + 1;
+        if (control == 0xa0000000 && format == 60) {
+            fetch(base, Address((width + 63) & ~63u) * height * 4 * layers);
+            return;
+        }
+        Word tile_width = 128, tile_height = 128;
+        if (format == 5) tile_width = tile_height = 256;
+        else if (format == 71) tile_height = 64;
+        else if (format != 20 && format != 56 && format != 60) {
+            missing(base, 4);
+            return;
+        }
+        if (base % 65536 || (control != 0xd1b00000 && control != 0xd1800000 &&
+                             control != 0xa1b00000)) {
+            missing(base, 4);
+            return;
+        }
+        fetch(base, layers * 65536 * ((width + tile_width - 1) / tile_width) *
+                    ((height + tile_height - 1) / tile_height));
+    }
+
+    Address surface_base(Word lo, Word hi) const {
+        auto low = at<1>(state.cx, lo);
+        auto high = at<1>(state.cx, hi);
+        if (!low || !high || high->front() > 255) return 0;
+        return (Address(low->front()) << 8) | (Address(high->front()) << 40);
+    }
+
+    // AnyPS5 State.cpp decodeDepthPlane and DepthSurface.cpp
+    // HtileMetadataBytes. Single-sample SW_64KB_Z_X, mip zero, one slice.
+    void depth_targets() {
+        auto z = at<1>(state.cx, 0x10);
+        auto dims = at<1>(state.cx, 7);
+        auto view = at<1>(state.cx, 2);
+        if (!z || !dims || !view || (view->front() & 0x3fffffffu) ||
+            (z->front() & 0xf11fcu) != (24u << 4)) return;
+        const auto format = z->front() & 3;
+        if (format != 1 && format != 3) return;
+        const Word width = (dims->front() & 0x3fff) + 1;
+        const Word height = ((dims->front() >> 16) & 0x3fff) + 1;
+        auto plane = [&](Word slot, Word tw, Word th, size_t block) {
+            auto base = surface_base(slot, slot == 5 ? 0x1e : slot + 8);
+            if (!base) return;
+            if (base % block) missing(base, 4);
+            else fetch(base, block * ((width + tw - 1) / tw) * ((height + th - 1) / th));
+        };
+        auto stencil = at<1>(state.cx, 0x11);
+        for (Word slot : {0x12u, 0x14u}) {
+            plane(slot, format == 1 ? 256 : 128, 128, 65536);
+            if (stencil && (stencil->front() & 0x1001) == 1)
+                plane(slot + 1, 256, 256, 65536);
+        }
+        if (z->front() & (1u << 29)) plane(5, 1024, 512, 32768);
+    }
+
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
     void bindings(bool compute, Word count = 0) {
@@ -189,7 +262,13 @@ class Snapshotter {
                 auto& d = *desc;
                 const auto stride = d[1] >> 16;
                 const auto address = pointer(d) & 0xffffffffffffull;
-                if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
+                if (((d[3] == 0x14204 || d[3] == 0x14004) && stride == 4) ||
+                    (d[3] == 0x5004 && stride == 1)) {
+                    fetch(address, size_t(stride) * d[2]);
+                } else if (d[3] >> 28 == 13 || d[3] >> 28 == 10) {
+                    if (auto image = at<8>(state.sh, bank + i)) storage_image(*image);
+                    i += 4;
+                } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(*pair, count);
                 } else if (d[3] == 0x90000fac) {
                     if (auto image = at<8>(state.sh, bank + i)) linear_image(*image);
@@ -221,6 +300,7 @@ class Snapshotter {
             if (auto selectors = at<2>(state.sh, 0x96); selectors && pointer(*selectors))
                 fetch(pointer(*selectors), 8);
         }
+        depth_targets();
         for (Word i = 0; i < 8; ++i) {
             auto base = at<1>(state.cx, 0x318 + i*15);
             auto hi = at<1>(state.cx, 0x390 + i);
@@ -237,8 +317,22 @@ class Snapshotter {
                 continue;
             }
             if (!mode || mode->front() != 0x4dc6c000) { missing(target, 4); continue; }
+            // CB_COLOR_INFO swap does not affect byte extent. Fast-clear
+            // adds separate pipe-aligned metadata (AnyPS5 DecodeColorBuffer,
+            // CmaskLayout), never a substitute for the original color bytes.
+            if (info->front() & 0x2000) {
+                auto view = at<1>(state.cx, 0x31b + i*15);
+                auto attr = at<1>(state.cx, 0x31d + i*15);
+                auto mask = surface_base(0x31f + i*15, 0x398 + i);
+                if (!view || !attr || view->front() || attr->front() || !mask || mask % 4096) {
+                    missing(mask, 4);
+                    continue;
+                }
+                fetch(mask, 4096ull * ((width + 1023) / 1024) * ((height + 511) / 512));
+            }
             gpu::TiledPixelFormat format;
-            switch (info->front()) {
+            switch (info->front() & ~0x2000u) {
+            case 0x8828:
             case 0x8028: format = gpu::TiledPixelFormat::rgba8_unorm; break;
             case 0x40730: format = gpu::TiledPixelFormat::rgba16_float; break;
             case 0x40714: format = gpu::TiledPixelFormat::rg16_float; break;
@@ -275,6 +369,44 @@ class Snapshotter {
             }
         };
         switch (op) {
+        case 0x20:
+            // AnyPS5 Pm4.cpp PredicationBytes. Observe the operand even
+            // when preceding GPU stores could still change its value.
+            if (n == 4 && !(p[1] & ~0x71100u) && !(p[2] & 15)) {
+                const auto op = (p[1] >> 16) & 7;
+                if (op == 1 || op == 3 || op == 4)
+                    fetch(addr(2), op == 1 ? 16 * 16 : op == 3 ? 8 : 4);
+            }
+            break;
+        case 0x22:
+            if (n == 5 && !(p[1] & 3)) fetch(addr(1), 4);
+            break;
+        case 0x3f:
+            if (n == 4) {
+                const auto base = addr(1);
+                const size_t bytes = (p[3] & 0xfffffu) * 4;
+                if (!bytes || (base & 3) || bytes > indirect_budget ||
+                    active_buffers.size() >= 8 || active_buffers.contains(base)) {
+                    missing(base, bytes ? bytes : 4);
+                    break;
+                }
+                indirect_budget -= bytes;
+                const auto raw = fetch(base, bytes);
+                if (raw.empty()) break;
+                // Nested resource reads may merge or replace raw's backing.
+                std::vector<Word> nested(bytes / 4);
+                std::memcpy(nested.data(), raw.data(), bytes);
+                active_buffers.insert(base);
+                if (p[0] & 1) {
+                    // Inventory the possible branch without committing its
+                    // speculative bindings to the enclosing queue.
+                    auto before = state;
+                    scan(nested);
+                    state = std::move(before);
+                } else scan(nested);
+                active_buffers.erase(base);
+            }
+            break;
         case 0x63: case 0x64: case 0x9f:
             if (n == 5 && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff && !(p[1] & 3)) {
                 const auto bytes = size_t(p[4]) * 8;
@@ -295,6 +427,14 @@ class Snapshotter {
         case 0x10: case 0x12:
             if (op == 0x10) {
                 const auto custom = (p[0] >> 2) & 0x3f;
+                if (p[0] == 0xc004105c && display && p[1] == display->handle &&
+                    p[2] < display->addresses.size()) {
+                    display->validate();
+                    const Address base = display->addresses[p[2]];
+                    const Word pitch = display->pitch ? display->pitch : display->width;
+                    fetch(base, display->mode ? Address(pitch) * display->height * 4 :
+                          gpu::rgba_tiles(base, display->width, display->height).size);
+                }
                 if (custom == 9) state = {};
                 if (custom != 0x1a) break;
             }
@@ -354,7 +494,7 @@ class Snapshotter {
             if (n == 8 && addr(3) && (p[2] >> 29)) fetch(addr(3), (p[2] >> 29) == 1 ? 4 : 8);
             break;
         case 0x46:
-            if (n == 4 && addr(2)) fetch(addr(2), 8);
+            if (n == 4 && addr(2)) fetch(addr(2), (p[1] & 63) == 0x39 ? 248 : 8);
             break;
         case 0x37:
             if (n >= 5 && (p[1] & 0xf00)) fetch(addr(2), (p[1] & 0x10000) ? 4 : 4*(n-4));
@@ -380,15 +520,7 @@ class Snapshotter {
         }
     }
 
-public:
-    Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
-                const services::ScopedShader& sh, ScopedResourceState& saved)
-        : engine(e), mappings(m), submission(s), shaders(sh), state(saved) {}
-
-    CapturedResources capture() {
-        static_assert(std::endian::native == std::endian::little);
-        auto available = gpu::max_submission_bytes - gpu::encode_submission(submission).size();
-        Words words = submission.commands.words;
+    void scan(Words words) {
         while (!words.empty()) {
             if (words.front() == 0x80000000 || words.front() == 0xffff1000) {
                 words = words.subspan(1);
@@ -399,6 +531,18 @@ public:
             packet(words.first(length));
             words = words.subspan(length);
         }
+    }
+
+public:
+    Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
+                const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration)
+        : engine(e), mappings(m), submission(s), shaders(sh), state(saved), display(registration) {}
+
+    CapturedResources capture() {
+        static_assert(std::endian::native == std::endian::little);
+        auto available = gpu::max_submission_bytes - gpu::encode_submission(submission).size();
+        Words words = submission.commands.words;
+        scan(words);
         for (auto& [address, bytes] : data) {
             // A PS5S v1 resource descriptor is an address plus a byte count.
             auto size = bytes.size() + 12;
@@ -414,8 +558,9 @@ public:
 
 inline CapturedResources capture_resources(cpu::Engine& engine, const services::ScopedMap& mappings,
                                           gpu::SubmissionCapture& capture, const services::ScopedShader& shaders,
-                                          ScopedResourceState* inherited = nullptr) {
+                                          ScopedResourceState* inherited = nullptr,
+                                          const gpu::OfflineDisplay* display = nullptr) {
     ScopedResourceState local;
-    return resource_detail::Snapshotter(engine, mappings, capture, shaders, inherited ? *inherited : local).capture();
+    return resource_detail::Snapshotter(engine, mappings, capture, shaders, inherited ? *inherited : local, display).capture();
 }
 }

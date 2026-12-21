@@ -18,18 +18,25 @@ struct SyncStep {
     bool interrupt{};
 };
 
+struct SyncDecodeError : std::runtime_error {
+    size_t offset;
+    explicit SyncDecodeError(size_t at) : std::runtime_error("unsupported_scoped_submission"), offset(at) {}
+};
+
 // AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp (dmaSource,
 // dmaDestination, DecodeLabelWrite) and the DCB wrappers in scoped_dma.hpp.
 // Memory ownership, scratch placement and timestamp sampling belong to the
 // executor. Decode the complete stream before allowing any side effects.
 inline std::vector<SyncStep> decode_scoped_sync(std::span<const uint32_t> words, uint64_t base = 0) {
-    auto require = [](bool ok) {
-        if (!ok) throw std::runtime_error("unsupported_scoped_submission");
+    size_t packet_offset{};
+    auto require = [&](bool ok) {
+        if (!ok) throw SyncDecodeError(packet_offset);
     };
     auto combine = [](uint32_t lo, uint32_t hi) { return lo | (uint64_t(hi) << 32); };
     std::vector<SyncStep> steps;
     size_t at = 0;
     auto take = [&](SyncStep::Kind kind, uint32_t header, size_t length) {
+        packet_offset = at;
         require(words.size() - at >= length && words[at] == header);
         const auto packet = words.subspan(at, length);
         steps.push_back({kind, at, length});
@@ -39,6 +46,7 @@ inline std::vector<SyncStep> decode_scoped_sync(std::span<const uint32_t> words,
     constexpr uint32_t cache = 3u << 25;
     bool scratch = false, blank = false;
     while (at < words.size()) {
+        packet_offset = at;
         if (words[at] == 0xc0064900) {
             const auto p = take(SyncStep::release, 0xc0064900, 8);
             const bool timestamp = p[2] == (3u << 29);

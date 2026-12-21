@@ -50,7 +50,7 @@ int main() try {
     check(!shaders.create(engine->memory(), slot+8, header, code, [](auto...) { return true; }));
 
     auto make = [=](std::vector<uint32_t> words) {
-        return gpu::SubmissionCapture{gpu::Origin::live, 1, 1, 0x7000, {base+8192, std::move(words)}};
+        return gpu::SubmissionCapture{gpu::Origin::live, 1, 1, 0x7000, {base+8192, std::move(words)}, {}, {}, {}};
     };
     auto first = make({0xc0036300, table, 0, 0x80000000, 4,
                        0xc0087600, 0x0c, texture >> 8, 56u << 20, 0, 0x91b00fac, 0, 0x700000, 0, 0,
@@ -95,6 +95,75 @@ int main() try {
     verify(vertices, 96, 87);
     verify(texture, 256, 61);
     verify(target, 256, 62);
+    // A predicated IB may be skipped. Capture resources in both cases
+    // without using the pre-submit value of the GPU predicate to decide.
+    constexpr auto ib = base + 1024;
+    const std::array<uint32_t, 15> nested{
+        0xc0087602, 0x240, vertices, 4<<16, 3, 0x14204, indices, 1<<16, 3, 0x5004,
+        0xc0031502, 1, 1, 1, 1};
+    write(ib, nested);
+    second = make({0xc0022000, 3<<16, label, 0, 0xc0023f01, ib, 0, 0x0f20000f,
+                   0xc0022000, 0, 0, 0});
+    ScopedResourceState branch;
+    auto conditional = capture_resources(*engine, mappings, second, shaders, &branch);
+    check(branch.sh.empty() && conditional.missing.empty() && second.resources.size() == 4);
+    verify(ib, sizeof(nested), 2);
+    verify(label, 8, 77);
+    verify(vertices, 12, 87);
+    verify(indices, 3, 99);
+    write(ib, std::array<uint32_t, 4>{0xc0023f00, ib, 0, 4});
+    second = make({0xc0023f00, ib, 0, 4});
+    auto loop = capture_resources(*engine, mappings, second, shaders);
+    check(loop.missing.size() == 1 && loop.missing[0].address == ib);
+    verify(ib, 16, 0);
+
+    auto storage = [&](uint32_t format, uint32_t control, uint32_t depth, size_t expected) {
+        second = make({0xc0087602, 0x240, texture >> 8, format<<20, 0, control,
+                       depth-1, 0x700000, 0, 0, 0xc0031502, 1, 1, 1, 1});
+        auto result = capture_resources(*engine, mappings, second, shaders);
+        check(result.missing.empty() && result.overflow.empty());
+        verify(texture, expected, 61);
+    };
+    storage(56, 0xd1b00f2e, 1, 65536);
+    storage(20, 0xd1b00204, 1, 65536);
+    storage(5, 0xd1800204, 1, 65536);
+    storage(60, 0xa1b00fac, 2, 131072);
+    storage(60, 0xa0000fac, 16, 4096);
+
+    gpu::OfflineDisplay display{1, 64, 64, {texture, target}};
+    second = make({0xc004105c, 1, 1, 1, 0, 0});
+    auto selected = capture_resources(*engine, mappings, second, shaders, nullptr, &display);
+    check(selected.missing.empty() && second.resources.size() == 1);
+    verify(target, 65536, 62);
+    second = make({0xc004105c, 1, UINT32_MAX, 1, 0, 0});
+    auto blank = capture_resources(*engine, mappings, second, shaders, nullptr, &display);
+    check(blank.missing.empty() && blank.overflow.empty() && second.resources.empty());
+    display.addresses[1] = 0x50000000;
+    second = make({0xc004105c, 1, 1, 1, 0, 0});
+    auto unmapped = capture_resources(*engine, mappings, second, shaders, nullptr, &display);
+    check(unmapped.missing.size() == 1 && unmapped.missing[0].address == display.addresses[1] &&
+          second.resources.empty());
+    // Metadata passes still reference backing stores even without a PS.
+    constexpr uint32_t cmask = large + 65536, htile = cmask + 65536;
+    write(cmask, uint32_t(107));
+    write(htile, uint32_t(108));
+    second = make({0xc0016900, 2, 0, 0xc0016900, 5, htile >> 8, 0xc0016900, 7, 0,
+                   0xc0066900, 0x10, 0x20000183, 1, texture >> 8, target >> 8,
+                   texture >> 8, target >> 8, 0xc0056900, 0x1a, 0, 0, 0, 0, 0,
+                   0xc0012d00, 3, 2});
+    auto depth = capture_resources(*engine, mappings, second, shaders);
+    check(depth.missing.empty() && second.resources.size() == 3);
+    verify(texture, 65536, 61);
+    verify(target, 65536, 62);
+    verify(htile, 32768, 108);
+    second = make({0xc0016900, 0x318, large >> 8, 0xc0056900, 0x31b, 0, 0xa828, 0, 0x48,
+                   cmask >> 8, 0xc0016900, 0x390, 0, 0xc0016900, 0x398, 0,
+                   0xc0016900, 0x3b0, 0, 0xc0016900, 0x3b8, 0x4dc6c000,
+                   0xc0012d00, 3, 2});
+    auto clear = capture_resources(*engine, mappings, second, shaders);
+    check(clear.missing.empty() && second.resources.size() == 2);
+    verify(large, 65536, 63);
+    verify(cmask, 4096, 107);
     std::array<uint8_t, 8> actual{};
     engine->read(label, actual);
     check(std::bit_cast<uint64_t>(actual) == 77 && !engine->began_execution());

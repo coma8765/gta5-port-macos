@@ -118,3 +118,29 @@ with tempfile.TemporaryDirectory() as temp:
         failed = root / f"rejected-{i}"
         assert run(registered, failed, 1)[0]["reason"] == error
         assert not list(failed.glob("*.png"))
+
+    # Predicated nested work is inventoried even when its execution is unknown.
+    path = root / "nested.ps5s"
+    base = 0x100001000
+    jump = [0xc0023f01, 0x2000, 1, 7]
+    commands = [0xc0022000, 0x31100, 0x2020, 1, *jump,
+                0xc004105c, 1, 0, 0, 7, 0]
+    nested = [0xc0012d00, 3, 2, *jump]
+    data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, 1, 1, 1, base + 64, 1))
+    for start, words in [(256, commands), (340, [1]), (328, [2])]:
+        data += struct.pack(f"<QI{len(words)}I", base + start, len(words), *words)
+    data += struct.pack("<QI10I", base + 4096, 40, *nested, 0, 0, 0)
+    path.write_bytes(data + struct.pack("<I", zlib.crc32(data)))
+    control = run(path)[0]["control"]
+    assert not control["executed"] and not control["truncated"]
+    pred, indirect, cycle, inventory, flip = control["events"]
+    assert pred["captured"] and indirect["predicated"]
+    assert cycle["reason"] == "indirect_cycle"
+    assert {"opcode": 0x2d, "count": 1} in inventory["opcodes"]
+    assert flip["reason"] == "missing_flip_registration" and flip["argument"] == 7
+    for index, offset, reason in [(0, 0, "invalid_dispatch_index"),
+                                  (1, 1, "not_packet_boundary"),
+                                  (1, 4, "expected_direct_dispatch")]:
+        result = subprocess.run([replay, path, "--probe-dispatch", str(index), str(offset)],
+                                capture_output=True, text=True)
+        assert result.returncode == 1 and json.loads(result.stdout)["reason"] == reason, result

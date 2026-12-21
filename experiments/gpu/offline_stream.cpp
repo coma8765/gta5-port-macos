@@ -3,6 +3,8 @@
 #include "diagnostics.hpp"
 #include "offline_analysis.hpp"
 #include "offline_render.hpp"
+#include "offline_probe.hpp"
+#include "offline_control.hpp"
 
 #include <charconv>
 #include <fstream>
@@ -183,11 +185,20 @@ void error_record(size_t index, const Error& error) {
 }
 }
 
-int offline_stream(const char* input, const char* output) {
+int offline_stream(const char* input, const char* output, const char* probe_index, const char* probe_offset) {
     size_t index{}, failures{};
     try {
         auto entries = inventory(input);
         require(!entries.empty(), "no_submissions");
+        auto decimal = [](std::string_view field) {
+            size_t value{};
+            const auto end = field.data() + field.size();
+            const auto r = std::from_chars(field.data(), end, value);
+            require(r.ec == std::errc{} && r.ptr == end, "invalid_dispatch_selection");
+            return value;
+        };
+        const size_t selected = probe_index ? decimal(probe_index) : 0;
+        if (probe_index) require(probe_offset && selected && selected <= entries.size(), "invalid_dispatch_index");
         std::optional<OfflineRenderer> renderer;
         if (output) {
             require(mkdir(output, 0700) == 0, "output_directory_create");
@@ -197,6 +208,7 @@ int offline_stream(const char* input, const char* output) {
         OfflineAnalysis analysis;
         for (const auto& entry : entries) {
             ++index;
+            if (selected && index != selected) continue;
             try {
                 auto bytes = read_file(entry.file, max_submission_bytes);
                 if (entry.queue) require(submission_checksum(bytes) == entry.checksum, "capture_submission_checksum");
@@ -221,6 +233,17 @@ int offline_stream(const char* input, const char* output) {
                         << R"(,"pitch":)" << d.pitch << R"(,"format":)" << d.format
                         << R"(,"addresses":[)" << d.addresses[0]
                         << ',' << d.addresses[1] << "]}";
+                }
+                if (selected) {
+                    const auto offset = decimal(probe_offset);
+                    const auto dispatch = offline::isolated_dispatch(snapshot, offset);
+                    const auto result = offline_clear(snapshot, dispatch);
+                    std::cout << R"({"type":"dispatch_probe","diagnostic_only":true,"stream_executed":false)"
+                              << R"(,"index":)" << index << R"(,"packet_offset":)" << offset
+                              << R"(,"address":)" << result.address << R"(,"bytes":)" << result.bytes.size()
+                              << R"(,"crc32":)" << checksum(result.bytes)
+                              << R"(,"unresolved_in_submission":)" << missing.size() << "}\n";
+                    return std::cout ? 0 : 1;
                 }
                 if (renderer) {
                     if (!missing.empty()) throw Error{"missing_capture_dependency", 0, missing[0].address,
@@ -248,12 +271,14 @@ int offline_stream(const char* input, const char* output) {
                         if (i) row << ',';
                         row << R"({"address":)" << missing[i].address << R"(,"bytes":)" << missing[i].bytes << '}';
                     }
-                    row << R"(],"analysis":)";
+                    row << R"(],"control":)";
+                    offline::ControlInventory control(snapshot, entry.display ? &*entry.display : nullptr, row);
+                    row << R"(,"analysis":)";
                     analysis.submit(snapshot, row, entry.ticks.size(), index, entry.retired && missing.empty());
                 }
                 std::cout << row.str() << "}\n";
             } catch (const Error& e) {
-                if (renderer) throw;
+                if (renderer || selected) throw;
                 ++failures;
                 error_record(index, e);
             }

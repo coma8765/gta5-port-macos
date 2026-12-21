@@ -88,10 +88,12 @@ inline Address read(const Resource& r, std::size_t pos, unsigned bytes) {
 enum class Stage : uint8_t { compute = 0, pixel = 1, primitive = 2 };
 
 inline std::optional<Allocation> match(const Resource& r, const Binding& program,
-                                       Stage stage = Stage::pixel, bool prefilter = false) {
+                                       Stage stage = Stage::pixel, bool prefilter = false,
+                                       bool scoped_compute = false) {
     constexpr Address limit = Address{1} << 48;
     const auto size = r.bytes.size();
-    const bool embedded = (stage == Stage::compute && (size == 304 || size == 328)) ||
+    const bool embedded = (stage == Stage::compute &&
+                           (size == 304 || size == 328 || (scoped_compute && size == 320))) ||
                           (stage == Stage::pixel && size == 344);
     const bool pixel = stage == Stage::pixel && size >= 360 && size <= 392 && size % 8 == 0;
     const bool primitive = stage == Stage::primitive && size == 376;

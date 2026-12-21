@@ -162,7 +162,10 @@ struct OfflineRenderer::State {
         std::vector<offline::SyncStep> steps;
         const auto& commands = capture.commands;
         try { steps = offline::decode_scoped_sync(commands.words, commands.address); }
-        catch (const std::runtime_error&) { throw Error{"unsupported_sync_packet", 0, 0, 0, "packet"}; }
+        catch (const offline::SyncDecodeError& e) {
+            const auto header = e.offset < commands.words.size() ? commands.words[e.offset] : 0;
+            throw Error{"unsupported_sync_packet", e.offset, 0, 0, "packet", header};
+        }
         std::vector<Snapshot> memory;
         for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
         size_t sample = 0, blank = 0;

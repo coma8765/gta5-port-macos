@@ -10,6 +10,7 @@
 #include "gpu/shader/vertex.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <set>
 #include <sstream>
@@ -95,10 +96,116 @@ struct Inventory {
         catch (const Error& e) { issue(name, packet, e); }
     }
 
+    // After a failed reduction only observe locally established SH writes.
+    // This never supplies execution state, inferred writes, or synchronization.
+    // See AnyPS5 7251c7a8 Pm4.cpp ExecuteIndirectRegisters/NoteDispatchRegisters
+    // and OracleCodeObject.cpp for COMPUTE_PGM_RSRC2.USER_SGPR_COUNT.
+    std::array<std::optional<Word>, 0x60> sh{};
+    std::ostringstream dispatches;
+    size_t observed{};
+    static constexpr size_t max_events = 1024;
+
+    void shader_write(Word reg, Word value) {
+        if (reg >= 0x200 && reg < 0x260) sh[reg - 0x200] = value;
+    }
+
+    void observe_dispatch(size_t at) {
+        if (++observed > max_events) {
+            if (observed == max_events + 1) issue("dispatch", at, {"analysis_event_limit", at});
+            return;
+        }
+        if (observed > 1) dispatches << ',';
+        dispatches << R"({"packet_offset":)" << at;
+        probe("compute_shader", at, [&] {
+            if (!sh[12] || !sh[13]) throw Error{"missing_compute_entry", at};
+            const Address entry = (Address(*sh[12]) << 8) | (Address(*sh[13]) << 40);
+            if (*sh[13] > 255 || !entry) throw Error{"invalid_compute_entry", at};
+            dispatches << R"(,"entry":)" << entry;
+            if (!programs.emplace("compute", entry).second) return;
+            if (sh[0x12] == 0x402c0041) {
+                draw_detail::validated_fill_code(capture, entry, at);
+                return;
+            }
+            for (const auto& [base, data] : memory) {
+                if (entry < base || entry - base >= data.size()) continue;
+                auto bytes = data.subspan(entry - base);
+                if (bytes.size() % 4 || bytes.size() / 4 > max_rdna_words)
+                    throw Error{"invalid_compute_entry", at, entry, bytes.size(), "resource"};
+                std::vector<Word> words(bytes.size() / 4);
+                std::memcpy(words.data(), bytes.data(), bytes.size());
+                try { decode_rdna(words); }
+                catch (Error e) {
+                    if (e.operation) e.word_address = entry + 4 * e.offset;
+                    throw e;
+                }
+                return;
+            }
+            throw Error{"missing_range", at, entry, 4, "resource"};
+        });
+
+        dispatches << R"(,"candidate_resources":[)";
+        bool comma = false;
+        if (!sh[0x13]) issue("dispatch", at, {"missing_compute_layout", at});
+        const auto count = (sh[0x13].value_or(0) >> 1) & 31;
+        // Unrecognized programs can consume inline scalar constants too.
+        // Only inventory descriptor-shaped groups, never treat their presence
+        // as proof of a read, complete overwrite or a usable surface extent.
+        for (Word slot = 0; slot + 4 <= count; slot += 4) {
+            std::array<Word, 8> d{};
+            Word have = 0;
+            while (have < d.size() && slot + have < count && sh[0x40 + slot + have]) {
+                d[have] = *sh[0x40 + slot + have];
+                ++have;
+            }
+            if (have < 4) {
+                issue("compute_user_data", at, {"missing_compute_user_data", at});
+                continue;
+            }
+            const bool image = (d[3] >> 31) != 0;
+            const Word selectors = d[3] & 4095;
+            if (!image && ((d[3] >> 30) || (selectors != 0xfac && selectors != 0x204 && selectors != 4)))
+                continue;
+            const Word format = image ? ((d[1] >> 20) & 511) : ((d[3] >> 12) & 127);
+            const auto kind = image ? "image" : "buffer";
+            const Address base = image ? (Address(d[0]) << 8) | (Address(d[1] & 255) << 40) :
+                                         d[0] | (Address(d[1] & 65535) << 32);
+            ++formats[{kind, format}];
+            if (comma) dispatches << ',';
+            comma = true;
+            dispatches << R"({"slot":)" << slot << R"(,"kind":")" << kind
+                       << R"(","format":)" << format << R"(,"address":)" << base;
+            probe("compute_resource", at, [&] {
+                size_t extent{};
+                if (image) {
+                    const bool seen = !find_resource_range(base, 1, memory).empty();
+                    dispatches << R"(,"base_captured":)" << (seen ? "true" : "false");
+                    if (have < 8) throw Error{"incomplete_compute_image", at, base, 0, "resource"};
+                    try { extent = tiled_image_geometry(d, TiledFormatPolicy::compiled).size; }
+                    catch (Error e) {
+                        e.address = base;
+                        e.stage = "resource";
+                        throw e;
+                    }
+                } else {
+                    const Word stride = d[1] >> 16;
+                    if (!stride || stride >= 0x4000 || !d[2])
+                        throw Error{"unsupported_buffer_extent", at, base, 0, "resource"};
+                    extent = size_t(stride) * d[2];
+                }
+                const bool present = !find_resource_range(base, extent, memory).empty();
+                dispatches << R"(,"bytes":)" << extent << R"(,"captured":)" << (present ? "true" : "false");
+                if (!present) issue("compute_resource", at, {"unobserved_compute_range", at, base, extent, "resource"});
+            });
+            dispatches << '}';
+            if (image) slot += 4;
+        }
+        dispatches << "]}";
+    }
+
     // Keep the full packet inventory even if strict reduction fails. Only
     // Type-3 spans with proven boundaries can be isolated for inspection.
     // See AnyPS5 7251c7a8 libSceAgcDriver/Execution/src/Pm4.cpp.
-    void packets() {
+    void packets(bool fallback) {
         const std::span<const Word> words = capture.commands.words;
         size_t budget = max_submission_words;
         for (size_t at = 0; at < words.size();) {
@@ -122,32 +229,49 @@ struct Inventory {
             case 0x9f: case 0x63: case 0x64: case 0x76: case 0x49: case 0x2d: {
                 const bool table = op == 0x9f || op == 0x63 || op == 0x64;
                 if (table && n == 5 && packet[4] <= 0x3fff) {
-                    if (packet[4] * 2 > budget) { problem("table_limit"); break; }
+                    if (packet[4] * 2 > budget) {
+                        if (op == 0x63) sh = {};
+                        problem("table_limit");
+                        break;
+                    }
                     budget -= packet[4] * 2;
                 }
                 try {
                     auto checked = inspect({packet, table ? table_memory(packet) : std::span<const Snapshot>{}});
                     const auto& pairs = checked.front().pairs;
-                    for (size_t i = 0; i < pairs.size(); i += 2)
-                        if (pairs[i] >= 0x400) problem("unsupported_register");
+                    for (size_t i = 0; i < pairs.size(); i += 2) {
+                        if (pairs[i] >= 0x400) {
+                            if (op == 0x63) sh = {};
+                            problem("unsupported_register");
+                            break;
+                        }
+                        if (fallback && op == 0x63) shader_write(pairs[i], pairs[i + 1]);
+                    }
+                    if (fallback && op == 0x76) {
+                        if (header & 255) sh = {};
+                        else for (Word i = 2; i < n; ++i) shader_write(packet[1] + i - 2, packet[i]);
+                    }
                     if (op == 0x2d && (!generic_draw_range(packet[1], 0) || packet[2] != 2))
                         problem("unsupported_draw");
                 } catch (Error e) {
+                    if (op == 0x63 || op == 0x76) sh = {};
                     if (std::string_view(e.stage ? e.stage : "") == "packet") e.offset += at;
                     issue(table ? "register_table" : "packet", at, e);
                 }
                 break;
             }
             case 0x15:
+                if (fallback && n == 5) observe_dispatch(at);
                 if (n != 5 || !packet[1] || packet[2] != 1 || packet[3] != 1 ||
                     (packet[4] != 0x41 && packet[4] != 0x61)) problem("unsupported_dispatch");
                 break;
             case 0x50:
                 if (!scoped_sync) problem("unsupported_dma");
                 break;
-            case 0x10: case 0x12: case 0x37: case 0x3c: case 0x46: case 0x58: case 0x79:
+            case 0x12: sh = {}; break;
+            case 0x10: case 0x37: case 0x3c: case 0x46: case 0x58: case 0x79:
                 break; // Synchronization depends on the ordered stream.
-            default: problem("unsupported_operation");
+            default: sh = {}; problem("unsupported_operation");
             }
             at += n;
         }
@@ -388,25 +512,28 @@ struct Inventory {
         } catch (const std::runtime_error&) {
             // Not a synchronization-only submission. Probe the normal decoder.
         }
-        packets();
-        explicit_programs();
+        bool fallback = false;
         const auto& b = capture.commands;
         const Submission stream{b.words, memory};
         const bool frame = !b.words.empty() && (b.words[0] == 0xc0001200 || b.words[0] == 0xc004105c);
         if (!scoped_sync && !pair()) {
             probe("reduction", 0, [&] {
+                fallback = true;
                 auto events = frame ? CommandReducer{}.reduce_frame(stream, b.address, FramePolicy::generic).events :
                                       CommandReducer{}.reduce_ordered(stream, b.address);
+                fallback = false;
                 for (const auto& event : events) {
                     auto cmd = std::get_if<CommandEvent>(&event);
                     if (!cmd) continue;
-                    if (++examined > 1024) throw Error{"analysis_event_limit", cmd->offset};
+                    if (++examined > max_events) throw Error{"analysis_event_limit", cmd->offset};
                     if (cmd->kind == CommandKind::draw) draw(*cmd);
                     else probe("compute", cmd->offset, [&] { compute(*cmd); });
                 }
             });
         }
 
+        packets(fallback);
+        explicit_programs();
         out << R"({"diagnostic_only":true,"executed":false,"decoder":"built_in","packets":[)";
         bool comma = false;
         for (const auto& [op, count] : opcodes) {
@@ -429,7 +556,9 @@ struct Inventory {
             out << R"({"stage":")" << stage << R"(","entry":)" << entry << '}';
             comma = true;
         }
-        out << R"(],"label_dependencies":[)" << dependencies.str();
+        out << R"(],"diagnostic_dispatches":[)" << dispatches.str();
+        out << R"(],"diagnostic_dispatches_truncated":)" << (observed > max_events ? "true" : "false");
+        out << R"(,"label_dependencies":[)" << dependencies.str();
         out << R"(],"finding_count":)" << findings << R"(,"findings_truncated":)"
             << (findings > max_samples ? "true" : "false") << R"(,"findings":[)" << issues.str() << "]}";
     }

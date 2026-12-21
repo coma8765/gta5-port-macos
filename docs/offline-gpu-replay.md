@@ -95,6 +95,29 @@ for row in rows[:-1]:
 PYTHON
 ```
 
+## Inspecting a mixed submission
+
+Read `control.events` for predicate locations, indirect packet counts and
+requested flips. The scanner follows both possible branches without evaluating
+predicates. It limits nesting to eight levels, one million indirect words
+and 4096 events. Check `control.truncated` and individual event reasons.
+An observed backing range proves neither a completed write nor presentation.
+
+For an unsupported mixed stream, use the submission's one-based `index`
+and a zero-based dword `packet_offset` from `analysis.diagnostic_dispatches`.
+The descriptor candidates are observations and may depend on earlier GPU writes.
+
+```sh
+"$replay" "$PRIVATE/captures" --probe-dispatch 1 32
+```
+
+This diagnostic runs one direct dispatch with its immediately preceding
+register setup and captured bytes. It currently recognizes a GFX10.3 image
+clear for a single RGBA8 texel, checks Metal against a CPU reference and
+reports the CRC32 of the resulting tile. Unsupported instructions, formats,
+grids and missing registers fail explicitly. No earlier commands run and
+no writes enter the replay stream. This mode cannot verify a frame.
+
 ## Integration and limits
 
 The scoped hook takes a private copy after the runtime has copied guest commands,
@@ -123,6 +146,9 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
   and a 128 MiB resource read budget per submission.
 * Capture follows known direct and indirect bindings, registered shader headers
   and code, vertex and index ranges, texture and target layouts, DMA and labels.
+  Predicated indirect commands, known CMASK layouts and supported depth,
+  stencil and HTILE planes are captured before execution. An empty unresolved
+  list covers only the ranges the recorder recognizes.
   Arbitrary shader pointers and unknown descriptor layouts require further work.
   A missing observation is never synthesized. Unsupported commands can require
   another capture once their dependencies are understood.
@@ -178,3 +204,13 @@ CRC32 checks against the command packets and timestamps. The guest reached
 There was one blank flip and no draw. This verifies registration capture and
 synchronization only. Reaching that boundary depends on the services in the
 capture build.
+
+A later isolated build with scoped runtime `dda00eb` captured the first
+non-blank flip request in the next submission. Its 1180 words reference
+13 direct dispatches, two predicated 81-word buffers and slot 0. Each nested
+buffer contains a three-vertex draw. The capture includes the 81,920-byte
+CMASK and the display backing. Five isolated clear probes matched the CPU
+reference and eight rejected unsupported or incomplete inputs. Strict replay
+stopped at word 8 (opcode 0x9f) without an image. This unretired submission
+still needs ordered mixed execution, including metadata and predicate handling.
+Neither a flip request nor a successful probe establishes a non-black frame.

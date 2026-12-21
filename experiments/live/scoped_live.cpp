@@ -1,6 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
-#include "scoped_capture.hpp"
+#include "scoped_stream.hpp"
 #include "scoped_release.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_dma.hpp"

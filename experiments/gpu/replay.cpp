@@ -101,6 +101,8 @@ int main(int argc, char** argv) {
         return offline_stream(argv[1], nullptr);
     if (argc == 5 && std::string_view(argv[2]) == "--render" && std::string_view(argv[3]) == "--output")
         return offline_stream(argv[1], argv[4]);
+    if (argc == 5 && std::string_view(argv[2]) == "--probe-dispatch")
+        return offline_stream(argv[1], nullptr, argv[3], argv[4]);
     Mode mode = Mode::frames;
     Address descriptors{};
     const std::string_view option = argc == 3 ? argv[2] : "";
@@ -120,7 +122,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     } else if (argc != 2) {
-        std::cerr << "usage: gpu_replay FILE_OR_DIRECTORY (--analyze-all | --render --output NEW_DIRECTORY)\n"
+        std::cerr << "usage: gpu_replay FILE_OR_DIRECTORY (--analyze-all | --render --output NEW_DIRECTORY | --probe-dispatch INDEX WORD_OFFSET)\n"
                      "       gpu_replay CAPTURE [--diagnose | --compute-draw | --rdna-compute | "
                      "--rdna-pixel | --vertex-attributes ADDRESS]\n";
         return 2;

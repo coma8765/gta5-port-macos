@@ -608,6 +608,18 @@ void resources() {
 }
 
 int main() try {
+    {
+        using namespace fragment_resource;
+        auto r = relocated(header, entry, 320);
+        r.bytes[90] = 0;
+        put(r, 152, 0x20c);
+        put(r, 160, 0x20d);
+        const Binding compute{Word(entry >> 8), flags | Word(entry >> 40), 0};
+        check(!match(r, compute, Stage::compute));
+        check(match(r, compute, Stage::compute, true, true).has_value());
+        put(r, 160, 0x20e);
+        check(!match(r, compute, Stage::compute, true, true));
+    }
     bindings();
     program_prefilter();
     resources();

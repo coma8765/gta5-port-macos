@@ -106,6 +106,41 @@ int main() try {
     check(report.find(R"("address":36872,"bytes":4)") != report.npos);
     c.resources.clear();
 
+    // An unsupported barrier must not hide later shader observations.
+    // Pair-table state is amended by direct writes. The second dispatch
+    // changes both the program and one resource, then a lost table must
+    // invalidate both bindings before the third dispatch.
+    c.resources = {{0x4000, {}}, {0x5000, {0, 0, 0, 0}}, {0x7000, std::vector<uint8_t>(8)}};
+    for (Word w : {0x20c, 0x50, 0x20d, 0, 0x213, 24})
+        for (unsigned i = 0; i < 4; ++i) c.resources[0].bytes.push_back(uint8_t(w >> (8*i)));
+    c.commands.words = {
+        0xc0004600, 0xdead,
+        0xc0036300, 0x4000, 0, 0x80000000, 3,
+        0xc00c7600, 0x240, 0x90, 99 << 20, 0, 0x91b00fac, 0, 0, 0, 0,
+        0x7000, 4 << 16, 2, 0x01014fac,
+        0xc0031500, 1, 1, 1, 0x41,
+        0xc0017600, 0x20c, 0x60, 0xc0017600, 0x248, 0x8000,
+        0xc0031500, 1, 2, 1, 0x41,
+        0xc0036300, 0xb000, 0, 0x80000000, 3,
+        0xc0031500, 1, 1, 1, 0x41};
+    report = analyze(c);
+    for (auto token : {R"("probe":"reduction")", R"("packet_offset":21,"entry":20480)",
+                       R"("packet_offset":32,"entry":24576)", R"("packet_offset":42,"candidate_resources":[])",
+                       R"("address":28672,"bytes":8,"captured":true)",
+                       R"("address":32768,"bytes":8,"captured":false)",
+                       R"("kind":"image","format":99)", "unsupported_tiled_image",
+                       "missing_compute_entry", "rdna_buffer_order", "unobserved_compute_range",
+                       R"("address":24576,"bytes":4)"})
+        check(report.find(token) != report.npos);
+    c.resources.clear();
+    c.commands.words = {0xc000fe00, 0};
+    for (unsigned i = 0; i < 1025; ++i)
+        c.commands.words.insert(c.commands.words.end(), {0xc0031500, 1, 1, 1, 0x41});
+    report = analyze(c);
+    check(report.find(R"("opcode":21,"count":1025)") != report.npos);
+    check(report.find(R"("diagnostic_dispatches_truncated":true)") != report.npos);
+    check(report.find(R"("packet_offset":5122,"candidate_resources")") == report.npos);
+
     c.commands.words.clear();
     for (unsigned i = 0; i < 1200; ++i)
         c.commands.words.insert(c.commands.words.end(), {0xc000ff00, 0});

@@ -21,6 +21,10 @@ int main() {
         0xc0064900, 0x528, 0x42000000, 0x2020, 0, 9, 0, 0
     };
     auto steps = decode_scoped_sync(valid, base);
+    auto mixed = valid;
+    mixed[8] = 0xc0031500;
+    try { decode_scoped_sync(mixed, base); return 9; }
+    catch (const SyncDecodeError& e) { if (e.offset != 8) return 10; }
     if (steps.size() != 9 || steps[1].kind != SyncStep::blank_flip || steps[1].value != 7 ||
         !steps[0].timestamp || !steps[7].timestamp || !steps[8].interrupt) return 1;
     auto rejected = [](std::span<const uint32_t> words) {
