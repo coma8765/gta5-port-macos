@@ -57,7 +57,7 @@
 #include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
-#include "services/progression.hpp"
+#include "runtime/additional_services.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
 #include "services/protection.hpp"
@@ -759,6 +759,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto service_index = configured_service_index(dynamic_agc, fast_service_ret, traps, dynamic_imports);
     bool trace_index = service_index && service_option("PS5_SERVICE_PROFILE");
     services::OfflineUdsEvents offline_events;
+    AdditionalServices additional;
+    services::ExtraSave extra_save;
     auto invoke_dynamic = [&](const DynamicImport& import) -> std::optional<bool> {
         if (!dynamic_agc_active || !import.service) return std::nullopt;
         const auto pc = event.exit.trap_pc;
@@ -874,6 +876,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::progression_fallback:
             return run([&](const auto& args) -> uint64_t {
                 const auto& entry = services::progression_imports.at(import.operation);
+                if (entry.group == services::ProviderGroup::reuse) {
+                    if (!startup.reuse_call || !main.continuation)
+                        throw std::runtime_error("missing_live_provider");
+                    return startup.reuse_call(import.operation, engine, args, main.continuation->stack_begin,
+                                              main.continuation->stack_end, video_out.lookup(uint32_t(args.rsi)) != nullptr);
+                }
+                if (entry.group != services::ProviderGroup::basic)
+                    return additional.call(entry, engine, event.thread, args, video_out.lookup(uint32_t(args.rsi)),
+                                           game_intent, extra_save, save_data_initialized(), save_dialog_initialized());
                 if (entry.size_query) return services::agc_size(*entry.size_query, args);
                 if (entry.event) return offline_events.call(uds, engine.memory(), *entry.event, args);
                 return services::fallback_libc(entry.nid, engine.memory(), args);

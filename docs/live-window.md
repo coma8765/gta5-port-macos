@@ -221,10 +221,23 @@ validation failure never retries a call that might have changed guest state.
 Unknown imports stay deferred until called and stop with a diagnostic if no
 safe handler exists.
 
-The shared list covers bounded libc operations and offline UDS events.
+Both catalogs include AGC size and shader queries, packet recording,
+driver diagnostics, bounded libc operations and offline platform calls.
+The interactive profile can reuse scoped packet encoders on fixed command
+buffers. Buffer exhaustion still fails, and a recorded packet needs separate
+submission and rendering support. The live file provider reads only the
+session content tree. Legacy AudioOut uses a muted endpoint. Offline save
+operations can return errors and never publish or delete user data.
+
+The registry and dispatch tests use groups of 20 imports. Run them with
+`ctest --test-dir build -R runtime.progression_batch --output-on-failure`
+after building `progression_batch_test`. They verify binding identity,
+priority, and dispatch slots. Runtime behavior is covered separately by
+the individual service tests.
+
 GetMemoryStat uses the AnyPS5 three-field layout. Event properties are
 discarded, with one open event per session and no network or trophy changes.
-Start a fresh scoped session when upgrading from services1 checkpoints.
+Start a fresh scoped session when upgrading from pre-services16 checkpoints.
 
 Set `PS5_TRACE_SERVICES=1` for interactive import identities, first calls and
 per-trap counts on stderr.

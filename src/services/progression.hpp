@@ -2,29 +2,55 @@
 #include "services/agc_sizes.hpp"
 #include "services/fallback_libc.hpp"
 #include "services/uds_events.hpp"
+#include "services/live_reuse.hpp"
+#include "services/extra_driver.hpp"
+#include "services/extra_libc.hpp"
+#include "services/extra_save.hpp"
+#include "services/game_intent.hpp"
+#include "services/gs_queries.hpp"
+#include "runtime/extra_agc.hpp"
 #include <optional>
 
 namespace ps5::services {
-// Only operations that need no host file, scheduler, renderer or TLS state
-// may use this bridge. Never retry an operation after the provider ran.
+// Select once at link time. Never retry an operation after the provider ran.
+enum class ProviderGroup { basic, reuse, driver, agc, libc, save, intent, gs };
 enum class ProgressionTier { local, adapted, offline };
 struct ProgressionImport {
     std::string_view module, nid;
     std::optional<UdsOp> event;
     std::optional<size_t> size_query{};
+    ProviderGroup group{ProviderGroup::basic};
     constexpr ProgressionTier tier() const {
+        if (group == ProviderGroup::reuse) return ProgressionTier::local;
+        if (group == ProviderGroup::save || group == ProviderGroup::intent) return ProgressionTier::offline;
+        if (group != ProviderGroup::basic) return ProgressionTier::adapted;
         if (size_query) return ProgressionTier::adapted;
         if (!event) return ProgressionTier::local;
         return *event == UdsOp::stats ? ProgressionTier::adapted : ProgressionTier::offline;
     }
 };
 inline constexpr auto progression_imports = [] {
-    std::array<ProgressionImport, fallback_libc_nids.size() + std::size(uds_events) + agc_sizes.size()> out{};
+    std::array<ProgressionImport, fallback_libc_nids.size() + std::size(uds_events) + agc_sizes.size() +
+        std::size(live_reuse) + extra_driver_nids.size() + runtime::extra_agc_nids.size() +
+        extra_libc_nids.size() + extra_kernel_nids.size() + extra_save_nids.size() +
+        extra_dialog_nids.size() + extra_intent_nids.size() + gs_query_nids.size()> out{};
     size_t index = 0;
     for (auto nid : fallback_libc_nids) out[index++] = {"libc.prx", nid, {}};
     for (auto [nid, op] : uds_events) out[index++] = {uds_module, nid, op};
     for (size_t i = 0; i < agc_sizes.size(); ++i)
         out[index++] = {"libSceAgc.prx", agc_sizes[i].nid, {}, i};
+    for (auto [module, nid] : live_reuse) out[index++] = {module, nid, {}, {}, ProviderGroup::reuse};
+    auto add = [&](std::string_view module, const auto& nids, ProviderGroup group) {
+        for (auto nid : nids) out[index++] = {module, nid, {}, {}, group};
+    };
+    add("libSceAgcDriver.prx", extra_driver_nids, ProviderGroup::driver);
+    add("libSceAgc.prx", runtime::extra_agc_nids, ProviderGroup::agc);
+    add("libc.prx", extra_libc_nids, ProviderGroup::libc);
+    add("libkernel.prx", extra_kernel_nids, ProviderGroup::libc);
+    add("libSceSaveData.native.prx", extra_save_nids, ProviderGroup::save);
+    add("libSceSaveDataDialog.native.prx", extra_dialog_nids, ProviderGroup::save);
+    add("libSceNpGameIntent.prx", extra_intent_nids, ProviderGroup::intent);
+    add("libSceAgc.prx", gs_query_nids, ProviderGroup::gs);
     return out;
 }();
 inline constexpr uint64_t progression_base = 0x70000800;

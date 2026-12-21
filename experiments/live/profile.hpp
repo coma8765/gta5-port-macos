@@ -307,16 +307,20 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
 static_assert(valid_registry(adapters));
 // Run once after the mode-specific native and stateful providers. Preserve
 // trap addresses even when a higher-priority provider owns an import.
-inline void offer_progression(loader::LinkOptions& options) {
+inline void offer_progression(loader::LinkOptions& options, bool scoped = false) {
     using Tier = services::ProgressionTier;
     for (auto tier : {Tier::local, Tier::adapted, Tier::offline}) {
         for (size_t i = 0; i < services::progression_imports.size(); ++i) {
             const auto& entry = services::progression_imports[i];
-            if (entry.tier() != tier) continue;
+            if (entry.tier() != tier || (scoped && entry.group == services::ProviderGroup::reuse)) continue;
             for (auto& dep : options.native_dependencies) {
                 if (dep.dependency != entry.module || dep.startup != loader::NativeStartup::stateless ||
                     dep.abi != 0x209 || dep.module_bits != 0x101 || dep.library_bits != 1 ||
-                    dep.module != dep.library || dep.module + ".prx" != dep.dependency ||
+                    !(entry.module == "libSceSaveData.native.prx"
+                        ? dep.module == "libSceSaveData_native" && dep.library == dep.module
+                        : entry.module == "libSceSaveDataDialog.native.prx"
+                        ? dep.module == "libSceSaveDataDialog" && dep.library == "libSceSaveDataDialog.native"
+                        : dep.module == dep.library && dep.module + ".prx" == dep.dependency) ||
                     std::ranges::any_of(dep.exports, [&](const auto& e) { return e.nid == entry.nid; }))
                     continue;
                 dep.exports.push_back({std::string(entry.nid), loader::SymbolKind::function, progression_base + 2 * i});

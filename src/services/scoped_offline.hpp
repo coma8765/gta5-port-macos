@@ -1,4 +1,5 @@
 #pragma once
+#include "services/extra_save.hpp"
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -16,9 +17,10 @@ inline constexpr std::array<std::string_view, 3> scoped_save_nids{
 };
 
 class ScopedOffline {
-    uint32_t loads{}, initializations{}, next_transaction{1};
+    uint32_t loads{};
 public:
-    template<class A> void checkpoint(A& ar) { ar(loads, initializations, next_transaction); }
+    ExtraSave extra_save;
+    template<class A> void checkpoint(A& ar) { ar(loads); extra_save.checkpoint(ar); }
 
     uint32_t load_share() {
         if (loads == UINT32_MAX) throw std::runtime_error("sysmodule_load_limit");
@@ -35,19 +37,10 @@ public:
     // event handlers, pending publication or persistent save storage.
     uint32_t save(std::string_view nid) {
         const auto& [init, create, term] = scoped_save_nids;
-        if (nid == init) {
-            if (initializations == UINT32_MAX) throw std::runtime_error("save_initialization_limit");
-            ++initializations;
-            return 0;
-        }
-        if (nid != create && nid != term) throw std::runtime_error("unsupported_save_call");
-        if (!initializations) return uint32_t(-2137063423);
-        if (nid == term) {
-            --initializations;
-            return 0;
-        }
-        if (next_transaction > INT32_MAX) throw std::runtime_error("save_transaction_limit");
-        return next_transaction++;
+        if (nid == init) return extra_save.initialize();
+        if (nid == term) return extra_save.terminate();
+        if (nid == create) return extra_save.create();
+        throw std::runtime_error("unsupported_save_call");
     }
 };
 }
