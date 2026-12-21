@@ -181,6 +181,33 @@ void packed_differential() {
         wide({0xc4, 0xe3, 0xfd, 0x00}, 0x1b, 32, {1, 0x80000000, m, m, 1, 2, 1, 0}, "VPERMQ lanes");
         wide({0xc4, 0xe3, 0x75, 0x38}, 0xfe, 16, {1, 0, 1, 2, 1, 0, m, 0x80000000}, "VINSERTI128 low");
         wide({0xc4, 0xe3, 0x75, 0x38}, 0xff, 16, {m, m, 0, 1, 1, 0, 1, 2}, "VINSERTI128 high");
+        // Full unsigned counts, including values whose low byte would act
+        // as an in-range count if the implementation truncated them.
+        initial[1] = {m, 0x80000001, m, 0x80000001, m, m, m, 0x12345678};
+        initial[2] = {0, 1, 31, 32, 33, 256, m, 4};
+        for (unsigned dst = 0; dst < 3; ++dst) {
+            const auto modrm = uint8_t(0xc2 | (dst << 3));
+            for (bool accelerated : {false, true}) {
+                memory.bytes = {0xc4, 0xe2, 0x75, 0x47, modrm};
+                check(execute(accelerated, dst, 5) == Words{m, 2, 0x80000000, 0, 0, 0, 0, 0x23456780},
+                      "VPSLLVD YMM aliases and overshifts");
+                memory.bytes[3] = 0x45;
+                check(execute(accelerated, dst, 5) == Words{m, 0x40000000, 1, 0, 0, 0, 0, 0x01234567},
+                      "VPSRLVD YMM aliases and overshifts");
+            }
+        }
+        initial[1] = {0x7fff8000, m, 0x00008000, 0x80000001, m, m, m, m};
+        memory.operand = initial[2] = {0x80007fff, 0x0000ffff, 0xffff8000, 0xffff0000, m, m, m, m};
+        wide({0xc5, 0xf1, 0x65}, -1, 16, {0xffff0000, 0, 0xffff0000, 0xffff}, "VPCMPGTW signed XMM");
+        // Mask is XMM0, including when XMM0 is also the destination. Each
+        // byte's sign bit selects its source. The low imm8 nibble is ignored.
+        initial[0] = {0x80fe7f01, 0x017f80ff, 0x80808080, 0x7f7f7f7f, m, m, m, m};
+        for (unsigned dst = 0; dst < 3; ++dst) {
+            memory.bytes = {0xc4, 0xe3, 0x71, 0x4c, uint8_t(0xc2 | dst << 3), 0x0f};
+            for (bool accelerated : {false, true})
+                check(execute(accelerated, dst, 6) == Words{0x80008000, m, 0xffff8000, 0x80000001},
+                      "VPBLENDVB byte mask and alias");
+        }
         memory.expected_address = code + 9;
         memory.expected_width = 16;
     }
@@ -854,6 +881,59 @@ void integer_lanes() {
     arithmetic({0xc5, 0xf9, 0x70, 0xd1, 0xb1}, {31, 0, 33, 32}, "VPSHUFD pair swap");
 }
 
+void packed_float_boundaries() {
+    using Words = std::array<uint32_t, 8>;
+    Words input{16777217u, 16777219u, 0x80000000u}, result{};
+    uint32_t status = 0x1f80;
+    check(!detail::packed_float(0x5b, 0, 0, {}, input, result, status) &&
+          result[0] == 0x4b800000u && result[1] == 0x4b800002u &&
+          result[2] == 0xcf000000u && status == 0x1fa0, "nearest even integer conversion");
+    status = 0x1f80;
+    input = {0xcf000000u, 0x80000000u};
+    check(!detail::packed_float(0x5b, 2, 0, {}, input, result, status) &&
+          result[0] == 0x80000000u && !result[1] && status == 0x1f80, "exact INT32_MIN");
+    input = {0x4f000000u, 0x7fc00123u, 0xbfc00000u};
+    check(!detail::packed_float(0x5b, 2, 0, {}, input, result, status) &&
+          result[0] == 0x80000000u && result[1] == 0x80000000u &&
+          result[2] == UINT32_MAX && status == 0x1fa1, "indefinite and truncated lanes");
+    status = 0x1f80;
+    input = {0x80000000u, 0x7fc00123u};
+    check(!detail::packed_float(0x5f, 0, 0, {}, input, result, status) &&
+          result == input && status == 0x1f81, "MAXPS second operand");
+    status = 0x9f80;
+    check(detail::packed_float(0x58, 0, 0, {}, {}, result, status) &&
+          result == input && status == 0x9f80, "unsupported controls changed state");
+}
+
+void packed_float_lanes(bool guarded) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x0f,       // vmovdqu (%rdi), ymm1
+        0xc5, 0xfc, 0x5b, 0xc9,       // vcvtdq2ps ymm1, ymm1
+        0xc5, 0xf4, 0x59, 0x57, 32,   // vmulps 32(%rdi), ymm1, ymm2
+        0xc5, 0xec, 0x58, 0x57, 32,   // vaddps 32(%rdi), ymm2, ymm2
+        0xc5, 0xec, 0x5c, 0xd9,       // vsubps ymm1, ymm2, ymm3
+        0xc5, 0xe4, 0xc2, 0xe1, 1,    // vcmpltps ymm1, ymm3, ymm4
+        0xc5, 0xe4, 0x5f, 0xd9,       // vmaxps ymm1, ymm3, ymm3
+        0xc5, 0xfe, 0x5b, 0xdb,       // vcvttps2dq ymm3, ymm3
+        0xc5, 0xfe, 0x7f, 0x5f, 64,
+        0xc5, 0xfe, 0x7f, 0x67, 96, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    const std::array<int32_t, 8> input{-9,-4,-1,0,1,2,3,8};
+    const std::array<float, 8> scale{0.5f,2,3,-0.5f,2,1,1.5f,3};
+    cpu->write(data, std::bit_cast<Ymm>(input));
+    cpu->write(data + 32, std::bit_cast<Ymm>(scale));
+    const auto id = cpu->create({.rip = code, .rdi = data});
+    check(run(*cpu, id).reason == Reason::service, "packed arithmetic stopped");
+    const auto output = std::bit_cast<std::array<int32_t, 8>>(read(*cpu, data + 64));
+    const auto mask = std::bit_cast<std::array<uint32_t, 8>>(read(*cpu, data + 96));
+    for (size_t i = 0; i < input.size(); ++i) {
+        const float a = float(input[i]), b = scale[i] * (a + 1) - a;
+        check(output[i] == int32_t(std::max(a, b)) && mask[i] == (b < a ? UINT32_MAX : 0),
+              "packed arithmetic lane mismatch");
+    }
+}
+
 void aligned_integer_moves() {
     const auto bits = pattern(173);
     for (bool guarded : {false, true}) {
@@ -932,6 +1012,47 @@ void immediate_integer_shifts() {
               read(*cpu, data + 96) == std::bit_cast<Ymm>(left) &&
               read(*cpu, data + 32) == std::bit_cast<Ymm>(right) &&
               read(*cpu, data + 64) == std::bit_cast<Ymm>(left), "VPSRLQ/VPSLLD width or destination");
+    }
+}
+
+void blend_high_byte_mask() {
+    auto cpu = program({
+        0xc5, 0x7e, 0x6f, 0x57, 0x40,       // vmovdqu 64(%rdi), %ymm10
+        0xc5, 0xfe, 0x6f, 0x0f,
+        0xc5, 0xfe, 0x6f, 0x57, 0x20,
+        0xc4, 0xe3, 0x71, 0x4c, 0xca, 0xa7, // vpblendvb %xmm10, %xmm2, %xmm1, %xmm1
+        0xc5, 0xfe, 0x7f, 0x0f, 0xcc,
+    });
+    const auto lhs = pattern(1), rhs = pattern(101);
+    Ymm mask{}, expected{};
+    constexpr std::array<uint8_t, 4> signs{1, 127, 128, 255};
+    for (size_t i = 0; i < 16; ++i) {
+        mask[i] = signs[i % 4];
+        expected[i] = i % 4 < 2 ? lhs[i] : rhs[i];
+    }
+    cpu->write(data, lhs);
+    cpu->write(data + 32, rhs);
+    cpu->write(data + 64, mask);
+    const auto id = cpu->create({.rip = code, .rdi = data});
+    check(run(*cpu, id).trap_pc == code + 24 && read(*cpu, data) == expected,
+          "VPBLENDVB high mask register and upper clearing");
+}
+
+void signed_word_shifts() {
+    using Shorts = std::array<int16_t, 16>;
+    const Shorts seed{-32768, 32767, -1, 0, 1, -3, 16, -17, 1, 2, 3, 4, 5, 6, 7, 8};
+    for (uint8_t n : {0, 1, 14, 15, 16, 255}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x0f,
+            0xc5, 0xf1, 0x71, 0xe1, n, // vpsraw $n, %xmm1, %xmm1
+            0xc5, 0xfe, 0x7f, 0x0f, 0xcc,
+        });
+        Shorts expected{};
+        for (size_t i = 0; i < 8; ++i) expected[i] = int16_t(seed[i] >> std::min<unsigned>(n, 15));
+        cpu->write(data, std::bit_cast<Ymm>(seed));
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        check(run(*cpu, id).trap_pc == code + 13 && read(*cpu, data) == std::bit_cast<Ymm>(expected),
+              "VPSRAW signed saturation, alias and upper clearing");
     }
 }
 
@@ -2130,14 +2251,18 @@ int main(int argc, char** argv) try {
     saved_double();
     scalar_moves();
     for (bool guarded : {false, true}) {
+        packed_float_lanes(guarded);
         scalar_add_divide(guarded);
         scalar_multiply_rhs_alias(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);
     }
     integer_lanes();
+    packed_float_boundaries();
     aligned_integer_moves();
     immediate_integer_shifts();
+    blend_high_byte_mask();
+    signed_word_shifts();
     scalar_integer_transfers();
     integer_and_memory();
     avx2_integer_moves();

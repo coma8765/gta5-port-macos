@@ -1,0 +1,100 @@
+#pragma once
+
+#include <array>
+#include <bit>
+#include <cstdint>
+
+namespace ps5::cpu::detail {
+// VCVTDQ2PS. Work in unsigned magnitudes, including INT32_MIN. A carry
+// from rounding the 24-bit significand increments the packed exponent.
+inline uint32_t dword_to_binary32(uint32_t bits, uint32_t& status) {
+    if (!bits) return 0;
+    const uint32_t sign = bits & 0x80000000u;
+    const uint32_t magnitude = sign ? 0u - bits : bits;
+    const unsigned exponent = std::bit_width(magnitude) - 1;
+    if (exponent <= 23)
+        return sign | ((exponent + 127u) << 23) | ((magnitude << (23 - exponent)) & 0x7fffffu);
+    const unsigned shift = exponent - 23;
+    const uint32_t discarded = magnitude & ((1u << shift) - 1);
+    const uint32_t halfway = 1u << (shift - 1);
+    const uint32_t significant = magnitude >> shift;
+    if (discarded) status |= 32;
+    const bool up = discarded > halfway || (discarded == halfway && (significant & 1));
+    return sign | (((exponent + 127u) << 23) + (significant & 0x7fffffu) + up);
+}
+
+// VCVTTPS2DQ. Invalid lanes return integer indefinite. A nonzero input
+// smaller than one, including a subnormal, raises only precision here.
+inline uint32_t truncate_binary32(uint32_t bits, uint32_t& status) {
+    const uint32_t magnitude = bits & 0x7fffffffu;
+    if (!magnitude) return 0;
+    if (magnitude >= 0x4f000000u) {
+        if (bits != 0xcf000000u) status |= 1; // -2^31 is exact
+        return 0x80000000u;
+    }
+    if (magnitude < 0x3f800000u) {
+        status |= 32;
+        return 0;
+    }
+    const unsigned exponent = (magnitude >> 23) - 127;
+    const uint32_t significant = 0x800000u | (bits & 0x7fffffu);
+    if (exponent < 23 && (significant & ((1u << (23 - exponent)) - 1))) status |= 32;
+    const auto integer = exponent < 23 ? significant >> (23 - exponent) : significant << (exponent - 23);
+    return bits >> 31 ? 0u - integer : integer;
+}
+
+// MAXPS and CMPPS LT_OS signal invalid for either kind of NaN. MAXPS
+// forwards the second operand unchanged on unordered or equal inputs.
+inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t& status) {
+    constexpr uint32_t sign = 0x80000000u;
+    const auto x = a & ~sign, y = b & ~sign;
+    if (x > 0x7f800000u || y > 0x7f800000u) {
+        status |= 1;
+        return maximum ? b : 0;
+    }
+    if ((x && x < 0x800000u) || (y && y < 0x800000u)) status |= 2;
+    if ((!x && !y) || a == b) return maximum ? b : 0;
+    const bool negative = (a & sign) != 0;
+    const bool less = ((a ^ b) & sign) ? negative : (negative ? x > y : x < y);
+    if (maximum) return less ? b : a;
+    return less ? UINT32_MAX : 0;
+}
+
+// Included after the scalar FMA helpers in vector.hpp. Commit the complete
+// YMM result and sticky flags together only after all eight lanes succeed.
+inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate,
+                                const std::array<uint32_t, 8>& lhs, const std::array<uint32_t, 8>& rhs,
+                                std::array<uint32_t, 8>& dst, uint32_t& mxcsr, bool accelerated = false) {
+    if (pp != 0 && !(opcode == 0x5b && pp == 2)) return "unsupported_packed_float";
+    if (opcode == 0xc2 && immediate != 1) return "unsupported_packed_float";
+    if ((mxcsr & ~63u) != 0x1f80) return "unsupported_packed_float_mxcsr";
+    auto status = mxcsr;
+    std::array<uint32_t, 8> result{};
+    for (unsigned i = 0; i < result.size(); ++i) {
+        const auto b = rhs[i];
+        if (opcode == 0x5b) {
+            result[i] = pp == 2 ? truncate_binary32(b, status) : dword_to_binary32(b, status);
+            continue;
+        }
+        const auto a = lhs[i];
+        if (opcode == 0x5f || opcode == 0xc2) {
+            result[i] = compare_binary32(a, b, opcode == 0x5f, status);
+            continue;
+        }
+        if (opcode != 0x58 && opcode != 0x59 && opcode != 0x5c) return "unsupported_packed_float";
+        // Use a*1 +/- b or a*b + signed zero for a single rounding. Keep
+        // NaN payloads in source order and apply subtraction after NaN selection.
+        const bool multiply = opcode == 0x59;
+        uint32_t factor = multiply ? b : 0x3f800000u;
+        const auto addend = multiply ? (a ^ b) & 0x80000000u : b;
+        const auto flip = opcode == 0x5c ? 0x80000000u : 0u;
+        if (!fma213_nonfinite(factor, a, addend, status, 0u, flip) &&
+            !fused_scalar(factor, a, addend ^ flip, status, accelerated))
+            return "packed_float_host_environment_failed";
+        result[i] = factor;
+    }
+    dst = result;
+    mxcsr = status;
+    return nullptr;
+}
+}
