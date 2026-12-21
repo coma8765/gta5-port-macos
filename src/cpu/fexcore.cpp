@@ -1362,6 +1362,10 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+#ifdef FEXCORE_CHECKED_RAM_INLINE_V1
+            const auto* ram = std::getenv("PS5_FEX_RAM_INLINE");
+            hooks.run.RAMInline = ram && std::string_view(ram) == "1";
+#endif
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
             const auto* jumps = std::getenv("PS5_FEX_JUMPMEM");
             hooks.run.EnableJumpPages = jumps && std::string_view(jumps) == "1";
@@ -1451,6 +1455,10 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
         if (hooks.guest && hooks.run.RangeReuse)
             std::fprintf(stderr, "FEX_RANGE_REUSE %llu\n", hooks.run.RangeElisions);
+#endif
+#ifdef FEXCORE_CHECKED_RAM_INLINE_V1
+        if (hooks.guest && hooks.run.RAMInline)
+            std::fprintf(stderr, "FEX_RAM_INLINE %llu\n", hooks.run.RAMInlineSites);
 #endif
         if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
 #endif
@@ -1575,7 +1583,8 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
         for (const char* name : {"PS5_FEX_FAST_GUARDS", "PS5_FEX_BUDGETREG", "PS5_FEX_RANGE_REUSE",
                                  "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
                                  "PS5_FEX_LINK_REGIONS", "PS5_FEX_JUMPMEM", "PS5_FEX_FP_HELPER",
-                                 "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS"}) {
+                                 "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS", "PS5_FEX_GUARDLIT",
+                                 "PS5_FEX_RAM_INLINE", "PS5_FEX_ENTRY_FAST"}) {
             const auto* option = std::getenv(name);
             if (option && std::string_view(option) == "1") settings |= 1u << bit;
             ++bit;

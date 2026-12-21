@@ -1,7 +1,7 @@
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 @@ -81,2 +81,3 @@
-   bool FastGuards{}; // immutable translation policy, requires PrefixPolls
+   uint64_t RAMInlineSites{}; // translation count only
 +  bool GuardLiteral{}; // fixed at dispatcher creation, requires FastGuards
  };
 --- a/FEXCore/Source/Interface/IR/IR.json
@@ -55,11 +55,11 @@
 @@ -141,2 +141,3 @@
    fextl::vector<PendingGuard> PendingGuards;
 +  ARMEmitter::ForwardLabel GuardRunLiteral {};
-   void EmitGuardExits(uint64_t Entry);
+   struct PendingRAMMiss {
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -977,2 +977,3 @@
-   PendingGuards.clear();
+   PendingRAMMisses.clear();
 +  GuardRunLiteral = {}; // discard fixups into any abandoned code buffer
    JumpTargets.resize(IR->GetHeader()->BlockCount, {});
 --- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
