@@ -496,6 +496,17 @@ poll, exit and result handling, including when registers alias. No loads or
 stores move across iterations. Leave the option unset or set it to `0` to
 use scalar checks. Restart the process when switching modes.
 
+With the updated FEX build, set `PS5_FEX_DIRECT_PAGE=1` to try separate
+last-page translations for RSP-based operands and other data in continuous
+execution. This experiment defaults to off, including under the launch
+preset. Set it to `0` and restart to restore ordinary probes. Each mirror
+holds a raw TLB tag and an address adjustment, never guest data. Hits
+check the full 4 KiB guest page, permissions and width or natural alignment.
+Misses probe the ordinary TLB and retain its precise fault path. Both
+tags reset before every dispatch, including after protection changes,
+GPU fences and refills. The same ordered memory operations run on either
+path. The `FEX_DIRECT_PAGE` line counts translated sites, not runtime hits.
+
 While GPU writes are pending, primary execution evicts overlapping data
 pages and denies native refills until publication. Unrelated pages stay
 eligible for native execution. The existing Unicorn hooks still determine

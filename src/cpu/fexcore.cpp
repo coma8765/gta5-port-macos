@@ -1235,6 +1235,11 @@ struct FexExecutor::Impl {
             cpu.rip = r.pc;
             const auto compiled = run.CompiledBlocks;
             const auto t = detailed_timing ? mach_absolute_time() : 0;
+#ifdef FEXCORE_CHECKED_DIRECT_PAGE_V1
+            // Mirrors borrow the read-only TLB only for this dispatch.
+            // No tag survives a refill, protection change or GPU fence.
+            if (run.DirectPage) run.StackPage.Tag = run.DataPage.Tag = 0;
+#endif
             ctx->ExecuteThread(thread);
             const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
             fex_ticks += ticks;
@@ -1418,6 +1423,10 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+#ifdef FEXCORE_CHECKED_DIRECT_PAGE_V1
+            const auto* direct = std::getenv("PS5_FEX_DIRECT_PAGE");
+            hooks.run.DirectPage = direct && std::string_view(direct) == "1";
+#endif
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
             const auto* jumps = std::getenv("PS5_FEX_JUMPMEM");
             hooks.run.EnableJumpPages = jumps && std::string_view(jumps) == "1";
@@ -1525,6 +1534,10 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_RETAIN_FLAGS_V1
         if (hooks.guest && hooks.run.RetainFlags)
             std::fprintf(stderr, "FEX_SHARED_FLAG_GUARDS %llu\n", hooks.run.SharedFlagGuards);
+#endif
+#ifdef FEXCORE_CHECKED_DIRECT_PAGE_V1
+        if (hooks.guest && hooks.run.DirectPage)
+            std::fprintf(stderr, "FEX_DIRECT_PAGE stack=%llu data=%llu\n", hooks.run.StackSites, hooks.run.DataSites);
 #endif
         if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
 #endif
@@ -1693,7 +1706,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
                                  "PS5_FEX_ALIGN_LOADS", "PS5_FEX_ALIGN_STORES", "PS5_FEX_LARGE_REGIONS",
                                  "PS5_FEX_LINK_REGIONS", "PS5_FEX_JUMPMEM", "PS5_FEX_FP_HELPER",
                                  "PS5_FEX_VECTOR_HINTS", "PS5_FEX_DIRTY_GPRS", "PS5_FEX_ADMIT",
-                                 "PS5_FEX_FUSE_TEST", "PS5_FEX_RETAIN_FLAGS"}) {
+                                 "PS5_FEX_FUSE_TEST", "PS5_FEX_RETAIN_FLAGS", "PS5_FEX_DIRECT_PAGE"}) {
             const auto* option = std::getenv(name);
             if (option && std::string_view(option) == "1") settings |= 1u << bit;
             ++bit;

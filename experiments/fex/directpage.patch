@@ -1,0 +1,95 @@
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 5870805..e4126dd 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -6709,23 +6709,48 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+   }
+   Ref Addr = LoadEffectiveAddress(this, Mode, Word, false);
+-  Ref Tag = _LoadMemGPR(Word, Slot(Addr, 0), Word);
+-  // Read permission accepts only ordinary R or RW data. Require RW for
+-  // stores and read-modify-write. Never translate across a page boundary.
+-  if (!Write) {
+-    Tag = _And(Word, Tag, Constant(~2ULL));
+-  }
+-  Ref Expected = _Or(Word, _And(Word, Addr, Constant(~4095ULL)), Constant(Permission));
+-  Ref Bounds {};
+-  if (Unaligned) {
+-    Bounds = Select01(Word, CondClass::UGT, _Bfe(Word, 12, 0, Addr), Constant(4096 - Width));
+-  } else {
+-    Bounds = _And(Word, Addr, Constant(Width - 1));
+-  }
+-  Ref Bad = _Or(Word, _Xor(Word, Tag, Expected), Bounds);
+-  // The AArch64 emitter falls through to an adjacent false target.
+-  // Keep the refund and trap out of the hot instruction stream.
++  auto Reject = [&](Ref Addr, Ref Tag) {
++    // Read permission accepts only ordinary R or RW data. Require RW for
++    // stores and read-modify-write. Never translate across a page boundary.
++    if (!Write) {
++      Tag = _And(Word, Tag, Constant(~2ULL));
++    }
++    Ref Expected = _Or(Word, _And(Word, Addr, Constant(~4095ULL)), Constant(Permission));
++    Ref Bounds {};
++    if (Unaligned) {
++      Bounds = Select01(Word, CondClass::UGT, _Bfe(Word, 12, 0, Addr), Constant(4096 - Width));
++    } else {
++      Bounds = _And(Word, Addr, Constant(Width - 1));
++    }
++    return _Or(Word, _Xor(Word, Tag, Expected), Bounds);
++  };
+   auto Hit = CreateNewCodeBlockAfter(GetCurrentBlock());
+   auto Miss = CreateNewCodeBlockAfter(Hit);
+-  CondJump(Bad, Miss, Hit, CondClass::NEQ);
++  // Classification affects locality only. Always compare the full guest
++  // page and permissions, including after RSP writes or dependent loads.
++  const bool Stack = (Mem.IsGPRIndirect() && Mem.Data.GPRIndirect.GPR == X86State::REG_RSP) ||
++                     (Mem.IsGPRDirect() && Mem.Data.GPR.GPR == X86State::REG_RSP) ||
++                     (Mem.IsSIB() && Mem.Data.SIB.Base == X86State::REG_RSP);
++  auto& Page = Stack ? Run->StackPage : Run->DataPage;
++  auto TagPtr = [&] { return Constant(reinterpret_cast<uint64_t>(&Page.Tag)); };
++  auto BiasPtr = [&] { return Constant(reinterpret_cast<uint64_t>(&Page.Bias)); };
++  if (Run->DirectPage) {
++    ++(Stack ? Run->StackSites : Run->DataSites);
++    auto Probe = CreateNewCodeBlockAfter(Hit);
++    CondJump(Reject(Addr, _LoadMemGPR(Word, TagPtr(), Word)), Probe, Hit, CondClass::NEQ);
++    SetCurrentCodeBlock(Probe);
++    StartNewBlock();
++    Ref Retry = LoadEffectiveAddress(this, Decode(), Word, false);
++    Ref Raw = _LoadMemGPR(Word, Slot(Retry, 0), Word);
++    Ref Base = _LoadMemGPR(Word, Slot(Retry, 8), Word);
++    // Mirror the actual slot even on collisions. Preserve every tag bit.
++    // A miss exits before dereference. The adapter clears both tags at
++    // every re-entry, so even range reuse still implies a live TLB slot.
++    Ref Bias = Sub(Word, Base, _And(Word, Raw, Constant(~4095ULL)));
++    _StoreMemGPR(Word, BiasPtr(), Bias, Word);
++    _StoreMemGPR(Word, TagPtr(), Raw, Word);
++    CondJump(Reject(Retry, Raw), Miss, Hit, CondClass::NEQ);
++  } else {
++    CondJump(Reject(Addr, _LoadMemGPR(Word, Slot(Addr, 0), Word)), Miss, Hit, CondClass::NEQ);
++  }
+   SetCurrentCodeBlock(Miss);
+   StartNewBlock();
+@@ -6744,6 +6769,6 @@ Ref OpDispatchBuilder::CheckedRAM(OpcodeArgs, const X86Tables::DecodedOperand& M
+   const auto CheckedModeAddr = Decode();
+   Ref Checked = LoadEffectiveAddress(this, CheckedModeAddr, Word, false);
+-  Ref Host = _LoadMemGPR(Word, Slot(Checked, 8), Word);
+-  Ref Pointer = Add(Word, Host, _Bfe(Word, 12, 0, Checked));
++  Ref Host = _LoadMemGPR(Word, Run->DirectPage ? BiasPtr() : Slot(Checked, 8), Word);
++  Ref Pointer = Add(Word, Host, Run->DirectPage ? Checked : _Bfe(Word, 12, 0, Checked));
+   LastCheckedRAM = {GetCurrentBlock(), CheckedModeAddr, Pointer, Width, Write, Unaligned};
+   if (Run->RangeReuse) {
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index caf156d..ce5224b 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -87,4 +87,11 @@ struct CheckedRun {
+ #define FEXCORE_CHECKED_RETAIN_FLAGS_V1 1
+   bool RetainFlags{};
+   uint64_t SharedFlagGuards{}; // translation count, not guest retirements
++#define FEXCORE_CHECKED_DIRECT_PAGE_V1 1
++  // One mirror per address class, private to this ExecuteThread call.
++  struct PageMirror {
++    uint64_t Tag {}, Bias {};
++  } DataPage {}, StackPage {};
++  uint64_t DataSites {}, StackSites {};
++  bool DirectPage {};
+ };
