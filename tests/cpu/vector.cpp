@@ -898,6 +898,73 @@ void scalar_fma_double(bool guarded) {
     trial(0x1p-1074, 1, 0, 0x1p-1074, 2);
 }
 
+void scalar_fma_memory(bool guarded) {
+    constexpr uint64_t edge = data + page;
+    const Words dst{0x40000000, 1, 2, 3, 4, 5, 6, 7}, lhs{0x40400000, 11, 12, 13, 14, 15, 16, 17};
+    auto single = [&](uint8_t opcode, float expected, bool crosses = false) {
+        // At the end of the instruction RIP is code+22. Read exactly the
+        // last float in the page, or start one byte too late.
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20,
+            0x0f, 0xae, 0x57, 0x40,
+            0xc4, 0xe2, 0x71, opcode, 0x05, uint8_t(crosses ? 0xe7 : 0xe6), 0x1f, 0, 0,
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+            0x0f, 0xae, 0x5f, 0x40, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(dst));
+        cpu->write(data + 32, std::bit_cast<Ymm>(lhs));
+        cpu->write(data + 64, std::bit_cast<Ymm>(Words{0x1f84}));
+        cpu->write(edge - 4, std::bit_cast<std::array<uint8_t, 4>>(5.f));
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        const auto step = run(*cpu, id, 4);
+        if (crosses) {
+            check(step.reason == Reason::fault && step.state.rip == code + 13 &&
+                  step.detail == "read_unmapped" && step.fault_address == edge - 3 &&
+                  cpu->scalar_args(id) == std::array<float, 2>{2.f, 3.f}, "VFNMSUB213SS read fault");
+            return;
+        }
+        check(step.reason == Reason::budget && step.state.rip == code + 22, "FMA213SS RIP-relative length");
+        const auto resumed = run(*cpu, id);
+        check(resumed.reason == Reason::service && resumed.trap_pc == code + 35, "FMA213SS memory resume");
+        check(read(*cpu, data) == std::bit_cast<Ymm>(Words{std::bit_cast<uint32_t>(expected), 1, 2, 3}) &&
+              read(*cpu, data + 32) == std::bit_cast<Ymm>(lhs) &&
+              std::bit_cast<Words>(read(*cpu, data + 64))[0] == 0x1f84, "FMA213SS memory sign and lanes");
+    };
+    single(0xa9, 11);
+    single(0xab, 1);
+    single(0xad, -1);
+    single(0xaf, -11);
+    single(0xaf, -11, true);
+
+    // (1 + 2^-52)^2 - (1 + 2^-51) leaves 2^-104 only with a fused operation.
+    using Lanes = std::array<uint64_t, 4>;
+    constexpr double a = 1 + 0x1p-52;
+    for (bool crosses : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc4, 0xe2, 0xf9, 0xa9, 0x44, 0xce, 0xe8, // vfmadd213sd -24(%rsi,%rcx,8),%xmm0,%xmm0
+            0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(a), 11, 12, 13}));
+        cpu->write(edge - 8, std::bit_cast<std::array<uint8_t, 8>>(-1 - 0x1p-51));
+        const auto id = cpu->create({.rip = code, .rdi = data, .rsi = edge - 24 + crosses, .rcx = 5});
+        const auto result = run(*cpu, id);
+        if (crosses) {
+            check(result.reason == Reason::fault && result.state.rip == code + 4 &&
+                  result.detail == "read_unmapped" && result.fault_address == edge - 7 &&
+                  cpu->double_arg(id) == a, "VFMADD213SD indexed read fault");
+        } else {
+            check(result.reason == Reason::service && result.trap_pc == code + 15 &&
+                  read(*cpu, data) == std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(0x1p-104), 11}),
+                  "VFMADD213SD indexed memory, alias and lanes");
+        }
+    }
+}
+
 void integer_lanes() {
     // RIP-relative operands point at data+32. Every destination starts dirty.
     const Words sum{UINT32_MAX, 0x80000020, 64, 44};
@@ -2317,6 +2384,7 @@ int main(int argc, char** argv) try {
         scalar_multiply_rhs_alias(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);
+        scalar_fma_memory(guarded);
     }
     integer_lanes();
     packed_float_boundaries();

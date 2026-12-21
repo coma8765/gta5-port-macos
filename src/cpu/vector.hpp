@@ -224,6 +224,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool direct = mod == 3;
     const bool extended_index = vex3 && !(op[1] & 64);
     const bool sib = !direct && low == 4;
+    const bool scalar_fma = map == 2 && pp == 1 && !wide && (opcode & 0xf9) == 0xa9;
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && wide && !pp &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5f || opcode == 0xc2);
@@ -272,7 +273,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool dup_high = map == 1 && pp == 2 && !lhs && opcode == 0x16;
     const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
-    if ((sib || extended_index) && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
+    if ((sib || extended_index) && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !load_dword && !insert_dword &&
         !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !add_qwords && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -316,37 +317,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!commit_scalar(dst.data(), mxcsr, original)) return {};
         return {pc + 4};
     }
-    // Register scalar FMA213 add/subtract and their negated-product forms.
-    // Preserve the other XMM lanes of dst and zero the high half of YMM.
-    if (map == 2 && pp == 1 && !wide && direct && (opcode & 0xf9) == 0xa9) {
-        if (decoded_size && decoded_size != 5) return delegate;
-        auto apply = [&](auto word) -> const char* {
-            using Word = decltype(word);
-            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> dst{};
-            alignas(uint64_t) std::array<Word, 16 / sizeof(Word)> a{}, b{};
-            uint32_t mxcsr{};
-            const int inputs[]{UC_X86_REG_XMM0 + reg, UC_X86_REG_XMM0 + lhs,
-                               UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
-            void* sources[]{dst.data(), a.data(), b.data(), &mxcsr};
-            if (!try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(), rm, b.data()) &&
-                uc_reg_read_batch(uc, inputs, sources, 4) != UC_ERR_OK) return "fma_state_unreadable";
-            const auto original = mxcsr;
-            if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
-            constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
-            const Word product_sign_flip = opcode & 4 ? sign : 0;
-            const Word addend_sign_flip = opcode & 2 ? sign : 0;
-            if (!fma213_nonfinite(dst[0], a[0], b[0], mxcsr, product_sign_flip, addend_sign_flip)) {
-                dst[0] ^= product_sign_flip;
-                if (!fused_scalar(dst[0], a[0], b[0] ^ addend_sign_flip, mxcsr, accelerated))
-                    return "fma_host_environment_failed";
-            }
-            if (!commit_scalar(dst.data(), mxcsr, original))
-                return "fma_state_write_failed";
-            return nullptr;
-        };
-        if (const auto* reason = w ? apply(uint64_t{}) : apply(uint32_t{})) return {0, {}, reason};
-        return {pc + 5};
-    }
     constexpr int bases[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
                           UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
                           UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
@@ -354,7 +324,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     using Kind = detail::VectorKind;
     Kind kind;
     unsigned length = wide ? 32 : 16;
-    if (float_convert || float_binary) {
+    if (scalar_fma) {
+        kind = Kind::scalar_fma;
+        length = w ? 8 : 4;
+    } else if (float_convert || float_binary) {
         if (float_convert && lhs) return {};
         kind = Kind::float_lanes;
     } else if (move) {
@@ -577,7 +550,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             if (!read(UC_X86_REG_YMM0 + reg, rhs) || !write(UC_X86_REG_YMM0 + rm, rhs)) return {};
             return {next};
         }
-        if (!read(UC_X86_REG_YMM0 + rm, rhs)) return {};
+        if (!scalar_fma && !read(UC_X86_REG_YMM0 + rm, rhs)) return {};
     } else {
         uint64_t address = next;
         if (sib) {
@@ -608,6 +581,39 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                                         (denied ? "read_protected" : "read_unmapped")};
         }
         if (store) return {next};
+    }
+    // FMA213 reads the destination and multiplier before writing. An m32/m64
+    // addend has already passed the same checked read as other memory operands.
+    if (kind == Kind::scalar_fma) {
+        auto apply = [&](auto word) -> const char* {
+            using Word = decltype(word);
+            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> dst{};
+            alignas(uint64_t) std::array<Word, 16 / sizeof(Word)> a{}, b{};
+            uint32_t mxcsr{};
+            const int inputs[]{UC_X86_REG_XMM0 + reg, UC_X86_REG_XMM0 + lhs,
+                               UC_X86_REG_MXCSR, UC_X86_REG_XMM0 + rm};
+            void* sources[]{dst.data(), a.data(), &mxcsr, b.data()};
+            if (!try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(),
+                                      rm, direct ? b.data() : nullptr) &&
+                uc_reg_read_batch(uc, inputs, sources, direct ? 4 : 3) != UC_ERR_OK)
+                return "fma_state_unreadable";
+            if (!direct) b[0] = std::bit_cast<std::array<Word, 32 / sizeof(Word)>>(rhs)[0];
+            const auto original = mxcsr;
+            if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
+            constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
+            const Word product_sign_flip = opcode & 4 ? sign : 0;
+            const Word addend_sign_flip = opcode & 2 ? sign : 0;
+            if (!fma213_nonfinite(dst[0], a[0], b[0], mxcsr, product_sign_flip, addend_sign_flip)) {
+                dst[0] ^= product_sign_flip;
+                if (!fused_scalar(dst[0], a[0], b[0] ^ addend_sign_flip, mxcsr, accelerated))
+                    return "fma_host_environment_failed";
+            }
+            if (!commit_scalar(dst.data(), mxcsr, original))
+                return "fma_state_write_failed";
+            return nullptr;
+        };
+        if (const auto* reason = w ? apply(uint64_t{}) : apply(uint32_t{})) return {0, {}, reason};
+        return {next};
     }
     if (kind == Kind::float_lanes) {
         Vector left{};
