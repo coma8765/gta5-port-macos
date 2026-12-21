@@ -24,13 +24,15 @@ for live, budget, literal in itertools.product("01", repeat=3):
     sites = [int(s.split()[1]) for s in lines if s.startswith("FEX_RAM_LIVE ")]
     if (live == "1" and (len(sites) != 1 or sites[0] < 4)) or (live == "0" and any(sites)):
         raise RuntimeError(f"unexpected live translations {sites}, {live=}")
-    cases, frames = {}, {}
+    cases, frames, resumes = {}, {}, {}
     for line in lines:
         if line.startswith("RAM_LIVE_CASE "):
             _, start, name, before, after = line.split()
             cases[int(start)] = name, int(before), int(after)
         if line.startswith("FEX_FRAME "):
-            seq, charged, native, calls, _, fallback, *_ = map(int, line.split()[1:])
+            row = list(map(int, line.split()[1:]))
+            seq, charged, native, calls, _, fallback = row[:6]
+            resumes[seq] = row[19]
             if seq in frames:
                 raise RuntimeError(f"duplicate frame {seq}")
             frames[seq] = charged, native, fallback
@@ -45,6 +47,9 @@ for live, budget, literal in itertools.product("01", repeat=3):
             count = before + 1 + after
             ok = (delta == (count + 1, count, 0) if mode < 2 else
                   delta[1] == before if mode == 2 else delta == (before, before, 0))
+            resumed = resumes[seq+1] - resumes[seq]
+            if resumed != int(mode == 2):
+                raise RuntimeError(f"{name=} {mode=} {resumed=}")
             if not ok:
                 raise RuntimeError(f"{name=} {mode=} {live=} {budget=} {literal=} got {delta}")
     print(f"{live=} {budget=} {literal=} translated live sites={sum(sites)}")
