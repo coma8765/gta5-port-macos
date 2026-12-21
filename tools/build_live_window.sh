@@ -64,6 +64,7 @@ case "$source_smem" in
 esac
 fex=${PS5_FEXCORE:-ON}
 [[ $fex == ON || $fex == OFF ]] || fail "PS5_FEXCORE must be ON or OFF"
+if [[ -n ${FEX_ROOT:-} && $FEX_ROOT != /* ]]; then FEX_ROOT="$PWD/$FEX_ROOT"; fi
 jobs=${JOBS:-4}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail "JOBS must be a positive integer"
 
