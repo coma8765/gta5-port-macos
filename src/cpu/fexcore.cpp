@@ -1133,7 +1133,9 @@ struct FexExecutor::Impl {
             // so its poll owns both the charge and the fallback counters.
             if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
                 return decline(Decline::poll);
-            if (r.gpu_pending) return decline(Decline::memory_gpu);
+            // The engine owner invalidates the affected TLB tags before
+            // publication. Absent that proof, retain the global handoff.
+            if (r.gpu_pending && !memory.has_gpu_fences()) return decline(Decline::memory_gpu);
             if (*code == 0xcc) {
                 // A service needs the guest RIP advanced even on first entry.
                 if (!imported) {
@@ -1237,6 +1239,7 @@ struct FexExecutor::Impl {
                 // A checked indirect call or push can read one page and
                 // write a different stack page. Never retry a stale hit.
                 const uint64_t page = addr >> 12;
+                if (r.gpu_pending && memory.gpu_page(addr)) return decline(Decline::memory_gpu);
                 if (!retries) first_page = page;
                 if (++retries > 2 || (retries == 2 && page == first_page) || !(store ? memory.lookup(addr, size, 6) : memory.ordinary_read(addr, size)))
                     return decline(store ? Decline::memory_write : Decline::memory_read);
@@ -1251,7 +1254,9 @@ struct FexExecutor::Impl {
                     // This instruction was refunded, including at a linked
                     // successor. Retire it only within the current poll slice.
                     if (fp_helper && run.Remaining && r.remaining && r.pc && r.pc != r.stop && r.pc != r.service &&
-                        !r.gpu_pending && !std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) {
+                        !std::atomic_ref(r.cancelled).load(std::memory_order_relaxed)) {
+                        // The helper uses only registers or the previously
+                        // checked source snapshot, never a fresh guest read.
                         if (const auto* bytes = memory.text(r.pc)) {
                             const unsigned span = std::min<uint64_t>(15, 4096 - (r.pc & 4095));
                             if (auto length = fp.retire(cpu, run, {bytes, span})) {
