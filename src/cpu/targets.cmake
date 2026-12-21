@@ -311,6 +311,16 @@ if(PS5_FEXCORE)
                     ps5_continuous_case(fex_${case})
                     set_property(TEST cpu.continuous_fex_${case} APPEND PROPERTY ENVIRONMENT PS5_FEX_ADMIT=0)
                 endforeach()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fast_tlb
+                    REGEX "^#define FEXCORE_CHECKED_FAST_TLB_V2 ")
+                if(fast_tlb)
+                    foreach(case IN ITEMS raminline checked_plan)
+                        add_test(NAME cpu.fast_tlb_${case} COMMAND "${Python3_EXECUTABLE}" -B
+                            "${PROJECT_SOURCE_DIR}/tests/cpu/fex_${case}.py" "$<TARGET_FILE:fex_${case}_test>" --fast-tlb)
+                        set_tests_properties(cpu.fast_tlb_${case} PROPERTIES TIMEOUT 30
+                            ENVIRONMENT "PS5_FEX_CONTINUOUS=1;PS5_FEX_MULTIBLOCK=1;PS5_FEX_AOT_CACHE=")
+                    endforeach()
+                endif()
                 add_test(NAME cpu.continuous_fex_coldmem COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/cpu/fex_coldmem.py" "$<TARGET_FILE:fex_alignpath_test>")
                 add_test(NAME cpu.continuous_fex_divss COMMAND "${Python3_EXECUTABLE}" -B

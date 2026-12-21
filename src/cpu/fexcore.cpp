@@ -1796,6 +1796,9 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #endif
         if (const auto* bounds = std::getenv("PS5_FEX_VECTOR_BOUNDS");
             bounds && std::string_view(bounds) == "1") settings |= uint64_t{1} << 36;
+#ifdef FEXCORE_CHECKED_FAST_TLB_V2
+        if (x.hooks.run.RAMInline && FEXCore::HLE::FastTLBEnabled()) settings |= uint64_t{1} << 39;
+#endif
         if (x.byte_sums) settings |= uint64_t{1} << 35;
         unsigned bit = 6;
         auto add_option = [&](const char* name) {
