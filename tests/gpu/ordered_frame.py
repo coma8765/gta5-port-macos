@@ -21,7 +21,7 @@ def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profile
         submission, manifest, registration = (base / name for name in ("capture.ps5s", "frame.json", "registration.json"))
         submission.write_bytes(data)
         manifest.write_text(json.dumps(dict(version=1, capture_sha256=hash_value, renderer=renderer,
-                                           queue=1, sequence=1, draws=draws)))
+                                           queue=1, sequence=struct.unpack_from("<I", data, 16)[0], draws=draws)))
         record = dict(
             version=1, capture_sha256=registration_hash or hashlib.sha256(data).hexdigest(),
             handle=1, slot=slot, address=address, width=320, height=180, row_bytes=row_bytes)
@@ -108,6 +108,27 @@ reject(run(latest, data=live_control, hash_value=live_control_hash, renderer="co
        "missing_ordered_registration_receipt")
 reject(run(latest, data=live_control, hash_value=live_control_hash, renderer="compiled", receipt=receipt),
        "missing_ordered_draw_artifact")
+
+# A resumed submission must supply intact, bounded tile inputs before planning.
+tile = bytes(65536)
+name = "initial-attachment-0.tiled"
+initial = dict(address=0x800000, width=64, height=64, format=0, bytes=len(tile),
+               file=name, sha256=hashlib.sha256(tile).hexdigest())
+reject(run(latest, data=live_control, hash_value=live_control_hash, renderer="compiled",
+           receipt=dict(receipt, initial_attachments=[initial])), "initial_attachments_require_full_live_receipt")
+resumed = bytearray(live_control)
+struct.pack_into("<I", resumed, 16, 2)
+struct.pack_into("<I", resumed, len(resumed) - 4, zlib.crc32(resumed[:-4]))
+for changes, reason in (
+    (dict(bytes=1), "invalid_initial_attachment_extent"),
+    (dict(file="../" + name), "invalid_initial_attachment_path"),
+    (dict(sha256="0" * 64), "initial_attachment_hash_mismatch"),
+    ({}, "missing_ordered_draw_artifact"),
+):
+    saved = dict(receipt, sequence=2, queue_initial_state="after_suspend", suspend_after_sequence=1,
+                 initial_attachments=[dict(initial, **changes)])
+    reject(run(latest, data=resumed, hash_value=hashlib.sha256(resumed).hexdigest(), renderer="compiled",
+               receipt=saved, files={name: tile}, plan=True), reason)
 
 manifest_capture = subprocess.check_output([sys.argv[2], "ordered_manifest_rows"], timeout=5)
 manifest_hash = hashlib.sha256(manifest_capture).hexdigest()

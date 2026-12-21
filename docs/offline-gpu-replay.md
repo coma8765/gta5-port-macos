@@ -319,3 +319,53 @@ without establishing identical live scheduling across checkpoint restores.
 See the [shader matrix and Metal integration contract](shader-matrix.md) for checkpoint comparisons.
 
 See [Metal graphics diagnostics](graphics-archive.md#metal-replay-diagnostic) for the optional generated PS5S draw path.
+
+### Shader readback regressions
+
+With the [archive Metal bridge](../tools/anyps5/metal/execution.md) configured,
+set `PS5_ARCHIVE_SPIRV=ON` and supply `SPIRV_AS` or put spirv-as on PATH.
+CTest assembles the generated vertex ballot fixture and runs it through
+gpu_replay. The test checks 65,536 lane results on each dispatch. Timings
+are informational and have no performance threshold.
+
+Two optional CMake paths enable private replay cases. Use only trusted
+captures and validated modules. Keep these directories and all readbacks
+outside Git. The gameplay test also works without the archive bridge.
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON \
+  -DPS5_GAMEPLAY_CAPTURES="$PRIVATE/gameplay" \
+  -DPS5_ARCHIVE_CASES="$PRIVATE/modules"
+cmake --build build --target gpu_replay gpu_observed_metal
+ctest --test-dir build -R 'gpu.offline.gameplay|gpu.archive.(ballot|readback)|gpu.observed.ordered_frame' -V
+```
+
+* **Gameplay** uses the Animal Well sequences 1894 through 1897 identified
+  in [the baseline](../tests/gpu/gameplay_replay.json). Each numbered
+  directory needs frame.ps5s, registration.json, the sampled and tiled
+  backings, export and pack. Include the receipt and six tile files from
+  1898 for the last comparison. If present, directory 963 also runs the
+  intro check with its storage proof. To retain all gameplay outputs, run
+  `python3 tests/gpu/gameplay_replay.py build/experiments/gpu/gpu_observed_metal "$PRIVATE/gameplay" "$PRIVATE/new-output"`.
+  The output directory must be new.
+* **Archive** uses three Pathless invocation modules with matching .push
+  files. Supply primitive-1714219.spv and the logical result of checked
+  [physical lowering](../tools/anyps5/metal/physical-reads.md) for
+  primitive-3989078.spv, both generated with subgroup64. Include
+  pixel-3152466.spv and its generated zero-varying triangle vertex module
+  zero.spv. The test creates the other bindings and checks all 64 vertex
+  records, then both color and depth planes at quad bases 0 and 60.
+  This is a representative subset of the archive.
+
+The gameplay test runs 105 ordered draws with 31 distinct fragment modules
+per submission. It compares six tiled results byte for byte against the
+next live submission's initial attachments, including padding. These cover
+RGBA8, RG16Float and RGBA16Float. Sample-only inputs have no writeback.
+For each draw-written resource the log identifies its last fragment module,
+format, surface version and output digest. Earlier writers may contribute
+through blending. The 24-resource fingerprint hashes the ascending sequence
+of little-endian 64-bit addresses followed individually by the SHA-256 of
+each payload. This fingerprint and the full RGBA hashes freeze M3 Pro
+replay results. Only the next-frame tile comparisons have independent live
+byte references. The tests use existing shader packs and require no CPU
+runtime or presentation.
