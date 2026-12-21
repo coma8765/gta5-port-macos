@@ -245,10 +245,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool scalar_double = map == 1 && pp == 3 && !wide &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e);
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
-        (opcode == 0x5c || (!direct && (opcode == 0x58 || opcode == 0x59)));
+        (opcode == 0x5c || ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
     const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
         (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
-    const bool scalar_fma = map == 2 && pp == 1 && !wide && (opcode & 0xf9) == 0xa9;
+    const bool scalar_fma = map == 2 && pp == 1 && !wide && ((opcode & 0xf9) == 0x99 ||
+        (opcode & 0xf9) == 0xa9 || (opcode & 0xf9) == 0xb9);
     const bool double_convert = map == 1 && ((pp == 2 && opcode == 0xe6) || (pp == 1 && opcode == 0x5a));
     const bool double_binary = map == 1 && pp == 1 && (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c);
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
@@ -655,7 +656,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!commit_scalar(lanes.data(), status, original)) return {};
         return {next};
     }
-    // VADDSS/VMULSS m32 and VSUBSS register or memory take the first operand and lanes 1..3 from
+    // VADDSS/VMULSS m32 or VEX3 register and VSUBSS register or memory take the first operand and lanes 1..3 from
     // VEX.vvvv. The zero-initialized upper half clears YMMH on commit.
     if (scalar_binary) {
         uint32_t mxcsr{};

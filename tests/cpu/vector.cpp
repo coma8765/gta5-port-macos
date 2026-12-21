@@ -1151,6 +1151,30 @@ void packed_fma_registers(bool guarded) {
     }
 }
 
+void vex3_scalar_registers(bool guarded) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x27,                // ymm4
+        0xc5, 0xfe, 0x6f, 0x7f, 32,            // ymm7
+        0xc5, 0xfe, 0x6f, 0x4f, 64,            // ymm1
+        0xc5, 0x7e, 0x6f, 0x4f, 64,            // ymm9
+        0xc4, 0xe2, 0x41, 0xbf, 0xe1,          // vfnmsub231ss xmm4, xmm7, xmm1
+        0xc4, 0xc1, 0x42, 0x58, 0xc9,          // vaddss xmm1, xmm7, xmm9
+        0xc4, 0x41, 0x42, 0x59, 0xc9,          // vmulss xmm9, xmm7, xmm9
+        0xc5, 0xfe, 0x7f, 0x27,
+        0xc5, 0xfe, 0x7f, 0x4f, 32,
+        0xc5, 0x7e, 0x7f, 0x4f, 64, 0xcc});
+    if (guarded) enable_native_instruction_guard(*cpu);
+    using Lanes = std::array<float, 8>;
+    cpu->write(data, std::bit_cast<Ymm>(Lanes{2,1,2,3,4,5,6,7}));
+    cpu->write(data + 32, std::bit_cast<Ymm>(Lanes{3,11,12,13,14,15,16,17}));
+    cpu->write(data + 64, std::bit_cast<Ymm>(Lanes{5,21,22,23,24,25,26,27}));
+    const auto id = cpu->create({.rip=code, .rdi=data});
+    check(run(*cpu, id).reason == Reason::service, "VEX3 scalar register decode");
+    check(read(*cpu, data) == std::bit_cast<Ymm>(Lanes{-17,1,2,3}), "VFNMSUB231SS");
+    check(read(*cpu, data + 32) == std::bit_cast<Ymm>(Lanes{8,11,12,13}), "VEX3 VADDSS");
+    check(read(*cpu, data + 64) == std::bit_cast<Ymm>(Lanes{15,11,12,13}), "VEX3 VMULSS");
+}
+
 void scalar_fma(bool guarded) {
     auto trial = [guarded](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags, uint32_t initial_flags = 0,
                     uint8_t opcode = 0xa9, uint8_t operands = 0xc2) {
@@ -1223,13 +1247,13 @@ void scalar_fma(bool guarded) {
 
 void scalar_fma_double(bool guarded) {
     using Lanes = std::array<uint64_t, 4>;
-    auto trial = [guarded](double dst, double lhs, double rhs, double expected, uint32_t flags) {
+    auto trial = [guarded](double dst, double lhs, double rhs, double expected, uint32_t flags, uint8_t opcode = 0xa9) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,
             0xc5, 0xfe, 0x6f, 0x4f, 0x20,
             0xc5, 0xfe, 0x6f, 0x57, 0x40,
             0x0f, 0xae, 0x57, 0x60,
-            0xc4, 0xe2, 0xf9, 0xa9, 0xca, // vfmadd213sd %xmm2,%xmm0,%xmm1
+            0xc4, 0xe2, 0xf9, opcode, 0xca, // scalar FMA with destination xmm1
             0xc5, 0xfe, 0x7f, 0x07,
             0xc5, 0xfe, 0x7f, 0x4f, 0x20,
             0xc5, 0xfe, 0x7f, 0x57, 0x40,
@@ -1252,6 +1276,11 @@ void scalar_fma_double(bool guarded) {
         check(std::bit_cast<Words>(read(*cpu, data + 96))[0] == (0x1f81 | flags), "VFMADD213SD MXCSR");
     };
     trial(2, 3, 5, 11, 0);
+    for (uint8_t signs : {0, 2, 4, 6}) {
+        const int mul = signs & 4 ? -1 : 1, add = signs & 2 ? -1 : 1;
+        trial(2, 3, 5, 10 * mul + 3 * add, 0, 0x99 + signs);
+        trial(2, 3, 5, 15 * mul + 2 * add, 0, 0xb9 + signs);
+    }
     trial(1 + 0x1p-52, 1 - 0x1p-52, -1, -0x1p-104, 0); // cancellation requires fusion
     trial(1, 1, 0x1p-53, 1, 0x20);
     trial(0x1p-1022, 1 - 0x1p-53, 0, 0x1p-1022, 0x30);
@@ -1298,6 +1327,12 @@ void scalar_fma_memory(bool guarded) {
     single(0xad, -1);
     single(0xaf, -11);
     single(0xaf, -11, true);
+    for (uint8_t signs : {0, 2, 4, 6}) {
+        const int mul = signs & 4 ? -1 : 1, add = signs & 2 ? -1 : 1;
+        single(0x99 + signs, 10 * mul + 3 * add);
+        single(0xb9 + signs, 15 * mul + 2 * add);
+    }
+    single(0xbf, -17, true);
 
     // (1 + 2^-52)^2 - (1 + 2^-51) leaves 2^-104 only with a fused operation.
     using Lanes = std::array<uint64_t, 4>;
@@ -3307,6 +3342,7 @@ int main(int argc, char** argv) try {
         scalar_multiply_rhs_alias(guarded);
         packed_fma_registers<float>(guarded);
         packed_fma_registers<double>(guarded);
+        vex3_scalar_registers(guarded);
         scalar_fma(guarded);
         scalar_fma_double(guarded);
         scalar_fma_memory(guarded);

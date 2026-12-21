@@ -503,7 +503,7 @@ private:
             case 0x5b: case 0x5f: case 0xc2:
                 return (op[prefix - 1] & 4) != 0;
             case 0x58: case 0x59:
-                if ((op[prefix - 1] & 7) == 2 && op[prefix + 1] < 0xc0) return true;
+                if ((op[prefix - 1] & 7) == 2) return true; // VADDSS/VMULSS including VEX3
                 if ((op[prefix - 1] & 3) <= 1) return true; // VADDPS/PD, VMULPS/PD XMM/YMM
                 if ((op[prefix - 1] & 7) == 3) return true; // VADDSD/VMULSD
                 [[fallthrough]];
@@ -525,7 +525,9 @@ private:
             case 0x98: case 0x9a: case 0x9c: case 0x9e:
             case 0xa8: case 0xaa: case 0xac: case 0xae:
             case 0xb8: case 0xba: case 0xbc: case 0xbe:
+            case 0x99: case 0x9b: case 0x9d: case 0x9f:
             case 0xa9: case 0xab: case 0xad: case 0xaf:
+            case 0xb9: case 0xbb: case 0xbd: case 0xbf:
                 return true;
             default:
                 return false;
