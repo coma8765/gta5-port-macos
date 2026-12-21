@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
@@ -505,6 +507,17 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
     auto dispatch = [&](unsigned thread, uint64_t stop) {
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline, false, limits.dynamic_agc);
+        const auto* trace = std::getenv("PS5_TRACE_SERVICES");
+        if (trace && std::string_view(trace) == "1" && startup.origin == gpu::Origin::live) {
+            session.trace_counts.reserve(startup.targets.size());
+            for (const auto& [pc, binding] : startup.targets) {
+                if (!binding) continue;
+                session.trace_counts.emplace(pc, 0);
+                std::fprintf(stderr, "SERVICE_IMPORT %llx %s %s\n",
+                    static_cast<unsigned long long>(pc), binding->symbol.c_str(),
+                    binding->deferred ? "deferred" : "bound");
+            }
+        }
         session.bind_pad(limits.pad_input);
         session.scalar_trace = limits.scalar_trace;
         const bool live_progression = !result.in_initializer && startup.origin == gpu::Origin::live &&
@@ -593,6 +606,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         } catch (const std::exception& error) {
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
+        for (const auto& [pc, count] : session.trace_counts)
+            if (count) std::fprintf(stderr, "SERVICE_COUNT %llx %llu\n",
+                static_cast<unsigned long long>(pc), static_cast<unsigned long long>(count));
         // Also drain on cancellation, a guest fault or an early stop while
         // the engine, input callbacks and renderer are still alive.
         if (live_progression) engine.finish_gpu_writes();

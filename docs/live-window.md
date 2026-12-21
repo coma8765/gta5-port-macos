@@ -211,3 +211,20 @@ before advancing. Diagnostic compression and I/O affect timing.
   in the upper-right patch. Missing or ambiguous evidence fails analysis.
 
 Keep these files local. They contain guest memory and rendered images.
+
+### Service resolution
+
+Interactive progression and scoped launch keep existing native bindings first.
+Both then offer compatible local handlers, reviewed AnyPS5 adaptations and
+explicit offline handlers in that order. A selected handler runs once. A
+validation failure never retries a call that might have changed guest state.
+Unknown imports stay deferred until called and stop with a diagnostic if no
+safe handler exists.
+
+The shared list covers bounded libc operations and offline UDS events.
+GetMemoryStat uses the AnyPS5 three-field layout. Event properties are
+discarded, with one open event per session and no network or trophy changes.
+Start a fresh scoped session when upgrading from services1 checkpoints.
+
+Set `PS5_TRACE_SERVICES=1` for interactive import identities, first calls and
+per-trap counts on stderr.

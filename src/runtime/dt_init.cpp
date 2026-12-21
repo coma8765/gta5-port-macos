@@ -55,7 +55,7 @@
 #include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
-#include "services/fallback_libc.hpp"
+#include "services/progression.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
 #include "services/protection.hpp"
@@ -315,6 +315,9 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
         return {&binding, scalar->service, scalar->operation, true, true};
     for (const auto& entry : libc_and_platform)
         if (entry.match(binding, pc)) return {&binding, entry.service, 0, true, false};
+    for (size_t i = 0; i < services::progression_imports.size(); ++i)
+        if (services::progression_binding(binding, pc, i))
+            return {&binding, Service::progression_fallback, i, true, false};
     return {&binding, std::nullopt};
 }
 
@@ -748,6 +751,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         });
         traps = ordered_traps;
     }
+    services::OfflineUdsEvents offline_events;
     auto dynamic_agc_call = [&](const DynamicImport& import) -> std::optional<bool> {
         if (!dynamic_agc_active || !import.service) return std::nullopt;
         const auto pc = event.exit.trap_pc;
@@ -860,6 +864,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return agc_pixel_mapping(engine, args.rdi, geometry, args.rdx);
             });
         }
+        case Service::progression_fallback:
+            return run([&](const auto& args) -> uint64_t {
+                const auto& entry = services::progression_imports.at(import.operation);
+                if (entry.event) return offline_events.call(uds, engine.memory(), *entry.event, args);
+                return services::fallback_libc(entry.nid, engine.memory(), args);
+            });
         case Service::wide_copy: {
             const auto ok = run([&](const auto& args) {
                 return services::fallback_libc(services::wcscpy_nid, engine.memory(), args);

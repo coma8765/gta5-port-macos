@@ -28,6 +28,18 @@ int main() {
             wide(profile(Through::launch, false, true), nid))
             throw std::runtime_error("wide libc progression registry mismatch");
     }
+    auto live = profile(Through::launch, true, true);
+    offer_progression(live);
+    for (const auto& candidate : ps5::services::progression_imports) {
+        size_t count = 0;
+        for (const auto& dependency : live.native_dependencies)
+            if (dependency.dependency == candidate.module)
+                for (const auto& entry : dependency.exports)
+                    if (entry.nid == candidate.nid) ++count;
+        if (count != 1) throw std::runtime_error("missing or duplicate progression export");
+    }
+    if (wide(live, "FM5NPnLqBc8") != wcscpy_trap)
+        throw std::runtime_error("fallback replaced primary wcscpy");
     if (find(profile(Through::launch, false)) != 0 ||
         find(profile(Through::launch, true)) != user_trap + 224)
         throw std::runtime_error("wait-safe opt-in registry mismatch");

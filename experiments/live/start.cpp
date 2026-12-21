@@ -305,6 +305,17 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 "unexpected_agc_suspend_import");
         engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
         startup.agc_suspend_point = {pc, bias + 0x1d285, bias + 0x228e0};
+        for (size_t i = 0; i < services::progression_imports.size(); ++i) {
+            const auto trap = progression_base + 2 * i;
+            const auto entry = startup.targets.find(trap);
+            if (entry == startup.targets.end()) continue;
+            require(!startup.targets.contains(trap + 1) &&
+                    services::progression_binding(*entry->second, trap, i), "unexpected_progression_import");
+            engine->write(trap + 1, std::array<uint8_t, 1>{0xc3});
+            optional_progression_bindings += std::ranges::count_if(plan.bindings, [&](const auto& b) {
+                return services::progression_binding(b, trap, i);
+            });
+        }
         for (const auto& [trap, matches] : optional_progression_imports) {
             const auto entry = startup.targets.find(trap);
             if (entry == startup.targets.end()) continue;

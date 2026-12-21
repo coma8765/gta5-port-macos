@@ -1,4 +1,4 @@
-#include "services/uds.hpp"
+#include "services/uds_events.hpp"
 
 #include <algorithm>
 
@@ -124,4 +124,29 @@ int main() {
     check(!other.initialized() && !other.context_created() && !other.handle_created() && !other.registered());
     rejects("invalid_uds_registration", [&] { other.register_context(1, 1, 0); });
     check(other.initialize(memory, 8) == 0 && !other.registered() && uds.registered());
+
+    services::OfflineUdsEvents events;
+    using Op = services::UdsOp;
+    memory.bytes.fill(0xa5);
+    check(!events.call(uds, memory, Op::stats, {.rdi = 8}));
+    check(std::all_of(memory.bytes.begin() + 8, memory.bytes.begin() + 32, [](auto x) { return x == 0; }));
+    check(memory.bytes[7] == 0xa5 && memory.bytes[32] == 0xa5);
+    check(events.call(uds, memory, Op::stats, {.rdi = 32}) != 0);
+    check(!events.call(uds, memory, Op::create, {.rdi = 1, .rdx = 8, .rcx = 16}));
+    auto token = [&](size_t address) {
+        std::array<uint8_t, 8> data;
+        check(memory.read(address, data) == cpu::CopyResult::ok);
+        return std::bit_cast<uint64_t>(data);
+    };
+    const auto event = token(8), object = token(16);
+    check(event && object && event != object);
+    check(!events.call(uds, memory, Op::integer, {.rdi = object, .rsi = 1}));
+    check(!events.call(uds, memory, Op::string, {.rdi = object, .rsi = 1, .rdx = 2}));
+    check(!events.call(uds, memory, Op::array, {.rdi = object, .rsi = 1, .rcx = 24}));
+    const auto array = token(24);
+    check(!events.call(uds, memory, Op::append, {.rdi = array, .rsi = 1}));
+    check(events.call(other, memory, Op::post, {.rdi = 1, .rsi = 1, .rdx = event}) != 0);
+    check(!events.call(uds, memory, Op::post, {.rdi = 1, .rsi = 1, .rdx = event}));
+    check(!events.call(uds, memory, Op::destroy, {.rdi = event}));
+    check(events.call(uds, memory, Op::append, {.rdi = array, .rsi = 1}) != 0);
 }

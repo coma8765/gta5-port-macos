@@ -90,8 +90,9 @@ inline constexpr std::array<std::string_view, services::scoped_web_nids.size()> 
 class ScopedUds {
     services::Sysmodule modules;
     services::Uds uds;
+    services::OfflineUdsEvents events;
 public:
-    template<class A> void checkpoint(A& ar) { ar(modules, uds); }
+    template<class A> void checkpoint(A& ar) { ar(modules, uds, events); }
     uint32_t load(uint64_t id) {
         if (id != services::uds_module_id) throw std::runtime_error("unsupported_sysmodule_id");
         return modules.load(id);
@@ -104,6 +105,8 @@ public:
             return uds.create_context(mem, r.rdi, r.rsi, r.rdx, r.rcx);
         if (nid == services::uds_create_handle_nid) return uds.create_handle(mem, r.rdi);
         if (nid == services::uds_register_context_nid) return uds.register_context(r.rdi, r.rsi, r.rdx);
+        for (auto [id, op] : services::uds_events)
+            if (nid == id) return events.call(uds, mem, op, r);
         throw std::runtime_error("unsupported_scoped_service");
     }
 };
@@ -142,7 +145,7 @@ inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_vi
 
 inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects) {
     using namespace loader;
-    auto options = profile(Through::launch, true, true, true);
+    auto options = profile(Through::launch, true, true, true, /*scoped=*/true);
     options.scoped_native = true;
     add_offline_dependencies(options);
     auto& catalog = options.native_dependencies;
@@ -270,6 +273,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
     }
     offer_missing_calls(options);
+    offer_progression(options);
     return options;
 }
 
