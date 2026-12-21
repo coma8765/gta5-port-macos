@@ -29,6 +29,7 @@ struct Entry {
     fs::path file;
     Word queue{}, serial{}, checksum{}, ranges{};
     bool retired{};
+    std::optional<OfflineDisplay> display;
     std::vector<uint64_t> ticks;
 };
 
@@ -76,6 +77,18 @@ std::vector<Entry> journal(const fs::path& directory) {
             require(!pending, "suspend_before_retirement");
             auto queue = number();
             order.observe(queue, number());
+        } else if (kind == "display") {
+            require(pending && !entries.back().display && entries.back().ticks.empty(),
+                    "unexpected_display_registration");
+            auto& display = entries.back().display.emplace();
+            display.handle = number();
+            display.width = number();
+            display.height = number();
+            for (auto& address : display.addresses) address = number(uint64_t{});
+            display.mode = number();
+            display.pitch = number();
+            display.format = number();
+            display.validate();
         } else if (kind == "clock") {
             require(pending && entries.back().ticks.size() < max_submission_words, "invalid_capture_clock");
             entries.back().ticks.push_back(number(uint64_t{}));
@@ -201,10 +214,25 @@ int offline_stream(const char* input, const char* output) {
                     << R"(,"origin":")" << (snapshot.origin == Origin::live ? "live" : "generated") << '"';
                 if (entry.queue) row << R"(,"retired_at_capture":)" << std::boolalpha << entry.retired
                                      << R"(,"clock_samples":)" << entry.ticks.size();
+                if (entry.display) {
+                    const auto& d = *entry.display;
+                    row << R"(,"display":{"handle":)" << d.handle << R"(,"width":)" << d.width
+                        << R"(,"height":)" << d.height << R"(,"mode":)" << d.mode
+                        << R"(,"pitch":)" << d.pitch << R"(,"format":)" << d.format
+                        << R"(,"addresses":[)" << d.addresses[0]
+                        << ',' << d.addresses[1] << "]}";
+                }
                 if (renderer) {
                     if (!missing.empty()) throw Error{"missing_capture_dependency", 0, missing[0].address,
                                                       missing[0].bytes, "resource"};
-                    auto emitted = renderer->submit(snapshot, entry.file, entry.ticks);
+                    auto emitted = renderer->submit(snapshot, entry.file, entry.ticks,
+                                                    entry.display ? &*entry.display : nullptr);
+                    if (auto image = renderer->last_image()) {
+                        row << R"(,"image":{"width":)" << image->width << R"(,"height":)" << image->height
+                            << R"(,"nonblack_pixels":)" << image->nonblack_pixels
+                            << R"(,"rgba_crc32":)" << image->crc32
+                            << R"(,"registered_flip":)" << std::boolalpha << image->registered_flip << '}';
+                    }
                     row << R"(,"images":)" << emitted << R"(,"writes":[)";
                     bool comma = false;
                     for (const auto& write : renderer->completed_writes()) {

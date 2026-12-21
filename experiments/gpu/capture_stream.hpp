@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/submission.hpp"
 #include "save.hpp"
+#include "offline_display.hpp"
 
 #include <bit>
 #include <filesystem>
@@ -106,8 +107,9 @@ public:
     ~Writer() { if (fd >= 0) close(fd); }
 
     void submit(const SubmissionCapture& capture, std::span<const Resource> extra = {},
-                std::span<const BufferRange> missing = {}) {
+                std::span<const BufferRange> missing = {}, const OfflineDisplay* display = nullptr) {
         require(!pending && count < max_events, "invalid_capture_submit");
+        if (display) display->validate();
         order.observe(capture.queue_id, capture.sequence);
         auto bytes = encode_submission(capture);
         auto ranges = encode_ranges(extra, missing);
@@ -119,6 +121,13 @@ public:
         record("submit " + id + " " + std::to_string(capture.queue_id) + " " +
                std::to_string(capture.sequence) + " " + std::to_string(submission_checksum(bytes)) + " " +
                std::to_string(checksum(ranges)));
+        if (display) {
+            record("display " + std::to_string(display->handle) + " " +
+                   std::to_string(display->width) + " " + std::to_string(display->height) + " " +
+                   std::to_string(display->addresses[0]) + " " + std::to_string(display->addresses[1]) + " " +
+                   std::to_string(display->mode) + " " + std::to_string(display->pitch) + " " +
+                   std::to_string(display->format));
+        }
         ++count;
         pending = true;
     }

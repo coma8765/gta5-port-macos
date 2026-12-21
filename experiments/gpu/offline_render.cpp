@@ -64,6 +64,57 @@ bool overlaps(Address a, size_t n, Address b, size_t m) {
     return n && m && (a < b ? b - a < n : a - b < m);
 }
 
+OfflineReadback registered_batch(const SubmissionCapture& capture, const OfflineDisplay& display,
+                                 BatchRenderer& renderer) {
+    display.validate();
+    if (display.mode)
+        throw Error{"unsupported_display_format", 0, 0, 0, "registration"};
+    std::vector<Snapshot> memory;
+    for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
+                                                      capture.commands.address, FramePolicy::generic);
+    const auto slot = frame.flip.buffer;
+    if (slot >= display.addresses.size() || !frame.matches_flip_registration(display.handle, slot) ||
+        (frame.rendering_wait && frame.rendering_wait->index >= display.addresses.size()))
+        throw Error{"ordered_flip_registration_mismatch", frame.flip.offset, 0, 0, "registration"};
+
+    // Use the same attachment history and final-writer proof as ordered
+    // artifact replay. A sample, a clear or an arbitrary last draw is insufficient.
+    const metal::ReplayRegistration registration{display.handle, slot, display.addresses[slot],
+                                                  display.width, display.height, display.width * 4};
+    const metal::OrderedFrameReplay plan(capture, registration,
+        [&](const CommandEvent& draw, size_t, const FillBatch&, const metal::ReplayWrites&) {
+            const auto fragment = resolve_draw_fragment(capture, draw, draw.require(0xa1b6));
+            metal::SampledSurfaces samples{};
+            std::ranges::copy(draw_surfaces(draw, fragment.profile), samples.begin());
+            return samples;
+        });
+    const ObservedBatch batch(capture);
+    if (!plan.complete || batch.draw_count() != plan.draws.size())
+        throw Error{"ordered_profile_draw_count_mismatch", frame.flip.offset};
+    for (size_t i = 0; i < plan.draws.size(); ++i) {
+        const auto& expected = plan.draws[i].versions;
+        const auto& actual = batch.dependencies(i);
+        if (expected.before != actual.before || expected.after != actual.after ||
+            !std::ranges::equal(std::span(expected.sampled).first(actual.sampled.size()), actual.sampled) ||
+            std::ranges::any_of(std::span(expected.sampled).subspan(actual.sampled.size()),
+                                [](const auto& sample) { return sample.has_value(); }))
+            throw Error{"ordered_profile_surface_version_mismatch", plan.draws[i].packet.offset};
+    }
+    OfflineReadback image{plan.flip_target.width, plan.flip_target.height, {}};
+    check_metal(batch.run_target(renderer, plan.flip_target.address, image.rgba));
+    // AnyPS5 7251c7a8 DisplayBuffer.cpp, decodeUnorm8Texel. The validated
+    // batch attachment has RGBA8 byte order. VideoOut can interpret its
+    // bytes as BGRA8. Export RGBA PNGs without changing GPU memory.
+    if (display.format == 0) {
+        if (image.rgba.size() != size_t(display.width) * display.height * 4)
+            throw Error{"invalid_readback_size", 0};
+        for (size_t i = 0; i < image.rgba.size(); i += 4)
+            std::swap(image.rgba[i], image.rgba[i+2]);
+    }
+    return image;
+}
+
 OfflineReadback ordered(const SubmissionCapture& capture, const fs::path& directory) {
     const auto manifest = directory / "export/frame.json";
     const auto registration = directory / "registration.json";
@@ -88,6 +139,7 @@ struct OfflineRenderer::State {
     std::map<Word, FrameQueue> queues;
     std::vector<Resource> writes;
     std::vector<Write> completed;
+    std::optional<ImageReport> report;
 
     // Only completed GPU outputs can supply a range absent from a subsequent
     // snapshot. A fresh CPU observation supersedes any intersecting version.
@@ -163,11 +215,18 @@ struct OfflineRenderer::State {
         blanks += blank;
     }
 
-    size_t run(const SubmissionCapture& original, const fs::path& source, std::span<const uint64_t> ticks) {
+    size_t run(const SubmissionCapture& original, const fs::path& source, std::span<const uint64_t> ticks,
+               const OfflineDisplay* display) {
         completed.clear();
+        report.reset();
         if (original.commands.words.empty()) throw Error{"empty_submission_buffer", 0};
-        auto emit = [&](const OfflineReadback& image) {
+        auto emit = [&](const OfflineReadback& image, bool registered = false) {
             write_png(output / ("frame-" + std::to_string(count + 1) + ".png"), image);
+            size_t nonblack = 0;
+            for (size_t i = 0; i < image.rgba.size(); i += 4)
+                nonblack += (image.rgba[i] | image.rgba[i + 1] | image.rgba[i + 2]) != 0;
+            report = ImageReport{image.width, image.height, nonblack,
+                                 uint32_t(crc32(0, image.rgba.data(), image.rgba.size())), registered};
             ++count;
             return size_t{1};
         };
@@ -179,7 +238,9 @@ struct OfflineRenderer::State {
             (fs::exists(root / "registration.json") || fs::exists(root / "export/frame.json"));
         if (artifacts) {
             if (!ticks.empty()) throw Error{"extra_release_timestamp", 0};
-            return emit(ordered(original, root));
+            if (display) throw Error{"ambiguous_display_registration", 0, 0, 0, "registration"};
+            // Only the full live artifact path requires a matched registration receipt.
+            return emit(ordered(original, root), original.origin == Origin::live);
         }
         std::optional<SubmissionCapture> extended;
         if (!writes.empty()) {
@@ -195,8 +256,9 @@ struct OfflineRenderer::State {
         if (!ticks.empty()) throw Error{"extra_release_timestamp", 0};
         OfflineReadback image;
         if (words.front() == 0xc0001200 && capture.fragment.words.empty()) {
-            const ObservedBatch batch(capture);
             if (!batches) batches.emplace();
+            if (display) return emit(registered_batch(capture, *display, *batches), true);
+            const ObservedBatch batch(capture);
             check_metal(batch.run(*batches, image.rgba));
             const auto dims = batch.final_dimensions();
             image.width = dims[0];
@@ -250,12 +312,16 @@ std::span<const OfflineRenderer::Write> OfflineRenderer::completed_writes() cons
     if (state->failed) throw Error{"offline_stream_failed", 0};
     return state->completed;
 }
+std::optional<OfflineRenderer::ImageReport> OfflineRenderer::last_image() const {
+    if (state->failed) throw Error{"offline_stream_failed", 0};
+    return state->report;
+}
 size_t OfflineRenderer::frames() const { return state->count; }
 size_t OfflineRenderer::submit(const SubmissionCapture& capture, const fs::path& source,
-                               std::span<const uint64_t> ticks) {
+                               std::span<const uint64_t> ticks, const OfflineDisplay* display) {
     if (state->failed) throw Error{"offline_stream_failed", 0};
     state->failed = true;
-    const auto emitted = state->run(capture, source, ticks);
+    const auto emitted = state->run(capture, source, ticks, display);
     state->failed = false;
     return emitted;
 }

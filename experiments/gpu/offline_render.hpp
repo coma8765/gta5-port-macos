@@ -1,7 +1,9 @@
 #pragma once
 #include "gpu/submission.hpp"
+#include "offline_display.hpp"
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 namespace ps5::gpu {
 // One ordered stream. Submission failure poisons the stream; never continue
@@ -13,7 +15,14 @@ public:
     explicit OfflineRenderer(const std::filesystem::path& output);
     ~OfflineRenderer();
     size_t submit(const SubmissionCapture&, const std::filesystem::path& source = {},
-                  std::span<const uint64_t> ticks = {});
+                  std::span<const uint64_t> ticks = {}, const OfflineDisplay* display = nullptr);
+    struct ImageReport {
+        Word width, height;
+        size_t nonblack_pixels;
+        uint32_t crc32;
+        bool registered_flip;
+    };
+    std::optional<ImageReport> last_image() const;
     struct Write {
         Address address;
         size_t bytes;

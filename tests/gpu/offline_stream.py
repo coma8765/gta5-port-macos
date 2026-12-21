@@ -78,7 +78,10 @@ with tempfile.TemporaryDirectory() as temp:
         sys.exit(77)
     assert reference.returncode == 0, reference.stderr
     output = root / "images"
-    assert run(path, output)[-1]["frames"] == 1
+    rows = run(path, output)
+    assert rows[-1]["frames"] == 1
+    assert rows[0]["image"]["registered_flip"] is False
+    assert rows[0]["image"]["rgba_crc32"] == zlib.crc32(reference.stdout)
     png = (output / "frame-1.png").read_bytes()
     width, height = struct.unpack_from(">II", png, 16)
     start = png.index(b"IDAT")
@@ -87,3 +90,31 @@ with tempfile.TemporaryDirectory() as temp:
     assert len(data) == stride * height and not any(data[::stride])
     assert b"".join(data[i+1:i+stride] for i in range(0, len(data), stride)) == reference.stdout
     assert run(path, output, 1)[0]["reason"] == "output_directory_create"
+
+    registered = root / "registered"
+    subprocess.run([fixture, registered, "display"], check=True)
+    assert run(registered)[0]["display"]["addresses"] == [0x200300000, 0x200400000]
+    image = run(registered, root / "matched")[0]
+    assert image["origin"] == "generated"
+    assert image["image"] == dict(width=320, height=180, nonblack_pixels=320*180,
+                                  rgba_crc32=zlib.crc32(bytes((255, 0, 0, 255))*320*180),
+                                  registered_flip=True)
+    index = registered / "stream.ps5gpu"
+    body = index.read_bytes().rsplit(b"end ", 1)[0]
+    bgra = body.replace(b" 0 0 570425344", b" 0 0 0")
+    index.write_bytes(bgra + f"end 1 {zlib.crc32(bgra)}\n".encode())
+    blue = run(registered, root / "bgra")[0]["image"]
+    assert blue["registered_flip"] and blue["nonblack_pixels"] == 320*180
+    assert blue["rgba_crc32"] == zlib.crc32(bytes((0, 0, 255, 255))*320*180)
+    for i, (old, new, error) in enumerate([
+            (b" 0 0 570425344", b" 0 0 17", "invalid_display_registration"),
+            (b"display 1 ", b"display 2 ", "ordered_flip_registration_mismatch"),
+            (str(0x200300000).encode(), str(0x200400000).encode(), "overlapping_display_buffers"),
+            (str(0x200300000).encode(), str(0x200000000).encode(), "ordered_flip_target_not_rendered"),
+            (b" 0 0 570425344", b" 1 320 570425344", "unsupported_display_format")]):
+        changed = body.replace(old, new)
+        assert changed != body
+        index.write_bytes(changed + f"end 1 {zlib.crc32(changed)}\n".encode())
+        failed = root / f"rejected-{i}"
+        assert run(registered, failed, 1)[0]["reason"] == error
+        assert not list(failed.glob("*.png"))

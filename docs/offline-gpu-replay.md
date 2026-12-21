@@ -22,7 +22,7 @@ replay=build/experiments/gpu/gpu_replay
 
 # After editing the packet decoder, resource resolver or renderer
 cmake --build build --target gpu_replay --parallel
-"$replay" "$PRIVATE/captures" --render --output "$PRIVATE/frames-2"
+"$replay" "$PRIVATE/captures" --render --output "$PRIVATE/frames-2" > "$PRIVATE/render.jsonl"
 ```
 
 Use new directories each time. The live run can stop on an unresolved service
@@ -65,13 +65,42 @@ clock observations. Existing single-file modes and raw output remain available.
   emit zero images. The `writes` list gives the guest address, byte count and
   CRC32 for each output range retained for later reads. It excludes display-only
   readbacks. Each completed image is an RGBA8 PNG named `frame-N.png`.
+  The `image` object includes dimensions, `rgba_crc32` over tightly packed rows
+  and `nonblack_pixels` counting pixels with any nonzero RGB channel, ignoring
+  alpha. A nonzero count alone can describe an offscreen intermediate.
+  Check `origin`, `image.registered_flip` and the actual PNG together. Generated
+  controls can exercise registration checks but never provide live evidence.
   An offline image does not establish live presentation.
+
+To locate the first candidate from a successful render, inspect the full summary
+and match the **image** number to the PNG. Synchronization and compute submissions
+do not increment that number. The following command prints no candidates for
+blank flips, generated fixtures, unregistered targets or all-black readbacks.
+
+```sh
+python3 - "$PRIVATE/render.jsonl" <<'PYTHON'
+import json, sys
+from pathlib import Path
+rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+if not rows or rows[-1].get("mode") != "render" or rows[-1]["failed_inputs"]:
+    sys.exit("incomplete replay")
+number = 0
+for row in rows[:-1]:
+    number += row["images"]
+    image = row.get("image")
+    if (row["origin"] == "live" and image and image["registered_flip"]
+            and image["nonblack_pixels"]):
+        print(f"submission {row['index']} -> frame-{number}.png")
+        break
+PYTHON
+```
 
 ## Integration and limits
 
 The scoped hook takes a private copy after the runtime has copied guest commands,
 before executing them. Call `ScopedCapture::submit` at that point, forward the exact
 timestamp samples through `clock`, then call `retire` only after success.
+Pass the current VideoOut registration to `submit` if one exists.
 Record graphics suspension serials with `suspend`. Call `finish` on normal and
 handled failure exits. The live runtime remains responsible for VideoOut, worker
 scheduling and retirement. No host handles or register pointers are restored.
@@ -82,6 +111,10 @@ the RDNA instruction family decoder. The local implementation retains the existi
 PS5S codec, guest mapping checks, register reducers and Metal pipelines.
 
 * `stream.ps5gpu` v1 orders submissions, suspension, clock and retirement events.
+  An optional `display` record immediately after `submit` contains the active
+  VideoOut handle, width, height, two slot addresses, tiling mode, pitch and
+  pixel format. It applies to that submission only. Older journals lacking
+  this observation can still yield offscreen images.
   The final record checks the submission count and journal CRC. Per-queue serials
   may start mid-run. Each numbered directory holds a v1 `frame.ps5s` and a
   `ranges.bin` with little-endian 64-bit extra and missing counts, address/length
@@ -106,6 +139,13 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
   resolution, including indexed compute buffers larger than 4 MiB. Paths that
   require a self-contained v1 record still enforce its size and resource-count
   limits.
+* For a registered observed batch, replay matches the port, slot, attachment
+  geometry, producer versions and last writer before reading the selected
+  target. A fill or sample alone cannot establish that a draw produced it.
+  The supported tiled RGBA8 and BGRA8 VideoOut layouts export RGBA PNGs.
+  Channel conversion only affects the readback. Linear
+  registrations remain available for analysis. An unmatched display or
+  unsupported batch fails before image export.
 * Existing ordered captures require their original `registration.json` and
   `export/frame.json`, plus any associated backing files, `pack/pack.json`
   and storage proof required by the existing validation path. Keep the directory
@@ -122,12 +162,19 @@ compute output consumed on a second queue, including unchanged padding. The
 observations take precedence and rejects a missing producer.
 
 Local Animal Well sequences 1, 21, 963, 965 and 1621 each matched the corresponding
-3840 × 2160 reference over all 33,177,600 decoded RGBA bytes. An isolated integration
-build with scoped runtime revision `7e02e7c` restored a compatible 89-million-call
-Pathless checkpoint. Offline replay consumed 12 submissions across two queues,
-six suspensions and 24 timestamp samples. The 38 retained label writes matched
-the addresses, byte counts and CRC32 values computed independently from the
-command packets and recorded timestamps. There was one blank flip and no draw
-before the guest stopped at an unresolved import. This verifies the capture
-boundary and synchronization path only. Reaching that boundary depends on
-the runtime services available in the capture build.
+3840 × 2160 reference over all 33,177,600 decoded RGBA bytes. Independent
+pixel counts and checksums matched for all five. Only sequence 963 had nonzero
+RGB, with 58,182 non-black pixels. A generated registered-target fixture checks
+both RGBA and BGRA byte order and rejects an unrendered slot, wrong handle,
+overlapping addresses and unsupported formats.
+
+An isolated integration build with the scoped runtime's AudioOut and mapping
+changes restored a compatible 89-million-call Pathless checkpoint. Offline
+replay consumed 16 submissions across two queues, eight suspensions and 32
+timestamp samples. Five submissions carried a 3840 × 2160 tiled BGRA8
+registration. All 50 label writes matched independent address, byte count and
+CRC32 checks against the command packets and timestamps. The guest reached
+`unsupported_uds_context` at the same import as the independent runtime run.
+There was one blank flip and no draw. This verifies registration capture and
+synchronization only. Reaching that boundary depends on the services in the
+capture build.

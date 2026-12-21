@@ -1,11 +1,20 @@
 #include "capture_stream.hpp"
 #include <array>
+#include "observed_fixture.hpp"
 
 using namespace ps5::gpu;
 
 // Supply an actual RELEASE_MEM timestamp, then require the written label in a
 // different queue. No first-frame data is assumed.
 int main(int argc, char** argv) try {
+    if (argc == 3 && std::string_view(argv[2]) == "display") {
+        stream::Writer writer(argv[1]);
+        const OfflineDisplay display{1, 320, 180, {0x200300000, 0x200400000}};
+        writer.submit(observed_fixture(), {}, {}, &display);
+        writer.retire();
+        writer.finish();
+        return 0;
+    }
     if (argc != 2) return 2;
     stream::Writer writer(argv[1]);
     SubmissionCapture release{Origin::generated, 33, 4, 0x100001040};

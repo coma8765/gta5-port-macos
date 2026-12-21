@@ -365,7 +365,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.commands.scalar(progress.command_words);
                     progress.commands.add(capture.commands.words.data(), progress.command_words * sizeof(uint32_t));
                 }
-                if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture);
+                if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture, video.registration(1));
                 if (progress.capture_path) {
                     gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
                     progress.saved = true;
