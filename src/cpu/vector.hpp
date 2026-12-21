@@ -298,6 +298,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && !direct && opcode == 0x19));
     const bool unpack_q = map == 1 && pp == 1 && opcode == 0x6c;
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
+    const bool widen_bytes = map == 2 && pp == 1 && wide && opcode == 0x30;
     const bool widen_words = map == 2 && pp == 1 && !lhs && opcode == 0x33;
     const bool widen_dwords = map == 2 && pp == 1 && !lhs && opcode == 0x35;
     const bool logic = map == 1 && pp == 1 && (opcode == 0xeb || opcode == 0x64 || opcode == 0x66);
@@ -323,7 +324,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
-        !shuffle_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_vpd) return delegate;
+        !shuffle_bytes && !widen_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_vpd) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
@@ -464,6 +465,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::mask_to_gpr; // VMOVMSKPS / VMOVMSKPD / VPMOVMSKB
     } else if (shuffle_bytes) {
         kind = Kind::shuffle_bytes;
+    } else if (widen_bytes) {
+        if (lhs) return {};
+        kind = Kind::expand_bytes; // VPMOVZXBW ymm, xmm/m128
+        length = 16;
     } else if (widen_dwords || widen_words) {
         kind = widen_words ? Kind::widen_words : Kind::widen_dwords;
         length /= 2;
@@ -906,6 +911,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             else if (kind == Kind::pack_unsigned_bytes) value = pack.template operator()<int16_t, uint8_t>();
             else value = pack.template operator()<int16_t, int8_t>();
         }
+    } else if (widen_bytes) {
+        const auto bytes = std::bit_cast<std::array<uint8_t, 32>>(rhs);
+        std::array<uint16_t, 16> words{};
+        std::copy_n(bytes.begin(), words.size(), words.begin());
+        value = std::bit_cast<Vector>(words);
     } else if (kind == Kind::expand_bytes) {
         for (unsigned i = 0; i < 4; ++i) value[i] = (rhs[0] >> (8 * i)) & 255;
     } else if (kind == Kind::blend && opcode == 0x4c) {

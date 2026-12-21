@@ -2199,6 +2199,35 @@ void blend_variable_pd() {
     }
 }
 
+void widen_unsigned_bytes(bool guarded) {
+    auto cpu = program({
+        0x48, 0x89, 0xfb,                      // mov rbx, rdi
+        0xc4, 0xe2, 0x7d, 0x30, 0x04, 0x0b,    // vpmovzxbw ymm0, [rbx+rcx]
+        0xc5, 0xfe, 0x7f, 0x07,
+        0xc5, 0xfe, 0x6f, 0x4f, 64,            // seed all 32 bytes
+        0xc4, 0xe2, 0x7d, 0x30, 0xc9,          // vpmovzxbw ymm1, xmm1
+        0xc5, 0xfe, 0x7f, 0x4f, 32, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    auto input = pattern(219);
+    input[0] = 0x80;
+    input[15] = 0xff;
+    cpu->write(data + 64, input);
+    cpu->write(data + page - 16, std::span(input).first(16));
+    const auto id = cpu->create({.rip=code, .rdi=data, .rcx=page - 16});
+    const auto result = run(*cpu, id);
+    Ymm expected{};
+    for (unsigned i = 0; i < 16; ++i) expected[2 * i] = input[i];
+    check(result.reason == Reason::service && result.trap_pc == code + 28 &&
+          read(*cpu, data) == expected && read(*cpu, data + 32) == expected,
+          "VPMOVZXBW indexed m128 and aliased XMM source");
+    const auto partial = cpu->create({.rip=code, .rdi=data, .rcx=page - 15});
+    const auto fault = run(*cpu, partial);
+    check(fault.reason == Reason::fault && fault.state.rip == code + 3 &&
+          fault.detail == "read_unmapped" && fault.fault_address == data + page - 15,
+          "VPMOVZXBW short operand");
+}
+
 void blend_dwords(bool guarded) {
     constexpr Words a{0x7f800001, 2, 3, 0x80000000, 5, 6, 7, 8};
     constexpr Words b{9, 0xffc00001, 11, 12, 13, 14, 15, 16};
@@ -3211,6 +3240,7 @@ void unsupported() {
         check(result.reason == Reason::fault && result.detail == "invalid_instruction" &&
               result.state.rip == code, "reserved VEX encoding accepted");
     };
+    invalid({0xc4, 0xe2, 0x75, 0x30, 0xc9, 0xcc}); // VPMOVZXBW reserved vvvv
     invalid({0xc4, 0xe2, 0x71, 0x31, 0x02, 0xcc}); // VPMOVZXBD reserved vvvv
     invalid({0xc5, 0xf6, 0x6f, 0x02, 0xcc});       // VMOVDQU reserved vvvv
     invalid({0xc5, 0xf5, 0x6f, 0xc2, 0xcc});       // VMOVDQA load reserved vvvv
@@ -3287,6 +3317,7 @@ int main(int argc, char** argv) try {
         stack_xor(guarded);
         variable_qword_shifts(guarded);
         signed_qword_compare(guarded);
+        widen_unsigned_bytes(guarded);
         blend_dwords(guarded);
         extract_float_half(guarded);
         immediate_xmm_shifts(guarded);
