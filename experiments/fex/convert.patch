@@ -1,0 +1,69 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -324,3 +324,33 @@
+     uint64_t Inputs = 0, Outputs = 0;
+-    if (Memory) {
++    const bool ToFloat = Opcode == 0x2a;
++    const bool Convert = !Map2 && (Ctrl & 7) == 2 && (ToFloat || Opcode == 0x2c);
++    const bool Int64 = C4 && (Ctrl & 128);
++    const auto& Operand = Op->Src[ToFloat ? 1 : 0];
++    if (Convert) {
++      using namespace X86Tables::DecodeFlags;
++      if (!CTX->SyscallHandler->GetCheckedRun() || !(Op->Flags & FLAG_DECODED_MODRM) ||
++          Op->ModRM != Bytes[N + 1] || bool(Op->Flags & FLAG_OPTION_AVX_W) != Int64 ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE)) ||
++          !Op->Dest.IsGPR() || !Op->Src[2].IsNone()) return Stop();
++      const unsigned D = ((Op->ModRM >> 3) & 7) | ((~Bytes[1] & 128) >> 4);
++      const unsigned S = (~Ctrl >> 3) & 15;
++      const unsigned T = (Op->ModRM & 7) | (C4 ? ((~Bytes[1] & 32) >> 2) : 0);
++      if (Op->Dest.Data.GPR.GPR != D + (ToFloat ? X86State::REG_XMM_0 : X86State::REG_RAX) ||
++          (ToFloat ? GetSrcSize(Op) : GetDstSize(Op)) != (Int64 ? 8 : 4)) return Stop();
++      if (ToFloat) {
++        if (!Op->Src[0].IsGPR() || VectorBit(Op->Src[0].Data.GPR.GPR) != (1ULL << S)) return Stop();
++        Inputs = Outputs = 1ULL << D;
++      } else {
++        if (S || !Op->Src[1].IsNone()) return Stop();
++        if (!Memory) Inputs = 1ULL << T;
++      }
++      if (Memory) {
++        if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++            !(Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsSIB() || Operand.IsRIPRelative())) return Stop();
++      } else if (Op->InstSize != N + 2 || (C4 && !(Bytes[1] & 64)) || !Operand.IsGPR() ||
++                 Operand.Data.GPR.GPR != T + (ToFloat ? X86State::REG_RAX : X86State::REG_XMM_0)) return Stop();
++      // Unicorn's SSE helpers keep softfloat exceptions separate from the
++      // stored MXCSR. Bit 18 checks FPCR and masked nearest-even, DAZ/FTZ off.
++      Inputs |= 1ULL << 18;
++    } else if (Memory) {
+       using namespace X86Tables::DecodeFlags;
+@@ -442,3 +472,25 @@
+     }
+-    if (Memory) {
++    if (Convert) {
++      constexpr auto Single = OpSize::i32Bit;
++      const auto Integer = Int64 ? Word : Single;
++      Ref Loaded {};
++      if (Memory) {
++        CheckedSuffix = Suffix;
++        const auto Size = ToFloat ? Integer : Single;
++        auto Ptr = CheckedRAM(Op, Operand, ToFloat && Int64 ? 8 : 4, false, true);
++        Loaded = _LoadMemFPRAutoTSO(Size, Ptr);
++      }
++      if (ToFloat) {
++        // Pinned SSE writes only lane zero, ignoring VEX.vvvv and preserving YMMH.
++        const auto Index = Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0;
++        Ref Value = Memory ? _VExtractToGPR(OpSize::i128Bit, Integer, Loaded, 0) : LoadGPRRegister(Operand.Data.GPR.GPR);
++        Ref Old = AVX128_LoadXMMRegister(Index, false);
++        AVX128_StoreXMMRegister(Index, _VSToFGPRInsert(OpSize::i128Bit, Single, Integer, Old, Value, false), false);
++      } else {
++        // FEX's truncating conversion returns INT_MIN on invalid input,
++        // including NaNs and positive overflow, just like the pinned helper.
++        Ref Value = Memory ? Loaded : AVX128_LoadXMMRegister(Operand.Data.GPR.GPR - X86State::REG_XMM_0, false);
++        StoreResultGPR(Op, CVTFPR_To_GPRImpl(Op, Value, Single, false));
++      }
++    } else if (Memory) {
+       CheckedSuffix = Suffix;
+@@ -504,3 +556,3 @@
+     }
+-    return Memory || RegisterMove ? CheckedMode::Memory : CheckedMode::Native;
++    return Convert || Memory || RegisterMove ? CheckedMode::Memory : CheckedMode::Native;
+   }
