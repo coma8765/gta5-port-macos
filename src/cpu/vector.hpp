@@ -264,6 +264,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (((pp == 0 || (wide && pp == 1)) && (opcode == 0x10 || opcode == 0x11)) ||
          (pp == 2 && (opcode == 0x6f || opcode == 0x7f))));
     const bool checked_move = move && (wide || (sib && pp == 2));
+    const bool permute32 = map == 2 && pp == 1 && !w && wide && (opcode == 0x16 || opcode == 0x36);
     // Immediate VPERMQ and VPERMPD rearrange identical 64-bit lanes.
     const bool permute64 = map == 3 && pp == 1 && w && wide && (opcode == 0 || opcode == 1);
     // VPAND and VANDPS/PD operate on bits without FP exceptions or conversion.
@@ -320,7 +321,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
     const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
-    if ((sib || extended_index) && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
+    if ((sib || extended_index) && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -464,7 +465,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::extract;
     } else if (map == 1 && direct && !lhs && ((pp <= 1 && opcode == 0x50) || (pp == 1 && opcode == 0xd7))) {
         kind = Kind::mask_to_gpr; // VMOVMSKPS / VMOVMSKPD / VPMOVMSKB
-    } else if (shuffle_bytes) {
+    } else if (shuffle_bytes || permute32) {
         kind = Kind::shuffle_bytes;
     } else if (widen_bytes) {
         if (lhs) return {};
@@ -938,6 +939,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const unsigned words = opcode == 0x4b ? 2 : 1;
         for (unsigned i = 0; i < length / sizeof(uint32_t); i += words)
             if (mask[i + words - 1] >> 31) std::copy_n(rhs.begin() + i, words, value.begin() + i);
+    } else if (permute32) {
+        // VPERMPS/VPERMD select raw dwords across the entire YMM. Both
+        // operands may alias the destination, including the index register.
+        alignas(uint64_t) Vector indices{};
+        if (!read(UC_X86_REG_YMM0 + lhs, indices)) return {};
+        for (size_t i = 0; i < value.size(); ++i) value[i] = rhs[indices[i] & 7];
     } else if (kind == Kind::shuffle_bytes) {
         alignas(uint64_t) std::array<uint8_t, 32> source{}, shuffled{};
         if (!read(UC_X86_REG_YMM0 + lhs, source)) return {};

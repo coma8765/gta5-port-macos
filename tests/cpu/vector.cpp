@@ -2234,6 +2234,36 @@ void blend_variable_pd() {
     }
 }
 
+void permute_dwords(bool guarded) {
+    constexpr Words input{0x7f800001, 1, 2, 3, 4, 5, 6, 0x80000000};
+    constexpr Words indices{0xffffffff, 12, 5, 0, 1, 0x80000000, 3, 6};
+    constexpr Words expected{0x80000000, 4, 5, 0x7f800001, 1, 0x7f800001, 3, 6};
+    for (uint8_t opcode : {0x16, 0x36}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x1f,              // ymm3 = input
+            0xc5, 0x7e, 0x6f, 0x4f, 32,          // ymm9 = indices
+            0xc4, 0xe2, 0x35, opcode, 0xdb,      // ymm3 = permute(ymm9, ymm3)
+            0xc5, 0xfe, 0x7f, 0x5f, 64,
+            0xc4, 0x62, 0x35, opcode, 0x0c, 0x0f,// ymm9 = permute(ymm9, [rdi+rcx])
+            0xc5, 0x7e, 0x7f, 0x4f, 96, 0xcc});
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(input));
+        cpu->write(data + 32, std::bit_cast<Ymm>(indices));
+        cpu->write(data + page - 32, std::bit_cast<Ymm>(input));
+        const auto id = cpu->create({.rip=code, .rdi=data, .rcx=page - 32});
+        const auto result = run(*cpu, id);
+        check(result.reason == Reason::service && result.trap_pc == code + 30 &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(expected) &&
+              read(*cpu, data + 96) == std::bit_cast<Ymm>(expected),
+              "VPERMPS/VPERMD aliased cross-lane selection");
+        const auto partial = cpu->create({.rip=code, .rdi=data, .rcx=page - 31});
+        const auto fault = run(*cpu, partial);
+        check(fault.reason == Reason::fault && fault.state.rip == code + 19 &&
+              fault.detail == "read_unmapped" && fault.fault_address == data + page - 31,
+              "VPERMPS/VPERMD short indexed operand");
+    }
+}
+
 void widen_unsigned_bytes(bool guarded) {
     auto cpu = program({
         0x48, 0x89, 0xfb,                      // mov rbx, rdi
@@ -3353,6 +3383,7 @@ int main(int argc, char** argv) try {
         stack_xor(guarded);
         variable_qword_shifts(guarded);
         signed_qword_compare(guarded);
+        permute_dwords(guarded);
         widen_unsigned_bytes(guarded);
         blend_dwords(guarded);
         extract_float_half(guarded);
