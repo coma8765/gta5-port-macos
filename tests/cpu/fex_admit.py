@@ -28,9 +28,10 @@ for guards, budget, large in itertools.product(("0", "1"), repeat=3):
         elif line.startswith("FEX_COMPILE "):
             seq, blocks, *_ = map(int, line.split()[1:])
             compiles[seq] = blocks
-    # The final program must cross two translations by default and fit
-    # into one with large regions, exercising the >64 guard fallback.
-    if compiles[2 * len(expected) - 1] - compiles[2 * (len(expected) - 12)] != 2 - int(large):
+    # The first budget cut at 79 ADDs spans two translations by default.
+    # Large regions should compile a single block, exercising the >64 fallback.
+    cut = 2 * expected.index(79)
+    if compiles[cut + 1] - compiles[cut] != 2 - int(large):
         raise RuntimeError(f"unexpected block count {large=}")
     for i, count in enumerate(expected):
         charged, native, calls, fallback = (b - a for a, b in zip(frames[2 * i], frames[2 * i + 1]))
