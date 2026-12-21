@@ -116,14 +116,11 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
 index 50704e4..a23a130 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -981,6 +981,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -981,3 +981,4 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
    PendingRAMMisses.clear();
    UnalignedAccesses.clear();
-   PendingGuards.clear();
 +  GuardRunLiteral = {}; // Discard fixups from abandoned buffers.
-   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
-   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
-
+   PendingGuards.clear();
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 index 149de9a..145e078 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
