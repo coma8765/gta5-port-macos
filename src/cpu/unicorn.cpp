@@ -266,7 +266,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
     FexMemory* shared_memory{};
 protected:
     FexExecutor* executor{};
-    bool reenter{}, mixed_loop{};
+    bool reenter{}, mixed_loop{}, coverage{};
     uint64_t fallback_start{}, reentry_pc{};
     std::array<uint64_t, 16> recent_exits{};
     unsigned exits_seen{};
@@ -611,6 +611,13 @@ private:
         if (!self.remaining) return self.halt(Reason::budget);
         if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
 #ifdef PS5_FEXCORE
+        if (self.coverage) {
+            // One unit was lent to the fallback. Keep the real quantum's
+            // deadline cadence, even though every slice ends at zero.
+            --self.remaining;
+            if (!((self.fallback_start - 1) & 1023)) return poll_and_execute(uc, self, pc, size);
+            return execute_instruction(uc, self, pc, size);
+        }
         if (self.executor) {
             // A checked TCG guard can call us at a deadline poll with its
             // GPR assignments live. Finish that poll in the owning engine.
@@ -1156,27 +1163,40 @@ public:
                     }
                     break;
                 }
-                // A profitable native loop body may end at the same
-                // unsupported instruction every iteration. Keep the hard
-                // handoff limit even for such loops.
-                if (!run.profitable_reentry)
-                    for (unsigned i = 0; i < exits_seen; ++i)
-                        if (recent_exits[i] == run.pc) mixed_loop = true;
-                recent_exits[exits_seen++] = run.pc;
                 using Policy = FexExecutor::Policy;
-                const auto policy = mixed_loop ? Policy::repeat_pc :
-                    exits_seen == recent_exits.size() ? Policy::exit_limit : Policy::normal;
-                mixed_loop = policy != Policy::normal || run.decline == FexExecutor::Decline::profit;
+                auto policy = Policy::normal;
+                if (!coverage) {
+                    // Profitable loops still obey the hard handoff limit.
+                    if (!run.profitable_reentry)
+                        for (unsigned i = 0; i < exits_seen; ++i)
+                            if (recent_exits[i] == run.pc) mixed_loop = true;
+                    recent_exits[exits_seen++] = run.pc;
+                    policy = mixed_loop ? Policy::repeat_pc :
+                        exits_seen == recent_exits.size() ? Policy::exit_limit : Policy::normal;
+                    mixed_loop = policy != Policy::normal || run.decline == FexExecutor::Decline::profit;
+                }
                 executor->select_fallback(run.decline, policy);
                 fallback_start = remaining;
                 reenter = false;
                 auto start = Clock::now();
                 // dispatch has already materialized RIP, including at a
                 // rejected preflight. Reuse the current context directly.
+                // The existing TCG guard and ordinary hook both stop on
+                // zero. Keep the rest of the quantum out of reach of batch
+                // helpers without installing a second Unicorn count hook.
+                const auto reserved = coverage && remaining ? remaining - 1 : 0;
+                remaining -= reserved;
                 result = resume_execution(std::nullopt);
+                remaining += reserved;
                 executor->record_fallback(fallback_start - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now() - start).count());
                 if (gpu_failure) std::rethrow_exception(gpu_failure);
+                if (reserved && remaining == reserved && result == UC_ERR_OK && reason == Reason::budget) {
+                    // Only a consumed slice can restart the dispatcher.
+                    // REP and loop backedges may legitimately repeat RIP.
+                    reason = Reason::stopped;
+                    continue;
+                }
                 if (reenter && result == UC_ERR_OK) continue;
             } else
 #endif
@@ -1193,6 +1213,13 @@ public:
             if (at_stop(pc)) { result = UC_ERR_OK; break; }
             if (instruction_pc != pc) {
                 if (!remaining) { reason = Reason::budget; result = UC_ERR_OK; break; }
+#ifdef PS5_FEXCORE
+                // The following translation may fail before its first hook.
+                // If our slice was spent, offer that new PC to FEX before
+                // charging or correcting a second instruction.
+                if constexpr (PrimaryFex)
+                    if (coverage && remaining < fallback_start) continue;
+#endif
                 --remaining;
 #ifdef PS5_FEXCORE
                 if constexpr (PrimaryFex) executor->charge_invalid();
@@ -1372,12 +1399,14 @@ public:
 #endif
     void profile_frame(uint64_t sequence) override {
         native.frame(sequence);
+        if (!coverage) coverage = native.enable_coverage(sequence);
 #ifdef PS5_FEX_REPLAY
         replay.boundary(sequence);
 #endif
     }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
+        coverage = native.enable_coverage(0);
         enable_batches(rosetta::Backend::arm64);
         enable_native_blocks();
         std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");

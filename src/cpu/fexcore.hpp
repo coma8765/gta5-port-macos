@@ -36,6 +36,7 @@ public:
     void charge_invalid();
     void invalidate();
     void frame(uint64_t);
+    bool enable_coverage(uint64_t sequence);
     bool prepare(uint8_t&, std::chrono::steady_clock::time_point);
     void begin();
     void end(uint64_t charged, bool budget);

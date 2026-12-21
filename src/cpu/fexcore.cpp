@@ -9,6 +9,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <charconv>
 #include <chrono>
 #include <mach/mach_time.h>
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <string_view>
 #include <string>
@@ -623,7 +626,8 @@ struct FexExecutor::Impl {
     std::array<std::array<Cost, 2 * reason_count>, size_t(Policy::count)> costs{};
     size_t retained_bucket = size_t(Decline::profit); // private adapter has no guest probe
     Cost* current{};
-    const bool profit = [] {
+    std::optional<uint64_t> coverage_after;
+    bool profit = [] {
         const auto* option = std::getenv("PS5_FEX_PROFIT");
         return option && std::string_view(option) == "1";
     }();
@@ -1237,6 +1241,17 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+            const auto* coverage = std::getenv("PS5_FEX_COVERAGE");
+            if (coverage && std::string_view(coverage) == "1") {
+                uint64_t after = 0;
+                if (const auto* value = std::getenv("PS5_FEX_COVERAGE_AFTER")) {
+                    const auto* end = value + std::strlen(value);
+                    const auto result = std::from_chars(value, end, after);
+                    if (result.ec != std::errc{} || result.ptr != end)
+                        throw std::invalid_argument("invalid_fex_coverage_after");
+                }
+                coverage_after = after;
+            }
 #else
             throw std::runtime_error("fex_checked_frontend_unavailable");
 #endif
@@ -1300,6 +1315,14 @@ void FexExecutor::invalidate() {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
 #endif
+}
+
+bool FexExecutor::enable_coverage(uint64_t sequence) {
+    if (!impl->coverage_after || sequence < *impl->coverage_after) return false;
+    // A diagnostic sample must probe even historically unprofitable PCs.
+    impl->profit = false;
+    std::fprintf(stderr, "FEX_COVERAGE after=%llu timing=excluded\n", sequence);
+    return true;
 }
 
 void FexExecutor::frame(uint64_t sequence) {

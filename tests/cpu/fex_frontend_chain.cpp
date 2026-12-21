@@ -22,6 +22,57 @@ auto state(const Exit& e) {
 
 int main(int argc, char** argv) {
     auto ref = unicorn(), trial = fexcore();
+    if (argc == 2 && (std::string_view(argv[1]) == "--coverage" ||
+                      std::string_view(argv[1]) == "--coverage-guarded")) {
+        // Two consecutive unsupported instructions at the same sites for
+        // more than 16 iterations. Every following ADD/SUB/JNZ must be native.
+        constexpr uint8_t loop[]{
+            0x9f, 0x9f,                  // lahf; lahf
+            0x83,0xc2,1, 0x83,0xe9,1,    // add edx,1; sub ecx,1
+            0x75,0xf6, 0xcc,             // jnz loop; int3
+        };
+        constexpr uint8_t vector[]{
+            0x9f, 0xc4,0xe2,0x79,0xa9,0xd1, // lahf; vfmadd213ss with reset MXCSR
+            0x83,0xc2,1, 0xcc,
+        };
+        constexpr uint8_t fault[]{0x9f, 0x8b,0x17}; // lahf; mov edx,[rdi]
+        if (std::string_view(argv[1]) == "--coverage-guarded")
+            enable_native_instruction_guard(*trial);
+        for (auto* cpu : {ref.get(), trial.get()}) {
+            cpu->map(code, 4096, 5);
+            cpu->write(code, loop);
+            cpu->write(code + 32, vector);
+            cpu->write(code + 64, fault);
+        }
+        auto compare = [&](uint64_t pc, uint64_t budget, uint64_t stop = 0) {
+            auto run = [&](Engine& cpu) {
+                auto id = cpu.create({.rip=pc, .rcx=40});
+                return cpu.run(id, budget, std::chrono::steady_clock::now() + 3s, stop);
+            };
+            auto a = run(*ref), b = run(*trial);
+            if (state(a) != state(b)) throw std::runtime_error("coverage state mismatch");
+            return b;
+        };
+        trial->profile_frame(1);
+        compare(code, 512);
+        trial->profile_frame(2);
+        auto result = compare(code, 512);
+        if (result.reason != Reason::service || result.state.rdx != 40)
+            throw std::runtime_error("coverage loop exit");
+        trial->profile_frame(3);
+        if (compare(code + 32, 512).state.rdx != 1)
+            throw std::runtime_error("coverage vector exit");
+        trial->profile_frame(4);
+        for (unsigned n : {0,1,2,3,4,5,6,79,200,201,1025}) compare(code, n);
+        for (unsigned offset : {0,1,2,5,8,10}) compare(code, 512, code + offset);
+        if (compare(code + 64, 512).reason != Reason::fault)
+            throw std::runtime_error("coverage memory fault");
+        ref->cancel();
+        trial->cancel();
+        if (compare(code, 512).reason != Reason::cancelled)
+            throw std::runtime_error("coverage cancellation");
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--rollover") {
         // Force CompileCode to grow its initial 16 MiB cache while publishing
         // a region. Each checked ADD also validates the accumulator on exit.
