@@ -100,7 +100,15 @@ int play(const char* path, Mode mode, Report& report, Address descriptors) {
 #include "archive_replay.hpp"
 #endif
 
+#ifdef PS5_ARCHIVE_SPIRV
+int archive_draw_main(int, char**);
+#endif
+
 int main(int argc, char** argv) {
+#ifdef PS5_ARCHIVE_SPIRV
+    if (argc >= 2 && std::string_view(argv[1]) == "--probe-spirv")
+        return archive_draw_main(argc-1,argv+1);
+#endif
 #ifdef PS5_ARCHIVE_METAL
     if (argc == 3 && std::string_view(argv[2]) == "--probe-graphics")
         return archive_graphics::replay(argv[1]);

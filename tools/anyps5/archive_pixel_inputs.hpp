@@ -63,12 +63,17 @@ struct PixelInputs {
                 bool wqm, auto& sm, auto require) {
         using namespace ShaderRecompiler;
         const bool lz = i.imageSampleFlags == RdnaImageSampleFlagLevelZero;
+        const bool lod = i.imageSampleFlags == RdnaImageSampleFlagLod;
+        const bool nsa = i.imageNsaDwordCount == 1;
         const auto image = i.source1.reg, sampler = i.source2.reg;
         const auto mask = i.imageDmask, dst = i.destination.reg, uv = i.source0.reg;
-        // Contiguous 2D normalized coordinates, full-width descriptors.
+        // A non-sequential address (NSA) extension stores V in its low byte.
+        // Explicit LOD uses a third contiguous VGPR, never an implicit derivative.
         // Remember the reaching definition before later scalar register reuse.
-        require(issued-retired < 63 && (lz || wqm) && i.wordCount == 2 && mask &&
-                (i.rawWords[0] & ~0xf00u) == (lz ? 0xf09c0008u : 0xf0800008u) &&
+        const auto opcode = lod ? 0xf0900008u : lz ? 0xf09c0008u : 0xf0800008u;
+        require(issued-retired < 63 && (lz || lod || wqm) && mask &&
+                i.wordCount == 2u+nsa && (!nsa || (!lod && i.rawWords[2] <= 255)) &&
+                (i.rawWords[0] & ~0xf00u) == (opcode | (nsa ? 2u : 0u)) &&
                 !(i.rawWords[1] >> 26) &&
                 (image+8 <= sampler || sampler+4 <= image) &&
                 dst + std::popcount(mask) <= regs.size());
@@ -79,10 +84,12 @@ struct PixelInputs {
         const auto suffix = std::to_string(slot);
         ++issued;
         const auto value = "texel" + std::to_string(i.programCounter);
+        const auto v = nsa ? i.imageNsaVectorRegisters[0] : uv+1;
+        const std::string level = lod ? ", level(as_type<float>(" + get(uv+2,require) + "))" :
+                                  lz ? ", level(0.0f)" : "";
         body += "    float4 " + value + " = image" + suffix + ".sample(state" + suffix +
                 ", float2(as_type<float>(" +
-                get(uv,require) + "), as_type<float>(" + get(uv+1,require) + "))" +
-                (lz ? ", level(0.0f)" : "") + ");\n";
+                get(uv,require) + "), as_type<float>(" + get(v,require) + "))" + level + ");\n";
         unsigned next = dst;
         for (unsigned lane = 0; lane < 4; ++lane) {
             if (!(mask & (1u << lane))) continue;
