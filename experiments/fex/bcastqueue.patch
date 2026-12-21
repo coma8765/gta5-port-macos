@@ -1,0 +1,77 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -578,3 +578,9 @@
+     const bool Divide = !C4 && (Ctrl & 7) == 2 && Opcode == 0x5e;
+-    const bool BroadcastD = Map2 && Ctrl == 0x79 && Opcode == 0x58 && Bytes[N + 1] < 0xc0;
++    // W=0, reserved vvvv, 66 prefix. The pinned VPMOVZXBD correction
++    // covers only the narrow, non-SIB memory form without extended index.
++    const bool ExpandBytes = Map2 && Ctrl == 0x79 && Opcode == 0x31 && Bytes[N + 1] < 0xc0 &&
++                             (Bytes[N + 1] & 7) != 4 && (Bytes[1] & 64);
++    const bool ExpandWords = Map2 && (Ctrl & 0xfb) == 0x79 && Opcode == 0x33;
++    const bool Broadcast = Map2 && (Ctrl & 0xfb) == 0x79 && (Opcode == 0x18 || Opcode == 0x58 || Opcode == 0x59);
++    const bool Expand = ExpandBytes || ExpandWords || Broadcast;
+     const bool ScalarReg = Map == 1 && PP >= 2 && !(Ctrl & 4) && !(C4 && (Ctrl & 128)) && Bytes[N + 1] >= 0xc0;
+@@ -582,3 +588,3 @@
+     const bool MaskFP = ScalarReg && Opcode == 0xc2;
+-    if (Map2 && !BroadcastD && ((!Fused && !ShuffleB) || Bytes[N + 1] < 0xc0)) return Stop();
++    if (Map2 && !Expand && ((!Fused && !ShuffleB) || Bytes[N + 1] < 0xc0)) return Stop();
+     const bool Arithmetic = Fused || Divide || (!C4 && (Ctrl & 7) == 2 && (Opcode == 0x58 || Opcode == 0x59));
+@@ -673,3 +679,3 @@
+       }
+-    } else if (ResizeFP || MaskFP || BroadcastD) {
++    } else if (ResizeFP || MaskFP || Expand) {
+       using namespace X86Tables::DecodeFlags;
+@@ -677,9 +683,18 @@
+           (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
+-          Op->ModRM != Bytes[N + 1] || GetDstSize(Op) != 16 || !Op->Dest.IsGPR() ||
++          Op->ModRM != Bytes[N + 1] || GetDstSize(Op) != Width || !Op->Dest.IsGPR() ||
+           VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) || (!MaskFP && !Op->Src[2].IsNone())) return Stop();
+       Outputs = 1ULL << FPIndex;
+-      if (BroadcastD) {
+-        // FEX describes the register width. The memory operand is only m32.
+-        if (!CTX->SyscallHandler->CheckedMemoryTable() || GetSrcSize(Op) != 16 || !Op->Src[1].IsNone() ||
+-            !(Source.IsGPRDirect() || Source.IsGPRIndirect() || Source.IsSIB() || Source.IsRIPRelative())) return Stop();
++      if (Expand) {
++        // FEX's extension table gives the source size for a 128-bit
++        // result. Broadcast entries instead describe the destination.
++        if (GetSrcSize(Op) != (ExpandBytes ? 4 : ExpandWords ? 8 : Width) || !Op->Src[1].IsNone()) return Stop();
++        if (Memory) {
++          if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++              !(Source.IsGPRDirect() || Source.IsGPRIndirect() || Source.IsSIB() || Source.IsRIPRelative())) return Stop();
++        } else {
++          const unsigned R = (Op->ModRM & 7) | ((~Bytes[1] & 32) >> 2);
++          if (Op->InstSize != N + 2 || !(Bytes[1] & 64) || !Source.IsGPR() ||
++              VectorBit(Source.Data.GPR.GPR) != (1ULL << R)) return Stop();
++          Inputs = 1ULL << R;
++        }
+       } else {
+@@ -1051,11 +1066,21 @@
+       CheckedMemoryPointer = {};
+-    } else if (BroadcastD) {
+-      constexpr auto V = OpSize::i128Bit;
+-      constexpr auto S = OpSize::i32Bit;
++    } else if (Memory && Expand) {
+       CheckedSuffix = Suffix;
+-      Ref Ptr = CheckedRAM(Op, Source, 4, false, true);
+-      Ref Bits = _LoadMemGPR(S, Ptr, OpSize::i8Bit);
+-      _Fence(FenceType::Load);
+-      AVX128_StoreXMMRegister(FPIndex, _VDupFromGPR(V, S, Bits), false);
+-      AVX128_StoreXMMRegister(FPIndex, LoadZeroVector(V), true);
++      // The widening handler doubles its table load size for YMM. A
++      // broadcast always reads one element regardless of destination size.
++      const unsigned LoadWidth = ExpandWords ? Width / 2 : Opcode == 0x59 ? 8 : 4;
++      Ref Ptr = CheckedRAM(Op, Source, LoadWidth, false, true);
++      if (Broadcast) {
++        constexpr auto V = OpSize::i128Bit;
++        const auto Size = IR::SizeToOpSize(LoadWidth);
++        Ref Bits = _LoadMemGPR(Size, Ptr, OpSize::i8Bit);
++        _Fence(FenceType::Load);
++        Ref Result = _VDupFromGPR(V, Size, Bits);
++        AVX128_StoreXMMRegister(FPIndex, Result, false);
++        AVX128_StoreXMMRegister(FPIndex, Wide ? Result : LoadZeroVector(V), true);
++      } else {
++        CheckedMemoryPointer = Ptr;
++        AVX128_ExtendVectorElements(Op, ExpandBytes ? OpSize::i8Bit : OpSize::i16Bit, OpSize::i32Bit, false);
++        CheckedMemoryPointer = {};
++      }
+     } else if (ResizeFP || MaskFP) {
