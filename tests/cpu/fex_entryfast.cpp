@@ -16,6 +16,9 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr uint64_t code = 0x190000, body = code + 32, loop = code + 128;
 constexpr uint64_t loads = code + 192, data = code + 4096;
+constexpr uint64_t seed = code + 256, chain = seed + 8;
+constexpr unsigned links = 8;
+constexpr uint64_t finish = chain + 3 * links;
 
 auto state(const Exit& e) {
     const auto& r = e.state;
@@ -40,13 +43,22 @@ int main() try {
     constexpr uint8_t memory[]{
         0x83,0xc2,1, 0x8b,0x37, 0x01,0xf2, 0x89,0x57,8, 0xcc,
     };
+    // Seed CF and clear ZF with cmp r8,r9, then enter eight single-JB
+    // blocks. A damaged carry lands on a distinct early service trap.
+    constexpr uint64_t alias = 64 * 4096;
+    constexpr uint8_t enter[]{0x4d,0x39,0xc8, 0xeb,3};
+    constexpr uint8_t link[]{0x72,1,0xcc};
     for (auto* cpu : {ref.get(), trial.get()}) {
         cpu->map(code, 4096, 5);
+        cpu->map(code + alias, 4096, 5);
         cpu->map(data, 4096, 6);
         cpu->write(code, head);
         cpu->write(body, tail);
         cpu->write(loop, spin);
         cpu->write(loads, memory);
+        cpu->write(seed, enter);
+        for (unsigned i = 0; i < links; ++i) cpu->write(chain + 3*i, link);
+        cpu->write(finish, std::array<uint8_t,1>{0xcc});
     }
     auto probe = [&](uint64_t pc, uint64_t budget, uint64_t stop = 0, uint64_t service = 0,
                      uint64_t lhs = 0, uint64_t address = data) {
@@ -77,6 +89,14 @@ int main() try {
             if (done.reason != Reason::service) done = compare(64, 0);
             check(done.reason == Reason::service && done.trap_pc == body+10, "resume failed");
             check(compare(64, 0).trap_pc == body+13, "flags observer failed");
+        }
+        if (pc == seed) {
+            if (service) {
+                ref->set_service_stop(a, 0);
+                trial->set_service_stop(b, 0);
+            }
+            const auto done = result.reason == Reason::service ? result : compare(64, 0);
+            check(done.reason == Reason::service && done.trap_pc == finish, "single-entry resumption");
         }
         return result;
     };
@@ -111,6 +131,29 @@ int main() try {
     check(probe(loads, 2, 0, 0, 0, data+4096).reason == Reason::fault, "load fault refund");
     check(probe(loads, 4, 0, 0, 0, data+4092).reason == Reason::fault, "store fault refund");
     trial->profile_frame(4);
+
+    // Check both cold and linked execution before collecting cuts.
+    for (unsigned frame : {5, 6}) {
+        check(probe(seed, 64).reason == Reason::service, "single-entry completion");
+        trial->profile_frame(frame);
+    }
+    for (unsigned i = 0; i <= links; ++i) {
+        const auto pc = chain + 3*i;
+        const auto cut = probe(seed, 2+i);
+        check(cut.reason == Reason::budget && cut.state.rip == pc, "single-entry budget");
+        const auto stop = probe(seed, 64, pc);
+        check(stop.reason == Reason::stopped && stop.state.rip == pc, "single-entry stop");
+        const auto service = probe(seed, 64, 0, pc);
+        check(service.reason == Reason::stopped && service.state.rip == pc, "single-entry service");
+        if (i < links) {
+            // Neither the displacement nor the skipped fallthrough is executed.
+            check(probe(seed, 64, pc+1, pc+2).reason == Reason::service, "single-entry interior");
+            check(probe(seed, 64, pc+alias, pc+alias+1).reason == Reason::service, "single-entry collision");
+            probe(seed, 2+i, pc, finish);
+            probe(seed, 64, finish, pc);
+        }
+    }
+    trial->profile_frame(7);
 
     // Scheduling varies. Validate a precise loop boundary on each engine.
     for (auto* cpu : {ref.get(), trial.get()}) {

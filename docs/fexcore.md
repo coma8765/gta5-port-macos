@@ -489,6 +489,10 @@ process after changing any of them.
 The following switches are opt-in extensions of the checked lowering
 experiments. Set each to `1` to enable it and restart after changes.
 
+* `PS5_FEX_SINGLE_ENTRY` extends `PS5_FEX_ENTRY_FAST` to one-instruction
+  blocks. They have no interior guard and need no cut store.
+* `PS5_FEX_ENTRY_LOCAL` counts compact entries using the reservation's run
+  pointer. A rejected entry reverses its count before the budget refund.
 * `PS5_FEX_CHECKPAGE` with `PS5_FEX_ENTRY_FAST` refreshes a stop and service
   page mask on dispatch. Collisions or page crossings retain exact checks.
 * `PS5_FEX_FASTCUT` with fast prefix guards places the active cut and

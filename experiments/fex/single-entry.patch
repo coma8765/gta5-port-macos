@@ -1,0 +1,34 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -199,6 +199,13 @@
+   }();
+   Ref Bad {};
+-  if (FastEntry && Prefix && !Run->PrecisePolls && BlockEntry && Is64BitMode &&
+-      PC && Size && Size <= 4095 && PC + Size > PC && Count > 1 && Count <= 4095) {
++  static const bool SingleEntry = [] {
++    const char* Flag = std::getenv("PS5_FEX_SINGLE_ENTRY");
++    return Flag && Flag[0] == '1' && !Flag[1];
++  }();
++  // A one-instruction block has no interior poll. Its budget predicate
++  // Remaining < 1 is identical to the nonempty prefix predicate.
++  const bool Compact = (Prefix && Count > 1) || (SingleEntry && !Prefix && Count == 1);
++  if (FastEntry && Compact && !Run->PrecisePolls && BlockEntry && Is64BitMode &&
++      PC && Size && Size <= 4095 && PC + Size > PC && Count <= 4095) {
+     // Rejoin the existing cold cut calculation, rejection refund and
+     // Entered counter. No extra guest entry or reconstructed flags.
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -190,5 +190,12 @@
+   const auto Remaining = Register ? REG_CHECKED_BUDGET : TMP1;
+   ldarb(TMP3.W(), TMP3);
+-  if (CTX->SyscallHandler->GetCheckedRun()->FastCut) str(Remaining, STATE, offsetof(Core::CPUState, CheckedCut));
++  if (Op->Count == 1) {
++    // No interior guard or cold prefix calculation consumes a cut.
++    static const bool ReportedSingle = [] {
++      std::fprintf(stderr, "FEX_SINGLE_ENTRY 1\n");
++      return true;
++    }();
++    (void)ReportedSingle;
++  } else if (CTX->SyscallHandler->GetCheckedRun()->FastCut) str(Remaining, STATE, offsetof(Core::CPUState, CheckedCut));
+   else str(Remaining, Base, offsetof(State, CutIndex));
+   sub(X, TMP2, Remaining, 1);
