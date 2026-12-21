@@ -48,31 +48,47 @@ int main() try {
         {"VCVTDQ2PS", 0xf8, 0x5b, 16, {0x8000000001000001, 0x7ffffffffffffffd},
                                        {0xcf0000004b800000, 0x4f000000c0400000}},
     };
+    struct HighRegisters {
+        const char* name;
+        uint8_t merge, source;
+    };
     auto probe = [&](const Form& form, bool memory, const char* kind, Vector input,
-                     uint64_t address = data + 257, uint32_t mode = 0x1f84) {
+                     uint64_t address = data + 257, uint32_t mode = 0x1f84, HighRegisters high = {}) {
         const bool fault = std::string_view(kind) == "fault";
         State initial{{{0x123456789abcdef0,11,12,13}, {21,22,23,24},
                        {31,32,33,34}, {mode}}};
-        if (!memory) initial[2] = {input[0],input[1],33,34};
+        const uint8_t prefix = high.name ? 0x7e : 0xfe;
+        if (!memory) {
+            auto& source = initial[high.name ? high.source - 8 : 2];
+            source[0] = input[0];
+            source[1] = input[1];
+        }
         std::vector<uint8_t> program{
             0x0f,0xae,0x57,0x60,       // ldmxcsr [rdi+96]
-            0xc5,0xfe,0x6f,0x07,
-            0xc5,0xfe,0x6f,0x4f,0x20,
-            0xc5,0xfe,0x6f,0x57,0x40,
+            0xc5,prefix,0x6f,0x07,
+            0xc5,prefix,0x6f,0x4f,0x20,
+            0xc5,prefix,0x6f,0x57,0x40,
         };
         const auto entry = pc + program.size();
         program.insert(program.end(), {0x83,0xc0,1}); // set CF, PF, AF, ZF
         const auto operation = pc + program.size();
-        // Scalar encodings name xmm1 as merge source. Pinned SSE preserves xmm0.
-        program.insert(program.end(), {0xc5,form.ctrl,form.opcode,uint8_t(memory ? 0x06 : 0xc2)});
+        // Pinned SSE preserves the destination lanes, ignoring VEX.vvvv.
+        if (high.name) {
+            // Three-byte VEX with inverted R and B both clear for xmm8..10.
+            program.insert(program.end(), {0xc4,0x41,uint8_t(((15 - high.merge) << 3) | 2),
+                                           form.opcode,uint8_t(0xc0 | (high.source & 7))});
+        } else {
+            program.insert(program.end(), {0xc5,form.ctrl,form.opcode,uint8_t(memory ? 0x06 : 0xc2)});
+        }
         const auto trap = pc + program.size();
         program.insert(program.end(), {
             0xcc,0x9f,                 // int3, lahf
-            0xc5,0xfe,0x7f,0x07,
-            0xc5,0xfe,0x7f,0x4f,0x20,
-            0xc5,0xfe,0x7f,0x57,0x40,
+            0xc5,prefix,0x7f,0x07,
+            0xc5,prefix,0x7f,0x4f,0x20,
+            0xc5,prefix,0x7f,0x57,0x40,
             0x0f,0xae,0x5f,0x60,0xcc,  // stmxcsr, int3
         });
+        if (pc + program.size() > data) throw std::runtime_error("root cases exceed code page");
         const Registers regs{.rip=pc, .rax=0xffffffff, .rdi=data, .rsi=address,
                              .rcx=0xabcdef1234567890};
         for (auto* cpu : {ref.get(), trial.get()}) {
@@ -93,7 +109,8 @@ int main() try {
         auto setup = compare(4);
         if (setup.reason != Reason::budget || setup.state.rip != entry)
             throw std::runtime_error("operation setup");
-        std::fprintf(stderr, "ROOT_CASE %u %s %s %s\n", seq, form.name, memory ? "mem" : "reg", kind);
+        std::fprintf(stderr, "ROOT_CASE %u %s %s %s\n", seq, form.name,
+                     high.name ? high.name : memory ? "mem" : "reg", kind);
         trial->profile_frame(seq++);
         auto result = compare(512);
         trial->profile_frame(seq++);
@@ -147,6 +164,28 @@ int main() try {
         }
         probe(form, true, "native", form.input, end - form.width, 0x1fbf);
         probe(form, true, "fault", form.input, end - form.width + 1);
+    }
+
+    const auto& scalar = forms[0];
+    constexpr HighRegisters aliases[]{
+        {"high",9,10}, {"dst_merge",8,10}, {"merge_src",10,10}, {"dst_src",9,8}, {"all",8,8},
+    };
+    for (auto high : aliases)
+        probe(scalar, false, "native", scalar.input, 0, 0x1f84, high);
+    // In-place VSQRTSS must inspect the original scalar, leave the sNaN
+    // above it untouched, and preserve the sign of either zero exactly.
+    constexpr HighRegisters inplace{"all",8,8};
+    for (auto zero : {0u, 0x80000000u}) {
+        auto form = scalar;
+        form.input[0] = (form.input[0] & ~0xffffffffULL) | zero;
+        form.expected[0] = zero;
+        probe(form, false, "native", form.input, 0, 0x1f84, inplace);
+        probe(form, true, "native", form.input, end - 4);
+    }
+    for (auto bits : {1u, 0xbf800000u, 0x7f800000u, 0x7f800042u, 0xffc01234u}) {
+        auto input = scalar.input;
+        input[0] = (input[0] & ~0xffffffffULL) | bits;
+        probe(scalar, false, "unsafe", input, 0, 0x1f84, inplace);
     }
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
