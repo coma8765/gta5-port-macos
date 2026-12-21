@@ -11,7 +11,7 @@
 #include "scoped_video.hpp"
 #include "scoped_shader_image.hpp"
 #include "scoped_capture.hpp"
-#include "scoped_graphics_plan.hpp"
+#include "scoped_graphics.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
@@ -70,14 +70,15 @@ struct Progress {
 
     void checkpoint(checkpoint::Archive& ar) {
         bool synchronized = std::string_view(submission) == "synchronization";
+        bool graphics = std::string_view(submission) == "graphics";
         ar(workers_started, worker_create_errors, workers_exited, worker_calls, fallback_calls,
            calls, pc, trap, caller, fault, map_prot, map_bytes, map_result, mapped_bytes,
            rejected_at_bytes, fill_bytes, batches, batch_result, serials, guest_queue, first_opcode,
-           retired_submissions, retired_releases, retired_dma, retired_waits, retired_acquires, synchronized,
+           retired_submissions, retired_releases, retired_dma, retired_waits, retired_acquires, synchronized, graphics,
            suspend_points, release_packets, acquire_packets,
            command_words, agc_version, defaults_queries, shader_calls, nid, busiest_return,
            busiest_count, window_end, events);
-        if (ar.loading()) submission = synchronized ? "synchronization" : retired_submissions ? "release_only" : "not_reached";
+        if (ar.loading()) submission = graphics ? "graphics" : synchronized ? "synchronization" : retired_submissions ? "release_only" : "not_reached";
     }
 
     void print(std::string_view reason) const {
@@ -429,11 +430,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture, video.registration(1));
                 if (progress.capture_path) {
+                    std::vector<ScopedDispatchState> states;
                     try {
                         capture_scoped_state(engine, mappings, shaders, compute ? regs.rsi : regs.rdi, capture,
                             [&](uint64_t at, uint64_t bytes, bool code) {
                                 return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                            });
+                            }, &states);
                         std::cerr << "scoped_capture_resources=" << capture.resources.size() << '\n';
                     } catch (const gpu::Error& e) {
                         std::cerr << "scoped_capture_state=" << e.reason << '\n';
@@ -447,6 +449,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                       << " dispatches=" << std::ranges::count(units, ScopedGraphicsUnit::dispatch, &ScopedGraphicsUnit::kind)
                                       << " conditional=" << std::ranges::count(units, ScopedGraphicsUnit::conditional, &ScopedGraphicsUnit::kind)
                                       << '\n';
+                            ScopedWriteSet journal(engine, mappings, capture, regs.rdi);
+                            (void)stage_scoped_graphics(capture, units, states, journal, [] { return uint64_t{}; });
+                            std::cerr << "scoped_unpublished_writes=" << journal.size() << '\n';
+                        } catch (const gpu::Error& e) {
+                            std::cerr << "scoped_graphics_plan=" << e.reason << '\n';
                         } catch (const std::runtime_error& e) {
                             std::cerr << "scoped_graphics_plan=" << e.what() << '\n';
                         }
@@ -470,8 +477,29 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.retired_releases += execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "release_only";
                 } else {
-                    const auto result = execute_scoped_sync(engine, mappings, capture, clock_ticks,
-                                                            descriptor, video.blank_handle());
+                    ScopedSyncResult result;
+                    bool graphics = false;
+                    try {
+                        result = execute_scoped_sync(engine, mappings, capture, clock_ticks,
+                                                     descriptor, video.blank_handle());
+                    } catch (const std::runtime_error& e) {
+                        if (compute || std::string_view(e.what()) != "unsupported_scoped_submission" ||
+                            !video.fresh_graphics()) throw;
+                        const auto units = plan_scoped_graphics(words, capture.commands.address);
+                        std::vector<ScopedDispatchState> states;
+                        capture_scoped_state(engine, mappings, shaders, descriptor, capture,
+                            [&](uint64_t at, uint64_t bytes, bool code) {
+                                return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                            }, &states);
+                        ScopedWriteSet journal(engine, mappings, capture, descriptor);
+                        const auto pending_flip = stage_scoped_graphics(capture, units, states, journal, clock_ticks);
+                        video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
+                        const auto ticks = counter.read();
+                        journal.commit();
+                        video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
+                        result = pending_flip.sync;
+                        graphics = true;
+                    }
                     if (result.blank_flip) video.retire_blank(counter.read());
                     progress.retired_releases += result.releases;
                     progress.retired_dma += result.dma;
@@ -481,7 +509,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         queues.trigger_graphics(progress.guest_queue, 0);
                         schedule.notify_queues(queues);
                     }
-                    progress.submission = "synchronization";
+                    progress.submission = graphics ? "graphics" : "synchronization";
                 }
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;
@@ -853,7 +881,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services5-audio/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services6-graphics/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

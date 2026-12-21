@@ -277,6 +277,25 @@ int main() try {
     const auto* replacement = video.registration(handle);
     check(replacement && replacement->addresses == tiled->addresses && replacement->attribute == tiled->attribute);
     status(flip_status, blank);
+    for (const uint32_t bad : {2u, UINT32_MAX}) {
+        bool rejected = false;
+        try { video.validate_first_flip(*engine, mappings, handle, bad); }
+        catch (const std::runtime_error& e) { rejected = std::string_view(e.what()) == "invalid_scoped_surface_flip"; }
+        check(rejected && video.fresh_graphics());
+    }
+    video.validate_first_flip(*engine, mappings, handle, 1);
+    video.retire_validated_flip(1, high | 7, services::Counter::frequency());
+    auto active = blank;
+    active[0] = 2;
+    active[6] = 7;
+    active[7] = high >> 32;
+    active[14] = 1;
+    status(flip_status, active);
+    check(!video.fresh_graphics() && call(unregister, {.rdi=handle}) == 0x80290009u);
+    video.retire_blank(services::Counter::frequency());
+    blank[0] = 3;
+    status(flip_status, blank);
+    check(!call(unregister, {.rdi=handle}));
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

@@ -1,4 +1,5 @@
 #include "scoped_image_store.hpp"
+#include "scoped_texel.hpp"
 #include "scoped_extra_inputs.hpp"
 #include "scoped_shader_image.hpp"
 #include "services/heap.hpp"
@@ -24,6 +25,115 @@ using Image = std::array<uint8_t, 512>;
 
 void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+
+using ps5::runtime::live_profile::encode_scoped_texel;
+using ps5::runtime::live_profile::encode_volume;
+
+void texel_tests() {
+    using Words = std::array<uint32_t, 8>;
+    using Bytes = std::array<uint8_t, 8>;
+    auto check = [](bool ok) {
+        if (!ok) throw std::runtime_error("texel_test_failed");
+    };
+    const Words base{0x123400, (56u << 20) | 1, 0, 0xd1b00f2e, 0, 0x700000, 0, 0};
+    auto d = base;
+    auto t = encode_scoped_texel(d, {0x3f800000, 0x3f000000, 0, 0x40000000});
+    check(t.address == 0x10012340000ull && t.size == 4 && t.data == Bytes{0,128,255,255});
+    d[3] = 0x90000fac;
+    t = encode_scoped_texel(d, {0xff800000,0x7fc00000,0x7f800000,0x3e800000});
+    check(t.data == Bytes{0,0,255,64});
+    d[1] = 20u << 20;
+    d[3] = 0xd1b00204;
+    t = encode_scoped_texel(d, {0x01234567,1,2,3});
+    check(t.size == 4 && t.data == Bytes{0x67,0x45,0x23,0x01});
+    d[1] = 60u << 20;
+    d[3] = 0xa1b00fac;
+    t = encode_scoped_texel(d, {0,1,255,256});
+    check(t.size == 4 && t.data == Bytes{0,1,255,255});
+    d[1] = 71u << 20;
+    t = encode_scoped_texel(d, {0x3f801fff,0x80000000,0x33800000,0x7f7fffff});
+    check(t.size == 8 && t.data == Bytes{0,0x3c,0,0x80,1,0,0xff,0x7b});
+    t = encode_scoped_texel(d, {0x7f800001,0xff800000,0x33000000,0xbf800000});
+    check(t.data == Bytes{1,0x7c,0,0xfc,0,0,0,0xbc});
+    auto rejects = [&](std::span<const uint32_t> words) {
+        try { (void)encode_scoped_texel(words, {}); }
+        catch (const std::runtime_error&) { return; }
+        check(false);
+    };
+    rejects(std::span(base).first(7));
+    for (unsigned i = 0; i < 8; ++i) {
+        constexpr Words changes{1,1u << 30,1u << 14,1u << 12,1,1u << 4,1u << 21,1};
+        d = base;
+        d[i] |= changes[i];
+        rejects(d);
+    }
+    for (auto bits : {0x10000000u,0x00100000u,0x02000000u,1u}) {
+        d = base;
+        d[3] ^= bits;
+        rejects(d);
+    }
+    d = base;
+    d[1] = 60u << 20;
+    rejects(d);
+    d[1] = 55u << 20;
+    rejects(d);
+    d[1] = 56u << 20;
+    d[0] = 0;
+    rejects(d);
+
+    d = {0x123400, 5u << 20, 0, 0xd1800204, 0, 0x700000, 0, 0};
+    t = encode_scoped_texel(d, {512,1,2,3});
+    check(t.size == 1 && t.data == Bytes{255} && t.address == 0x12340000);
+    for (auto mask : {1u,0x00100000u,0x40000000u}) {
+        auto bad = d;
+        bad[3] ^= mask;
+        rejects(bad);
+    }
+    ++d[0];
+    rejects(d);
+
+    std::array<uint32_t,16> user{0x123400,60u << 20,0,0xa1b00fac,0,0x700000,0,0,
+                                0x40000,0x10000,4,0x5004,0x60000,0x100000,3,0x4dfac};
+    std::array<uint32_t,12> cb{4,4,4,0xdeadcafe,0,0,0,0,1,1,1,0};
+    std::vector<uint8_t> dense{1,2,3,4};
+    const auto one = encode_volume(user, cb, dense);
+    check(one.rows.size() == 1 && one.rows[0].address == one.address &&
+          one.rows[0].data == dense && one.footprint == 65536);
+    user[1] |= 3u << 30;
+    user[2] = 3 | (15 << 14);
+    user[3] = 0xa0000fac;
+    user[4] = 15;
+    user[10] = 16384;
+    cb = {64,4,1024,0,0,0,0,0,16,16,16,0};
+    dense.resize(16384);
+    for (std::size_t i = 0; i < dense.size(); ++i) dense[i] = uint8_t(i ^ (i >> 6));
+    const auto vol = encode_volume(user, cb, dense);
+    check(vol.rows.size() == 256 && vol.row_pitch == 256 &&
+          vol.slice_pitch == 4096 && vol.footprint == 65536);
+    for (std::size_t i = 0; i < vol.rows.size(); ++i) {
+        check(vol.rows[i].address == 0x12340000 + i * 256 && vol.rows[i].data.size() == 64);
+        for (std::size_t j = 0; j < 64; ++j) check(vol.rows[i].data[j] == dense[i * 64 + j]);
+    }
+    auto refused = [&](const auto& u, const auto& c, std::span<const uint8_t> bytes) {
+        try { (void)encode_volume(u,c,bytes); }
+        catch (const std::runtime_error&) { return; }
+        check(false);
+    };
+    refused(user, cb, std::span(dense).first(16383));
+    for (auto idx : {0,1,2,4,5,6,8,9,10}) {
+        auto bad = cb;
+        bad[idx] ^= 1;
+        refused(user, bad, dense);
+    }
+    for (auto idx : {1,2,3,4,5,6,7,9,11,13,14,15}) {
+        auto bad = user;
+        bad[idx] ^= idx == 1 ? 1u << 30 : idx == 9 || idx == 13 ? 1u << 16 : 1u;
+        refused(bad, cb, dense);
+    }
+    user[8] = 0x12340000;
+    refused(user, cb, dense);
 }
 
 void extra_input_plans() {
@@ -304,6 +414,7 @@ void protected_compute_image(cpu::Engine& engine) {
 }
 
 int main() try {
+    texel_tests();
     extra_input_plans();
     image_store_plan();
     auto guest = cpu::unicorn();

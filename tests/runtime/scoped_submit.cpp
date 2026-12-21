@@ -2,6 +2,8 @@
 #include "scoped_release.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_capture.hpp"
+#include "scoped_write_set.hpp"
+#include "scoped_graphics.hpp"
 
 using namespace ps5;
 
@@ -302,6 +304,86 @@ int main() try {
     store(desc, Packet{foreign, 8, 0});
     reject_acb(desc, "unowned_dcb_range");
     {
+        using runtime::live_profile::ScopedWriteSet;
+        // Word 1 looks like a scratch NOP but is inside the first packet.
+        constexpr std::array<uint32_t, 12> stream{0xc0001000, 0xc0081000, 0xc0081000};
+        constexpr uint64_t scratch = dcb + 4 * 4, input = base + 0xa00;
+        store(labels - 8, initial);
+        store(input, sentinel);
+        store(input + 16, sentinel);
+        store(input + 32, sentinel);
+        auto capture = capture_releases(stream, stream.size());
+        capture.vertex = {input, {0xaaaaaaaa, 0xaaaaaaaa}};
+        capture.fragment = {input + 16, {0xaaaaaaaa, 0xaaaaaaaa}};
+        capture.resources.push_back({input + 32, {old.begin(), old.end()}});
+        const auto pristine = capture;
+        const auto first = std::bit_cast<detail::ReleaseBytes>(payload);
+        const auto second = std::bit_cast<detail::ReleaseBytes>(tick);
+        auto pages = [&] {
+            std::array<std::array<uint8_t, page>, 3> bytes{};
+            for (size_t i = 0; i < bytes.size(); ++i) engine->read(base + i * page, bytes[i]);
+            return bytes;
+        };
+        const auto before = pages();
+        auto fails = [](std::string_view reason, auto operation) {
+            try { operation(); }
+            catch (const std::runtime_error& e) {
+                check(reason == e.what());
+                return;
+            }
+            throw std::runtime_error("expected write journal rejection");
+        };
+        auto reject_last = [&](std::string_view reason, auto last) {
+            ScopedWriteSet journal(*engine, mappings, capture, desc);
+            journal.stage(labels, first);
+            journal.stage_scratch(2, scratch, 1);
+            fails(reason, [&] { last(journal); });
+            fails("closed_scoped_write_set", [&] { journal.commit(); });
+            check(capture == pristine && pages() == before);
+        };
+        for (auto at : {cpu_only, foreign, base + page - 4})
+            reject_last("invalid_scoped_write_target", [&](auto& j) { j.stage(at, first); });
+        for (auto at : {desc + 12, input, input + 16, input + 32})
+            reject_last("scoped_write_input_alias", [&](auto& j) { j.stage(at, first); });
+        reject_last("scoped_write_command_alias", [&](auto& j) { j.stage(scratch, first); });
+        for (auto at : {labels - 4, labels + 4})
+            reject_last("partial_scoped_write_overlap", [&](auto& j) { j.stage(at, second); });
+        reject_last("partial_scoped_write_overlap", [&](auto& j) {
+            j.stage(labels, std::span(second).first(4));
+        });
+        for (auto at : {dcb + 8, scratch + 1, dcb + sizeof(stream)})
+            reject_last("invalid_scoped_scratch_target", [&](auto& j) { j.stage_scratch(2, at, 1); });
+        reject_last("invalid_scoped_scratch_target", [&](auto& j) { j.stage_scratch(1, scratch, 1); });
+        // Charge duplicates against the total even though the final range
+        // is one small area of writable storage.
+        reject_last("scoped_write_budget", [&](auto& j) {
+            const std::array<uint8_t, 4096> block{};
+            for (size_t i = 0; i < gpu::max_submission_bytes / block.size(); ++i)
+                j.stage(base + 0x2000, block);
+        });
+        ScopedWriteSet stale(*engine, mappings, capture, desc);
+        stale.stage(labels, first);
+        stale.stage(labels + 8, second);
+        store(labels + 8, tick);
+        const auto changed = pages();
+        fails("stale_scoped_write_target", [&] { stale.commit(); });
+        check(pages() == changed && capture == pristine);
+        store(labels + 8, sentinel);
+
+        ScopedWriteSet journal(*engine, mappings, capture, desc);
+        journal.stage(labels, first);
+        journal.stage_scratch(2, scratch, 0);
+        journal.stage(labels, second);
+        journal.stage_scratch(2, scratch, 1);
+        check(journal.size() == 4 && journal.bytes() == 24 && pages() == before);
+        journal.commit();
+        auto expected = before;
+        std::copy(second.begin(), second.end(), expected[0].begin() + (labels - base));
+        expected[0][scratch - base] = 1;
+        check(pages() == expected && capture == pristine);
+        fails("closed_scoped_write_set", [&] { journal.commit(); });
+    }
+    {
         constexpr uint64_t cx = base + 0x1000, uc = base + 0x1100, sh = base + 0x1200;
         constexpr uint64_t code = base + 0x2000;
         constexpr std::array<uint32_t, 4> context{0x1b6, 0x8000, 0x203, 0x01234567};
@@ -405,6 +487,79 @@ int main() try {
         capture_state(nested);
         check(nested.resources.size() == 3 && exact(nested, pred, uint64_t{0}) &&
               exact(nested, child, uc_packet) && exact(nested, uc, config));
+
+        // Register a generated scalar broadcast, then drive two dispatches
+        // through the paused capture, graphics planner and journal together.
+        using namespace runtime::live_profile;
+        constexpr uint64_t scalar = base + 0x2800, dst = base + 0x3000;
+        constexpr uint32_t value = 0x13579bdf, vcc = 106;
+        constexpr std::array<uint32_t, 9> kernel{
+            0xd746u << 16, 8u | (134u << 9) | (256u << 18),
+            0xf4200000u | (vcc << 6) | (4u / 2), 125u << 25,
+            0xbf8c0000u | 0xc07f, (63u << 25) | (1u << 17) | (1u << 9) | vcc,
+            0xe0000000u | (4u << 18) | (1u << 13), (128u << 24) | (1u << 8), 0xbf810000u};
+        metadata[17] = sizeof(kernel);
+        metadata[22] = 0;
+        metadata[24] = 0x20c;
+        metadata[26] = 0x20d;
+        metadata[27] = 0;
+        store(header, metadata);
+        store(code, kernel);
+        services::ScopedShader compute;
+        check(!compute.create(engine->memory(), slot + 64, header, code, owned));
+        store(sh, std::array<uint32_t, 12>{0x20c, uint32_t(code >> 8), 0x20d, uint32_t(code >> 40),
+                                          0x207, 64, 0x208, 1, 0x209, 1, 0x213, 0x90});
+        store(scalar, value);
+        store(labels, sentinel);
+        auto page_bytes = [&] {
+            std::array<uint8_t, page> bytes{};
+            engine->read(base, bytes);
+            return bytes;
+        };
+        for (uint32_t example : {4u, 3u, 2u, 1u}) {
+            const auto y = example == 2 ? 2u : 1u;
+            std::array<uint32_t, 43> stream{
+                0xc0036300, uint32_t(sh), uint32_t(sh >> 32), 0x80000000, 6,
+                0xc0087600, 0x240, uint32_t(dst), (4u << 16) | uint32_t(dst >> 32), 64, 0x14204,
+                uint32_t(scalar), (16u << 16) | uint32_t(scalar >> 32), 1, 0x4dfac,
+                0xc0031500, 1, 1, 1, 0x41, 0xc0031500, 1, y, 1, 0x41,
+                0xc0021018, 7, 2, 0, 0xc004105c, 7, 2, 1, 13, 0,
+                0xc0064900, 0x528, 0x42000000, uint32_t(labels), uint32_t(labels >> 32), 77, 0, 0};
+            if (example == 4) {
+                std::rotate(stream.begin() + 20, stream.begin() + 25, stream.begin() + 35);
+            } else if (example == 3) {
+                store(sh + 48, std::array<uint32_t, 2>{0x204, 1});
+                stream[4] = 7;
+            }
+            auto capture = capture_releases(stream, stream.size());
+            std::vector<ScopedDispatchState> states;
+            capture_scoped_state(*engine, mappings, compute, desc, capture, owned, &states);
+            const auto units = plan_scoped_graphics(capture.commands.words, dcb);
+            check(states.size() == 2 && exact(capture, scalar, value) && exact(capture, code, kernel));
+            const auto pristine = capture;
+            auto expected = page_bytes();
+            ScopedWriteSet writes(*engine, mappings, capture, desc);
+            auto stage = [&] { return stage_scoped_graphics(capture, units, states, writes, [] { return tick; }); };
+            if (example != 1) {
+                bool failed = false;
+                try { (void)stage(); }
+                catch (const std::runtime_error& e) {
+                    failed = std::string_view(e.what()) == (example == 2 ? "unsupported_scoped_compute_layout" : "unsupported_scoped_graphics_state");
+                }
+                check(failed && page_bytes() == expected && capture == pristine);
+                continue;
+            }
+            const auto staged_frame = stage();
+            check(staged_frame.handle == 7 && staged_frame.index == 2 && staged_frame.argument == 13 &&
+                  staged_frame.sync.interrupt && staged_frame.sync.releases == 1 && page_bytes() == expected);
+            writes.commit();
+            std::array<uint32_t, 64> filled;
+            filled.fill(value);
+            const uint64_t signal = 77;
+            std::memcpy(expected.data() + (dst - base), filled.data(), sizeof(filled));
+            std::memcpy(expected.data() + (labels - base), &signal, sizeof(signal));
+            check(page_bytes() == expected && capture == pristine);
+        }
     }
     check(!engine->began_execution());
     return 0;

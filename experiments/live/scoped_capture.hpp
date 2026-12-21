@@ -12,11 +12,21 @@
 #include <cstring>
 
 namespace ps5::runtime::live_profile {
+struct ScopedDispatchState {
+    size_t offset;
+    std::array<uint32_t, scoped_extra_words> code;
+    std::array<uint32_t, 16> user;
+    std::array<bool, 16> present;
+    std::array<uint32_t, 3> threads;
+    uint32_t resource2;
+};
+
 // Capture the paused input state, never the result of a predicate or a dispatch.
 // A consumer must account for all earlier writes before using these snapshots.
 inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap& mappings,
                                  const services::ScopedShader& shaders, uint64_t descriptor,
-                                 gpu::SubmissionCapture& capture, auto&& owned) {
+                                 gpu::SubmissionCapture& capture, auto&& owned,
+                                 std::vector<ScopedDispatchState>* dispatches = nullptr) {
     using Words = std::span<const uint32_t>;
     using Shader = services::Shader;
     enum class Kind { table, child, predicate, header, code, constant };
@@ -59,7 +69,10 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
     std::array<uint32_t, 16> user{};
     std::array<bool, 16> present{};
     std::array<uint32_t, 3> threads{};
+    uint32_t resource2{};
+    std::vector<ScopedDispatchState> states;
     auto write_sh = [&](uint32_t reg, uint32_t value) {
+        if (reg == 0x213) resource2 = value;
         if (reg >= 0x207 && reg <= 0x209) threads[reg - 0x207] = value;
         if (reg >= 0x240 && reg < 0x240 + user.size()) {
             user[reg - 0x240] = value;
@@ -107,6 +120,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 kernel = nullptr;
                 present.fill(false);
                 threads.fill(0);
+                resource2 = 0;
                 stream = stream.subspan(12);
                 continue;
             }
@@ -115,8 +129,12 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
             const auto p = stream.first(size);
             stream = stream.subspan(size);
             if (op == 0x15 && kernel) {
-                // Snapshot only unconditional loads. Predicate-dependent volume
-                // reads require the executor's ordered view of earlier writes.
+                // These snapshots may feed execution only if no write aliases them.
+                if (!child && dispatches) {
+                    if (states.size() >= gpu::max_submission_resources)
+                        throw std::runtime_error("scoped_capture_work_limit");
+                    states.push_back({size_t(p.data() - root.data()), *kernel, user, present, threads, resource2});
+                }
                 using K = ScopedExtraKernel;
                 const auto extra = decode_scoped_extra(*kernel);
                 const bool rgba = decode_scoped_image_store(*kernel);
@@ -181,5 +199,6 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
     };
     scan(scan, root, false);
     capture.resources.swap(staged);
+    if (dispatches) dispatches->swap(states);
 }
 }

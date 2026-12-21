@@ -1,0 +1,177 @@
+#pragma once
+
+#include "gpu/submission.hpp"
+#include "services/scoped_map.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <iterator>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace ps5::runtime::live_profile {
+// One paused submission, one publication attempt. CPU copies only. No guest
+// code may run between decoding, snapshot collection and publication.
+class ScopedWriteSet {
+    struct Write {
+        uint64_t address;
+        size_t offset, size;
+    };
+    cpu::Engine& engine;
+    const services::ScopedMap& mappings;
+    gpu::WordBuffer commands;
+    std::vector<gpu::BufferRange> immutable;
+    std::vector<Write> writes;
+    std::vector<uint8_t> original, pending;
+    std::map<uint64_t, size_t> spans;
+    std::vector<bool> scratch_nops;
+    bool closed{};
+
+    static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
+        return n && m && (a >= b ? a - b < m : b - a < n);
+    }
+    size_t command_bytes() const { return commands.words.size() * sizeof(uint32_t); }
+
+    void check_target(uint64_t address, size_t n) const {
+        if (!address || !n || address > UINT64_MAX - n || !mappings.owns_virtual(address, n) ||
+            !engine.gpu_readable(address, n) || !engine.gpu_writable(address, n))
+            throw std::runtime_error("invalid_scoped_write_target");
+    }
+
+    // Only a real packet boundary authorizes the fixed scratch NOP. A NOP
+    // tag embedded in another packet's payload must not grant write access.
+    void check_scratch(size_t offset, uint64_t address) {
+        const auto& words = commands.words;
+        if (scratch_nops.empty()) {
+            scratch_nops.resize(words.size());
+            for (size_t i = 0; i < words.size();) {
+                const auto h = words[i];
+                if (h == 0xffff1000u || h >> 30 == 2) {
+                    ++i;
+                    continue;
+                }
+                const size_t count = 2 + ((h >> 16) & 0x3fffu);
+                if (h >> 30 != 3 || count > words.size() - i)
+                    throw std::runtime_error("invalid_scoped_packet");
+                scratch_nops[i] = h == 0xc0081000u;
+                i += count;
+            }
+        }
+        if (offset >= words.size() || !scratch_nops[offset] || address < commands.address ||
+            address % 4 || (address - commands.address) / 4 <= offset ||
+            (address - commands.address) / 4 >= offset + 10)
+            throw std::runtime_error("invalid_scoped_scratch_target");
+    }
+
+    void begin() {
+        if (closed) throw std::runtime_error("closed_scoped_write_set");
+        closed = true; // A failed stage invalidates the entire plan.
+    }
+    void append(uint64_t address, std::span<const uint8_t> data, bool scratch) {
+        const auto n = data.size();
+        if (n > gpu::max_submission_bytes - pending.size())
+            throw std::runtime_error("scoped_write_budget");
+        check_target(address, n);
+        if (!scratch && overlaps(address, n, commands.address, command_bytes()))
+            throw std::runtime_error("scoped_write_command_alias");
+        for (const auto& r : immutable)
+            if (overlaps(address, n, r.address, r.bytes))
+                throw std::runtime_error("scoped_write_input_alias");
+
+        // Identical ranges may be written repeatedly in issue order. All
+        // original snapshots are taken before any guest byte changes.
+        auto next = spans.lower_bound(address);
+        if (next != spans.end() && next->first == address) {
+            if (next->second != n) throw std::runtime_error("partial_scoped_write_overlap");
+        } else {
+            if ((next != spans.end() && next->first - address < n) ||
+                (next != spans.begin() && address - std::prev(next)->first < std::prev(next)->second))
+                throw std::runtime_error("partial_scoped_write_overlap");
+            spans.emplace_hint(next, address, n);
+        }
+        const auto off = pending.size();
+        original.resize(off + n);
+        if (engine.memory().read(address, std::span(original).subspan(off, n)) != cpu::CopyResult::ok)
+            throw std::runtime_error("unreadable_scoped_write_target");
+        pending.insert(pending.end(), data.begin(), data.end());
+        writes.push_back({address, off, n});
+        closed = false;
+    }
+
+public:
+    ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
+                   const gpu::SubmissionCapture& capture, uint64_t descriptor)
+        : engine(cpu), mappings(owners) {
+        gpu::validate_submission(capture);
+        if (capture.origin != gpu::Origin::live || !descriptor || descriptor % 8 ||
+            descriptor > UINT64_MAX - 16 || !capture.commands.address)
+            throw std::runtime_error("invalid_scoped_write_submission");
+        commands = capture.commands;
+        if (!owners.owns_virtual(commands.address, command_bytes()) ||
+            !engine.gpu_readable(commands.address, command_bytes()) ||
+            overlaps(commands.address, command_bytes(), descriptor, 16))
+            throw std::runtime_error("invalid_scoped_write_submission");
+        immutable.push_back({descriptor, 16});
+        for (const auto* w : {&capture.vertex, &capture.fragment})
+            if (!w->words.empty()) immutable.push_back({w->address, w->words.size() * sizeof(uint32_t)});
+        for (const auto& r : capture.resources) immutable.push_back({r.address, r.bytes.size()});
+    }
+    ScopedWriteSet(const ScopedWriteSet&) = delete;
+    ScopedWriteSet& operator=(const ScopedWriteSet&) = delete;
+
+    size_t size() const { return writes.size(); }
+    size_t bytes() const { return pending.size(); }
+
+    void stage(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        append(address, data, false);
+    }
+    void stage_scratch(size_t nop_word_offset, uint64_t address, uint32_t value) {
+        static_assert(std::endian::native == std::endian::little);
+        begin();
+        check_scratch(nop_word_offset, address);
+        append(address, std::bit_cast<std::array<uint8_t, 4>>(value), true);
+    }
+
+    void commit() {
+        begin();
+        auto& memory = engine.memory();
+        std::vector<uint8_t> live(command_bytes());
+        if (!mappings.owns_virtual(commands.address, live.size()) ||
+            !engine.gpu_readable(commands.address, live.size()) ||
+            memory.read(commands.address, live) != cpu::CopyResult::ok ||
+            std::memcmp(live.data(), commands.words.data(), live.size()))
+            throw std::runtime_error("stale_scoped_commands");
+        for (const auto& w : writes) {
+            check_target(w.address, w.size);
+            live.resize(w.size);
+            if (memory.read(w.address, live) != cpu::CopyResult::ok ||
+                std::memcmp(live.data(), original.data() + w.offset, w.size))
+                throw std::runtime_error("stale_scoped_write_target");
+        }
+        size_t attempted = 0;
+        try {
+            for (const auto& w : writes) {
+                ++attempted;
+                if (memory.write(w.address, std::span(pending).subspan(w.offset, w.size)) != cpu::CopyResult::ok)
+                    throw std::runtime_error("scoped_write_failed");
+            }
+        } catch (...) {
+            bool restored = true;
+            while (attempted) {
+                const auto& w = writes[--attempted];
+                try {
+                    if (memory.write(w.address, std::span(original).subspan(w.offset, w.size)) != cpu::CopyResult::ok)
+                        restored = false;
+                } catch (...) { restored = false; }
+            }
+            if (!restored) throw std::runtime_error("scoped_write_rollback_failed");
+            throw;
+        }
+    }
+};
+}

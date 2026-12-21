@@ -2,6 +2,7 @@
 #include "scoped_packets.hpp"
 #include "scoped_dma.hpp"
 #include "scoped_indirect.hpp"
+#include "scoped_child_draw.hpp"
 #include "scoped_graphics_plan.hpp"
 #include "services/memory.hpp"
 #include <algorithm>
@@ -74,6 +75,79 @@ void predicated_jump() {
 }
 
 // Validate only the ordered packet plan. No guest writes or DMA are executed.
+void child_draw() {
+    using W = uint32_t;
+    using Words = std::vector<W>;
+    auto check = [](bool pass) {
+        if (!pass) throw std::runtime_error("child_draw_test");
+    };
+    gpu::SubmissionCapture capture{};
+    capture.origin = gpu::Origin::generated;
+    capture.queue_id = capture.sequence = 1;
+    capture.submit_pc = 0x800;
+    capture.commands = {0x1000, {0xc0022000, 0x31100, 0x2000, 0,
+                                 0xc0023f01, 0x3000, 0, 0x0f200000,
+                                 0xc0022000, 0x1100, 0, 0}};
+    auto put = [&](uint64_t address, const Words& words) {
+        auto& item = capture.resources.emplace_back();
+        item.address = address;
+        item.bytes.resize(4 * words.size());
+        std::memcpy(item.bytes.data(), words.data(), item.bytes.size());
+    };
+    Words cx{0, 0x60, 0x200, 0x70, 0x202, 0xcc0000, 0x10, 3, 0x2f8, 0,
+             0x12, 100, 0x13, 200, 0x14, 100, 0x15, 200, 0x1a, 1, 0x1b, 2, 0x1c, 1, 0x1d, 2};
+    Words sh{0x80, 123, 0x80, 456}, uc{0x242, 17};
+    Words body{0xc0031068, 3, 0, 0, 0, 0xc0001000, 0, 0xc0004600, 0x2c,
+               0xc0039f00, 0x4000, 0, 0x80000000, W(cx.size()/2),
+               0xc0036300, 0x5000, 0, 0x80000000, W(sh.size()/2),
+               0xc0036400, 0x6000, 0, 0x80000000, W(uc.size()/2),
+               0xc0002f00, 1, 0xc0012d00, 3, 2, 0xc0011068, 2, 0};
+    put(0x2000, {1, 0});
+    put(0x3000, body);
+    put(0x4000, cx);
+    put(0x5000, sh);
+    put(0x6000, uc);
+    capture.commands.words[7] |= W(body.size());
+    const auto jump = scoped_predicated_jump(capture.commands.words);
+    ScopedChildState parent;
+    parent.shader[0x80] = 1;
+    parent.user_config[0x241] = 5;
+    const auto result = scoped_noop_child(capture, jump, parent);
+    check(result.instances == 1 && result.shader.at(0x80) == 456 && result.user_config.at(0x241) == 5 &&
+          result.user_config.at(0x242) == 17 && !result.context_pushed && parent.shader.at(0x80) == 1);
+    auto reject = [&](const gpu::SubmissionCapture& input, const ScopedChildState& inherited) {
+        try { (void)scoped_noop_child(input, jump, inherited); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("unproven_child_accepted");
+    };
+    auto mutate = [&](size_t index, size_t offset, W value) {
+        auto copy = capture;
+        auto& bytes = copy.resources.at(index).bytes;
+        check((offset+1)*4 <= bytes.size());
+        std::memcpy(bytes.data()+offset*4, &value, 4);
+        reject(copy, parent);
+    };
+    mutate(1, 1, 1); // push without clear
+    mutate(1, 6, 1); // unknown NOP data
+    mutate(1, 12, 0);
+    mutate(1, 13, 12); // subrange of a larger table
+    mutate(1, 27, 6);
+    mutate(1, 30, 3);
+    mutate(2, 1, 0x64); // copy
+    mutate(2, 3, 0x72); // depth enabled
+    mutate(2, 5, 0xcc0020); // fast clear elimination
+    mutate(2, 7, 7); // multisampling
+    mutate(2, 15, 101); // depth base
+    mutate(2, 25, 1); // stencil high base
+    mutate(3, 0, 8); // bound pixel shader
+    mutate(4, 1, 4);
+    parent.context_pushed = true;
+    reject(capture, parent);
+    parent.context_pushed = false;
+    parent.shader[8] = 0;
+    reject(capture, parent);
+}
+
 void graphics_sync() {
     constexpr uint64_t target = packet + (20 + 2) * 4;
     constexpr uint32_t lo = uint32_t(target), hi = uint32_t(target >> 32);
@@ -337,6 +411,7 @@ void exercise(cpu::Engine& engine) {
 }
 
 int main() try {
+    child_draw();
     graphics_sync();
     predicated_jump();
     auto engine = cpu::unicorn();

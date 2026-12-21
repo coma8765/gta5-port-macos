@@ -19,7 +19,9 @@ inline constexpr std::array<std::string_view, 5> scoped_video_nids{
 class ScopedVideo {
     services::VideoOut port;
     services::VideoBuffers buffers;
-    uint64_t blank_count{}, last_counter{};
+    uint64_t flip_count{}, last_counter{}, last_argument{};
+    uint32_t current_index{UINT32_MAX};
+    bool graphics_started{};
 
     static std::array<uint64_t, 2> stack_args(cpu::GuestMemory& memory, uint64_t rsp) {
         std::array<uint8_t, 16> bytes{};
@@ -37,12 +39,38 @@ public:
     // VideoOutDriver.cpp:824-841. A blank flip has no image or buffer
     // ticket. The synchronous scoped queue uses its retirement timestamp.
     uint32_t blank_handle() const {
-        return port.lookup(1) && blank_count != UINT64_MAX ? 1 : 0;
+        return port.lookup(1) && flip_count != UINT64_MAX ? 1 : 0;
     }
     void retire_blank(uint64_t ticks) {
         if (!blank_handle()) throw std::runtime_error("invalid_blank_flip");
-        ++blank_count;
+        current_index = UINT32_MAX;
+        last_argument = 0;
+        ++flip_count;
         last_counter = ticks;
+    }
+
+    // The first graphics submission starts from known empty shader state.
+    // Do not assume a reset for later submissions.
+    bool fresh_graphics() const { return !graphics_started; }
+    void validate_first_flip(cpu::Engine& engine, const services::ScopedMap& mappings,
+                             uint32_t handle, uint32_t index) const {
+        const auto* group = registration(handle);
+        if (graphics_started || !handle || blank_handle() != handle || !group || index >= group->addresses.size())
+            throw std::runtime_error("invalid_scoped_surface_flip");
+        const auto attr = std::bit_cast<std::array<uint32_t,20>>(group->attribute);
+        const uint64_t width = attr[3], height = attr[4];
+        const uint64_t size = attr[1] ? (attr[5] ? attr[5] : width) * height * 4
+                                     : ((width + 127) / 128) * ((height + 127) / 128) * 65536;
+        const auto address = group->addresses[index];
+        if (!size || !mappings.owns_virtual(address, size) || !engine.gpu_readable(address, size))
+            throw std::runtime_error("unowned_scoped_surface");
+    }
+    void retire_validated_flip(uint32_t index, uint64_t argument, uint64_t ticks) noexcept {
+        graphics_started = true;
+        current_index = index;
+        last_argument = argument;
+        last_counter = ticks;
+        ++flip_count;
     }
 
     // AnyPS5 DcbState/src/Display.cpp and Acb/src/Control.cpp share this packet.
@@ -85,6 +113,7 @@ public:
             if (!port.lookup(handle)) return 0x8029000bu;
             if (index >= 4) throw std::runtime_error("invalid_video_buffer_index");
             if (index != 0 || !buffers.lookup(handle)) return 0x80290001u;
+            if (current_index != UINT32_MAX) return 0x80290009u;
             buffers = {};
             return 0;
         }
@@ -95,9 +124,9 @@ public:
             if (nid != close && !r.rsi) return invalid_address;
             if (!port.lookup(handle)) return invalid_handle;
             if (nid == close) {
-                // No retirement path owns registered buffers in this profile.
+                // A port cannot close while a group is registered.
                 if (buffers.lookup(handle)) return busy;
-                blank_count = last_counter = 0;
+                flip_count = last_counter = last_argument = 0;
                 port = {};
                 return 0;
             }
@@ -113,12 +142,12 @@ public:
                 return write(std::array<uint32_t, 12>{2, 1, 3});
             }
             std::array<uint64_t, 16> status{};
-            status[0] = blank_count;
+            status[0] = flip_count;
             constexpr auto hz = services::Counter::frequency();
             status[1] = (last_counter / hz) * 1000000 + (last_counter % hz) * 1000000 / hz;
-            status[3] = blank_count ? 0 : UINT64_MAX; // Only argument zero is supported.
+            status[3] = flip_count ? last_argument : UINT64_MAX;
             status[5] = last_counter;
-            status[7] = UINT32_MAX; // currentBuffer = BLANK (-1)
+            status[7] = current_index;
             return write(status);
         }
         if (nid == services::video_attribute_nid) {
@@ -153,6 +182,6 @@ public:
         throw std::runtime_error("invalid_scoped_video_call");
     }
 
-    template<class A> void checkpoint(A& ar) { ar(port, buffers, blank_count, last_counter); }
+    template<class A> void checkpoint(A& ar) { ar(port, buffers, flip_count, last_counter, last_argument, current_index, graphics_started); }
 };
 }
