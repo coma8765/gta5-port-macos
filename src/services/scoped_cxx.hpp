@@ -31,6 +31,13 @@ public:
         ar(pending, initialized, heap_api, heap_finalize, exits, active, depth, sync);
         if (depth > active.size() || exits.size() > exit_limit)
             throw std::runtime_error("checkpoint_cxx_state");
+        for (size_t i = 0; i < depth; ++i) {
+            const auto address = active[i].address;
+            if (!address || address % 8 || address > limit - 8)
+                throw std::runtime_error("checkpoint_cxx_state");
+            for (size_t j = 0; j < i; ++j)
+                if (active[j].address == address) throw std::runtime_error("checkpoint_cxx_state");
+        }
     }
 
     struct Exit {
@@ -137,7 +144,8 @@ private:
     uint64_t heap_finalize{};
     std::vector<loader::Segment> segments;
     std::vector<Exit> exits;
-    std::array<uint64_t, 64> active{};
+    struct Guard { uint64_t address, owner; };
+    std::array<Guard, 64> active{};
     size_t depth{};
     ScopedCxxSync sync;
 
@@ -186,18 +194,27 @@ private:
     uint64_t guard(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto word = read<uint64_t>(memory, r.rdi);
         if (nid == guard_acquire_nid) {
+            for (size_t i = 0; i < depth; ++i) {
+                if (active[i].address != r.rdi) continue;
+                if (active[i].owner != r.fs && (word & 0xffff) == 0x100)
+                    throw std::runtime_error("scoped_lock_wait");
+                throw std::runtime_error("scoped_guard_busy");
+            }
             if (word & 0xff) return 0;
-            if ((word & 0xff00) || depth == active.size() ||
-                std::find(active.begin(), active.begin() + depth, r.rdi) != active.begin() + depth)
+            if ((word & 0xff00) || depth == active.size())
                 throw std::runtime_error("scoped_guard_busy");
             store(memory, r.rdi, word | 0x100);
-            active[depth++] = r.rdi;
+            active[depth++] = {r.rdi, r.fs};
             return 1;
         }
-        if (!depth || active[depth - 1] != r.rdi || (word & 0xffff) != 0x100)
+        // Other threads can enter guards between this thread's acquire and release.
+        size_t end = depth;
+        while (end && active[end - 1].owner != r.fs) --end;
+        if (!end || active[end - 1].address != r.rdi || (word & 0xffff) != 0x100)
             throw std::runtime_error("invalid_scoped_guard_owner");
         store(memory, r.rdi, (word & ~uint64_t{0xffff}) | (nid == guard_release_nid));
-        --depth;
+        for (size_t i = end; i < depth; ++i) active[i - 1] = active[i];
+        active[--depth] = {};
         return r.rax;
     }
 };
