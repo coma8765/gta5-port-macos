@@ -23,6 +23,7 @@ inline constexpr std::string_view attr_init = "dQHWEsJtoE4", attr_type = "mDmgMO
     mutex_unlock = "2Z+PpY6CaJg", mutex_destroy = "ltCfaGr2JGE",
     rw_init = "ytQULN-nhL4", rw_read = "iGjsr1WAtI0", rw_write = "sIlRvQqsN2Y",
     rw_unlock = "EgmLo6EWgso", rw_destroy = "1471ajPzxh0",
+    condattr_init = "mKoTx03HRWA", condattr_destroy = "dJcuQVn6-Iw",
     cond_init = "0TyVk4MSLt0", cond_destroy = "RXXqi4CtF8w",
     cond_signal = "2MOy+rUfuhQ", cond_broadcast = "mkx2fVhNMsg", cond_wait = "Op8TBGY5KHg",
     cond_timedwait = "27bAgiJmOh0";
@@ -35,8 +36,17 @@ inline constexpr std::array aliases{
     Alias{"1FGvU0i9saQ", attr_protocol}, Alias{"smWEktiyyG0", attr_destroy},
     Alias{"cmo1RIYva9o", mutex_init}, Alias{"9UK1vLZQft4", mutex_lock},
     Alias{"upoVrzMHFeE", mutex_try}, Alias{"tn3VlD0hG60", mutex_unlock},
-    Alias{"2Of0f+3mhhE", mutex_destroy}, Alias{"aI+OeCz8xrQ", thread_self}
+    Alias{"2Of0f+3mhhE", mutex_destroy}, Alias{"aI+OeCz8xrQ", thread_self},
+    Alias{"2Tb92quprl0", cond_init}, Alias{"g+PZd2hiacg", cond_destroy},
+    Alias{"kDh-NfxgMtE", cond_signal}, Alias{"JGgj7Uvrl+A", cond_broadcast},
+    Alias{"WKAXJ4XBPQ4", cond_wait},
+    Alias{"m5-2bsNfv7s", condattr_init}, Alias{"waPcxYiR3WA", condattr_destroy}
 };
+constexpr std::string_view operation(std::string_view nid) {
+    for (const auto& alias : aliases)
+        if (alias.kernel == nid) return alias.posix;
+    return nid;
+}
 }
 
 inline constexpr auto scoped_posix_nids = [] {
@@ -92,7 +102,7 @@ inline uint32_t scoped_scheduler(std::string_view nid, cpu::GuestMemory& memory,
 // interpreted as host addresses, or priority scheduling. The guest owns an
 // eight-byte slot. Its opaque token is valid only at its original address.
 class ScopedPosix {
-    enum class Kind { attribute, mutex, rwlock, condition };
+    enum class Kind { attribute, mutex, rwlock, condition, condition_attribute };
     enum Type : uint32_t { error_check = 1, recursive, normal, adaptive };
     enum Error : uint32_t { permission = 1, deadlock = 11, no_memory = 12, fault = 14,
                             busy = 16, invalid = 22, again = 35 };
@@ -200,19 +210,37 @@ class ScopedPosix {
                                 std::chrono::nanoseconds(ns - now.tv_nsec);
             }
         }
-        if (condition && !slot) return invalid;
-        if (nid == cond_init) {
-            if (slot % 8) return fault;
-            if (r.rsi) {
+        if ((condition || nid == condattr_destroy) && !slot) return invalid;
+        // AnyPS5 Pthread/src/Cond.cpp:190,227-268. The only supported
+        // attribute is the default realtime clock. CondInit consumes it
+        // by value, so destroying its slot cannot invalidate a condition.
+        if (nid == condattr_destroy) {
+            uint64_t handle{};
+            if (!read(memory, slot, handle)) return fault;
+            const auto it = entries.find(slot);
+            if (!handle || it == entries.end() || it->second.kind != Kind::condition_attribute ||
+                it->second.token != handle) return invalid;
+            if (!write(memory, slot, 0)) return fault;
+            entries.erase(it);
+            return 0;
+        }
+        if (nid == cond_init || nid == condattr_init) {
+            if (!slot || slot % 8) return fault;
+            if (nid == cond_init && r.rsi) {
                 uint64_t handle{};
                 if (!read(memory, r.rsi, handle)) return fault;
-                if (handle) return invalid; // Only default condition attributes are modeled.
+                const auto attr = entries.find(r.rsi);
+                if (attr == entries.end()) {
+                    if (handle) return invalid;
+                } else if (attr->second.kind != Kind::condition_attribute || attr->second.token != handle)
+                    return invalid;
             }
+            const auto kind = nid == cond_init ? Kind::condition : Kind::condition_attribute;
             auto it = entries.find(slot);
-            if (it == entries.end()) return create(memory, slot, Kind::condition, {});
-            // The pinned initializer replaces an existing condition. Never
+            if (it == entries.end()) return create(memory, slot, kind, {});
+            // The pinned initializer replaces an existing handle. Never
             // replace another object's slot or retire a mismatched token.
-            if (it->second.kind != Kind::condition || in_use(slot)) return busy;
+            if (it->second.kind != kind || in_use(slot)) return busy;
             uint64_t current{};
             if (!read(memory, slot, current)) return fault;
             if (current != it->second.token) return invalid;

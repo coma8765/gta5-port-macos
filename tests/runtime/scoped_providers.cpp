@@ -640,6 +640,23 @@ int main() try {
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
     stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
     const auto actual = scoped_profile(nullptr);
+    {
+        const auto dep = std::ranges::find_if(actual.native_dependencies, [](const auto& item) {
+            return item.library == "libkernel" && item.dependency == "libkernel.prx";
+        });
+        check(dep != actual.native_dependencies.end(), "kernel aliases unavailable");
+        std::set<uint64_t> locations;
+        auto check_trap = [&](std::string_view nid) {
+            const auto it = std::ranges::find(dep->exports, nid, &NativeExport::nid);
+            check(it != dep->exports.end() && it->address && locations.insert(it->address).second,
+                  "missing or overlapping pthread trap");
+        };
+        for (const auto& alias : services::scoped_posix::aliases) {
+            check_trap(alias.kernel);
+            check(services::scoped_posix::operation(alias.kernel) == alias.posix, "kernel pthread alias");
+        }
+        check_trap(scoped_usleep_nid);
+    }
     auto check_audio = [&](std::string_view name, const auto& ids) {
         const auto dep = std::ranges::find(actual.native_dependencies, name, &NativeDependency::library);
         check(dep != actual.native_dependencies.end() && dep->dependency == "libSceAudioOut.prx" &&

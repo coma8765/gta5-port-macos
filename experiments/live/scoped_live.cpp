@@ -1,5 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
+#include "scoped_stream.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
@@ -429,7 +430,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.commands.scalar(progress.command_words);
                     progress.commands.add(capture.commands.words.data(), progress.command_words * sizeof(uint32_t));
                 }
-                if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture, video.registration(1));
+                if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture, video.registration(1), video.fresh_graphics());
                 if (progress.capture_path) {
                     std::vector<ScopedDispatchState> states;
                     try {
@@ -463,9 +464,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.saved = true;
                     throw std::runtime_error("scoped_submission_pending_execution");
                 }
-                const auto clock_ticks = [] {
+                const auto clock_ticks = [&] {
                     const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
-                    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+                    const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+                    if (progress.stream) progress.stream->clock(tick);
+                    return tick;
                 };
                 const auto descriptor = compute ? regs.rsi : regs.rdi;
                 const auto& words = capture.commands.words;
@@ -515,6 +518,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;
                 ++progress.retired_submissions;
+                if (progress.stream) progress.stream->retire();
                 value = 0;
             } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
                        nid == agc_suspend_point_nid) {
@@ -756,14 +760,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = mappings.release_direct(engine, direct, regs.rdi, regs.rsi);
                     progress.mapped_bytes = mappings.mapped_bytes();
                 } else value = direct.dispatch(nid, engine.memory(), regs);
-            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid)) {
-                value = posix.dispatch(nid, engine.memory(), regs, regs.fs);
-                if (!value && (nid == services::scoped_posix::cond_signal ||
-                               nid == services::scoped_posix::cond_broadcast))
+            } else if (b.required.module == "libkernel.prx" &&
+                       (std::ranges::count(services::scoped_posix_nids, nid) ||
+                        std::ranges::count(services::scoped_pthread_nids, nid))) {
+                const auto op = services::scoped_posix::operation(nid);
+                value = op == nid ? posix.dispatch(nid, engine.memory(), regs, regs.fs)
+                                  : posix.dispatch_kernel(nid, engine.memory(), regs, regs.fs);
+                if (!value && (op == services::scoped_posix::cond_signal ||
+                               op == services::scoped_posix::cond_broadcast))
                     schedule.notify_conditions(posix);
-            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
-                value = posix.dispatch_kernel(nid, engine.memory(), regs, regs.fs);
-            else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
+            } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
                 value = cxx.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
                      regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx)) {
@@ -837,7 +843,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
                 reason != "equeue_would_block") throw;
             if (reason == "scoped_cond_release" &&
-                (nid == services::scoped_posix::cond_wait || nid == services::scoped_posix::cond_timedwait))
+                (services::scoped_posix::operation(nid) == services::scoped_posix::cond_wait ||
+                 nid == services::scoped_posix::cond_timedwait))
                 schedule.sleep_on_condition(event, progress.caller, posix.condition_deadline(regs.fs));
             else if (reason == "equeue_would_block" && !regs.r8)
                 schedule.sleep_on_queue(event, progress.caller);
@@ -889,7 +896,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services7-resolver/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services8-cond/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else
