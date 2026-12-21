@@ -19,6 +19,8 @@
 
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
 #include "smem_live_wrapper.hpp"
+#elif defined(PS5_SOURCE_SMEM_COLLECTOR)
+#include "runtime/smem_contract.hpp"
 #endif
 
 namespace ps5::runtime {
@@ -185,7 +187,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     // The optional cache stores only the reduction, keyed by the complete
     // immutable inputs captured again by provenance at this boundary.
     auto* paused_frame = optimize_capture ? &status.paused_frame : nullptr;
-#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+#if defined(PS5_PRIVATE_SMEM_COLLECTOR) || defined(PS5_SOURCE_SMEM_COLLECTOR)
     const bool full_frame_capture = recording != nullptr;
 #else
     constexpr bool full_frame_capture = false;
@@ -251,19 +253,25 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         status.geometry_reason = geometry_reason;
     }
     status.verified = true;
-#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+#if defined(PS5_PRIVATE_SMEM_COLLECTOR) || defined(PS5_SOURCE_SMEM_COLLECTOR)
     if (recording) {
         CaptureTimer timer(timing, &LiveCpuTiming::descriptor_us);
         try {
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+            auto collected = smem::collect(engine, direct_memory, capture, dynamic_agc_state, authority);
+            status.frame_descriptor_ranges = collected.range_count;
+#else
             auto collected = paused_frame
                 ? anyps5::smem::stage_live_smem_with_frame(
                     engine, direct_memory, capture, dynamic_agc_state, authority, &**paused_frame)
                 : anyps5::smem::stage_live_smem(engine, direct_memory, capture, dynamic_agc_state, authority);
             gpu::validate_submission(collected.capture, gpu::runtime_layout(collected.capture.origin));
             status.frame_descriptor_ranges = collected.ranges.ranges.size();
+#endif
             capture = std::move(collected.capture);
         } catch (const gpu::Error& error) {
             status.frame_descriptor_reason = error.reason;
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
         } catch (const anyps5::smem::CollectorError& error) {
             using enum anyps5::smem::Failure;
             switch (error.reason) {
@@ -283,6 +291,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             const auto match = std::ranges::find(reasons, std::string_view(error.what()));
             status.frame_descriptor_reason = match == reasons.end()
                 ? "full_frame_descriptor_capture_failed" : *match;
+#endif
         } catch (...) {
             status.frame_descriptor_reason = "full_frame_descriptor_capture_failed";
         }

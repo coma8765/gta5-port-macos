@@ -237,3 +237,31 @@ fragment storage fallback. The fallback validates the immutable submission
 once per pass and resolves each draw’s current shader and descriptors.
 Guest bytes, ownership and visibility are checked again at each capture.
 Unset the variable or set it to `0` for the control path.
+
+### Source SMEM collector qualification
+
+The source collector is opt-in. Keep the usual Unicorn and Vorbis inputs.
+The helper can build this configuration without a private collector bundle.
+
+```sh
+unset PS5_PRIVATE_SMEM_COLLECTOR
+PS5_SOURCE_SMEM_COLLECTOR=ON JOBS=2 tools/build_live_window.sh build-source
+cmake --build build-source --parallel 2 --target dynamic_vertex_capture_engine_test \
+  smem_plan_test smem_ranges_test smem_qualification_test
+ctest --test-dir build-source --no-tests=error --output-on-failure \
+  -R '^runtime\.(dynamic_vertex_capture_engine|smem_plan|smem_ranges|smem_qualification)$'
+```
+
+For a manual CMake configuration add `-DPS5_SOURCE_SMEM_COLLECTOR=ON
+-DPS5_PRIVATE_SMEM_COLLECTOR:PATH=` to the normal live flags. Selecting
+both collectors is an error. To return to the private build, set the source
+option to OFF and supply the private directory again.
+
+During live draw recording the collector checks the paused DCB, reduces
+the current register stream and plans fragment scalar reads. Geometry
+and compute fills retain their own validation. Every requested view must
+resolve in the staged capture before publication. A failed proof sets
+the descriptor failure reason and prevents live continuation, even if
+legacy diagnostic enrichment succeeds. Offline inputs cannot authorize
+guest reads. Scope qualification to the programs and frames actually
+validated. Passing the synthetic controls alone does not establish gameplay.

@@ -5,6 +5,9 @@
 #include "runtime/agc_fragment_storage.hpp"
 #include "runtime/bounded.hpp"
 #include "runtime/session.hpp"
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+#include "runtime/smem_contract.hpp"
+#endif
 #include "gpu/primitive_views.hpp"
 #include "../gpu/alpha_fixture.hpp"
 #include "../gpu/batch_shaders.hpp"
@@ -875,7 +878,7 @@ void test_legacy_enrichment_survives_phase_prefix_alias() {
             "prefix failure was not reported independently of capture authority");
     require(recording.enriched.has_value() && !recording.reason,
             recording.reason ? recording.reason : "legacy fallback did not enrich the capture");
-#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+#if defined(PS5_PRIVATE_SMEM_COLLECTOR) || defined(PS5_SOURCE_SMEM_COLLECTOR)
     require(status.frame_descriptor_reason && !status.frame_descriptor_ranges &&
                 std::string_view(status.frame_descriptor_reason) == "missing_fragment_user_count",
             "collector failure was not isolated from legacy enrichment");
@@ -890,7 +893,7 @@ void test_legacy_enrichment_survives_phase_prefix_alias() {
             "legacy capture reported a full phase prefix");
 }
 
-#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+#if defined(PS5_PRIVATE_SMEM_COLLECTOR) || defined(PS5_SOURCE_SMEM_COLLECTOR)
 void test_enabled_collector_captures_paused_descriptor() {
     Fixture f(true, true, 0x6010, true);
     DrawInputRecording recording;
@@ -1065,7 +1068,7 @@ void test_paused_frame_reuse() {
     require(invalid_b.paused_frame.has_value(), "missing reused frame");
     expect_rejection(checked, nullptr);
     expect_rejection(reused, &*invalid_b.paused_frame);
-#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+#if defined(PS5_PRIVATE_SMEM_COLLECTOR) || defined(PS5_SOURCE_SMEM_COLLECTOR)
     // This fixture has no fragment-pair user-data register for the fallback.
     constexpr auto expected = "missing_register";
 #else
@@ -1151,7 +1154,7 @@ void test_frame_cache_uses_fresh_authority_and_resources() {
             "cache bypassed current draw input validation");
 }
 
-#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+#if defined(PS5_PRIVATE_SMEM_COLLECTOR) || defined(PS5_SOURCE_SMEM_COLLECTOR)
 void test_cached_collector_uses_current_draw_words() {
     Fixture f(true, true, 0x6010, true);
     const auto second = f.base + 0x10200;
@@ -1166,6 +1169,63 @@ void test_cached_collector_uses_current_draw_words() {
         f.state, &reused_recording, false, {}, nullptr, true);
     require(a.verified && b.verified && a.frame_descriptor_ranges == 2 && b.frame_descriptor_ranges == 2 &&
             checked == reused, "collector reuse changed per-draw descriptor capture");
+}
+#endif
+
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+void test_source_collector_revalidates_each_submission() {
+    Fixture f(true, true, 0x6010, true);
+    DynamicFrameCache cache;
+    const auto address = f.base + 0x10100;
+    for (gpu::Word first : {1u, 9u}) {
+        const std::array<gpu::Word, 4> words{first, 2, 3, 4};
+        put(f.engine, address, words);
+        auto reference = f.capture;
+        auto reused = f.capture;
+        DrawInputRecording a, b;
+        const auto checked = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders,
+            reference, f.state, &a);
+        const auto cached = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders,
+            reused, f.state, &b, false, {}, nullptr, true, &cache);
+        require(checked.verified && cached.verified && cached.paused_frame &&
+                !checked.frame_descriptor_reason && !cached.frame_descriptor_reason &&
+                checked.frame_descriptor_ranges == 1 && cached.frame_descriptor_ranges == 1 &&
+                reference == reused && a.enriched == b.enriched,
+                "collector changed the submission during frame reuse");
+        const auto staged = std::ranges::find(reused.resources, address, &gpu::Resource::address);
+        const auto expected = std::bit_cast<std::array<uint8_t, sizeof(words)>>(words);
+        require(staged != reused.resources.end() && std::ranges::equal(staged->bytes, expected),
+                "collector retained stale descriptor bytes");
+    }
+}
+
+void test_source_collector_rejects_stale_authority() {
+    Fixture f(true, true, 0x6010, true);
+    DynamicVertexAuthority authority{};
+    require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+            "missing collector authority");
+    const auto original = f.capture;
+    const auto collect = [&](const DynamicVertexAuthority& auth) {
+        return smem::collect(f.engine, f.direct, f.capture, f.state, auth);
+    };
+    require(collect(authority).range_count == 1, "invalid collector control");
+    const auto reject = [&](const DynamicVertexAuthority& auth, std::string_view reason) {
+        try {
+            (void)collect(auth);
+        } catch (const gpu::Error& error) {
+            require(error.reason == reason && f.capture == original, "unexpected collector rejection");
+            return;
+        }
+        throw std::runtime_error("collector accepted stale authority");
+    };
+    auto stale = authority;
+    ++stale.generation;
+    reject(stale, "unverified_dcb");
+    put(f.engine, dcb + 24, authority.down + 4);
+    reject(authority, "unverified_dcb");
+    put(f.engine, dcb + 24, authority.down);
+    put(f.engine, authority.up - sizeof(gpu::Word), f.capture.commands.words.back() ^ 1u);
+    reject(authority, "stale_command_capture");
 }
 #endif
 
@@ -1265,9 +1325,13 @@ int main() {
         test_first_draw_scalar_failure_preserves_geometry_capture();
         test_first_draw_scalar_positive();
         test_legacy_enrichment_survives_phase_prefix_alias();
-#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+#if defined(PS5_PRIVATE_SMEM_COLLECTOR) || defined(PS5_SOURCE_SMEM_COLLECTOR)
         test_enabled_collector_captures_paused_descriptor();
         test_cached_collector_uses_current_draw_words();
+#endif
+#ifdef PS5_SOURCE_SMEM_COLLECTOR
+        test_source_collector_revalidates_each_submission();
+        test_source_collector_rejects_stale_authority();
 #endif
         test_retained_tiled_sample();
         test_resumed_linear_capture();
