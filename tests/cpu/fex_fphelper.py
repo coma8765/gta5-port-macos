@@ -32,7 +32,7 @@ for enabled, inline, finite in (("0", "0", "0"), ("0", "0", "1"), ("1", "0", "0"
     for seq, (name, helpers, refused) in cases.items():
         cost, native, fallback, count = (b-a for a, b in zip(frames[seq], frames[seq+1]))
         legacy = name in ("two_reads", "fault", "legacy", "packed", "packed_pd")
-        if (inline == "1" and name.startswith("div_")) or (finite == "1" and legacy):
+        if (inline == "1" and name.startswith("div_")) or (enabled == finite == "1" and legacy):
             if (native, fallback, count) != (2 + helpers, refused, 0) or (
                     name not in ("fault", "div_fault") and cost != 3 + helpers):
                 raise RuntimeError(f"inline {name} {cost=} {native=} {fallback=} {count=}")
