@@ -440,12 +440,17 @@ private:
             switch (opcode) {
             case 0x54:
                 return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM
-            case 0x58: case 0x59: case 0x5e:
+            case 0x5b: case 0x5c: case 0x5f: case 0xc2:
+                return (op[prefix - 1] & 4) != 0;
+            case 0x58: case 0x59:
+                if ((op[prefix - 1] & 7) == 4) return true;
+                [[fallthrough]];
+            case 0x5e:
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
             case 0x10: case 0x11: case 0x13: case 0x16: case 0x28: case 0x29:
-            case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:
-            case 0x71: case 0x75: case 0x76: case 0x77:
-            case 0x7e: case 0x7f: case 0xc6: case 0xd4: case 0xd6: case 0xd7: case 0xdb: case 0xdf:
+            case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:
+            case 0x71: case 0x72: case 0x73: case 0x75: case 0x76: case 0x77:
+            case 0x7e: case 0x7f: case 0xc6: case 0xd2: case 0xf2: case 0xd4: case 0xd6: case 0xd7: case 0xdb: case 0xdf:
             case 0xeb: case 0xef: case 0xfa: case 0xfc: case 0xfd: case 0xfe:
                 return true;
             default:
@@ -462,7 +467,7 @@ private:
         case 3:
             return opcode == 0x00 || opcode == 0x01 || opcode == 0x04 || opcode == 0x05 ||
                    opcode == 0x18 || opcode == 0x21 || opcode == 0x0c || opcode == 0x14 || opcode == 0x16 ||
-                   opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b;
+                   opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
         default:
             return false;
         }
