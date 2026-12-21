@@ -1,4 +1,8 @@
 #include "gpu/shader/rdna.hpp"
+#include "gpu/shader/procedural_msl.hpp"
+#include "gpu/shader/color_program_msl.hpp"
+#include "procedural_fixture.hpp"
+#include "color_fixture.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -33,7 +37,35 @@ static void rejects(std::span<const Word> code, std::size_t offset, std::string_
     throw std::runtime_error("accepted invalid shader");
 }
 
+static void rounding() {
+    // llvm-mc -triple=amdgcn -mcpu=gfx1010 -show-encoding
+    auto uv = procedural_fixture;
+    uv[23] = 0x7e18430c; // v_trunc_f32_e32 v12, v12
+    const auto p = decode_procedural(uv);
+    p.validate_inputs({2,4,-0.5f},{1,1});
+    require(emit_procedural(p).find(" = trunc(r") != std::string::npos, "missing trunc");
+
+    auto color = color_fixture;
+    color[42] = 0x7e204710; // v_rndne_f32_e32 v16, v16
+    const auto c = decode_color_program(color);
+    c.validate_inputs({2,4,-0.5f},{1,1,1,1},{1,1});
+    require(emit_color_program(c).find(" = rint(r") != std::string::npos, "missing rint");
+
+    for (Word invalid : {0x7e1842f9u, 0x7e184b0cu}) { // SDWA or adjacent opcode
+        uv[23] = invalid;
+        try {
+            decode_procedural(uv);
+        } catch (const Error& error) {
+            require(error.offset == 23 && std::string_view(error.reason) == "unsupported_procedural_unary",
+                    "wrong VOP1 diagnostic");
+            continue;
+        }
+        throw std::runtime_error("unsupported VOP1 form accepted");
+    }
+}
+
 int main() try {
+    rounding();
     auto code = kernel;
     const auto program = decode_rdna(code);
     code.fill(0);

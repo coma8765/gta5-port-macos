@@ -240,9 +240,8 @@ inline ColorProgram color_detail::decode(std::span<const Word> code, std::size_t
                 if (ext >> 8 != 0x1606) throw Error{"invalid_color_sdwa", pc-1};
                 value = node(ceil,node(negative,read(ext & 255)));
             } else {
-                if (src < 256 || (second != 0x20 && second != 0x22 && second != 0x24))
-                    throw Error{"invalid_color_unary", at};
-                value = node(second == 0x20 ? fraction : second == 0x22 ? ceil : floor, read(src-256));
+                const auto unary = graph_detail::rounding_op(second,src,at,"invalid_color_unary");
+                value = node(unary,read(src-256));
             }
         } else if (src == 249) {
             const Word ext = take(), lo = ext & 255;

@@ -15,8 +15,8 @@ inline Resource compute_kernel(const SubmissionCapture& capture, const CommandEv
     // Each decoder checks the registered program, grid and descriptors.
     switch (cmd.require(0x2e12)) {
     case 0x402c0081: return offline_clear(capture, cmd);
-    case 0x402c0040: case 0x402c0080: return offline_fill(capture, cmd);
-    case 0x402c00c1: return offline_upload(capture, cmd);
+    case 0x402c0040: case 0x402c0080: return offline_fill_metal(capture, cmd);
+    case 0x402c00c1: return offline_upload_metal(capture, cmd);
     default: throw Error{"unsupported_compute_layout", cmd.offset};
     }
 }

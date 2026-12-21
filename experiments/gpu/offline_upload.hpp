@@ -249,7 +249,7 @@ inline Plan prepare(const SubmissionCapture& capture, const CommandEvent& cmd) {
 
 // One 8x8 wave. EXEC only shrinks, so every currently active lane has
 // all vector definitions proven by the straight-line decoder above.
-inline void execute(const Plan& plan, Resource& result, std::vector<bool>& written,
+inline void execute(const Plan& plan, auto store_lane, std::vector<bool>& written,
                     Word gx, Word gy, Word gz) {
     using enum Instruction::Kind;
     using Mask = uint64_t;
@@ -319,11 +319,13 @@ inline void execute(const Plan& plan, Resource& result, std::vector<bool>& writt
                 const size_t pixel = (size_t(layer)*plan.height + row)*plan.pitch + col;
                 check(!written[pixel], "ambiguous_upload_store");
                 written[pixel] = true;
+                Word rgba = 0;
                 for (Word c = 0; c < 4; ++c) {
                     const auto channel = v[y+c][i];
                     check(channel <= 255, "upload_format_conversion");
-                    result.bytes[pixel*4+c] = uint8_t(channel);
+                    rgba |= channel << (8*c);
                 }
+                store_lane(i, pixel, rgba);
             });
             break;
         }
@@ -337,16 +339,21 @@ inline void inspect_upload(const SubmissionCapture& capture, const CommandEvent&
     (void)upload_detail::prepare(capture, cmd);
 }
 
+Resource offline_upload_metal(const SubmissionCapture&, const CommandEvent&);
+
 // Standalone reference for uncompressed 3D RGBA8_UINT uploads. The original
 // storage is copied, including all padding and texels untouched by the shader.
 inline Resource offline_upload(const SubmissionCapture& capture, const CommandEvent& cmd) {
     const auto plan = upload_detail::prepare(capture, cmd);
     Resource result{plan.target, {plan.backing.begin(), plan.backing.end()}};
     std::vector<bool> written(plan.backing.size()/4);
+    auto store_lane = [&](Word, size_t pixel, Word rgba) {
+        std::memcpy(result.bytes.data()+pixel*4, &rgba, 4);
+    };
     for (Word z = 0; z < plan.nz; ++z)
         for (Word y = 0; y < plan.ny; ++y)
             for (Word x = 0; x < plan.nx; ++x)
-                upload_detail::execute(plan, result, written, x, y, z);
+                upload_detail::execute(plan, store_lane, written, x, y, z);
     return result;
 }
 }

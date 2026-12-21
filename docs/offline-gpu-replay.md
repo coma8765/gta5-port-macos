@@ -148,8 +148,8 @@ selection checks registered code and descriptors. The supported subset covers
 
 * Metal image clears with a CPU packing check for single-texel RGBA8 UNORM,
   R32 UINT, RGBA8 UINT and RGBA16 FLOAT targets
-* CPU reference fills of indexed 32-bit buffers and single-texel R8 UINT images
-* Bounded GFX10.3 integer shader execution for pitched RGBA8 UINT 3D uploads
+* Metal fills with scalar verification of indexed 32-bit buffers and single-texel R8 UINT images
+* Checked GFX10.3 to Metal translation for pitched RGBA8 UINT 3D uploads
   and the aligned single-texel tiled case
 
 Strict replay carries register and instance state forward on the same queue
@@ -315,3 +315,5 @@ continuous recording. Service counts at retirement differed between runs,
 and a separate run from an earlier checkpoint used different allocation
 addresses. These checks establish replay equivalence for each recording,
 without establishing identical live scheduling across checkpoint restores.
+
+See the [shader matrix and Metal integration contract](shader-matrix.md) for checkpoint comparisons.
