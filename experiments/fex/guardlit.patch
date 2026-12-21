@@ -124,7 +124,7 @@
 -      auto Src = Op->Header.Args[1 + I];
 +      auto Src = Op->Header.Args[I + (Checked->GuardLiteral ? 0 : 1)];
        if (std::countr_zero(Bits) < 32) str(GetReg(Src).X(), SP, I * 16);
-@@ -137,2 +164,8 @@
+@@ -137,3 +164,9 @@
    BindOrRestart(&Trap);
 +  if (Checked->GuardLiteral) {
 +    // All literal edges arrive with the same run pointer in TMP3.
@@ -133,3 +133,4 @@
 +    str(TMP1, TMP3, offsetof(RunState, GuardExit));
 +  }
    IR::IROp_Break Exit{};
+   Exit.Reason = {.ErrorRegister = 0, .Signal = Core::FAULT_SIGTRAP, .TrapNumber = X86State::X86_TRAPNO_BP, .si_code = 0};
