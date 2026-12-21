@@ -781,6 +781,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = services::scoped_memory(nid, heap, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
+            else if (pc == wcscpy_trap && b.required.module == "libc.prx" && nid == services::wcscpy_nid)
+                value = services::fallback_libc(nid, engine.memory(), regs);
+            else if (pc == swprintf_trap && b.required.module == "libc.prx" && nid == services::swprintf_nid)
+                value = services::guest_swprintf(engine.memory(), regs);
             else if (pc == srand_trap && b.required.module == "libc.prx" && nid == services::srand_nid) {
                 random.seed(uint32_t(regs.rdi));
                 value = regs.rax;

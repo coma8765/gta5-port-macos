@@ -885,6 +885,12 @@ int main() try {
           formatter->address % 16 == 0 &&
           std::ranges::count(libc_dep->exports, formatter->address, &NativeExport::address) == 1,
           "vsnprintf needs a unique primary libc slot");
+    for (const auto& [nid, trap] : std::array{std::pair{services::wcscpy_nid, wcscpy_trap},
+                                              std::pair{services::swprintf_nid, swprintf_trap}}) {
+        const auto wide = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(wide != libc_dep->exports.end() && wide->address == trap &&
+              std::ranges::count(libc_dep->exports, nid, &NativeExport::nid) == 1, "wide libc primary trap");
+    }
     const auto primary_seed = std::ranges::find(libc_dep->exports, services::srand_nid, &NativeExport::nid);
     check(primary_seed != libc_dep->exports.end() && primary_seed->address == srand_trap,
           "primary srand binding");
