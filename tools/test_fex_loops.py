@@ -39,7 +39,7 @@ def exercise(chain, regions):
         return subprocess.run(command, env=env, stderr=subprocess.PIPE, text=True,
                               check=True, timeout=10).stderr.splitlines()
 
-    totals = rank(run(None, None, chain, "--coverage"), None, None)
+    totals = rank(run(None, None, chain, "--loop-total"), None, None)
     if (0x190008, 0x190000, "jcc", 78, 2) not in totals:
         raise RuntimeError("incorrect lifetime backedge counts")
     for start in (1, 2):

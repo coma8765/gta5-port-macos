@@ -25,7 +25,8 @@ auto state(const Exit& e) {
 int main(int argc, char** argv) {
     auto ref = unicorn(), trial = fexcore();
     const bool prefix = argc == 2 && std::string_view(argv[1]) == "--prefix";
-    if (argc == 2 && (prefix || std::string_view(argv[1]) == "--coverage" ||
+    const bool lifetime = argc == 2 && std::string_view(argv[1]) == "--loop-total";
+    if (argc == 2 && (prefix || lifetime || std::string_view(argv[1]) == "--coverage" ||
                       std::string_view(argv[1]) == "--coverage-guarded")) {
         // Two consecutive unsupported instructions at the same sites for
         // more than 16 iterations. Every following ADD/SUB/JNZ must be native.
@@ -62,6 +63,16 @@ int main(int argc, char** argv) {
             if (state(a) != state(b)) throw std::runtime_error("coverage state mismatch");
             return b;
         };
+        if (lifetime) {
+            // A bounded launch has no frame reports. Exercise that path
+            // independently of the later budget and checkpoint probes.
+            for (unsigned i = 0; i < 2; ++i) {
+                auto result = compare(code, 512);
+                if (result.reason != Reason::service || result.state.rdx != 40)
+                    throw std::runtime_error("lifetime loop exit");
+            }
+            return 0;
+        }
         trial->profile_frame(1);
         compare(code, 512);
         compare(code + 96, 512); // Warm a coarse translation before delayed activation.
