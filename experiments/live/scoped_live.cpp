@@ -591,6 +591,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)
                 value = scoped_detail::protect_image(engine, plan, regs);
+            else if (const auto query = services::agc_size_query(b, pc))
+                value = services::agc_size(*query, regs);
             else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid) {
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
                 if (!value) progress.agc_version = uint32_t(regs.rsi);

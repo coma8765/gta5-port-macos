@@ -317,9 +317,8 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
         return {&binding, scalar->service, scalar->operation, true, true};
     for (const auto& entry : libc_and_platform)
         if (entry.match(binding, pc)) return {&binding, entry.service, 0, true, false};
-    for (size_t i = 0; i < services::progression_imports.size(); ++i)
-        if (services::progression_binding(binding, pc, i))
-            return {&binding, Service::progression_fallback, i, true, false};
+    if (const auto index = services::progression_index(binding, pc))
+        return {&binding, Service::progression_fallback, *index, true, false};
     return {&binding, std::nullopt};
 }
 
@@ -875,6 +874,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::progression_fallback:
             return run([&](const auto& args) -> uint64_t {
                 const auto& entry = services::progression_imports.at(import.operation);
+                if (entry.size_query) return services::agc_size(*entry.size_query, args);
                 if (entry.event) return offline_events.call(uds, engine.memory(), *entry.event, args);
                 return services::fallback_libc(entry.nid, engine.memory(), args);
             });
