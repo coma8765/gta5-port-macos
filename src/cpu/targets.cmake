@@ -304,6 +304,16 @@ if(PS5_FEXCORE)
             ps5_continuous_case(fex_guardcache)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" admission
                 REGEX "^#define FEXCORE_CHECKED_ADMISSION_V1 ")
+            file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" restored
+                REGEX "^#define FEXCORE_CHECKED_RAM_INLINE_V1 ")
+            if(admission AND restored)
+                foreach(case IN ITEMS raminline ramlive adjacent guardlit entryfast fastcut regcut cutmask checkpage vecproof)
+                    ps5_continuous_case(fex_${case})
+                endforeach()
+                add_test(NAME cpu.continuous_fex_coldmem COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/fex_coldmem.py" "$<TARGET_FILE:fex_alignpath_test>")
+                set_tests_properties(cpu.continuous_fex_coldmem PROPERTIES TIMEOUT 30)
+            endif()
             if(admission)
                 ps5_continuous_case(fex_admit)
             endif()

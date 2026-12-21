@@ -1,0 +1,37 @@
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index e2def7b..ebbf994 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -50,2 +50,8 @@ struct CheckedRun {
+   uint64_t CutIndex{};
++  // Dispatch-private negative filter. Keep this beside the hot reservation
++  // fields. Zero addresses are disabled, collisions require exact checks.
++  uint64_t CheckpointPages{~uint64_t{0}};
++  static bool CheckPageEnabled();
++  static constexpr unsigned PageBit(uint64_t PC) { return (PC >> 12) & 63; }
++  static constexpr uint64_t PageMask(uint64_t PC) { return PC ? uint64_t{1} << PageBit(PC) : 0; }
+   uint64_t FaultAddress{}, FaultWidth{}, FaultPermission{}, CompiledBlocks{};
+@@ -84,2 +90,23 @@ struct CheckedRun {
+   bool FastGuards{}; // immutable translation policy, requires PrefixPolls
++#define FEXCORE_CHECKED_RAM_INLINE_V1 1
++  bool RAMInline{}; // fixed before translation
++  uint64_t RAMInlineSites{}; // translation count only
++  bool GuardLiteral{}; // fixed at dispatcher creation, requires FastGuards
++#define FEXCORE_CHECKED_RAM_LIVE_V1 1
++#define FEXCORE_CHECKED_VECTOR_PROOFS_V1 1
++  bool VectorProofs{};
++#define FEXCORE_CHECKED_DIVSS_V1 1
++  bool InlineDivSS{};
++  uint64_t VectorGuardElisions{}, VectorDirtyElisions{}; // translation sites only
++  bool RAMLive{}; // immutable translation policy, requires RAMInline
++  uint64_t RAMLiveSites{}; // translations with deferred state on the miss edge
++  bool CutMask{};
++  // The adapter supplies at most 1024 instructions per dispatch. A full
++  // reservation leaves the upper word zero. Every interior suffix of an
++  // eligible block maps to a distinct bit there, including suffix 32.
++  bool MaskedPrefix(uint64_t Count) const {
++    return CutMask && Count >= 2 && Count <= 33;
++  }
++  bool RegisterCut{}; // With x24 cuts, CutIndex holds the withheld dispatch budget.
++  bool FastCut{}; // fixed at dispatcher creation, requires fast prefix guards
+ #define FEXCORE_CHECKED_ADMISSION_V1 1

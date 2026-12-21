@@ -1,0 +1,566 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index a74613a..b2fac02 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -80,2 +80,13 @@ $end_info$
+
++bool FEXCore::HLE::CheckedRun::CheckPageEnabled() {
++  static const bool Enabled = [] {
++    const auto On = [](const char* Name) {
++      const char* Value = std::getenv(Name);
++      return Value && Value[0] == '1' && !Value[1];
++    };
++    return On("PS5_FEX_ENTRY_FAST") && On("PS5_FEX_CHECKPAGE");
++  }();
++  return Enabled;
++}
++
+ namespace FEXCore::Context {
+@@ -382,2 +393,10 @@ void ContextImpl::HandleCallback(FEXCore::Core::InternalThreadState* Thread, uin
+ void ContextImpl::ExecuteThread(FEXCore::Core::InternalThreadState* Thread) {
++  // Stop and Service are fixed for this dispatch, unlike cancellation.
++  // Refresh even on warm re-entry with the same compiled guest address.
++  if (HLE::CheckedRun::CheckPageEnabled() && SyscallHandler) {
++    if (auto* Run = SyscallHandler->GetCheckedRun()) {
++      Run->CheckpointPages = Run->PageMask(Run->Stop) | Run->PageMask(Run->Service);
++    }
++  }
++
+   // Anchor the trusted Thread for this host thread so Arm64JITCore::ExitFunctionLink (a static entry
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 02d0180..7951e77 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -114,3 +114,23 @@ void Dispatcher::EmitDispatcher() {
+   HLE::CheckedRun* BudgetRun = nullptr;
++  HLE::CheckedRun* CutRun = nullptr;
+ #if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCHITECTURE_arm64ec)
++  const char* FastCut = std::getenv("PS5_FEX_FASTCUT");
++  if (FastCut && std::strcmp(FastCut, "1") == 0 && CTX->Config.Is64BitMode() &&
++      CTX->SyscallHandler && CTX->SyscallHandler->GetOSABI() == HLE::SyscallOSABI::OS_GENERIC) {
++    auto* Run = CTX->SyscallHandler->GetCheckedRun();
++    if (Run && !Run->Admit && Run->FastGuards && Run->PrefixPolls && !Run->PrecisePolls) {
++      CutRun = Run;
++      Run->FastCut = true;
++      std::fprintf(stderr, "FEX_FASTCUT 1\n");
++    }
++  }
++  const char* Literal = std::getenv("PS5_FEX_GUARDLIT");
++  if (Literal && std::strcmp(Literal, "1") == 0 && CTX->Config.Is64BitMode() &&
++      CTX->SyscallHandler && CTX->SyscallHandler->GetOSABI() == HLE::SyscallOSABI::OS_GENERIC) {
++    auto* Run = CTX->SyscallHandler->GetCheckedRun();
++    if (Run && !Run->Admit && Run->FastGuards && Run->PrefixPolls && !Run->PrecisePolls) {
++      Run->GuardLiteral = true;
++      std::fprintf(stderr, "FEX_GUARDLIT 1\n");
++    }
++  }
+   const char* Option = std::getenv("PS5_FEX_BUDGETREG");
+@@ -121,2 +141,9 @@ void Dispatcher::EmitDispatcher() {
+       BudgetRun->BudgetRegister = true;
++      const char* RegCut = std::getenv("PS5_FEX_REGCUT");
++      if (CutRun == BudgetRun && RegCut && std::strcmp(RegCut, "1") == 0) {
++        BudgetRun->RegisterCut = true;
++        const char* Mask = std::getenv("PS5_FEX_CUTMASK");
++        BudgetRun->CutMask = Mask && std::strcmp(Mask, "1") == 0;
++        std::fprintf(stderr, "FEX_REGCUT 1\n");
++      }
+       std::fprintf(stderr, "FEX_BUDGETREG 1\n");
+@@ -153,2 +180,11 @@ void Dispatcher::EmitDispatcher() {
+     ldr(REG_CHECKED_BUDGET, TMP1, 0);
++    if (BudgetRun->RegisterCut) str(ARMEmitter::XReg::zr, TMP1, offsetof(HLE::CheckedRun, CutIndex));
++  }
++  // The adapter supplies a live byte for this ExecuteThread interval.
++  // Refresh its address on every dispatch, including after a refill.
++  // Never bake the address into compiled code or cache the byte itself.
++  if (CutRun) {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&CutRun->Cancelled));
++    ldr(TMP1, TMP1, 0);
++    str(TMP1, STATE_PTR(CpuStateFrame, State.CheckedCancel));
+   }
+@@ -332,4 +368,11 @@ void Dispatcher::EmitDispatcher() {
+     ThreadStopHandlerAddress = GetCursorAddress<uint64_t>();
++    if (CutRun) str(ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.CheckedCancel));
+     if (BudgetRun) {
+       LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&BudgetRun->Remaining));
++      if (BudgetRun->RegisterCut) {
++        // Every exit, including a fault before a checkpoint, has already
++        // refunded its unexecuted suffix. Restore withheld budget once.
++        ldr(TMP2, TMP1, offsetof(HLE::CheckedRun, CutIndex));
++        add(ARMEmitter::Size::i64Bit, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, TMP2);
++      }
+       str(REG_CHECKED_BUDGET, TMP1, 0);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 50704e4..a23a130 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -983,2 +983,3 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   PendingGuards.clear();
++  GuardRunLiteral = {}; // Discard fixups from abandoned buffers.
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 149de9a..145e078 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -140,2 +140,3 @@ private:
+   };
++  ARMEmitter::ForwardLabel GuardRunLiteral {};
+   fextl::vector<PendingGuard> PendingGuards;
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index fcb7533..a561afb 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -15,2 +15,3 @@ $end_info$
+ #include "Interface/IR/RegisterAllocationData.h"
++#include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+@@ -162,2 +163,96 @@ DEF_OP(LoadRegister) {
+
++DEF_OP(CheckedReserve) {
++  using State = HLE::CheckedRun;
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  const auto Op = IROp->C<IR::IROp_CheckedReserve>();
++  const auto Base = GetReg(Op->Run);
++  const auto Bad = GetReg(Node);
++  const bool Register = CTX->SyscallHandler->GetCheckedRun()->BudgetRegister;
++  static_assert(offsetof(State, Service) == offsetof(State, Stop) + 8);
++  static const bool Reported = [] {
++    std::fprintf(stderr, "FEX_ENTRY_FAST 1\n");
++    return true;
++  }();
++  (void)Reported;
++
++  // Do not set NZCV. The first guest instruction can consume all incoming
++  // flags. Keep the original budget as the interior cut, even on wraparound.
++  const bool Filter = State::CheckPageEnabled() && (Op->GuestPC & 4095) + Op->Span <= 4096;
++  if (Filter) {
++    static const bool ReportedPage = [] {
++      std::fprintf(stderr, "FEX_CHECKPAGE 1\n");
++      return true;
++    }();
++    (void)ReportedPage;
++    ldr(TMP4, Base, offsetof(State, CheckpointPages));
++  }
++  ldr(TMP3, Base, offsetof(State, Cancelled));
++  if (!Register) ldr(TMP1, Base, offsetof(State, Remaining));
++  const auto Remaining = Register ? REG_CHECKED_BUDGET : TMP1;
++  ldarb(TMP3.W(), TMP3);
++  if (Op->Count == 1) {
++    // No interior guard or cold prefix calculation consumes a cut.
++    static const bool ReportedSingle = [] {
++      std::fprintf(stderr, "FEX_SINGLE_ENTRY 1\n");
++      return true;
++    }();
++    (void)ReportedSingle;
++  } else if (!CTX->SyscallHandler->GetCheckedRun()->RegisterCut) {
++    if (CTX->SyscallHandler->GetCheckedRun()->FastCut) str(Remaining, STATE, offsetof(Core::CPUState, CheckedCut));
++    else str(Remaining, Base, offsetof(State, CutIndex));
++  }
++  if (CTX->SyscallHandler->GetCheckedRun()->MaskedPrefix(Op->Count)) {
++    // The adapter starts each dispatch with at most 1024 instructions.
++    // The sign bit is the short-reservation predicate. Preserve a copy
++    // for the page filter, which may OR checkpoint hits into TMP2.
++    sub(X, TMP2, Remaining, Op->Count);
++    mov(Remaining, TMP2);
++  } else {
++    sub(X, TMP2, Remaining, 1);
++    bic(X, TMP2, TMP2, Remaining); // bit 63 iff Remaining == 0
++    sub(X, Remaining, Remaining, Op->Count);
++  }
++  if (!Register) str(Remaining, Base, offsetof(State, Remaining));
++
++  if (Filter) {
++    // The mask load overlaps the cancel dependency. On a negative test,
++    // only TBZ and the usual final ORR remain. Keep TMP2's short-budget
++    // bit live across exact checks. Bad can alias Base after LDP.
++    ARMEmitter::ForwardLabel Finish {};
++    (void)tbz(TMP4, State::PageBit(Op->GuestPC), &Finish);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP4, Base, offsetof(State, Stop));
++    LoadConstant(X, Bad, Op->GuestPC);
++    sub(X, TMP1, TMP1, Bad);
++    sub(X, TMP4, TMP4, Bad);
++    for (auto Distance : {TMP1, TMP4}) {
++      sub(X, Bad, Distance, Op->Span);
++      bic(X, Bad, Bad, Distance);
++      orr(X, TMP2, TMP2, Bad);
++    }
++    (void)Bind(&Finish);
++    orr(X, Bad, TMP3, TMP2, ARMEmitter::ShiftType::LSR, 63);
++    return;
++  }
++
++  // Read both checkpoints once. Bad can alias Base after the last load.
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP4, Base, offsetof(State, Stop));
++  orr(X, Bad, TMP3, TMP2, ARMEmitter::ShiftType::LSR, 63);
++  ARMEmitter::ForwardLabel Done {};
++  orr(X, TMP2, TMP1, TMP4);
++  (void)cbz(X, TMP2, &Done);
++
++  // For 0 < Span < 4096, bit 63 of (D - Span) & ~D is set exactly
++  // when unsigned D < Span. Addresses below GuestPC wrap out of range.
++  LoadConstant(X, TMP2, Op->GuestPC);
++  sub(X, TMP1, TMP1, TMP2);
++  sub(X, TMP4, TMP4, TMP2);
++  sub(X, TMP2, TMP1, Op->Span);
++  bic(X, TMP2, TMP2, TMP1);
++  sub(X, TMP3, TMP4, Op->Span);
++  bic(X, TMP3, TMP3, TMP4);
++  orr(X, TMP2, TMP2, TMP3);
++  orr(X, Bad, Bad, TMP2, ARMEmitter::ShiftType::LSR, 63);
++  (void)Bind(&Done);
++}
++
+ DEF_OP(ReadCheckedBudget) {
+@@ -166,2 +261,27 @@ DEF_OP(ReadCheckedBudget) {
+
++DEF_OP(BiasCheckedBudget) {
++  constexpr auto X = ARMEmitter::Size::i64Bit;
++  const auto* Op = IROp->C<IR::IROp_BiasCheckedBudget>();
++  const auto Delta = GetReg(Op->Delta);
++  const auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  LoadConstant(X, TMP1, reinterpret_cast<uint64_t>(&Run->CutIndex));
++  if (Op->Masked) {
++    // For a nonempty short prefix the new reservation is -d, d=1..32.
++    // Rotate by -d to select bit d mod 32. Store the *full* difference
++    // from the ordinary reservation, so all suffix refunds and the final
++    // dispatch restore still use exact 64-bit arithmetic. An empty prefix
++    // immediately takes the existing rejection/refund path.
++    sub(X, TMP2, REG_CHECKED_BUDGET, Delta);
++    LoadConstant(X, TMP3, 1);
++    rorv(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP2);
++    bfi(X, TMP2, TMP3, 32, 32);
++    sub(X, TMP3, REG_CHECKED_BUDGET, TMP2);
++    str(TMP3, TMP1, 0);
++    mov(REG_CHECKED_BUDGET, TMP2);
++    return;
++  }
++  str(Delta.X(), TMP1, 0);
++  sub(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Delta);
++}
++
+ DEF_OP(AdjustCheckedBudget) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index ee3861d..7a2d0c5 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -217,2 +217,8 @@ void Arm64JITCore::EmitRAMMisses(uint64_t EntryRIP) {
+   BindOrRestart(&Trap);
++  if (Checked->GuardLiteral) {
++    // All literal edges arrive with the same run pointer in TMP3.
++    // Snapshot restores use only fixed guest registers, TMP1 and VTMP1.
++    LoadConstant(X, TMP1, 2);
++    str(TMP1, TMP3, offsetof(RunState, GuardExit));
++  }
+   IR::IROp_Break Exit{};
+@@ -227,3 +233,3 @@ DEF_OP(CheckedGuard) {
+   // ForwardLabel owns code addresses, never references into this vector.
+-  // Both branches are emitted before another push can move the label.
++  // All branches are emitted before another push can move the label.
+   PendingGuards.push_back({Op, {}});
+@@ -233,3 +239,49 @@ DEF_OP(CheckedGuard) {
+   // No host NZCV writes: even a following ADC/Jcc sees the original flags.
+-  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, GetReg(Op->Run), offsetof(RunState, Cancelled));
++  const auto* Run = CTX->SyscallHandler->GetCheckedRun();
++  if (Run->FastCut) {
++    // Independent STATE-relative loads. Check the freshly acquired byte
++    // and the exact 64-bit index separately, without touching guest NZCV.
++    constexpr auto X = ARMEmitter::Size::i64Bit;
++    ldr(TMP1, STATE, offsetof(Core::CPUState, CheckedCancel));
++    if (Run->MaskedPrefix(Op->Index + Op->Suffix)) {
++      static const bool Reported = [] {
++        std::fprintf(stderr, "FEX_CUTMASK 1\n");
++        return true;
++      }();
++      (void)Reported;
++      ldarb(TMP1.W(), TMP1);
++      cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
++      tbnz_OrRestart(REG_CHECKED_BUDGET, 32 + (Op->Suffix & 31), Cold);
++      return;
++    }
++    if (Run->RegisterCut) {
++      // (cut - count) + (count - index) == 0 exactly at the cut.
++      // Neither ADD nor the zero test changes the guest's NZCV.
++      add(X, TMP2, REG_CHECKED_BUDGET, Op->Suffix);
++    } else {
++      ldr(TMP2, STATE, offsetof(Core::CPUState, CheckedCut));
++      sub(X, TMP2, TMP2, Op->Index);
++    }
++    ldarb(TMP1.W(), TMP1);
++    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Cold);
++    cbz_OrRestart(X, TMP2, Cold);
++    return;
++  }
++  if (Run->GuardLiteral) {
++    // TMP3 is reserved JIT scratch, never an RA source. It remains live
++    // through the taken edge, including the shared trap epilogue.
++    constexpr auto X = ARMEmitter::Size::i64Bit;
++    if (RequiresFarARM64Jumps) LoadConstant(X, TMP3, reinterpret_cast<uint64_t>(Run));
++    else ldr(TMP3, &GuardRunLiteral);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, TMP3, offsetof(RunState, Cancelled));
++    ldarb(TMP1.W(), TMP1);
++    sub(X, TMP2, TMP2, Op->Index);
++    // Zero-extended byte minus one is negative only for zero. Masking
++    // the full-width difference yields zero on any cancellation or cut.
++    sub(X, TMP1, TMP1, 1);
++    and_(X, TMP2, TMP2, TMP1, ARMEmitter::ShiftType::ASR, 63);
++    cbz_OrRestart(X, TMP2, Cold);
++    return;
++  }
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, GetReg(Op->RunOrValue), offsetof(RunState, Cancelled));
+   ldarb(TMP1.W(), TMP1);
+@@ -253,2 +305,10 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+   constexpr auto SP = ARMEmitter::Reg::rsp;
++  const auto* Checked = CTX->SyscallHandler->GetCheckedRun();
++  if (Checked->GuardLiteral && !Checked->FastCut && !RequiresFarARM64Jumps) {
++    // One context-local literal outside the hot stream. An out-of-range
++    // LDR restarts emission with inline constants, just like far branches.
++    Align(8);
++    BindOrRestart(&GuardRunLiteral);
++    dc64(reinterpret_cast<uint64_t>(Checked));
++  }
+   ARMEmitter::ForwardLabel Trap;
+@@ -257,5 +317,11 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     const auto* Op = Pending.Op;
+-    const auto Run = GetReg(Op->Run);
++    // FastCut needs the run address only for a taken edge. Preserve the
++    // existing TMP3 contract for refunds and the common trap epilogue.
++    if (Checked->FastCut && Checked->GuardLiteral) {
++      if (RequiresFarARM64Jumps) LoadConstant(X, TMP3, reinterpret_cast<uint64_t>(Checked));
++      else ldr(TMP3, &GuardRunLiteral);
++    }
++    const auto Run = Checked->GuardLiteral ? TMP3.R() : GetReg(Op->RunOrValue);
+     // Refund the structural suffix modulo 2^64, just like CheckedRefund.
+-    if (CTX->SyscallHandler->GetCheckedRun()->BudgetRegister) {
++    if (Checked->BudgetRegister) {
+       add(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Op->Suffix);
+@@ -266,4 +332,6 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     }
+-    LoadConstant(X, TMP1, 2);
+-    str(TMP1, Run, offsetof(RunState, GuardExit));
++    if (!Checked->GuardLiteral) {
++      LoadConstant(X, TMP1, 2);
++      str(TMP1, Run, offsetof(RunState, GuardExit));
++    }
+     LoadConstant(X, TMP1, EntryRIP + Op->PCOffset);
+@@ -278,3 +346,3 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+     for (auto Bits = Op->Snapshot; Bits; Bits &= Bits - 1, ++I) {
+-      auto Src = Op->Header.Args[1 + I];
++      auto Src = Op->Header.Args[I + (Checked->GuardLiteral ? 0 : 1)];
+       if (std::countr_zero(Bits) < 32) str(GetReg(Src).X(), SP, I * 16);
+@@ -313,2 +381,7 @@ void Arm64JITCore::EmitGuardExits(uint64_t EntryRIP) {
+   Op_Break(&Exit.Header, nullptr); // resets the original spill stack and enters the normal dispatcher
++  if (Checked->FastCut && Checked->GuardLiteral && !RequiresFarARM64Jumps) {
++    Align(8);
++    BindOrRestart(&GuardRunLiteral);
++    dc64(reinterpret_cast<uint64_t>(Checked));
++  }
+ }
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 6d9ee1a..2c064f3 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -213,26 +213,66 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   Ref Base = Address();
+-  Ref CancelPtr = _LoadMemGPR(Word, Base, _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
+-  Ref Remaining;
+-  if (Run->BudgetRegister) Remaining = _ReadCheckedBudget(Word);
+-  else Remaining = _LoadMemGPR(Word, Base, Word);
+-  Ref Cancelled = _LoadMemGPR(OpSize::i8Bit, CancelPtr, OpSize::i8Bit);
+-  // In prefix mode a short reservation is valid up to instruction Remaining.
+-  // A cut at index zero must still stop before entering the block.
+   const bool Mask = Prefix && Run->UsesSuffixMask(Count);
+-  if (Prefix) {
+-    // Clear stale cuts even on linked entries. Only cold admissions set a bit.
+-    Ref Cut = Constant(reinterpret_cast<uint64_t>(&Run->CutIndex));
+-    if (Mask) _StoreMemGPR(Word, Cut, Constant(0), Word);
+-    else _StoreMemGPR(Word, Cut, Remaining, Word);
+-  }
+-  auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Prefix && !Mask ? 1 : Count));
+-  auto Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
+-  Bad = _Or(Word, Bad, Checkpoints(Base));
+-
+-  // Reserve from the same SSA value used by the bound check. Remaining
+-  // is private until ExecuteThread returns. Rejected entries undo this
+-  // modulo-2^64 subtraction before the trap, even on a short budget.
+-  if (Count) {
+-    if (Run->BudgetRegister) _AdjustCheckedBudget(uint64_t{0} - Count);
+-    else _StoreMemGPR(Word, Base, Sub(Word, Remaining, Constant(Count)), Word);
++  static const bool FastEntry = [] {
++    const char* Flag = std::getenv("PS5_FEX_ENTRY_FAST");
++    return Flag && Flag[0] == '1' && !Flag[1];
++  }();
++  Ref Bad {};
++  static const bool SingleEntry = [] {
++    const char* Flag = std::getenv("PS5_FEX_SINGLE_ENTRY");
++    return Flag && Flag[0] == '1' && !Flag[1];
++  }();
++  // A one-instruction block has no interior poll. Its budget predicate
++  // Remaining < 1 is identical to the nonempty prefix predicate.
++  const bool Compact = (Prefix && Count > 1) || (SingleEntry && !Prefix && Count == 1);
++  static const bool LocalEntry = [] {
++    const char* Flag = std::getenv("PS5_FEX_ENTRY_LOCAL");
++    return Flag && Flag[0] == '1' && !Flag[1];
++  }();
++  bool Precount = false;
++  if (FastEntry && !Run->Admit && Compact && !Run->PrecisePolls && BlockEntry && Is64BitMode &&
++      PC && Size && Size <= 4095 && PC + Size > PC && Count <= 4095) {
++    // Share the run pointer before the branch splits the SSA block.
++    // Entered is private until the dispatcher returns. Only a completely
++    // rejected entry must undo this increment, never a shortened prefix.
++    if (LocalEntry) {
++      static const bool Reported = [] {
++        std::fprintf(stderr, "FEX_ENTRY_LOCAL 1\n");
++        return true;
++      }();
++      (void)Reported;
++      Precount = true;
++      auto Offset = _InlineConstant(offsetof(State, Entered));
++      auto Entered = _LoadMemGPR(Word, Base, Offset, Word, MemOffsetType::SXTX, 1);
++      _StoreMem(RegClass::GPR, Word, Add(Word, Entered, Constant(1)), Base, Offset, Word, MemOffsetType::SXTX, 1);
++    }
++    Bad = _CheckedReserve(Word, Base, PC, static_cast<uint32_t>(Size), static_cast<uint32_t>(Count));
++  } else {
++    Ref CancelPtr = _LoadMemGPR(Word, Base, _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
++    Ref Remaining;
++    if (Run->BudgetRegister) Remaining = _ReadCheckedBudget(Word);
++    else Remaining = _LoadMemGPR(Word, Base, Word);
++    Ref Cancelled = _LoadMemGPR(OpSize::i8Bit, CancelPtr, OpSize::i8Bit);
++    // In prefix mode a short reservation is valid up to instruction Remaining.
++    // A cut at index zero must still stop before entering the block.
++    if (Mask) {
++      _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Constant(0), Word);
++    } else if (Prefix && !Run->RegisterCut) {
++      if (Run->FastCut) _StoreContextGPR(Word, Remaining, offsetof(Core::CPUState, CheckedCut));
++      else _StoreMemGPR(Word, Constant(reinterpret_cast<uint64_t>(&Run->CutIndex)), Remaining, Word);
++    }
++    // A short masked prefix takes the same cold path as a checkpoint.
++    // With no matching checkpoint, Index is Count-1 and First is the
++    // original short budget. Keep Prefix live for the exact calculation.
++    const auto Minimum = Prefix && !Mask && !Run->MaskedPrefix(Count) ? 1 : Count;
++    auto Short = Select01(Word, CondClass::ULT, Remaining, Constant(Minimum));
++    Bad = _Or(Word, _Bfe(Word, 8, 0, Cancelled), Short);
++    Bad = _Or(Word, Bad, Checkpoints(Base));
++
++    // Reserve from the same SSA value used by the bound check. Remaining
++    // is private until ExecuteThread returns. Rejected entries undo this
++    // modulo-2^64 subtraction before the trap, even on a short budget.
++    if (Count) {
++      if (Run->BudgetRegister) _AdjustCheckedBudget(uint64_t{0} - Count);
++      else _StoreMemGPR(Word, Base, Sub(Word, Remaining, Constant(Count)), Word);
++    }
+   }
+@@ -266,2 +306,6 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+       Budget = Add(Word, Budget, Constant(Count));
++    } else if (Run->RegisterCut) {
++      Budget = Add(Word, _ReadCheckedBudget(Word), Constant(Count));
++    } else if (Run->FastCut) {
++      Budget = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
+     } else {
+@@ -276,3 +320,5 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+     }
+-    _StoreMemGPR(Word, Cut, Marker, Word);
++    if (Run->RegisterCut) _BiasCheckedBudget(Sub(Word, Budget, First), Run->MaskedPrefix(Count));
++    else if (Run->FastCut) _StoreContextGPR(Word, First, offsetof(Core::CPUState, CheckedCut));
++    else _StoreMemGPR(Word, Cut, Marker, Word);
+     Ref Ptr = _LoadMemGPR(Word, Address(), _InlineConstant(offsetof(State, Cancelled)), Word, MemOffsetType::SXTX, 1);
+@@ -287,2 +333,6 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   // refunds a single instruction in precise mode or the entire block.
++  if (Precount) {
++    Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));
++    _StoreMemGPR(Word, Counter, Sub(Word, _LoadMemGPR(Word, Counter, Word), Constant(1)), Word);
++  }
+   if (Count) CheckedRefund(Count);
+@@ -294,3 +344,3 @@ void OpDispatchBuilder::CheckedStart(uint64_t PC, uint64_t Size, uint64_t Count,
+   StartNewBlock();
+-  if (BlockEntry) {
++  if (BlockEntry && !Precount) {
+     Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));
+@@ -319,10 +369,12 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+   const auto Snapshot = (Dirty & ~(SharedAF ? AFBit : 0)) | (NZCVDirty && CachedNZCV ? LazyNZCV : 0);
++  // Five RA inputs including the optional run pointer. With x24 pinned,
++  // keep one dynamic GPR free for fills, even on the literal path.
++  const int PointerInputs = Run->GuardLiteral ? 0 : 1;
+   if (Run->FastGuards && Is64BitMode && GetGuestVectorLength() == OpSize::i128Bit &&
+-      !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) && std::popcount(Snapshot) <= 4 &&
+-      // With x24 reserved, leave one of five dynamic GPRs available
+-      // for spill fills. The run pointer consumes one guard input.
+-      (!Run->BudgetRegister || std::popcount(Snapshot & 0x7ffffULL) <= 3) &&
++      !(Dirty & ~Supported) && !(Dirty & RegCache.Partial) && std::popcount(Snapshot) + PointerInputs <= 5 &&
++      (!Run->BudgetRegister || std::popcount(Snapshot & 0x7ffffULL) + PointerInputs <= 4) &&
+       Index <= 4095 && Suffix <= 4095) {
+-    Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid()};
++    Ref Values[] = {Invalid(), Invalid(), Invalid(), Invalid(), Invalid()};
+     unsigned N = 0;
++    if (PointerInputs) Values[N++] = Constant(reinterpret_cast<uint64_t>(Run));
+     for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
+@@ -332,3 +384,3 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+     if (SharedAF) ++Run->SharedFlagGuards;
+-    _CheckedGuard(Constant(reinterpret_cast<uint64_t>(Run)), Values[0], Values[1], Values[2], Values[3],
++    _CheckedGuard(Values[0], Values[1], Values[2], Values[3], Values[4],
+                   Snapshot, PC - Entry, Index, Suffix, CFInverted != CFInvertedABI, SharedAF);
+@@ -339,7 +391,21 @@ void OpDispatchBuilder::CheckedInterior(uint64_t PC, uint64_t Index, uint64_t Su
+   LastCheckedRAM = {};
+-  auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
+-  auto Cancel = _LoadMemGPR(OpSize::i8Bit, Pair.Low, OpSize::i8Bit);
++  Ref Ptr, Cut;
++  if (Run->FastCut) {
++    Ptr = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCancel));
++    if (Run->RegisterCut) {
++      Ref Remaining = _ReadCheckedBudget(Word);
++      if (Run->MaskedPrefix(Index + Suffix)) Remaining = _Sbfe(Word, 32, 0, Remaining);
++      Cut = Add(Word, Remaining, Constant(Index + Suffix));
++    } else {
++      Cut = _LoadContextGPR(Word, offsetof(Core::CPUState, CheckedCut));
++    }
++  } else {
++    auto Pair = LoadMemPair(RegClass::GPR, Word, Constant(reinterpret_cast<uint64_t>(Run)), offsetof(State, Cancelled));
++    Ptr = Pair.Low;
++    Cut = Pair.High;
++  }
++  auto Cancel = _LoadMemGPR(OpSize::i8Bit, Ptr, OpSize::i8Bit);
+   Ref AtCut;
+-  if (Run->UsesSuffixMask(Index + Suffix)) AtCut = _Bfe(Word, 1, Suffix, Pair.High);
+-  else AtCut = Select01(Word, CondClass::EQ, Pair.High, Constant(Index));
++  if (Run->UsesSuffixMask(Index + Suffix)) AtCut = _Bfe(Word, 1, Suffix, Cut);
++  else AtCut = Select01(Word, CondClass::EQ, Cut, Constant(Index));
+   auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 352829e..db104ff 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -322,3 +322,3 @@
+       },
+-      "CheckedGuard GPR:$Run, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry, i1:$SharedAF": {
++      "CheckedGuard SSA:$RunOrValue, SSA:$V0, SSA:$V1, SSA:$V2, SSA:$V3, u64:$Snapshot, u64:$PCOffset, u32:$Index, u32:$Suffix, i1:$FlipCarry, i1:$SharedAF": {
+         "HasSideEffects": true,
+@@ -3245,2 +3245,7 @@
+     "Backend": {
++      "GPR = CheckedReserve OpSize:#Size, GPR:$Run, u64:$GuestPC, u32:$Span, u32:$Count": {
++        "Desc": ["Reserve a checked prefix and return nonzero for the precise cold path."],
++        "DestSize": "Size",
++        "HasSideEffects": true
++      },
+       "GPR = ReadCheckedBudget OpSize:#Size": {
+@@ -3250,2 +3255,6 @@
+       },
++      "BiasCheckedBudget GPR:$Delta, i1:$Masked": {
++        "Desc": ["Shorten a reservation at a dynamic checkpoint until dispatch returns."],
++        "HasSideEffects": true
++      },
+       "AdjustCheckedBudget u64:$Delta": {
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index c1d38d1..71665fe 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -109,3 +109,3 @@ struct alignas(64) CPUState {
+   uint64_t callret_sp {};
+-  uint64_t _pad1 {};
++  uint64_t CheckedCut {}; // formerly _pad1, private to the active prefix
+
+@@ -250,3 +250,7 @@ struct alignas(64) CPUState {
+   Core::CPUState::gdt_segment private_gdt[32] {};
++  // Use the final padding word. Only valid inside checked dispatch.
++  const uint8_t* CheckedCancel {};
+ };
++static_assert(offsetof(CPUState, CheckedCut) == 184 && offsetof(CPUState, CheckedCancel) == 1464);
++static_assert(sizeof(CPUState) == 1472);
+ static_assert(std::is_trivially_copyable_v<CPUState>, "Needs to be trivial");
