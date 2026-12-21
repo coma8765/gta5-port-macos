@@ -122,7 +122,7 @@
 -      _Fence(FenceType::Load);
 +      Dest = CheckedALUValue = CheckedOrderedLoad(Size, CheckedMemoryPointer);
      }
-     // Use a 32-bit intermediate for narrow shifts. Keep the carry bit
+     if (Group <= 1) {
 @@ -521,6 +521,5 @@
        CheckedSuffix = Suffix;
        Ref Host = CheckedRAM(Op, Src, Width, false, true);
