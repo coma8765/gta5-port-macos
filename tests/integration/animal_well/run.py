@@ -24,8 +24,8 @@ def schedule(values, frames):
     for value in values:
         n, _, action = value.partition(":")
         n = int(n)
-        require(action in ("right", "jump-right", "left", "cross", "hold-cross"),
-                "expected right, jump-right, left, cross or hold-cross")
+        require(action in ("right", "jump-right", "left", "cross", "hold-cross", "wiggle"),
+                "expected right, jump-right, left, cross, hold-cross or wiggle")
         require(n > 963 and n + (2 if action == "cross" else 24) <= frames and n not in actions,
                 f"invalid action at {n}")
         actions[n] = action

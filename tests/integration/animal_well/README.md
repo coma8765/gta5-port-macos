@@ -35,7 +35,8 @@ paths to the cache tools and seed cache on the first two lines.
   24 retired submissions. A shorter frame limit omits late actions.
 * Repeat `--action FRAME:ACTION` to replace the default plan. Use `cross`
   for a tap, `hold-cross`, `left` or `right` for a 24-frame hold, and
-  `jump-right` for a Cross tap combined with a Right hold. Use
+  `jump-right` for a Cross tap combined with a Right hold. Use `wiggle` to
+  alternate Left and Right every four frames for 24 frames, starting left. Use
   `--action 1950:right --action 2270:right` to reproduce the Right-only route.
 * Frame 1899 checks the starting flower before gameplay input. At least
   10% of its central 192×144 pixels must reach 48 in an RGB channel.

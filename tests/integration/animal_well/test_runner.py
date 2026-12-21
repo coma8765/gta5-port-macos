@@ -19,6 +19,9 @@ class RunnerTest(unittest.TestCase):
 
     def test_plan(self):
         self.assertEqual(schedule(None, 965), {})
+        self.assertEqual(schedule(["1900:wiggle"], 1924), {1900: "wiggle"})
+        with self.assertRaises(ValueError):
+            schedule(["1900:wiggle"], 1923)
         self.assertEqual(schedule(["1000:left", "1030:hold-cross"], 1100),
                          {1000: "left", 1030: "hold-cross"})
         self.assertEqual(schedule(["1050:right", "1000:cross"], 1100), {1000: "cross", 1050: "right"})
@@ -49,6 +52,26 @@ class RunnerTest(unittest.TestCase):
             start = (y * 3840 + 1824) * 4
             pixels[start:start + 192 * 4:4] = bytes([64]) * 192
         self.assertEqual(check_light(pixels), 192 * 144)
+
+    def test_wiggle_samples(self):
+        log = self.run_dir / "live.log"
+        with log.open("w") as stream:
+            for n in range(1, 989):
+                if n == 964:
+                    stream.write("RT_DECISION 964\nPAD_WIGGLE 964\n")
+                if n == 988:
+                    stream.write("PAD_RELEASE 988 samples=24\n")
+                row = dict(origin="live", backend="metal", status="gpu_completed",
+                           clock="monotonic", output_reused=False, gpu_us=1, queue=1,
+                           sequence=n, ticket=n, slot=(n-1)%2, display_ticket=(n+1)//2,
+                           render_wait_ticket=n//2, resume_ns=2*n, submit_ns=2*n,
+                           gpu_commit_ns=2*n, gpu_complete_ns=2*n+1, retire_ns=2*n+1,
+                           guest_ret_ns=2*n+1)
+                stream.write("RT_FRAME " + json.dumps(row) + "\n")
+        _, _, holds = telemetry(self.run_dir, {964: "wiggle"})
+        self.assertEqual(holds, [dict(press=964, release=988, samples=24)])
+        with self.assertRaisesRegex(ValueError, "unexpected hold"):
+            telemetry(self.run_dir, {964: "right"})
 
     def test_bad_hold(self):
         (self.run_dir / "live.log").write_text("PAD_RELEASE 25 samples=0\n")

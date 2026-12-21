@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "window.hpp"
 #include "gpu_launch.hpp"
 #include "fex_defaults.hpp"
 #include "profile.hpp"
@@ -380,6 +381,22 @@ void gameplay_policies() {
     std::stop_source stop;
     RealtimeGameplay controlled(ps5::macos::pad_source(channel), stop.get_token());
     if (!neutral(controlled.sample_pad())) throw std::logic_error("initial input");
+    channel->publish(window_pad_input(0x4020), false);
+    for (int poll = 0; poll < 24; ++poll) {
+        const auto key = controlled.sample_pad();
+        if (key.buttons != 0x4020 || key.left_x != 255 || key.left_y != 128)
+            throw std::logic_error("keyboard jump-right");
+    }
+    channel->publish(window_pad_input(0x90), false);
+    auto diagonal = controlled.sample_pad();
+    if (diagonal.buttons != 0x90 || diagonal.left_x || diagonal.left_y)
+        throw std::logic_error("keyboard up-left");
+    channel->publish(window_pad_input(0xf0), false);
+    if (!neutral(controlled.sample_pad())) throw std::logic_error("opposing keys");
+    channel->publish(window_pad_input(0x40), false);
+    if (controlled.sample_pad().left_y != 255) throw std::logic_error("keyboard down");
+    channel->publish(window_pad_input(0), false);
+    if (!neutral(controlled.sample_pad())) throw std::logic_error("keyboard release");
     const Input state{.buttons = 0x4020, .left_x = 240, .r2 = 71};
     channel->publish(state, false);
     for (int poll = 0; poll < 30; ++poll) {

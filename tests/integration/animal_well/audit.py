@@ -39,7 +39,7 @@ def readback(path):
 
 
 HOLDS = {"right": "PAD_RIGHT", "jump-right": "PAD_RIGHT", "left": "PAD_LEFT",
-         "hold-cross": "PAD_CROSS"}
+         "hold-cross": "PAD_CROSS", "wiggle": "PAD_WIGGLE"}
 
 
 def telemetry(run, actions):
@@ -53,7 +53,7 @@ def telemetry(run, actions):
                 require(line.strip() == f"RT_DECISION {seq}" and seq > 963 and seq not in decisions
                         and active is None, f"unexpected decision at {seq}")
                 decisions.add(seq)
-            elif line.startswith(("PAD_RIGHT ", "PAD_LEFT ", "PAD_CROSS ")):
+            elif line.startswith(("PAD_RIGHT ", "PAD_LEFT ", "PAD_CROSS ", "PAD_WIGGLE ")):
                 expected_marker = HOLDS.get(actions.get(seq))
                 require(line.strip() == f"{expected_marker} {seq}" and seq in decisions
                         and active is None, f"unexpected hold at {seq}")
