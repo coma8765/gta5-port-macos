@@ -464,6 +464,15 @@ not apply to AOT, coverage, retained execution or standalone CPU tests.
 | `PS5_FEX_FP_HELPER` | Handle eligible FP input exits on resident state. Count host completions separately from translated instructions. |
 | `PS5_FEX_JUMPMEM` | Cache immutable destination page proofs. Cold host completions share the historical direct_jumps counter. |
 
+The separate opt-in `PS5_FEX_LAZY_STATE=1` requires primary continuous
+execution and resident Unicorn dispatch. It keeps general registers and
+live YMM lanes in FEX across same-thread exits. RIP, RSP, EFLAGS and MXCSR
+stay synchronized for checked returns and fresh FP mode checks. Runtime
+RAX and R11 writes update the pending bank. Other register observers,
+context saves, thread changes and reference execution materialize it first.
+The `FEX_LAZY_STATE` diagnostic counts reused imports and bank spills.
+Leave the variable unset or set it to `0` for eager handoff.
+
 While GPU writes are pending, primary execution evicts overlapping data
 pages and denies native refills until publication. Unrelated pages stay
 eligible for native execution. The existing Unicorn hooks still determine

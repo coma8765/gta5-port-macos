@@ -77,6 +77,9 @@ bool transfer(uc_engine* uc, FEXCore::Context::Context& ctx, FEXCore::Core::Inte
         ids[count] = UC_X86_REG_MXCSR;
         values[count++] = out->mxcsr;
     }
+    // A deferred bank spill must preserve the current service/RET continuation.
+    if (!out->publish_pc)
+        return !count || uc_reg_write_batch(uc, ids, values, count) == UC_ERR_OK;
     // Keep the control transfer last, including when emitting a single update.
     if (!count) return uc_reg_write(uc, UC_X86_REG_RIP, &out->pc) == UC_ERR_OK;
     ids[count] = UC_X86_REG_RIP;

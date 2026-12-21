@@ -21,6 +21,7 @@ struct FexExit {
     uint64_t pc;
     uint32_t flags;
     uint32_t* mxcsr;
+    bool publish_pc{true};
 };
 
 // A failed export is fatal to the current run. Never replay after a
