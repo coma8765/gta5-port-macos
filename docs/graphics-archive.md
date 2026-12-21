@@ -161,7 +161,7 @@ Use --render for supported captured frames.
   blit is needed. The emitter accepts implicit derivatives in whole-quad
   regions, explicit LOD, level zero and selected non-sequential addresses.
   Supported ALU forms include scalar literals, whole-word SDWA selection,
-  min/max, reciprocal, log/exp, square roots, fused and separately rounded
+  min/max including three operands, sine and cosine in turns, SDWA output scaling, reciprocal, log/exp, square roots, fused and separately rounded
   multiply-adds. Generated finite-input checks do not establish exceptional
   value, denormal or rounding equivalence across devices.
 
@@ -171,26 +171,26 @@ The [AnyPS5 backend](../tools/anyps5/archive-spirv.md) uses a generated
 wave64 registration profile. Its [Metal check](../tools/anyps5/metal/compile-modules.md)
 compiles individual functions with SPIRV-Cross. The [draw bridge](../tools/anyps5/metal/execution.md)
 executes compatible pairs in gpu_replay. Both readback columns count
-records with exact pixel comparisons under generated inputs. The direct
-records are a subset of the AnyPS5 results.
+records with exact pixel comparisons under generated inputs. The two paths
+overlap on 221 records. Together they verify 273 distinct records.
 
 | Stage | SPIR-V validated | Metal functions | Bridge plans | AnyPS5 readback | Direct readback |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Primitive | 96 | 46 vertex + 50 kernels | 19 | 15 | 11 |
-| Pixel | 836 | 836 fragment | 375 | 221 | 200 |
-| Total | 932 | 932 | 394 | 236 | 211 |
+| Pixel | 836 | 836 fragment | 382 | 257 | 211 |
+| Total | 932 | 932 | 401 | 272 | 222 |
 
 The archive contains 932 records, including two repeated pixel allocation
 hashes. A plan describes an interface. It still needs compatible stages,
-inputs and device support. Of the 538 rejected profiles, 460 require wave
-execution, 73 use physical addressing and five lack supported color outputs.
+inputs and device support. Of the 531 rejected profiles, 458 require wave
+execution, 73 use physical addressing.
 These are first rejections. A module can have several blockers.
 The [wave probe](../tools/anyps5/metal/wave-probe.md) checks the host width.
 No original vertex kernel was dispatched.
 
 The direct decoder first rejects 42 primitive records at SBfeU32 and 25 at
-SNop. The most frequent pixel rejections are SMovB32 (109), VCvtU32F32
-(91), VRndneF32 (74) and SBfmB32 (44). These include operand restrictions.
+SNop. The most frequent pixel rejections are SMovB32 (110), VCvtU32F32
+(103), VRndneF32 (74), VCmpNeqF32 (45) and SBfmB32 (44). These include operand restrictions.
 
 For an indirect three-texture case the direct path reads a V# at table
 offset 32, two floats at byte offset 0x838 and sampler descriptors at
@@ -200,9 +200,21 @@ with patterned inputs and pixel XY enabled. Other fixtures used uniform
 textures and constant attributes, so they do not test arbitrary gradients.
 The bridge also verified independent values on up to eight render targets.
 
-Of 17 fixed-index MSAA cases, 12 matched their references, four needed
-unsupported 8x samples and one red result (2178452) differed from the
-idealized reference by one FP16 step. Two array slice comparisons were
-differential only. These incomplete cases are excluded from exact counts.
-696 records lack exact readback. The archive does not establish original
-pairings, draw-time resources or reference pixels for a gameplay frame.
+All 17 fixed-index MSAA color probes and 15 packed-selector color probes
+matched generated references. Out-of-range selectors failed on all 15.
+Four color probes and one depth probe used eight supplied sample planes
+as array layers on a device without native 8x support. Three other depth
+probes used native multisample textures. A write-only image probe varied
+its buffer inputs. These are separate invocation profiles. They do not
+establish the original render state.
+
+The FP32 value immediately below one truncates to 0.99951171875 in FP16.
+Instruction-level checks accounted for this in 2178452, 2190101, 2191232
+and 2193722. In 4263118 only the direct translation matched the reference.
+The AnyPS5 trigonometric path differed by one half step in green and blue.
+2076621 produced only clear values and two array slice tests established
+only that output varied. None counts as exact on the AnyPS5 path.
+
+659 records lack exact readback on either path. The archive does not
+establish original pairings, draw-time resources or reference pixels for
+a gameplay frame.

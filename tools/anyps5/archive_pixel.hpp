@@ -56,7 +56,7 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
         return (fp_dest || !op.explicitSdwaDst) && !op.sdwaSext && op.sdwaSel == 6 &&
                !op.dpp && !op.dpp8 && (fp_source || (!op.negate && !op.absolute)) &&
                (fp_dest || !op.clamp) &&
-               !op.opSel && !op.opSelHi && !op.negateHi && !op.omod;
+               !op.opSel && !op.opSelHi && !op.negateHi && (!op.omod || (fp_dest && op.explicitSdwaDst && op.omod <= 3));
     };
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
@@ -66,10 +66,10 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
         const bool sdwa = i.destination.explicitSdwaDst;
         const bool mods = (mad && i.family == F::VOP3) || mac64 || sdwa;
         if (sdwa) {
-            // Full DWORD only, no sign extension, scaling or lane rearrangement.
+            // Full DWORD only, no sign extension or lane rearrangement.
             require(i.wordCount == 2 && i.destination.sdwaDstUnused == 0 &&
                     (i.rawWords[0] & 511u) == 249 &&
-                    !(i.rawWords[1] & (i.family == F::VOP1 ? 0xff40c000u : 0x4040c000u)));
+                    !(i.rawWords[1] & (i.family == F::VOP1 ? 0xff400000u : 0x40400000u)));
             switch (i.op) {
             case O::VAddF32: case O::VSubF32: case O::VSubrevF32:
             case O::VMulF32: case O::VMinF32: case O::VMaxF32:
@@ -87,12 +87,21 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
         };
         auto emit_float = [&](std::string value) {
             require(i.destination.kind == K::VectorRegister);
+            // SDWA applies the output multiplier before saturation.
+            switch (i.destination.omod) {
+            case 1: value = "(" + value + ") * 2.0f"; break;
+            case 2: value = "(" + value + ") * 4.0f"; break;
+            case 3: value = "(" + value + ") * 0.5f"; break;
+            }
             if (i.destination.clamp) value = "saturate(" + value + ")";
             const auto name = "r" + std::to_string(pc);
             body += "    uint " + name + " = as_type<uint>(" + value + ");\n";
             inputs.put(dst,name,require);
         };
         switch (i.op) {
+        case O::SNop:
+            require(i.family == F::SOPP && i.wordCount == 1 && (i.rawWords[0] & ~15u) == 0xbf800000u);
+            break;
         case O::SInstPrefetch:
             // The instruction cache hint has no shader-visible result.
             // Accept only the GFX10 immediate forms covered by this profile.
@@ -159,6 +168,7 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
             }
             inputs.wait((i.rawWords[0] & 15u) | ((i.rawWords[0] >> 10) & 48u));
             break;
+        case O::VSinF32: case O::VCosF32:
         case O::VFloorF32: case O::VFractF32: case O::VRcpF32:
         case O::VSqrtF32: case O::VRsqF32: case O::VLogF32: case O::VExpF32:
         case O::VCvtF32I32: {
@@ -166,6 +176,9 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
             require(i.family == F::VOP1 && (sdwa || src < 249 || src >= 255));
             const auto x = fp(i.source0);
             switch (i.op) {
+            // RDNA trigonometric input is measured in turns.
+            case O::VSinF32: emit_float("sinpi(2.0f * " + x + ")"); break;
+            case O::VCosF32: emit_float("cospi(2.0f * " + x + ")"); break;
             case O::VFloorF32: emit_float("floor(" + x + ")"); break;
             case O::VFractF32: emit_float(x + " - floor(" + x + ")"); break;
             case O::VRcpF32: emit_float("1.0f / " + x); break;
@@ -178,10 +191,12 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
             }
             break;
         }
-        case O::VMin3F32:
+        case O::VMin3F32: case O::VMax3F32: {
             require(i.family == F::VOP3 && !(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] >> 27));
-            emit_float("fmin(fmin(" + fp(i.source0) + ", " + fp(i.source1) + "), " + fp(i.source2) + ")");
+            const std::string fn = i.op == O::VMin3F32 ? "fmin" : "fmax";
+            emit_float(fn + "(" + fn + "(" + fp(i.source0) + ", " + fp(i.source1) + "), " + fp(i.source2) + ")");
             break;
+        }
         case O::VAddF32: case O::VSubF32: case O::VSubrevF32:
         case O::VMinF32: case O::VMaxF32: case O::VMulF32: case O::VMacF32:
         case O::VMadF32: case O::VFmaF32: case O::VMadmkF32: case O::VMadakF32: {

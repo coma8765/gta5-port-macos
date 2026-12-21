@@ -65,15 +65,39 @@ an array has eight slices, and a volume has eight Z planes. Planes are
 stored in increasing order. Multisample inputs use one full plane per
 sample, in index order. A per-sample Metal pass transfers the supplied
 values to a shared multisample texture. Two, four or eight planes must be
-supported by the device and cover every static sample index. Dynamic
-selectors require an independently verified exclusive sample bound in
-Bindings.verified_sample_limit and are rejected by the CLI.
+supported by the device and cover every static sample index. For dynamic
+selectors the CLI recognizes two forms. A slot marked `[map=N]` takes
+64 packed little-endian R32Float words. Bit k of N selects nibble k.
+The loader rejects noncanonical words and checks every used nibble against
+the sample count. For a recognized depth loop, `count_word=N` identifies
+the push word containing log2(samples) in bits 16 through 19. Otherwise
+only the API can supply an independently proven exclusive bound in
+`Bindings.verified_sample_limit`. Leave it zero for unknown selectors.
+
+For fixed sample fetches on devices without 8x support, use an empty
+directory and run the following with SPIR-V Tools on PATH.
+
+```sh
+python3 tools/anyps5/metal/sample_layers.py "$PRIVATE/layers" "$d/fragment.spv"
+```
+
+Run the resulting module with eight RGBA8 planes in sample order. The
+converter validates both modules and preserves the compiler sidecars.
+It changes integer (x,y,sample) fetches to (x,y,layer) at mip zero.
+Filtered reads, dynamic indices and image queries are excluded. This
+does not simulate multisample rasterization.
+
 The diagnostic uses normalized nearest clamp
 and one mip. Other sampler states require explicit bindings in the API.
 
 The probe submits a single non-indexed triangle with IDs 0, 1, 2. Each
 color attachment starts transparent. Output is one 1024-byte row-major
-8 by 8 RGBA32Float plane per target in increasing MRT order. No guest
+8 by 8 RGBA32Float plane per target in increasing MRT order. For depth-only exports the output is 64
+little-endian Depth32Float values, cleared to one with comparison always.
+The private depth attachment transfers once to a shared buffer. A single
+write-only float 2D image produces one zero-cleared RGBA32Float plane.
+Check the shader writes unique in-range coordinates before submitting.
+Reflection requires FragCoord but cannot prove that mapping. No guest
 writeback or presentation occurs. Exit 77 means no Metal device.
 
 ## Reproduce genuine RDNA checks
@@ -101,6 +125,8 @@ with the pinned cross_msl target, Metal and Foundation. Pass validated
 SPIR-V words to bridge::prepare(device, words, vertex). Inspect Stage.plan,
 populate bridge::Bindings for each stage, then call
 bridge::execute(device, vs, vertexBindings, ps, fragmentBindings).
+For depth, storage images or flat color data, use `bridge::execute_pixels`
+with the same arguments. It returns a vector of floats in CLI plane order.
 The caller owns already resolved resources through the synchronous return.
 Buffers are shared, zero-offset Metal views. The encoder uses them directly
 and supplies logical lengths in the reserved size table. Dynamic loads
@@ -111,7 +137,8 @@ Keep all inputs immutable throughout execution, including across stages.
 The diagnostic rejects physical addressing, unresolved vertex fetch,
 unsupported layouts and wave-sensitive code. A narrow fragment exception
 checks a uniform ballot reduced to a boolean any test on an immutable
-condition. It cannot justify arbitrary lane masks or shuffles. The device
+condition. A second accepted pattern consumes the ballot only for a
+fragment kill with helper invocation handling. Neither proof can justify arbitrary lane masks or shuffles. The device
 must support the complete render pipeline. Original wave64 vertex kernels
 need additional scheduling, input and output support before dispatch.
 A successful diagnostic draw provides evidence only for its selected

@@ -139,6 +139,50 @@ void check_images(id<MTLDevice> device) {
     }
 }
 
+void check_selectors() {
+    std::array<uint32_t,2> map{0,0x32102310};
+    check(sample_limit(map,1)==1 && sample_limit(map,3)==2 &&
+          sample_limit(map,15)==4 && sample_limit(map,255)==4);
+    for (uint32_t bad : {1u,0x7f800000u,0x7fc00000u}) {
+        map[0] = bad;
+        bool rejected = false;
+        try { (void)sample_limit(map,1); }
+        catch (const std::runtime_error&) { rejected = true; }
+        check(rejected);
+    }
+
+    // A def-use slice of a dynamic image fetch. Exercise the proof in
+    // isolation, without asking the compiler to optimize the selector.
+    std::vector<uint32_t> words{spv::MagicNumber,0x00010300,0,26,0};
+    auto emit = [&](spv::Op op, std::initializer_list<uint32_t> args) {
+        words.push_back((uint32_t(args.size()+1) << 16) | op);
+        words.insert(words.end(),args);
+    };
+    emit(spv::OpConstant,{1,2,0});
+    emit(spv::OpConstant,{1,3,15});
+    auto mask = words.size()-1;
+    emit(spv::OpConstantComposite,{4,5,2,2,2,2});
+    emit(spv::OpAccessChain,{7,8,9,2});
+    emit(spv::OpLoad,{10,11,8});
+    emit(spv::OpImageFetch,{12,13,11,14,spv::ImageOperandsLodMask,2});
+    emit(spv::OpCompositeExtract,{15,16,13,0});
+    emit(spv::OpBitcast,{1,17,16});
+    emit(spv::OpCompositeConstruct,{4,18,17,17,17,17});
+    emit(spv::OpPhi,{4,19,18,20,5,21});
+    emit(spv::OpCompositeExtract,{1,22,19,0});
+    emit(spv::OpBitwiseAnd,{1,23,3,22});
+    emit(spv::OpImageFetch,{12,24,25,14,spv::ImageOperandsSampleMask,23});
+    Plan plan{};
+    plan.texture_types[6] = MTLTextureType2D;
+    trace_selectors(plan,words,{{9,6}});
+    check(plan.selectors[6]==1);
+    words[mask] = 31;
+    bool rejected = false;
+    try { trace_selectors(plan,words,{{9,6}}); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected);
+}
+
 void check_samples(id<MTLDevice> device) {
     if (![device supportsTextureSampleCount:4]) return;
     auto planes = [device newBufferWithLength:16*4 options:MTLResourceStorageModeShared];
@@ -213,6 +257,7 @@ int main(int argc, char** argv) try {
         check(collision);
         for (int i = 2; i < argc; ++i)
             std::cout << argv[i] << ' ' << describe(inspect(argv[i])) << '\n';
+        check_selectors();
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
         check_buffers(device,p,argv[1]);
