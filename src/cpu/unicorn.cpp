@@ -378,6 +378,52 @@ private:
     enum class Correction { none, vex, rounds, paeth, fill, copy, complement };
 
 #ifdef PS5_NATIVE_CHECKED_GUARD
+#ifdef UC_X86_CHECKED_REGISTER_REUSE
+    // Translation-time filter for the sole code hook. These forms cannot
+    // trigger execute_instruction's substitutions, even on a deadline poll.
+    // TCG separately checks the final IR for helpers, exits and side effects
+    // before it defers any PC or budget store across an instruction.
+    static bool register_instruction(const uint8_t* bytes, size_t size, bool spans) {
+        if (size < 2) return false;
+        const bool rex = (bytes[0] & 0xf0) == 0x40;
+        const auto* op = bytes + rex;
+        const auto length = size - rex;
+        if (length < 2) return false;
+        const bool direct = op[1] >= 0xc0;
+        switch (op[0]) {
+        case 0x01: case 0x03: case 0x09: case 0x0b:
+        case 0x21: case 0x23: case 0x29: case 0x2b:
+        case 0x31: case 0x33: case 0x39: case 0x3b:
+        case 0x85: case 0x89: case 0x8b:
+            return length == 2 && direct;
+        }
+        if (!spans) return false;
+        const auto group = (op[1] >> 3) & 7;
+        switch (op[0]) {
+        case 0x81: case 0x83: // ADD, OR, AND, SUB, XOR, CMP
+            return direct && group != 2 && group != 3 && length == (op[0] == 0x81 ? 6u : 3u);
+        case 0x05: case 0x0d: case 0x25: case 0x2d:
+        case 0x35: case 0x3d: case 0xa9: // accumulator, imm32
+            return length == 5;
+        case 0xc7: case 0xf7: // MOV or TEST r/m, imm32
+            return direct && group == 0 && length == 6;
+        case 0x8d: {
+            // LEA computes an address without accessing it. No segment
+            // or address-size prefixes are admitted, only an optional REX.
+            if (direct) return false;
+            const bool sib = (op[1] & 7) == 4;
+            if (sib && length < 3) return false;
+            const auto base = op[1 + sib] & 7;
+            const auto mod = op[1] >> 6;
+            const unsigned displacement = mod == 1 ? 1 : (mod == 2 || base == 5 ? 4 : 0);
+            return length == 2u + sib + displacement;
+        }
+        default: // MOV r32/64, imm32/64
+            return (op[0] & 0xf8) == 0xb8 && length == (rex && (bytes[0] & 8) ? 9u : 5u);
+        }
+    }
+#endif
+
     // Keep this conservative alongside correct_vex(), vector_step(), and
     // bmi_step(). Only classify opcodes after Unicorn decoded their full
     // prefix, opcode and ModRM. Operand-level rejections still use the hook.
@@ -1271,6 +1317,13 @@ public:
     NativeBlockStats block_stats() const {
         return blocks ? NativeBlockStats{blocks->iterations, blocks->bytes, blocks->plain_hits} : NativeBlockStats{};
     }
+    unsigned translated_span_edges() const {
+#ifdef UC_X86_CHECKED_SPANS
+        return span_edges;
+#else
+        return 0;
+#endif
+    }
     ~CheckedEngine() override {
 #ifdef UC_X86_CHECKED_SPANS
         if (register_spans)
@@ -1301,19 +1354,12 @@ public:
             !value || std::string_view(value) != "0") {
             preserves_globals = [](CheckedInstructionState* state, uint64_t pc,
                                     const uint8_t* bytes, size_t size) {
-                // Only unprefixed or REX register-register arithmetic and moves.
-                // No branch, REP, VEX or memory pattern in execute_instruction
-                // can match, even when a deadline poll takes the regular hook.
-                if (size != 2 && !(size == 3 && (bytes[0] & 0xf0) == 0x40)) return false;
-                if (bytes[size-1] < 0xc0) return false;
-                switch (bytes[size-2]) {
-                case 0x01: case 0x03: case 0x09: case 0x0b:
-                case 0x21: case 0x23: case 0x29: case 0x2b:
-                case 0x31: case 0x33: case 0x39: case 0x3b:
-                case 0x85: case 0x89: case 0x8b:
-                    return static_cast<CheckedEngine*>(state)->checked.immutable_exec_range(pc, size);
-                default: return false;
-                }
+                bool spans = false;
+#ifdef UC_X86_CHECKED_SPANS
+                spans = state->register_spans;
+#endif
+                return register_instruction(bytes, size, spans) &&
+                       static_cast<CheckedEngine*>(state)->checked.immutable_exec_range(pc, size);
             };
         }
 #endif
@@ -1412,6 +1458,11 @@ void enable_rosetta(Engine& engine) {
 
 NativeBlockStats native_block_stats(const Engine& engine) {
     return dynamic_cast<const CheckedEngine&>(engine).block_stats();
+}
+
+// Test diagnostic only. No per-instruction runtime counter in the hot path.
+unsigned translated_span_edges_for_test(const Engine& engine) {
+    return dynamic_cast<const CheckedEngine&>(engine).translated_span_edges();
 }
 
 void enable_native_blocks(Engine& engine) {
