@@ -446,6 +446,16 @@ Use `PS5_FEX_TIMING=0` to omit detailed clocks in primary execution.
 Deadline polling and aggregate counts remain active. The scoring harness
 rejects counters-only runs. Leave timing enabled for engine time shares.
 
+For continuous FEX with detailed timing, set `PS5_FEX_PROFILE_REFILLS=1`
+to emit `FEX_LOOKUP sequence probes ns`. The benchmark reports per-frame
+means as `lookup_probes` and `lookup_ns`. Each probe times one host data
+lookup after the checked refill guards, including unsuccessful lookups.
+`checked_refills` counts successes only. The clock excludes native TLB
+checks, side exits, retry decisions and reentry. Its intervals already
+contribute to dispatch time. Clock overhead, thread scheduling and tick
+resolution can distort short probes. Use separate diagnostic runs and
+leave this option off for performance comparisons.
+
 Set `PS5_FEX_CHECKED_PLAN` to a private file to train on recurring guest
 entries. A compatible launch recompiles selected guest PCs after checking
 executable mappings, host and translation settings. Keep profiles out of

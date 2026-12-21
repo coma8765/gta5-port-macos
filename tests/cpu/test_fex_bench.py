@@ -80,6 +80,22 @@ class FallbackTests(unittest.TestCase):
                         sample(3, [4, 9, 40], [2, 9, 20]),
                         sample("total", [4, 9, 40], [2, 9, 20])]
 
+    def test_checked_lookup_counters(self):
+        samples = ["FEX_LOOKUP 1 10 120", "FEX_LOOKUP 2 10 120", "FEX_LOOKUP 3 15 172"]
+        stats = bench.steady(self.legacy + samples, 1, 3)
+        self.assertEqual(stats["lookup_probes"], 2.5)
+        self.assertEqual(stats["lookup_ns"], 26)
+        legacy = bench.steady(self.legacy, 1, 3)
+        self.assertNotIn("lookup_probes", legacy)
+        self.assertNotIn("lookup_ns", legacy)
+        for bad in (samples[1:], samples + samples[:1], samples + ["FEX_LOOKUP 4 15 172"],
+                    ["FEX_LOOKUP 1 -1 0", *samples[1:]],
+                    [samples[0], "FEX_LOOKUP 2 9 130", samples[2]],
+                    [samples[0], "FEX_LOOKUP 2 11 119", samples[2]],
+                    [*samples[:2], "FEX_LOOKUP 3 15"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.steady(self.legacy + bad, 2, 3)
+
     def check_opcodes(self, lines):
         buckets = bench.fallback_rows([line.replace("FEX_OPCODES ", "FEX_FALLBACK ", 1)
                                        for line in lines if line.startswith("FEX_OPCODES ")])
