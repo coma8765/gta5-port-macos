@@ -42,6 +42,37 @@ queue or occlusion can skip a preview while guest execution continues. There
 are no frame files or per-frame child processes on the normal path. Indexed
 shader packs load and validate on demand unless the index is prepared.
 
+## Optimized FEX window
+
+Use a fresh FEX prefix for this revision. The first command fetches the
+pinned dependency and builds it locally. The window build uses the usual
+patched Unicorn and Vorbis inputs, the source SMEM collector, checked FEX
+IR and automatic CPU profile training. Keep the FEX prefix and build
+directory separate from other configurations.
+
+```sh
+unset PS5_PRIVATE_SMEM_COLLECTOR
+FEX_PREFIX="$HOME/.local/share/ps5-live/fex-$(git rev-parse --short HEAD)"
+PS5_FEX_BUILD_ENTRYPAIR30=1 PS5_FEX_BUILD_VECTOR_BOUNDS=1 PS5_FEX_BUILD_FAST_TLB=1 \
+  bash experiments/fex/build.sh "$FEX_PREFIX"
+JOBS=6 tools/build_live_window.sh --fex "$FEX_PREFIX" build-live-fex
+tools/run_fex_window.sh build-live-fex "$IMAGE" "$SHADERS" "$EXPORTER" "$HOME/.ps5-live"
+```
+
+Supply a prepared shader library and a trusted local exporter as described
+below. The exporter can run local code. The launcher enables the primary
+continuous FEX JIT with the [GOAL30 preset](fexcore.md#restored-primary-fex-experiments),
+capture and service reuse, asynchronous Metal with lag 1, shader preparation,
+audio and keyboard input. Start from a clean FEX environment because explicit
+per-feature overrides still take precedence. The window accepts manual input
+from launch and runs without benchmark controls or scripted actions.
+
+The last argument is a persistent state directory. Each launch prints its
+private session path containing `live.log`, `guest.json` and shader requests.
+The shared `store` under the state directory references previous exports.
+Keep their directories for reuse. To preseed it, use that same `store` path
+with the seeding command below.
+
 ## Shader preparation
 
 Optimized windows and scripted realtime runs with a trusted exporter prepare
