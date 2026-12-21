@@ -484,7 +484,9 @@ cuts everywhere. Look for `FEX_ADMIT 1` at startup to confirm activation.
 
 An independent experiment, `PS5_FEX_VECTOR_BOUNDS=1`, packs the low words
 of register VADDSS, VMULSS and scalar single-precision FMA inputs into one
-integer SIMD bounds test. Rebuild FEX with the current patch series first.
+integer SIMD bounds test. Build a fresh FEX prefix first with
+`PS5_FEX_BUILD_VECTOR_BOUNDS=1 experiments/fex/build.sh "$PREFIX"`.
+Ordinary builds omit the experimental lowering.
 The sign-free magnitude must be zero or in the same half-open interval
 as the scalar check. Duplicating the low pair excludes unused upper lanes.
 FMA also checks the old destination. Each operation retains its original
