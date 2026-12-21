@@ -12,27 +12,45 @@ using gpu::Error;
 
 // GFX10 wave64, RDNA 1.0 ISA, scalar and vector instruction encodings.
 // Track only unchanged entry SGPRs. A load may overwrite its own base.
-// Never interpret a value read from guest memory as another pointer.
+// Follow only complete descriptors from validated, materialized direct reads.
 struct Budget {
     std::size_t words = 1u << 20;
     std::size_t work = 1u << 20;
 };
 constexpr std::size_t max_words = 65536;
-constexpr std::size_t max_reads = 8192;
+constexpr std::size_t max_reads = 4096;
+constexpr Address pending = Address{1} << 63;
+
+struct Provenance {
+    Word users = UINT32_MAX;
+    // Only a whole, aligned quartet can supply a buffer descriptor.
+    std::array<Address, 26> descriptors{};
+    bool join(const Provenance& other) {
+        const auto old = *this;
+        users &= other.users;
+        for (std::size_t i = 0; i < descriptors.size(); ++i)
+            if (descriptors[i] != other.descriptors[i]) descriptors[i] = 0;
+        return users != old.users || descriptors != old.descriptors;
+    }
+};
 
 struct Planner {
     std::span<const Word> code, users;
     Budget& budget;
     Plan& out;
     bool storage;
+    bool direct_only{};
+    std::span<const gpu::Snapshot> snapshots{};
     std::size_t pc{};
-    Word live{};
+    Provenance live{};
 
     void kill(Word first, Word width = 2) {
-        if (first < 32) live &= ~(((1u << width) - 1) << first);
+        for (auto i = first/4; i < live.descriptors.size() && i*4 < first+width; ++i)
+            live.descriptors[i] = 0;
+        if (first < 32) live.users &= ~(((1u << width) - 1) << first);
     }
     Word user(Word i) const {
-        if (i >= users.size() || !(live & (1u << i)))
+        if (i >= users.size() || !(live.users & (1u << i)))
             throw Error{"smem_unknown_source", pc};
         return users[i];
     }
@@ -41,15 +59,33 @@ struct Planner {
         return code[pc + 1];
     }
 
-    Range load(Word w) {
+    std::array<Word,4> descriptor(Word base) const {
+        if (base % 4 || base/4 >= live.descriptors.size())
+            throw Error{"invalid_buffer_descriptor", pc};
+        const auto address = live.descriptors[base/4];
+        if (!address) return {user(base), user(base+1), user(base+2), user(base+3)};
+        if (address & pending) throw Error{"smem_missing_wait", pc};
+        const auto bytes = gpu::resource_range(address, 16, snapshots);
+        std::array<Word,4> result{};
+        for (unsigned i = 0; i < bytes.size(); ++i)
+            result[i/4] |= Word(bytes[i]) << (8*(i%4));
+        return result;
+    }
+
+    std::optional<Range> load(Word w) {
         const Word ext = extension(), op = (w >> 18) & 255;
         const Word base = (w & 63) * 2, dst = (w >> 6) & 127;
-        // Only ordinary loads, no cache-policy, fault or reserved bits.
+        // Only ordinary loads with nonnegative signed displacement,
+        // no cache-policy, fault or reserved bits.
         if ((w & 0x3e000) || (ext & 0x01f00000) || op > 12 || (op & 7) > 4)
             throw Error{"unsupported_smem", pc};
         const Word width = 1u << (op & 7);
-        if (dst + width > 108 || dst % std::min(width, 4u))
+        if (dst + width > 108 || (dst < 106 && dst + width > 106) || dst % std::min(width, 4u))
             throw Error{"smem_destination", pc};
+        if (direct_only && op >= 8) {
+            kill(dst, width);
+            return {};
+        }
         const Word soffset = ext >> 25;
         const Address offset = (ext & 0x1fffff) + Address(soffset == 125 ? 0 : user(soffset));
         const std::size_t bytes = width * sizeof(Word);
@@ -59,22 +95,24 @@ struct Planner {
             const Address pointer = user(base) | (Address(user(base + 1)) << 32);
             if (!pointer || pointer % 4) throw Error{"invalid_interval", pc};
             gpu::check_resource_range(pointer, offset + bytes);
-            result = {pointer + offset, bytes};
+            result = {pointer + offset, bytes, pointer};
         } else {
-            if (base % 4) throw Error{"invalid_buffer_descriptor", pc};
-            const std::array descriptor{user(base), user(base+1), user(base+2), user(base+3)};
-            const gpu::Float4Buffer buffer(descriptor, descriptor[2]);
+            const auto words = descriptor(base);
+            const gpu::Float4Buffer buffer(words, words[2]);
             if (offset + bytes > buffer.size_bytes()) throw Error{"buffer_bounds", pc};
             result = {buffer.address() + offset, bytes};
             // Metal binds storage from the descriptor base. The phase view
             // must also cover the complete record used by first-draw capture.
             if (storage) {
                 result = {buffer.address(), std::size_t(offset + bytes)};
-                if (base == 12 && buffer.records() == 91 && offset == 0x570 && width == 1)
+                if (buffer.records() == 91)
                     result.bytes = buffer.size_bytes();
             }
         }
         kill(dst, width);
+        if (op < 8 && !direct_only && width >= 4)
+            for (Word i = 0; i < width; i += 4)
+                live.descriptors[(dst+i)/4] = pending | (result.address + 4*i);
         return result;
     }
 
@@ -88,7 +126,7 @@ struct Planner {
             const bool k = op == 32 || op == 33 || op == 44 || op == 45 || op == 55 || op == 56;
             if (k && extra) throw Error{"unsupported_vector_literal", pc};
             if (op == 63 && ((w >> 9) & 255) == 2) kill((w >> 17) & 255, 1);
-            if (op == 62 && src == 249) kill((extension() >> 8) & 127);
+            if (op == 62 && src == 249 && (extension() & 0x8000)) kill((extension() >> 8) & 127);
             return 1 + (extra || k);
         }
         if (w >> 30 == 2) {
@@ -97,7 +135,7 @@ struct Planner {
                 const Word op = (w >> 8) & 255;
                 if (op < 3 || op > 46 || (op >= 32 && op <= 35))
                     throw Error{"unsupported_scalar_control", pc};
-                kill(dst, op == 3 ? 1 : 2);
+                kill(dst, (op == 3 || op == 11) ? 1 : 2);
                 return 1 + ((w & 255) == 255);
             }
             if (family >= 96 && family < 125) { // SOPK, exclude calls and register writes
@@ -140,35 +178,41 @@ struct Planner {
 
         // Intersect unchanged registers at every join. Revisiting a block
         // can only lose proofs. Reject branches into decoded payload words.
-        struct Node { Word mask{}; bool reached{}, payload{}; };
+        struct Node { Provenance incoming{}; bool reached{}, payload{}; };
+        unsigned instructions = 0, steps = 0;
         std::vector<Node> nodes(code.size());
         std::vector<std::size_t> pending;
         auto enqueue = [&](std::size_t at) {
             if (at >= code.size() || nodes[at].payload) throw Error{"planner_branch_target", pc};
             auto& node = nodes[at];
-            if (node.reached && (node.mask & live) == node.mask) return;
-            node.mask = node.reached ? node.mask & live : live;
-            node.reached = true;
+            if (node.reached) {
+                if (!node.incoming.join(live)) return;
+            } else {
+                if (++instructions > 16384) throw Error{"planner_instruction_budget", at};
+                node.incoming = live;
+                node.reached = true;
+            }
             pending.push_back(at);
         };
-        live = UINT32_MAX;
         enqueue(entry);
         std::map<std::size_t, Range> reads;
         bool ended = false;
         while (!pending.empty()) {
             pc = pending.back();
             pending.pop_back();
-            if (!budget.work) throw Error{"planner_work_budget", pc};
+            if (++steps > 65536 || !budget.work) throw Error{"planner_work_budget", pc};
             --budget.work;
-            live = nodes[pc].mask;
+            live = nodes[pc].incoming;
             const Word w = code[pc];
             unsigned length = 1;
             if (w >> 26 == 0x3d) {
-                reads.insert_or_assign(pc, load(w));
+                if (auto range = load(w)) reads.insert_or_assign(pc, *range);
                 if (reads.size() + out.size() > max_reads) throw Error{"planner_budget", pc};
                 length = 2;
             } else if ((w & 0xff800000) == 0xbf800000) { // SOPP
                 const Word op = (w >> 16) & 127;
+                if (op == 12 && (w & 0x3f00) == 0) // S_WAITCNT lgkmcnt(0)
+                    for (auto& address : live.descriptors) address &= ~pending;
                 if (op == 1) {
                     ended = true;
                     continue;
@@ -202,9 +246,12 @@ Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const
     return out;
 }
 
-Plan plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {
+static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
+                       bool direct_only) {
     using namespace gpu::fragment_resource;
     validate_capture(capture);
+    std::vector<gpu::Snapshot> snapshots;
+    for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
     Plan out;
     Budget budget;
     std::size_t draws = 0;
@@ -230,9 +277,17 @@ Plan plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame
         if (words > max_words || words > budget.words) throw Error{"planner_code_budget", draw->offset};
         std::vector<Word> code(words);
         for (std::size_t i = 0; i < words; ++i) code[i] = Word(read(resource, i*4, 4));
-        Planner{code, std::span(users).first(count), budget, out, true}.walk(start/4);
+        Planner{code, std::span(users).first(count), budget, out, true, direct_only, snapshots}.walk(start/4);
     }
     if (!draws) throw Error{"missing_draw", 0};
     return out;
+}
+
+Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {
+    return frame_plan(capture, frame, true);
+}
+
+Plan plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {
+    return frame_plan(capture, frame, false);
 }
 }
