@@ -1465,6 +1465,12 @@ struct FexExecutor::Impl {
         static ConfigLifetime config;
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
+#ifdef FEXCORE_CHECKED_ENTRYPAIR30_V1
+            const auto* short_entry = std::getenv("PS5_FEX_SHORT_ENTRY");
+            const auto* pair_entry = std::getenv("PS5_FEX_PAIR_ENTRY");
+            hooks.run.ShortEntry = short_entry && std::string_view(short_entry) == "1";
+            hooks.run.PairEntry = pair_entry && std::string_view(pair_entry) == "1";
+#endif
             hooks.guest = &m;
 #ifdef FEXCORE_CHECKED_DIVSS_V1
             const auto* divss = std::getenv("PS5_FEX_INLINE_DIVSS");
@@ -1803,6 +1809,10 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
         if (x.hooks.run.RAMInline && FEXCore::HLE::FastTLBEnabled()) settings |= uint64_t{1} << 39;
 #endif
         if (x.byte_sums) settings |= uint64_t{1} << 35;
+#ifdef FEXCORE_CHECKED_ENTRYPAIR30_V1
+        if (x.hooks.run.ShortEntry) settings |= uint64_t{1} << 37;
+        if (x.hooks.run.PairEntry) settings |= uint64_t{1} << 38;
+#endif
         unsigned bit = 6;
         auto add_option = [&](const char* name) {
             const auto* option = std::getenv(name);

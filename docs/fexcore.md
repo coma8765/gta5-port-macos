@@ -786,6 +786,31 @@ correctness. Use the focused differentials and compare real verified frames
 1821–1940 at zero lag. Report per-frame ExecuteThread time including cold
 work, with the number at or below 30 ms. Never add overlapping cold time.
 
+### Optional compact entry follow-up
+
+Set `PS5_FEX_BUILD_ENTRYPAIR30=1` when running `experiments/fex/build.sh`
+with a fresh prefix. Rebuild the adapter against those headers. This changes
+the checked state layout only in that prefix. The restored preset leaves
+both experiments off. Use the same binary with the restored preset active
+on **both** sides of a follow-up comparison.
+
+* `PS5_FEX_PAIR_ENTRY=1` loads the checkpoint mask and cancellation pointer
+  with one LDP for page-filtered entries. The acquire load of the current
+  cancellation byte still executes on every entry.
+* `PS5_FEX_SHORT_ENTRY=1` subtracts the reservation directly in x24 on
+  page-filtered register-budget entries for singletons and CUTMASK blocks
+  of 2–33 instructions. A page hit takes an out-of-line exact stop and
+  service test. Both paths retain the full reservation for prefix handling.
+
+Set both switches to `0` for the follow-up control. Checked plans record
+SHORT_ENTRY and PAIR_ENTRY in bits 37 and 38 respectively. Run
+`cpu.continuous_fex_entrypair30` for isolated activation, accounting,
+cancellation, collision and plan tests. In matched launch logs require
+`FEX_SHORT_ENTRY 1` and `FEX_PAIR_ENTRY 1` only in the enabled arm.
+These lines report code generation. Keep the original ExecuteThread
+measurement including compilation and use separate verified runs for
+performance conclusions.
+
 ### Optional checked TLB lowering
 
 Build a separate FEX prefix with `PS5_FEX_BUILD_FAST_TLB=1`. Use the same
