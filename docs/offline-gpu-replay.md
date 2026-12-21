@@ -130,7 +130,9 @@ To check dependencies within one submission, select its global index instead.
 ```
 
 This probe applies ordered writes to a private copy, including register tables
-and predicate sources. It checks earlier graphics records for shader history.
+and predicate sources. It checks earlier graphics records for a synchronization-only prefix.
+It does not execute earlier mixed submissions. Use strict replay from the
+producer to resolve inherited registers, writes or display ownership.
 Missing release timestamps withdraw the affected backing from the probe.
 Any later read then fails. Inspect `unavailable_timestamps`, barrier and
 branch counts, write checksums and the exit status. The probe reports the
@@ -150,20 +152,30 @@ selection checks registered code and descriptors. The supported subset covers
 * Bounded GFX10.3 integer shader execution for pitched RGBA8 UINT 3D uploads
   and the aligned single-texel tiled case
 
-A taken depth-maintenance branch requires a known initial graphics state
-and only synchronization before this submission. This history can begin at
-serial 1 or at an explicitly recorded fresh graphics boundary. The classifier validates push,
+Strict replay carries register and instance state forward on the same queue
+through verified mixed and synchronization submissions. Resource bindings
+still need current bytes or a completed producer. Legacy renderers invalidate
+the queue's register history. A taken depth-maintenance branch requires known
+graphics history starting at serial 1 or at a recorded fresh graphics boundary,
+with no pixel shader bound. The classifier validates push,
 context reset, register tables, instance count, draw and pop. Only the
 single-sample in-place pass without color writes, pixel shader or enabled
 depth/stencil tests qualifies for no memory writes. Shader and user registers
 survive the context pop. Unknown operations fail the transaction.
 
-A first registered rendering wait and matching flip may read an existing
-uncompressed display allocation. Linear pitch and the tiled guest swizzle
+A registered rendering wait and matching flip may read an uncompressed
+display allocation. Linear pitch and the tiled guest swizzle
 are resolved at the request. The image is tagged `source: display_memory`.
 This verifies the observed display bytes, without claiming a shader produced
-them. The frame search above excludes these observations. Later surface
-ownership and arbitrary graphics work still require additional queue support.
+them. The frame search above excludes these observations.
+
+AnyPS5 tracks reuse tickets per display slot in `VideoOutDriver.cpp`. This
+serial replay supports alternating two slots under one registration. It holds
+the current slot until a successful flip to the other slot or a verified blank
+for that handle. Waiting on the held slot, writing to it from any queue,
+changing the registration or switching to a decoder without ownership
+tracking fails before publishing the next frame. Asynchronous presentation,
+arbitrary slot reuse and scan-out timing remain unsupported.
 
 ## Integration and limits
 
@@ -251,6 +263,14 @@ pixel counts and checksums matched for all five. Only sequence 963 had nonzero
 RGB, with 58,182 non-black pixels. A generated registered-target fixture checks
 both RGBA and BGRA byte order and rejects an unrendered slot, wrong handle,
 overlapping addresses and unsupported formats.
+
+A generated stream binds a program and grid on the first submission. The
+second updates only part of the descriptors and fills the other display
+buffer from the first submission's output. Tests compare all 131,072 output
+bytes by CRC32 and check the converted BGRA readback. They also cover
+a blank followed by slot reuse, a wrong blank handle, a changed registration,
+a repeated slot, writes to a held buffer, writes after a flip and attempts
+to inherit another queue's registers.
 
 An isolated integration build with the scoped runtime's AudioOut and mapping
 changes restored a compatible 89-million-call Pathless checkpoint. Offline

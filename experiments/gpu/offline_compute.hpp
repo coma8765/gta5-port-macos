@@ -41,6 +41,7 @@ struct ComputeStream {
     CommandReducer registers{};
     bool clean_graphics{};
     const OfflineDisplay* display{};
+    const DisplayUse* active{};
     std::optional<Word> instances, waiting, flip;
     std::optional<bool> zero_backing;
     std::vector<uint8_t> display_pixels;
@@ -55,10 +56,16 @@ struct ComputeStream {
         return resource_range(address, bytes, snapshots);
     }
 
+    void check_write(Address address, size_t size, size_t at) const {
+        if (active) active->check_write(address, size, at);
+        if (flip) DisplayUse{*display, *flip}.check_write(address, size, at);
+    }
+
     void apply(Resource result, size_t at) {
         const auto size = result.bytes.size();
         if (!size || size > remaining || writes.size() >= 4096)
             throw Error{"offline_write_limit", at, result.address, size, "resource"};
+        check_write(result.address, size, at);
         remaining -= size;
         for (auto& r : capture.resources) {
             if (result.address < r.address || r.bytes.size() < size ||
@@ -108,6 +115,7 @@ struct ComputeStream {
 
     void scratch(std::span<const Word> words, size_t at) {
         auto [address,value] = scratch_effect(words, at, capture.commands.address+at*4);
+        check_write(address, 4, at);
         Resource label{address, std::vector<uint8_t>(4)};
         std::memcpy(label.bytes.data(), &value, 4);
         writes.push_back(std::move(label));
@@ -164,14 +172,16 @@ struct ComputeStream {
         }
     }
 
-    // The first nonblank request has no pending display ticket to wait on.
-    // Read the registered uncompressed backing at the flip, before any
-    // later writes. Never infer a shader producer from this observation.
+    // AnyPS5 VideoOutDriver.cpp captures reuse tickets per registered slot.
+    // Only a free slot in the same registration is provable in this model.
+    // A flip reads actual display memory, without implying a shader producer.
     void video(std::span<const Word> w, size_t at, bool diagnostic) {
         if (!clean_graphics || capture.queue_id != 1 || !display || w[1] != display->handle ||
             w[2] >= display->addresses.size() || flip)
             throw Error{"unproven_display_state", at, 0, 0, "registration"};
         display->validate();
+        if (active && w[2] == active->slot)
+            throw Error{"active_display_slot", at, display->addresses[w[2]], 0, "registration"};
         if (w[0] == 0xc0021018) {
             if (waiting || w[3]) throw Error{"invalid_rendering_wait", at};
             waiting = w[2];
@@ -180,8 +190,7 @@ struct ComputeStream {
         if (!waiting || *waiting != w[2] || w[3] != 1) throw Error{"unmatched_flip", at};
         const auto surface = display->addresses[w[2]];
         const auto pitch = display->pitch ? display->pitch : display->width;
-        const auto bytes = display->mode ? size_t(pitch)*display->height*4 :
-                                           rgba_tiles(surface, display->width, display->height).size;
+        const auto bytes = display->allocation_size();
         const auto backing = read(surface, bytes);
         zero_backing = std::ranges::all_of(backing, [](auto v){ return !v; });
         if (!diagnostic) {

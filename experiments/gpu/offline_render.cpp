@@ -133,7 +133,13 @@ OfflineReadback ordered(const SubmissionCapture& capture, const fs::path& direct
 struct OfflineRenderer::State {
     fs::path output;
     size_t count{}, blanks{};
-    bool failed{}, seen_graphics{}, sync_only_graphics{};
+    bool failed{}, seen_graphics{}, known_graphics{};
+    struct ComputeBindings {
+        CommandReducer registers{};
+        std::optional<Word> instances;
+    };
+    std::map<Word, ComputeBindings> bindings;
+    std::optional<DisplayUse> active;
     std::optional<MetalRenderer> triangles;
     std::optional<BatchRenderer> batches;
     std::map<Word, FrameQueue> queues;
@@ -147,6 +153,7 @@ struct OfflineRenderer::State {
         std::erase_if(writes, [&](const auto& r) { return overlaps(base, size, r.address, r.bytes.size()); });
     }
     void publish(Address base, Bytes bytes) {
+        if (active) active->check_write(base, bytes.size(), 0);
         invalidate(base, bytes.size());
         size_t total = bytes.size();
         for (const auto& r : writes) total += r.bytes.size();
@@ -176,8 +183,9 @@ struct OfflineRenderer::State {
             switch (step.kind) {
             case blank_flip:
                 // Signed index -1 has no surface and cannot emit an image.
-                // Offline replay does not assert a live registration.
                 if (capture.queue_id != 1) throw Error{"invalid_blank_queue", step.offset, 0, 0, "sync"};
+                if (active && step.value != active->registration.handle)
+                    throw Error{"unmatched_blank_handle", step.offset, 0, 0, "registration"};
                 ++blank;
                 break;
             case nop:
@@ -215,6 +223,7 @@ struct OfflineRenderer::State {
             }
         }
         if (sample != ticks.size()) throw Error{"extra_release_timestamp", 0, 0, 0, "sync"};
+        if (blank) active.reset();
         blanks += blank;
     }
 
@@ -238,14 +247,21 @@ struct OfflineRenderer::State {
         for (const auto& r : original.resources) invalidate(r.address, r.bytes.size());
         if (original.queue_id == 1 && !seen_graphics) {
             seen_graphics = true;
-            sync_only_graphics = original.sequence == 1 || fresh_graphics;
+            known_graphics = original.sequence == 1 || fresh_graphics;
         }
-        const bool clean = original.queue_id == 1 && sync_only_graphics;
-        if (original.queue_id == 1) sync_only_graphics = false;
+        const bool clean = original.queue_id == 1 && known_graphics;
+        if (active && display && active->registration != *display)
+            throw Error{"changed_display_registration", 0, 0, 0, "registration"};
+        auto forget_bindings = [&] {
+            if (active) throw Error{"unproven_display_transition", 0, 0, 0, "registration"};
+            bindings.erase(original.queue_id);
+            if (original.queue_id == 1) known_graphics = false;
+        };
         const auto root = source.parent_path();
         const bool artifacts = !source.empty() && source.filename() == "frame.ps5s" &&
             (fs::exists(root / "registration.json") || fs::exists(root / "export/frame.json"));
         if (artifacts) {
+            forget_bindings();
             if (!ticks.empty()) throw Error{"extra_release_timestamp", 0};
             if (display) throw Error{"ambiguous_display_registration", 0, 0, 0, "registration"};
             // Only the full live artifact path requires a matched registration receipt.
@@ -260,9 +276,19 @@ struct OfflineRenderer::State {
         const auto& words = capture.commands.words;
         if (capture.vertex.words.empty() && capture.fragment.words.empty() && offline::compute_stream(words)) {
             offline::ComputeStream stream{capture, ticks, clean, display};
+            // Register files are immutable snapshots. Share only the last
+            // successful reduction on this queue, never its resource views.
+            auto prior = bindings.find(capture.queue_id);
+            if (prior != bindings.end()) {
+                stream.registers = prior->second.registers;
+                stream.instances = prior->second.instances;
+            } else if (bindings.size() >= 4096) throw Error{"offline_queue_limit", 0};
+            stream.active = active ? &*active : nullptr;
             stream.run(false);
             for (auto& r : stream.writes) publish(r.address, std::move(r.bytes));
+            bindings[capture.queue_id] = {std::move(stream.registers), stream.instances};
             if (stream.flip) {
+                active = DisplayUse{*display, *stream.flip};
                 const auto result = emit({display->width, display->height, std::move(stream.display_pixels)}, true);
                 report->display_memory = true;
                 return result;
@@ -271,9 +297,10 @@ struct OfflineRenderer::State {
         }
         if (words.front() == 0xc0064900 || words.front() == 0xc0081000 || words.front() == 0xc0004600) {
             sync(capture, ticks);
-            if (original.queue_id == 1) sync_only_graphics = clean;
             return 0;
         }
+        // Legacy decoders do not expose the resulting SH, UC and CX state.
+        forget_bindings();
         if (!ticks.empty()) throw Error{"extra_release_timestamp", 0};
         OfflineReadback image;
         if (words.front() == 0xc0001200 && capture.fragment.words.empty()) {
