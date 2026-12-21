@@ -971,6 +971,41 @@ int main() try {
     check(!apr_call("D0OdFMjp46I", {.rdi=eq, .rsi=path}), "create completion queue");
     const auto handle = load<uint64_t>(*engine,eq);
     check(handle && !apr_call("bBfz7kMF2Ho", {.rdi=handle, .rsi=42, .rdx=99}), "register AMPR");
+    // libSceAgcDriver/Eq/src/Event.cpp registers a separate graphics filter.
+    // An opaque tag and a matching AMPR ident must not generate a completion.
+    constexpr std::string_view agc_nid = "w2rJhmD+dsE";
+    const auto driver = std::ranges::find(actual.native_dependencies, "libSceAgcDriver.prx",
+                                          &NativeDependency::dependency);
+    check(driver != actual.native_dependencies.end() &&
+          std::ranges::count(driver->exports, agc_nid, &NativeExport::nid) == 1, "AGC event export");
+    const auto offer = std::ranges::find(driver->exports, agc_nid, &NativeExport::nid);
+    check(offer->kind == SymbolKind::function && offer->address >= fallback_base &&
+          offer->address < fallback_end, "AGC event fallback");
+    auto agc_event = seed;
+    agc_event.symbol = std::string(agc_nid) + "#A#B";
+    agc_event.required = {"libSceAgcDriver.prx", 0x209, "257/1", SymbolKind::function, agc_event.symbol};
+    agc_event.value = offer->address;
+    agc_event.selected = Provider{agc_event.required, ProviderSource::runtime, agc_event.value};
+    auto add_graphics = [&](uint64_t queue, uint64_t id, uint64_t tag = 0) {
+        return fallback_dispatch(kernel, engine->memory(), agc_event.value, agc_event,
+                                 {.rdi=queue, .rsi=id, .rdx=tag}, nullptr, nullptr,
+                                 0, nullptr, 0, nullptr, nullptr, &queues);
+    };
+    stops("missing_fallback_context", [&] {
+        fallback_dispatch(kernel, engine->memory(), agc_event.value, agc_event, {.rdi=handle});
+    });
+    agc_event.required.module = agc_event.selected->identity.module = "libkernel.prx";
+    stops("invalid_fallback_binding", [&] { add_graphics(handle, 0); });
+    agc_event.required.module = agc_event.selected->identity.module = "libSceAgcDriver.prx";
+    stops("invalid_agc_event_id", [&] { add_graphics(handle, UINT32_MAX); });
+    stops("invalid_agc_equeue", [&] { add_graphics(0, 0); });
+    stops("invalid_agc_equeue", [&] { add_graphics(uint32_t(handle), 0); });
+    check(!add_graphics(handle, 0) && !add_graphics(handle, 0x20, UINT64_MAX) &&
+          !add_graphics(handle, 42) && !add_graphics(handle, 0x10000002aull, 17) &&
+          !queues.can_resume(handle), "graphics registration woke waiter");
+    engine->write(eq + 12, std::array<uint8_t, 4>{});
+    check(apr_call("fzyMKs9kim0", {.rdi=handle, .rsi=event, .rdx=1, .rcx=eq+8, .r8=eq+12}) ==
+          0x8002003c && !load<uint32_t>(*engine, eq+8), "spurious graphics completion");
     engine->write(dest, std::array<uint8_t,4>{9,9,9,9});
     check(!ampr_call("N-FSPA4S3nI", {.rdi=obj, .rsi=batch, .rdx=60}) &&
           !ampr_call("mQ16-QdKv7k", {.rsp=ticket+8, .rdi=obj, .rcx=load<uint32_t>(*engine,ticket+4),
@@ -981,7 +1016,13 @@ int main() try {
           load<uint32_t>(*engine,eq+8)==1 && load<uint32_t>(*engine,dest)==0x807 &&
           load<uint64_t>(*engine,event)==42 && load<uint64_t>(*engine,event+16)==77 &&
           load<uint64_t>(*engine,event+24)==99, "read then deliver completion");
-    check(!apr_call("jpFjmgAC5AE", {.rdi=handle}), "close completion queue");
+    // Three distinct graphics IDs and one AMPR registration already occupy slots.
+    for (unsigned i = 0; i < 1020; ++i)
+        check(!add_graphics(handle, 100 + i), "graphics queue filled early");
+    check(!add_graphics(handle, 42, 7), "duplicate graphics registration at capacity");
+    stops("agc_equeue_limit", [&] { add_graphics(handle, INT32_MAX); });
+    check(!queues.can_resume(handle) && !apr_call("jpFjmgAC5AE", {.rdi=handle}), "close completion queue");
+    stops("invalid_agc_equeue", [&] { add_graphics(handle, 0); });
     constructor.required.version = constructor.selected->identity.version = "256/1";
     stops("invalid_scoped_call", construct);
     check(apr_call("eE4Szl8sil8", {}) == UINT32_MAX &&

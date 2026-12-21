@@ -68,21 +68,21 @@ void broadcast_register() {
           output(*cpu) == Words{word, word, word, word}, "VPBROADCASTD register alias");
 }
 
-void blend_register() {
+void blend_register(bool wide) {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x02,             // vmovdqu (%rdx), %ymm0
         0xc5, 0xfe, 0x6f, 0x4a, 0x20,       // vmovdqu 32(%rdx), %ymm1
         0xc5, 0x7e, 0x6f, 0x4a, 0x40,       // vmovdqu 64(%rdx), %ymm9
-        0xc4, 0x63, 0x79, 0x4a, 0xc9, 0x9f, // vblendvps %xmm9, %xmm1, %xmm0, %xmm9
+        0xc4, 0x63, uint8_t(wide ? 0x7d : 0x79), 0x4a, 0xc9, 0x9f, // vblendvps %xmm9, %xmm1, %xmm0, %xmm9
         0xc5, 0x7e, 0x7f, 0x0f,             // vmovdqu %ymm9, (%rdi)
         0xcc,
     });
     cpu->write(data + 64, std::bit_cast<Bytes>(Words{1, 2, 3, 4, 5, 6, 7, 8}));
     cpu->write(data + 96, std::bit_cast<Bytes>(Words{9, 10, 11, 12, 13, 14, 15, 16}));
-    cpu->write(data + 128, std::bit_cast<Bytes>(Words{0, 0x80000000, 0x7fffffff, UINT32_MAX, 1, 2, 3, 4}));
+    cpu->write(data + 128, std::bit_cast<Bytes>(Words{0, 0x80000000, 0x7fffffff, UINT32_MAX, UINT32_MAX, 2, 0x80000000, 4}));
     auto id = cpu->create({.rip = code, .rdi = data, .rdx = data + 64});
     check(run(*cpu, id, 6).reason == Reason::service &&
-          output(*cpu) == Words{1, 10, 3, 12}, "VBLENDVPS mask sign, alias or upper lanes");
+          output(*cpu) == (wide ? Words{1, 10, 3, 12, 13, 6, 15, 8} : Words{1, 10, 3, 12}), "VBLENDVPS mask sign, alias or upper lanes");
 }
 
 void rejected() {
@@ -104,7 +104,8 @@ void rejected() {
 int main() try {
     broadcast_ss();
     broadcast_register();
-    blend_register();
+    blend_register(false);
+    blend_register(true);
     rejected();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

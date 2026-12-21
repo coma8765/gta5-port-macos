@@ -1,10 +1,13 @@
 #include "scoped_live.hpp"
 #include "scoped_submit.hpp"
 #include "scoped_video.hpp"
+#include "scoped_shader_image.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
+#include "services/scoped_shader.hpp"
 #include "scoped_schedule.hpp"
+#include "runtime/agc_acquire.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
@@ -27,7 +30,8 @@ struct Progress {
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
-    uint64_t command_words{};
+    uint64_t release_packets{}, acquire_packets{};
+    uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
     std::string nid;
     bool executed{};
     uint64_t busiest_return{}, busiest_count{}, window_end{};
@@ -44,6 +48,9 @@ struct Progress {
                   << ",\"worker_calls\":" << worker_calls
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
+                  << ",\"agc_version\":" << agc_version << ",\"defaults_queries\":" << defaults_queries
+                  << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
+                  << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
                   << ",\"fill_bytes\":" << fill_bytes
                   << ",\"window_end\":" << window_end << ",\"busiest_return_pc\":" << busiest_return
@@ -102,7 +109,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedOptional optional;
     services::ScopedTrophy trophy;
     ScopedUds uds;
-    services::Agc agc;
+    services::ScopedAgc agc;
+    services::ScopedShader shaders;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
     services::ScopedPosix posix;
@@ -303,13 +311,34 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)
                 value = scoped_detail::protect_image(engine, plan, regs);
-            else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid)
+            else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid) {
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
-            else if (b.required.module == "libSceAgc.prx" &&
+                if (!value) progress.agc_version = uint32_t(regs.rsi);
+            } else if (b.required.module == "libSceAgc.prx" &&
                      ((pc == user_trap + 68 && nid == services::agc_defaults_nid) ||
                       (pc == user_trap + 70 && nid == services::agc_internal_nid))) {
+                value = agc.get(engine, regs.rdi, pc == user_trap + 70);
+                ++progress.defaults_queries;
+            } else if (pc == user_trap + 92 && b.required.module == "libSceAgc.prx" && nid == services::shader_nid) {
                 check(agc.initialized(), "invalid_agc_setup");
-                value = services::Defaults::get(engine, regs.rdi, pc == user_trap + 70);
+                value = shaders.create(engine.memory(), regs.rdi, regs.rsi, regs.rdx,
+                    [&](uint64_t address, uint64_t length, bool code) {
+                        return owns_shader_range(engine, mappings, heap, plan, address, length, code);
+                    });
+                if (!value) ++progress.shader_calls;
+            } else if (b.required.module == "libSceAgc.prx" &&
+                       ((pc == user_trap + 204 && nid == scratch_release_nid) ||
+                        (pc == user_trap + 214 && nid == acquire_nid))) {
+                // Scoped startup has no active scratch transaction. Encode into
+                // the guest DCB only. Execution and label writes belong to submit.
+                check(agc.initialized(), "invalid_agc_setup");
+                if (nid == scratch_release_nid) {
+                    value = agc_release_standalone(engine, regs);
+                    ++progress.release_packets;
+                } else {
+                    value = agc_acquire_standalone(engine, regs);
+                    ++progress.acquire_packets;
+                }
             } else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
                 value = agc.trinity(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
