@@ -7,8 +7,8 @@
 #include "RdnaDecoder/RdnaProgram.hpp"
 
 namespace archive_graphics {
-// Nonlegacy NGG Vertex ABI, no embedded fetch offsets. Only link this
-// position-only entry to a fragment stage with no parameter consumers.
+// Nonlegacy NGG Vertex ABI, no embedded fetch offsets. The pixel stage
+// must consume only components supplied in the varying masks.
 // The draw must provide the original topology and vertex indices.
 inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     using namespace ShaderRecompiler;
@@ -29,18 +29,33 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     std::string msl;
     std::string result;
     std::vector<Read> reads;
-    bool pending = false, ready = false;
+    bool pending = false;
+    ScalarMemory sm(8);
+    std::array<std::string, 108> literals{}, masks{};
+    auto overwrite = [&](unsigned dst) {
+        literals.at(dst).clear();
+        masks.at(dst & ~1u).clear();
+    };
+    std::array<unsigned, 32> varying_masks{};
+    std::string fields, attributes;
     unsigned serial = 0, pc = 0, params = 0;
     unsigned opcode = 0;
     auto check = [&](bool ok) {
         if (!ok) throw std::runtime_error("unsupported vertex dataflow at byte " + std::to_string(pc) +
                                     " (RDNA op " + std::to_string(opcode) + ")");
     };
-    auto sgpr = [&](Arg a) -> Value& {
-        if (a.kind == K::VccLo) return scalar[106];
-        if (a.kind == K::VccHi) return scalar[107];
+    auto physical = [&](Arg a) -> unsigned {
+        if (a.kind == K::VccLo) return 106;
+        if (a.kind == K::VccHi) return 107;
         check(a.kind == K::ScalarRegister && a.reg < 106);
-        return scalar[a.reg];
+        return a.reg;
+    };
+    auto sgpr = [&](Arg a) -> Value& {
+        return scalar[physical(a)];
+    };
+    auto assign = [&](Arg a, Value value) {
+        sm.invalidate(physical(a));
+        sgpr(a) = value;
     };
     auto immediate = [](Arg a, unsigned n) {
         return (a.kind == K::IntegerInlineConstant || a.kind == K::LiteralConstant) && a.value == n;
@@ -52,10 +67,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     auto read = [&](Arg a) {
         if (a.kind == K::IntegerInlineConstant || a.kind == K::FloatInlineConstant ||
             a.kind == K::LiteralConstant) return std::to_string(a.value) + "u";
-        if (a.kind == K::VccLo) {
-            check(ready);
-            return "constants[" + std::to_string(reads.front().offset/4) + "]";
-        }
+        if (a.kind == K::VccLo || a.kind == K::VccHi || a.kind == K::ScalarRegister)
+            return literals[physical(a)].empty() ? sm.read(physical(a)) : literals[physical(a)];
         check(!reg(a).empty());
         return reg(a);
     };
@@ -66,7 +79,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
         for (const auto& x : {a,b,c,i.source3,d})
             check(!x.absolute && !x.negate && !x.negateHi && !x.clamp && !x.omod &&
-                  !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.explicitSdwaDst &&
+                  !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && (!x.explicitSdwaDst ||
+                  ((i.op == VSubF32 || i.op == VCmpEqU32 || i.op == VCndmaskB32) &&
+                   (i.rawWords[0] & 511) == 249)) &&
                   !x.sdwaSext && x.sdwaSel == 6);
         // Track the two counts independently, including register reuse.
         // Primitive connectivity must be the unmodified input v0.
@@ -76,15 +91,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
             break;
         case SBfeU32:
             check(phase == setup && sgpr(a) == counts && immediate(b, (8u << 16) | 8u));
-            sgpr(d) = primitives;
+            assign(d, primitives);
             break;
         case SAndB32:
             check(phase == setup && sgpr(a) == counts && immediate(b, 255));
-            sgpr(d) = vertices;
+            assign(d, vertices);
             break;
         case SLshlB32:
             check(phase == setup && sgpr(a) == primitives && immediate(b, 12));
-            sgpr(d) = shifted;
+            assign(d, shifted);
             break;
         case SOrB32:
             check(phase == setup && d.kind == K::M0 &&
@@ -99,7 +114,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         case SSubI32:
             check(immediate(a, 64) && ((phase == allocated && sgpr(b) == primitives) ||
                   ((phase == exported || phase == waited) && sgpr(b) == vertices)));
-            sgpr(d) = phase == allocated ? prim_shift : vertex_shift;
+            assign(d, phase == allocated ? prim_shift : vertex_shift);
             break;
         case SLshrB64:
             check(d.kind == K::ExecLo && a.kind == K::IntegerInlineConstant &&
@@ -107,17 +122,42 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                   (phase == waited && sgpr(b) == vertex_shift)));
             phase = phase == allocated ? prim_mask : body;
             break;
-        case SBufferLoadDword: {
-            // Vertex user data begins at s8. Keep the bound buffer base
-            // distinct from the SGPR number used by the instruction.
-            check(phase == body && reads.empty() && a.kind == K::ScalarRegister &&
-                  a.reg >= 8 && a.reg <= 36 && !(a.reg & 1) && d.kind == K::VccLo &&
-                  i.dataDwordCount == 1 && !(i.rawWords[0] & 0x3e000u) &&
-                  (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
-            for (unsigned j = 0; j < 4; ++j) check(scalar[a.reg+j] == unknown);
-            const unsigned slot = a.reg - 8;
-            reads.push_back({slot, i.memoryOffset, 4});
-            params_msl += ", const device uint* constants [[buffer(" + std::to_string(slot) + ")]]";
+        case SMovB32: {
+            check(phase == body && i.family == F::SOP1 &&
+                  (a.kind == K::IntegerInlineConstant || a.kind == K::LiteralConstant ||
+                   a.kind == K::FloatInlineConstant));
+            const unsigned dst = physical(d);
+            sm.invalidate(dst);
+            overwrite(dst);
+            literals[dst] = read(a);
+            break;
+        }
+        case VCmpEqU32: {
+            // Only lane-local CNDMASK consumers. Reserve both halves so
+            // no SGPR read can observe this predicate as a scalar value.
+            check(phase == body && i.family == F::VOPC);
+            if ((i.rawWords[0] & 511) == 249)
+                check((i.rawWords[1] & 0xffff8000u) == 0x06868000u);
+            const auto dst = physical(d);
+            check(!(dst & 1));
+            auto comparison = read(a) + " == " + read(b);
+            for (auto word : {dst, dst+1}) {
+                sm.invalidate(word);
+                overwrite(word);
+            }
+            masks[dst] = comparison;
+            break;
+        }
+        case SLoadDword: case SLoadDwordx2: case SLoadDwordx4:
+        case SLoadDwordx8: case SLoadDwordx16:
+        case SBufferLoadDword: case SBufferLoadDwordx2: case SBufferLoadDwordx4:
+        case SBufferLoadDwordx8: case SBufferLoadDwordx16: {
+            // SMEM immediate byte offset and null SOFFSET only.
+            check(phase == body && a.kind == K::ScalarRegister && !(a.reg & 1) &&
+                  !(i.rawWords[0] & 0x3e000u) && (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
+            const bool buffer = i.op >= SBufferLoadDword && i.op <= SBufferLoadDwordx16;
+            sm.load(reads, params_msl, buffer, a.reg, physical(d), i.dataDwordCount, i.memoryOffset);
+            for (unsigned j = 0; j < i.dataDwordCount; ++j) overwrite(physical(d)+j);
             pending = true;
             break;
         }
@@ -125,7 +165,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
             if (phase == body && pending) {
                 check(immediate(a, 0xc07f));
                 pending = false;
-                ready = true;
+                sm.wait();
                 break;
             }
             check(phase == exported && immediate(a, 0xff0f)); // expcnt(0)
@@ -147,7 +187,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                     phase = position;
                 } else {
                     check(phase == position && !i.exportIsLast && i.exportTarget == 32 + params);
-                    ++params;
+                    check(params < varying_masks.size());
+                    varying_masks[params] = i.exportEnableMask;
+                    auto n = std::to_string(params++);
+                    fields += "    float4 attr" + n + " [[user(locn" + n + ")]];\n";
+                    attributes += ", float4(" + as_float(a) + ", " + as_float(b) + ", " +
+                                  as_float(c) + ", " + as_float(i.source3) + ")";
                 }
             }
             break;
@@ -173,7 +218,27 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                 expr = read(a) + " & " + read(b);
             else if (i.family == F::VOP2 && i.op == VLshrrevB32)
                 expr = read(b) + " >> (" + read(a) + " & 31u)";
-            else if (i.family == F::VOP3 && i.op == VMadF32) {
+            else if (i.family == F::VOP2 && i.op == VAddNcU32)
+                expr = read(a) + " + " + read(b);
+            else if (i.family == F::VOP2 && i.op == VSubNcU32)
+                expr = read(a) + " - " + read(b);
+            else if (i.family == F::VOP3 && i.op == VMulHiU32)
+                expr = "mulhi(" + read(a) + ", " + read(b) + ")";
+            else if (i.family == F::VOP3 && i.op == VBfeU32)
+                expr = "(" + read(a) + " >> (" + read(b) + " & 31u)) & ((1u << (" +
+                       read(c) + " & 31u)) - 1u)";
+            else if ((i.family == F::VOP2 || i.family == F::VOP3) && i.op == VCndmaskB32) {
+                if (i.family == F::VOP2 && (i.rawWords[0] & 511) == 249)
+                    check((i.rawWords[1] & ~255u) == 0x86860600u);
+                const auto predicate = i.family == F::VOP3 ? physical(c) : 106u;
+                check(!masks[predicate].empty());
+                expr = "(" + masks[predicate] + ") ? " + read(b) + " : " + read(a);
+            } else if (i.family == F::VOP2 && i.op == VSubF32) {
+                // Whole-DWORD scalar SDWA operands, no modifiers.
+                if ((i.rawWords[0] & 511) == 249)
+                    check((i.rawWords[1] & ~255u) == 0x86860600u);
+                expr = "as_type<uint>(" + as_float(a) + " - " + as_float(b) + ")";
+            } else if (i.family == F::VOP3 && i.op == VMadF32) {
                 // MAD rounds the product separately. Compile without fast math.
                 auto product = "p" + std::to_string(serial);
                 msl += "    float " + product + " = " + as_float(a) + " * " + as_float(b) + ";\n";
@@ -187,7 +252,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         pc += i.wordCount * 4;
     }
     check(phase == finished && !pending);
-    return {"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 archive_vertex(" +
-            params_msl + ") {\n" + msl + "    return " + result + ";\n}\n", std::move(reads)};
+    std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
+    if (params) {
+        source += "struct ArchiveVertexOut {\n    float4 pos [[position]];\n" + fields +
+                  "};\nvertex ArchiveVertexOut ";
+        result = "ArchiveVertexOut{" + result + attributes + "}";
+    } else source += "vertex float4 ";
+    source += "archive_vertex(" + params_msl + ") {\n" + msl + "    return " + result + ";\n}\n";
+    MetalStage stage{std::move(source), std::move(reads)};
+    stage.varyings = varying_masks;
+    return stage;
 }
 } // namespace archive_graphics

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "archive_bindings.hpp"
+#include "archive_pixel_inputs.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <array>
 #include <stdexcept>
@@ -16,13 +16,19 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
     using O = RdnaOpcode;
     using F = RdnaInstructionFamily;
     MetalStage result;
-    std::array<std::string,256> vgpr{};
-    std::array<std::string,106> sgpr{};
-    std::array<bool,29> slots{};
+    PixelInputs inputs;
+    ScalarMemory sm(0);
+    unsigned saved = 128;
+    bool wqm = false;
     std::string args, body;
     bool pending = false, exported = false, ended = false, pack = false;
     unsigned pc = 0;
     unsigned opcode = 0;
+    auto physical = [](const RdnaOperand& operand) {
+        if (operand.kind == K::VccLo) return 106u;
+        if (operand.kind == K::VccHi) return 107u;
+        return operand.reg;
+    };
     auto require = [&](bool ok) {
         if (!ok) throw std::runtime_error("unsupported pixel operation at byte " + std::to_string(pc) +
                                     " (RDNA op " + std::to_string(opcode) + ")");
@@ -30,11 +36,14 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
     auto read = [&](const RdnaOperand& operand) -> std::string {
         switch (operand.kind) {
         case K::VectorRegister:
-            require(operand.reg < vgpr.size() && !vgpr[operand.reg].empty());
-            return vgpr[operand.reg];
-        case K::ScalarRegister:
-            require(!pending && operand.reg < sgpr.size() && !sgpr[operand.reg].empty());
-            return sgpr[operand.reg];
+            if ((operand.reg == 2 || operand.reg == 3) && inputs.regs[operand.reg].empty()) {
+                require(!inputs.partial[operand.reg]);
+                result.position = true;
+                return operand.reg == 2 ? "as_type<uint>(position.x)" : "as_type<uint>(position.y)";
+            }
+            return inputs.get(operand.reg,require);
+        case K::VccLo: case K::VccHi: case K::ScalarRegister:
+            return sm.read(physical(operand));
         case K::LiteralConstant: case K::IntegerInlineConstant: case K::FloatInlineConstant:
             return std::to_string(operand.value) + "u";
         default: throw std::runtime_error("unsupported pixel operand at byte " + std::to_string(pc) +
@@ -46,12 +55,12 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
                !op.dpp && !op.dpp8 && !op.negate && !op.absolute && !op.clamp &&
                !op.opSel && !op.opSelHi && !op.negateHi && !op.omod;
     };
-    for (const auto& i : program.instructions) {
+    for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         require(i.programCounter == pc && !ended && (!exported || i.op == O::SEndpgm));
         require(i.unsupportedReason.empty() && !i.clampResult && plain(i.destination) &&
                 plain(i.source0) && plain(i.source1) && plain(i.source2) && plain(i.source3));
-        const auto dst = i.destination.reg;
+        const auto dst = physical(i.destination);
         switch (i.op) {
         case O::SInstPrefetch:
             // The instruction cache hint has no shader-visible result.
@@ -59,36 +68,68 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
             require(i.family == F::SOPP && i.wordCount == 1 &&
                     (i.rawWords[0] & 0xfffffffcu) == 0xbfa00000u);
             break;
+        case O::SMovB32:
+            require((i.rawWords[0] >> 8) == 0xbefc03 && result.m0 == 128 &&
+                    i.source0.kind == K::ScalarRegister && sm.direct(i.source0.reg,1));
+            result.m0 = i.source0.reg;
+            break;
+        case O::SMovB64:
+            // Branchless whole-quad region for implicit texture derivatives.
+            // Protect the saved pair from reads and clobber until restore.
+            if ((i.rawWords[0] & ~0x7f0000u) == 0xbe80047e) {
+                require(saved == 128 && !(dst & 1) && (dst <= 100 || dst == 106));
+                sm.invalidate(dst);
+                sm.invalidate(dst+1);
+                saved = dst;
+            } else {
+                require(i.rawWords[0] == (0xbefe0400u | saved) && wqm);
+                wqm = false;
+                saved = 128;
+            }
+            break;
+        case O::SWqmB64:
+            require(i.rawWords[0] == 0xbefe0a7e && saved != 128 && !wqm);
+            wqm = true;
+            break;
+        case O::VInterpP1F32: case O::VInterpP2F32: case O::VInterpMovF32:
+            inputs.interpolate(i,result,require);
+            break;
+        case O::ImageSample: case O::ImageSampleLz:
+            inputs.sample(i,result,body,wqm,sm,require);
+            break;
+        case O::SLoadDword: case O::SLoadDwordx2: case O::SLoadDwordx4:
+        case O::SLoadDwordx8: case O::SLoadDwordx16:
         case O::SBufferLoadDword: case O::SBufferLoadDwordx2: case O::SBufferLoadDwordx4:
         case O::SBufferLoadDwordx8: case O::SBufferLoadDwordx16: {
             const auto base = i.source0.reg, count = i.dataDwordCount;
-            require(!pending && i.source0.kind == K::ScalarRegister && base < slots.size() &&
-                    base % 2 == 0 && i.destination.kind == K::ScalarRegister &&
-                    count > 0 && count <= 16 && dst <= sgpr.size() - count &&
+            require(i.source0.kind == K::ScalarRegister &&
+                    (i.destination.kind == K::ScalarRegister || i.destination.kind == K::VccLo ||
+                     i.destination.kind == K::VccHi) && count > 0 && count <= 16 &&
+                    (dst+count <= saved || dst >= saved+2) &&
                     !(i.rawWords[0] & 0x3e000u) && (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
-            for (unsigned n = 0; n < 4; ++n) require(sgpr[base+n].empty());
-            auto name = "b" + std::to_string(base);
-            if (!slots[base]) {
-                if (!args.empty()) args += ", ";
-                args += "const device uint* " + name + " [[buffer(" + std::to_string(base) + ")]]";
-                slots[base] = true;
-            }
-            result.reads.push_back({base,i.memoryOffset,4*count});
-            for (unsigned n = 0; n < count; ++n)
-                sgpr[dst+n] = name + "[" + std::to_string(i.memoryOffset/4+n) + "]";
+            sm.load(result.reads,args,i.opcodeId >= 8,base,dst,count,i.memoryOffset);
             pending = true;
             break;
         }
         case O::SWaitcnt:
-            require((i.rawWords[0] & 0x3f00u) == 0); // lgkmcnt(0)
-            pending = false;
+            if (!(i.rawWords[0] & 0x3f00u)) { // lgkmcnt(0)
+                sm.wait();
+                pending = false;
+            }
+            inputs.wait((i.rawWords[0] & 15u) | ((i.rawWords[0] >> 10) & 48u));
             break;
+        case O::VMacF32: case O::VMulF32:
         case O::VMovB32: case O::VBfrevB32: case O::VCvtPkrtzF16F32: {
-            require(i.destination.kind == K::VectorRegister && dst < vgpr.size());
+            require(i.destination.kind == K::VectorRegister);
             const auto src = i.rawWords[0] & 511u;
             const bool simple = src < 249 || src >= 255; // no SDWA/DPP extensions
             std::string value = read(i.source0);
-            if (i.op == O::VCvtPkrtzF16F32) {
+            if (i.op == O::VMulF32 || i.op == O::VMacF32) {
+                require(i.family == F::VOP2 && simple);
+                value = "as_type<float>(" + value + ") * as_type<float>(" + read(i.source1) + ")";
+                if (i.op == O::VMacF32) value += " + as_type<float>(" + read(i.destination) + ")";
+                value = "as_type<uint>(" + value + ")";
+            } else if (i.op == O::VCvtPkrtzF16F32) {
                 // Only unmodified VOP2 and VOP3 encodings.
                 require((i.family == F::VOP2 && simple) ||
                         (i.family == F::VOP3 && (i.rawWords[0] >> 8) == 0xd52f00u &&
@@ -99,12 +140,12 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
                 require(i.family == F::VOP1 && simple);
                 if (i.op == O::VBfrevB32) value = "reverse_bits(" + value + ")";
             }
-            vgpr[dst] = "r" + std::to_string(pc);
-            body += "    uint " + vgpr[dst] + " = " + value + ";\n";
+            inputs.put(dst,"r" + std::to_string(pc),require);
+            body += "    uint " + inputs.regs[dst] + " = " + value + ";\n";
             break;
         }
         case O::Exp:
-            require(!pending && i.exportTarget == 0 && i.exportEnableMask == 15 &&
+            require(saved == 128 && !pending && i.exportTarget == 0 && i.exportEnableMask == 15 &&
                     i.exportIsLast && i.exportValidMask);
             if (i.exportIsCompressed) {
                 require(mode == 4);
@@ -124,6 +165,11 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
         default: require(false);
         }
         pc += 4*i.wordCount;
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) == "unsupported scalar memory dataflow")
+            throw std::runtime_error("unsupported pixel scalar dataflow at byte " + std::to_string(pc) +
+                                     " (RDNA op " + std::to_string(opcode) + ")");
+        throw;
     }
     require(ended);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
@@ -141,7 +187,8 @@ inline uint pack_rtz(uint bits) {
     return sign | ((m | 0x800000u) >> (126u-e));
 }
 )";
-    result.source += "fragment float4 archive_pixel(" + args + ") {\n" + body + "}\n";
+    inputs.finish(result,args,require);
+    result.source += "fragment float4 archive_pixel(" + args + ") {\n    #pragma clang fp contract(off)\n" + body + "}\n";
     return result;
 }
 }

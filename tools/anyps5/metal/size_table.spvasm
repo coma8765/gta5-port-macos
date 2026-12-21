@@ -1,0 +1,32 @@
+; Expanded descriptors need slots 0..25. ArrayLength also needs the Metal
+; size table. A collision at 25 must be caught at library compilation.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out Location 0
+OpDecorate %words ArrayStride 4
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %block Block
+OpDecorate %buffers DescriptorSet 0
+OpDecorate %buffers Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%count = OpConstant %uint 26
+%last = OpConstant %uint 25
+%words = OpTypeRuntimeArray %uint
+%block = OpTypeStruct %words
+%array = OpTypeArray %block %count
+%table = OpTypePointer StorageBuffer %array
+%ptr = OpTypePointer StorageBuffer %block
+%output = OpTypePointer Output %uint
+%buffers = OpVariable %table StorageBuffer
+%out = OpVariable %output Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%selected = OpAccessChain %ptr %buffers %last
+%length = OpArrayLength %uint %selected 0
+OpStore %out %length
+OpReturn
+OpFunctionEnd

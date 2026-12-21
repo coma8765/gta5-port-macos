@@ -1,0 +1,25 @@
+OpCapability Shader
+OpCapability GroupNonUniform
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %lane %position
+OpDecorate %lane BuiltIn SubgroupLocalInvocationId
+OpDecorate %position BuiltIn Position
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%v4 = OpTypeVector %float 4
+%input = OpTypePointer Input %uint
+%output = OpTypePointer Output %v4
+%lane = OpVariable %input Input
+%position = OpVariable %output Output
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %uint %lane
+%x = OpConvertUToF %float %id
+%pos = OpCompositeConstruct %v4 %x %zero %zero %one
+OpStore %position %pos
+OpReturn
+OpFunctionEnd
