@@ -101,7 +101,7 @@
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 @@ -419,4 +419,6 @@
-   } LastCheckedRAM {};
+   RAMRange CheckedRanges[2] {};
    Ref CheckedALUValue {};
 +  Ref CheckedOrderedLoad(IR::OpSize Size, Ref Host);
 +  void CheckedOrderedStore(IR::OpSize Size, Ref Host, Ref Value);
