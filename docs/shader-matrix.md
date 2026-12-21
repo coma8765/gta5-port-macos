@@ -121,3 +121,5 @@ only within the same capture. Strict restart replay read a registered
 useful checkpoint needs a producer of visible display contents and its
 bound resources. Animal Well submission 963 retained RGBA CRC32 3213887756
 and matched the saved PNG byte for byte.
+
+See [offline graphics extraction and AnyPS5 IR coverage](graphics-archive.md) for packaged graphics programs outside the compute checkpoint.

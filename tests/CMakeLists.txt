@@ -27,3 +27,6 @@ if(PS5_PRIVATE_IMAGE)
         "${CMAKE_CURRENT_SOURCE_DIR}/integration/private.py" "$<TARGET_FILE:ps5_startup>" "${PS5_PRIVATE_IMAGE}")
     set_tests_properties(private_inventory PROPERTIES LABELS private TIMEOUT 15)
 endif()
+
+add_test(NAME gpu.graphics_archive COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tools/test_extract_graphics.py")
