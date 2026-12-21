@@ -52,7 +52,8 @@ expected = {"normal." + mode + cause for mode in ("", "profit.")
             for cause in ("unsupported", "unsupported_0f")}
 if set(costs) != expected or any(c[1] != 2 for c in costs.values()):
     raise RuntimeError(f"incorrect retained probe attribution {costs}")
-if opcodes != {"normal.unsupported.op9f": costs["normal.unsupported"]}:
+if opcodes != {"normal.unsupported.op9f": costs["normal.unsupported"],
+               "normal.unsupported_0f.op0fc8": costs["normal.unsupported_0f"]}:
     raise RuntimeError(f"historical probe leaked into observed opcodes {opcodes}")
 for index, key in enumerate(("fallback_calls", "fallback_instructions", "fallback_ns")):
     if sum(c[index] for c in costs.values()) != stats[key]:
@@ -75,7 +76,7 @@ for option, after in (("--coverage", 0), ("--coverage-guarded", 2)):
     diagnostic = subprocess.run(
         [sys.argv[1], option], stderr=subprocess.PIPE, text=True,
         env={**os.environ, "PS5_FEX_PROFIT": "1", "PS5_FEX_COVERAGE": "1",
-             "PS5_FEX_COVERAGE_AFTER": str(after)})
+             "PS5_FEX_COVERAGE_AFTER": str(after), "PS5_FEX_PRECISE_POLLS": "1"})
     sys.stderr.write(diagnostic.stderr)
     diagnostic.check_returncode()
     lines = diagnostic.stderr.splitlines()
@@ -87,7 +88,7 @@ for option, after in (("--coverage", 0), ("--coverage-guarded", 2)):
         if line.startswith("FEX_FRAME "):
             seq, *values = map(int, line.split()[1:])
             samples[seq] = values[0], values[1], values[18]  # charged, native, fallback calls
-    for seq, expected in ((3, (201, 120, 80)), (4, (4, 1, 2))):
+    for seq, expected in ((3, (201, 120, 80)), (4, (4, 1, 2)), (5, (22, 19, 0))):
         delta = tuple(b - a for a, b in zip(samples[seq-1], samples[seq]))
         if delta != expected:
             raise RuntimeError(f"coverage sample {seq} got {delta}, expected {expected}")

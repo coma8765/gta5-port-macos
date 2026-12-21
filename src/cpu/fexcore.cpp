@@ -654,7 +654,7 @@ struct FexExecutor::Impl {
 
     // Only classify the instruction at the declined PC. For a high-lane
     // guard the guarded move itself can be later in that fragment.
-    static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22;
+    static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22, map_0f = 1u << 24;
     static uint32_t leading_key(const uint8_t* src, unsigned span) {
         const unsigned end = std::min(span, 15u);
         unsigned mov_map = 1;
@@ -734,7 +734,8 @@ struct FexExecutor::Impl {
         row.clear();
         for (const auto& [key, cost] : opcode_costs)
             append(key, cost, key & high_guard ? ".vex_move.high_guard" :
-                   key & unhandled_move ? ".vex_move.unhandled" : ".unsupported");
+                   key & unhandled_move ? ".vex_move.unhandled" :
+                   key & map_0f ? ".unsupported_0f" : ".unsupported");
         std::fprintf(stderr, "FEX_OPCODES %s {%s}\n", label.c_str(), row.c_str());
     }
 
@@ -776,7 +777,10 @@ struct FexExecutor::Impl {
                 if (profile_vex && slot)
                     slot->encoding = vex_key(src, span) | (decline == Decline::vex_move ? unhandled_move : 0);
                 break;
-            case 0x0f: decline = Decline::unsupported_0f; break;
+            case 0x0f:
+                decline = Decline::unsupported_0f;
+                if (profile_vex && slot) slot->encoding = leading_key(src, span);
+                break;
             case 0xf0: decline = Decline::unsupported_lock; break;
             default:
                 decline = Decline::unsupported;
@@ -1326,6 +1330,15 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
     if (!impl->coverage_after || sequence < *impl->coverage_after) return false;
     // A diagnostic sample must probe even historically unprofitable PCs.
     impl->profit = false;
+#ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
+    const auto* precise = std::getenv("PS5_FEX_PRECISE_POLLS");
+    if (!precise || std::string_view(precise) != "0") {
+        // Reservations are baked into the generated code. At delayed
+        // activation discard every old link before compiling precise guards.
+        if (impl->used) impl->ctx->ClearCodeCache(impl->thread);
+        impl->hooks.run.PrecisePolls = true;
+    }
+#endif
     std::fprintf(stderr, "FEX_COVERAGE after=%llu timing=excluded\n", sequence);
     return true;
 }
@@ -1439,6 +1452,7 @@ void FexExecutor::select_fallback(Decline why, Policy policy) {
     if (impl->profile_vex) {
         const auto key = impl->declined_key | (uint32_t(policy) << 20);
         impl->current_vex = why == Decline::unsupported_vex ? &impl->vex_costs[key] :
+            why == Decline::unsupported_0f ? &impl->opcode_costs[key | Impl::map_0f] :
             (why == Decline::unsupported || why == Decline::vex_move) ? &impl->opcode_costs[key] : nullptr;
     }
 }

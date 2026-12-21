@@ -35,6 +35,11 @@ int main(int argc, char** argv) {
             0x9f, 0xc4,0xe2,0x79,0xa9,0xd1, // lahf; vfmadd213ss with reset MXCSR
             0x83,0xc2,1, 0xcc,
         };
+        constexpr uint8_t cuts[]{
+            0x83,0xea,1, 0x83,0xc2,1, // sub edx,1; add edx,1
+            0x75,4,                   // jne ud2 (must not be taken)
+            0x83,0xc2,4, 0xcc, 0x0f,0x0b,
+        };
         constexpr uint8_t fault[]{0x9f, 0x8b,0x17}; // lahf; mov edx,[rdi]
         if (std::string_view(argv[1]) == "--coverage-guarded")
             enable_native_instruction_guard(*trial);
@@ -43,6 +48,7 @@ int main(int argc, char** argv) {
             cpu->write(code, loop);
             cpu->write(code + 32, vector);
             cpu->write(code + 64, fault);
+            cpu->write(code + 96, cuts);
         }
         auto compare = [&](uint64_t pc, uint64_t budget, uint64_t stop = 0) {
             auto run = [&](Engine& cpu) {
@@ -55,6 +61,7 @@ int main(int argc, char** argv) {
         };
         trial->profile_frame(1);
         compare(code, 512);
+        compare(code + 96, 512); // Warm a coarse translation before delayed activation.
         trial->profile_frame(2);
         auto result = compare(code, 512);
         if (result.reason != Reason::service || result.state.rdx != 40)
@@ -63,6 +70,18 @@ int main(int argc, char** argv) {
         if (compare(code + 32, 512).state.rdx != 1)
             throw std::runtime_error("coverage vector exit");
         trial->profile_frame(4);
+        // Remaining 1026/1027/1028 puts the next poll after op 1/2/3.
+        // No instruction in the prefix should be lost to Unicorn.
+        for (unsigned cut : {1,2,3}) {
+            auto done = compare(code + 96, 1025 + cut);
+            if (done.reason != Reason::service || done.state.rdx != 4)
+                throw std::runtime_error("interior poll lost flags or registers");
+            if (compare(code + 96, cut).reason != Reason::budget)
+                throw std::runtime_error("interior budget stop");
+        }
+        if (compare(code + 96, 512, code + 99).reason != Reason::stopped)
+            throw std::runtime_error("interior checkpoint");
+        trial->profile_frame(5);
         for (unsigned n : {0,1,2,3,4,5,6,79,200,201,1025}) compare(code, n);
         for (unsigned offset : {0,1,2,5,8,10}) compare(code, 512, code + offset);
         if (compare(code + 64, 512).reason != Reason::fault)

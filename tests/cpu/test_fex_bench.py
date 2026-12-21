@@ -47,7 +47,7 @@ class FallbackTests(unittest.TestCase):
             sums = {}
             for key, values in row.items():
                 policy, reason, encoding = key.split(".", 2)
-                self.assertIn(reason, ("unsupported", "vex_move"))
+                self.assertIn(reason, ("unsupported", "unsupported_0f", "vex_move"))
                 if reason == "vex_move":
                     kind, encoding = encoding.split(".", 1)
                     self.assertIn(kind, ("high_guard", "unhandled"))
@@ -56,12 +56,14 @@ class FallbackTests(unittest.TestCase):
                 for i, value in enumerate(values):
                     target[i] += value
             self.assertEqual(sums, {k: v for k, v in totals[seq].items()
-                                    if k.partition(".")[2] in ("unsupported", "vex_move")})
+                                    if k.partition(".")[2] in ("unsupported", "unsupported_0f", "vex_move")})
         return buckets["total"]
 
     def test_opcode_accounting(self):
-        lines = ['FEX_FALLBACK total {"normal.vex_move":[3,8,10],"repeat_pc.unsupported":[1,2,3]}',
+        lines = ['FEX_FALLBACK total {"normal.vex_move":[3,8,10],"repeat_pc.unsupported":[1,2,3],'
+                 '"repeat_pc.unsupported_0f":[2,5,6]}',
                  'FEX_OPCODES total {"normal.vex_move.high_guard.op89":[1,2,3],'
+                 '"repeat_pc.unsupported_0f.op0fc8":[1,3,4],"repeat_pc.unsupported_0f.partial":[1,2,2],'
                  '"normal.vex_move.unhandled.m1.op10.pp3.w0.l1.mem":[2,6,7],'
                  '"repeat_pc.unsupported.op0fc8":[1,2,3]}']
         self.check_opcodes(lines)
