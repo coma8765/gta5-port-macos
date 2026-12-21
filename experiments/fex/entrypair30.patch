@@ -26,29 +26,32 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Inter
 +  };
 +  fextl::vector<CheckpointProbe> CheckpointProbes;
 +  void EmitCheckpointProbes();
-+  void CheckExactSpan(ARMEmitter::Register Base, ARMEmitter::Register Bad, uint64_t PC, uint32_t Span);
++  void CheckExactSpan(ARMEmitter::Register Base, ARMEmitter::Register Bad, uint64_t PC, uint32_t Span, bool MergeBudget);
    void EmitGuardExits(uint64_t Entry);
 
 diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
-@@ -162,4 +162,33 @@ DEF_OP(LoadRegister) {
+@@ -162,4 +162,35 @@ DEF_OP(LoadRegister) {
  }
 
 +// Accumulate exact checkpoint hits into the sign bit of TMP2. The
 +// cancellation byte lives in TMP3. Bad may alias Base after the pair load.
-+void Arm64JITCore::CheckExactSpan(ARMEmitter::Register Base, ARMEmitter::Register Bad, uint64_t PC, uint32_t Span) {
++void Arm64JITCore::CheckExactSpan(ARMEmitter::Register Base, ARMEmitter::Register Bad, uint64_t PC, uint32_t Span, bool MergeBudget) {
 +  using State = HLE::CheckedRun;
 +  constexpr auto X = ARMEmitter::Size::i64Bit;
 +  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP4, Base, offsetof(State, Stop));
 +  LoadConstant(X, Bad, PC);
 +  sub(X, TMP1, TMP1, Bad);
 +  sub(X, TMP4, TMP4, Bad);
-+  for (auto Distance : {TMP1, TMP4}) {
-+    sub(X, Bad, Distance, Span);
-+    bic(X, Bad, Bad, Distance);
-+    orr(X, TMP2, TMP2, Bad);
-+  }
++  // Inline entries already have the reservation sign in TMP2. Outlined
++  // entries merge x24 at the return label, so start directly in TMP2.
++  sub(X, Bad, TMP1, Span);
++  bic(X, MergeBudget ? Bad : TMP2, Bad, TMP1);
++  if (MergeBudget) orr(X, TMP2, TMP2, Bad);
++  sub(X, Bad, TMP4, Span);
++  bic(X, Bad, Bad, TMP4);
++  orr(X, TMP2, TMP2, Bad);
 +}
 +
 +void Arm64JITCore::EmitCheckpointProbes() {
@@ -57,8 +60,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/In
 +    DebugData->GuestOpcodes.push_back({Pending.PC - Entry, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 +    // Never mix a checkpoint hit into x24. Its exact reservation is
 +    // needed by the existing prefix calculation and all refund paths.
-+    mov(TMP2, REG_CHECKED_BUDGET);
-+    CheckExactSpan(Pending.Base, Pending.Bad, Pending.PC, Pending.Span);
++    CheckExactSpan(Pending.Base, Pending.Bad, Pending.PC, Pending.Span, false);
 +    orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2, ARMEmitter::ShiftType::LSR, 63);
 +    b_OrRestart(&Pending.Finish);
 +  }
@@ -66,7 +68,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/In
 +
  DEF_OP(CheckedReserve) {
    using State = HLE::CheckedRun;
-@@ -168,5 +197,6 @@ DEF_OP(CheckedReserve) {
+@@ -168,5 +199,6 @@ DEF_OP(CheckedReserve) {
    const auto Base = GetReg(Op->Run);
    const auto Bad = GetReg(Node);
 -  const bool Register = CTX->SyscallHandler->GetCheckedRun()->BudgetRegister;
@@ -74,7 +76,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/In
 +  const bool Register = Run->BudgetRegister;
    static_assert(offsetof(State, Service) == offsetof(State, Stop) + 8);
    static const bool Reported = [] {
-@@ -185,7 +215,21 @@ DEF_OP(CheckedReserve) {
+@@ -185,7 +217,21 @@ DEF_OP(CheckedReserve) {
      }();
      (void)ReportedPage;
 -    ldr(TMP4, Base, offsetof(State, CheckpointPages));
@@ -98,7 +100,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/In
 -  ldr(TMP3, Base, offsetof(State, Cancelled));
    if (!Register) ldr(TMP1, Base, offsetof(State, Remaining));
    const auto Remaining = Register ? REG_CHECKED_BUDGET : TMP1;
-@@ -198,9 +242,27 @@ DEF_OP(CheckedReserve) {
+@@ -198,9 +244,27 @@ DEF_OP(CheckedReserve) {
      }();
      (void)ReportedSingle;
 -  } else if (!CTX->SyscallHandler->GetCheckedRun()->RegisterCut) {
@@ -129,7 +131,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/In
 +  if (Run->MaskedPrefix(Op->Count)) {
      // The adapter starts each dispatch with at most 1024 instructions.
      // The sign bit is the short-reservation predicate. Preserve a copy
-@@ -221,13 +283,5 @@ DEF_OP(CheckedReserve) {
+@@ -221,13 +285,5 @@ DEF_OP(CheckedReserve) {
      ARMEmitter::ForwardLabel Finish {};
      (void)tbz(TMP4, State::PageBit(Op->GuestPC), &Finish);
 -    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP4, Base, offsetof(State, Stop));
@@ -141,7 +143,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/In
 -      bic(X, Bad, Bad, Distance);
 -      orr(X, TMP2, TMP2, Bad);
 -    }
-+    CheckExactSpan(Base, Bad, Op->GuestPC, Op->Span);
++    CheckExactSpan(Base, Bad, Op->GuestPC, Op->Span, true);
      (void)Bind(&Finish);
      orr(X, Bad, TMP3, TMP2, ARMEmitter::ShiftType::LSR, 63);
 diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
