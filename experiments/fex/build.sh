@@ -45,6 +45,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
         "$here/vecproof.patch"
         "$here/coldmem.patch"
         "$here/divss.patch"
+        "$here/finite.patch"
     )
     for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then

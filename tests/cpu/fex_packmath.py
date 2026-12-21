@@ -36,7 +36,8 @@ for mnemonic in ("VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD"):
             start, end = rows[frame], rows[frame + 1]
             frame += 2
             charged, native, calls, fallback, helpers = (b - a for a, b in zip(start, end))
-            if case in accepted:
+            finite = helper_enabled and os.environ.get("PS5_FEX_FINITE_LEGACY") == "1"
+            if case in accepted or (finite and case in ("subnormal", "large finite")):
                 if (charged, native, fallback, helpers) != (2, 1, 0, 0) or calls < 2:
                     raise RuntimeError(f"{name} expected native arithmetic, got {start} -> {end}")
             else:

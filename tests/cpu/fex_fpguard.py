@@ -52,6 +52,9 @@ for seq, (op, source, kind) in cases.items():
     # INT3 is unreachable on a failed read or rejected corrected division.
     fault = kind == "fault" or (op, source, kind) == ("VDIVSS", "reg", "nan")
     direct = kind == "native" or (inline_div and (op, source) == ("VDIVSS", "mem") and not fault)
+    if env.get("PS5_FEX_FINITE_LEGACY") == "1" and env.get("PS5_FEX_FP_HELPER") == "1":
+        legacy = op.endswith(("PS", "PD")) or op == "VSUBSS" or (source == "mem" and op == "VMULSS")
+        direct |= legacy and kind in ("low", "high")
     if (calls < 1 or native != 1 + direct or
             (not fault and charged != 3) or
             (direct and fallback) or (kind == "fault" and fallback != 1)):

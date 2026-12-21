@@ -1,0 +1,41 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -95,4 +95,6 @@
+ #define FEXCORE_CHECKED_DIVSS_V1 1
+   bool InlineDivSS{};
++#define FEXCORE_CHECKED_FINITE_LEGACY_V1 1
++  bool FiniteLegacy{};
+   uint64_t VectorGuardElisions{}, VectorDirtyElisions{}; // translation sites only
+   bool RAMLive{}; // immutable translation policy, requires RAMInline
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1559,4 +1559,10 @@
+       const bool FP64 = MulSD || Double || LegacySD || (PackedMath && PP);
+       const bool Division = Opcode == 0x5e;
++      // The bit-18 mode proof supplies gradual underflow, nearest rounding
++      // and masked exceptions. Legacy SSE status is private to SoftFloat.
++      // Finite add/sub/mul cannot produce NaN. Keep the original bounds
++      // for corrected VEX (guest exception bits), FMA and division.
++      const bool Finite = Run->FiniteLegacy && Legacy && !AddSSMemory && !Division;
++      const uint64_t Infinity = FP64 ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+       struct Bounds { int Low, High; };
+       const auto Range = [&]() -> Bounds {
+@@ -1580,4 +1586,5 @@
+         auto Lane = _VExtractToGPR(OpSize::i128Bit, Size, Value, 0);
+         auto Mag = _Bfe(Word, FP64 ? 63 : 31, 0, Lane);
++        if (Finite) return Select01(Word, CondClass::UGE, Mag, Constant(Infinity));
+         auto Exponent = _Lshr(Word, Mag, Constant(Fraction));
+         auto ExponentOffset = Sub(Word, Exponent, Constant(First));
+@@ -1595,8 +1602,9 @@
+         auto Splat = [&](uint64_t Bits) { return _VDupFromGPR(V, Element, Constant(Bits)); };
+         auto Mask = Splat(PP ? 0x7fffffffffffffffULL : 0x7fffffffULL);
+-        auto Min = Splat(First << Fraction);
+-        auto Max = Splat((Limit << Fraction) - 1);
+-        auto Invalid = [&](Ref Value) {
++        auto Min = Finite ? Ref{} : Splat(First << Fraction);
++        auto Max = Splat((Finite ? Infinity : Limit << Fraction) - 1);
++        auto Invalid = [&](Ref Value) -> Ref {
+           auto Mag = _VAnd(V, Element, Value, Mask);
++          if (Finite) return _VCMPGT(V, Element, Mag, Max);
+           auto Tiny = _VAnd(V, Element, _VCMPGT(V, Element, Min, Mag), _VCMPGTZ(V, Element, Mag));
+           return _VOr(V, Element, Tiny, _VCMPGT(V, Element, Mag, Max));
