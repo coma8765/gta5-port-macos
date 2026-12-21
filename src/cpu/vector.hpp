@@ -255,7 +255,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (map == 1 && (opcode == 0x75 || (!wide && opcode == 0x65))));
     const bool extract_byte = map == 3 && pp == 1 && !wide && !w && !lhs && opcode == 0x14;
     const bool signed_bytes = map == 2 && pp == 1 && wide && (opcode == 0x20 || opcode == 0x21);
-    const bool broadcast_d = map == 2 && pp == 1 && !w && (opcode == 0x18 || opcode == 0x58);
+    const bool broadcast_scalar = map == 2 && pp == 1 && !w &&
+        (opcode == 0x18 || opcode == 0x58 || opcode == 0x78 || opcode == 0x79);
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && !direct && opcode == 0x19));
     const bool unpack_q = map == 1 && pp == 1 && opcode == 0x6c;
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
@@ -275,7 +276,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !load_dword && !insert_dword &&
         !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !add_qwords && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
-        !dup_high && !broadcast_q && !broadcast_d && !unpack_q && !widen_dwords && !logic &&
+        !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_words && !compare_words && !extract_byte) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
@@ -415,10 +416,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (broadcast_ps) {
         kind = Kind::broadcast_lane; // VBROADCASTF128 ymm, m128
         length = 16;
-    } else if (broadcast_d) {
+    } else if (broadcast_scalar) {
         if (lhs) return {};
-        kind = Kind::broadcast; // VPBROADCASTD or VBROADCASTSS, XMM or m32 source
-        length = 4;
+        kind = Kind::broadcast; // VPBROADCASTB/W/D or VBROADCASTSS
+        length = opcode == 0x78 ? 1 : opcode == 0x79 ? 2 : 4;
     } else if (map == 2 && pp == 1 && !wide && opcode == 0x31 && !direct) {
         if (lhs) return {};
         kind = Kind::expand_bytes; // VPMOVZXBD xmm, m32
@@ -624,8 +625,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         rhs.fill(count < 32 ? uint32_t(count) : 32u);
         length = 32;
     }
-    if (kind == Kind::broadcast) std::fill_n(value.begin(), wide ? 8 : 4, rhs[0]);
-    else if (kind == Kind::broadcast_lane) {
+    if (kind == Kind::broadcast) {
+        uint32_t pattern = rhs[0];
+        if (length == 1) pattern = (pattern & 0xffu) * 0x01010101u;
+        if (length == 2) pattern = (pattern & 0xffffu) * 0x00010001u;
+        std::fill_n(value.begin(), wide ? 8 : 4, pattern);
+    } else if (kind == Kind::broadcast_lane) {
         std::copy_n(rhs.begin(), 4, value.begin());
         std::copy_n(rhs.begin(), 4, value.begin() + 4);
     } else if (kind == Kind::sign_extend) {

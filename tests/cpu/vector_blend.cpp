@@ -68,6 +68,47 @@ void broadcast_register() {
           output(*cpu) == Words{word, word, word, word}, "VPBROADCASTD register alias");
 }
 
+void broadcast_small(uint8_t opcode, bool wide) {
+    const uint8_t vex = wide ? 0x7d : 0x79;
+    const bool word = opcode == 0x79;
+    const auto last = data + page - (word ? 2 : 1);
+    const auto repeated = [wide](uint32_t x) {
+        return wide ? Words{x, x, x, x, x, x, x, x} : Words{x, x, x, x};
+    };
+    for (bool guarded : {false, true}) {
+        auto cpu = program({
+            0xc5, 0x7e, 0x6f, 0x0a,       // vmovdqu (%rdx), %ymm9
+            0xc4, 0x42, vex, opcode, 0xc9, // broadcast low byte/word of xmm9 into itself
+            0xc5, 0x7e, 0x7f, 0x0f,
+            0xc5, 0x7e, 0x6f, 0x0a,       // reseed upper lanes
+            0xc4, 0x62, vex, opcode, 0x0e, // broadcast (%rsi) into xmm9/ymm9
+            0xc5, 0x7e, 0x7f, 0x0f,
+            0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data + 64, std::bit_cast<Bytes>(Words{0xabcd92e5, 1, 2, 3, 4, 5, 6, 7}));
+        cpu->write(data + page - 2, std::array<uint8_t, 2>{0x13, 0xb7});
+        const auto id = cpu->create({.rip = code, .rdi = data, .rsi = last, .rdx = data + 64});
+        const auto first = run(*cpu, id, 3);
+        check(first.reason == Reason::budget && first.state.rip == code + 13 &&
+              output(*cpu) == repeated(word ? 0x92e592e5 : 0xe5e5e5e5), "VPBROADCASTB/W register alias");
+        const auto last_step = run(*cpu, id, 4);
+        check(last_step.reason == Reason::service && last_step.trap_pc == code + 26 &&
+              output(*cpu) == repeated(word ? 0xb713b713 : 0xb7b7b7b7), "VPBROADCASTB/W memory width");
+    }
+    auto crossing = program({0xc4, 0xe2, vex, opcode, 0x06, 0xcc});
+    const auto id = crossing->create({.rip = code, .rsi = last + 1});
+    const auto fault = run(*crossing, id, 2);
+    check(fault.reason == Reason::fault && fault.detail == "read_unmapped" &&
+          fault.state.rip == code && fault.fault_address == last + 1, "VPBROADCASTB/W read fault");
+    for (uint8_t bad : {uint8_t(vex ^ 8), uint8_t(vex | 0x80)}) {
+        auto reserved = program({0xc4, 0xe2, bad, opcode, 0xc1, 0xcc});
+        const auto result = run(*reserved, reserved->create({.rip = code}), 2);
+        check(result.reason == Reason::fault && result.detail == "invalid_instruction" &&
+              result.state.rip == code, "VPBROADCASTB/W reserved vvvv or W");
+    }
+}
+
 void blend_register(bool wide) {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x02,             // vmovdqu (%rdx), %ymm0
@@ -104,6 +145,10 @@ void rejected() {
 int main() try {
     broadcast_ss();
     broadcast_register();
+    for (bool wide : {false, true}) {
+        broadcast_small(0x78, wide);
+        broadcast_small(0x79, wide);
+    }
     blend_register(false);
     blend_register(true);
     rejected();
