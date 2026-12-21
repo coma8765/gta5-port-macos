@@ -33,6 +33,11 @@ class AbiTests(unittest.TestCase):
         self.assertEqual(constant_storage_address_space(msl, abi),
                          msl.replace("device _12*", "constant _12*"))
 
+    def test_storage_type_shared_with_unknown_slot_stays_device(self):
+        msl = "fragment float f(device _9* a [[buffer(3)]], device _9* b [[buffer(7)]])"
+        abi = {"resources": [{"type": "storage_buffer", "metal_index": 3, "count": 1}]}
+        self.assertEqual(constant_storage_address_space(msl, abi), msl)
+
     def test_constant_storage_requires_read_only_metadata_at_every_use(self):
         draws = [
             {"fragment": {"module_sha256": "read_only", "reflection": "read.json"}},

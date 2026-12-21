@@ -294,21 +294,22 @@ hits or matching screenshots. The matcher requires the reviewed user-data
 mode, complete identical table bytes and the vertex-fetch checks. Only
 the low pointer word can vary. A missing proof keeps that word in the key.
 
-### Composition in Metal packs
+### Shared Metal optimizations
 
-The default pack build optimizes a reviewed composition fragment when
-all uses have read-only storage and its normalized Metal source matches
-the pinned layout. The rewrite keeps all three samples together for
-implicit derivatives, falls back to the original coordinate arithmetic
-outside the checked domain and skips redundant color math for exact
-positive-zero RGB under the weight and lane guards. Unrecognized sources
-keep their usual translation. No draw number or title selects this path.
+Rebuild `translate_stage` before generating packs. Both the archive bridge
+and the default pack build inline SPIRV-Cross precise arithmetic helpers in
+vertex and fragment stages. The pass preserves explicit FMAs, disables
+contraction inside the helpers and leaves unrelated functions alone.
 
-Rebuild existing packs and their preloaded index to pick up the change.
-Use `metal_pack.py --no-composition-opt` for a reference build with the
-same inputs and toolchain. The two builds have distinct cache keys.
-Compare full RGBA output before measuring the final draw with Metal
-fragment timestamps. Report warm pipeline and fresh process runs separately.
+The pack builder also promotes fragment storage to the constant address
+space when reflection proves all uses are read-only and non-atomic.
+Missing access information disables promotion. The pass changes the
+address space of the pointer without copying the buffer.
+
+Use `--no-inline-precise-metal-ops` and `--no-constant-fragment-buffers`
+together for reference packs or separately to isolate each pass. Rebuild
+existing packs and their preloaded index together. Compare full RGBA and
+attachment contents before timing GPU work with warmed pipelines.
 
 ### Metal build cache
 

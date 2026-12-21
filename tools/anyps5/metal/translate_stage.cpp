@@ -1,3 +1,4 @@
+#include "precise_arithmetic.hpp"
 #include "spirv_msl.hpp"
 
 #include <algorithm>
@@ -90,7 +91,7 @@ std::string identifier(std::string name, const char* fallback) {
     return name;
 }
 
-void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path) {
+void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path, bool inline_precise) {
     const bool vertex = stage == "vertex";
     if (!vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
     const auto model = vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
@@ -113,7 +114,7 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
     compiler.set_msl_options(options);
     compiler.rename_entry_point("main", entry, model);
     compiler.set_entry_point(entry, model);
-    const auto msl = compiler.compile();
+    const auto msl = inline_precise ? bridge::inline_precise_arithmetic(compiler.compile()) : compiler.compile();
     if (compiler.needs_swizzle_buffer() || compiler.needs_view_mask_buffer())
         throw std::runtime_error("unsupported_metal_auxiliary_binding");
 
@@ -189,8 +190,9 @@ int main(int argc, char** argv) try {
         std::cout << revision << '\n';
         return 0;
     }
-    if (argc != 5) throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json");
-    translate(argv[1], argv[2], argv[3], argv[4]);
+    const bool inline_precise = argc == 6 && std::string_view(argv[5]) == "--inline-precise";
+    if (argc != 5 && !inline_precise) throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json [--inline-precise]");
+    translate(argv[1], argv[2], argv[3], argv[4], inline_precise);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
