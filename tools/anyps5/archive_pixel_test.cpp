@@ -27,6 +27,22 @@ static void sampling() {
           p.samples[0] == Sample{{-1,0},{-1,8}});
     check(p.source.contains("level(0.0f)") && p.source.contains("texel20.y") &&
           p.source.contains("texel20.w"));
+    // NSA: the second coordinate register follows in a separate word.
+    std::vector<uint32_t> nsa(std::begin(uv),std::end(uv));
+    nsa[5] |= 2;
+    nsa.insert(nsa.begin()+7,6); // use U for both components
+    p = pixel_msl(RdnaInstructionDecoder{}.Decode(nsa),4);
+    check(!p.source.contains("in.attr0.y"));
+    nsa[7] |= 256;
+    reject(nsa,4);
+    // Explicit LOD needs a defined third source register.
+    std::vector<uint32_t> lod(std::begin(uv),std::end(uv));
+    lod[5] = 0xf0900a08;
+    reject(lod,4);
+    lod.insert(lod.begin()+5,0x7e1002f2); // v8 = 1.0
+    p = pixel_msl(RdnaInstructionDecoder{}.Decode(lod),4);
+    check(p.source.contains("level(as_type<float>(r20))"));
+
     // Fetch the image descriptor through a pointer in s16:17.
     std::vector<uint32_t> indirect(std::begin(uv),std::end(uv));
     indirect.insert(indirect.begin(),{0xf40c0008,0xfa000020,0xbf8cc07f});
@@ -82,7 +98,50 @@ static void multiple_samples() {
     reject(code,4);
 }
 
+static void arithmetic() {
+    // GFX1010 generated e32 operands, then VOP3 abs -> negate -> clamp.
+    uint32_t code[]{
+        0x7e0002f2,0x7e0202f1,0x7e0402f0, // v0=1, v1=-.5, v2=.5
+        0xd5418203,0x440a0300,             // v3 = saturate(v0 * -abs(v1) + v2)
+        0x3e000501,0x56000501,             // MAC and fused MAC, old v0 destination
+        0x40000501,0x3f000000,             // MADMK: literal is the multiplier
+        0x5a000501,0x3f000000,             // FMAAK: literal is the addend
+        0xf800180f,0x03020100,0xbf810000
+    };
+    auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    check(p.source.contains("saturate(as_type<float>(r0) * -abs(as_type<float>(r4)) + as_type<float>(r8))"));
+    check(p.source.contains("as_type<float>(r4) * as_type<float>(r8) + as_type<float>(r0)"));
+    check(p.source.contains("fma(as_type<float>(r4), as_type<float>(r8), as_type<float>(r20))"));
+    check(p.source.contains("as_type<float>(r4) * as_type<float>(1056964608u) + as_type<float>(r8)"));
+    check(p.source.contains("fma(as_type<float>(r4), as_type<float>(r8), as_type<float>(1056964608u))"));
+    code[4] |= 1u << 27; // unimplemented output scale
+    reject(code,9);
+}
+
+static void float_forms() {
+    // llvm-mc gfx1010: SGPR literal, DWORD SDWA, e64 MAC, unary ops, MIN3.
+    uint32_t code[]{
+        0xbe9403ff,0x3e800000,0x7e0802f2,
+        0x080a08f9,0x06862614,0x7e0c4ef9,0x00260604,0x7e0e4b06,
+        0xd51f0004,0x42020f06,0x7e100b07,0x7e124908,0x7e144108,
+        0xd551000b,0x04261104,0x7e18550b,0x7e1a670b,0x7e1c5d0b,
+        0xf800180f,0x0e0d0c05,0xbf810000
+    };
+    auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    for (auto text : {"saturate(as_type<float>(1048576000u) - as_type<float>(r8))",
+                      "log2(abs(", "exp2(", " * -as_type<float>(r28) + as_type<float>(r8)",
+                      "float(as_type<int>(", " - floor(", "fmin(fmin(", "1.0f / ", "sqrt(", "rsqrt("})
+        check(p.source.contains(text));
+    code[4] ^= 2u << 16; // SDWA word selection, not whole DWORD
+    reject(code,9);
+    code[4] ^= 2u << 16;
+    code[9] |= 1u << 31; // unsupported accumulator negate
+    reject(code,9);
+}
+
 int main() {
+    float_forms();
+    arithmetic();
     multiple_samples();
     sampling();
     // Generated GFX10 v_mov_b32 v3, literal, v_bfrev_b32 v4, 5.
