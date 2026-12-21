@@ -1342,6 +1342,10 @@ struct FexExecutor::Impl {
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
             hooks.guest = &m;
+#ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
+            const auto* range = std::getenv("PS5_FEX_RANGE_REUSE");
+            hooks.run.RangeReuse = range && std::string_view(range) == "1";
+#endif
             const auto* primary = std::getenv("PS5_FEX_PRIMARY");
             primary_execution = primary && std::string_view(primary) == "1";
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
@@ -1368,6 +1372,10 @@ struct FexExecutor::Impl {
                 if (prefix && std::string_view(prefix) == "1") {
                     hooks.run.PrecisePolls = false;
                     hooks.run.PrefixPolls = true;
+#ifdef FEXCORE_CHECKED_FAST_GUARDS_V1
+                    const auto* guards = std::getenv("PS5_FEX_FAST_GUARDS");
+                    hooks.run.FastGuards = guards && std::string_view(guards) == "1";
+#endif
                     std::fprintf(stderr, "FEX_PREFIX_POLLS 1\n");
                 }
 #endif
@@ -1415,6 +1423,10 @@ struct FexExecutor::Impl {
         }
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
         try { checked_plan.save(); } catch (...) { std::fprintf(stderr, "FEX_CHECKED_PLAN save_failed\n"); }
+#ifdef FEXCORE_CHECKED_RANGE_REUSE_V1
+        if (hooks.guest && hooks.run.RangeReuse)
+            std::fprintf(stderr, "FEX_RANGE_REUSE %llu\n", hooks.run.RangeElisions);
+#endif
         if (hooks.guest) std::fprintf(stderr, "FEX_GUEST compiled=%llu refills=%llu\n", used, refills);
 #endif
         ctx->DestroyThread(thread);
