@@ -1,0 +1,70 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -63,4 +63,5 @@
+ #include <chrono>
+ #include <condition_variable>
++#include <cstdlib>
+ #include <fcntl.h>
+ #include <functional>
+@@ -503,4 +504,6 @@
+     if (auto* Run = SyscallHandler->GetCheckedRun()) {
+       for (auto& Target : Run->ReturnTargets) Target = 0;
++      // Discard translation-time executable range hints with the native links.
++      Thread->OpDispatcher->CheckedTextLow = Thread->OpDispatcher->CheckedTextEnd = 0;
+     }
+   }
+@@ -559,7 +562,19 @@
+
+     auto* Checked = SyscallHandler->GetCheckedRun();
++    bool LinkRegions = false;
+     if (Checked) {
+       ++Checked->CompiledBlocks;
+-      MaxInst = MaxInst ? std::min<uint64_t>(MaxInst, 64) : 64;
++      // Process-wide translation policy. Never lengthen coarse polling or
++      // override an explicit smaller limit (in particular single stepping).
++      auto Enabled = [](const char* Name) {
++        const char* Value = std::getenv(Name);
++        return Value && std::string_view(Value) == "1";
++      };
++      static const bool Larger = Enabled("PS5_FEX_LARGE_REGIONS");
++      static const bool Link = Enabled("PS5_FEX_LINK_REGIONS");
++      const bool Exact = Checked->PrecisePolls || Checked->PrefixPolls;
++      const uint64_t Limit = Exact && Larger ? 128 : 64;
++      MaxInst = MaxInst ? std::min(MaxInst, Limit) : Limit;
++      LinkRegions = Exact && Link && Config.Multiblock && MaxInst > 1;
+     }
+     Thread->FrontendDecoder->DecodeInstructionsAtEntry(Thread, GuestCode, GuestRIP, MaxInst);
+@@ -567,4 +582,18 @@
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     auto CodeBlocks = &BlockInfo->Blocks;
++    if (LinkRegions && CodeBlocks->size() > 1 && SyscallHandler->CheckedCodePage(GuestRIP & ~4095ULL)) {
++      // Give the ordinary native linker a bounded set of secondary entries.
++      // Each gets its own FEX prologue and the same CheckedStart as an
++      // internal edge. Never retain a host address or replace a live link.
++      const size_t End = std::min<size_t>(CodeBlocks->size(), 9);
++      for (size_t I = 1; I < End; ++I) {
++        const auto& Block = (*CodeBlocks)[I];
++        if (Block.IsEntryPoint || !Block.NumInstructions || !Block.Size ||
++            Block.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS ||
++            Block.Entry <= GuestRIP || (Block.Entry >> 12) != (GuestRIP >> 12) ||
++            Block.Size > 4096 - (Block.Entry & 4095) || Thread->LookupCache->FindBlock(Thread, Block.Entry)) continue;
++        Thread->FrontendDecoder->MarkCheckedEntry(I);
++      }
++    }
+
+     Thread->OpDispatcher->BeginFunction(GuestRIP, CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -60,4 +60,12 @@
+   void DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
+
++  // Post-decode only. Keep JIT entry emission and code-page invalidation
++  // in sync, without introducing any new decode targets.
++  void MarkCheckedEntry(size_t Index) {
++    auto& Block = BlockInfo.Blocks.at(Index);
++    BlockInfo.EntryPoints.emplace(Block.Entry);
++    Block.IsEntryPoint = true;
++  }
++
+   const DecodedBlockInformation* GetDecodedBlockInfo() const {
+     return &BlockInfo;
