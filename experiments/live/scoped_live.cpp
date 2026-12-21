@@ -2,6 +2,7 @@
 #include "scoped_live.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_record.hpp"
+#include "scoped_growth.hpp"
 #include "scoped_acb.hpp"
 #include "scoped_packets.hpp"
 #include "scoped_dma.hpp"
@@ -190,6 +191,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     for (const auto& [pc, object] : objects.traps()) allowed.push_back({pc, pc + 1});
     ScopedWorkers workers(engine, plan.modules.front());
     allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
+    constexpr auto growth_stub = callbacks + 0x100;
+    constexpr auto growth_stop = ScopedGrowth::stop(growth_stub);
+    ScopedGrowth::install(engine, growth_stub);
+    allowed.push_back({growth_stop, growth_stop + 1});
+    struct Growth {
+        ScopedGrowth link;
+        ScopedContextOp op;
+        uint64_t caller{};
+    };
+    std::unordered_map<unsigned, Growth> growing;
     const auto main_thread = engine.create(startup.entry);
     const std::array threads{main_thread};
     // Startup can generate sample buffers with tens of millions of scalar
@@ -283,7 +294,39 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
         auto& context = schedule.select(event);
         auto& bridge = context.bridge;
+        auto advance_context = [&](Growth& pending, bool resumed) {
+            auto& op = pending.op;
+            const auto result = op.advance(engine, resumed);
+            if (!result) {
+                check(op.callback >= image.bias && std::ranges::any_of(image.module.segments, [&](const auto& s) {
+                    const auto address = op.callback - image.bias;
+                    return (s.flags & 3) == 1 && address >= s.vaddr && address - s.vaddr < s.filesz;
+                }), "invalid_agc_growth_target");
+                pending.link.enter(engine, thread, regs, pending.caller, context.worker.bottom,
+                                   context.worker.top, growth_stub, op.callback, op.dcb, op.requested, op.user);
+            }
+            return result;
+        };
+        if (pc == growth_stop) {
+            progress.nid = context_state_nid;
+            const auto pending = growing.find(thread);
+            check(pending != growing.end(), "unsolicited_agc_growth_return");
+            pending->second.link.finish(engine.memory(), regs);
+            const auto result = advance_context(pending->second, true);
+            if (!result) continue;
+            std::array<uint8_t, 8> link{};
+            check(engine.memory().read(regs.rsp, link) == cpu::CopyResult::ok &&
+                  std::bit_cast<uint64_t>(link) == pending->second.caller, "changed_scoped_return");
+            growing.erase(pending);
+            engine.set_rax(thread, result);
+            schedule.wake();
+            ++progress.fallback_calls;
+            if (thread != main_thread) ++progress.worker_calls;
+            ++progress.calls;
+            continue;
+        }
         if (pc == ScopedWorkers::return_trap) {
+            check(!growing.contains(thread), "unfinished_agc_growth");
             check(thread != main_thread && regs.rsp == context.worker.top, "invalid_worker_return");
             schedule.finish(thread, regs.rax);
             ++progress.workers_exited;
@@ -318,7 +361,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         const bool worker_tail = thread != main_thread && !bridge.active() &&
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
-        check(worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
+        const bool growth_tail = !growing.empty() && growing.contains(thread) &&
+            growing.at(thread).link.accepts(regs, progress.caller);
+        check(growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
             return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
                    progress.caller - image.bias - s.vaddr < s.filesz;
@@ -491,6 +536,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = agc.trinity(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceAgc.prx") {
                 check(agc.initialized(), "invalid_agc_setup");
+                // The owner may issue commands while growing its buffer.
+                // Prevent other threads from recording through that descriptor.
+                for (const auto& [id, pending] : growing)
+                    check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
                 const ScopedStackBounds stack{context.worker.bottom, context.worker.top};
                 if (pc >= fallback_base && pc < fallback_end) {
                     const auto& offer = checked_fallback_offer(pc, b);
@@ -513,7 +562,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     else if (std::ranges::count(scoped_target_nids, nid)) value = scoped_targets(engine, nid, regs, stack);
                     else if (nid == scoped_prim_nids[1]) value = scoped_prim(engine, nid, regs, stack);
                     else if (nid == acb_flip_nid) value = video.record_flip(engine, regs, stack);
-                    else if (offer.nid == context_state_nid) value = scoped_context_state(engine, regs);
+                    else if (offer.nid == context_state_nid) {
+                        check(!growing.contains(thread), "recursive_agc_growth");
+                        Growth pending{};
+                        pending.caller = progress.caller;
+                        pending.op.begin(regs);
+                        value = advance_context(pending, false);
+                        if (!value) {
+                            growing.emplace(thread, pending);
+                            continue;
+                        }
+                    }
                     else if (offer.nid == instances_nid) value = scoped_instances(engine, regs);
                     else throw std::runtime_error("unsupported_scoped_service");
                     ++progress.fallback_calls;
@@ -558,6 +617,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
                 if (nid == scoped_worker_nids[3]) {
                     check(thread != main_thread, "scoped_main_exit");
+                    check(!growing.contains(thread), "unfinished_agc_growth");
                     schedule.finish(thread, regs.rdi);
                     ++progress.workers_exited;
                     ++progress.calls;

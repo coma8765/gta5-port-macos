@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <stdexcept>
 #include <string_view>
 
@@ -126,6 +127,114 @@ int main() try {
     reset(31);
     reject(scoped_context_state, {.rdi=dcb, .rsi=3}, "unsupported_agc_command_capacity");
     reject(scoped_context_state, {.rdi=dcb, .rsi=4}, "invalid_agc_context_operation");
+
+    // Packet.cpp Reserve/Allocate: start empty and replace storage at each
+    // growth boundary. The returned pointer still names the first packet.
+    using Descriptor = std::array<uint64_t, 7>;
+    constexpr uint64_t target = 0x800300, user = upper | 0x1234;
+    auto split = [&](uint32_t op, std::initializer_list<std::initializer_list<uint32_t>> groups) {
+        ScopedContextOp state;
+        state.begin({.rdi=dcb, .rsi=upper | op});
+        uint32_t reserved = 2;
+        store(dcb, Descriptor{0, 0, 0, 0, target, user, upper | reserved});
+        const auto empty = snapshot();
+        check(!state.advance(*engine, false) && snapshot() == empty);
+        auto start = cursor;
+        auto remaining = groups.size();
+        for (auto group : groups) {
+            check(state.dcb == dcb && state.callback == target && state.user == user);
+            check(state.requested == group.size() + reserved);
+            ++reserved;
+            const auto next = start + 4 * group.size();
+            const auto limit = next + 4 * reserved;
+            store(dcb, Descriptor{start, limit, start, 0, target, user, upper | reserved});
+            auto expected = snapshot();
+            std::memcpy(expected.data() + 16, &next, sizeof(next));
+            std::memcpy(expected.data() + (start - dcb), group.begin(), 4 * group.size());
+            const auto result = state.advance(*engine, true);
+            check(result == (--remaining ? 0 : cursor));
+            check(snapshot() == expected);
+            start += 0x100;
+        }
+    };
+    split(0, {{0xc0031068, 0, 0, 0, 0}});
+    split(1, {{0xc0012800, 0, 0x80018001, 0xc0001200, 1}});
+    split(2, {{0xc0011068, 2, 0},
+              {0xc0031000, 0, 0, 0, 0, 0xc0061000, 0, 0, 0, 0, 0, 0, 0,
+               0xc0071000, 0, 0, 0, 0, 0, 0, 0, 0},
+              {0xc0001000, 0}});
+    split(3, {{0xc0031068, 3, 0, 0, 0, 0xc0061000, 0, 0, 0, 0, 0, 0, 0,
+               0xc0071000, 0, 0, 0, 0, 0, 0, 0, 0},
+              {0xc0011000, 0, 0}, {0xc0001000, 0}, {0xc0031000, 0, 0, 0, 0}});
+
+    auto fail_advance = [&](ScopedContextOp& state, bool resumed, std::string_view reason) {
+        const auto before = snapshot();
+        try { (void)state.advance(*engine, resumed); }
+        catch (const std::runtime_error& e) {
+            check(reason == e.what() && snapshot() == before);
+            return;
+        }
+        throw std::runtime_error("invalid context growth accepted");
+    };
+    // With 24 usable words op2 publishes its first three, then needs
+    // Reserve(22). A callback that leaves 21 cannot be retried indefinitely.
+    reset(27);
+    store(dcb + 32, std::array<uint64_t, 3>{target, user, 3});
+    ScopedContextOp partial;
+    partial.begin({.rdi=dcb, .rsi=2});
+    check(!partial.advance(*engine, false) && partial.requested == 25);
+    std::array<uint8_t, 16> prefix{};
+    engine->read(cursor, prefix);
+    check(std::bit_cast<std::array<uint32_t, 4>>(prefix) ==
+          std::array<uint32_t, 4>{0xc0011068, 2, 0, 0xcccccccc});
+    fail_advance(partial, false, "invalid_agc_context_resume");
+    fail_advance(partial, true, "insufficient_agc_growth");
+
+    reset(32);
+    ScopedContextOp local;
+    local.begin({.rdi=dcb, .rsi=3});
+    fail_advance(local, true, "invalid_agc_context_resume");
+    check(local.advance(*engine, false) == cursor && !local.requested);
+    fail_advance(local, false, "invalid_agc_context_resume");
+    local.begin({.rdi=dcb + map_size - 48});
+    fail_advance(local, false, "invalid_agc_command_buffer");
+
+    auto bad_descriptor = [&](Descriptor descriptor, std::string_view reason) {
+        store(dcb, descriptor);
+        ScopedContextOp state;
+        state.begin({.rdi=dcb, .rsi=1});
+        fail_advance(state, false, reason);
+    };
+    bad_descriptor({cursor, cursor + 16, cursor, 0}, "unsupported_agc_command_capacity");
+    bad_descriptor({cursor, cursor + 16, cursor, 0, target, user, UINT32_MAX - 4},
+                   "unsupported_agc_command_capacity");
+    bad_descriptor({cursor, cursor + (1ull << 34), cursor, 0, target},
+                   "unsupported_agc_command_capacity");
+    bad_descriptor({cursor, cursor + 24, cursor + 12, cursor + 8, target},
+                   "invalid_agc_command_cursors");
+    bad_descriptor({cursor, cursor + 24, cursor + 1, 0, target},
+                   "invalid_agc_command_cursors");
+    bad_descriptor({0, cursor, 0, 0, target}, "invalid_agc_command_cursors");
+
+    // The allocator can supply CPU staging storage. Recording must not
+    // change its visibility or make it valid for the normal GPU allocator.
+    constexpr auto scratch = dcb + 2 * map_size;
+    engine->map(scratch, map_size, 6);
+    ScopedContextOp staged;
+    staged.begin({.rdi=dcb, .rsi=3});
+    store(dcb, Descriptor{0, 0, 0, 0, target, user, 0});
+    check(!staged.advance(*engine, false) && staged.requested == 22);
+    store(dcb, Descriptor{scratch, scratch + 128, scratch, 0, target, user, 0});
+    check(staged.advance(*engine, true) == scratch);
+    std::array<uint8_t, 8> head{};
+    engine->read(scratch, head);
+    check(std::bit_cast<std::array<uint32_t, 2>>(head) == std::array<uint32_t, 2>{0xc0031068, 3});
+    check(!engine->gpu_readable(scratch, 128));
+    store(dcb, Descriptor{scratch, scratch + 128, scratch, 0});
+    reject(scoped_context_state, {.rdi=dcb}, "invalid_agc_packet_range");
+    bad_descriptor({dcb, dcb + 128, dcb, 0}, "invalid_agc_packet_range");
+    bad_descriptor({scratch + map_size, scratch + map_size + 20, scratch + map_size, 0},
+                   "invalid_agc_packet_range");
 
     // WriteRegisters(snapshotAll=true) must preserve later pairs even
     // when the first packet would overwrite part of its own input.

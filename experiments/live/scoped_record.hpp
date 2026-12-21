@@ -60,32 +60,108 @@ inline RecordOperation scoped_record_operation(uint64_t pc, std::string_view nid
     return nullptr;
 }
 
-// DcbState/src/ContextState.cpp. Reserve and publish the complete operation
-// in one checked append so an exhausted buffer cannot retain a partial group.
-inline uint64_t scoped_context_state(cpu::Engine& engine, const cpu::Registers& r) {
-    const auto op = uint32_t(r.rsi);
-    if (op > 3) throw std::runtime_error("invalid_agc_context_operation");
-    if (op == 1) return append_agc_packet(engine, r.rdi,
-        std::array<uint32_t, 5>{0xc0012800, 0, 0x80018001, 0xc0001200, 1});
+// AnyPS5 7251c7a8 DcbState/src/ContextState.cpp. A Reserve followed by
+// several packets is one growth boundary. Other WriteNops allocate separately.
+struct ScopedContextWords {
     std::array<uint32_t, 32> words{};
-    size_t n = 0;
+    std::array<uint32_t, 4> groups{};
+    size_t size{};
+};
+
+inline ScopedContextWords scoped_context_words(uint32_t op) {
+    if (op > 3) throw std::runtime_error("invalid_agc_context_operation");
+    if (op == 1) return {{0xc0012800, 0, 0x80018001, 0xc0001200, 1}, {5}, 5};
+    ScopedContextWords result{};
+    auto& [words, groups, n] = result;
+    size_t group = 0;
     auto pad = [&](unsigned count) {
         words[n] = 0xc0001000u | ((count - 2) << 16);
         n += count;
+        groups[group] += count;
     };
-    if (op == 2) pad(3);
+    if (op == 2) { pad(3); ++group; }
     pad(5);
     if (op) {
         pad(8);
         pad(9);
-        if (op == 3) pad(3);
+        ++group;
+        if (op == 3) { pad(3); ++group; }
         pad(2);
-        if (op == 3) pad(5);
+        if (op == 3) { ++group; pad(5); }
     }
     words[0] |= 0x68;
     words[1] = op;
-    return append_agc_packet(engine, r.rdi, std::span(words).first(n), 0);
+    return result;
 }
+
+// Fixed buffers retain the all-or-nothing append contract.
+inline uint64_t scoped_context_state(cpu::Engine& engine, const cpu::Registers& r) {
+    const auto plan = scoped_context_words(uint32_t(r.rsi));
+    return append_agc_packet(engine, r.rdi, std::span(plan.words).first(plan.size), 0);
+}
+
+class ScopedContextOp {
+    ScopedContextWords plan_{};
+    size_t group_{}, offset_{};
+    uint64_t first_{};
+
+public:
+    uint64_t dcb{}, callback{}, user{};
+    uint32_t requested{};
+
+    void begin(const cpu::Registers& r) {
+        *this = ScopedContextOp{};
+        plan_ = scoped_context_words(uint32_t(r.rsi));
+        dcb = r.rdi;
+    }
+
+    // Command/src/Packet.cpp Reserve and Allocate. The caller checks the
+    // guest callback's bool result before resuming. A callback can replace
+    // the backing store, so retain the first packet address across groups.
+    uint64_t advance(cpu::Engine& engine, bool resumed) {
+        if (resumed != (requested != 0) || offset_ >= plan_.size)
+            throw std::runtime_error("invalid_agc_context_resume");
+        callback = user = requested = 0;
+        while (offset_ < plan_.size) {
+            const auto need = plan_.groups[group_];
+            using Descriptor = std::array<uint64_t, 7>;
+            std::array<uint8_t, sizeof(Descriptor)> bytes{};
+            if (!dcb || dcb % 8 || dcb > UINT64_MAX - bytes.size() ||
+                engine.memory().read(dcb, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("invalid_agc_command_buffer");
+            const auto [bottom, top, up, cursor_down, grow, data, tail] = std::bit_cast<Descriptor>(bytes);
+            const auto down = cursor_down ? cursor_down : top;
+            if (((bottom | top | up | down) & 3) || bottom > up || up > down || down > top ||
+                (!bottom && top))
+                throw std::runtime_error("invalid_agc_command_cursors");
+            const auto reserved = uint32_t(tail);
+            const auto space = (down - up) / 4;
+            const auto available = space > reserved ? space - reserved : 0;
+            if (available > UINT32_MAX) throw std::runtime_error("unsupported_agc_command_capacity");
+            if (available < need) {
+                if (resumed) throw std::runtime_error("insufficient_agc_growth");
+                if (!grow || need > UINT32_MAX - reserved)
+                    throw std::runtime_error("unsupported_agc_command_capacity");
+                callback = grow;
+                user = data;
+                requested = need + reserved;
+                return 0;
+            }
+            // Context state may be recorded in guest scratch memory for
+            // later copying. The submit path independently qualifies its range.
+            std::array<uint8_t, 32 * sizeof(uint32_t)> prior{}, bytes_out{};
+            const auto words = std::span(plan_.words).subspan(offset_, need);
+            const auto packet = agc_queue_detail::append(engine, dcb, words,
+                std::span(prior).first(words.size_bytes()), std::span(bytes_out).first(words.size_bytes()),
+                agc_queue_detail::Destination::guest_recording);
+            if (!first_) first_ = packet;
+            offset_ += need;
+            ++group_;
+            resumed = false;
+        }
+        return first_;
+    }
+};
 
 // Cb/src/Registers.cpp and Command/src/Packet.cpp WriteRegisters snapshot
 // SH pairs before writing consecutive runs. Bound the entire staged packet
