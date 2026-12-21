@@ -1,0 +1,62 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -661,3 +661,30 @@
+        (Wide ? (Opcode == 0xd4 || Opcode == 0xfe || Opcode == 0xfa) : Opcode == 0x65));
+-    if (PackedIntegerMemory) {
++    // The pinned SSE helpers implement only the narrow 0F 12 forms
++    // and preserve YMMH. vector_step corrects SHDUP and immediate PERMIL.
++    const bool LegacyDup = Map == 1 && !Wide && Opcode == 0x12 && PP >= 2;
++    const bool HighDup = Map == 1 && Opcode == 0x16 && PP == 2;
++    const bool Permil = Map == 3 && (Opcode == 0x04 || Opcode == 0x05) && PP == 1;
++    if (LegacyDup || HighDup || Permil) {
++      using namespace X86Tables::DecodeFlags;
++      if (Int64 || Merge || !(Op->Flags & FLAG_DECODED_MODRM) || Op->ModRM != Bytes[N + 1] ||
++          (Op->Flags & (FLAG_SEGMENTS | FLAG_ADDRESS_SIZE | FLAG_LOCK | FLAG_VSIB_BYTE | FLAG_OPTION_AVX_W)) ||
++          !Op->Dest.IsGPR() || VectorBit(Op->Dest.Data.GPR.GPR) != (1ULL << FPIndex) ||
++          GetSrcSize(Op) != Width || GetDstSize(Op) != Width || !Op->Src[2].IsNone()) return Stop();
++      const auto& Imm = Op->Src[1];
++      if (Permil) {
++        if (Op->InstSize < N + 3 || !Imm.IsLiteral() || Imm.Data.Literal.Size != 1 ||
++            Imm.Literal() != Bytes[Op->InstSize - 1]) return Stop();
++      } else if (!Imm.IsNone()) return Stop();
++      Outputs = 1ULL << FPIndex;
++      if (LegacyDup) Inputs = Outputs;
++      if (Memory) {
++        if (!CTX->SyscallHandler->CheckedMemoryTable() ||
++            !(Source.IsGPRDirect() || Source.IsGPRIndirect() || Source.IsSIB() || Source.IsRIPRelative())) return Stop();
++      } else {
++        const unsigned R = (Op->ModRM & 7) | (C4 ? (~Bytes[1] & 32) >> 2 : 0);
++        if (Op->InstSize != N + 2 + Permil || (C4 && !(Bytes[1] & 64)) ||
++            !Source.IsGPR() || VectorBit(Source.Data.GPR.GPR) != (1ULL << R)) return Stop();
++        Inputs |= 1ULL << R;
++      }
++    } else if (PackedIntegerMemory) {
+       using namespace X86Tables::DecodeFlags;
+@@ -1089,2 +1116,23 @@
+       AVX128_StoreXMMRegister(FPIndex, Result, false);
++    } else if (LegacyDup) {
++      constexpr auto V = OpSize::i128Bit;
++      Ref Value;
++      if (Memory) {
++        CheckedSuffix = Suffix;
++        // VMOVDDUP xmm,m64 must not touch the following qword.
++        Ref Ptr = CheckedRAM(Op, Source, PP == 3 ? 8 : 16, false, true);
++        Value = _LoadMemFPRAutoTSO(PP == 3 ? Word : V, Ptr);
++      } else {
++        Value = AVX128_LoadXMMRegister(Source.Data.GPR.GPR - X86State::REG_XMM_0, false);
++      }
++      Ref Result;
++      if (PP == 3) Result = _VDupElement(V, Word, Value, 0);
++      else Result = _VTrn(V, OpSize::i32Bit, Value, Value);
++      AVX128_StoreXMMRegister(FPIndex, Result, false);
++    } else if (Memory && (HighDup || Permil)) {
++      CheckedSuffix = Suffix;
++      CheckedMemoryPointer = CheckedRAM(Op, Source, Width, false, true);
++      if (HighDup) AVX128_VMOVSHDUP(Op);
++      else AVX128_VPERMILImm(Op, Opcode == 0x04 ? OpSize::i32Bit : Word);
++      CheckedMemoryPointer = {};
+     } else if (Memory && LaneOp) {
+@@ -1355,2 +1403,3 @@
+     }
++    if (LegacyDup) return CheckedMode::Memory;
+     return MinMax || UnaryFP || ResizeFP || MaskFP || Convert || Memory || RegisterMove || Legacy || Logic ? CheckedMode::Memory : CheckedMode::Native;
