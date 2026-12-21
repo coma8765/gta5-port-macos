@@ -289,12 +289,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool insert_half = map == 3 && pp == 1 && !w && wide && (opcode == 0x18 || opcode == 0x38);
     const bool mix_ps = map == 1 && pp == 0 && opcode == 0xc6;
     const bool dup_high = map == 1 && pp == 2 && !lhs && opcode == 0x16;
-    const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
+    // VPBLENDD and VBLENDPS select identical 32-bit lanes without conversion.
+    const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
     const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b && (wide || direct);
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !scalar_add && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
-        !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
+        !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !dup_high && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_vpd) return delegate;
@@ -466,7 +467,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::mix;
     } else if (dup_high) {
         kind = Kind::duplicate_high;
-    } else if (blend_ps) {
+    } else if (blend_dwords) {
         kind = Kind::blend_immediate;
     } else if (shuffle_ps) {
         kind = Kind::shuffle; // VPERMILPS immediate, independent 128-bit lanes

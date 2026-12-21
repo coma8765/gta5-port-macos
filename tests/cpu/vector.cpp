@@ -1853,6 +1853,55 @@ void blend_variable_pd() {
     }
 }
 
+void blend_dwords(bool guarded) {
+    constexpr Words a{0x7f800001, 2, 3, 0x80000000, 5, 6, 7, 8};
+    constexpr Words b{9, 0xffc00001, 11, 12, 13, 14, 15, 16};
+    for (bool wide : {false, true}) {
+        const uint8_t vex = wide ? 0x7d : 0x79;
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,                // vmovdqu ymm0, [rdi]
+            0xc5, 0xfe, 0x6f, 0x4f, 32,            // vmovdqu ymm1, [rdi+32]
+            0xc5, 0xfe, 0x6f, 0x17,                // seed ymm2, including upper half
+            0xc4, 0xe3, vex, 0x02, 0xd1, 0x07,     // vpblendd v2, v0, v1, 7
+            0xc5, 0xfe, 0x7f, 0x57, 64,
+            0xc4, 0xe3, vex, 0x02, 0x06, 0xb6,     // vpblendd v0, v0, [rsi], 0xb6
+            0xc5, 0xfe, 0x7f, 0x47, 96, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(a));
+        cpu->write(data + 32, std::bit_cast<Ymm>(b));
+        const size_t width = wide ? 32 : 16;
+        const auto edge = data + page - width;
+        const auto bytes = std::bit_cast<Ymm>(b);
+        cpu->write(edge, std::span(bytes).first(width));
+        const auto id = cpu->create({.rip=code, .rdi=data, .rsi=edge});
+        const auto result = run(*cpu, id);
+        const Words reg{9, b[1], 11, a[3], wide ? 5u : 0, wide ? 6u : 0, wide ? 7u : 0, wide ? 8u : 0};
+        const Words mem{a[0], b[1], 11, a[3], wide ? 13u : 0, wide ? 14u : 0, wide ? 7u : 0, wide ? 16u : 0};
+        check(result.reason == Reason::service && result.trap_pc == code + 35 &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(reg) &&
+              read(*cpu, data + 96) == std::bit_cast<Ymm>(mem), "VPBLENDD register and memory lanes");
+        const auto partial = cpu->create({.rip=code, .rdi=data, .rsi=edge + 1});
+        const auto fault = run(*cpu, partial);
+        check(fault.reason == Reason::fault && fault.state.rip == code + 24 &&
+              fault.detail == "read_unmapped" && fault.fault_address == edge + 1,
+              "VPBLENDD short operand");
+        // The immediate follows the SIB and signed displacement. Use an
+        // unaligned source with the same lanes as the base-only case.
+        auto indexed = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc4, 0xe3, vex, 0x02, 0x44, 0x8a, 0xf8, 0xb6, // v0, v0, [rdx+rcx*4-8]
+            0xc5, 0xfe, 0x7f, 0x47, 64, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*indexed);
+        indexed->write(data, std::bit_cast<Ymm>(a));
+        indexed->write(data + 105, bytes);
+        const auto sib = run(*indexed, indexed->create({.rip=code, .rdi=data, .rdx=data + 101, .rcx=3}));
+        check(sib.reason == Reason::service && sib.trap_pc == code + 17 &&
+              read(*indexed, data + 64) == std::bit_cast<Ymm>(mem), "VPBLENDD indexed memory lanes");
+    }
+}
+
 void extract_float_half(bool guarded) {
     constexpr auto edge = data + page;
     const auto seed = std::bit_cast<Ymm>(Words{1, 2, 3, 4, 0x7f800123, 6, 7, 0x80000000});
@@ -2883,6 +2932,7 @@ int main(int argc, char** argv) try {
         stack_xor(guarded);
         variable_qword_shifts(guarded);
         signed_qword_compare(guarded);
+        blend_dwords(guarded);
         extract_float_half(guarded);
         immediate_xmm_shifts(guarded);
     }

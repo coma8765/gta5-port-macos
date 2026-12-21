@@ -502,7 +502,7 @@ private:
                 return false;
             }
         case 3:
-            return opcode == 0x00 || opcode == 0x01 || opcode == 0x04 || opcode == 0x05 ||
+            return opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
                    opcode == 0x18 || opcode == 0x19 || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
                    opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
         default:
