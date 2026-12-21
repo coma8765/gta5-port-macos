@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 import zlib
 
-from tools import ssh_bench as bench
+from tools import bench_peer, ssh_bench as bench
 
 
 class BenchTests(unittest.TestCase):
@@ -105,6 +105,71 @@ class BenchTests(unittest.TestCase):
                 finally:
                     child.communicate(b"done\n", timeout=5)
             subprocess.run(probe, cwd=other, check=True)
+
+    def test_parallel_peers_exclude_benchmark(self):
+        path = self.root / "host.lock"
+        with patch.object(bench, "HOST_LOCK", path):
+            with bench.host_lock(shared=True), bench.host_lock(shared=True):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                    bench.host_lock()
+                self.assertEqual(err.exception.code, bench.BUSY)
+            with bench.host_lock():
+                with patch.object(subprocess, "run") as launch, contextlib.redirect_stderr(io.StringIO()):
+                    for wait in ("0", "0.01"):
+                        with self.assertRaises(SystemExit) as err:
+                            bench_peer.main(["--wait", wait, "--", "unused"])
+                        self.assertEqual(err.exception.code, bench.BUSY)
+                    launch.assert_not_called()
+
+    def test_peer_wait_and_inherit(self):
+        path = self.root / "host.lock"
+        # The child independently checks the inherited descriptor against
+        # the on-disk inode. It also verifies literal argv and exit status.
+        probe = """import os, sys
+assert sys.argv[2:] == ['--flag', 'a b; $(literal)']
+for fd in range(3, 1024):
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        continue
+    if os.path.samestat(info, os.stat(sys.argv[1])):
+        sys.exit(17)
+sys.exit(1)
+"""
+        with patch.object(bench, "HOST_LOCK", path), bench.host_lock() as lease:
+            with patch.object(bench.time, "monotonic", side_effect=[0, 4.9, 5.1]), \
+                    patch.object(bench.time, "sleep", side_effect=lambda _: lease.close()) as pause:
+                status = bench_peer.main(["--wait", "5", "--", sys.executable, "-B", "-c",
+                                          probe, str(path), "--flag", "a b; $(literal)"])
+            pause.assert_called_once()
+            self.assertEqual(status, 17)
+            bench.host_lock().close()
+
+    def test_peer_rejects_replaced_lock(self):
+        path = self.root / "host.lock"
+        with patch.object(bench, "HOST_LOCK", path), bench.host_lock() as lease:
+            def replace(_):
+                path.rename(self.root / "stale")
+                path.touch(mode=0o600)
+                lease.close()
+
+            with patch.object(bench.time, "sleep", side_effect=replace), patch.object(subprocess, "run") as launch:
+                with self.assertRaisesRegex(ValueError, "lock replaced"):
+                    bench_peer.main(["--wait", "1", "--", "unused"])
+                launch.assert_not_called()
+
+    def test_peer_validation(self):
+        path = self.root / "host.lock"
+        with patch.object(bench, "HOST_LOCK", path), patch.object(subprocess, "run") as launch:
+            for args in ([], ["--"], ["--wait=-1", "unused"], ["--wait=nan", "unused"],
+                         ["--wait=inf", "unused"]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                    bench_peer.main(args)
+                self.assertEqual(err.exception.code, 2)
+            path.symlink_to(self.root / "elsewhere")
+            with self.assertRaises(OSError):
+                bench_peer.main(["--", "unused"])
+            launch.assert_not_called()
 
     def test_lock_rejects_symlink(self):
         path = self.root / "host.lock"

@@ -19,6 +19,17 @@ cmake --build "$BUILD" --parallel 4
 ctest --test-dir "$BUILD" --output-on-failure
 ```
 
+On a shared benchmark Mac, wrap foreground builds and capture commands
+with the optional peer launcher. Multiple peers can run together. A peer
+waits up to the requested seconds for an active benchmark, then exits
+with status 75 if still busy. A benchmark encountering active peers
+returns 75 immediately. Leave benchmark commands unwrapped because they
+take the exclusive lock themselves. Unwrapped jobs can still contend.
+
+```sh
+python3 tools/bench_peer.py --wait 300 -- cmake --build "$BUILD" --parallel 8
+```
+
 Put exactly one selector immediately after `--execute-launch`. Without a
 FEX-enabled build either request fails before guest startup.
 
