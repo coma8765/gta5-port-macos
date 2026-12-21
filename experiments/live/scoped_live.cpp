@@ -7,6 +7,7 @@
 #include "services/scoped_batch.hpp"
 #include "services/scoped_shader.hpp"
 #include "scoped_schedule.hpp"
+#include "runtime/agc_acquire.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
@@ -29,6 +30,7 @@ struct Progress {
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
+    uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
     std::string nid;
     bool executed{};
@@ -47,6 +49,7 @@ struct Progress {
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"agc_version\":" << agc_version << ",\"defaults_queries\":" << defaults_queries
+                  << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
                   << ",\"fill_bytes\":" << fill_bytes
@@ -323,6 +326,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         return owns_shader_range(engine, mappings, heap, plan, address, length, code);
                     });
                 if (!value) ++progress.shader_calls;
+            } else if (b.required.module == "libSceAgc.prx" &&
+                       ((pc == user_trap + 204 && nid == scratch_release_nid) ||
+                        (pc == user_trap + 214 && nid == acquire_nid))) {
+                // Scoped startup has no active scratch transaction. Encode into
+                // the guest DCB only. Execution and label writes belong to submit.
+                check(agc.initialized(), "invalid_agc_setup");
+                if (nid == scratch_release_nid) {
+                    value = agc_release_standalone(engine, regs);
+                    ++progress.release_packets;
+                } else {
+                    value = agc_acquire_standalone(engine, regs);
+                    ++progress.acquire_packets;
+                }
             } else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
                 value = agc.trinity(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
