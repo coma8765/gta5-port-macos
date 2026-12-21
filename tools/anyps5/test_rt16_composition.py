@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 from frame_manifest import sha
 from rt16_composition import checked, prepare
-import rt16_finite_domain as finite
 import rt16_specialize as stages
 
 
@@ -61,41 +60,6 @@ class CompositionTests(unittest.TestCase):
         (self.pack / "msl").write_text("changed")
         with self.assertRaisesRegex(ValueError, "hash mismatch"):
             stages.prepare(self.frame)
-
-    def test_opt_in_only_after_normal_transforms(self):
-        expected = prepare(self.frame)
-        with patch.object(finite, "specialize", return_value="optimized") as rewrite:
-            self.assertEqual(prepare(self.frame), expected)
-            rewrite.assert_not_called()
-            self.assertEqual(prepare(self.frame, finite_domain=True), (*expected[:2], "optimized"))
-            rewrite.assert_called_once_with(expected[2])
-
-    def test_source_gate(self):
-        with self.assertRaisesRegex(ValueError, "unsupported finite-domain source"):
-            prepare(self.frame, finite_domain=True)
-        (self.pack / "msl").write_bytes(b"changed")
-        with self.assertRaisesRegex(ValueError, "hash mismatch"):
-            prepare(self.frame, finite_domain=True)
-
-    def test_preserve_literal_spelling(self):
-        self.assertEqual(finite.literals("fn(0.031250000, 0.06250)", 2), ["0.031250000", "0.06250"])
-        with self.assertRaisesRegex(ValueError, "arithmetic literals"):
-            finite.literals("fn(0.125)", 2)
-
-    def test_output_gate(self):
-        # Exercise the independent output pin with a synthetic layout.
-        lines = ["\n"] * 700
-        for i in (166, 171, 588, 589, 590):
-            lines[i - 1] = "0.625\n"
-        for i in (294, 450):
-            lines[i - 1] = "0.25 0.125\n"
-        for index in (1450, 1455, 1472, 1478, 1483, 11745, 11791, 11828):
-            region = 170 if index < 2000 else 550
-            lines[region] = lines[region].rstrip() + f"    uint _{index} = 0u;\n"
-        source = "".join(lines)
-        with patch.object(finite, "INPUT_SHA", sha(source.encode())):
-            with self.assertRaisesRegex(ValueError, "unexpected finite-domain output"):
-                finite.specialize(source)
 
     def test_writable_alias(self):
         other = self.fragment.copy()

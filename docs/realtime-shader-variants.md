@@ -1,6 +1,12 @@
 # Measuring optional Metal fragment variants
 
-Build the realtime worker normally. It uses original shaders by default.
+Build the realtime worker normally. It uses the supplied pack by default.
+New packs enable shared arithmetic inlining and read-only fragment buffer
+promotion by default. For a reference pack pass both
+`--no-inline-precise-metal-ops` and `--no-constant-fragment-buffers`.
+Compare the packs with sidecar switches off and regenerate each index.
+For the optional sidecar experiments below, use the reference pack for
+both arms.
 Keep the worker optimizations on in both arms. Compare the same executable
 on the same image, preloaded shader index, input sequence and lag policy.
 For the control leave the switches below unset. For the candidate set
@@ -14,8 +20,7 @@ For the control leave the switches below unset. For the candidate set
 
 Only use files generated from trusted local inputs. Embedded digests check
 consistency. They cannot establish who produced a file. Keep generated
-libraries out of source control. Use separate composition directories for
-ordinary and finite-domain builds. Restart the process after changing files
+libraries out of source control. Restart the process after changing files
 because the worker caches pipelines and fallback selections.
 
 Composition is eligible on the final draw. Earlier draws may use inlining or

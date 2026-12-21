@@ -41,7 +41,7 @@ def checked_fragment(pack, row):
     return key, module, source, abi
 
 
-def prepare(frame, *, finite_domain=False):
+def prepare(frame):
     pack = frame / "pack"
     manifest = json.loads((pack / "pack.json").read_bytes())
     key, module, source, abi = checked_fragment(pack, manifest["draws"][-1])
@@ -54,9 +54,6 @@ def prepare(frame, *, finite_domain=False):
     require(module in readonly_fragment_modules({"draws": uses}, frame / "export"),
             "composition requires read-only storage")
     source = constant_storage_address_space(inline_precise_arithmetic(source), abi)
-    if finite_domain:
-        from rt16_finite_domain import specialize
-        source = specialize(source)
     return key, module, source
 
 
@@ -64,10 +61,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("frame", "tools", "output"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--finite-domain", action="store_true",
-                        help="require a reviewed FP32 coordinate and color rewrite; use a separate output directory")
     args = parser.parse_args()
-    key, module, source = prepare(args.frame, finite_domain=args.finite_domain)
+    key, module, source = prepare(args.frame)
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as directory:
         tmp = Path(directory)

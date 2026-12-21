@@ -229,7 +229,7 @@ def check_varyings(vertex, fragment, guest_parameters, lowering=None):
 
 
 def inline_precise_arithmetic(msl):
-    # SPIRV-Cross 95fe5ad uses this lowering before MSL 3.2. Preserve
+    # For legacy sidecars generated from existing MSL without translate_stage. Preserve
     # NoContraction on the arithmetic even when the helper is inlined.
     helper = re.compile(
         r"^\[\[clang::optnone\]\]( [^\n]*\bspvF"
@@ -244,7 +244,10 @@ def readonly_fragment_modules(manifest, snapshot):
     candidates, excluded = set(), set()
     for draw in manifest["draws"]:
         fragment = draw.get("fragment", {})
-        if "module_sha256" not in fragment or "reflection" not in fragment:
+        if "module_sha256" not in fragment:
+            continue
+        if not fragment.get("reflection"):
+            excluded.add(fragment["module_sha256"])
             continue
         reflection = json.loads((snapshot / fragment["reflection"]).read_bytes())
         storage = [b for b in reflection["bindings"] if b["kind"] == METAL_KIND["storage_buffer"][1]]
@@ -266,13 +269,17 @@ def constant_storage_address_space(msl, abi):
         if resource["type"] == "storage_buffer":
             indices.update(range(resource["metal_index"], resource["metal_index"] + resource["count"]))
     signature = re.compile(r"\bdevice (_\d+)[*&] \w+ \[\[buffer\((\d+)\)\]\]")
-    structures = {name for name, index in signature.findall(msl) if int(index) in indices}
+    arguments = signature.findall(msl)
+    structures = {name for name, index in arguments if int(index) in indices}
+    # Derived pointers only carry the type. Never promote a type shared
+    # with an argument outside the proven set of slots.
+    structures -= {name for name, index in arguments if int(index) not in indices}
     return re.sub(r"\bdevice (?=(_\d+)[*&])",
                   lambda match: "constant " if match.group(1) in structures else match.group(), msl)
 
 
 def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
-         inline_precise=False, constant_fragment_buffers=False, artifact_cache_dir=None):
+         inline_precise=True, constant_fragment_buffers=True, artifact_cache_dir=None):
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
     frame_data = json.loads(frame_bytes)
@@ -291,7 +298,7 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         toolchain["spirv_disassembler_sha256"] = sha(disassembler.read_bytes())
         toolchain["barycentric_lowering"] = "perspective_triangle_list_phase_v1"
     if inline_precise:
-        toolchain["precise_arithmetic"] = "inline_no_contraction_v1"
+        toolchain["precise_arithmetic"] = "inline_no_contraction_v2"
     if constant_fragment_buffers:
         toolchain["fragment_storage"] = "constant_readonly_v1"
     toolchain_sha = sha(json_bytes(toolchain))
@@ -318,7 +325,10 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         def translate(stage, result, replacement=None):
             digest = result["module_sha256"]
             effective = replacement[1] if replacement else digest
-            key = sha((toolchain_sha + stage + digest + effective).encode("ascii"))
+            constant_storage = stage == "fragment" and digest in constant_modules
+            # The same module may have different access proofs across captures.
+            mode = "constant" if constant_storage else ""
+            key = sha((toolchain_sha + stage + digest + effective + mode).encode("ascii"))
             if key in stage_cache:
                 return stage_cache[key]
             stem = f"artifacts/{key}"
@@ -329,21 +339,16 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 if replacement:
                     state.update(translated_spirv_path=replacement[0], translated_spirv_sha256=effective)
                     source = output / replacement[0]
-                constant_storage = stage == "fragment" and digest in constant_modules
                 inputs = ["stage", stage, digest, effective, constant_storage]
                 outputs = {"msl": msl, "air": air, "abi": abi}
                 restored = artifact_cache and artifact_cache.restore(inputs, outputs)
                 if not restored:
-                    run(helper, source, stage, msl, abi)
+                    run(helper, source, stage, msl, abi, *(["--inline-precise"] if inline_precise else []))
                 source_text = msl.read_text()
                 bindings = json.loads(abi.read_bytes())
-                if not restored:
-                    if inline_precise:
-                        source_text = inline_precise_arithmetic(source_text)
-                    if constant_storage:
-                        source_text = constant_storage_address_space(source_text, bindings)
-                    if inline_precise or constant_storage:
-                        msl.write_text(source_text)
+                if not restored and constant_storage:
+                    source_text = constant_storage_address_space(source_text, bindings)
+                    msl.write_text(source_text)
                 # Recheck the MSL signature even on a hit. Per-draw reflection
                 # and varying checks still run below against the fresh manifest.
                 remap = stage_abi(bindings, source_text)
@@ -504,9 +509,9 @@ def main():
     parser.add_argument("--metallib", type=Path)
     parser.add_argument("--spirv-as", type=Path, help="Enable verified triangle-list barycentric lowering")
     parser.add_argument("--spirv-dis", type=Path, help="Required alongside --spirv-as")
-    parser.add_argument("--inline-precise-metal-ops", action="store_true",
+    parser.add_argument("--inline-precise-metal-ops", action=argparse.BooleanOptionalAction, default=True,
                         help="Inline SPIRV-Cross arithmetic helpers while preserving NoContraction")
-    parser.add_argument("--constant-fragment-buffers", action="store_true",
+    parser.add_argument("--constant-fragment-buffers", action=argparse.BooleanOptionalAction, default=True,
                         help="Use Apple GPU constant address space for proven-read-only fragment storage")
     args = parser.parse_args()
     os.umask(0o077)

@@ -294,6 +294,23 @@ hits or matching screenshots. The matcher requires the reviewed user-data
 mode, complete identical table bytes and the vertex-fetch checks. Only
 the low pointer word can vary. A missing proof keeps that word in the key.
 
+### Shared Metal optimizations
+
+Rebuild `translate_stage` before generating packs. Both the archive bridge
+and the default pack build inline SPIRV-Cross precise arithmetic helpers in
+vertex and fragment stages. The pass preserves explicit FMAs, disables
+contraction inside the helpers and leaves unrelated functions alone.
+
+The pack builder also promotes fragment storage to the constant address
+space when reflection proves all uses are read-only and non-atomic.
+Missing access information disables promotion. The pass changes the
+address space of the pointer without copying the buffer.
+
+Use `--no-inline-precise-metal-ops` and `--no-constant-fragment-buffers`
+together for reference packs or separately to isolate each pass. Rebuild
+existing packs and their preloaded index together. Compare full RGBA and
+attachment contents before timing GPU work with warmed pipelines.
+
 ### Metal build cache
 
 Pass `--artifact-cache DIR` to `metal_pack.py` to retain validated lowering,

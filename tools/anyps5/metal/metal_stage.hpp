@@ -1,6 +1,7 @@
 #pragma once
 #import <Metal/Metal.h>
 #include "spirv_msl.hpp"
+#include "precise_arithmetic.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -44,7 +45,7 @@ inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_ve
         (capture_vertices || compiler.has_active_builtin(spv::BuiltInSubgroupLocalInvocationId, spv::StorageClassInput));
     options.vertex_for_tessellation = kernel;
     compiler.set_msl_options(options);
-    return compiler.compile();
+    return inline_precise_arithmetic(compiler.compile());
 }
 
 inline id<MTLFunction> compile_source(id<MTLDevice> device, spirv_cross::CompilerMSL& compiler,
