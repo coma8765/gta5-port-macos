@@ -27,7 +27,7 @@ for line in result.stderr.splitlines():
             raise RuntimeError(f"duplicate case {seq}")
         cases[int(seq)] = op, source, kind
 
-if "FEX_GUEST " not in result.stderr or set(cases) != set(range(0, 238, 2)):
+if "FEX_GUEST " not in result.stderr or set(cases) != set(range(0, 240, 2)):
     raise RuntimeError("missing continuous frontend or FP guard cases")
 for op in ("VADDSS", "VSUBSS", "VMULSS", "VDIVSS", "VFMADD213SS",
            "VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD"):
@@ -39,6 +39,8 @@ for op in ("VADDSS", "VSUBSS", "VMULSS", "VDIVSS", "VFMADD213SS",
             expected.update(fault=1)
         elif op.endswith("SS") and op != "VSUBSS":
             expected.update(clear=1)
+        if op == "VFMADD213SS":
+            expected.update(addend=1)
         actual = Counter(kind for name, src, kind in cases.values() if (name, src) == (op, source))
         if actual != expected:
             raise RuntimeError(f"incomplete {op} {source} coverage {actual}")

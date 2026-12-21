@@ -69,6 +69,13 @@ int main() try {
         }
         if (corrected) initial[1][0] = (21ULL << 32) | (fused ? right : left);
         if (!memory) initial[2] = {fused ? 0 : b0[0],b0[1],33,34};
+        if (corrected && !memory && form.opcode != 0x5e) {
+            // Unused upper lanes must never participate in a scalar guard.
+            for (unsigned i = 0; i < 3; ++i)
+                initial[i][0] = 0x7f80004200000000ULL | uint32_t(initial[i][0]);
+            if (fused && std::string_view(kind) == "addend")
+                initial[2][0] |= 1; // Only the third operand is subnormal.
+        }
         const auto pc = code + (seq / 2) * 64;
         std::vector<uint8_t> program{
             0x0f,0xae,0x57,0x60,       // ldmxcsr [rdi+96]
@@ -163,6 +170,7 @@ int main() try {
         const auto lo = power(form.low), hi = power(form.high), one = power(0);
         for (bool memory : {false, true}) {
             if (memory && form.opcode == 0xa9) continue;
+            if (form.opcode == 0xa9) probe(form, false, "addend", one, one);
             const bool div = form.opcode == 0x5e;
             const bool sub = form.opcode == 0x5c;
             probe(form, memory, "native", lo, div ? hi - 1 : sub ? lo + 1 : lo);
