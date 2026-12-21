@@ -139,7 +139,23 @@ static void float_forms() {
     reject(code,9);
 }
 
+static void scaled_arithmetic() {
+    // gfx1010 e32 SIN/COS, full-width SDWA MUL and e64 MAX3.
+    uint32_t code[]{0xbf800000,0x7e006b02,0x7e026d03,0x100002f9,0x0606e600,
+                    0xd5540000,0x040a0300,0xf800180f,0,0xbf810000};
+    for (auto scale : {"0.5f","4.0f","2.0f"}) {
+        auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+        check(p.source.contains("sinpi(2.0f * ") && p.source.contains("cospi(2.0f * ") &&
+              p.source.contains("fmax(fmax(") &&
+              p.source.contains(std::string("saturate((as_type<float>(r4) * as_type<float>(r8)) * ") + scale + ")"));
+        code[4] -= 1u << 14;
+    }
+    code[0] |= 0x10; // reserved NOP bits
+    reject(code,9);
+}
+
 int main() {
+    scaled_arithmetic();
     float_forms();
     arithmetic();
     multiple_samples();

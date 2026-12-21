@@ -23,6 +23,12 @@ Bindings resources(id<MTLDevice> device, const Plan& plan, fs::path path, const 
         require_binding(b && f.seekg(0).read(static_cast<char*>(b.contents),size), "buffer read failed");
         out.buffers[i] = b;
     }
+    if (plan.sample_count_word >= 0) {
+        require_binding(plan.push >= 0 && unsigned(plan.sample_count_word) < plan.bytes[plan.push]/4,
+                        "missing sample-count descriptor");
+        auto words = static_cast<const uint32_t*>(out.buffers[plan.push].contents);
+        out.verified_sample_limit = 1u << ((words[plan.sample_count_word] >> 16) & 15u);
+    }
     for (unsigned i = 0; i < plan.textures.size(); ++i) {
         if (!plan.textures[i]) continue;
         auto file = dir / (prefix+"texture."+std::to_string(i));
@@ -30,7 +36,6 @@ Bindings resources(id<MTLDevice> device, const Plan& plan, fs::path path, const 
         constexpr auto row = extent * 4;
         constexpr auto plane = row * extent;
         if (plan.texture_types[i] == MTLTextureType2DMultisample) {
-            require_binding(!plan.dynamic_samples, "MSAA selector input needs verified bounds");
             f.seekg(0,std::ios::end);
             const std::streamoff bytes = f.tellg();
             require_binding(bytes > 0 && bytes <= 8*plane && bytes%plane == 0 &&
@@ -48,6 +53,20 @@ Bindings resources(id<MTLDevice> device, const Plan& plan, fs::path path, const 
         if (td.textureType == MTLTextureType3D) td.depth = extent;
         td.storageMode = MTLStorageModeShared;
         td.usage = MTLTextureUsageShaderRead;
+        if (plan.selectors[i]) {
+            std::array<uint32_t,extent*extent> selectors;
+            require_binding(f.read(reinterpret_cast<char*>(selectors.data()),sizeof(selectors)) &&
+                            f.peek() == EOF, "expected packed R32Float sample map");
+            out.verified_sample_limit = std::max(out.verified_sample_limit,
+                                                 sample_limit(selectors,plan.selectors[i]));
+            td.pixelFormat = MTLPixelFormatR32Float;
+            auto map = [device newTextureWithDescriptor:td];
+            require_binding(map != nil, "sample map allocation failed");
+            [map replaceRegion:MTLRegionMake2D(0,0,extent,extent) mipmapLevel:0
+                     withBytes:selectors.data() bytesPerRow:row];
+            out.textures[i] = map;
+            continue;
+        }
         // CLI fixtures are tightly packed RGBA8, increasing layer or Z.
         std::vector<uint8_t> rgba(plane * td.arrayLength * td.depth);
         require_binding(f.read(reinterpret_cast<char*>(rgba.data()),rgba.size()) && f.peek() == EOF,
@@ -84,7 +103,7 @@ int archive_draw_main(int argc, char** argv) try {
                     auto targets = bridge::require_interface(compiler,compiler.get_execution_model() == spv::ExecutionModelVertex);
                     bridge::translate(compiler);
                     auto plan = bridge::reflect(compiler,words);
-                    std::cout << argv[i] << " planned " << bridge::describe(plan) << " targets=" << targets << '\n';
+                    std::cout << argv[i] << " planned " << bridge::describe(plan) << (!plan.vertex && !targets && plan.image_output < 0 ? " depth" : "") << " targets=" << targets << '\n';
                 } catch (const std::exception& e) {
                     std::cout << argv[i] << " rejected " << e.what() << '\n';
                     failed = true;
@@ -103,7 +122,7 @@ int archive_draw_main(int argc, char** argv) try {
         std::cerr << bridge::describe(vs.plan) << '\n' << bridge::describe(ps.plan) << '\n';
         auto vb = resources(device,vs.plan,argv[1],argv[3]);
         auto pb = resources(device,ps.plan,argv[2],argv[3]);
-        auto pixels = bridge::execute(device,vs,vb,ps,pb);
+        auto pixels = bridge::execute_pixels(device,vs,vb,ps,pb);
         return std::cout.write(reinterpret_cast<const char*>(pixels.data()),pixels.size()*sizeof(pixels.front())) ? 0 : 1;
     }
 } catch (const std::exception& e) {

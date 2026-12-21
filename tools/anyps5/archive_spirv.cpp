@@ -49,7 +49,8 @@ bool validate(const std::vector<std::uint8_t>& h, std::size_t bytes) {
     return h[90] == 1;
 }
 
-void emit(const fs::path& path, const fs::path& directory, bool invocation, bool wave32, bool position) {
+void emit(const fs::path& path, const fs::path& directory, bool invocation, bool wave32, bool position,
+          bool depth, const char* userFile) {
     auto header = path;
     header.replace_extension(".header");
     auto output = directory / path.filename();
@@ -65,6 +66,12 @@ void emit(const fs::path& path, const fs::path& directory, bool invocation, bool
                         0x200000, code, 0x100000, std::as_bytes(std::span(h))};
     const unsigned base = pixel ? 0 : 8;
     std::array<Word,32> user{};
+    if (userFile) {
+        const auto bytes = read_file(userFile);
+        if (bytes.size() != sizeof(user)) throw std::runtime_error("expected 32 user words");
+        std::memcpy(user.data(), bytes.data(), sizeof(user));
+    }
+    if (depth && !pixel) throw std::runtime_error("depth profile requires fragment stage");
     GuestContext ctx{};
     // Optional diagnostic override only. A host SIMD width does not establish
     // the original guest wave size. Replay must use the captured stage state.
@@ -74,7 +81,8 @@ void emit(const fs::path& path, const fs::path& directory, bool invocation, bool
     if (pixel) {
         auto& p = ctx.pixel.emplace();
         p.wave32 = wave32;
-        p.targetOutputMode[0] = 4;
+        p.depthExportEnable = depth;
+        if (!depth) p.targetOutputMode[0] = 4;
         if (invocation) p.targetExportMapping.fill(0xe4); // identity RGBA
         p.inputAddr = position ? 0x302 : 2;
         p.posX = p.posY = position;
@@ -166,20 +174,31 @@ void emit(const fs::path& path, const fs::path& directory, bool invocation, bool
 
 int main(int argc, char** argv) {
     const bool invocation = argc > 1 && std::string_view(argv[1]) == "--invocation";
-    const bool wave32 = invocation && argc > 2 && std::string_view(argv[2]) == "--wave32";
-    const bool position = invocation && argc > 2 && std::string_view(argv[2]) == "--position-xy";
-    const int directory = (wave32 || position) ? 3 : invocation ? 2 : 1;
-    if (argc < directory+2 || !fs::is_directory(argv[directory])) {
-        std::cerr << "usage: archive_spirv [--invocation [--wave32|--position-xy]] EXISTING_OUTPUT_DIR SHADER.bin ...\n";
+    int directory = invocation ? 2 : 1;
+    bool wave32 = false, position = false, depth = false;
+    const char* userFile = nullptr;
+    while (invocation && directory < argc) {
+        const std::string_view arg = argv[directory];
+        if (arg == "--wave32") wave32 = true;
+        else if (arg == "--position-xy") position = true;
+        else if (arg == "--depth") depth = true;
+        else if (arg == "--user" && directory+1 < argc) userFile = argv[++directory];
+        else break;
+        ++directory;
+    }
+    if ((userFile && argc != directory+2) || argc < directory+2 || !fs::is_directory(argv[directory])) {
+        std::cerr << "usage: archive_spirv [--invocation [--wave32] [--position-xy] [--depth] [--user FILE]] EXISTING_OUTPUT_DIR SHADER.bin ...\n";
         return 2;
     }
     if (setenv("ANYPS5_NO_SHADER_CACHE", "1", 1)) return 2;
     bool failed = false;
     for (int i = directory+1; i < argc; ++i) {
         try {
-            emit(argv[i], argv[directory], invocation, wave32, position);
+            emit(argv[i], argv[directory], invocation, wave32, position, depth, userFile);
         } catch (const std::exception& e) {
-            std::cerr << argv[i] << " " << e.what() << '\n';
+            // Recompiler exceptions may append the entire private request.
+            const std::string_view message(e.what());
+            std::cerr << argv[i] << " " << message.substr(0, message.find_first_of("\r\n")) << '\n';
             failed = true;
         }
     }

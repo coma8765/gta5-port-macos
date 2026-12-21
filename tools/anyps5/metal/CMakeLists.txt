@@ -28,6 +28,12 @@ if(APPLE)
     find_program(SPIRV_AS spirv-as)
     if(SPIRV_AS)
       find_package(Python3 COMPONENTS Interpreter REQUIRED)
+      get_filename_component(spirv_bin "${SPIRV_AS}" DIRECTORY)
+      if(EXISTS "${spirv_bin}/spirv-val" AND EXISTS "${spirv_bin}/spirv-dis")
+        add_test(NAME metal.outputs COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/test_outputs.py" $<TARGET_FILE:execute_draw> "${spirv_bin}")
+        set_tests_properties(metal.outputs PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
       add_test(NAME metal.draw COMMAND Python3::Interpreter
         "${CMAKE_CURRENT_SOURCE_DIR}/test_draw.py" $<TARGET_FILE:execute_draw> "${SPIRV_AS}")
       set_tests_properties(metal.draw PROPERTIES SKIP_RETURN_CODE 77)
