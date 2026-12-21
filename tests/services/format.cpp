@@ -55,7 +55,11 @@ void binding() {
     require(!snprintf_binding(b, trap), "wrong version");
     b.symbol = b.required.identifier = "SfQIZcqvvms#D#E";
     b.selected->identity = b.required;
-    require(!snprintf_binding(b, trap), "wrong NID");
+    require(!snprintf_binding(b, trap) && !services::swprintf_binding(b, trap), "wrong NID");
+    b.symbol = b.required.identifier = "nJz16JE1txM#D#E";
+    b.selected->identity = b.required;
+    require(services::swprintf_binding(b, trap) && !services::swprintf_binding(b, trap + 1) &&
+            !snprintf_binding(b, trap), "swprintf trap");
 }
 }
 

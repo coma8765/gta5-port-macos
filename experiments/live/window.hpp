@@ -6,6 +6,22 @@
 #include <memory>
 
 namespace ps5::runtime::live_profile {
+// Mirror keyboard directions on the left stick, as in scripted gameplay.
+inline services::Pad::Input window_pad_input(uint32_t buttons) {
+    services::Pad::Input input{.buttons = buttons};
+    switch (buttons & 0xa0) {
+        case 0x80: input.left_x = 0; break;
+        case 0x20: input.left_x = 255; break;
+        case 0xa0: input.buttons &= ~0xa0u; break;
+    }
+    switch (buttons & 0x50) {
+        case 0x10: input.left_y = 0; break;
+        case 0x40: input.left_y = 255; break;
+        case 0x50: input.buttons &= ~0x50u; break;
+    }
+    return input;
+}
+
 // Packed Metal buffer shared with the validated guest writeback. The
 // presenter must retain the lease until its own command buffer completes.
 struct DisplayFrame {

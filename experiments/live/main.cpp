@@ -438,7 +438,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
         return 2;
     }
     if (!realtime_config.shader_store.empty() && !realtime_config.prepare_shaders) return 2;
-    if (!realtime_config.shader_exporter.empty() && ((!window && !realtime_config.benchmark_advance) || realtime_config.shader_requests.empty()))
+    if (!realtime_config.shader_exporter.empty() && ((!window && realtime_config.gameplay_directory.empty()) || realtime_config.shader_requests.empty()))
         return 2;
     if (window) {
         if (!launch.realtime || realtime_config.pad_stdin || !realtime_config.gameplay_directory.empty())

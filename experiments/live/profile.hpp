@@ -45,6 +45,7 @@
 #include "services/protection.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
+#include "services/fallback_libc.hpp"
 #include "services/format.hpp"
 #include "services/strings.hpp"
 #include "services/compare.hpp"
@@ -62,6 +63,9 @@ inline constexpr uint64_t intent_trap = service_base + 2 * constructor_nids.size
 inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 inline constexpr auto srand_trap = user_trap + 242 + 2 * services::float_math_imports.size();
+inline constexpr uint64_t swprintf_trap = srand_trap + 2;
+inline constexpr uint64_t wcscpy_trap = swprintf_trap + 2;
+static_assert(wcscpy_trap + 1 < callbacks);
 inline constexpr uint64_t pad_reset_light_bar_trap = user_trap + 228;
 inline constexpr uint64_t ngs2_voice_state_flags_trap = user_trap + 230;
 inline constexpr std::array headless_audio_imports{
@@ -309,6 +313,10 @@ inline loader::LinkOptions profile(Through through = Through::first_call, bool d
             if (through >= entry.since && entry.module == name &&
                 (dynamic_agc || (entry.nid != wait_safe_nid && entry.nid != services::srand_nid)))
                 exports.push_back({std::string(entry.nid), SymbolKind::function, entry.trap});
+        if (progression && dynamic_agc && through == Through::launch && name == "libc") {
+            exports.push_back({services::swprintf_nid, SymbolKind::function, swprintf_trap});
+            exports.push_back({services::wcscpy_nid, SymbolKind::function, wcscpy_trap});
+        }
         if (progression && through == Through::launch && name == "libSceAgc")
             exports.push_back({agc_suspend_point_nid, SymbolKind::function, user_trap + 226});
         if (progression && through == Through::launch && name == "libScePad")

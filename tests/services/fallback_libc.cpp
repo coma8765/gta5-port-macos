@@ -260,4 +260,42 @@ int main() {
     prepare();
     wide(fmt, u"prefix%n");
     reject_format(va);
+
+    // Direct swprintf passes the first three variadic words in RCX, R8, R9.
+    // The stack starts with a return address, followed by eight-byte slots.
+    auto direct = [&](const cpu::Registers& regs) { return services::guest_swprintf(memory, regs); };
+    cpu::Registers regs{.rsp = overflow, .rdi = dest, .rsi = 7, .rdx = fmt,
+                        .rcx = text, .r8 = 11, .r9 = 22};
+    auto jump = [&] {
+        bytes.fill(0xa5);
+        wide(fmt, u"Jump %ls");
+        wide(text, u"Ω");
+    };
+    jump();
+    check(direct(regs) == 6);
+    output(u"Jump Ω");
+    jump();
+    regs.rsi = 5;
+    check(direct(regs) == UINT32_MAX);
+    output(u"Jump");
+
+    bytes.fill(0xa5);
+    regs.rsi = 32;
+    wide(fmt, u"%ls:%d:%d:%d:%ls");
+    wide(text, u"Ω");
+    put(overflow, 0xdeadbeef, 8);
+    put(overflow + 8, 33, 8);
+    put(overflow + 16, text, 8);
+    check(direct(regs) == 12);
+    output(u"Ω:11:22:33:Ω");
+
+    regs.rsp = last - 7;
+    rejects("fallback_format_read_denied", [&] { direct(regs); });
+    jump();
+    regs.rcx = last;
+    rejects("fallback_format_read_denied", [&] { direct(regs); });
+    regs.rcx = text;
+    regs.rsp = overflow;
+    wide(fmt, u"%ls %.2f");
+    rejects("unsupported_swprintf_arguments", [&] { direct(regs); });
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fallback_format.hpp"
+#include "libc_binding.hpp"
 #include "ps5/cpu.hpp"
 
 #include <algorithm>
@@ -16,6 +17,11 @@ namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt.
 // AnyPS5 7251c7a8 core/libs/prx/libc/src/Strings.cpp:30-32,70-95,
 // 692-698,748-782,1121-1205 and StringExtensions.cpp:230-235.
+inline constexpr auto wcscpy_nid = "FM5NPnLqBc8";
+inline bool wcscpy_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, wcscpy_nid);
+}
+
 inline constexpr std::array<std::string_view, 24> fallback_libc_nids{
     "DfivPArhucg", "8u8lPzUEq+U", // memcmp, memchr
     "Ovb2dSJOAuE", "aesyjrHVWy4", // strcmp, strncmp
@@ -23,7 +29,7 @@ inline constexpr std::array<std::string_view, 24> fallback_libc_nids{
     "5jNubw4vlAA", "6sJWiWSRuqk", // strnlen, strncpy
     "pNtJdE3x49E", "E8wCoUEbfzk", // wcscmp, wcsncmp
     "u0XOsuOmOzc", // vswprintf
-    "FM5NPnLqBc8", "0nV21JjYCH8", "KZm8HUIX2Rw", // wcscpy, wcsncpy, wcscat
+    wcscpy_nid, "0nV21JjYCH8", "KZm8HUIX2Rw", // wcscpy, wcsncpy, wcscat
     "Ezzq78ZgHPs", "g3ShSirD50I", "WDpobjImAb4", // wcschr, wcsrchr, wcsstr
     "YQ0navp+YIc", // puts
     "kiZSXIWd9vg", "Ls4tzzhimqQ", // strcpy, strcat

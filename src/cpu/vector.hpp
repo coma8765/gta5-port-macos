@@ -224,6 +224,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool direct = mod == 3;
     const bool extended_index = vex3 && !(op[1] & 64);
     const bool sib = !direct && low == 4;
+    const bool scalar_add = map == 1 && pp == 2 && !wide && !direct && opcode == 0x58;
     const bool scalar_fma = map == 2 && pp == 1 && !wide && (opcode & 0xf9) == 0xa9;
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && wide && !pp &&
@@ -284,7 +285,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool dup_high = map == 1 && pp == 2 && !lhs && opcode == 0x16;
     const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
-    if ((sib || extended_index) && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
+    if ((sib || extended_index) && !scalar_add && !scalar_fma && !float_convert && !float_binary && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute64 &&
         !load_dword && !insert_dword && !insert_byte &&
         !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !add_qwords && !variable_shift && !shared_shift && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -338,7 +339,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     using Kind = detail::VectorKind;
     Kind kind;
     unsigned length = wide ? 32 : 16;
-    if (scalar_fma) {
+    if (scalar_add) {
+        kind = Kind::float_lanes;
+        length = 4;
+    } else if (scalar_fma) {
         kind = Kind::scalar_fma;
         length = w ? 8 : 4;
     } else if (float_convert || float_binary) {
@@ -600,6 +604,21 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                                         (denied ? "read_protected" : "read_unmapped")};
         }
         if (store) return {next};
+    }
+    // VADDSS xmmD,xmmV,m32 takes both the addend and lanes 1..3 from
+    // VEX.vvvv. The zero-initialized upper half clears YMMH on commit.
+    if (scalar_add) {
+        uint32_t mxcsr{};
+        if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, mxcsr)) return {};
+        const auto original = mxcsr;
+        uint32_t sum = 0x3f800000; // 1 * source + m32, rounded once
+        if ((mxcsr & ~63u) != 0x1f80 ||
+            (!fma213_nonfinite(sum, value[0], rhs[0], mxcsr, 0u, 0u) &&
+             !fused_scalar(sum, value[0], rhs[0], mxcsr, accelerated)))
+            return {0, {}, "unsupported_vaddss"};
+        value[0] = sum;
+        if (!commit_scalar(value.data(), mxcsr, original)) return {};
+        return {next};
     }
     // FMA213 reads the destination and multiplier before writing. An m32/m64
     // addend has already passed the same checked read as other memory operands.

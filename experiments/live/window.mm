@@ -191,7 +191,7 @@ constexpr std::array<unsigned,128> keymap = [] {
 - (void)publish:(BOOL)reset {
     uint32_t buttons = 0;
     for (size_t i=0; i<held.size(); ++i) if (held[i]) buttons |= keymap[i];
-    state->pad->publish({.buttons=buttons}, reset);
+    state->pad->publish(window_pad_input(buttons), reset);
 }
 - (void)keyDown:(NSEvent*)event {
     if (event.modifierFlags & NSEventModifierFlagCommand) { [super keyDown:event]; return; }
