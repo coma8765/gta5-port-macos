@@ -49,7 +49,7 @@ function(ps5_prepare_fex)
         string(APPEND key ":${digest}")
     endforeach()
     foreach(feature IN ITEMS CODE_MAP HOT_REGIONS VECTOR_BOUNDS ENTRYPAIR30 FAST_TLB POLL_SHARE
-                             BLOCK_BUDGET)
+                             BLOCK_BUDGET REGION_POLL)
         if("$ENV{PS5_FEX_BUILD_${feature}}" STREQUAL "1")
             string(APPEND key ":${feature}")
         endif()

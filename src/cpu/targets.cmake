@@ -323,6 +323,13 @@ if(PS5_FEXCORE)
                         "$<TARGET_FILE:fex_budgetreg_test>" ${pair_fixture})
                     set_tests_properties(cpu.block_budget PROPERTIES TIMEOUT 60)
                 endif()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_regionpoll
+                    REGEX "^#define FEXCORE_CHECKED_REGION_POLL_V1 ")
+                if(fex_regionpoll)
+                    add_test(NAME cpu.region_poll COMMAND "${Python3_EXECUTABLE}" -B
+                        "${PROJECT_SOURCE_DIR}/tests/cpu/fex_cutmask.py" "$<TARGET_FILE:fex_cutmask_test>" --region-poll)
+                    set_tests_properties(cpu.region_poll PROPERTIES TIMEOUT 60 ENVIRONMENT "PS5_FEX_ADMIT=0")
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
                     REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
                 if(poll_share)
