@@ -1,6 +1,6 @@
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -260,5 +260,12 @@
+@@ -260,7 +260,14 @@
      const bool Map2 = C4 && (Bytes[1] & 31) == 2;
 -    if (Op->OP != ((Map2 << 10) | (PP << 8) | Opcode)) return Stop();
 +    const bool WordShift = !Map2 && PP == 1 && Opcode == 0x71;
@@ -11,10 +11,12 @@
 +    if (WordShift) {
 +      if ((Ext != 2 && Ext != 6) || Op->OP != (8 | Ext)) return Stop();
 +    } else if (Op->OP != ((Map2 << 10) | (PP << 8) | Opcode)) return Stop();
-     const bool Fused = Map2 && Ctrl < 128 && (Ctrl & 7) == 1 && Opcode == 0xa9;
+     const bool Fused = Map2 && (Ctrl & 7) == 1 && (Opcode & 0xf9) == 0xa9;
+     const bool Double = Fused && (Ctrl & 128);
+     const bool Divide = !C4 && (Ctrl & 7) == 2 && Opcode == 0x5e;
 -    if (Map2 && (!Fused || Bytes[N + 1] < 0xc0)) return Stop();
 +    if (Map2 && ((!Fused && !ShuffleB) || Bytes[N + 1] < 0xc0)) return Stop();
-     const bool Arithmetic = Fused || (!C4 && (Ctrl & 7) == 2 && (Opcode == 0x58 || Opcode == 0x59));
+     const bool Arithmetic = Fused || Divide || (!C4 && (Ctrl & 7) == 2 && (Opcode == 0x58 || Opcode == 0x59));
 @@ -300,3 +307,3 @@
      } else {
 -      if (Op->InstSize != N + 2 || (C4 && (Bytes[1] & 0x5f) != 0x41 && (Bytes[1] & 0x5f) != 0x42) ||
