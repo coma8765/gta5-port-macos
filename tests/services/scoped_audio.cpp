@@ -82,6 +82,9 @@ int main() try {
     check(ctx && ctx != guard);
     store(levels, guard);
     check(call(level, {.rsi=levels, .rdx=levels+4}) == stale && load(levels, guard) == guard);
+    // AudioOut2Context.cpp copies the level first, then the available count.
+    check(call(level, {.rdi=ctx, .rsi=levels, .rdx=ro}) == invalid);
+    check(load(levels, guard) == (guard & 0xffffffff00000000ull));
     check(!call(level, {.rdi=ctx, .rsi=levels, .rdx=levels+4}));
     check(load(levels, guard) == (uint64_t{2} << 32));
 
