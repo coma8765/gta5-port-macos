@@ -28,9 +28,9 @@ class ScopedMap {
 public:
     template<class A> void checkpoint(A& ar) { ar(mappings, used); }
 
-    // Leave the other half of the checkpoint mapping budget for the
+    // Leave 512 MiB of the checkpoint mapping budget for the
     // executable, stacks, heap and other engine-owned regions.
-    static constexpr uint64_t budget = 1ull << 30;
+    static constexpr uint64_t budget = 1536ull << 20;
     static constexpr uint64_t fill_limit = 128ull << 20;
     uint64_t mapped_bytes() const { return used; }
     std::span<const Mapping> query_mappings() const { return mappings; }

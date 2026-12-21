@@ -87,7 +87,7 @@ int main() try {
     check(mapper.mapped_bytes() == 4 * page);
     // Cross the previous cap and reach the exact new limit without backing
     // either large request. The reservation callback stops before allocation.
-    for (uint64_t total : {(512ull << 20) + page, 1ull << 30}) {
+    for (uint64_t total : {(1ull << 30) + page, 1536ull << 20}) {
         regs.rsi = total - 4 * page;
         bool verified = false;
         check(mapper.map(*engine, regs, [&](auto, auto) { verified = true; return false; }, all) == exhausted);
