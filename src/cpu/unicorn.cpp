@@ -369,7 +369,7 @@ private:
     uc_err resume_execution(std::optional<uint64_t> retry_pc) {
         const auto status = resume_unicorn(retry_pc);
 #ifdef PS5_FEXCORE
-        if (executor) executor->after_reference_resume(status == UC_ERR_OK);
+        if (executor) executor->after_reference_resume(status == UC_ERR_INSN_INVALID);
 #endif
 #ifdef PS5_NATIVE_CHECKED_RET
         if (ret_diagnostics) last_resume = status;

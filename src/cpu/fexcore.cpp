@@ -1479,16 +1479,16 @@ struct FexExecutor::Impl {
 
 FexExecutor::FexExecutor(FexMemory& mem, bool aot) : impl(std::make_unique<Impl>(mem, aot)) {}
 FexExecutor::~FexExecutor() = default;
-void FexExecutor::after_reference_resume(bool success) {
+void FexExecutor::after_reference_resume(bool invalid_instruction) {
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
     if (!impl->hooks.run.EnableJumpPages) return;
     // A rejected instruction can leave a private exception pending until
     // the next TCG entry. Keep cross-region memory jumps on the reference
-    // path until a successful resume. Never modify the exception record.
-    if (!success && !impl->jump_recovery) invalidate_jump_pages();
-    impl->jump_recovery = !success;
+    // path until another reference entry. Never modify the exception record.
+    if (invalid_instruction && !impl->jump_recovery) invalidate_jump_pages();
+    impl->jump_recovery = invalid_instruction;
 #else
-    (void)success;
+    (void)invalid_instruction;
 #endif
 }
 
