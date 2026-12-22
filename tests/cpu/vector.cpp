@@ -2488,6 +2488,39 @@ void permute_dwords(bool guarded) {
     }
 }
 
+void bytes_to_dwords(bool guarded) {
+    for (bool wide : {false, true}) {
+        const uint8_t control = wide ? 0x7d : 0x79;
+        const size_t count = wide ? 8 : 4;
+        auto cpu = program({
+            0xc4,0x62,control,0x31,0x0c,0x0f, // vpmovzxbd xmm9/ymm9, [rdi+rcx]
+            0xc5,0x7e,0x7f,0x0f,
+            0xc5,0xfe,0x6f,0x47,64,           // seed all lanes including YMMH
+            0xc4,0xe2,control,0x31,0xc0,      // vpmovzxbd xmm0/ymm0, xmm0
+            0xc5,0xfe,0x7f,0x47,32, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        auto input = pattern(221);
+        input[0] = 0;
+        input[1] = 128;
+        input[7] = 255;
+        cpu->write(data + 64, input);
+        cpu->write(data + page - count, std::span(input).first(count));
+        const auto id = cpu->create({.rip=code, .rdi=data, .rcx=page-count});
+        Words expected{};
+        for (size_t i = 0; i < count; ++i) expected[i] = input[i];
+        check(run(*cpu, id).reason == Reason::service &&
+              read(*cpu, data) == std::bit_cast<Ymm>(expected) &&
+              read(*cpu, data+32) == std::bit_cast<Ymm>(expected),
+              "VPMOVZXBD indexed high register, alias and upper lanes");
+        const auto partial = cpu->create({.rip=code, .rdi=data, .rcx=page-count+1});
+        const auto fault = run(*cpu, partial);
+        check(fault.reason == Reason::fault && fault.state.rip == code &&
+              fault.detail == "read_unmapped" && fault.fault_address == data + page - count + 1,
+              "VPMOVZXBD short indexed operand");
+    }
+}
+
 void widen_unsigned_bytes(bool guarded) {
     auto cpu = program({
         0x48, 0x89, 0xfb,                      // mov rbx, rdi
@@ -3531,6 +3564,7 @@ void unsupported() {
     };
     invalid({0xc4, 0xe2, 0x75, 0x30, 0xc9, 0xcc}); // VPMOVZXBW reserved vvvv
     invalid({0xc4, 0xe2, 0x71, 0x31, 0x02, 0xcc}); // VPMOVZXBD reserved vvvv
+    invalid({0xc4, 0xe2, 0x75, 0x31, 0xc0, 0xcc}); // VPMOVZXBD YMM reserved vvvv
     invalid({0xc5, 0xf6, 0x6f, 0x02, 0xcc});       // VMOVDQU reserved vvvv
     invalid({0xc5, 0xf5, 0x6f, 0xc2, 0xcc});       // VMOVDQA load reserved vvvv
     invalid({0xc5, 0xf5, 0x7f, 0xc2, 0xcc});       // VMOVDQA store reserved vvvv
@@ -3618,6 +3652,7 @@ int main(int argc, char** argv) try {
         duplicate_registers(guarded);
         permute_dwords(guarded);
         widen_unsigned_bytes(guarded);
+        bytes_to_dwords(guarded);
         blend_dwords(guarded);
         extract_float_half(guarded);
         immediate_xmm_shifts(guarded);
