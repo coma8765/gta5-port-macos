@@ -1498,6 +1498,10 @@ struct FexExecutor::Impl {
             if (const char* value = std::getenv("PS5_FEX_CHEAP_GUARDS"))
                 hooks.run.CheapGuards = std::string_view(value) == "1";
 #endif
+#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V1
+            if (const char* value = std::getenv("PS5_FEX_CHEAP_MEMORY"))
+                hooks.run.CheapMemory = std::string_view(value) == "1";
+#endif
             hooks.guest = &m;
 #ifdef FEXCORE_CHECKED_DIVSS_V1
             const auto* divss = std::getenv("PS5_FEX_INLINE_DIVSS");
@@ -1656,6 +1660,10 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_CHEAP_GUARDS_V1
         if (hooks.guest && hooks.run.CheapGuards)
             std::fprintf(stderr, "FEX_CHEAP_GUARDS %llu\n", hooks.run.CheapGuardsSites);
+#endif
+#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V1
+        if (hooks.guest && hooks.run.CheapMemory)
+            std::fprintf(stderr, "FEX_CHEAP_MEMORY %llu\n", hooks.run.CheapMemorySites);
 #endif
         if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING_SKIPPED_RUNS %llu\n", dispatches);
         if (byte_sums) std::fprintf(stderr, "FEX_BYTE_ADD chunks=%llu\n", sum_chunks);
@@ -1912,6 +1920,9 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #endif
 #ifdef FEXCORE_CHECKED_CHEAP_GUARDS_V1
         if (x.hooks.run.CheapGuards) settings |= uint64_t{1} << 46;
+#endif
+#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V1
+        if (x.hooks.run.CheapMemory) settings |= uint64_t{1} << 47;
 #endif
         unsigned bit = 6;
         auto add_option = [&](const char* name) {

@@ -1,0 +1,62 @@
+"""Verify interleaved memory accesses against Unicorn and count emitted probes."""
+import os
+import subprocess
+import sys
+
+# Charged, native, dispatches with fallback. Each affected dispatch makes
+# exactly one fallback call. The final three intervals resume the same store.
+expected = ([(4, 3, 0)] * 8 + [(4, 2, 1), (3, 2, 1), (4, 3, 1)] +
+            [(3, 2, 1)] * 3 + [(4, 3, 0), (2, 2, 0), (1, 0, 1), (2, 1, 0)])
+
+
+def run(enabled, direct, reuse):
+    env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
+               PS5_FEX_AOT_CACHE="", PS5_FEX_CHECKED_PLAN="", PS5_FEX_ADMIT="0",
+               PS5_FEX_PRIMARY="1", PS5_FEX_PREFIX_POLLS="1", PS5_FEX_FAST_GUARDS="1",
+               PS5_FEX_PROFIT="0", PS5_FEX_COVERAGE="0", PS5_FEX_RAM_INLINE="1",
+               PS5_FEX_RAM_LIVE="1", PS5_FEX_RANGE_REUSE=str(reuse),
+               PS5_FEX_ADJACENT=str(reuse), PS5_FEX_DIRECT_PAGE=str(direct),
+               PS5_FEX_VALIDATED_RANGE=str(reuse), PS5_FEX_CHEAP_MEMORY=str(enabled))
+    result = subprocess.run([sys.argv[1]], env=env, stderr=subprocess.PIPE, text=True)
+    if result.returncode:
+        sys.stderr.write(result.stderr)
+        result.check_returncode()
+    frames = {}
+    for line in result.stderr.splitlines():
+        if line.startswith("FEX_FRAME "):
+            row = list(map(int, line.split()[1:]))
+            seq, charged, native, _, _, fallback = row[:6]
+            if seq in frames:
+                raise RuntimeError(f"duplicate frame {seq}")
+            frames[seq] = charged, native, fallback, row[19]
+    if set(frames) != set(range(2 * len(expected))):
+        raise RuntimeError("missing range profiles")
+    for i, wanted in enumerate(expected):
+        delta = tuple(b-a for a, b in zip(frames[2*i], frames[2*i+1]))
+        # Each affected dispatch makes exactly one fallback call.
+        if delta != (*wanted, wanted[2]):
+            raise RuntimeError(f"{i=} {enabled=} {direct=} {reuse=} {delta=} {wanted=}")
+    lines = result.stderr.splitlines()
+
+    def sites(name, active=True):
+        counts = [int(line.split()[1]) for line in lines if line.startswith(f"FEX_{name} ")]
+        if (active and (len(counts) != 1 or counts[0] <= 0)) or (not active and counts):
+            raise RuntimeError(f"unexpected {name} sites {counts=} {enabled=} {reuse=} {direct=}")
+        return sum(counts)
+
+    cheap = sites("CHEAP_MEMORY", enabled)
+    inline = sites("RAM_INLINE")
+    sites("RAM_LIVE")
+    if not reuse and lines.count("FEX_ADJACENT 1") != enabled:
+        raise RuntimeError("unexpected interleaved forward-field emission")
+    print(f"{enabled=} {reuse=} {direct=} {cheap=} {inline=}")
+    return inline
+
+
+for page in (0, 1):
+    for other_reuse in (0, 1):
+        before = run(0, page, other_reuse)
+        after = run(1, page, other_reuse)
+        # Existing range proofs can already remove the same inline probes.
+        if not other_reuse and after >= before:
+            raise RuntimeError(f"no reduction in inline probes {page=} {before=} {after=}")

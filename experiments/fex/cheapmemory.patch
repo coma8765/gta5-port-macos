@@ -1,0 +1,74 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -112,2 +112,3 @@ struct CheckedRun {
+   bool CheapMemory{};
++#define FEXCORE_CHECKED_CHEAP_MEMORY_V1 1
+   uint64_t CheapMemorySites{};
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -202,2 +202,3 @@
+   LastCheckedRAM = {}; // IR node addresses can be recycled between translations.
++  PreviousCheckedRAM = {};
+   // Every guest entry (including re-entry after a miss) starts unproved.
+@@ -442,5 +443,6 @@
+     // Only the fast guard's fallthrough dominates the next SSA use.
+-    if (!Run->RAMInline || LastCheckedRAM.Block != GetCurrentBlock()) LastCheckedRAM = {};
++    if (!Run->RAMInline || LastCheckedRAM.Block != GetCurrentBlock()) PreviousCheckedRAM = LastCheckedRAM = {};
+     return;
+   }
++  PreviousCheckedRAM = {};
+   LastCheckedRAM = {};
+@@ -6967,2 +6967,21 @@
+   }
++  // Interleaved A/B/A references can still use A's translated address.
++  // Match actual IR inputs, never guest register numbers. A hit supplies
++  // only the pointer: the ordered guest access still runs.
++  const auto& Previous = PreviousCheckedRAM;
++  uint64_t PreviousDelta = 0;
++  bool Compatible = false;
++  if (Inline && Run->CheapMemory && Width && Previous.Block == GetCurrentBlock() &&
++      Mode.Base && Mode.Base == Previous.Mode.Base && Mode.Index == Previous.Mode.Index &&
++      Mode.IndexScale == Previous.Mode.IndexScale && Mode.IndexType == Previous.Mode.IndexType &&
++      Mode.AddrSize == Word && Previous.Mode.AddrSize == Word && !Mode.Segment && !Previous.Mode.Segment &&
++      !(Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) && (!Write || Previous.Write)) {
++    PreviousDelta = uint64_t(Mode.Offset) - uint64_t(Previous.Mode.Offset);
++    Compatible = Unaligned || Width == 1 ||
++                 (!Previous.Unaligned && Previous.Width >= Width && PreviousDelta % Width == 0);
++    if (Compatible && Previous.Width >= Width && PreviousDelta <= Previous.Width - Width) {
++      ++Run->CheapMemorySites;
++      return PreviousDelta ? Add(Word, Previous.Host, PreviousDelta) : Previous.Host;
++    }
++  }
+   RAMRange Current {};
+@@ -7067,3 +7086,14 @@
+     }
+-    if (!ScratchTable) Values[N++] = Adjacent ? Last.Host : Constant(Table);
++    // The forward-field lowering checks the entire end offset against
++    // 4 KiB and falls back to a full probe on a page change. Leave all
++    // four fault-recovery inputs available when required.
++    if (!ScratchTable) {
++      if (!Adjacent && Compatible && PreviousDelta && Width <= 4096 && PreviousDelta <= 4096 - Width) {
++        Adjacent = static_cast<uint16_t>(PreviousDelta);
++        Values[N++] = Previous.Host;
++        ++Run->CheapMemorySites;
++      } else {
++        Values[N++] = Adjacent ? Last.Host : Constant(Table);
++      }
++    }
+     for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
+@@ -7078,2 +7108,5 @@
+     if (Adjacent) return Pointer;
++    // Only full probes become anchors. Never promote derived addresses
++    // or disturb the pairing of Last with CheckedRanges[0].
++    if (Run->CheapMemory) PreviousCheckedRAM = LastCheckedRAM;
+     LastCheckedRAM = {GetCurrentBlock(), Decode(), Pointer, Width, Write, Unaligned};
+@@ -7140,2 +7173,3 @@
+   Ref Pointer = Add(Word, Host, Run->DirectPage ? Checked : _Bfe(Word, 12, 0, Checked));
++  PreviousCheckedRAM = {};
+   LastCheckedRAM = {GetCurrentBlock(), CheckedModeAddr, Pointer, Width, Write, Unaligned};
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -439,2 +439,3 @@
+   uint64_t CheckedVectorValid {}, CheckedVectorDirty {};
++  decltype(LastCheckedRAM) PreviousCheckedRAM {};
+   Ref CheckedALUValue {};
