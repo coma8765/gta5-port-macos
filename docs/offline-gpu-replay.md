@@ -369,3 +369,28 @@ each payload. This fingerprint and the full RGBA hashes freeze M3 Pro
 replay results. Only the next-frame tile comparisons have independent live
 byte references. The tests use existing shader packs and require no CPU
 runtime or presentation.
+
+### Isolated indexed offscreen replay
+
+Use a private, single-submission graphics journal with all required resource
+ranges. Generate shader pairs with trusted local tools and a new output directory.
+Supply the expected SHA-256 from the capture record and the number of draws.
+
+```sh
+python3 -B tools/anyps5/indexed_pack.py "$journal/1/frame.ps5s" "$pack" \
+  --sha256 "$expected" --count "$draws" --first-draw "$compiler" \
+  --spirv-val "$validator" --translate-stage "$translator"
+build/experiments/gpu/gpu_replay "$journal" --probe-indexed-initial "$pack"
+```
+
+The tool paths must be absolute. The pack contains executable Metal source.
+Only supply host-generated packs you trust. Each pair's manifest detects mixed
+or stale files. The capture digest covers the PS5S bytes. Overflow surfaces
+are checked separately against the journal checksum and range layout.
+
+This diagnostic uses initial queue defaults for missing optional registers.
+A late capture can inherit different values. Replay returns changed pixel
+counts, RGB diversity capped at 256 per draw and checksums of staged guest
+writes. It never commits guest memory, retires queue labels or presents a
+frame. A uniform clear may change every pixel. Confirm queue history and
+presentation independently before interpreting these results as display output.
