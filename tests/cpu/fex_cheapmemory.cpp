@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -23,7 +24,7 @@ auto state(const Exit& e) {
 }
 
 // Interleave probes between an initial check and a possible pointer reuse.
-enum Program { exact, slice, forward, overwrite, upgrade, forward_store, base, indexed, oldest, evicted, field };
+enum Program { exact, slice, forward, overwrite, upgrade, forward_store, base, indexed, oldest, evicted, field, downstream };
 const Bytes programs[]{
     // Store RAX, store R8 (possibly aliasing), then reload all or part of RAX.
     {0x48,0x89,7, 0x4c,0x89,6, 0x48,0x8b,0x0f},
@@ -44,10 +45,14 @@ const Bytes programs[]{
     // A, A+8, B, A+8. A successful adjacent probe can itself supply
     // the final pointer, including after a page change.
     {0x48,0x89,7, 0x48,0x89,0x47,8, 0x4c,0x89,6, 0x48,0x8b,0x4f,8},
+    // Store A,C,B,A, then load B+24, B+16, B+8. Eliding the second
+    // A must still make A the current base for adjacent selection.
+    {0x48,0x89,7, 0x4c,0x89,2, 0x4c,0x89,6, 0x48,0x89,7,
+     0x48,0x8b,0x4e,24, 0x48,0x8b,0x46,16, 0x48,0x8b,0x56,8},
 };
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     auto ref = unicorn(), trial = fexcore();
     for (auto* cpu : {ref.get(), trial.get()}) {
         cpu->map(code, 4096, 5);
@@ -102,6 +107,11 @@ int main() try {
             step(64, fault ? Reason::fault : Reason::service, fault);
         }
     };
+    if (argc != 1) {
+        if (argc != 2 || std::string_view(argv[1]) != "--downstream") return 2;
+        run(downstream, slot, second);
+        return 0;
+    }
     run(exact, slot, second);
     run(exact, slot, slot);
     run(slice, slot, slot);
