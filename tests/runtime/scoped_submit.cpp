@@ -717,6 +717,34 @@ int main() try {
             rejected(i == 4 ? "unsupported_scoped_dense_image" : "invalid_scoped_dense_extent",
                      [&] { stage_scoped_compute(capture, bad, journal); });
         }
+        {
+            auto linear = state;
+            linear.user[2] = 0x3fc03f; // 256 x 256
+            linear.user[3] = 0xd0000f2e;
+            auto grid = stream;
+            grid[1] = grid[2] = 32;
+            auto commands = capture_releases(grid, grid.size());
+            commands.resources = capture.resources;
+            ScopedWriteSet writes(*engine, mappings, commands, desc);
+            stage_scoped_compute(commands, linear, writes);
+            constexpr size_t extent = 256 * 256 * 4;
+            std::vector<uint8_t> snapshot(extent + 4);
+            engine->read(image, snapshot);
+            check(std::ranges::all_of(snapshot, [](auto byte) { return byte == 0; }));
+            writes.commit();
+            engine->read(image, snapshot);
+            constexpr uint8_t expected[]{0,128,255,255};
+            for (size_t i = 0; i < extent; ++i) check(snapshot[i] == expected[i % 4]);
+            check(std::ranges::all_of(std::span(snapshot).last(4), [](auto byte) { return byte == 0; }));
+            engine->write(image, std::vector<uint8_t>(extent));
+            linear.user[2] -= 2; // partial row with padding
+            grid[1] = 31;
+            store(dcb, grid);
+            commands.commands.words[1] = grid[1];
+            ScopedWriteSet bad(*engine, mappings, commands, desc);
+            rejected("invalid_scoped_dense_extent", [&] { stage_scoped_compute(commands, linear, bad); });
+            store(dcb, stream);
+        }
         std::vector<uint8_t> block(bytes);
         for (bool prior : {false,true}) {
             ScopedWriteSet journal(*engine, mappings, capture, desc);
