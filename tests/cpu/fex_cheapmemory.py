@@ -10,14 +10,14 @@ expected = ([(4, 3, 0)] * 8 + [(4, 2, 1), (3, 2, 1), (4, 3, 1)] +
             [(5, 4, 0)] * 2 + [(2, 2, 0), (1, 0, 1), (2, 1, 0)])
 
 
-def run(enabled, direct, reuse):
+def run(enabled, direct, reuse, validated):
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
                PS5_FEX_AOT_CACHE="", PS5_FEX_CHECKED_PLAN="", PS5_FEX_ADMIT="0",
                PS5_FEX_PRIMARY="1", PS5_FEX_PREFIX_POLLS="1", PS5_FEX_FAST_GUARDS="1",
                PS5_FEX_PROFIT="0", PS5_FEX_COVERAGE="0", PS5_FEX_RAM_INLINE="1",
                PS5_FEX_RAM_LIVE="1", PS5_FEX_RANGE_REUSE=str(reuse),
                PS5_FEX_ADJACENT=str(reuse), PS5_FEX_DIRECT_PAGE=str(direct),
-               PS5_FEX_VALIDATED_RANGE=str(reuse), PS5_FEX_CHEAP_MEMORY=str(enabled))
+               PS5_FEX_VALIDATED_RANGE=str(validated), PS5_FEX_CHEAP_MEMORY=str(enabled))
     result = subprocess.run([sys.argv[1]], env=env, stderr=subprocess.PIPE, text=True)
     if result.returncode:
         sys.stderr.write(result.stderr)
@@ -50,16 +50,21 @@ def run(enabled, direct, reuse):
     sites("RAM_LIVE")
     if [s for s in lines if s.startswith("FEX_ADJACENT ")] != ["FEX_ADJACENT 1"] * reuse:
         raise RuntimeError("unexpected adjacent probe emission")
-    print(f"{enabled=} {reuse=} {direct=} {cheap=} {inline=}")
-    return inline, cheap
+    deep = [int(s.split()[1]) for s in lines if s.startswith("FEX_VALIDATED_RANGE ")]
+    # Optional builds omit the marker. With deep reuse present, the control
+    # handles oldest and evicted. The treatment takes oldest first.
+    if deep and (not validated or deep != [2 - enabled]):
+        raise RuntimeError(f"unexpected validated sites {enabled=} {validated=} {deep=}")
+    print(f"{enabled=} {reuse=} {direct=} {cheap=} {inline=} {validated=} {deep=}")
+    return inline, cheap, bool(deep)
 
 
 for page in (0, 1):
-    for other_reuse in (0, 1):
-        before, _ = run(0, page, other_reuse)
-        after, hits = run(1, page, other_reuse)
+    for other_reuse, validated in ((0, 0), (1, 0), (1, 1)):
+        before, _, deep = run(0, page, other_reuse, validated)
+        after, hits, active = run(1, page, other_reuse, validated)
         # Exactly five programs qualify: exact, slice, overwrite, oldest, field.
-        # The other proofs already cover four. Only the field program
-        # needs a pointer from a successful adjacent probe.
-        if hits != 5 or before - after != (1 if other_reuse else hits):
-            raise RuntimeError(f"unexpected proof accounting {page=} {before=} {after=} {hits=}")
+        # Range reuse covers the first three. Deep reuse adds oldest.
+        saved = 5 - 3 * other_reuse - deep
+        if deep != active or hits != 5 or before - after != saved:
+            raise RuntimeError(f"unexpected proof accounting {page=} {before=} {after=} {hits=} {saved=}")
