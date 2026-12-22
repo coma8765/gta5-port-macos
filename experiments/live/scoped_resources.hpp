@@ -5,6 +5,7 @@
 #include "scoped_extra_inputs.hpp"
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
+#include "gpu/indexed_packet.hpp"
 #include <string_view>
 #include "gpu/tiled.hpp"
 #include "gpu/vertex_range.hpp"
@@ -454,18 +455,14 @@ class Snapshotter {
         if (((r >> 1) & 31) != 8 || (r & (1u << 27))) return;
         if (count > index_budget) throw gpu::Error{"capture_index_limit", 0, base, bytes.size()};
         index_budget -= count;
-        std::vector<Word> effective(count);
-        for (size_t i = 0; i < count; ++i) {
-            std::memcpy(&effective[i], bytes.data() + i * width, width);
-            if (effective[i] > UINT32_MAX - offset->front()) return;
-            effective[i] += offset->front();
-        }
         try {
+            const auto effective = gpu::effective_indices(bytes, Word(width), offset->front());
             gpu::resolve_indexed_attributes(*user, effective,
                 [&](Address a, size_t n) { return fetch(a, n); }, gpu::AttributeMetadata::scoped_padding);
         } catch (const gpu::Error& e) {
             // Other vertex layouts remain raw. Propagate capture budget errors.
             const std::string_view reason(e.reason);
+            if (reason == "index_overflow") return;
             if (!reason.starts_with("invalid_attribute_") && reason != "missing_range" &&
                 reason != "buffer_overflow") throw;
         }

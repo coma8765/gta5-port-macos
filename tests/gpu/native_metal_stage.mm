@@ -1,0 +1,57 @@
+#include "native_metal_stage.hpp"
+#include <iostream>
+#include <stdexcept>
+
+using namespace ps5::gpu;
+
+namespace {
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+void test_stages(id<MTLDevice> device) {
+    auto source = @"#include <metal_stdlib>\n"
+                   "using namespace metal;\n"
+                   "vertex float4 vertex_main(uint i [[vertex_id]]) { return float4(i,0,0,1); }\n"
+                   "fragment float4 fragment_main() { return float4(1); }\n"
+                   "fragment float4 archive_main() { return float4(0); }\n"
+                   "kernel void compute_main(device uint* p [[buffer(0)]]) { p[0] = 1; }";
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:source options:nil error:&error];
+    check(library != nil, error.localizedDescription.UTF8String ?: "test library failed");
+    auto vertex = native_metal::resolve(device, library, @"vertex_main", MTLFunctionTypeVertex);
+    auto fragment = native_metal::resolve(device, library, @"fragment_main", MTLFunctionTypeFragment);
+    auto alternate = native_metal::resolve(device, library, @"archive_main", MTLFunctionTypeFragment);
+    auto kernel = native_metal::resolve(device, library, @"compute_main", MTLFunctionTypeKernel);
+    check(vertex && fragment && alternate && kernel, "missing valid entry");
+    check(!native_metal::resolve(device, library, @"absent", MTLFunctionTypeVertex), "unknown entry");
+    check(!native_metal::resolve(device, library, @"vertex_main", MTLFunctionTypeFragment), "stage mismatch");
+    check(!native_metal::resolve(nil, library, @"vertex_main", MTLFunctionTypeVertex), "missing device");
+    check(!native_metal::resolve(device, nil, @"vertex_main", MTLFunctionTypeVertex), "missing library");
+
+    realtime_detail::PipelineArchive archive;
+    auto descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.vertexFunction = vertex;
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    check(!native_metal::pipeline(device, descriptor, &archive, &error), "missing fragment");
+    descriptor.fragmentFunction = fragment;
+    check(native_metal::pipeline(device, descriptor, nullptr, &error) != nil, "packed pipeline");
+    descriptor.fragmentFunction = alternate;
+    check(native_metal::pipeline(device, descriptor, &archive, &error) != nil, "archive pipeline");
+    check(!native_metal::pipeline(nil, descriptor, &archive, &error), "missing pipeline device");
+}
+}
+
+int main() {
+    @autoreleasepool {
+        auto device = MTLCreateSystemDefaultDevice();
+        if (!device) return 77;
+        try {
+            test_stages(device);
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << '\n';
+            return 1;
+        }
+    }
+    return 0;
+}

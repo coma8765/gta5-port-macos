@@ -1,0 +1,45 @@
+# Shared GPU submission path
+
+A submission can update an attachment without presenting it. The queue owns
+register state and resource versions. Presentation owns the display slot,
+flip count and frame interval. An offscreen completion must leave all three
+display properties unchanged.
+
+## Current interfaces
+
+- `CommandReducer::reduce_indexed` decodes self-contained index state,
+  multidimensional grids and synchronization packets in issue order. Each
+  operation retains the register state from its position in the stream.
+  A failed decode leaves the reducer unchanged. Use a speculative copy of
+  the queue reducer until execution and publication succeed.
+- `OrderedSubmissionReplay` plans supported fills and non-indexed draws
+  without a display registration. `OrderedFrameReplay` adds the flip,
+  registration and final writer checks. Both use the same surface history.
+  Plan completion alone never authorizes a guest write or queue retirement.
+- `native_metal_stage.hpp` checks Metal entry points and builds pipelines
+  for both compiled artifacts and translated modules. Each caller remains
+  responsible for its own reflection and binding ABI.
+
+## Cutover work
+
+1. Bind indexed steps to the shared ordered planner. Resolve index bytes,
+   vertex streams, constants, textures and programs from owned ranges and
+   register snapshots. Preserve the supplied target extent independently
+   of the display extent. Reject unsupported layouts before publication.
+2. Carry ordered writes through draw, compute and subsequent draw operations.
+   Preserve uncovered pixels and enforce release and acquire dependencies.
+   Use shared Apple Silicon memory. Prove consistency of compressed surface
+   metadata before exposing a materialized target to another consumer.
+3. Publish writes, labels and queue state together. Verify cross-submission
+   reads and checkpoint restoration. Count a flip only after a validated
+   presentation. Frame lag must never change resource visibility.
+4. Retire the specialized display planner in `experiments/live/scoped_indexed_plan.hpp`,
+   program allowlist in `experiments/live/scoped_indexed.hpp` and executor in
+   `experiments/gpu/scoped_indexed.mm` when the shared path passes the same
+   input, image and presentation checks. Keep one production route without
+   a legacy switch or an automatic fallback.
+
+Use generated fixtures for malformed packets, aliases, missing barriers,
+partial draws and failed publication. Verify both existing and new workloads
+from cold startup through menu navigation and input response. Solid fills
+and queue progress alone cannot establish a working menu.

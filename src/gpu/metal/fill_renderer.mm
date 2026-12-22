@@ -15,7 +15,7 @@ constexpr std::size_t max_storage = 64 * 1024 * 1024;
 
 // Require one fresh direct LO/HI run per dispatch, as captured by
 // capture_agc_shaders. Do not inherit an entry from a previous list.
-void check_bindings(Submission input, FillScope scope) {
+void check_bindings(Submission input, FillScope scope, bool require_dispatch) {
     bool bound = false;
     std::size_t count = 0;
     for (const auto& packet : inspect(input)) {
@@ -41,7 +41,7 @@ void check_bindings(Submission input, FillScope scope) {
         }
     }
     if (bound) throw Error{"unused_fill_binding", 0};
-    if (!count) throw Error{"missing_fill_dispatch", 0};
+    if (require_dispatch && !count) throw Error{"missing_fill_dispatch", 0};
 }
 
 void registered(const SubmissionCapture& capture, Address entry, std::size_t offset) {
@@ -73,21 +73,30 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePol
     : FillBatch(capture, scope, policy, nullptr) {}
 
 FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePolicy policy,
-                     FrameCommands* ordered_frame, const FrameCommands* admitted) {
+                     FrameCommands* ordered_frame, const FrameCommands* admitted,
+                     std::vector<OrderedEvent>* offscreen) {
     validate_submission(capture);
     if (!capture.vertex.words.empty() || !capture.fragment.words.empty())
         throw Error{"unexpected_shader_fields", 0};
     std::vector<Snapshot> resources;
     for (const auto& r : capture.resources) resources.push_back({r.address, r.bytes});
     const Submission input{capture.commands.words, resources};
-    check_bindings(input, scope);
-    // Always reduce the complete frame. Original command offsets and draw
-    // ordinals let the consumer place each overwrite at its actual boundary.
+    check_bindings(input, scope, !offscreen);
+    // Keep packet offsets and draw ordinals in the original stream. Only
+    // the frame adapter accepts a flip or a previously admitted frame.
     std::size_t draws = 0;
-    FrameCommands owned;
-    if (!admitted) owned = CommandReducer{}.reduce_frame(input, capture.commands.address, policy);
-    const auto& frame = admitted ? *admitted : owned;
-    for (const auto& event : frame.events) try {
+    std::optional<FrameCommands> owned;
+    std::span<const OrderedEvent> events;
+    if (offscreen) {
+        *offscreen = CommandReducer{}.reduce_ordered(input, capture.commands.address, policy);
+        events = *offscreen;
+    } else if (admitted) {
+        events = admitted->events;
+    } else {
+        owned = CommandReducer{}.reduce_frame(input, capture.commands.address, policy);
+        events = owned->events;
+    }
+    for (const auto& event : events) try {
         const auto* cmd = std::get_if<CommandEvent>(&event);
         if (!cmd) continue;
         if (cmd->kind == CommandKind::draw) {
@@ -136,7 +145,7 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePol
         }
         throw;
     }
-    if (ordered_frame && !admitted) *ordered_frame = std::move(owned);
+    if (ordered_frame && owned) *ordered_frame = std::move(*owned);
 }
 
 struct FillRenderer::Resources {

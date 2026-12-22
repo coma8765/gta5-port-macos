@@ -1,5 +1,6 @@
 #pragma once
 #import <Metal/Metal.h>
+#include "../../../experiments/gpu/native_metal_stage.hpp"
 #include "spirv_msl.hpp"
 #include "precise_arithmetic.hpp"
 #include "scalar_product.hpp"
@@ -71,10 +72,10 @@ inline id<MTLFunction> compile_source(id<MTLDevice> device, spirv_cross::Compile
         if (pos != std::string::npos) text.erase(0,pos);
         throw std::runtime_error(text.substr(0,text.find('\n')));
     }
-    auto fn = [library newFunctionWithName:@"archive_main"];
-    if (!fn || fn.functionType != (kernel ? MTLFunctionTypeKernel : model == spv::ExecutionModelVertex ?
-                                     MTLFunctionTypeVertex : MTLFunctionTypeFragment))
-        throw std::runtime_error("missing Metal stage entry");
+    const auto type = kernel ? MTLFunctionTypeKernel :
+        model == spv::ExecutionModelVertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment;
+    auto fn = ps5::gpu::native_metal::resolve(device, library, @"archive_main", type);
+    if (!fn) throw std::runtime_error("missing Metal stage entry");
     return fn;
 }
 

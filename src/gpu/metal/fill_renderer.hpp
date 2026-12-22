@@ -11,6 +11,7 @@ enum class FillScope { initial, all, ordered_frame };
 
 namespace ps5::gpu::metal {
 struct OrderedFrameReplay;
+struct OrderedSubmissionReplay;
 }
 
 // The default probe stops at the first draw. Ordered consumers explicitly
@@ -34,8 +35,10 @@ class FillBatch {
     friend class FillRenderer;
     friend struct FillEncoder;
     friend struct ps5::gpu::metal::OrderedFrameReplay;
+    friend struct ps5::gpu::metal::OrderedSubmissionReplay;
     FillBatch(const ps5::gpu::SubmissionCapture&, FillScope, ps5::gpu::FramePolicy,
-              ps5::gpu::FrameCommands*, const ps5::gpu::FrameCommands* = nullptr);
+              ps5::gpu::FrameCommands*, const ps5::gpu::FrameCommands* = nullptr,
+              std::vector<ps5::gpu::OrderedEvent>* offscreen = nullptr);
 public:
     struct StepInfo {
         ps5::gpu::BufferExtent extent;

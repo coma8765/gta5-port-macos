@@ -78,6 +78,9 @@ inline constexpr bool ordered_draw_range(Word count, Word first) {
     return (first == 0 && count == 3) || typed_vertex_range(count, first);
 }
 struct RegisterFile;
+// Read the same immutable register state for indexed, grid and frame events.
+std::optional<Word> register_value(const std::shared_ptr<const RegisterFile>&, Word absolute);
+struct IndexedQueue;
 struct CommandEvent {
     CommandKind kind;
     std::size_t offset;
@@ -169,11 +172,16 @@ class CommandReducer {
     std::shared_ptr<const RegisterFile> state;
     std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*,
                                           FrameCommands* frame = nullptr,
-                                          FramePolicy policy = FramePolicy::profiled);
+                                          FramePolicy policy = FramePolicy::profiled,
+                                          IndexedQueue* indexed = nullptr);
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);
-    std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands);
+    // Indexed work and synchronization only, without an implicit queue
+    // reset or presentation. Include gpu/indexed_queue.hpp for the steps.
+    IndexedQueue reduce_indexed(Submission input, Address commands);
+    std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands,
+                                             FramePolicy policy = FramePolicy::profiled);
     // Consume the checked flip prefix and reduce the body from unknown
     // registers. Generic frames may omit the reset packet. Actual retained
     // state remains a separate responsibility of the execution consumer.

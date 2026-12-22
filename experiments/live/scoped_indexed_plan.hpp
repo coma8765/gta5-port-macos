@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/indexed_packet.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
 #include "scoped_sync.hpp"
@@ -111,12 +112,8 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
             };
             table(p.subspan(n), 0xc0036400);
             const auto q = p.subspan(n + 5);
-            const auto address = q[3] | (uint64_t(q[4]) << 32);
-            require(q[0] == 0xc0002f00 && q[1] == 1 && q[2] == 0xc0012600 &&
-                    address && !(address % 2) && q[5] == 0xc0001300 && q[6] >= 6 &&
-                    address <= (uint64_t{1} << 48) - 2ull * q[6] && q[7] == 0xc0017a00 &&
-                    q[8] == 0x20000243 && q[9] == 0x400 && q[10] == 0xc0033500 &&
-                    q[11] == 6 && !q[12] && q[13] == 6 && !q[14]);
+            const auto packet = gpu::decode_indexed_packet(words, at + n + 5);
+            require(packet && packet->width == 2 && !packet->first && packet->count == 6);
             table(q.subspan(15), 0xc0036300);
             require(q[20] == 0xc00e7600 && q[21] == 0x240);
             const auto barrier = q.subspan(36);
@@ -126,7 +123,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
                 j += 2;
             }
             require(barrier[j] == 0xc0081000);
-            plan.offscreen_draw = at + n + 5 + 10;
+            plan.offscreen_draw = packet->draw_offset;
             at += n + 5 + 36; // Leave all sync effects to the shared decoder.
             plan.offscreen_dispatch = at + 55;
             continue;
@@ -151,16 +148,10 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
             continue;
         }
         case 0xc0002f00: {
-            // One instance, explicit u32 index buffer, capacity, type and
-            // offset draw. Each draw supplies fresh index state.
-            require(plan.handle && p.size() >= 15 && p[1] == 1 && p[2] == 0xc0012600 &&
-                    p[5] == 0xc0001300 && p[7] == 0xc0017a00 && p[8] == 0x20000243 &&
-                    p[9] == 0x401 && p[10] == 0xc0033500 && p[11] == p[13] && p[13] && !p[14]);
-            const auto address = p[3] | (uint64_t(p[4]) << 32);
-            require(address && !(address % 4) && address <= (uint64_t{1} << 48) - uint64_t(p[6]) * 4 &&
-                    p[12] <= p[6] && p[13] <= p[6] - p[12]);
-            plan.draws.push_back(at + 10);
-            at += 15;
+            const auto packet = gpu::decode_indexed_packet(words, at);
+            require(plan.handle && packet && packet->width == 4);
+            plan.draws.push_back(packet->draw_offset);
+            at = packet->next_offset;
             continue;
         }
         case 0xc0022000: {

@@ -14,10 +14,8 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
                                        const SampleResolver& sampled_at, size_t diagnostic_prefix,
                                        std::span<const TiledSurface> initial, FrameCommands owned,
                                        const FrameCommands* admitted)
-    : fills(capture, FillScope::ordered_frame, FramePolicy::generic, &owned, admitted) {
+    : OrderedSubmissionReplay(FillBatch(capture, FillScope::ordered_frame, FramePolicy::generic, &owned, admitted)) {
     const auto& frame = admitted ? *admitted : owned;
-    std::vector<Snapshot> memory;
-    for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
     reset_state = frame.reset_state;
     flip = frame.flip;
     if (!frame.matches_flip_registration(registration.handle, registration.slot))
@@ -26,6 +24,51 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
     if (registration.row_bytes != flip_target.width * 4)
         throw Error{"ordered_flip_pitch_unsupported", flip.offset, 0, 0, "packet"};
 
+    plan_operations(capture, frame.events, sampled_at, initial, diagnostic_prefix);
+    if (diagnostic_prefix) return;
+    if (draws.empty()) throw Error{"missing_draw", capture.commands.words.size()};
+    const auto found = textures.find(flip_target.address);
+    const auto writer = final_writers.find(flip_target.address);
+    if (found == textures.end() || found->second != flip_target || writer == final_writers.end() ||
+        writer->second.writer != SurfaceWriter::draw)
+        throw Error{"ordered_flip_target_not_rendered", flip.offset, 0, 0, "packet"};
+    flip_writer = writer->second;
+    writes.require_unchanged(flip_target.address, flip_target.size, capture.commands.words.size(),
+                             flip_writer.offset);
+    complete = true;
+}
+
+OrderedSubmissionReplay::OrderedSubmissionReplay(const SubmissionCapture& capture,
+        const SampleResolver& sampled_at, std::span<const TiledSurface> initial)
+    : OrderedSubmissionReplay(capture, sampled_at, initial, {}) {}
+
+OrderedSubmissionReplay::OrderedSubmissionReplay(const SubmissionCapture& capture,
+        const SampleResolver& sampled_at, std::span<const TiledSurface> initial,
+        std::vector<OrderedEvent> events)
+    : fills(capture, FillScope::ordered_frame, FramePolicy::generic, nullptr, nullptr, &events) {
+    plan_operations(capture, events, sampled_at, initial, 0);
+    if (draws.empty() && !fills.dispatches()) throw Error{"missing_operation", capture.commands.words.size()};
+    // Without a display target every produced surface can survive for a
+    // later submission. Reject unmodeled writes after each last producer.
+    for (const auto& [address, surface] : textures) {
+        const auto writer = final_writers.find(address);
+        if (writer != final_writers.end())
+            writes.require_unchanged(address, surface.size, capture.commands.words.size(), writer->second.offset);
+    }
+    for (size_t i = 0; i < fills.destinations(); ++i) {
+        const auto extent = fills.extent(i);
+        if (!textures.contains(extent.address))
+            writes.require_unchanged(extent.address, extent.size, capture.commands.words.size(),
+                                     final_writers.at(extent.address).offset);
+    }
+    complete = true;
+}
+
+void OrderedSubmissionReplay::plan_operations(const SubmissionCapture& capture,
+        std::span<const OrderedEvent> events, const SampleResolver& sampled_at,
+        std::span<const TiledSurface> initial, size_t diagnostic_prefix) {
+    std::vector<Snapshot> memory;
+    for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
     SurfaceHistory history;
     for (const auto& surface : initial) history.initial(surface);
     const auto write_offset = [](const SurfaceState& state) -> std::optional<size_t> {
@@ -42,7 +85,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
         if (!inserted && surface != it->second)
             throw Error{"incompatible_surface_view", offset, surface.address, surface.size, "resource"};
     };
-    for (const auto& event : frame.events) {
+    for (const auto& event : events) {
         if (const auto* sync = std::get_if<SyncEvent>(&event)) {
             preceding_attachment.reset();
             writes.observe(*sync);
@@ -121,15 +164,5 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
     }
     if (diagnostic_prefix) throw Error{"incomplete_ordered_diagnostic_prefix", capture.commands.words.size()};
     if (next_fill != fills.dispatches()) throw Error{"ordered_fill_mismatch", capture.commands.words.size()};
-    if (draws.empty()) throw Error{"missing_draw", capture.commands.words.size()};
-    const auto found = textures.find(flip_target.address);
-    const auto writer = final_writers.find(flip_target.address);
-    if (found == textures.end() || found->second != flip_target || writer == final_writers.end() ||
-        writer->second.writer != SurfaceWriter::draw)
-        throw Error{"ordered_flip_target_not_rendered", flip.offset, 0, 0, "packet"};
-    flip_writer = writer->second;
-    writes.require_unchanged(flip_target.address, flip_target.size, capture.commands.words.size(),
-                             flip_writer.offset);
-    complete = true;
 }
 }

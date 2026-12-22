@@ -3,6 +3,7 @@
 #include "scoped_scissors.hpp"
 
 #include "gpu/indexed_attributes.hpp"
+#include "gpu/indexed_packet.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/tiled.hpp"
 #include "scoped_indirect.hpp"
@@ -290,8 +291,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             draw.vertex_code = program(capture, sh, true);
             draw.fragment_code = program(capture, sh, false);
             const auto raw = fetch(base + 4ull*p[2], 4ull*count);
-            draw.indices.resize(count);
-            std::memcpy(draw.indices.data(), raw.data(), raw.size());
+            draw.indices = gpu::effective_indices(raw, 4, 0);
             std::array<W,8> vs{};
             for (W j = 0; j < vs.size(); ++j) vs[j] = get(sh,0x8c+j);
             const auto view = gpu::resolve_indexed_attributes(vs, draw.indices, fetch,

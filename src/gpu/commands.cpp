@@ -1,4 +1,5 @@
 #include "gpu/commands.hpp"
+#include "gpu/indexed_queue.hpp"
 #include "gpu/sync.hpp"
 
 #include <algorithm>
@@ -172,8 +173,12 @@ struct RegisterFile {
     }
 };
 
-std::optional<Word> CommandEvent::get(Word absolute) const {
+std::optional<Word> register_value(const std::shared_ptr<const RegisterFile>& state, Word absolute) {
     return state ? state->get(absolute) : std::nullopt;
+}
+
+std::optional<Word> CommandEvent::get(Word absolute) const {
+    return register_value(state, absolute);
 }
 
 Word CommandEvent::require(Word absolute) const {
@@ -278,9 +283,18 @@ std::vector<CommandEvent> CommandReducer::reduce(Submission input) {
     return reduce_impl(input, 0, nullptr);
 }
 
-std::vector<OrderedEvent> CommandReducer::reduce_ordered(Submission input, Address commands) {
+IndexedQueue CommandReducer::reduce_indexed(Submission input, Address commands) {
+    // Address zero selects unanchored scratch validation in the standalone
+    // decoder. A queue must always validate labels against its actual DCB.
+    if (!commands) throw Error{"invalid_command_range", 0, commands, input.words.size_bytes(), "metadata"};
+    IndexedQueue queue;
+    reduce_impl(input, commands, nullptr, nullptr, FramePolicy::generic, &queue);
+    return queue;
+}
+
+std::vector<OrderedEvent> CommandReducer::reduce_ordered(Submission input, Address commands, FramePolicy policy) {
     std::vector<OrderedEvent> ordered;
-    reduce_impl(input, commands, &ordered);
+    reduce_impl(input, commands, &ordered, nullptr, policy);
     return ordered;
 }
 
@@ -292,13 +306,14 @@ FrameCommands CommandReducer::reduce_frame(Submission input, Address commands, F
 
 std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address commands,
                                                        std::vector<OrderedEvent>* ordered,
-                                                       FrameCommands* frame, FramePolicy policy) try {
+                                                       FrameCommands* frame, FramePolicy policy,
+                                                       IndexedQueue* indexed) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
     SyncState sync;
-    if (ordered && (commands % 4 || commands >= (Address{1} << 48) ||
-                    input.words.size_bytes() > (Address{1} << 48) - commands))
+    if ((ordered || indexed) && (commands % 4 || commands >= (Address{1} << 48) ||
+                                 input.words.size_bytes() > (Address{1} << 48) - commands))
         throw Error{"invalid_command_range", 0, commands, input.words.size_bytes(), "metadata"};
     auto emit = [&](CommandEvent event) {
         if (ordered) ordered->emplace_back(event);
@@ -344,13 +359,17 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         // Retain the original command base and extent for label and alias checks.
         body = body.subspan(prefix_count, packet_count);
     }
+    // An indexed draw or scratch sequence validates several complete
+    // packets together. Skip only the interiors of those checked spans.
+    std::size_t consumed = 0;
     for (const auto& p : body) {
+        if (p.offset < consumed) continue;
         const auto header = input.words[p.offset];
         if ((header & 0xff) && !(ordered && p.opcode == 0x79))
             throw Error{"unsupported_operation", p.offset};
         // Indirect tables are read from the pre-execution snapshots. A table
         // aliasing the mutable command buffer could see a stale scratch label.
-        if (ordered && !p.pairs.empty() &&
+        if ((ordered || indexed) && !p.pairs.empty() &&
             (p.address < commands ? commands - p.address < p.pairs.size() * sizeof(Word)
                                   : p.address - commands < input.words.size_bytes()))
             throw Error{"sync_table_alias", p.offset, p.address, p.pairs.size() * sizeof(Word)};
@@ -369,6 +388,46 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             pending->set(reg, value);
         };
         const auto w = p.payload;
+        if (indexed) {
+            const auto remaining = input.words.subspan(p.offset);
+            if (const auto length = graphics_sync_words(remaining)) {
+                if (length > remaining.size()) throw Error{"unsupported_sync", p.offset};
+                try {
+                    const auto base = commands + p.offset * sizeof(Word);
+                    Word label = 0;
+                    for (auto step : decode_graphics_sync(remaining.first(length), base)) {
+                        step.offset += p.offset;
+                        if (step.interrupt && length != remaining.size())
+                            throw Error{"unsupported_sync", step.offset};
+                        if (step.kind == SyncStep::release && step.mask == UINT32_MAX) label = Word(step.value);
+                        if (step.kind == SyncStep::wait && (!label || (label & step.mask) != step.value))
+                            throw Error{"unsupported_sync", step.offset};
+                        indexed->steps.emplace_back(step);
+                    }
+                } catch (const std::runtime_error&) {
+                    throw Error{"unsupported_sync", p.offset};
+                }
+                consumed = p.offset + length;
+                continue;
+            }
+            if (header == 0xc0002f00) {
+                const auto indices = decode_indexed_packet(input.words, p.offset);
+                if (!indices) throw Error{"unsupported_indexed_draw", p.offset};
+                write(uc, 0x243, remaining[9]);
+                indexed->steps.emplace_back(IndexedDrawStep{*indices, current});
+                pending.reset();
+                consumed = indices->next_offset;
+                continue;
+            }
+            if (header == 0xc0031500) {
+                if (!w[0] || !w[1] || !w[2] || (w[3] != 0x41 && w[3] != 0x61))
+                    throw Error{"unsupported_dispatch", p.offset};
+                indexed->steps.emplace_back(GridStep{p.offset, w[0], w[1], w[2], w[3], current});
+                pending.reset();
+                continue;
+            }
+            if (p.opcode != 0x76 && p.pairs.empty()) throw Error{"unsupported_operation", p.offset};
+        }
         switch (p.opcode) {
         case 0x76:
             for (Word i = 1; i < w.size(); ++i) write(sh, w[0] + i - 1, w[i]);

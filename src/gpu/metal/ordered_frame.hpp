@@ -48,12 +48,10 @@ struct OrderedReplayFills {
     std::map<Address, size_t> last_step;
 };
 
-struct OrderedFrameReplay {
+// The offscreen entry reduces the actual capture without a display prefix.
+// complete means planning succeeded, independently of hardware retirement.
+struct OrderedSubmissionReplay {
     FillBatch fills;
-    Word reset_state;
-    FlipRequest flip;
-    TiledSurface flip_target;
-    SurfaceState flip_writer;
     std::map<Address, TiledSurface> textures;
     std::map<Address, SurfaceState> final_writers;
     std::vector<SyncEvent> memory_writes;
@@ -63,6 +61,23 @@ struct OrderedFrameReplay {
     bool complete{};
 
     using SampleResolver = std::function<SampledSurfaces(const CommandEvent&, size_t, const FillBatch&, const ReplayWrites&)>;
+    OrderedSubmissionReplay(const SubmissionCapture&, const SampleResolver&,
+                            std::span<const TiledSurface> initial = {});
+
+private:
+    friend struct OrderedFrameReplay;
+    explicit OrderedSubmissionReplay(FillBatch batch) : fills(std::move(batch)) {}
+    OrderedSubmissionReplay(const SubmissionCapture&, const SampleResolver&,
+                            std::span<const TiledSurface>, std::vector<OrderedEvent>);
+    void plan_operations(const SubmissionCapture&, std::span<const OrderedEvent>,
+                         const SampleResolver&, std::span<const TiledSurface>, size_t diagnostic_prefix);
+};
+
+struct OrderedFrameReplay : OrderedSubmissionReplay {
+    Word reset_state;
+    FlipRequest flip;
+    TiledSurface flip_target;
+    SurfaceState flip_writer;
     OrderedFrameReplay(const SubmissionCapture&, ReplayRegistration, const SampleResolver&, size_t diagnostic_prefix = 0,
                        std::span<const TiledSurface> initial = {}, const AdmittedFrame* = nullptr);
 

@@ -203,6 +203,75 @@ static void consecutive_attachment_draws() {
     reject_plan(duplicate, "missing_batch_release", next_fill);
 }
 
+static void offscreen_operations() {
+    using namespace ps5::gpu::metal;
+    using ordered_fixture::Frame;
+    using ordered_fixture::a;
+    using ordered_fixture::b;
+    const auto samples = [](const CommandEvent&, size_t draw, const FillBatch&, const ReplayWrites&) {
+        SampledSurfaces result{};
+        result[0] = rgba_tiles(draw == 1 ? b : a, 320, 180);
+        return result;
+    };
+    // Keep all command-relative scratch references at their original
+    // addresses when taking the operation body without reset and flip.
+    auto body = [](SubmissionCapture input, size_t skip = 8) {
+        auto& commands = input.commands;
+        commands.words.erase(commands.words.begin(), commands.words.begin() + skip);
+        commands.address += skip * sizeof(Word);
+        return input;
+    };
+    const Frame source;
+    const auto capture = body(source.capture);
+    const OrderedSubmissionReplay plan(capture, samples);
+    check(plan.complete && plan.draws.size() == 3 && plan.groups.size() == 2 &&
+          plan.fills.dispatches() == 3 && plan.groups[1].prior_draws == 1);
+    const auto& middle = plan.draws[1].versions;
+    check(middle.sampled[0] == plan.draws[0].versions.after &&
+          middle.before == SurfaceState{a,2,SurfaceWriter::clear,source.dispatch-8} &&
+          plan.draws[2].versions.sampled[0] == middle.after &&
+          plan.final_writers.at(a) == middle.after && plan.final_writers.at(b) == plan.draws[2].versions.after);
+
+    auto clears = capture;
+    clears.commands.words.resize(56);
+    const OrderedSubmissionReplay filled(clears, samples);
+    check(filled.complete && filled.draws.empty() && filled.fills.dispatches() == 2 &&
+          filled.final_writers.at(a).writer == SurfaceWriter::clear);
+
+    // The next submission can reuse the two verified initial surfaces
+    // without manufacturing any fill dispatches or presenting either.
+    auto draw = body(source.capture, 64);
+    draw.commands.words.resize(source.first + 3 - 64);
+    const std::array initial{rgba_tiles(a, 320, 180), rgba_tiles(b, 320, 180)};
+    const OrderedSubmissionReplay loaded(draw, samples, initial);
+    check(loaded.complete && loaded.draws.size() == 1 && !loaded.fills.dispatches() &&
+          loaded.draws[0].versions.before.writer == SurfaceWriter::initial);
+
+    auto reject_offscreen = [&](const SubmissionCapture& input, std::string_view reason) {
+        try { OrderedSubmissionReplay invalid(input, samples); }
+        catch (const Error& e) { if (e.reason != reason) throw; return; }
+        throw std::runtime_error("accepted invalid offscreen operations");
+    };
+    reject_offscreen(draw, "missing_tiled_clear");
+    reject_offscreen(body(Frame(1,2,false).capture), "missing_batch_release");
+    reject_offscreen(body(Frame(1,2,true,false).capture), "missing_batch_acquire");
+    auto overlap = capture;
+    overlap.commands.words[source.dispatch-16] += 16;
+    reject_offscreen(overlap, "partial_fill_alias");
+    auto flip = body(source.capture, 2);
+    reject_offscreen(flip, "unsupported_operation");
+    flip.commands.words[1] = 0;
+    reject_offscreen(flip, "unsupported_operation");
+    const ReplayRegistration registration{1, 0, b, 320, 180, 1280};
+    auto reject_frame = [&](const SubmissionCapture& input, std::string_view reason) {
+        try { OrderedFrameReplay invalid(input, registration, samples); }
+        catch (const Error& e) { if (e.reason != reason) throw; return; }
+        throw std::runtime_error("accepted invalid presentation");
+    };
+    reject_frame(capture, "unsupported_frame_reset");
+    reject_frame(flip, "unsupported_frame_flip");
+}
+
 static int interleaved() {
     using namespace ordered_fixture;
     BatchRenderer renderer;
@@ -268,6 +337,8 @@ int main(int argc, char** argv) try {
     expect_failure(c, "missing_fill_binding", 3, c.commands.words.size()-5, CommandKind::dispatch);
     ordered_errors();
     consecutive_attachment_draws();
+    offscreen_operations();
+    if (argc == 2 && std::string_view(argv[1]) == "--planning-only") return 0;
     if (int rc = interleaved()) return rc;
 
     // Source storage dies before the first encoder reads the batch.

@@ -5,7 +5,7 @@
 #include "compiled_artifact.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
-#include "realtime_pipeline_archive.hpp"
+#include "native_metal_stage.hpp"
 #include "realtime_tiled_readback.hpp"
 #include "realtime_upload.hpp"
 #include "realtime_zero.hpp"
@@ -679,7 +679,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     // Fixed-function variants share entry points on the same immutable
     // library. Replacement fragment libraries have distinct identities.
     descriptor.vertexFunction = program && program->vertex ? program->vertex :
-        [library newFunctionWithName:@"vertex_main"];
+        native_metal::resolve(device, library, @"vertex_main", MTLFunctionTypeVertex);
     if (program) program->vertex = descriptor.vertexFunction;
     auto selected = ReplayCache::Shader::original;
     id<MTLLibrary> fragment_library = library;
@@ -710,7 +710,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     }
     const bool original = program && selected == ReplayCache::Shader::original;
     descriptor.fragmentFunction = original && program->fragment ? program->fragment :
-        [fragment_library newFunctionWithName:@"fragment_main"];
+        native_metal::resolve(device, fragment_library, @"fragment_main", MTLFunctionTypeFragment);
     if (original) program->fragment = descriptor.fragmentFunction;
     if (!descriptor.vertexFunction || !descriptor.fragmentFunction)
         throw reject("compiled_metal_entry_missing");
@@ -723,8 +723,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
                       (write_mask & 4 ? MTLColorWriteMaskBlue : MTLColorWriteMaskNone) |
                       (write_mask & 8 ? MTLColorWriteMaskAlpha : MTLColorWriteMaskNone);
     if (variant == PipelineVariant::mask_coverage) configure_mask_coverage(color);
-    auto pipeline = program ? cache->archive.create(device, descriptor, &error) :
-        [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    auto pipeline = native_metal::pipeline(device, descriptor, program ? &cache->archive : nullptr, &error);
     if (!pipeline) throw reject("compiled_metal_pipeline_failed");
     if (program) {
         program->pipelines.emplace(key, ReplayCache::Pipeline{pipeline, selected});

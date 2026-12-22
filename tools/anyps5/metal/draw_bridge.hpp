@@ -4,7 +4,7 @@
 #include <span>
 #include <list>
 #include <memory>
-#include "../../../experiments/gpu/realtime_pipeline_archive.hpp"
+#include "../../../experiments/gpu/native_metal_stage.hpp"
 #include <type_traits>
 #include "uniform_vote.hpp"
 #include "wave_quad.hpp"
@@ -129,9 +129,8 @@ inline id<MTLRenderPipelineState> draw_pipeline(id<MTLDevice> device, const Stag
     for (unsigned i = 0; i < ps.targets; ++i)
         desc.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA32Float;
     NSError* error = nil;
-    auto state = archive ? archive->create(device,desc,&error)
-                         : [device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if (!state) throw std::runtime_error(error.localizedDescription.UTF8String);
+    auto state = ps5::gpu::native_metal::pipeline(device, desc, archive, &error);
+    if (!state) throw std::runtime_error(error.localizedDescription.UTF8String ?: "invalid Metal pipeline stages");
     return state;
 }
 
