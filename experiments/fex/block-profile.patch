@@ -1,0 +1,79 @@
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -49,3 +49,3 @@
+ struct Emission {
+-  size_t Begin, End;
++  size_t Begin, End, Block;
+   std::string_view Name;
+@@ -54,3 +54,3 @@
+ FILE* OpenCodeMap() {
+-  const char* Path = std::getenv("PS5_FEX_CODE_MAP");
++  const char* Path = std::getenv("PS5_FEX_BLOCK_MAP");
+   if (!Path || !*Path) return nullptr;
+@@ -59,3 +59,3 @@
+     if (auto* File = fdopen(FD, "w")) {
+-      fprintf(File, "fex-map-v1\t%d\n", getpid());
++      fprintf(File, "fex-block-v2\t%d\n", getpid());
+       return File;
+@@ -64,3 +64,3 @@
+   }
+-  perror("PS5_FEX_CODE_MAP");
++  perror("PS5_FEX_BLOCK_MAP");
+   return nullptr;
+@@ -70,6 +70,15 @@
+   flockfile(File);
++  // Publish only finalized bytes, before any later dynamic link edits.
++  fprintf(File, "region\t%llx\t%llx\t%zu\n", (unsigned long long)Base,
++          (unsigned long long)Entry, Rows.size());
++  constexpr char Hex[] = "0123456789abcdef";
+   for (const auto& Row : Rows) {
+-    fprintf(File, "%llx\t%llx\t%llx\t%.*s\n",
+-            (unsigned long long)(Base + Row.Begin), (unsigned long long)(Base + Row.End),
+-            (unsigned long long)Entry, (int)Row.Name.size(), Row.Name.data());
++    fprintf(File, "%zx\t%zu\t%.*s\t", Row.Begin, Row.Block, (int)Row.Name.size(), Row.Name.data());
++    const auto* Bytes = reinterpret_cast<const unsigned char*>(Base);
++    for (size_t I = Row.Begin; I < Row.End; ++I) {
++      const auto Byte = Bytes[I];
++      putc_unlocked(Hex[Byte >> 4], File);
++      putc_unlocked(Hex[Byte & 15], File);
++    }
++    putc_unlocked('\n', File);
+   }
+@@ -77,3 +86,3 @@
+     static bool Warned {};
+-    if (!Warned) fprintf(stderr, "PS5_FEX_CODE_MAP incomplete output\n");
++    if (!Warned) fprintf(stderr, "PS5_FEX_BLOCK_MAP incomplete output\n");
+     Warned = true;
+@@ -1065,6 +1074,6 @@
+   auto CodeBegin = GetCursorAddress<uint8_t*>();
+-  size_t Mark = GetCursorOffset();
++  size_t Mark = GetCursorOffset(), ProfileBlock = 0;
+   auto Record = [&](std::string_view Name) {
+     const size_t End = GetCursorOffset();
+-    if (End > Mark) Rows.push_back({Mark, End, Name});
++    if (End > Mark) Rows.push_back({Mark, End, ProfileBlock, Name});
+     Mark = End;
+@@ -1160,2 +1169,3 @@
+
++    ProfileBlock = static_cast<size_t>(BlockIROp->ID) + 1;
+     if (Map) Record("BlockEntry");
+@@ -1195,2 +1205,3 @@
+
++  ProfileBlock = 0; // Shared out-of-line paths belong to the region.
+   if (Map) Record("PendingBranch");
+@@ -1200,2 +1211,3 @@
+   EmitRAMMisses(Entry);
++  if (Map) Record("RAMMiss");
+   EmitUnalignedPaths();
+@@ -1202,2 +1214,3 @@
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
++    if (Map) Record("UnalignedOrProbe");
+     // Align as 64-bit atomics are used on the HostCode field.
+@@ -1221,4 +1234,6 @@
+     dc64(PendingJumpThunk.CallerAddress - ThunkAddress);                       // CallerOffset
+-  }
++    Mark = GetCursorOffset(); // Skip link data.
++  }
++  if (Map) Record("UnalignedOrProbe");
+
+   BindOrRestart(&l_ExitLink);
