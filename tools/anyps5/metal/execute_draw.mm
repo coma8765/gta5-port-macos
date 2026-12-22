@@ -42,8 +42,10 @@ int archive_draw_main(int argc, char** argv) try {
         }
         const bool measure = argc >= 2 && std::string_view(argv[1])=="--measure-preparation";
         if (measure) { --argc; ++argv; }
+        const bool verifyResident = measure && argc >= 2 && std::string_view(argv[1])=="--verify-resident";
+        if (verifyResident) { --argc; ++argv; }
         if (argc != 4) {
-            std::cerr << "usage: execute_draw [--wave-quad BASE | --wave-quad-reference BASE] [--clear-sentinel] [--measure-preparation] vertex.spv fragment.spv resource-directory\n";
+            std::cerr << "usage: execute_draw [--wave-quad BASE | --wave-quad-reference BASE] [--clear-sentinel] [--measure-preparation [--verify-resident]] vertex.spv fragment.spv resource-directory\n";
             return 2;
         }
         auto device = MTLCreateSystemDefaultDevice();
@@ -72,6 +74,17 @@ int archive_draw_main(int argc, char** argv) try {
         auto vb = bridge::resources(device,vs.plan,argv[1],argv[3]);
         auto pb = bridge::resources(device,ps.plan,argv[2],argv[3]);
         auto pixels = bridge::execute_pixels(device,vs,vb,ps,pb,clearSentinel,pair.get());
+        if (verifyResident) {
+            // Rebind fresh inputs, including writable storage, before repeating the draw.
+            auto hit = cache.get(vertex,fragment,quadBase,reference);
+            auto vb2 = bridge::resources(device,hit->vertex.plan,argv[1],argv[3]);
+            auto pb2 = bridge::resources(device,hit->fragment.plan,argv[2],argv[3]);
+            auto repeated = bridge::execute_pixels(device,hit->vertex,vb2,hit->fragment,pb2,clearSentinel,hit.get());
+            bridge::require_binding(!pixels.empty() && repeated.size()==pixels.size() &&
+                std::memcmp(repeated.data(),pixels.data(),pixels.size()*sizeof(float))==0,
+                "resident GPU output differs");
+            std::cerr << "RESIDENT exact=1\n";
+        }
         return std::cout.write(reinterpret_cast<const char*>(pixels.data()),pixels.size()*sizeof(pixels.front())) ? 0 : 1;
     }
 } catch (const std::exception& e) {

@@ -111,7 +111,7 @@ OpFunctionEnd
         for factor in [0.25, -0.5]:
             ps.with_suffix(".push").write_bytes(struct.pack("<f", factor))
             expected = (factor, 0., factor, 0.)
-            assert draw(flags=("--measure-preparation",)) == [expected if i//8+i%8 < 7 else (0.,)*4 for i in range(64)]
+            assert draw(flags=("--measure-preparation", "--verify-resident")) == [expected if i//8+i%8 < 7 else (0.,)*4 for i in range(64)]
         ps.with_suffix(".push").write_bytes(struct.pack("<f", 0.))
         assert draw(flags=("--clear-sentinel",)) == [
             (0.,)*4 if i//8+i%8 < 7 else (.25,.5,.75,1.) for i in range(64)]
