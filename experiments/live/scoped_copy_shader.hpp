@@ -52,7 +52,7 @@ inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture
     const auto states = capture_indexed_compute(capture, offsets, [&](auto pair) {
         programs.push_back(pair);
         return std::array<uint32_t, scoped_extra_words>{};
-    });
+    }, true);
     const auto& state = states[index];
     const auto& pair = programs[index];
     require(state.threads == std::array<uint32_t,3>{8,8,1} && state.resource2 == 0xb9c &&

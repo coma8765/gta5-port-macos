@@ -9,7 +9,7 @@ namespace ps5::runtime::live_profile {
 // The caller authenticates each final program pair against live registration.
 inline std::vector<ScopedDispatchState> capture_indexed_compute(
         const gpu::SubmissionCapture& capture, std::span<const size_t> offsets,
-        auto&& verified_prefix) {
+        auto&& verified_prefix, bool compute_tables_only = false) {
     using Word = uint32_t;
     using Pair = services::Shader::ProgramPair;
     auto require = [](bool valid) {
@@ -77,6 +77,9 @@ inline std::vector<ScopedDispatchState> capture_indexed_compute(
                 apply(p[4], [&](size_t i) {
                     std::array<Word, 2> record;
                     std::memcpy(record.data(), table.data() + i * 8, 8);
+                    // Copy submissions publish the direct user bank only.
+                    // Their tables cannot silently mutate another user bank.
+                    if (compute_tables_only) require(record[0] >= 0x200 && record[0] < 0x240);
                     return record;
                 });
             }

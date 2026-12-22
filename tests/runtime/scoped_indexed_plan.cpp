@@ -59,6 +59,17 @@ int main() try {
     };
     check(plan.dispatches.empty());
     {
+        auto restore = capture;
+        auto& b = restore.commands;
+        b.words.insert(b.words.begin(), 10, 0xc0031500);
+        b.words[0] = 0xc0087600;
+        b.words[1] = 0x240;
+        b.address -= 40;
+        check(plan_scoped_indexed(restore).dispatches.empty());
+        b.words[10] = 0xc0031500;
+        reject(restore);
+    }
+    {
         std::vector<uint32_t> prefix{0xc00c7600, 0x240};
         prefix.resize(14, 0xc0031500); // payload never authorizes a dispatch
         auto restore = capture;

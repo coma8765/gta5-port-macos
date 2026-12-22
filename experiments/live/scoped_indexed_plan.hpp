@@ -79,6 +79,9 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
             break;
         case 0xc0087600: {
             if (p[1] == 0x8c) break;
+            // A previous buffer launch leaves an eight-word restore at
+            // the head of the next stream. It cannot authorize a launch.
+            if (!at && p[1] == 0x240 && p.size() > n && p[n] != 0xc0031500) break;
             // Independent one-dimensional stores share a final partial
             // flush and global acquire. Each launch has fresh SH state.
             require(after_sh && !plan.handle && p[1] == 0x240 && p.size() >= 25 &&

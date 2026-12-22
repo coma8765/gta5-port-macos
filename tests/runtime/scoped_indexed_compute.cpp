@@ -92,6 +92,19 @@ int main() {
         0xc00c7600, 0x240, 13,14,15,16,17,18,19,20,21,22,23,24,
         0xc0031500, 64,64,1,0x41};
     const std::array<size_t,2> offsets{19,42};
+    check(capture_indexed_compute(capture, offsets, prefix, true).size() == 2);
+    for (uint32_t reg : {0xcu, 0x8cu, 0x24eu}) {
+        auto altered = capture;
+        auto& data = altered.resources.front().bytes;
+        const std::array<uint32_t,2> extra{reg, 1};
+        data.resize(sizeof(table)+sizeof(extra));
+        std::memcpy(data.data()+sizeof(table), extra.data(), sizeof(extra));
+        altered.commands.words[4]++;
+        bool refused = false;
+        try { (void)capture_indexed_compute(altered, offsets, prefix, true); }
+        catch (const std::runtime_error& e) { refused = std::string_view(e.what()) == "invalid_indexed_compute_state"; }
+        check(refused);
+    }
     auto states = capture_indexed_compute(capture, offsets, prefix);
     check(states.size() == 2 && states[0].code[0] == 0x1234 && states[1].code[0] == 0x5678);
     for (size_t i = 0; i < states.size(); ++i) {
