@@ -1,4 +1,7 @@
 #include "fexcore.hpp"
+#ifdef PS5_FEX_BUILD_BLOCK_PROFILE
+#include <os/signpost.h>
+#endif
 #include "ps5/cpu.hpp"
 #include "fex_code.hpp"
 #include "fex_profile.hpp"
@@ -1816,6 +1819,17 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 }
 
 void FexExecutor::frame(uint64_t sequence) {
+#ifdef PS5_FEX_BUILD_BLOCK_PROFILE
+    static const bool profile_blocks = [] {
+        const auto* path = std::getenv("PS5_FEX_BLOCK_MAP");
+        return path && *path;
+    }();
+    if (profile_blocks) {
+        static const auto log = os_log_create("org.ps5.fex", OS_LOG_CATEGORY_POINTS_OF_INTEREST);
+        os_signpost_event_emit(log, OS_SIGNPOST_ID_EXCLUSIVE, "FEX frame end",
+                               "sequence=%{public}llu", static_cast<unsigned long long>(sequence));
+    }
+#endif
     auto& x = *impl;
 #ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
     x.hooks.edges.frame(sequence);

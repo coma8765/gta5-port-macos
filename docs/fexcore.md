@@ -892,3 +892,60 @@ Each switch has its own checked-plan key bit.
 * `REGION_REGS` (45) preserves proven fixed GPR mappings on fallthrough
   through eligible checked guards and TLB probes. The site count tracks
   reuse of the selected destination when several stores share a value.
+
+### ARM64 block profiling on Apple silicon
+
+Use a separate Release build directory with `-DPS5_FEX_BUILD_BLOCK_PROFILE=ON`.
+With automatic FEX provisioning this selects a separate library cache key.
+For an explicit FEX_ROOT, build a fresh prefix with
+`PS5_FEX_BUILD_BLOCK_PROFILE=1 experiments/fex/build.sh "$PREFIX"` as well.
+The default build excludes the block patch and compiles out frame signposts.
+The diagnostic library uses v2 instead of the older CODE_MAP output.
+Even if collection is off, keep the diagnostic build out of performance comparisons.
+
+Use a private, previously unused map path with umask 077. Set
+`PS5_FEX_BLOCK_MAP=$RUN/blocks.tsv` on the emulator process and enable
+detailed FEX timing. Retain normal gameplay qualification, workload identity,
+zero frame lag, input, warm shaders and contention checks. Record Time Profiler
+and Points of Interest together in Instruments for that launch, retaining the
+emulator stderr log. The map contains private generated code and addresses.
+Never publish it, the disassembly, the trace or the gameplay log.
+
+For the 1821–1940 window record trace-relative nanoseconds at the two
+`org.ps5.fex` events named `FEX frame end` for 1820 and 1940. Identify the
+guest execution thread in Instruments. Use the same trace's thread ID, PID
+and times, never wall time or mach ticks. Export only a single run.
+Use Python with Capstone 5 installed for offline AArch64 decoding.
+
+```sh
+xcrun xctrace export --input "$RUN/cpu.trace" \
+  --xpath '/trace-toc/run[1]/data/table[@schema="time-profile"]' > "$RUN/profile.xml"
+python3 -B tools/fex_block_profile.py "$RUN/blocks.tsv" "$RUN/profile.xml" "$RUN/stderr.log" \
+  --tid "$GUEST_TID" --begin-ns "$END_1820_NS" --end-ns "$END_1940_NS" \
+  --top 20 > "$RUN/hot-blocks.json"
+```
+
+The analyzer checks frame continuity, live completion, timing and lag. It
+cannot verify the external trace selection or replace the benchmark gates.
+Reject incomplete captures, mismatched launches and Instruments data loss.
+Sample weights come from running thread leaves in the half-open interval.
+Unknown PCs, non-JIT code and reused addresses remain unassigned. Estimated
+on-CPU milliseconds per frame and inclusive FEX elapsed milliseconds measure
+different quantities. Do not normalize one to force agreement with the other.
+A 25% category reduction is a sensitivity scenario, not a projected gain.
+
+Each region has a guest entry, host base and publication number in map
+order. Recompiling at the same base produces a separate listing. Samples
+covered by more than one publication remain ambiguous. The private JSON
+also contains addresses and disassembly. Share only sanitized aggregates.
+
+`BlockEntry` can include a deferred branch from the previous block and
+suspend checks. It measures an emission range, not just the prologue.
+Positive block IDs are FEX IR
+block IDs plus one, not guest addresses. Zero groups shared exit paths.
+Listings capture publication-time ARM64 bytes before runtime link edits.
+Emitter categories are heuristic and a sample can land after the causal
+instruction. Inspect the raw IR names. Sampling misses cold blocks and
+does not count invocations. This mode inserts no timers or counters in
+translated guest instructions. Recheck proposed changes with profiling
+compiled out. Compare normal builds with the same compiler and build settings.

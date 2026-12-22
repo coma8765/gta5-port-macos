@@ -143,6 +143,9 @@ if(PS5_FEXCORE)
         if(TARGET ${adapter})
             target_sources(${adapter} PRIVATE src/cpu/fexcore.cpp src/cpu/fex_memory.cpp src/cpu/fex_state.cpp)
             target_compile_definitions(${adapter} PRIVATE PS5_FEXCORE)
+            if(PS5_FEX_BUILD_BLOCK_PROFILE)
+                target_compile_definitions(${adapter} PRIVATE PS5_FEX_BUILD_BLOCK_PROFILE)
+            endif()
             if(PS5_FEX_REPLAY)
                 target_compile_definitions(${adapter} PRIVATE PS5_FEX_REPLAY)
             endif()
@@ -165,9 +168,12 @@ if(PS5_FEXCORE)
                 ENVIRONMENT "PS5_FEX_AOT_CACHE=" PASS_REGULAR_EXPRESSION "FEX_REPLAY status=matched")
         endif()
         add_test(NAME cpu.fex_build COMMAND "${CMAKE_COMMAND}" "-DFEX_ROOT=${FEX_ROOT}"
+            "-DPS5_FEX_BUILD_BLOCK_PROFILE=${PS5_FEX_BUILD_BLOCK_PROFILE}"
             -P "${PROJECT_SOURCE_DIR}/tests/cpu/fex_build.cmake")
         add_test(NAME cpu.fex_goal30 COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_fex_goal30.py")
+        add_test(NAME cpu.fex_block_profile COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_fex_block_profile.py")
         add_test(NAME cpu.fex_attribution COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_fex_attribution.py")
         add_test(NAME cpu.fex_profile COMMAND "${Python3_EXECUTABLE}"

@@ -30,7 +30,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     export GIT_INDEX_FILE="$prefix/expected-index"
     git read-tree "$revision"
     patches=("$here/runtime.patch" "$here/dispatch.patch" "$here/frontend.patch" "$here/memory.patch" "$here/flags.patch" "$here/chaining.patch" "$here/accounting.patch" "$here/group-memory.patch" "$here/vex.patch" "$here/vector-memory.patch" "$here/scalar.patch" "$here/metrics.patch" "$here/jit-scope.patch" "$here/more-moves.patch" "$here/stack.patch" "$here/cmov.patch" "$here/setcc.patch" "$here/word.patch" "$here/packed.patch" "$here/widen.patch" "$here/byte.patch" "$here/accum.patch" "$here/cmovram.patch" "$here/unary.patch" "$here/vecshift.patch" "$here/movword.patch" "$here/imul.patch" "$here/legacyfp.patch" "$here/lowbyte.patch" "$here/shift.patch" "$here/ucom.patch" "$here/convert.patch" "$here/insert.patch" "$here/precise-poll.patch" "$here/unaligned.patch" "$here/roots.patch" "$here/packmath.patch" "$here/fastram.patch" "$here/fastbudget.patch" "$here/alignalu.patch" "$here/fpguard.patch" "$here/groupff.patch" "$here/groupf7.patch" "$here/groupf6.patch" "$here/aluimm.patch" "$here/prefix-polls.patch" "$here/retshift.patch" "$here/movenext.patch" "$here/packednext.patch" "$here/pushimm.patch" "$here/movesplit.patch" "$here/widenbroadcast.patch" "$here/bmishift.patch" "$here/sibbase.patch" "$here/conditions.patch" "$here/shiftqueue.patch" "$here/packedqueue.patch" "$here/rotatequeue.patch" "$here/bytequeue.patch" "$here/minqueue.patch" "$here/logicqueue.patch" "$here/fpqueue.patch" "$here/scanqueue.patch" "$here/carryqueue.patch" "$here/bcastqueue.patch" "$here/rotqueue.patch" "$here/doublequeue.patch" "$here/roundqueue.patch" "$here/movsdnext.patch" "$here/bitnext.patch" "$here/blendsnext.patch" "$here/lanesnext.patch" "$here/countnext.patch" "$here/rangereuse.patch" "$here/budgetreg.patch" "$here/alignpath.patch" "$here/regionsopt.patch" "$here/guardcache.patch" "$here/jumpmem.patch" "$here/vmulsd.patch" "$here/vaddss-memory.patch")
-    if [[ ${PS5_FEX_BUILD_CODE_MAP:-0} == 1 ]]; then
+    if [[ ${PS5_FEX_BUILD_CODE_MAP:-0} == 1 || ${PS5_FEX_BUILD_BLOCK_PROFILE:-0} == 1 ]]; then
         patches+=("$here/attribution.patch")
     fi
     if [[ ${PS5_FEX_BUILD_HOT_REGIONS:-0} == 1 ]]; then
@@ -67,6 +67,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
         patches+=("$here/lazyflags-share.patch")
     fi
     if [[ ${PS5_FEX_BUILD_REGION_REGS:-0} == 1 ]]; then patches+=("$here/regionregs.patch"); fi
+    if [[ ${PS5_FEX_BUILD_BLOCK_PROFILE:-0} == 1 ]]; then patches+=("$here/block-profile.patch"); fi
     for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then
         # Only patch a clean pinned checkout. In particular, reject stale
@@ -103,4 +104,5 @@ xcrun libtool -static -o lib/libFEXCore.a \
     build/External/xxhash/cmake_unofficial/libxxhash.a \
     build/External/SoftFloat-3e/libsoftfloat_3e.a
 lipo lib/libFEXCore.a -verify_arch arm64
+if [[ ${PS5_FEX_BUILD_BLOCK_PROFILE:-0} == 1 ]]; then touch fex-block-v2; fi
 printf 'FEXCore revision %s ready in %s\n' "$revision" "$prefix"
