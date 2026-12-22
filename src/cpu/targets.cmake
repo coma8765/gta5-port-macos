@@ -351,6 +351,15 @@ if(PS5_FEXCORE)
                 if(fex_regionregs)
                     ps5_continuous_case(fex_regionregs)
                 endif()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_cheapguards
+                    REGEX "^#define FEXCORE_CHECKED_CHEAP_GUARDS_V1 ")
+                if(fex_cheapguards)
+                    add_test(NAME cpu.cheap_guards COMMAND "${Python3_EXECUTABLE}" -B
+                        "${PROJECT_SOURCE_DIR}/tests/cpu/fex_cheapguards.py"
+                        "$<TARGET_FILE:fex_cutmask_test>"
+                        "$<TARGET_FILE:fex_entryfast_test>")
+                    set_tests_properties(cpu.cheap_guards PROPERTIES TIMEOUT 60)
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
                     REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
                 if(poll_share)

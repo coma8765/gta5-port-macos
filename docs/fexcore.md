@@ -949,3 +949,21 @@ instruction. Inspect the raw IR names. Sampling misses cold blocks and
 does not count invocations. This mode inserts no timers or counters in
 translated guest instructions. Recheck proposed changes with profiling
 compiled out. Compare normal builds with the same compiler and build settings.
+
+### Optional guard specialization
+
+Build a fresh prefix with `PS5_FEX_BUILD_CHEAP_GUARDS=1`. To select this
+lowering set `PS5_FEX_CHEAP_GUARDS=1` with primary continuous execution,
+prefix polls, fast guards, FASTCUT, BUDGETREG and REGCUT. The default is
+off. The option occupies checked-plan bit 46.
+
+For eligible runs of straight-line register operations the JIT emits two
+versions after register allocation. The full reservation path still checks
+the current cancellation byte with acquire ordering at each guard. A cut
+takes the ordinary path with exact interior exits and refunds. Unknown
+operations end the run. Extra generated code can increase compilation and
+instruction-cache costs. Run `cpu.cheap_guards` before measuring.
+
+`FEX_CHEAP_GUARDS N` counts specialized guard sites at translation time.
+Zero means the switch was requested but no sites qualified. With the
+switch off the marker is absent. Use a fresh process for each setting.
