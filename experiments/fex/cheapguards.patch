@@ -1,0 +1,121 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -110,2 +110,3 @@ struct CheckedRun {
+   bool CheapGuards{};
++#define FEXCORE_CHECKED_CHEAP_GUARDS_V1 1
+   uint64_t CheapGuardsSites{};
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -983,2 +983,3 @@
+   GuardRunLiteral = {}; // Discard fixups from abandoned buffers.
++  uint64_t SpecializedGuards = 0;
+   PendingGuards.clear();
+@@ -1117,4 +1117,16 @@
+-    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+-      switch (IROp->Op) {
++    auto Emit = [&](NodeIterator It, bool Full, size_t* Replay = nullptr) {
++      auto [CodeNode, IROp] = *It;
++      if (Full && IROp->Op == OP_CHECKEDGUARD) {
++        // Same allocated operands and precise exit as the general guard.
++        // Only the cut is invariant. Cancellation can change at any time.
++        auto* Guard = IROp->C<IROp_CheckedGuard>();
++        PendingGuards.push_back({Guard, {}});
++        ldr(TMP1, STATE, offsetof(Core::CPUState, CheckedCancel));
++        ldarb(TMP1.W(), TMP1);
++        cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &PendingGuards.back().Label);
++      } else if (Replay && IROp->Op == OP_CHECKEDGUARD) {
++        auto& Exit = PendingGuards[(*Replay)++];
++        EmitGuardCheck(Exit.Op, &Exit.Label);
++      } else switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+@@ -1128,3 +1128,65 @@
+-    }
++    };
++
++    auto* Run = CTX->SyscallHandler ? CTX->SyscallHandler->GetCheckedRun() : nullptr;
++    const bool Split = Run && Run->CheapGuards && Run->FastCut && Run->RegisterCut && !Run->PrecisePolls;
++    const auto Code = IR->GetCode(BlockNode);
++    for (auto It = Code.begin(); It != Code.end();) {
++      auto End = It;
++      unsigned Guards = 0;
++      if (Split && (*It).Header->Op == OP_CHECKEDGUARD) {
++        // Version only straight-line register work between successive
++        // guards in this IR block. Never cross a budget mutation, memory
++        // probe, label, helper call or any other unrecognized operation.
++        const auto* First = (*It).Header->C<IROp_CheckedGuard>();
++        auto Scan = It;
++        for (unsigned N = 0; Scan != Code.end() && N < 48 && Guards < 12; ++N) {
++          auto* H = (*Scan).Header;
++          ++Scan;
++          if (H->Op == OP_CHECKEDGUARD) {
++            const auto* G = H->C<IROp_CheckedGuard>();
++            if (G->Index != First->Index + Guards || G->Suffix + Guards != First->Suffix) break;
++            ++Guards;
++            End = Scan;
++            continue;
++          }
++          switch (H->Op) {
++          case OP_GUESTOPCODE: case OP_COPY: case OP_CONSTANT: case OP_INLINECONSTANT:
++          case OP_LOADREGISTER: case OP_STOREREGISTER: case OP_FILLREGISTER: case OP_SPILLREGISTER:
++          case OP_LOADNZCV: case OP_STORENZCV: case OP_BFE: case OP_SBFE:
++          case OP_ADD: case OP_ADDWITHFLAGS: case OP_ADDNZCV: case OP_ADDSHIFT:
++          case OP_SUB: case OP_SUBWITHFLAGS: case OP_SUBNZCV: case OP_SUBSHIFT:
++          case OP_ADC: case OP_ADCNZCV: case OP_ADCWITHFLAGS: case OP_ADCZERO:
++          case OP_AND: case OP_ANDN: case OP_ANDWITHFLAGS: case OP_OR:
++          case OP_XOR: case OP_LSHL: case OP_LSHR: case OP_ASHR:
++            continue;
++          default: break;
++          }
++          break;
++        }
++      }
++      if (Guards < 3) {
++        Emit(It, false);
++        ++It;
++        continue;
++      }
++
++      // x24 low 12 bits after reserve and checkpoint bias encode
++      // First - Count. A full reservation is in [0,1024], a nonempty
++      // shortened prefix in [-127,-1]. Neither packed entries above
++      // bit 11 nor the upper-word suffix mask affects this sign test.
++      ARMEmitter::ForwardLabel Short, Join;
++      // Both arms have identical allocated state at each cut. Reuse
++      // cold handlers by index because push_back can move the labels.
++      size_t Replay = PendingGuards.size();
++      tbnz_OrRestart(REG_CHECKED_BUDGET, 11, &Short);
++      for (auto Hot = It; Hot != End; ++Hot) Emit(Hot, true);
++      b_OrRestart(&Join);
++      BindOrRestart(&Short);
++      DebugData->GuestOpcodes.push_back({(*It).Header->C<IROp_CheckedGuard>()->PCOffset,
++                                        GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++      for (; It != End; ++It) Emit(It, false, &Replay);
++      BindOrRestart(&Join);
++      SpecializedGuards += Guards;
++    }
+
+     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+@@ -1287,3 +1287,4 @@
+     memcpy(GetCursorAddress<uint8_t*>(), TempCodeBuffer, TempSize);
++    if (SpecializedGuards) CTX->SyscallHandler->GetCheckedRun()->CheapGuardsSites += SpecializedGuards;
+     SetCursorOffset(CodeBuffers.LatestOffset + TempSize);
+
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -160,2 +160,3 @@
+   fextl::vector<PendingUnaligned> UnalignedAccesses;
++  void EmitGuardCheck(const IR::IROp_CheckedGuard* Op, ARMEmitter::ForwardLabel* Cold);
+   void EmitUnalignedAccess(const PendingUnaligned& Access);
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -253,4 +253,8 @@
+   PendingGuards.push_back({Op, {}});
+-  auto* Cold = &PendingGuards.back().Label;
++  EmitGuardCheck(Op, &PendingGuards.back().Label);
++}
++
++void Arm64JITCore::EmitGuardCheck(const IR::IROp_CheckedGuard* Op, ARMEmitter::ForwardLabel* Cold) {
++  using RunState = HLE::CheckedRun;
+   // Never cache the cancellation byte, even when the run pointer lives
+   // in a register. Acquire keeps later guest memory operations after it.

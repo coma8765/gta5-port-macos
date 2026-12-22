@@ -1,0 +1,11 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -109,2 +109,8 @@ struct CheckedRun {
+   uint64_t RegionRegsSites{};
++  bool CheapGuards{};
++  uint64_t CheapGuardsSites{};
++  bool CheapMemory{};
++  uint64_t CheapMemorySites{};
++  bool CheapEntry{};
++  uint64_t CheapEntrySites{};
+ };
