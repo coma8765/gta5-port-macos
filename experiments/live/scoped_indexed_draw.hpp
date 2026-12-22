@@ -3,6 +3,7 @@
 #include "scoped_scissors.hpp"
 
 #include "gpu/indexed_attributes.hpp"
+#include "gpu/shader/indexed_program.hpp"
 #include "gpu/indexed_packet.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/tiled.hpp"
@@ -15,6 +16,7 @@
 #include <map>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -55,65 +57,15 @@ T load(Bytes bytes, size_t offset) {
     return result;
 }
 
-// ScopedShader registration permits variable-size primitive headers. Resolve
-// the relocated sections and unique adjacent program pair within the exact
-// header allocation. Code identity still requires an ISA decoder downstream.
 inline Bytes program(const gpu::SubmissionCapture& capture, const Bank& sh, bool primitive) {
-    const W lo = primitive ? 0xc8 : 8;
-    const W low = get(sh, lo), high = get(sh, lo + 1);
-    const A entry = (A(high & 255) << 40) | (A(low) << 8);
-    require(entry != 0);
-    Bytes result;
-    for (const auto& [header, storage] : capture.resources) {
-        const Bytes b = storage;
-        if (b.size() < 96 || b[90] != (primitive ? 2 : 1) ||
-            load<W>(b, 0) != 0x34333231 || load<W>(b, 4) != 0x18) continue;
-        const auto base = load<A>(b, 16);
-        const auto length = load<W>(b, 68);
-        if (entry < base || entry - base >= length) continue;
-        require(header && !(header % 8) && b.size() <= 65536 && load<W>(b, 64) == b.size());
-        require(base && !(base % 256) && !(length % 4));
-        gpu::check_resource_range(header, b.size());
-        gpu::check_resource_range(base, length);
-        std::vector<std::pair<size_t,size_t>> sections;
-        auto section = [&](size_t field, size_t bytes, size_t alignment) -> size_t {
-            const A address = load<A>(b, field);
-            if (!address && !bytes) return 0;
-            require(address >= header + 96 && !(address % alignment) &&
-                    address - header <= b.size() && bytes <= b.size() - (address - header));
-            const size_t start = address - header;
-            if (bytes) {
-                for (auto [begin,end] : sections) require(start >= end || start + bytes <= begin);
-                sections.emplace_back(start, start + bytes);
-            }
-            return start;
-        };
-        const size_t user = section(8, load<A>(b, 8) ? 56 : 0, 8);
-        section(24, 8u * b[91], 4);
-        const size_t table = section(32, 8u * b[92], 4);
-        section(40, load<uint16_t>(b, 88), 4);
-        section(48, 4ull * load<W>(b, 80), 4);
-        section(56, 4u * load<uint16_t>(b, 86), 4);
-        if (user) for (size_t i = 0; i < 5; ++i)
-            section(user + i*8, 2u * load<uint16_t>(b, user + 44 + i*2), 2);
-        bool found = false;
-        for (size_t i = 0; i < b[92]; ++i) {
-            const size_t pos = table + i*8;
-            const W reg = load<W>(b, pos);
-            require(reg != lo + 1);
-            if (reg != lo) continue;
-            require(!found && i+1 < b[92] && load<W>(b, pos+8) == lo + 1);
-            found = load<W>(b, pos+4) == low && load<W>(b, pos+12) == high;
-            require(found);
-            ++i;
-        }
-        require(found && result.empty());
-        auto code = std::ranges::find(capture.resources, base, &gpu::Resource::address);
-        require(code != capture.resources.end() && code->bytes.size() == length);
-        result = Bytes(code->bytes).subspan(entry-base);
+    const auto stage = primitive ? gpu::IndexedProgramStage::primitive : gpu::IndexedProgramStage::pixel;
+    const W reg = gpu::indexed_program_register(stage);
+    try {
+        return gpu::bind_indexed_program(capture.resources, stage, get(sh, reg), get(sh, reg+1)).instructions();
+    } catch (const gpu::Error& error) {
+        if (std::string_view(error.reason) != "invalid_indexed_program") throw;
+        throw std::runtime_error("unsupported_scoped_indexed_draw");
     }
-    require(!result.empty());
-    return result;
 }
 } // namespace indexed_detail
 

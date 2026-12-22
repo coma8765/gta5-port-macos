@@ -1,5 +1,6 @@
 #include "gpu/indexed_packet.hpp"
 #include "gpu/indexed_queue.hpp"
+#include "gpu/shader/graphics_users.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,44 @@ void selected_indices() {
     reject(raw, 1, UINT32_MAX - 0xfe, "index_overflow");
     const std::vector<uint8_t> too_many(generic_vertex_budget + 1);
     reject(too_many, 1, 0, "index_limit");
+}
+
+void graphics_user_banks() {
+    auto draw = [](std::vector<Word> words) {
+        constexpr auto indices = packet(0x200000, 0x400, 6, 0, 6);
+        words.insert(words.end(), indices.begin(), indices.end());
+        const auto queue = CommandReducer{}.reduce_indexed({words, {}}, 0x100000);
+        return std::get<IndexedDrawStep>(queue.steps.at(0));
+    };
+    // Both stages coexist. A present zero is a value and surplus words
+    // after the count must not be consumed.
+    const auto step = draw({0xc0047600, 0x8b, 0x30004, 0, 42, 77,
+                            0xc0037600, 0x0b, 2, UINT32_MAX, 5});
+    const auto vertex = graphics_users(step, true);
+    const auto pixel = graphics_users(step, false);
+    check(vertex.first_sgpr == 8 && vertex.words == std::vector<Word>{0,42});
+    check(pixel.first_sgpr == 0 && pixel.words == std::vector<Word>{UINT32_MAX});
+    check(graphics_users(draw({0xc0017600, 0x0b, 0}), false).words.empty());
+
+    std::vector<Word> full{0xc0217600, 0x0b, 1u << 27};
+    for (Word i = 0; i < 32; ++i) full.push_back(i + 100);
+    const auto all = graphics_users(draw(full), false);
+    check(all.words.size() == 32 && std::equal(all.words.begin(), all.words.end(), full.begin()+3));
+
+    auto reject = [&](std::vector<Word> words, bool primitive, std::string_view reason, Word reg) {
+        const auto bad = draw(words);
+        try { (void)graphics_users(bad, primitive); }
+        catch (const Error& e) {
+            check(e.reason == reason && e.offset == words.size()+10 && e.address == reg);
+            return;
+        }
+        throw std::runtime_error("accepted invalid stage users");
+    };
+    reject({0xc0017600, 0x4b, 0}, true, "missing_stage_user_count", 0x2c8b);
+    reject({0xc0017600, 0x0b, 0x08000002}, false, "stage_user_count_overflow", 0x2c0b);
+    reject({0xc0017600, 0x8b, 0x10000000}, true, "shared_vgpr_not_supported", 0x2c8b);
+    reject({0xc0027600, 0x0b, 6, 9, 0xc0017600, 0x0e, 5}, false, "missing_stage_user_word", 0x2c0d);
+    reject({0xc0017600, 0x8b, 2, 0xc0017600, 0x0c, 9}, true, "missing_stage_user_word", 0x2c8c);
 }
 
 void indexed_queue() {
@@ -109,6 +148,7 @@ void indexed_queue() {
 
 int main() {
     selected_indices();
+    graphics_user_banks();
     indexed_queue();
     constexpr Address limit = Address{1} << 48;
     std::array<Word,33> stream{};

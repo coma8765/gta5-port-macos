@@ -289,6 +289,10 @@ if(BUILD_TESTING)
     target_link_libraries(gpu_indexed_packet_test PRIVATE ps5_gpu)
     add_test(NAME gpu.indexed_packet COMMAND gpu_indexed_packet_test)
 
+    add_executable(gpu_indexed_program_test ../../tests/gpu/indexed_program.cpp)
+    target_link_libraries(gpu_indexed_program_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.indexed_program COMMAND gpu_indexed_program_test)
+
     add_executable(gpu_generic_frame_policy_test ../../tests/gpu/generic_frame_policy.cpp)
     target_link_libraries(gpu_generic_frame_policy_test PRIVATE ps5_gpu)
     add_test(NAME gpu.generic.frame_policy COMMAND gpu_generic_frame_policy_test)

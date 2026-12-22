@@ -5,6 +5,7 @@
 
 #include "gpu/commands.hpp"
 #include "gpu/shader/fragment_resource.hpp"
+#include "gpu/shader/graphics_users.hpp"
 #include "gpu/submission.hpp"
 
 #include <algorithm>
@@ -127,23 +128,21 @@ std::uint32_t require_context(const CommandEvent& draw, std::uint32_t offset) {
     return *value;
 }
 std::uint32_t require_user_count(const CommandEvent& draw, std::uint32_t register_offset) {
-    const auto value = draw.get(0x2c00u + register_offset);
-    if (!value) throw std::runtime_error("missing_fragment_user_count");
-    const auto count = ((*value >> 1u) & 0x1fu) | (((*value >> 27u) & 1u) << 5u);
-    if (count > 32u) throw std::runtime_error("stage_user_count_overflow");
-    if ((*value >> 28u) != 0u) throw std::runtime_error("shared_vgpr_not_supported");
-    return count;
+    try {
+        return ps5::gpu::graphics_user_detail::count(draw.state, draw.offset, register_offset);
+    } catch (const ps5::gpu::Error& e) {
+        if (std::string_view(e.reason) == "missing_stage_user_count")
+            throw std::runtime_error("missing_fragment_user_count");
+        throw std::runtime_error(e.reason);
+    }
 }
 
 std::vector<std::uint32_t> user_words(const CommandEvent& draw, std::uint32_t base, std::uint32_t count) {
-    std::vector<std::uint32_t> words;
-    words.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const auto value = draw.get(0x2c00u + base + i);
-        if (!value) throw std::runtime_error("missing_stage_user_word");
-        words.push_back(*value);
+    try {
+        return ps5::gpu::graphics_user_detail::read(draw.state, draw.offset, base, count);
+    } catch (const ps5::gpu::Error& e) {
+        throw std::runtime_error(e.reason);
     }
-    return words;
 }
 std::vector<std::uint32_t> words_from(const Resource& resource) {
     if (resource.bytes.size() % sizeof(Word) != 0) throw std::runtime_error("unaligned_shader_code");

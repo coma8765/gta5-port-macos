@@ -16,6 +16,10 @@ display properties unchanged.
   without a display registration. `OrderedFrameReplay` adds the flip,
   registration and final writer checks. Both use the same surface history.
   Plan completion alone never authorizes a guest write or queue retirement.
+- `bind_indexed_program` checks relocated header sections, register pairs
+  and the selected code allocation. `graphics_users` reads the declared
+  nonlegacy primitive or pixel register bank. A matching header alone
+  provides no proof of live ownership or shader execution.
 - `native_metal_stage.hpp` checks Metal entry points and builds pipelines
   for both compiled artifacts and translated modules. Each caller remains
   responsible for its own reflection and binding ABI.
