@@ -69,6 +69,24 @@ printf "%s\\n" "$@"
         (self.root / "index.json").touch()
         (self.root / "prepare_live_shader_handoff.py").touch()
         state = self.root / "state"
+        cmd = [TOOLS / "run_fex_window.sh", self.root, image, self.root, self.root, state]
+        metal = self.root / "Metal bin"
+        metal.mkdir()
+        self.env["METAL_BIN_DIR"] = str(metal)
+        for tool in ("metal", "metallib", "metal-nm"):
+            self.executable("Metal bin/" + tool, "exit 0")
+        missing = subprocess.run(cmd, env=self.env, capture_output=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn(b"air-validate", missing.stderr)
+        self.executable("Metal bin/air-validate", "exit 0")
+        (self.root / "metal-build").mkdir()
+        self.executable("metal-build/translate_stage", "echo expected INPUT.spv >&2; exit 1")
+        old = subprocess.run(cmd, env=self.env, capture_output=True)
+        self.assertNotEqual(old.returncode, 0)
+        self.assertIn(b"--inline-precise", old.stderr)
+        self.assertFalse(state.exists())
+        self.executable("metal-build/translate_stage",
+                        '[[ $5 == --inline-precise && $6 == --scalar-regions ]] && echo unsupported_stage >&2; exit 1')
         for _ in range(2):
             subprocess.run([TOOLS / "run_fex_window.sh", self.root, image, self.root, self.root, state],
                            env=self.env, check=True, capture_output=True)

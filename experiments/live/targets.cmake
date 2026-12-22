@@ -144,6 +144,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
                             TIMEOUT 10 SKIP_RETURN_CODE 77)
     endif()
 
+    add_executable(live_shader_queue_test tests/live/shader_queue.cpp)
+    target_compile_features(live_shader_queue_test PRIVATE cxx_std_20)
+    add_test(NAME live.shader.queue COMMAND live_shader_queue_test)
+    set_tests_properties(live.shader.queue PROPERTIES TIMEOUT 15)
+
     add_executable(ps5_live experiments/live/main.cpp experiments/live/progression.mm)
     target_link_libraries(ps5_live PRIVATE live_session ZLIB::ZLIB "-framework Foundation")
     # A partial rebuild of the runner must also relink the worker and controls.

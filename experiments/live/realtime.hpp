@@ -19,6 +19,9 @@ struct RealtimeSubmission {
     bool after_suspend;
     const Result& result;
     const gpu::metal::AdmittedFrame* admitted{};
+    // Async shader jobs may outlive replay on cancellation. Share the
+    // immutable deferred snapshot, never a guest memory span.
+    std::shared_ptr<const Result> snapshot{};
 };
 
 struct RealtimeResource {
@@ -51,6 +54,7 @@ struct RealtimeCompletion {
     bool split{};
     uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
     DisplayFrame display{};
+    uint64_t shader_wait_us{};
 };
 
 // Called on a serial worker. The submission and its bytes remain valid until
@@ -71,7 +75,7 @@ struct RealtimeFrameTiming {
     uint64_t join_ns{};
     uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
     DisplayFrame display{};
-    uint64_t shader_prepare_us{};
+    uint64_t shader_prepare_us{}, shader_wait_us{};
 };
 using RealtimeFrameObserver = std::function<void(const RealtimeFrameTiming&, std::span<const uint8_t>, const Result&)>;
 

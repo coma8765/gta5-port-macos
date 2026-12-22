@@ -5,6 +5,7 @@
 #include "window_export.hpp"
 #include "window_shader_store.hpp"
 #include "shader_projection.hpp"
+#include "shader_queue.hpp"
 #include "progression.hpp"
 #include "../gpu/realtime_shader_cache.hpp"
 #include "../gpu/realtime_shader_request.hpp"
@@ -25,6 +26,12 @@ uint64_t monotonic_ns() {
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+struct ShaderPhase {
+    uint64_t& total;
+    uint64_t start = monotonic_ns();
+    ~ShaderPhase() { total += monotonic_ns() - start; }
+};
+
 class Renderer {
     gpu::RealtimeShaderCache shaders;
     gpu::PersistentOrderedReplay replay;
@@ -38,16 +45,121 @@ class Renderer {
     bool preparing;
     std::vector<Artifact> bindings;
 
-    // Only called by the preparation worker. The replay worker receives a
-    // complete binding vector at handoff and never touches the mutable cache.
+    struct Pack {
+        std::vector<Artifact> artifacts;
+        bool projected{};
+    };
+    struct ShaderResult {
+        std::shared_ptr<const Pack> pack;
+        size_t index;
+    };
+    using Queue = ShaderQueue<ShaderResult>;
+    using ShaderFuture = Queue::ShaderFuture;
+    std::vector<ShaderFuture> pending;
+    std::future<size_t> startup;
+    uint64_t frames{}, hits{}, restored{}, range_hits{}, lookup_ns{}, restore_ns{}, wait_ns{};
+    // Destroy first: all job captures must be released before the exporter.
+    Queue queue;
+
+    struct ColdFrame {
+        std::shared_ptr<const Result> result;
+        std::vector<gpu::CommandEvent> draws;
+        std::vector<size_t> missing;
+        std::stop_token cancel;
+        uint64_t queued;
+    };
+
+    // The compilation worker owns the cache from enqueue until its last
+    // promise is fulfilled. Only immutable bindings reach the replay thread.
+    std::vector<ShaderResult> compile(const ColdFrame& job, std::span<const size_t> unique,
+                                      std::stop_token shutdown) {
+        std::stop_source cancellation;
+        auto cancel = [&] { cancellation.request_stop(); };
+        std::stop_callback on_shutdown(shutdown, cancel);
+        std::stop_callback on_cancel(job.cancel, cancel);
+        auto stop = cancellation.get_token();
+        if (stop.stop_requested()) throw std::runtime_error("cancelled");
+        const auto start = monotonic_ns();
+        const auto& capture = *job.result->submission_for_file();
+        const auto seq = std::to_string(capture.sequence);
+        std::vector<size_t> missing;
+        for (auto i : unique) missing.push_back(job.missing.at(i));
+        auto source = shader_requests / seq;
+        auto pack = std::make_shared<Pack>();
+        uint64_t export_ns{}, import_ns{};
+        if (missing.size() < job.draws.size()) {
+            try {
+                auto reduced = project_shaders(capture, missing);
+                auto path = shader_requests / "projected" / seq;
+                std::filesystem::create_directories(path);
+                const auto bytes = gpu::encode_submission(reduced);
+                gpu::save_capture((path / "frame.ps5s").c_str(), bytes);
+                {
+                    ShaderPhase phase{export_ns};
+                    exporter.run(path, stop, true);
+                }
+                ShaderPhase importing{import_ns};
+                auto selected = gpu::import_realtime_shader_artifacts(reduced, bytes,
+                    (path / "export/frame.json").c_str(), (path / "pack/pack.json").c_str(), nullptr);
+                if (selected.size() != missing.size()) throw std::runtime_error("projection_count");
+                for (size_t i = 0; i < missing.size(); ++i)
+                    gpu::validate_compiled_draw(selected[i].draw, capture, job.draws[missing[i]]);
+                source = path;
+                pack->artifacts = std::move(selected);
+                pack->projected = true;
+            } catch (const gpu::Error& e) {
+                std::clog << "RT_PROJECT_FALLBACK " << seq << ' ' << e.reason << '\n';
+            } catch (const std::runtime_error& e) {
+                if (stop.stop_requested()) throw;
+                std::clog << "RT_PROJECT_FALLBACK " << seq << ' ' << e.what() << '\n';
+            }
+        }
+        if (!pack->projected) {
+            pack->artifacts = request_shaders(*job.result, stop, &export_ns, &import_ns);
+            if (pack->artifacts.size() != job.draws.size()) throw std::runtime_error("shader_draw_count");
+        }
+        auto publish = monotonic_ns();
+        std::vector<ShaderResult> results;
+        std::vector<const gpu::CommandEvent*> admitted;
+        for (size_t i = 0; i < missing.size(); ++i) {
+            const auto ordinal = missing[i];
+            const auto& draw = job.draws[ordinal];
+            auto index = pack->projected ? i : ordinal;
+            const auto& shader = pack->artifacts.at(index);
+            gpu::validate_compiled_draw(shader.draw, capture, draw);
+            shaders.remember(capture, draw, shader);
+            admitted.push_back(&draw);
+            results.push_back({pack, index});
+        }
+        store.remember_batch(source, capture, admitted);
+        const auto done = monotonic_ns();
+        std::fprintf(stderr, "RT_SHADER_PREP %u exported=%zu total=%zu us=%llu over_16ms=%d over_32ms=%d "
+            "queue_us=%llu staging_us=%llu export_us=%llu import_us=%llu publish_us=%llu dedup=%zu projected=%d\n",
+            capture.sequence, pack->artifacts.size(), job.draws.size(), (done-start)/1000,
+            done-start > 16000000, done-start > 32000000, (start-job.queued)/1000,
+            (publish-start-export_ns-import_ns)/1000, export_ns/1000,
+            import_ns/1000, (done-publish)/1000, job.missing.size()-unique.size(), pack->projected);
+        return results;
+    }
+
     void resolve(const RealtimeSubmission& input, std::stop_token stop) {
+        if (startup.valid()) {
+            auto start = monotonic_ns();
+            auto count = startup.get();
+            std::clog << "RT_SHADER_STARTUP published=" << count << " join_us=" << (monotonic_ns()-start)/1000 << '\n';
+        }
+        // One submission may be outstanding. A failed or abandoned replay
+        // must never race cache publication from its last preparation.
+        for (auto& prior : pending) if (prior.valid()) prior.get();
+        pending.clear();
         const auto& capture = input.capture;
-        const auto start = monotonic_ns(), hits = shaders.range_hits();
+        const auto start = monotonic_ns(), before = shaders.range_hits();
         store.drain(shaders);
         gpu::RealtimeShaderCache::Frame frame(shaders, capture);
         std::vector<const gpu::CommandEvent*> draws;
         std::vector<size_t> missing;
         bindings.clear();
+        uint64_t disk{};
         for (const auto& event : input.frame.events) {
             auto* draw = std::get_if<gpu::CommandEvent>(&event);
             if (!draw || draw->kind != gpu::CommandKind::draw) continue;
@@ -55,114 +167,96 @@ class Renderer {
             try {
                 bindings.push_back(frame.bind_for_replay(*draw));
                 store.remember_alias(frame);
+                ++hits;
                 continue;
             } catch (const gpu::Error& error) {
                 if (std::string_view(error.reason) != "realtime_shader_cache_miss") throw;
             }
-            if (store.restore(shaders, capture, *draw)) {
+            auto timestamp = monotonic_ns();
+            bool found = store.restore(shaders, capture, *draw);
+            disk += monotonic_ns() - timestamp;
+            if (found) {
+                ++restored;
                 bindings.push_back(frame.bind_for_replay(*draw));
             } else {
                 missing.push_back(bindings.size());
                 bindings.emplace_back();
             }
         }
-        if (!missing.empty()) {
-            if (!exporter || shader_requests.empty())
-                throw std::runtime_error("realtime_shader_compiler_unavailable");
-            // Export each identical compiler input once. Rebind duplicates
-            // against the real draw after the selected pack has been verified.
-            std::vector<gpu::Snapshot> memory;
-            for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
-            gpu::RealtimeShaderKeys keys(capture, memory);
-            std::map<std::string, size_t> unique;
-            std::vector<std::pair<size_t, size_t>> duplicates;
-            std::erase_if(missing, [&](size_t index) {
-                const auto [it, inserted] = unique.emplace(keys.key(*draws[index]), index);
-                if (!inserted) duplicates.emplace_back(index, it->second);
-                return !inserted;
-            });
-            const auto seq = std::to_string(capture.sequence);
-            auto source = shader_requests / seq;
-            std::vector<Artifact> selected;
-            if (missing.size() < draws.size()) {
-                auto project = [&] {
-                    auto reduced = project_shaders(capture, missing);
-                    auto path = shader_requests / "projected" / seq;
-                    std::filesystem::create_directories(path);
-                    const auto bytes = gpu::encode_submission(reduced);
-                    gpu::save_capture((path / "frame.ps5s").c_str(), bytes);
-                    struct Stall {
-                        Window* window;
-                        ~Stall() { if (window) window->shader_stall(false); }
-                    } stall{window};
-                    if (window) window->shader_stall(true);
-                    exporter.run(path, stop, true);
-                    auto result = gpu::import_realtime_shader_artifacts(reduced, bytes,
-                        (path / "export/frame.json").c_str(), (path / "pack/pack.json").c_str(), nullptr);
-                    if (result.size() != missing.size()) throw std::runtime_error("projection_count");
-                    for (size_t i = 0; i < missing.size(); ++i)
-                        gpu::validate_compiled_draw(result[i].draw, capture, *draws[missing[i]]);
-                    source = path;
-                    selected = std::move(result);
-                };
-                try { project(); }
-                catch (const gpu::Error& e) { std::clog << "RT_PROJECT_FALLBACK " << seq << ' ' << e.reason << '\n'; }
-                catch (const std::runtime_error& e) {
-                    if (stop.stop_requested()) throw;
-                    std::clog << "RT_PROJECT_FALLBACK " << seq << ' ' << e.what() << '\n';
-                }
-            }
-            const bool projected = !selected.empty();
-            if (!projected) {
-                auto full = request_shaders(input, stop);
-                // Full exports can contain packet-specific storage proofs.
-                // Keep their exact draw associations even for duplicate keys.
-                for (auto [index, original] : duplicates)
-                    bindings[index] = std::move(full.at(index));
-                duplicates.clear();
-                for (auto ordinal : missing) selected.push_back(std::move(full.at(ordinal)));
-            }
-            for (size_t i = 0; i < missing.size(); ++i) {
-                const auto ordinal = missing[i];
-                const auto& draw = *draws[ordinal];
-                gpu::validate_compiled_draw(selected[i].draw, capture, draw);
-                shaders.remember(capture, draw, selected[i]);
-                store.remember(source, capture, draw);
-                bindings[ordinal] = std::move(selected[i]);
-            }
-            for (auto [index, original] : duplicates) {
-                auto& bound = bindings[index] = bindings[original];
-                bound.draw.packet_word_offset = draws[index]->offset;
-                gpu::validate_compiled_draw(bound.draw, capture, *draws[index]);
-            }
-            const auto elapsed_us = (monotonic_ns() - start) / 1000;
-            std::clog << "RT_SHADER_PREP " << seq << " exported=" << (projected ? missing.size() : draws.size())
-                      << " total=" << draws.size() << " us=" << elapsed_us
-                      << " over_16ms=" << (elapsed_us > 16000) << " over_32ms=" << (elapsed_us > 32000) << '\n';
-        }
-        if (shaders.range_hits() != hits)
-            std::clog << "RT_SHADER_RANGES " << capture.sequence << ' ' << shaders.range_hits()-hits << '\n';
+        ++frames;
+        lookup_ns += monotonic_ns() - start - disk;
+        restore_ns += disk;
+        const auto ranges = shaders.range_hits() - before;
+        range_hits += ranges;
+        if (ranges) std::clog << "RT_SHADER_RANGES " << capture.sequence << ' ' << ranges << '\n';
+        if (missing.empty()) return;
+        if (!exporter || shader_requests.empty()) throw std::runtime_error("realtime_shader_compiler_unavailable");
+
+        auto job = std::make_shared<ColdFrame>();
+        job->result = input.snapshot ? input.snapshot : std::make_shared<Result>(input.result);
+        job->cancel = stop;
+        for (auto draw : draws) job->draws.push_back(*draw);
+        job->missing = std::move(missing);
+        std::vector<gpu::Snapshot> memory;
+        for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+        gpu::RealtimeShaderKeys identify(capture, memory);
+        Queue::ShaderRequest request;
+        // The result may carry packet-specific storage proofs. Share futures
+        // only within this immutable submission, cache proven code across frames.
+        for (auto ordinal : job->missing)
+            request.keys.push_back(std::to_string(capture.sequence) + ":" + identify.key(*draws[ordinal]));
+        request.prepare = [this, job](auto indices, auto shutdown) { return compile(*job, indices, shutdown); };
+        pending.resize(draws.size());
+        job->queued = monotonic_ns();
+        auto futures = queue.prepare_async(std::move(request));
+        for (size_t i = 0; i < futures.size(); ++i) pending[job->missing[i]] = std::move(futures[i]);
     }
 
-    std::vector<gpu::OrderedReplayArtifact> request_shaders(const RealtimeSubmission& input, std::stop_token stop) {
+    Artifact bind(const ShaderFuture& future, const gpu::SubmissionCapture& capture,
+                  const gpu::CommandEvent& draw, size_t ordinal) {
+        const auto start = monotonic_ns();
+        if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            if (window) window->shader_stall(true);
+            future.wait();
+            if (window) window->shader_stall(false);
+            const auto elapsed = monotonic_ns()-start;
+            wait_ns += elapsed;
+            std::clog << "RT_SHADER_WAIT " << capture.sequence << " us=" << elapsed/1000 << '\n';
+        }
+        const auto& ready = future.get();
+        // A full export retains per-packet proof associations, including
+        // duplicate keys. Projected exports contain no storage proofs.
+        auto result = ready.pack->artifacts.at(ready.pack->projected ? ready.index : ordinal);
+        if (ready.pack->projected) result.draw.packet_word_offset = draw.offset;
+        gpu::validate_compiled_draw(result.draw, capture, draw);
+        return result;
+    }
+
+    std::vector<Artifact> request_shaders(const Result& result, std::stop_token stop,
+                                          uint64_t* export_ns = nullptr, uint64_t* import_ns = nullptr) {
         struct Stall {
             Window* window;
             ~Stall() { if (window) window->shader_stall(false); }
-        } stall{window};
-        if (window) window->shader_stall(true);
-        const auto path = shader_requests / std::to_string(input.capture.sequence);
-        record_live_submission(shader_requests, input.result);
+        } stall{preparing ? nullptr : window};
+        if (stall.window) stall.window->shader_stall(true);
+        const auto& capture = *result.submission_for_file();
+        const auto path = shader_requests / std::to_string(capture.sequence);
+        record_live_submission(shader_requests, result);
         const std::array<uint8_t, 2> ready{'1', '\n'};
         gpu::save_capture((path / "ready").c_str(), ready);
-        std::clog << "RT_SHADER_REQUEST " << input.capture.sequence << '\n' << std::flush;
+        std::clog << "RT_SHADER_REQUEST " << capture.sequence << '\n' << std::flush;
+        auto begin = monotonic_ns();
         if (exporter) exporter.run(path, stop);
         else gpu::wait_for_shader_export(path, stop, std::chrono::steady_clock::now() + std::chrono::minutes(9));
-        const auto bytes = gpu::encode_submission(input.capture);
+        auto imported = monotonic_ns();
+        if (export_ns) *export_ns += imported-begin;
+        const auto bytes = gpu::encode_submission(capture);
         const auto proof = path / "draw70-storage-proof.json";
-        auto artifacts = gpu::import_realtime_shader_artifacts(input.capture, bytes,
+        auto artifacts = gpu::import_realtime_shader_artifacts(capture, bytes,
             (path / "export/frame.json").c_str(), (path / "pack/pack.json").c_str(),
             std::filesystem::exists(proof) ? proof.c_str() : nullptr);
-        std::clog << "RT_SHADER_READY " << input.capture.sequence << '\n' << std::flush;
+        if (import_ns) *import_ns += monotonic_ns()-imported;
+        std::clog << "RT_SHADER_READY " << capture.sequence << '\n' << std::flush;
         return artifacts;
     }
 
@@ -182,7 +276,20 @@ public:
         if (trace) observer = [trace](auto seq, auto ordinal, auto offset, auto bytes) {
             trace->fragment(seq, ordinal, offset, bytes);
         };
-        if (preparing) store.preload();
+        if (preparing) {
+            store.preload();
+            startup = std::async(std::launch::async, [this] { return store.prewarm(shaders); });
+        }
+    }
+
+    ~Renderer() {
+        if (!preparing) return;
+        queue.shutdown();
+        const auto stats = queue.statistics();
+        std::fprintf(stderr, "RT_SHADER_STATS frames=%llu hits=%llu ranges=%llu restored=%llu unique=%zu "
+            "dedup=%zu completed=%zu failed=%zu peak=%zu lookup_us=%llu restore_us=%llu wait_us=%llu\n",
+            frames, hits, range_hits, restored, stats.submitted, stats.joined, stats.completed,
+            stats.failed, stats.peak, lookup_ns/1000, restore_ns/1000, wait_ns/1000);
     }
 
     void prepare(const RealtimeSubmission& input, std::stop_token stop) { resolve(input, stop); }
@@ -204,12 +311,15 @@ public:
         std::optional<gpu::RealtimeShaderCache::Frame> shader_frame;
         if (!preparing) shader_frame.emplace(shaders, input.capture);
         std::vector<gpu::OrderedReplayArtifact> fresh;
+        const auto prior_wait = wait_ns;
         auto frame = replay.run(input.capture,
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings,
              initial, async_gpu, input.admitted, window != nullptr,
              observer && MenuTrace::detail(input.capture.sequence) ? &observer : nullptr},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 if (preparing) {
+                    if (!pending.empty() && pending.at(ordinal).valid())
+                        return bind(pending[ordinal], input.capture, draw, ordinal);
                     auto& artifact = bindings.at(ordinal);
                     if (artifact.draw.packet_word_offset != draw.offset)
                         throw std::runtime_error("realtime_prepared_draw_order");
@@ -221,13 +331,14 @@ public:
                     if (std::string_view(error.reason) != "realtime_shader_cache_miss") throw;
                     if (shader_requests.empty()) throw std::runtime_error("realtime_shader_compiler_unavailable");
                 }
-                if (fresh.empty()) fresh = request_shaders(input, stop);
+                if (fresh.empty()) fresh = request_shaders(input.result, stop);
                 const auto& artifact = fresh.at(ordinal);
                 gpu::validate_compiled_draw(artifact.draw, input.capture, draw);
                 shaders.remember(input.capture, draw, artifact);
                 return artifact;
             });
         RealtimeCompletion result;
+        result.shader_wait_us = (wait_ns - prior_wait) / 1000;
         result.queue = frame.queue;
         result.sequence = frame.sequence;
         result.flip_handle = frame.flip.handle;
@@ -332,6 +443,7 @@ struct RunTiming {
             << R"(,"join_ns":)" << t.join_ns
             << R"(,"cross_frame":)" << (after_ret < t.join_ns ? "true" : "false")
             << R"(,"shader_prepare_us":)" << t.shader_prepare_us
+            << R"(,"shader_wait_us":)" << t.shader_wait_us
             << R"(,"renderer_us":)" << t.renderer_us << R"(,"gpu_us":)" << t.gpu_us
             << R"(,"guest_writes_us":)" << t.guest_writes_us << R"(,"plan_us":)" << t.plan_us
             << R"(,"encode_us":)" << t.encode_us << R"(,"wait_us":)" << t.wait_us
@@ -424,7 +536,8 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     limits.fast_live_service_ret = true;
     limits.optimize_live_capture = true;
     limits.profile_live_cpu = true;
-    limits.continue_submission = [consumer, timing, cross = options.frame_lag, limit = options.frames](const Result& result, auto& engine, auto stop) {
+    limits.continue_submission = [consumer, timing, cross = options.frame_lag, limit = options.frames,
+                                  startup = options.prepare_shaders && !options.shader_exporter.empty()](const Result& result, auto& engine, auto stop) {
         timing->cpu = result.live_cpu_timing;
         timing->pending_engine = &engine;
         timing->pending_stop = stop;
@@ -433,7 +546,9 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
             const auto seq = result.submission_for_file()->sequence;
             // The menu controls input for the next guest slice. Interactive
             // decisions and the frame limit must be resolved synchronously.
-            const bool defer = cross && seq < limit &&
+            // The initial export can require a full storage proof. Finish
+            // startup before starting the second guest slice's deadline.
+            const bool defer = cross && !(startup && seq == 1) && seq < limit &&
                 (!timing->gameplay || timing->gameplay->can_defer(seq));
             return consumer->submit(result, engine, stop, defer);
         } catch (const std::runtime_error& error) {

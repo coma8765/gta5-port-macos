@@ -567,7 +567,7 @@ struct RealtimeProgression::State {
                 (preparing ? work.prepare_us : work.renderer_us) = us(Clock::now() - start);
             }
             lock.lock();
-            // Handoff only after binding validation. Never publish a partial
+            // Handoff after cache lookup and enqueue. Never publish a partial
             // frame or release the guest write fence on a preparation error.
             if (preparing && !work.error) work.prepared = true;
             else {
@@ -635,7 +635,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     request->admitted.reset(new gpu::metal::AdmittedFrame(capture, frame));
     const auto& submission = request->submission.emplace(RealtimeSubmission{
         capture, registered, frame, attachment, result.draw_inputs->sampled_backings, after_suspend,
-        result, request->admitted.get()});
+        result, request->admitted.get(), request->snapshot});
 
     auto expected = effects(frame, capture);
     const auto final = expected.resources.find(attachment.surface.address);
@@ -707,7 +707,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
                        completed.wait_us, completed.readback_us, completed.gpu_commit_ns,
                        completed.gpu_complete_ns, slot_ticket, wait_ticket, completed.prefix_encode_us, completed.gpu_overlap_us,
                        completed.split, ns(join), completed.terminal_draws,
-                       completed.inline_draws, completed.zero_draws, completed.display, work.prepare_us}, completed.rgba, submission.result);
+                       completed.inline_draws, completed.zero_draws, completed.display, work.prepare_us, completed.shader_wait_us}, completed.rgba, submission.result);
         }
     };
     s.enqueue(request);

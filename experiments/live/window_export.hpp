@@ -9,7 +9,9 @@
 #include <cerrno>
 #include <stop_token>
 #include <sys/wait.h>
-#include <thread>
+#include <cstdio>
+#include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 extern char** environ;
@@ -70,23 +72,27 @@ class WindowExport {
         if (!local) throw std::runtime_error("window_shader_config_write_failed");
         work = std::move(dir);
     }
-public:
-    explicit WindowExport(std::filesystem::path path, bool prepare_shaders = false,
-                          std::filesystem::path shader_store = {})
-        : source(std::move(path)), store(std::move(shader_store)), preparing(prepare_shaders) {}
-    explicit operator bool() const { return !source.empty(); }
+    // One serialized request at a time. Only the worker's stdin inherits the
+    // child socket; the helper moves it to a non-inheritable descriptor.
+    pid_t pid{-1};
+    int channel{-1};
 
-    void run(const std::filesystem::path& frame, std::stop_token stop, bool projected = false) {
-        using namespace std::chrono_literals;
-        if (work.empty()) prepare(projected ? frame.parent_path().parent_path() : frame.parent_path());
-        if (stop.stop_requested()) throw std::runtime_error("cancelled");
+    void shutdown_worker() noexcept {
+        if (channel != -1) ::close(channel);
+        channel = -1;
+        if (pid > 0) {
+            ::kill(-pid, SIGKILL);
+            while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        }
+        pid = -1;
+    }
+
+    void start() {
         std::string python = LIVE_PYTHON, flag = "-B";
-        auto script = (work / "prepare_live_shader_handoff.py").string();
-        auto path = std::filesystem::canonical(frame).string();
-        std::string projection = LIVE_PROJECTION_SCRIPT;
+        auto script = (std::filesystem::path(LIVE_PROJECTION_SCRIPT).parent_path() /
+                       "live_export_worker.py").string();
         auto workspace = work.string();
-        char* args[]{python.data(), flag.data(), projected ? projection.data() : script.data(),
-                     projected ? workspace.data() : path.data(), projected ? path.data() : nullptr, nullptr};
+        char* args[]{python.data(), flag.data(), script.data(), workspace.data(), nullptr};
         posix_spawnattr_t attr;
         if (posix_spawnattr_init(&attr)) throw std::runtime_error("export_spawn_attributes");
         posix_spawn_file_actions_t io;
@@ -94,32 +100,84 @@ public:
             posix_spawnattr_destroy(&attr);
             throw std::runtime_error("export_spawn_actions");
         }
-        pid_t pid{};
-        bool ok = !posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT) &&
+        int pair[2]{-1, -1};
+        int on = 1;
+        pid_t child{};
+        bool ok = !socketpair(AF_UNIX, SOCK_STREAM, 0, pair) &&
+                  !setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) &&
+                  !fcntl(pair[0], F_SETFD, FD_CLOEXEC) &&
+                  !posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT) &&
                   !posix_spawnattr_setpgroup(&attr, 0) &&
-                  !posix_spawn_file_actions_addopen(&io, STDIN_FILENO, "/dev/null", O_RDONLY, 0) &&
-                  !posix_spawn_file_actions_addopen(&io, STDOUT_FILENO, (frame / "shader-export.log").c_str(),
-                                                    O_WRONLY | O_CREAT | O_EXCL, 0600) &&
+                  !posix_spawn_file_actions_adddup2(&io, pair[1], STDIN_FILENO) &&
+                  !posix_spawn_file_actions_addopen(&io, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) &&
                   !posix_spawn_file_actions_adddup2(&io, STDOUT_FILENO, STDERR_FILENO) &&
-                  !posix_spawn(&pid, python.c_str(), &io, &attr, args, environ);
+                  !posix_spawn(&child, python.c_str(), &io, &attr, args, environ);
         posix_spawn_file_actions_destroy(&io);
         posix_spawnattr_destroy(&attr);
-        if (!ok) throw std::runtime_error("export_spawn_failed");
-        const auto deadline = std::chrono::steady_clock::now() + 9min;
-        int status{};
-        for (;;) {
-            const auto child = waitpid(pid, &status, WNOHANG);
-            if (child == pid) break;
-            if (child == -1 && errno != EINTR) throw std::runtime_error("export_wait_failed");
-            if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) {
-                kill(-pid, SIGKILL);
-                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-                throw std::runtime_error(stop.stop_requested() ? "cancelled" : "realtime_export_timeout");
-            }
-            std::this_thread::sleep_for(5ms);
+        if (pair[1] >= 0) ::close(pair[1]);
+        if (!ok) {
+            if (pair[0] >= 0) ::close(pair[0]);
+            throw std::runtime_error("export_spawn_failed");
         }
-        if (!WIFEXITED(status) || WEXITSTATUS(status))
-            throw std::runtime_error("realtime_export_failed");
+        channel = pair[0];
+        pid = child;
+    }
+
+    bool request(const std::string& message, std::stop_token stop) {
+        using namespace std::chrono_literals;
+        const auto deadline = std::chrono::steady_clock::now() + 9min;
+        if (::send(channel, message.data(), message.size(), MSG_DONTWAIT) !=
+            static_cast<ssize_t>(message.size())) throw std::runtime_error("export_send_failed");
+        pollfd io{channel, POLLIN, 0};
+        for (;;) {
+            if (stop.stop_requested()) throw std::runtime_error("cancelled");
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("realtime_export_timeout");
+            const auto ready = ::poll(&io, 1, 20);
+            if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+            char status{};
+            if (ready < 0 || ::recv(channel, &status, 1, MSG_DONTWAIT) != 1 ||
+                (status != 'Y' && status != 'N'))
+                throw std::runtime_error("realtime_export_failed");
+            return status == 'Y';
+        }
+    }
+public:
+    explicit WindowExport(std::filesystem::path path, bool prepare_shaders = false,
+                          std::filesystem::path shader_store = {})
+        : source(std::move(path)), store(std::move(shader_store)), preparing(prepare_shaders) {}
+    WindowExport(const WindowExport&) = delete;
+    WindowExport& operator=(const WindowExport&) = delete;
+    ~WindowExport() { shutdown_worker(); }
+    explicit operator bool() const { return !source.empty(); }
+
+    void run(const std::filesystem::path& frame, std::stop_token stop, bool projected = false) {
+        using namespace std::chrono;
+        if (stop.stop_requested()) throw std::runtime_error("cancelled");
+        if (work.empty()) prepare(projected ? frame.parent_path().parent_path() : frame.parent_path());
+        auto seq = frame.filename().string();
+        auto root = work.parent_path();
+        if (projected) root /= "projected";
+        if (seq.empty() || seq.size() > 20 || seq.find_first_not_of("0123456789") != seq.npos ||
+            std::filesystem::canonical(frame) != root / seq)
+            throw std::runtime_error("invalid_window_shader_frame");
+        const auto begin = steady_clock::now();
+        const bool reused = pid > 0;
+        if (!reused) start();
+        const auto submitted = steady_clock::now();
+        bool ok{};
+        try {
+            ok = request((projected ? "P" : "F") + seq + "\n", stop);
+        } catch (...) {
+            shutdown_worker();
+            throw;
+        }
+        const auto done = steady_clock::now();
+        std::fprintf(stderr, "RT_EXPORT_WORKER sequence=%s projected=%d reused=%d spawn_us=%lld request_us=%lld ok=%d\n",
+                     seq.c_str(), projected, reused,
+                     static_cast<long long>(duration_cast<microseconds>(submitted - begin).count()),
+                     static_cast<long long>(duration_cast<microseconds>(done - submitted).count()), ok);
+        if (!ok) throw std::runtime_error("realtime_export_failed");
     }
 };
 }

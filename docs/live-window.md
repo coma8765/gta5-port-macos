@@ -64,6 +64,13 @@ JOBS=6 tools/build_live_window.sh --fex "$FEX_PREFIX" build-live-fex
 tools/run_fex_window.sh build-live-fex "$IMAGE" "$SHADERS" "$EXPORTER" "$HOME/.ps5-live"
 ```
 
+The launcher checks the trusted exporter's translator and Metal tools before
+opening the window. For a toolchain outside the exporter, set `METAL_BIN_DIR`
+to a stable directory containing `metal`, `metallib`, `metal-nm` and
+`air-validate`. Keep it available throughout play. If the translator rejects
+`--inline-precise --scalar-regions`, [build the current translator](../tools/anyps5/metal/compile-modules.md)
+with target `translate_stage` and use its build directory as `$EXPORTER/metal-build`.
+
 Supply a prepared shader library and a trusted local exporter as described
 below. The exporter can run local code. The launcher enables the primary
 continuous FEX JIT with the [GOAL30 preset](fexcore.md#restored-primary-fex-experiments),
@@ -81,7 +88,7 @@ with the seeding command below.
 ## Shader preparation
 
 Optimized windows and scripted realtime runs with a trusted exporter prepare
-shaders before rendering by default. A window with only a shader library
+shaders asynchronously by default. A window with only a shader library
 can also preload a prepared index. Manual request directories without an
 exporter retain the original full-frame handoff.
 
@@ -114,7 +121,15 @@ build-live-window/ps5_live --window "$IMAGE" --execute-launch \
 ```
 
 The optional store uses absolute paths. It preloads verified packs in the
-background. To start from a completed full-export session, build the
+background, prioritizing recently saved packs. The loader scans up to
+65,536 entries or 4,096 exact records and prewarms up to 2,048 keys from
+512 packs. It keeps up to four validated packs pending. Startup allows
+1.5 seconds for publication while launch proceeds. Remaining admissions
+continue on the preparation thread with a soft 1 ms budget per submission.
+A demand lookup can join an import in progress. Missing, changed or evicted
+packs can still require a cold export.
+
+To start from a completed full-export session, build the
 `realtime_shader_keys` target and run
 
 ```sh
@@ -150,12 +165,22 @@ also requires an explicit [local instruction audit](../tools/anyps5/README.md#re
 All other user words, table contents and program identities still participate
 in matching. The normal range and storage-proof restrictions still apply.
 
-A preparation thread resolves each submission before handing it to Metal.
-For a miss it requests only distinct missing draws, preserving command offsets
-and verifying each selected shader key against the original. A failed projection
-falls back to the original full-frame exporter. Only the original commands
-are rendered. A genuinely new shader can still stall the dependent frame.
-The single outstanding ticket and guest write fences remain in force.
+The preparation thread binds cache hits and submits distinct misses to a
+bounded queue. Repeated keys in one submission share a future. Across
+submissions the GPU cache verifies reuse against the current draw. The
+compiler worker holds an immutable snapshot and prepares a projected pack.
+Replay can proceed until the first missing binding. It waits there for a
+verified result and checks the original packet before use. If projection
+fails, a full export preserves per-packet storage proofs. The single
+outstanding ticket and guest write fences remain in force. With preparation
+and an exporter enabled, the first submission retires before the second
+guest slice starts. This keeps cold startup outside that slice’s deadline.
+Subsequent submissions use the configured frame lag.
+
+One Python handoff worker serves both projected and full requests over a
+private socket. It starts on the first miss and exits with the session.
+Each actual regeneration can still launch downstream compiler tools.
+Each request directory contains its own `shader-export.log`.
 
 Use `--no-shader-prep` without `--shader-store` for the original path.
 Disabling worker optimizations also disables automatic preparation.
@@ -164,9 +189,21 @@ explicit opt-in. Verification mode retains its existing renderer. For
 scripted measurements use the same exporter and requests options with
 `--realtime-gameplay` and `--benchmark-advance` in headless realtime mode.
 Set `PS5_BENCHMARK_FRAME_DIGEST=1` for SHA-256 readback checks from frame 1804.
-Include `shader_prepare_us` alongside `renderer_us` when comparing worker
-times. `RT_SHADER_PREP` reports the number of exported draws and preparation
-time on misses. Measure fresh FPS from completion timestamps.
+Read the following timings from stderr. Measure FPS from completion timestamps.
+
+- `RT_FRAME.shader_prepare_us` covers preparation-thread work through enqueue.
+  `shader_wait_us` measures the time replay blocked on outstanding shader work.
+  It is already included in `renderer_us`.
+- `RT_SHADER_STARTUP` reports keys published during startup and the residual
+  first-submission join time. `RT_SHADER_WAIT` identifies blocked submissions.
+- `RT_SHADER_PREP` includes queue delay separately from worker duration.
+  Staging, export (including retries), import and publication are phases of that duration. The total can
+  overlap replay. `RT_PROJECT_FALLBACK` records a full-export retry.
+- `RT_EXPORT_WORKER` reports process reuse, spawn and request times.
+  Request time includes worker initialization on the first request.
+- `RT_SHADER_STATS` summarizes cache hits (including range hits), store
+  restores, queued unique keys, joined requests, failures, peak pending
+  keys, lookup time, restore time and replay waits.
 
 ## Audio
 
