@@ -49,11 +49,18 @@
 +    return Displacement ? Add(Word, Proven, Displacement) : Proven;
 +  };
    RAMRange Current {};
-@@ -6999,2 +7029,3 @@
+@@ -6998,2 +7028,10 @@
+           return Delta ? Add(Word, Last.Host, Delta) : Last.Host;
++        }
++        if (Proven) {
++          // Attribute the eliminated lookup only to the pointer proof.
++          --Run->RangeElisions;
++#ifdef FEXCORE_CHECKED_VALIDATED_RANGE_V1
++          if (I >= 2 || Prior.Rebased) --Run->ValidatedRangeSites;
++#endif
++          return UseProof();
          }
-+        if (Proven) return UseProof();
-         // No TLB refill, permission change or GPU callback can return to an
-@@ -7072,2 +7103,31 @@
+@@ -7072,2 +7110,31 @@
      }
 +    // Defer substitution until normal field selection. Skipping a full
 +    // probe earlier would leave a stale anchor eligible for later fields.
@@ -85,7 +92,7 @@
 +      return Pointer;
 +    }
      const auto Mirror = Run->DirectPage ? reinterpret_cast<uint64_t>(&Page) : 0;
-@@ -7077,2 +7137,10 @@
+@@ -7077,2 +7144,10 @@
      ++Run->RAMInlineSites;
 +    if (TrackProof) {
 +      // Record the actual pointer on the successful edge, including a
@@ -96,7 +103,7 @@
 +      RAMProofs[0] = {GetCurrentBlock(), Mode, Pointer, Width, Write, Unaligned};
 +    }
      if (Adjacent) return Pointer;
-@@ -7140,2 +7208,3 @@
+@@ -7140,2 +7215,3 @@
    Ref Pointer = Add(Word, Host, Run->DirectPage ? Checked : _Bfe(Word, 12, 0, Checked));
 +  RAMProofCount = 0;
    LastCheckedRAM = {GetCurrentBlock(), CheckedModeAddr, Pointer, Width, Write, Unaligned};
