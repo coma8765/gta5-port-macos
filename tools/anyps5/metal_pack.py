@@ -304,7 +304,7 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
     if constant_fragment_buffers:
         toolchain["fragment_storage"] = "constant_readonly_v1"
     if scalar_regions and inline_precise:
-        toolchain["scalar_regions"] = "guarded_binary32_v1"
+        toolchain["scalar_regions"] = "guarded_binary32_v2"
     toolchain_sha = sha(json_bytes(toolchain))
     artifact_cache = None
     if artifact_cache_dir is not None:
@@ -348,7 +348,10 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 outputs = {"msl": msl, "air": air, "abi": abi}
                 restored = artifact_cache and artifact_cache.restore(inputs, outputs)
                 if not restored:
-                    run(helper, source, stage, msl, abi, *(["--inline-precise"] if inline_precise else []))
+                    options = ["--inline-precise"] if inline_precise else []
+                    if inline_precise and scalar_regions and stage == "fragment":
+                        options.append("--scalar-regions")
+                    run(helper, source, stage, msl, abi, *options)
                 source_text = msl.read_text()
                 bindings = json.loads(abi.read_bytes())
                 if not restored:

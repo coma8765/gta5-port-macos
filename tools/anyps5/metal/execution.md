@@ -138,6 +138,7 @@ Keep all inputs immutable throughout execution, including across stages.
 The default draw rejects unresolved physical addresses, vertex fetches,
 unsupported layouts and unproven wave behavior. Narrow exceptions cover
 uniform ballot tests and a checked fragment kill. Separate opt-in probes
-support [sparse fragment quads](wave-quad.md) and [wave64 vertex capture](wave-dispatch.md)
+support [sparse fragment quads](wave-quad.md), [dense fragment wave64](dense_fragment.md)
+and [wave64 vertex capture](wave-dispatch.md)
 with [checked physical reads](physical-reads.md). A matching readback
 covers only the supplied state and compared outputs.

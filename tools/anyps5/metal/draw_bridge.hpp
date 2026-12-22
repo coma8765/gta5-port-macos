@@ -5,6 +5,7 @@
 #include <type_traits>
 #include "uniform_vote.hpp"
 #include "wave_quad.hpp"
+#include "loop_masks.hpp"
 
 namespace bridge {
 // Only trusted, validated modules. Reject guest address dereferences and
@@ -33,7 +34,9 @@ struct Stage {
     Plan plan;
     unsigned targets;
     bool depth = false;
-    bool quad = false;
+    bool separate_quads = false;
+    bool packed_quads = false;
+    bool vertex_effects = false;
 };
 
 inline unsigned require_interface(spirv_cross::CompilerMSL& compiler, bool vertex, bool quad=false) {
@@ -71,16 +74,44 @@ inline unsigned require_interface(spirv_cross::CompilerMSL& compiler, bool verte
     return count;
 }
 
-inline Stage prepare(id<MTLDevice> device, std::vector<uint32_t> words, bool vertex, int quadBase=-1) {
-    if (quadBase>=0) words=wave_quad(words,quadBase);
-    else check_draw_profile(words);
+inline bool prepare_draw_words(std::vector<uint32_t>& words, int quadBase, bool reference) {
+    if (quadBase < 0) {
+        check_draw_profile(words);
+        return false;
+    }
+    const bool packed = !reference && independent_quads(words);
+    words = wave_quad(words,quadBase,packed);
+    if (packed) simplify_loop_masks(words);
+    return packed;
+}
+
+inline std::string draw_source(spirv_cross::CompilerMSL& compiler, bool packed, int quadBase) {
+    auto source = translate(compiler,false,quadBase<0 || packed);
+    if (packed) {
+        // wave_quad accepts only ballots and proven intra-quad shuffles.
+        // All generated reductions must be quad-local in the packed pass.
+        for (size_t pos=0; (pos=source.find("simd_",pos))!=std::string::npos; pos+=5) {
+            const auto tail = std::string_view(source).substr(pos);
+            if (tail.starts_with("simd_or(")) source.replace(pos,4,"quad");
+            else require_binding(tail.starts_with("simd_is_helper_thread("), "unexpected subgroup operation");
+        }
+    }
+    return source;
+}
+
+inline Stage prepare(id<MTLDevice> device, std::vector<uint32_t> words, bool vertex, int quadBase=-1,
+                     bool reference=false) {
+    const bool packed = prepare_draw_words(words,quadBase,reference);
     spirv_cross::CompilerMSL compiler(words);
     auto targets = require_interface(compiler,vertex,quadBase>=0);
-    auto fn = lower(device,compiler);
+    auto source = draw_source(compiler,packed,quadBase);
+    auto fn = compile_source(device,compiler,source);
     auto plan = reflect(compiler,words);
     require_binding(quadBase<0 || plan.image_output<0, "wave quad image store unsupported");
     require_binding(!plan.kernel, "vertex kernel requires separate dispatch");
-    return {fn,plan,targets,!vertex && plan.image_output < 0 && (!targets || compiler.has_active_builtin(spv::BuiltInFragDepth,spv::StorageClassOutput)),quadBase>=0};
+    const bool depth = !vertex && plan.image_output < 0 &&
+                       (!targets || compiler.has_active_builtin(spv::BuiltInFragDepth,spv::StorageClassOutput));
+    return {fn,plan,targets,depth,quadBase>=0 && !packed,packed,vertex && !independent_quads(words)};
 }
 
 constexpr unsigned extent = 8;
@@ -150,9 +181,9 @@ inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, cons
     auto queue = [device newCommandQueue];
     auto cmd = [queue commandBuffer];
     require_binding(cmd != nil, "allocation failed");
-    // Distinct passes keep the Metal driver from coalescing fragments of
-    // different guest waves. Preserve previously rendered pixels via load.
-    const unsigned step = ps.quad ? 2 : extent;
+    // The reference path isolates each quad with a scissor and attachment loads.
+    const bool separate = ps.separate_quads || (ps.packed_quads && vs.vertex_effects);
+    const unsigned step = separate ? 2 : extent;
     for (unsigned y=0; y<extent; y+=step) for (unsigned x=0; x<extent; x+=step) {
         if ((x || y) && ps.depth) pass.depthAttachment.loadAction = MTLLoadActionLoad;
         if (x || y) for (unsigned i=0; i<ps.targets; ++i)
@@ -164,7 +195,7 @@ inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, cons
         if (store) [enc setFragmentTexture:image atIndex:ps.plan.image_output];
         bind(vs.plan,vb,enc);
         bind(ps.plan,pb,enc);
-        if (ps.quad) [enc setScissorRect:MTLScissorRect{x,y,2,2}];
+        if (separate) [enc setScissorRect:MTLScissorRect{x,y,2,2}];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
     }

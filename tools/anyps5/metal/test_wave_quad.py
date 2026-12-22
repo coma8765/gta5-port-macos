@@ -130,6 +130,9 @@ def main(exe, tool):
                 continue
             if result.returncode:
                 raise RuntimeError(result.stderr)
+            reference = subprocess.run([exe, "--wave-quad-reference", str(base), vs, ps, tmp],
+                                       capture_output=True, check=True)
+            assert result.stdout == reference.stdout
             assert len(result.stdout) == 1024
             for i, value in enumerate(struct.iter_unpack("<4f", result.stdout)):
                 x, y = i % 8, i // 8
@@ -147,6 +150,9 @@ def main(exe, tool):
             result = subprocess.run([exe, "--wave-quad", "32", vs, ps, tmp], capture_output=True)
             if result.returncode:
                 raise RuntimeError(result.stderr)
+            reference = subprocess.run([exe, "--wave-quad-reference", "32", vs, ps, tmp],
+                                       capture_output=True, check=True)
+            assert result.stdout == reference.stdout
             for i,z in enumerate(struct.unpack("<64f", result.stdout)):
                 covered = (i%8 & ~1)+(i//8 & ~1) < 6
                 assert z == (0 if covered and depth>=.5 else 1), (i,z,depth)

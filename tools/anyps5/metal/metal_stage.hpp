@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include "spirv_msl.hpp"
 #include "precise_arithmetic.hpp"
+#include "scalar_product.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -25,7 +26,8 @@ inline std::vector<uint32_t> load_module(const char* file) {
     return words;
 }
 
-inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_vertices = false) {
+inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_vertices = false,
+                             bool optimize_products = true) {
     const auto entries = compiler.get_entry_points_and_stages();
     if (entries.size() != 1) throw std::runtime_error("expected one entry point");
     const auto model = entries.front().execution_model;
@@ -45,7 +47,10 @@ inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_ve
         (capture_vertices || compiler.has_active_builtin(spv::BuiltInSubgroupLocalInvocationId, spv::StorageClassInput));
     options.vertex_for_tessellation = kernel;
     compiler.set_msl_options(options);
-    return inline_precise_arithmetic(compiler.compile());
+    auto source = inline_precise_arithmetic(compiler.compile());
+    if (optimize_products && model == spv::ExecutionModelFragment)
+        source = simplify_loop_products(std::move(source));
+    return source;
 }
 
 inline id<MTLFunction> compile_source(id<MTLDevice> device, spirv_cross::CompilerMSL& compiler,
