@@ -4,6 +4,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_write_set.hpp"
 #include "scoped_graphics.hpp"
+#include "scoped_copy_plan.hpp"
 #include <string_view>
 
 using namespace ps5;
@@ -15,6 +16,7 @@ void check(bool value) {
 }
 
 int main() try {
+    runtime::live_profile::test_scoped_copy_plan();
     constexpr uint64_t page = 0x4000, slot = 0x100000, descriptor = slot + 16;
     constexpr uint64_t base = 0x9000000000, commands = base + page - 8;
     constexpr uint64_t pc = 0x60000000, caller = 0x401000;
@@ -668,6 +670,143 @@ int main() try {
             std::memcpy(expected.data() + (labels - base), &signal, sizeof(signal));
             check(page_bytes() == expected && capture == pristine);
         }
+    }
+    {
+        using namespace runtime::live_profile;
+        constexpr size_t bytes = 4u << 20;
+        constexpr uint64_t image = 0x50000000;
+        store(slot, image);
+        check(!mappings.map(*engine, {.rdi=slot, .rsi=2*bytes, .rdx=0x32, .rcx=0x10, .r8=2*page}, all, all));
+        constexpr std::array<uint32_t,5> stream{0xc0031500,128,128,1,0x41};
+        auto capture = capture_releases(stream, stream.size());
+        const auto raw = std::bit_cast<std::array<uint8_t,16>>(
+            std::array<uint32_t,4>{0x3f800000,0x3f000000,0,0x3f800000});
+        capture.resources.push_back({base + 0xc00, {raw.begin(), raw.end()}});
+        ScopedDispatchState state{};
+        // Assemble a straight-line GFX1010 fixture from instruction fields.
+        auto shift_add = [](uint32_t group, uint32_t local) {
+            return group | ((128u + 3) << 9) | ((256u + local) << 18);
+        };
+        auto move = [](uint32_t dst, uint32_t src) {
+            return (0x3fu << 25) | (dst << 17) | (1u << 9) | src;
+        };
+        std::array<uint32_t, 16> program{
+            0xd7460000u | 4, shift_add(12, 0),
+            0xf4000000u | (10u << 18) | (16u << 6) | (8u / 2), 125u << 25,
+            0xd7460000u | 5, shift_add(13, 1), move(6, 14),
+            0xbf8c0000u | 0xc07f, // wait for scalar loads
+            move(0, 16), move(1, 17), move(2, 18), move(3, 19),
+            0xf0000000u | (8u << 18) | (15u << 8) | (5u << 3), 4,
+            0xbf810000u, 0xdecafbadU // inert allocation tail after S_ENDPGM
+        };
+        std::ranges::copy(program, state.code.begin());
+        state.user = {image >> 8,0xc3800000,0xffc0ff,0xd1b00f2e,0,0x700000,0,0,
+                      0xc00,0x100000 | uint32_t(base >> 32),1,0x4dfac};
+        state.present.fill(true);
+        state.threads = {8,8,1};
+        state.resource2 = 0xb98;
+        auto rejected = [](std::string_view reason, auto op) {
+            try { op(); }
+            catch (const std::runtime_error& e) { check(reason == e.what()); return; }
+            throw std::runtime_error("expected dense store rejection");
+        };
+        for (unsigned i : {0u, 2u, 4u}) {
+            auto bad = state;
+            bad.user[i] ^= 1;
+            ScopedWriteSet journal(*engine, mappings, capture, desc);
+            rejected(i == 4 ? "unsupported_scoped_dense_image" : "invalid_scoped_dense_extent",
+                     [&] { stage_scoped_compute(capture, bad, journal); });
+        }
+        {
+            auto linear = state;
+            linear.user[2] = 0x3fc03f; // 256 x 256
+            linear.user[3] = 0xd0000f2e;
+            auto grid = stream;
+            grid[1] = grid[2] = 32;
+            auto commands = capture_releases(grid, grid.size());
+            commands.resources = capture.resources;
+            ScopedWriteSet writes(*engine, mappings, commands, desc);
+            stage_scoped_compute(commands, linear, writes);
+            constexpr size_t extent = 256 * 256 * 4;
+            std::vector<uint8_t> snapshot(extent + 4);
+            engine->read(image, snapshot);
+            check(std::ranges::all_of(snapshot, [](auto byte) { return byte == 0; }));
+            writes.commit();
+            engine->read(image, snapshot);
+            constexpr uint8_t expected[]{0,128,255,255};
+            for (size_t i = 0; i < extent; ++i) check(snapshot[i] == expected[i % 4]);
+            check(std::ranges::all_of(std::span(snapshot).last(4), [](auto byte) { return byte == 0; }));
+            engine->write(image, std::vector<uint8_t>(extent));
+            linear.user[2] -= 2; // partial row with padding
+            grid[1] = 31;
+            store(dcb, grid);
+            commands.commands.words[1] = grid[1];
+            ScopedWriteSet bad(*engine, mappings, commands, desc);
+            rejected("invalid_scoped_dense_extent", [&] { stage_scoped_compute(commands, linear, bad); });
+            store(dcb, stream);
+        }
+        std::vector<uint8_t> block(bytes);
+        for (bool prior : {false,true}) {
+            ScopedWriteSet journal(*engine, mappings, capture, desc);
+            if (prior) journal.stage_attachment(image, block);
+            else stage_scoped_compute(capture, state, journal);
+            rejected(prior ? "partial_scoped_write_overlap" : "scoped_write_input_alias", [&] {
+                if (prior) stage_scoped_compute(capture, state, journal);
+                else journal.stage_attachment(image, block);
+            });
+            rejected("closed_scoped_write_set", [&] { journal.commit(); });
+        }
+        ScopedWriteSet journal(*engine, mappings, capture, desc);
+        stage_scoped_compute(capture, state, journal);
+        state.user[0] = (image + bytes) >> 8;
+        stage_scoped_compute(capture, state, journal);
+        journal.stage(labels, raw);
+        engine->read(image, block);
+        check(std::ranges::all_of(block, [](auto b) { return !b; }));
+        journal.commit();
+        for (auto at : {image, image + bytes}) {
+            engine->read(at, block);
+            constexpr uint8_t expected[]{0,128,255,255};
+            for (size_t i = 0; i < block.size(); ++i) check(block[i] == expected[i % 4]);
+        }
+        ScopedWriteSet strided(*engine, mappings, capture, desc);
+        strided.stage_strided_fill(image, bytes/256, 256, std::span(raw).first(4));
+        const auto before = block;
+        engine->read(image, block);
+        check(block == before);
+        strided.commit();
+        engine->read(image, block);
+        for (size_t i = 0; i < block.size(); ++i)
+            check(block[i] == (i%256 < 4 ? raw[i%256] : before[i]));
+        ScopedWriteSet collision(*engine, mappings, capture, desc);
+        collision.protect_image(image, bytes);
+        rejected("scoped_write_input_alias", [&] {
+            collision.stage_strided_fill(image, bytes/256, 256, std::span(raw).first(4));
+        });
+        rejected("closed_scoped_write_set", [&] { collision.commit(); });
+
+        constexpr uint64_t slab = services::ScopedVm::base, tile = 65536;
+        services::ScopedVm combined, split;
+        store(slot, slab);
+        check(!combined.reserve(engine->memory(), slot, 2*tile, 0x10, tile));
+        for (uint64_t off : {0ull, 65536ull}) {
+            store(slot, slab + off);
+            check(!split.reserve(engine->memory(), slot, tile, 0x10, tile));
+            check(!mappings.map(*engine, {.rdi=slot, .rsi=tile, .rdx=0x32, .rcx=0x10,
+                                          .r8=(16u << 20) + off}, all, all));
+            ScopedWriteSet denied(*engine, mappings, capture, desc, off ? &split : &combined);
+            rejected("unowned_scoped_fill", [&] {
+                denied.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
+            });
+            rejected("closed_scoped_write_set", [&] { denied.commit(); });
+        }
+        ScopedWriteSet across(*engine, mappings, capture, desc, &combined);
+        across.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
+        across.commit();
+        std::vector<uint8_t> output(2*tile);
+        engine->read(slab, output);
+        for (size_t i = 0; i < output.size(); ++i)
+            check(output[i] == (i%256 < 4 ? raw[i%256] : 0));
     }
     check(!engine->began_execution());
     return 0;

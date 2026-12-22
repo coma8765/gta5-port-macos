@@ -15,6 +15,8 @@
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_indexed.hpp"
+#include "scoped_image_copy.hpp"
+#include "scoped_register_sync.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
@@ -26,6 +28,7 @@
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
 #include "services/game_intent.hpp"
+#include "services/mount.hpp"
 #include "services/save_stat.hpp"
 #include "services/scoped_stat.hpp"
 #include "services/scalar_math.hpp"
@@ -135,7 +138,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     using scoped_detail::check;
     services::ScopedVm vm;
     services::ScopedDirect direct;
-    services::ScopedMap mappings;
+    services::ScopedMap mappings(options.extended_mappings);
     const auto map_direct = [&](const cpu::Registers& args) {
         const auto result = mappings.map(engine, args,
             [&](auto start, auto size) { return vm.contains(start, size); },
@@ -262,8 +265,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto transfer = [&](bool load) {
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
-        if (load) checkpoint::Archive{}.load(options.load, identity, state);
-        else checkpoint::Archive{}.save(options.save, identity, state);
+        checkpoint::Archive archive(options.extended_mappings);
+        if (load) archive.load(options.load, identity, state);
+        else archive.save(options.save, identity, state);
         std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")
                   << std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - start).count()
@@ -508,11 +512,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                                      descriptor, video.blank_handle());
                     } catch (const std::runtime_error& e) {
                         if (compute || std::string_view(e.what()) != "unsupported_scoped_submission") throw;
-                        if (!video.fresh_graphics()) {
+                        if (!video.fresh_graphics() && matches_scoped_register_sync(capture)) {
+                            result = execute_scoped_register_sync(engine, mappings, capture, queue_registers,
+                                                                  descriptor, clock_ticks);
+                        } else if (!video.fresh_graphics() && matches_scoped_copy(capture)) {
+                            graphics = true;
+                            result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
+                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
+                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                                });
+                        } else if (!video.fresh_graphics()) {
+                            graphics = true;
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                                 capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
                                     return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr);
+                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
                         } else {
@@ -529,8 +543,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             journal.commit();
                             video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
                             result = pending_flip.sync;
+                            graphics = true;
                         }
-                        graphics = true;
                     }
                     if (result.blank_flip) video.retire_blank(counter.read());
                     progress.retired_releases += result.releases;
@@ -560,6 +574,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     else value = network.dispatch(nid, memory, regs, context.error_slot, web);
                     break;
                 case ExtendedService::media:
+                    if (nid == services::media_savedialog_nids[1]) {
+                        value = dialogs.save(nid, modules.loaded(services::ScopedDialogs::save_module_id));
+                        break;
+                    }
                     value = media.dispatch(nid, memory, regs, intent.is_initialized(),
                                            ajm.valid_context(uint32_t(regs.rdi)), offline.extra_save.is_initialized());
                     break;
@@ -609,7 +627,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
                 }
                 value = additional.call(entry, engine, thread, regs, !video.validate_wait_vblank(regs.rsi),
-                                        intent, offline.extra_save, false, false, stdout_address);
+                                        intent, offline.extra_save, false, dialogs.save_initialized(), stdout_address);
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs))
                 value = regs.rax;
@@ -640,6 +658,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (!value && !modules.loaded(regs.rdi)) {
                         optional.reset(regs.rdi);
                         media.reset(uint32_t(regs.rdi));
+                        if (regs.rdi == services::ScopedDialogs::save_module_id) dialogs.reset_save();
                         peripherals.reset(regs.rdi);
                         if (regs.rdi == 0xa5) av.reset();
                         guest_dialogs.reset(uint32_t(regs.rdi));
@@ -666,6 +685,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = np.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
                 value = offline.share(nid);
+            else if (b.required.module == "libSceSaveData.native.prx" && nid == services::save_mount_nid)
+                value = offline.mount(engine.memory(), regs);
             else if (b.required.module == "libSceSaveData.native.prx" && std::ranges::count(services::scoped_save_nids, nid))
                 value = offline.save(nid);
             else if (b.required.module == "libSceNpUniversalDataSystem.prx")
@@ -905,8 +926,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
                 progress.fill_bytes = 0;
             } else if (b.required.module == "libc.prx" && nid == services::memcpy_nid &&
-                       regs.rdx > (1u << 20) && mappings.owns_virtual(regs.rdi, regs.rdx) &&
-                       mappings.owns_virtual(regs.rsi, regs.rdx)) {
+                       regs.rdx > (1u << 20) && mappings.covers_virtual(regs.rdi, regs.rdx) &&
+                       mappings.covers_virtual(regs.rsi, regs.rdx)) {
                 check(vm.contains(regs.rdi, regs.rdx) && vm.contains(regs.rsi, regs.rdx),
                       "cross_reservation_copy");
                 value = mappings.copy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
@@ -937,7 +958,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = services::scoped_printf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {
                 const auto [base, exponent] = engine.scalar_args(thread);
-                engine.set_scalar_result(thread, services::guest_powf(base, exponent));
+                engine.set_scalar_result(thread, services::scoped_powf(base, exponent));
                 value = regs.rax;
             } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
                 value = regs.rax;
@@ -947,7 +968,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = system.get(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
                 value = scoped_system_param(engine.memory(), uint32_t(regs.rdi), regs.rsi);
-            } else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
+            } else if (services::save_dialog_initialize_binding(b, pc) || services::save_dialog_update_binding(b, pc))
+                value = dialogs.save(nid, modules.loaded(services::ScopedDialogs::save_module_id));
+            else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
                 switch (regs.rdi) {

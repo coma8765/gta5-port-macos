@@ -15,6 +15,34 @@ void require(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
+// The verified mask shaders load different float4 descriptor ranges.
+// Repack only the consumed lanes, with a separate variant selector.
+struct MaskParameters {
+    std::array<float,4> shape{};
+    std::array<float,4> tint{1,1,1,0};
+    std::array<float,4> blue{}, base{}, red{};
+};
+MaskParameters mask_parameters(std::span<const uint8_t> bytes) {
+    MaskParameters result;
+    if (bytes.size() == 144) {
+        // Two scalar x8 reads at 0x20 and 0x50. Fourth lanes and the
+        // final two words are unused by the fragment program.
+        std::memcpy(result.blue.data(), bytes.data() + 32, 12);
+        std::memcpy(result.base.data(), bytes.data() + 48, 12);
+        std::memcpy(result.red.data(), bytes.data() + 80, 12);
+        std::memcpy(result.shape.data(), bytes.data() + 96, 8);
+        result.tint[3] = 2;
+    } else if (bytes.size() == 96) {
+        std::memcpy(result.shape.data(), bytes.data() + 40, 12);
+        std::memcpy(result.tint.data(), bytes.data() + 16, 12);
+        result.tint[3] = 1;
+    } else {
+        require(bytes.size() == 64, "invalid_indexed_mask");
+        std::memcpy(result.shape.data(), bytes.data() + 8, 16);
+    }
+    return result;
+}
+
 void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw> draws) {
     require(width && height && width <= 16384 && height <= 16384 &&
             uint64_t(width) * height <= (64u << 20), "invalid_indexed_extent");
@@ -23,18 +51,20 @@ void validate(uint32_t width, uint32_t height, std::span<const ScopedIndexedDraw
     for (const auto& draw : draws) {
         const bool mask = !draw.coverage.empty();
         require(draw.matrix.size() == 64 && draw.controls.size() == (mask ? 32 : 16) &&
-                draw.rgba.size() == (mask ? scoped_mip_bytes : 4) &&
+                draw.rgba.size() == (draw.coverage.size() == 144 ? scoped_small_mip_bytes :
+                                     draw.coverage.size() == 96 ? scoped_rect_mip_bytes : mask ? scoped_mip_bytes : 4) &&
                 !draw.vertices.empty() && draw.vertices.size() % 40 == 0 &&
                 !draw.indices.empty() && draw.indices.size() % 3 == 0, "invalid_indexed_inputs");
         if (mask) {
-            require(&draw != &draws.front() && draw.coverage.size() == 64, "invalid_indexed_mask");
+            require(&draw != &draws.front(), "invalid_indexed_mask");
             float effect;
             std::memcpy(&effect, draw.controls.data() + 16, 4);
             require(effect == 0, "unsupported_indexed_effect");
-            std::array<float,4> shape{};
-            std::memcpy(shape.data(), draw.coverage.data() + 8, 16);
-            for (float f : shape) require(std::isfinite(f), "invalid_indexed_mask");
-            require(shape[0] > 0 && draw.rgba.size() <= remaining, "invalid_indexed_mask");
+            const auto params = mask_parameters(draw.coverage);
+            for (auto lanes : {params.shape, params.tint, params.blue, params.base, params.red})
+                for (float f : lanes) require(std::isfinite(f), "invalid_indexed_mask");
+            require((draw.coverage.size() == 144 || params.shape[0] > 0) &&
+                    draw.rgba.size() <= remaining, "invalid_indexed_mask");
             remaining -= draw.rgba.size();
         }
         require(draw.vertices.size() <= remaining &&
@@ -129,15 +159,33 @@ fragment float4 modulate(Varyings v [[stage_in]], constant float4& control [[buf
 }
 
 fragment float4 coverage_mask(Varyings v [[stage_in]], constant float4& control [[buffer(0)]],
-                              constant float4& p [[buffer(1)]], texture2d<float> image [[texture(0)]],
+                              constant float4* params [[buffer(1)]], texture2d<float> image [[texture(0)]],
                               sampler filtering [[sampler(0)]]) {
     #pragma clang fp contract(off)
     float2 uv = v.uv.xy * v.uv.zw;
-    float sampleRed = image.sample(filtering, uv).r;
-    float mid = p.z + 0.5f * (p.y - p.z);
-    float lo = p.x - mid;
-    float coverage = uv.y <= p.w ? sampleRed : (sampleRed + lo) / ((p.x + mid) + lo);
-    float3 c = v.tint.rgb;
+    float3 texel = image.sample(filtering, uv).rgb;
+    float4 p = params[0];
+    float4 tint = params[1];
+    float coverage;
+    float3 c;
+    if (tint.w == 2.0f) {
+        // V_SIN_F32 consumes turns. Retain the guest's phase, conversion
+        // and log floor before scaling the larger of the red/green masks.
+        float turns = (6.2831854820251465f * uv.x + 4.71238899230957f) * 0.15915493667125702f;
+        float wave = fma(sinpi(2.0f * turns), 0.5f, 0.5f);
+        float power = exp2(p.x * log2(max(1.0e-6f, wave)));
+        coverage = max(texel.r, texel.g) * ((1.0f - p.y) * power + p.y);
+        float3 base = params[3].rgb;
+        float3 first = texel.b * (params[2].rgb - base) + base;
+        c = v.tint.rgb * max(float3(0), first + (params[4].rgb - first) * texel.r);
+    } else {
+        float mid = p.z + 0.5f * (p.y - p.z);
+        float lo = p.x - mid;
+        float denominator = (p.x + mid) + lo;
+        coverage = tint.w != 0 ? (texel.r + lo) * (1.0f / denominator)
+                               : (uv.y <= p.w ? texel.r : (texel.r + lo) / denominator);
+        c = v.tint.rgb * max(tint.rgb, float3(0));
+    }
     if (control.w != 1.0f) c = saturate(control.w * (c - 0.25f) + 0.25f);
     if (control.y != 1.0f)
         c = float3(encode_channel(c.r, control.x), encode_channel(c.g, control.x),
@@ -206,13 +254,15 @@ struct Pipeline {
                                            options:MTLResourceStorageModeShared];
         require(indices && vertices, "indexed_buffer_unavailable");
         const bool mask = !draw.coverage.empty();
-        auto image = mask ? texture(MTLPixelFormatBGRA8Unorm_sRGB, 512, 512, MTLTextureUsageShaderRead)
+        const unsigned imageWidth = draw.coverage.size() == 144 ? 128 : 512;
+        const unsigned imageHeight = draw.coverage.size() == 96 ? 256 : imageWidth;
+        auto image = mask ? texture(MTLPixelFormatBGRA8Unorm_sRGB, imageWidth, imageHeight, MTLTextureUsageShaderRead)
                           : texture(MTLPixelFormatRGBA8Unorm, 1, 1, MTLTextureUsageShaderRead);
         if (mask) {
-            for (unsigned level = 0; level < 10; ++level) {
+            for (unsigned level = 0; level < image.mipmapLevelCount; ++level) {
                 auto bytes = scoped_mip_level(draw.rgba, level);
-                const auto edge = 512u >> level;
-                [image replaceRegion:MTLRegionMake2D(0, 0, edge, edge) mipmapLevel:level
+                const auto edge = imageWidth >> level;
+                [image replaceRegion:MTLRegionMake2D(0, 0, edge, std::max(1u, imageHeight >> level)) mipmapLevel:level
                            withBytes:bytes.data() bytesPerRow:4*edge];
             }
         } else {
@@ -231,7 +281,8 @@ struct Pipeline {
         [encoder setRenderPipelineState:(mask ? maskState : state)];
         if (mask) {
             [encoder setFragmentSamplerState:filtering atIndex:0];
-            [encoder setFragmentBytes:draw.coverage.data()+8 length:16 atIndex:1];
+            const auto params = mask_parameters(draw.coverage);
+            [encoder setFragmentBytes:&params length:sizeof(params) atIndex:1];
         }
         [encoder setViewport:MTLViewport{0, 0, double(target.width), double(target.height), 0, 1}];
         [encoder setScissorRect:MTLScissorRect{0, 0, target.width, target.height}];

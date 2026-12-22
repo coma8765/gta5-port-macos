@@ -2,6 +2,8 @@
 #include "../gpu/scoped_mip.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
+#include "scoped_extra_inputs.hpp"
+#include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include <string_view>
 #include "gpu/tiled.hpp"
@@ -57,6 +59,8 @@ class Snapshotter {
     size_t fork_budget = 1u << 20; // aggregate register entries copied
     const gpu::OfflineDisplay* display;
     bool indexed_inputs = false;
+    bool copy_inputs = false;
+    size_t feedback_draw{}, feedback_copy{};
     CapturedResources result;
     size_t indirect_budget = 4ull << 20;
     std::set<Address> active_buffers;
@@ -286,6 +290,45 @@ class Snapshotter {
     void bindings(const Registers& state, bool compute, Word count = 0) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
+        if (copy_inputs && compute) {
+            const auto uniform = at<4>(state.sh, 0x248);
+            const auto target = at<2>(state.sh, 0x24c);
+            if (!uniform || !target) throw std::runtime_error("missing_copy_descriptors");
+            // Overlapping final constant lane and first descriptor word
+            // share a single immutable snapshot in the paused submission.
+            const gpu::Float4Buffer constants(*uniform, 3);
+            fetch(constants.address(), constants.size_bytes());
+            fetch(pointer(*target), 32);
+            return;
+        }
+        if (indexed_inputs && compute) {
+            const auto resource = at<1>(state.sh, 0x213);
+            if (resource && resource->front() == 0x90) {
+                // The eight-word buffer kernels load either one or four
+                // dwords. Never consume stale image words above their bank.
+                const auto pair = at<2>(state.sh, 0x20c);
+                const auto user = at<8>(state.sh, 0x240);
+                if (!pair || !user) throw std::runtime_error("missing_compute_user_data");
+                const auto entry = (pointer(*pair) & 0xffffffffffull) << 8;
+                const auto it = data.find(entry);
+                std::array<Word,scoped_extra_words> code{};
+                if (it == data.end() || it->second.size() < sizeof(code))
+                    throw std::runtime_error("missing_indexed_buffer_program");
+                std::memcpy(code.data(), it->second.data(), sizeof(code));
+                const auto input = scoped_extra_input(code, *user);
+                if (!input) throw std::runtime_error("unsupported_indexed_buffer_program");
+                fetch(input->address, input->bytes);
+                return;
+            }
+            // The first eight image words describe a write-only image. Keep
+            // the float4 read immutable even if it aliases that output.
+            // Full stream observation still snapshots the original image.
+            const auto uniform = at<4>(state.sh, 0x248);
+            if (!uniform) throw std::runtime_error("missing_compute_user_data");
+            const gpu::Float4Buffer constants(*uniform, 1);
+            fetch(constants.load_address<4>(0), 16);
+            return;
+        }
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
             for (Word i = 0; i < 32; i += 4) {
@@ -302,9 +345,15 @@ class Snapshotter {
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
-                } else if (d[3] == 0x90990f2e && bank == 0xc && !i) {
-                    if (auto image = at<8>(state.sh, bank); image && gpu::scoped_mip_descriptor(*image))
-                        fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
+                } else if ((d[3] == 0x90990f2e || d[3] == 0x90970f2e) && bank == 0xc && !i) {
+                    if (auto image = at<8>(state.sh, bank)) {
+                        if (gpu::scoped_mip_descriptor(*image))
+                            fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
+                        else if (gpu::scoped_rect_mip_descriptor(*image))
+                            fetch(Address(d[0]) << 8, gpu::scoped_rect_mip_bytes);
+                        else if (gpu::scoped_small_mip_descriptor(*image))
+                            fetch(Address(d[0]) << 8, gpu::scoped_small_mip_bytes);
+                    }
                     i += 4;
                 } else if (d[3] == 0x90100fac) {
                     if (auto image = at<8>(state.sh, bank + i)) standard_256_image(*image);
@@ -413,7 +462,7 @@ class Snapshotter {
         }
         try {
             gpu::resolve_indexed_attributes(*user, effective,
-                [&](Address a, size_t n) { return fetch(a, n); });
+                [&](Address a, size_t n) { return fetch(a, n); }, gpu::AttributeMetadata::scoped_padding);
         } catch (const gpu::Error& e) {
             // Other vertex layouts remain raw. Propagate capture budget errors.
             const std::string_view reason(e.reason);
@@ -437,6 +486,18 @@ class Snapshotter {
                 if (slot == 0x243) state.index_type = value & 3;
             }
         };
+        // The paired pass reads a texture, writes a linear target and
+        // stores back to the same texture. Its owner verifies those live
+        // ranges in order, outside the immutable display input set.
+        if (feedback_draw && p.data() == submission.commands.words.data() + feedback_draw) {
+            program(state, 8);
+            program(state, 0xc8);
+            return;
+        }
+        if (feedback_copy && p.data() == submission.commands.words.data() + feedback_copy) {
+            program(state, 0x20c);
+            return;
+        }
         switch (op) {
         case 0x20:
             // AnyPS5 Pm4.cpp PredicationBytes. Observe the operand even
@@ -639,7 +700,16 @@ public:
                 const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration)
         : engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration) {}
 
-    CapturedResources indexed_dependencies() {
+    CapturedResources copy_dependencies() {
+        copy_inputs = true;
+        return indexed_dependencies();
+    }
+
+    CapturedResources indexed_dependencies(size_t draw = 0, size_t dispatch = 0) {
+        if (draw >= submission.commands.words.size() || dispatch >= submission.commands.words.size())
+            throw std::runtime_error("invalid_feedback_offsets");
+        feedback_draw = draw;
+        feedback_copy = dispatch;
         // Preserve all reads, including an input that aliases a release label.
         // The write journal must reject such a label before publication.
         indexed_inputs = true;

@@ -164,7 +164,6 @@ struct ScopedQueueRegisters {
         return releases;
     }
 
-private:
     static size_t register_prefix(const gpu::SubmissionCapture& capture, ScopedQueueRegisters& pending) {
         const auto& commands = capture.commands.words;
         if (capture.queue_id != 1 || commands.size() > gpu::max_submission_words) return 0;

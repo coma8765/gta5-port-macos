@@ -25,6 +25,8 @@ struct Fixture {
     Address truncate{};
     size_t calls{};
 
+    AttributeMetadata policy = AttributeMetadata::strict;
+
     IndexedAttributes resolve() {
         calls = 0;
         return resolve_indexed_attributes(user, indices, [&](Address address, size_t size) {
@@ -37,7 +39,7 @@ struct Fixture {
             if (address == metadata) std::memcpy(scratch.data(), attributes.data(), size);
             if (address == descriptor) std::memcpy(scratch.data(), vertex.data(), size);
             return std::span<const uint8_t>(scratch).first(size - (address == truncate));
-        });
+        }, policy);
     }
 
     void reject(std::string_view reason, Address address, size_t expected_calls, size_t offset = 0) {
@@ -61,6 +63,14 @@ int main() try {
     check(result.selected_address == selected && result.selected_bytes == bytes);
     check(result.offsets == std::array<Word, 4>{0, 16, 24, 32});
 
+    Fixture padded;
+    for (size_t i = 0; i < padded.attributes.size(); ++i)
+        padded.attributes[i] |= (0xf8000000u << i);
+    padded.reject("invalid_attribute_metadata", metadata, 1);
+    padded.policy = AttributeMetadata::scoped_padding;
+    const auto scoped = padded.resolve();
+    check(padded.calls == 4 && scoped.offsets == result.offsets && scoped.stream == result.stream &&
+          scoped.selected_address == selected && scoped.selected_bytes == bytes);
     for (const Word capacity : {0u, 9u}) {
         Fixture invalid;
         invalid.vertex[2] = capacity;
@@ -70,6 +80,11 @@ int main() try {
         Fixture invalid;
         invalid.attributes[2] ^= Word{1} << bit;
         invalid.reject("invalid_attribute_metadata", metadata, 1, 2);
+        if (bit <= 26) {
+            invalid.policy = AttributeMetadata::scoped_padding;
+            invalid.attributes[2] |= 0xf8000000u;
+            invalid.reject("invalid_attribute_metadata", metadata, 1, 2);
+        }
     }
     size_t calls = 0;
     for (const auto address : {metadata, descriptor, uniform, selected}) {

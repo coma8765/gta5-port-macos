@@ -112,6 +112,15 @@ snapshots. Limits include 65 CPU contexts, 2 GiB of guest mappings, 131072
 mapping records and a 3 GiB file. Other launch modes keep their existing
 execution paths.
 
+For larger workloads, pass `--extended-mappings` with `--execute-scoped`.
+This raises the direct mapping allowance from 1.5 GiB to 3 GiB and allows
+4 GiB of guest mappings, 262144 mapping records and a 5 GiB archive. The
+host selects these limits on each launch. Earlier compatible checkpoints
+can be used to start an extended run. Supply the option again to restore
+a checkpoint exceeding any default limit. Zero-filled pages still count
+toward the guest memory limit. Allow extra host memory for private copies
+during restore.
+
 A context or packet allocator callback must return before saving. A save
 requested inside such a callback fails with `checkpoint_pending_agc_growth`.
 Select the import that requested growth or a later completed submission.
@@ -141,6 +150,53 @@ compression mask and labels together before advancing the display slot.
 A register-only update followed by releases also publishes its register
 changes only after successful label writes. Draws that require unsupported
 inherited graphics state still fail explicitly.
+
+An indexed pass can begin with independent compute image stores. The
+runtime verifies the registered compute program, grid, complete tile extent
+and float4 input. It fills uniform RGBA8 or BGRA8 textures in shared host
+memory, with a 4 MiB limit per dense image and 8 MiB total. A dispatch
+requires a flush and global acquire. The journal rejects overlapping stores
+and writes that alias a draw input. Compute results, attachment and labels
+commit together. Register restores followed by synchronization and a
+terminal interrupt can complete without counting a flip.
+
+A compute-only graphics submission can also copy between compatible
+single-mip Standard64KB integer images. The runtime validates the registered
+shader, constant range, destination descriptor, bounds and array layer.
+It preserves pixels outside the copy rectangle and tile padding. These
+submissions retire without a display flip.
+
+Independent formatted buffer fills may share a final flush and global
+acquire before indexed drawing. The single-component R32_UINT view writes
+one dword per record even when the shader loads four components. The
+journal preserves record gaps and checks the entire written allocation
+against immutable inputs before publishing the batch.
+
+A bounded offscreen pass accepts a verified full-coverage quad with
+16-bit indices and nearest-clamp sampling of a uniform RG16F texture.
+It applies two independent red-channel masks and scalar adjustments,
+then clamps and rounds the two outputs toward zero in binary16. A
+validated barrier precedes a full linear-to-tiled integer copy. The copy
+uses the newly computed values. Both writes remain pending until the
+display pass succeeds. Nonuniform source textures require a separate
+sampling implementation and fail explicitly.
+
+The indexed renderer matches registered vertex and fragment programs
+before selecting a Metal implementation. Supported masks include 512×512
+and 512×256 images with ten mip levels and a 128×128 palette image with
+eight levels. A valid texture descriptor alone cannot select a shader.
+Unrecognized shader pairs and unsupported effects stop the submission.
+
+Large scoped CPU copies may span adjacent direct mappings. Each operand
+must stay within one reservation and be mapped throughout. The CPU reads
+the source before issuing a single checked write. Overlap, gaps and denied
+access fail without a partial copy.
+
+Scoped save probes use an empty offline store. A valid open for an absent
+slot returns the guest's missing-save error and leaves the output untouched.
+The offline store has zero writable blocks. Create requests return
+`SAVE_DATA_ERROR_NO_SPACE_FS` with the required block count and an empty
+mount point. Restoring a checkpoint does not grant access to host saves.
 
 An explicit submission capture stops before publication. Resource collection
 and write planning are diagnostic in that mode. A raw command buffer can

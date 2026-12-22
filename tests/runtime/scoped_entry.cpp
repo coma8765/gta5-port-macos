@@ -15,6 +15,26 @@ void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
+void mapping_options() {
+    auto parse = [](std::vector<std::string> flags, bool valid) {
+        std::vector<char*> argv(3);
+        for (auto& flag : flags) argv.push_back(flag.data());
+        Checkpoints options;
+        check(options.parse(static_cast<int>(argv.size()), argv.data()) == valid,
+              "unexpected extended mappings parse result");
+        return std::pair{options.extended_mappings, options.enabled()};
+    };
+    constexpr auto flag = "--extended-mappings";
+    check(parse({}, true) == std::pair{false, false}, "extended mappings enabled by default");
+    check(parse({flag}, true) == std::pair{true, false}, "mapping option enabled checkpoints");
+    check(parse({"--checkpoint-load", "previous", flag, "--checkpoint-save", "next",
+                 "--checkpoint-after-submission", "7"}, true) == std::pair{true, true},
+          "lost extended mappings on resume");
+    parse({flag, flag}, false);
+    parse({flag, "1"}, false);
+    parse({flag, "--checkpoint-save", "next"}, false);
+}
+
 void varied_flip_options() {
     auto parse = [](std::vector<std::string> flags, bool valid) {
         std::vector<char*> argv(3);
@@ -434,6 +454,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 }
 
 int main() try {
+    mapping_options();
     varied_flip_options();
     scoped_flip_interval();
     scoped_defaults();

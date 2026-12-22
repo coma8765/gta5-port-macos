@@ -20,45 +20,72 @@ class ScopedMap {
     struct Mapping { uint64_t address, physical, size; uint32_t protection, flags; };
     std::vector<Mapping> mappings;
     uint64_t used{};
+    uint64_t active_budget = budget;
 
     static bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
         return n && m && (a <= b ? b - a < n : a - b < m);
     }
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(mappings, used); }
+    static constexpr uint64_t budget = 1536ull << 20;
+    static constexpr uint64_t extended_budget = 3ull << 30;
+    ScopedMap() = default;
+    explicit ScopedMap(bool extended) : active_budget(extended ? extended_budget : budget) {}
 
-    // Leave the other half of the checkpoint mapping budget for the
-    // executable, stacks, heap and other engine-owned regions.
-    static constexpr uint64_t budget = 1ull << 30;
+    // Keep the vector wire format (count, records, used) while checking the
+    // host-selected limit before allocating any records on restore.
+    template<class A> void checkpoint(A& ar) {
+        uint64_t count = mappings.size(), total = 0, recorded = used;
+        ar(count);
+        if (count > active_budget / page) throw std::runtime_error("checkpoint_map_limit");
+        std::vector<Mapping> staged;
+        if (ar.loading()) staged.resize(count);
+        for (auto& m : ar.loading() ? staged : mappings) {
+            ar(m);
+            if (!m.size || m.size % page || m.size > active_budget - total)
+                throw std::runtime_error("checkpoint_map_limit");
+            total += m.size;
+        }
+        ar(recorded);
+        if (recorded != total) throw std::runtime_error("checkpoint_map_accounting");
+        if (ar.loading()) {
+            mappings.swap(staged);
+            used = recorded;
+        }
+    }
+
     static constexpr uint64_t fill_limit = 128ull << 20;
     uint64_t mapped_bytes() const { return used; }
     std::span<const Mapping> query_mappings() const { return mappings; }
 
     // One heap slab can span multiple adjacent physical allocations.
     // map() forbids virtual overlap, so disjoint intersections must sum
-    // to the entire request. GuestMemory checks all permissions in one write.
-    uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
-        if (!size || size > fill_limit || start > limit - size)
-            throw std::runtime_error("unowned_direct_fill");
+    // to the entire request. The live caller separately verifies that
+    // each operand stays inside one reservation.
+    bool covers_virtual(uint64_t start, uint64_t size) const {
+        if (!size || size > limit || start > limit - size) return false;
         uint64_t covered = 0;
         for (const auto& m : mappings) {
             const auto lo = std::max(start, m.address);
             const auto hi = std::min(start + size, m.address + m.size);
             if (lo < hi) covered += hi - lo;
         }
-        if (covered != size) throw std::runtime_error("unowned_direct_fill");
+        return covered == size;
+    }
+
+    uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
+        if (size > fill_limit || !covers_virtual(start, size))
+            throw std::runtime_error("unowned_direct_fill");
         const std::vector<uint8_t> data(size, static_cast<uint8_t>(value));
         if (memory.write(start, data) != cpu::CopyResult::ok)
             throw std::runtime_error("memset_write_denied");
         return start;
     }
 
-    // Scoped libc memcpy. Each operand must fit a single mapping. Snapshot
+    // Scoped libc memcpy across fully covered virtual ranges. Snapshot
     // the entire source before the one permission-checked destination write.
     uint64_t copy(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t size) const {
-        if (!size || size > fill_limit || dst > limit - size || src > limit - size ||
-            !owns_virtual(dst, size) || !owns_virtual(src, size))
+        if (size > fill_limit || !covers_virtual(dst, size) || !covers_virtual(src, size))
             throw std::runtime_error("unowned_direct_copy");
         if (overlaps(dst, size, src, size)) throw std::runtime_error("overlapping_direct_copy");
         std::vector<uint8_t> snapshot(size);
@@ -141,7 +168,7 @@ public:
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
             return invalid;
-        if (used > budget || length > budget - used) return exhausted;
+        if (used > active_budget || length > active_budget - used) return exhausted;
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
@@ -158,7 +185,7 @@ public:
         // A split or checkpoint restore may have reduced spare capacity.
         if (mappings.size() == mappings.capacity()) {
             try {
-                mappings.reserve(std::min<size_t>(budget / page, 2 * mappings.size() + 1));
+                mappings.reserve(std::min<size_t>(active_budget / page, 2 * mappings.size() + 1));
             } catch (const std::bad_alloc&) {
                 return exhausted;
             }

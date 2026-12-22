@@ -79,7 +79,7 @@ inline uint32_t scoped_divide_bits(uint32_t lhs, uint32_t rhs, uint32_t& mxcsr) 
 // VEX.vvvv. Correct the register form here. The memory form of VADDSS
 // uses vector_step for checked addressing, operand reads and writeback.
 inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t, 4>& op,
-                           bool accelerated, bool scoped_vdivss = false) {
+                           bool accelerated, bool scoped_vdivss, const char*& reason) {
     const int dst = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
     const int lhs = (~op[1] & 120) >> 3;
     const int rhs = op[3] & 7;
@@ -97,8 +97,12 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     void* sources[]{&mxcsr, result.data(), second.data()};
     const bool direct = try_read_scalar_regs(accelerated, uc, mxcsr, lhs, result.data(), rhs, second.data());
     if (!direct && uc_reg_read_batch(uc, inputs, sources, lhs == rhs ? 2 : 3) != UC_ERR_OK) return false;
-    if (checked_divide) {
-        if ((mxcsr & ~0x807fu) != 0x1f80) return false;
+    const bool scoped_add = scoped_vdivss && op[2] == 0x58 && (mxcsr & 0x8040u);
+    if (checked_divide || scoped_add) {
+        if ((mxcsr & ~0x807fu) != 0x1f80) {
+            if (scoped_add) reason = "unsupported_scoped_ss_mxcsr";
+            return false;
+        }
     } else if ((mxcsr & ~63u) != 0x1f80 || std::fegetround() != FE_TONEAREST) return false;
     const auto original = mxcsr;
     const float a = result[0], b = lhs == rhs ? a : second[0];
@@ -106,17 +110,19 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
         result[0] = std::bit_cast<float>(scoped_divide_bits(
             std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b), mxcsr));
     } else if (op[2] == 0x58) {
-        const auto left = std::bit_cast<uint32_t>(a), right = std::bit_cast<uint32_t>(b);
+        auto left = std::bit_cast<uint32_t>(a), right = std::bit_cast<uint32_t>(b);
+        const bool modes = prepare_scoped_ss(scoped_add, mxcsr, left, right);
         auto ordinary = [](uint32_t x) {
             x &= 0x7fffffffu;
             return !x || (x >= 0x00800000u && x < 0x7f800000u);
         };
-        if (!ordinary(left) || !ordinary(right)) {
+        if (modes || !ordinary(left) || !ordinary(right)) {
             // 1*a + b is exactly one rounded addition. Preserve the first
             // NaN payload without asking the host to quiet signaling NaNs.
             uint32_t sum = 0x3f800000;
             if (!fma213_nonfinite(sum, left, right, mxcsr, 0u, 0u) &&
                 !fused_scalar(sum, left, right, mxcsr)) return false;
+            if (modes) finish_scoped_ss(sum, mxcsr, original);
             result[0] = std::bit_cast<float>(sum);
         } else {
             result[0] = a + b;
@@ -161,6 +167,7 @@ struct VexMemory {
         return CopyResult::ok;
     }
     CopyResult read(uint64_t address, std::span<uint8_t> bytes) { return memory.read(address, bytes); }
+    CopyResult probe_write(uint64_t address, size_t size) const { return memory.probe_write(address, size); }
     CopyResult write(uint64_t address, std::span<const uint8_t> bytes) { return memory.write(address, bytes); }
 };
 
@@ -175,12 +182,13 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
     if (op[0] != 0xc5 && op[0] != 0xc4) return delegate;
     if (size == 4 && op[0] == 0xc5 && (op[1] & 7) == 2 && op[3] >= 0xc0 &&
         (op[2] == 0x5e || op[2] == 0x58)) {
-        if (!correct_scalar(uc, pc, op, accelerated, scoped_vdivss))
-            return {0, {}, op[2] == 0x58 ? "unsupported_vaddss" : "unsupported_vdivss"};
+        const char* reason = op[2] == 0x58 ? "unsupported_vaddss" : "unsupported_vdivss";
+        if (!correct_scalar(uc, pc, op, accelerated, scoped_vdivss, reason))
+            return {0, {}, reason};
         return delegate;
     }
     if (op[0] == 0xc4 && op[3] == 0xf7) return bmi_step(uc, memory, pc, size);
-    if (size < op.size()) return vector_step(uc, memory, pc, size, accelerated);
+    if (size < op.size()) return vector_step(uc, memory, pc, size, accelerated, scoped_vdivss);
     // Two-byte VEX register VXORPS, VXORPD and VPXOR with identical
     // sources clear all 256 bits for either vector length.
     if (size == 4 && op[0] == 0xc5 && op[3] >= 0xc0 &&
@@ -196,7 +204,7 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
         return {pc + 4};
     }
     VexMemory checked{memory, pc, op};
-    auto step = vector_step(uc, checked, pc, size, accelerated);
+    auto step = vector_step(uc, checked, pc, size, accelerated, scoped_vdivss);
 #ifdef UC_X86_VEX_HOOK_COMMIT
     // vector_step already committed the result. Suppress the caller's RIP
     // write only when the hook also requested a translation-block exit.

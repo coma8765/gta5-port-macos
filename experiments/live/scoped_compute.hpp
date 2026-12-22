@@ -35,7 +35,7 @@ inline void stage_scoped_compute(const gpu::SubmissionCapture& capture, const Sc
     const auto kind = decode_scoped_extra(state.code);
     const bool rgba = decode_scoped_image_store(state.code);
     if (!rgba && kind == K::unknown) throw std::runtime_error("unsupported_scoped_compute_kernel");
-    const bool buffer = kind == K::buffer_x;
+    const bool buffer = kind == K::buffer_x || kind == K::buffer_xyzw;
     const bool volume = kind == K::volume;
     const size_t count = volume ? 16 : buffer ? 8 : 12;
     for (size_t i = 0; i < count; ++i) require(state.present[i]);
@@ -50,11 +50,29 @@ inline void stage_scoped_compute(const gpu::SubmissionCapture& capture, const Sc
     if (buffer) {
         const uint64_t address = user[0] | (uint64_t(user[1] & 65535) << 32);
         const uint64_t records = uint64_t(p[1]) * 64;
-        require(p[2] == 1 && p[3] == 1 && records <= gpu::max_submission_bytes / 4 &&
-                user[1] >> 16 == 4 && user[2] == records && user[3] == 0x14204 && address % 4 == 0);
+        const uint32_t stride = user[1] >> 16;
+        require(p[2] == 1 && p[3] == 1 && address && address % 4 == 0 &&
+                stride && stride < 0x4000 && !(stride % 4) && user[2] == records &&
+                records <= gpu::max_submission_bytes / stride && user[3] == 0x14204);
+        gpu::check_resource_range(address, records * stride);
+        if (kind == K::buffer_xyzw) {
+            // AnyPS5 7251c7a8 SpirvRuntimeBuffer.cpp formatted stores use
+            // the physical component count. Format 20 is one R32_UINT,
+            // even though all four source registers were loaded.
+            const auto value = scoped_input(capture, input->address, 16);
+            writes.stage_strided_fill(address, records, stride, value.first(4));
+            return;
+        }
+        require(stride == 4);
         const auto scalar = scoped_input_words<1>(capture, input->address);
         std::vector<uint32_t> data(records, scalar[0]);
         writes.stage(address, {reinterpret_cast<const uint8_t*>(data.data()), data.size() * 4});
+        return;
+    }
+    if (rgba && (p[1] > 1 || p[2] > 1)) {
+        const auto raw = scoped_input_words<4>(capture, input->address);
+        const auto [address, data] = encode_dense_image(user.first(8), raw, p[1], p[2], p[3]);
+        writes.stage_dense_image(address, data);
         return;
     }
     if (!volume) {

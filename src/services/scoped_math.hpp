@@ -7,6 +7,17 @@
 #include <string_view>
 
 namespace ps5::services {
+// AnyPS5 7251c7a8 libc/src/Math.cpp, powf_nid_postfix. The scoped
+// finite-result path includes signed zero and negative integer powers.
+inline float scoped_powf(float base, float exponent) {
+    if (!std::isfinite(base) || !std::isfinite(exponent) ||
+        (base == 0 && exponent < 0) || (base < 0 && exponent != std::trunc(exponent)))
+        throw std::runtime_error("unsupported_powf_arguments");
+    const float result = std::pow(base, exponent);
+    if (!std::isfinite(result)) throw std::runtime_error("unsupported_powf_result");
+    return result;
+}
+
 // ps5rs 6122a08e libc.txt. asin, acos, atan, tan, log10, exp2, followed by
 // __isnan, __isfinite, __isnanf, __isfinitef, __isinff and __signbit.
 inline constexpr std::array<std::string_view, 12> scoped_math_nids{

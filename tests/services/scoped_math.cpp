@@ -9,6 +9,21 @@ void check(bool ok, int line = __builtin_LINE()) {
 }
 
 int main() try {
+    using services::scoped_powf;
+    check(scoped_powf(0, 0) == 1 && scoped_powf(0, 0.5f) == 0);
+    check(std::bit_cast<uint32_t>(scoped_powf(-0.f, 3)) == 0x80000000u);
+    check(std::bit_cast<uint32_t>(scoped_powf(-0.f, 2)) == 0);
+    check(scoped_powf(-2, -3) == -0.125f && scoped_powf(-2, 4) == 16);
+    auto reject_power = [](float x, float y, std::string_view reason) {
+        try { scoped_powf(x, y); }
+        catch (const std::runtime_error& e) { check(e.what() == reason); return; }
+        check(false);
+    };
+    reject_power(0, -1, "unsupported_powf_arguments");
+    reject_power(-2, 0.5f, "unsupported_powf_arguments");
+    reject_power(INFINITY, 2, "unsupported_powf_arguments");
+    reject_power(2, NAN, "unsupported_powf_arguments");
+    reject_power(2, 256, "unsupported_powf_result");
     auto engine = cpu::unicorn();
     engine->map(0x100000, 4096, 5);
     const auto thread = engine->create({.rip = 0x100000});

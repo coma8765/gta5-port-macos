@@ -107,7 +107,11 @@ int main() {
         !classify('\r', 9) || !classify(127, 3) || !classify('F', 11) || classify('g', 11) ||
         !classify('_', 8) || memory.reads != before)
         throw std::logic_error("wrong ASCII classification");
-    rejects("unsupported_scoped_wide_character", [&] { classify(128, 9); });
+    for (auto c : {128u, 160u, 255u, 256u, 0x2003u, 0xd800u, 0xffffffffu})
+        for (size_t type = 0; type < sizes.size(); ++type)
+            if (classify(c, type)) throw std::logic_error("non-ASCII guest C class");
+    if (memory.reads != before) throw std::logic_error("wide class accessed memory");
+    rejects("unsupported_scoped_wide_class", [&] { classify(0xffffffff, 14); });
     rejects("unsupported_scoped_wide_class", [&] { classify('X', 14); });
     rejects("unsupported_scoped_wide_class", [&] { classify('X', 0x100000002); });
     rejects("unsupported_scoped_wide", [&] { scoped_wide("unknown", memory, {}); });

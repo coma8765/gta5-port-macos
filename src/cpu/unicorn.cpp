@@ -244,8 +244,10 @@ public:
         return result;
     }
 
+    CopyResult probe_write(uint64_t address, size_t size) const { return validate(address, size, 2); }
+
     CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
-        auto result = validate(address, bytes.size(), 2);
+        auto result = probe_write(address, bytes.size());
         if (result == CopyResult::ok) engine.write(address, bytes);
         return result;
     }
@@ -491,6 +493,10 @@ private:
         switch (map) {
         case 1:
             switch (opcode) {
+            case 0x14: return (op[prefix - 1] & 3) == 0; // VUNPCKLPS
+            case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
+            case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBQ
+            case 0x55: return (op[prefix - 1] & 7) == 4; // VANDNPS YMM
             case 0x54:
                 return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM
             case 0xe6: return (op[prefix - 1] & 3) == 2;
@@ -503,14 +509,14 @@ private:
             case 0x5b: case 0x5f: case 0xc2:
                 return (op[prefix - 1] & 4) != 0;
             case 0x58: case 0x59:
-                if ((op[prefix - 1] & 7) == 2 && op[prefix + 1] < 0xc0) return true;
+                if ((op[prefix - 1] & 7) == 2) return true; // VADDSS/VMULSS including VEX3
                 if ((op[prefix - 1] & 3) <= 1) return true; // VADDPS/PD, VMULPS/PD XMM/YMM
                 if ((op[prefix - 1] & 7) == 3) return true; // VADDSD/VMULSD
                 [[fallthrough]];
             case 0x5e:
                 if ((op[prefix - 1] & 7) == 3) return true; // VDIVSD
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
-            case 0x10: case 0x11: case 0x13: case 0x16: case 0x28: case 0x29:
+            case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x28: case 0x29:
             case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:
             case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
             case 0x7e: case 0x7f: case 0xc5: case 0xc6: case 0xd2: case 0xf2: case 0xd4: case 0xd6: case 0xd7: case 0xdb: case 0xdf:
@@ -521,11 +527,14 @@ private:
             }
         case 2:
             switch (opcode) {
-            case 0x00: case 0x18: case 0x19: case 0x1a: case 0x20: case 0x21: case 0x2b: case 0x31: case 0x33: case 0x35: case 0x37: case 0x3b: case 0x3e: case 0x3f: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x78: case 0x79:
+            case 0x2c: case 0x2e: return (op[2] & 3) == 1; // VMASKMOVPS
+            case 0x00: case 0x16: case 0x18: case 0x19: case 0x1a: case 0x20: case 0x21: case 0x2b: case 0x30: case 0x31: case 0x33: case 0x35: case 0x36: case 0x37: case 0x3b: case 0x3e: case 0x3f: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x78: case 0x79:
             case 0x98: case 0x9a: case 0x9c: case 0x9e:
             case 0xa8: case 0xaa: case 0xac: case 0xae:
             case 0xb8: case 0xba: case 0xbc: case 0xbe:
+            case 0x99: case 0x9b: case 0x9d: case 0x9f:
             case 0xa9: case 0xab: case 0xad: case 0xaf:
+            case 0xb9: case 0xbb: case 0xbd: case 0xbf:
                 return true;
             default:
                 return false;
@@ -533,7 +542,7 @@ private:
         case 3:
             return opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
                    opcode == 0x18 || opcode == 0x19 || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
-                   opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
+                   opcode == 0x17 || opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
         default:
             return false;
         }
@@ -559,7 +568,8 @@ private:
             if (op[2] == 0x13 && (op[1] & 0x7f) == 0x79 && op[3] < 0xc0) return true;
             if (op[2] == 0x10 || op[2] == 0x11) {
                 const auto pp = op[1] & 3;
-                return pp >= 2 || (!(op[1] & 4) && (pp == 1 || (op[1] & 0x78) == 0x78));
+                if (pp >= 2) return op[3] < 0xc0 || (op[1] & 4);
+                return !(op[1] & 4) && (pp == 1 || (op[1] & 0x78) == 0x78);
             }
             if (op[2] == 0x28 || op[2] == 0x29) return (op[1] & 7) != 4;
             if (op[2] == 0x2a || op[2] == 0x2c) return true;
@@ -1407,7 +1417,7 @@ public:
                 result = UC_ERR_OK;
                 break;
             }
-            auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch);
+            auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
                 if (step.detail && std::string_view(step.detail) != "invalid_instruction") {

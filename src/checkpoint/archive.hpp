@@ -57,7 +57,11 @@ class Archive {
     FILE* out{};
     Hash hash;
     std::vector<uint8_t> input;
-    size_t cursor{}, written{};
+    size_t cursor{};
+    uint64_t written{};
+    // Host policy only. A file cannot opt itself into larger allocations.
+    const bool extended{};
+    uint64_t file_limit() const { return (extended ? 5ull : 3ull) << 30; }
     static void require(bool ok) {
         if (!ok) throw std::runtime_error("checkpoint_invalid");
     }
@@ -150,6 +154,9 @@ class Archive {
     }
 public:
     Archive() = default;
+    explicit Archive(bool extended) : extended(extended) {}
+    uint64_t mapping_limit() const { return (extended ? 4ull : 2ull) << 30; }
+    uint64_t mapping_count_limit() const { return extended ? 262144ull : 131072ull; }
     Archive(const Archive&) = delete;
     Archive& operator=(const Archive&) = delete;
     bool loading() const { return !out; }
@@ -166,7 +173,7 @@ public:
         if (loading()) {
             std::memcpy(data, take(n), n);
         } else {
-            require(n <= (3ull << 30) - 32 - written);
+            require(n <= file_limit() - 32 - written);
             written += n;
             hash.add(data, n);
             if (fwrite(data, 1, n, out) != n) throw std::runtime_error("checkpoint_write");
@@ -177,7 +184,7 @@ public:
         std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
         struct stat st{};
         require(file && !fstat(fileno(file.get()), &st) && S_ISREG(st.st_mode) &&
-                st.st_size >= 64 && st.st_size <= (3ll << 30));
+                st.st_size >= 64 && uint64_t(st.st_size) <= file_limit());
         input.resize(st.st_size - 32);
         Digest expected, actual;
         require(fread(input.data(), 1, input.size(), file.get()) == input.size() &&

@@ -10,7 +10,7 @@
 
 namespace ps5::runtime::live_profile {
 inline constexpr size_t scoped_extra_words = 52;
-enum class ScopedExtraKernel { unknown, buffer_x, image_x, volume };
+enum class ScopedExtraKernel { unknown, buffer_x, image_x, volume, buffer_xyzw };
 
 // A bounded straight-line recognizer plus one forward branch to S_ENDPGM.
 // GFX1010 operand fields from llvm-mc --show-encoding -mcpu=gfx1010.
@@ -42,6 +42,11 @@ inline ScopedExtraKernel decode_scoped_extra(std::span<const uint32_t> code) {
     // Single scalar, broadcast into indexed FORMAT_X or a 2D array.
     if (coord(0, 8, 6, 0) && load(0, vcc, 4, 0) && lgkm() && move(1, vcc) &&
         word(0xe0102000u) && word((zero << 24) | (1u << 8)) && end()) return K::buffer_x;
+    pc = 0;
+    // Four consecutive scalar constants feed V0..3. V4 is the record index.
+    if (coord(4, 8, 6, 0) && load(2, 12, 4, 0) && lgkm() &&
+        move(0, 12) && move(1, 13) && move(2, 14) && move(3, 15) &&
+        word(0xe01c2000u) && word((zero << 24) | 4u) && end()) return K::buffer_xyzw;
     pc = 0;
     if (coord(0, 12, 3, 0) && load(0, vcc, 8, 0) && lgkm() && move(3, vcc) &&
         coord(1, 13, 3, 1) && move(2, 14) && image(5, 1, 0, 3) && end()) return K::image_x;
@@ -92,6 +97,7 @@ inline std::optional<gpu::BufferRange> scoped_extra_input(std::span<const uint32
     if (user.size() < base + 4) throw gpu::Error{"missing_compute_user_data", 0};
     const gpu::Float4Buffer cb(user.subspan(base, 4), k == K::volume ? 3 : 1);
     if (k == K::volume) return gpu::BufferRange{cb.load_address<4>(32), 16};
+    if (k == K::buffer_xyzw) return gpu::BufferRange{cb.load_address<4>(0), 16};
     return gpu::BufferRange{cb.load_address<1>(0), 4};
 }
 

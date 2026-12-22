@@ -13,7 +13,10 @@ inline constexpr std::array scoped_wide_nids{wcslen_nid, iswctype_class_nid, str
 // AnyPS5 7251c7a8 libc/src/RuneLocale.cpp, GuestRune::Type and _Iswctype.
 // The underscored export takes a class index, not an iswctype bitmask.
 inline bool scoped_ascii_class(uint32_t c, uint64_t type) {
-    if (c > 127) throw std::runtime_error("unsupported_scoped_wide_character");
+    if (type > 13) throw std::runtime_error("unsupported_scoped_wide_class");
+    // The guest C locale has zero class bits for 128..255 and no
+    // extended rune ranges. Keep this independent of the host locale.
+    if (c > 127) return false;
     const bool digit = c >= '0' && c <= '9';
     const bool lower = c >= 'a' && c <= 'z';
     const bool upper = c >= 'A' && c <= 'Z';

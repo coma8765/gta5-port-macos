@@ -4,6 +4,15 @@
 using namespace ps5;
 
 namespace {
+// Model a serialized count, one mapping and a byte total without backing pages.
+struct MapImage {
+    uint64_t count, size, total;
+    unsigned words{};
+    bool loading() const { return true; }
+    void operator()(uint64_t& value) { value = words++ ? total : count; }
+    void operator()(auto& record) { record = {0x100000000ull, 0, size, 2, 0x10}; }
+};
+
 void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_map_test_failed");
 }
@@ -87,12 +96,41 @@ int main() try {
     check(mapper.mapped_bytes() == 4 * page);
     // Cross the previous cap and reach the exact new limit without backing
     // either large request. The reservation callback stops before allocation.
-    for (uint64_t total : {(512ull << 20) + page, 1ull << 30}) {
+    for (uint64_t total : {(1ull << 30) + page, 1536ull << 20}) {
         regs.rsi = total - 4 * page;
         bool verified = false;
         check(mapper.map(*engine, regs, [&](auto, auto) { verified = true; return false; }, all) == exhausted);
         check(verified && mapper.mapped_bytes() == 4 * page);
     }
+    // Extended mode is local to this instance and cannot come from a checkpoint.
+    constexpr uint64_t large = 3ull << 30;
+    services::ScopedMap extended(true);
+    MapImage image{1, services::ScopedMap::budget, services::ScopedMap::budget};
+    extended.checkpoint(image);
+    for (uint64_t total : {services::ScopedMap::budget + page, large, large + page}) {
+        regs.rsi = total - extended.mapped_bytes();
+        bool reached = false;
+        check(extended.map(*engine, regs, [&](auto, auto) { reached = true; return false; }, all) == exhausted);
+        check(reached == (total <= large) && extended.mapped_bytes() == services::ScopedMap::budget);
+    }
+    auto bad_image = [&](services::ScopedMap& target, MapImage input, std::string_view reason) {
+        const auto before = target.mapped_bytes();
+        try { target.checkpoint(input); }
+        catch (const std::runtime_error& e) {
+            check(e.what() == reason && target.mapped_bytes() == before);
+            return;
+        }
+        throw std::runtime_error("invalid_map_checkpoint_accepted");
+    };
+    bad_image(mapper, {1, large, large}, "checkpoint_map_limit");
+    bad_image(extended, {large / page + 1, page, large + page}, "checkpoint_map_limit");
+    bad_image(extended, {1, large + page, large + page}, "checkpoint_map_limit");
+    bad_image(extended, {1, large, large - page}, "checkpoint_map_accounting");
+    bad_image(extended, {1, page, UINT64_MAX}, "checkpoint_map_accounting");
+    MapImage full{1, large, large};
+    extended.checkpoint(full);
+    check(extended.mapped_bytes() == large && extended.query_mappings().size() == 1);
+
     auto reject_fill = [&](uint64_t start, uint64_t size, std::string_view reason) {
         try { mapper.fill(memory, start, 0, size); }
         catch (const std::runtime_error& e) { check(e.what() == reason); return; }
@@ -265,14 +303,19 @@ int main() try {
     check(!mapped.release_direct(*engine, direct, offset + page, page));
     check(mapped.mapped_bytes() == 5*page && !mapped.overlaps_virtual(pair, 2*page));
 
-    // Large CPU-only memcpy uses two real direct mappings. Adjacent mappings
-    // are legal operands, but neither operand can straddle their boundary.
+    // Large CPU-only memcpy crosses adjacent views within one reservation.
+    // Both operands use separate mappings installed out of address order.
     constexpr auto span = 65*page, src = pair + 2*page, dst = src + span;
     engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(src));
     check(!vm.reserve(memory, slot, 2*span, 0x10, page));
     allocate_at(offset, 2*span, 3);
-    map_at(src, offset, span, 0xc2);
-    map_at(dst, offset + span, span, 0xc2);
+    map_at(src + page, offset + page, span - page, 0xc2);
+    map_at(dst + span - page, offset + 2*span - page, page, 0xc2);
+    map_at(src, offset, page, 0xc2);
+    map_at(dst, offset + span, span - page, 0xc2);
+    check(!mapped.owns_virtual(src, span) && !mapped.owns_virtual(dst, span));
+    check(mapped.covers_virtual(src, span) && mapped.covers_virtual(dst, span));
+    check(!mapped.covers_virtual(src, 0) && !mapped.covers_virtual(src, UINT64_MAX));
     check(!engine->gpu_readable(src, span) && !engine->gpu_writable(dst, span));
     std::vector<uint8_t> pattern(span), actual(span);
     for (size_t i = 0; i < pattern.size(); ++i)
@@ -296,8 +339,12 @@ int main() try {
     reject_copy(dst, UINT64_MAX - 3, 8, "unowned_direct_copy");
     reject_copy(UINT64_MAX - 3, src, 8, "unowned_direct_copy");
     reject_copy(dst, slot, 8, "unowned_direct_copy");
-    reject_copy(dst, dst - 4, 8, "unowned_direct_copy");
-    reject_copy(dst - 4, src, 8, "unowned_direct_copy");
+    reject_copy(dst, dst - 4, 8, "overlapping_direct_copy");
+    // The released pair between region and src is still reserved but unmapped.
+    check(!mapped.covers_virtual(pair - 4, 2*page + 8));
+    reject_copy(dst, pair - 4, 2*page + 8, "unowned_direct_copy");
+    reject_copy(pair - 4, dst, 2*page + 8, "unowned_direct_copy");
+    reject_copy(dst + span - 4, src, 8, "unowned_direct_copy");
     reject_copy(src + 1, src, span - 1, "overlapping_direct_copy");
     reject_copy(src, src + 1, span - 1, "overlapping_direct_copy");
     check(memory.read(src, actual) == cpu::CopyResult::ok && actual == pattern);

@@ -234,6 +234,28 @@ int main() try {
     storage(60, 0xa1b00fac, 2, 131072);
     storage(60, 0xa0000fac, 16, 4096);
 
+    // Indexed image stores read a single float4. The output is checked
+    // by the write journal and must not consume the PS5S input budget.
+    auto store = [&](uint32_t input) {
+        return make({0xc00c7600, 0x240, large >> 8, 0xc3800000, 0xffc0ff, 0xd1b00f2e,
+                     0, 0x700000, 0, 0, input, 16u << 16, 1, 0x4dfac,
+                     0xc0031500, 128, 128, 1, 0x41});
+    };
+    for (const auto input : {label, large, 0x50000000u}) {
+        second = store(input);
+        ScopedResourceState fresh;
+        auto reads = resource_detail::Snapshotter(*engine, mappings, second, shaders, fresh, nullptr)
+                         .indexed_dependencies();
+        check(reads.overflow.empty());
+        if (input == 0x50000000u) {
+            check(reads.missing.size() == 1 && reads.missing[0].address == input &&
+                  reads.missing[0].bytes == 16 && second.resources.empty());
+        } else {
+            check(reads.missing.empty() && second.resources.size() == 1);
+            verify(input, 16, input == label ? 77 : 63);
+        }
+    }
+
     gpu::OfflineDisplay display{1, 64, 64, {texture, target}};
     second = make({0xc004105c, 1, 1, 1, 0, 0});
     auto selected = capture_resources(*engine, mappings, second, shaders, nullptr, &display);

@@ -1,0 +1,92 @@
+#pragma once
+
+#include "gpu/buffer_view.hpp"
+#include "scoped_capture.hpp"
+
+namespace ps5::runtime::live_profile {
+// Called after plan_scoped_indexed has proved the dispatch boundaries,
+// synchronization and absence of conditional control flow before the draws.
+// The caller authenticates each final program pair against live registration.
+inline std::vector<ScopedDispatchState> capture_indexed_compute(
+        const gpu::SubmissionCapture& capture, std::span<const size_t> offsets,
+        auto&& verified_prefix, bool compute_tables_only = false) {
+    using Word = uint32_t;
+    using Pair = services::Shader::ProgramPair;
+    auto require = [](bool valid) {
+        if (!valid) throw std::runtime_error("invalid_indexed_compute_state");
+    };
+    gpu::validate_submission(capture);
+    require(offsets.size() <= gpu::max_submission_resources);
+    std::vector<gpu::Snapshot> memory;
+    for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
+    std::vector<ScopedDispatchState> states;
+    ScopedDispatchState state{};
+    std::optional<Pair> program;
+    auto write = [&](Word reg, Word value) {
+        require(reg < 0x400);
+        // Full-image stores require a zero group origin on all axes.
+        if (reg >= 0x204 && reg <= 0x206) require(!value);
+        if (reg == 0x213) state.resource2 = value;
+        if (reg >= 0x207 && reg <= 0x209) state.threads[reg - 0x207] = value;
+        if (reg >= 0x240 && reg < 0x240 + state.user.size()) {
+            state.user[reg - 0x240] = value;
+            state.present[reg - 0x240] = true;
+        }
+    };
+    // A program LO/HI pair must be consecutive in the same packet.
+    auto apply = [&](size_t count, auto pair) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto [reg, value] = pair(i);
+            require(reg != 0x20d);
+            if (reg != 0x20c) {
+                write(reg, value);
+                continue;
+            }
+            require(++i < count);
+            const auto [hi, high] = pair(i);
+            require(hi == 0x20d);
+            program = Pair{reg, value, hi, high};
+        }
+    };
+
+    const std::span<const Word> words = capture.commands.words;
+    size_t remaining = gpu::max_submission_bytes / 8;
+    for (size_t at = 0; at < words.size();) {
+        const auto p = words.subspan(at);
+        const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
+        require(p[0] >> 30 == 3 && n <= p.size());
+        if (p[0] == 0xc0031500) {
+            require(states.size() < offsets.size() && offsets[states.size()] == at &&
+                    program && p[1] && p[2] && p[3] && p[4] == 0x41 &&
+                    state.resource2 && std::ranges::all_of(state.threads, [](Word v) { return v != 0; }) &&
+                    std::ranges::all_of(std::span(state.present).first(state.resource2 == 0x90 ? 8 : 12), [](bool v) { return v; }));
+            state.offset = at;
+            state.code = verified_prefix(*program);
+            states.push_back(state);
+        } else if (states.size() < offsets.size()) {
+            require(at < offsets[states.size()]);
+            if ((p[0] & 0xffff) == 0x7600) {
+                require(n >= 3 && p[1] < 0x400 && n - 2 <= 0x400 - p[1]);
+                apply(n - 2, [&](size_t i) { return std::pair{p[1] + Word(i), p[2 + i]}; });
+            } else if (p[0] == 0xc0036300) {
+                const auto base = p[1] | (uint64_t(p[2]) << 32);
+                require(base && !(base % 4) && p[3] == 0x80000000 &&
+                        p[4] && p[4] <= 0x3fff && p[4] <= remaining);
+                remaining -= p[4];
+                auto table = gpu::resource_range(base, p[4] * 8, memory);
+                apply(p[4], [&](size_t i) {
+                    std::array<Word, 2> record;
+                    std::memcpy(record.data(), table.data() + i * 8, 8);
+                    // Copy submissions publish the direct user bank only.
+                    // Their tables cannot silently mutate another user bank.
+                    if (compute_tables_only) require(record[0] >= 0x200 && record[0] < 0x240);
+                    return record;
+                });
+            }
+        }
+        at += n;
+    }
+    require(states.size() == offsets.size());
+    return states;
+}
+}

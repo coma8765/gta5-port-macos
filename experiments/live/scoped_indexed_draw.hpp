@@ -116,12 +116,21 @@ inline Bytes program(const gpu::SubmissionCapture& capture, const Bank& sh, bool
 }
 } // namespace indexed_detail
 
+// Retain the state at the offscreen draw, before any later display
+// program or user bank overwrites it. The caller verifies both programs.
+struct OffscreenBindings {
+    size_t draw{}, dispatch{};
+    uint64_t index{};
+    indexed_detail::Bank cx, sh, uc;
+};
+
 // Only resolves draw inputs. The caller must verify stage semantics, queue
 // effects (including prior writes to inputs or predicates), display ownership
 // and initial attachment contents before consuming the returned records.
 inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     const gpu::SubmissionCapture& capture, uint32_t handle, uint32_t slot,
-    uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr) {
+    uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr,
+    std::span<const size_t> dispatches = {}, OffscreenBindings* offscreen = nullptr) {
     using namespace indexed_detail;
     static_assert(std::endian::native == std::endian::little);
     gpu::validate_submission(capture, gpu::Layout::disjoint);
@@ -175,8 +184,32 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             }
             break;
         }
-        case 0xc0087600: case 0xc0107600: case 0xc0147600:
-            require(!flipped && !child && (n == 10 ? p[1] == 0x8c : (p[1] == 12 || (n == 18 && p[1] == 0x240))));
+        case 0xc0087600:
+            if (p[1] == 0x8c) {
+                require(!flipped && !child);
+                for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
+                break;
+            }
+            [[fallthrough]];
+        case 0xc00e7600: case 0xc00c7600:
+            // Only cross compute packets matched by the structural plan.
+            // The caller validates and stages each corresponding dispatch.
+            require(!waited && p[1] == 0x240);
+            for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
+            if (words.size() - i == n || words[i+n] != 0xc0031500) break;
+            require(!dispatches.empty() && dispatches.front() == i + n && words.size() - i >= n + 5 &&
+                    words[i+n+1] && words[i+n+2] && words[i+n+3] && words[i+n+4] == 0x41);
+            dispatches = dispatches.subspan(1);
+            n += 5;
+            break;
+        case 0xc0031500:
+            require(offscreen && offscreen->index && i == offscreen->dispatch && !waited);
+            break;
+        case 0xc01e7600:
+            require(offscreen && !waited && p[1] == 12);
+            [[fallthrough]];
+        case 0xc0107600: case 0xc0147600:
+            require(!flipped && !child && (p[1] == 12 || (n == 18 && p[1] == 0x240)));
             if (p[1] == 12) pixel_words = n - 2;
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
             break;
@@ -184,7 +217,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
         case 0xc0012600: base = p[1] | (A(p[2]) << 32); break;
         case 0xc0001300: capacity = p[1]; break;
         case 0xc0017a00:
-            require(p[1] == 0x20000243 && p[2] == 0x401);
+            require(p[1] == 0x20000243 && (p[2] == 0x401 || (offscreen && !waited && p[2] == 0x400)));
             uc[0x243] = p[2];
             break;
         case 0xc0021018:
@@ -204,6 +237,15 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             flipped = true;
             break;
         case 0xc0033500: {
+            if (offscreen && i == offscreen->draw) {
+                require(!waited && !child && pixel_words == 30 && instances == 1 && base &&
+                        !(base % 2) && capacity >= 6 && p[1] == 6 && !p[2] && p[3] == 6 && !p[4]);
+                offscreen->index = base;
+                offscreen->cx = cx;
+                offscreen->sh = sh;
+                offscreen->uc = uc;
+                break;
+            }
             require(waited && !flipped && !child && instances == 1 && base && !(base % 4));
             require(get(uc,0x242) == 4 && get(uc,0x243) == 0x401 && get(uc,0x24a) == 0);
             const W count = p[3];
@@ -252,7 +294,8 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             std::memcpy(draw.indices.data(), raw.data(), raw.size());
             std::array<W,8> vs{};
             for (W j = 0; j < vs.size(); ++j) vs[j] = get(sh,0x8c+j);
-            const auto view = gpu::resolve_indexed_attributes(vs, draw.indices, fetch);
+            const auto view = gpu::resolve_indexed_attributes(vs, draw.indices, fetch,
+                                                               gpu::AttributeMetadata::scoped_padding);
             draw.vertices = fetch(view.selected_address, view.selected_bytes);
             draw.vertex_uniform = fetch(view.uniform, 64);
             for (auto& index : draw.indices) index -= view.first;
@@ -265,11 +308,15 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             if (coverage) {
                 std::array<W,8> image{};
                 for (W j = 0; j < image.size(); ++j) image[j] = get(sh,12+j);
-                require(gpu::scoped_mip_descriptor(image));
+                const bool rectangular = gpu::scoped_rect_mip_descriptor(image);
+                const bool small = gpu::scoped_small_mip_descriptor(image);
+                require(small || rectangular || gpu::scoped_mip_descriptor(image));
                 require(get(sh,20) == 0x600 && get(sh,21) == 0xfff000 &&
                         get(sh,22) == 0x6f00000 && !get(sh,23));
-                draw.texture = fetch(A(image[0]) << 8, gpu::scoped_mip_bytes);
-                draw.coverage = uniform(28,4);
+                const auto bytes = small ? gpu::scoped_small_mip_bytes :
+                                   rectangular ? gpu::scoped_rect_mip_bytes : gpu::scoped_mip_bytes;
+                draw.texture = fetch(A(image[0]) << 8, bytes);
+                draw.coverage = uniform(28, small ? 9 : rectangular ? 6 : 4);
                 draw.fragment_uniform = uniform(24,2);
             } else {
                 // One 8x8 standard-256 block, 1x1 RGBA8 image and clamp sampler.
@@ -290,7 +337,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
         }
         i += n;
     }
-    require(flipped);
+    require(flipped && dispatches.empty());
     for (const auto& [reg,value] : initial_scissors) require(c(reg) == value);
     if (final_sh) *final_sh = std::move(sh);
     return draws;
