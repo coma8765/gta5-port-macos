@@ -574,6 +574,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     else value = network.dispatch(nid, memory, regs, context.error_slot, web);
                     break;
                 case ExtendedService::media:
+                    if (nid == services::media_savedialog_nids[1]) {
+                        value = dialogs.save(nid, modules.loaded(services::ScopedDialogs::save_module_id));
+                        break;
+                    }
                     value = media.dispatch(nid, memory, regs, intent.is_initialized(),
                                            ajm.valid_context(uint32_t(regs.rdi)), offline.extra_save.is_initialized());
                     break;
@@ -623,7 +627,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
                 }
                 value = additional.call(entry, engine, thread, regs, !video.validate_wait_vblank(regs.rsi),
-                                        intent, offline.extra_save, false, false, stdout_address);
+                                        intent, offline.extra_save, false, dialogs.save_initialized(), stdout_address);
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs))
                 value = regs.rax;
@@ -654,6 +658,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (!value && !modules.loaded(regs.rdi)) {
                         optional.reset(regs.rdi);
                         media.reset(uint32_t(regs.rdi));
+                        if (regs.rdi == services::ScopedDialogs::save_module_id) dialogs.reset_save();
                         peripherals.reset(regs.rdi);
                         if (regs.rdi == 0xa5) av.reset();
                         guest_dialogs.reset(uint32_t(regs.rdi));
@@ -963,7 +968,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = system.get(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
                 value = scoped_system_param(engine.memory(), uint32_t(regs.rdi), regs.rsi);
-            } else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
+            } else if (services::save_dialog_initialize_binding(b, pc) || services::save_dialog_update_binding(b, pc))
+                value = dialogs.save(nid, modules.loaded(services::ScopedDialogs::save_module_id));
+            else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
                 switch (regs.rdi) {

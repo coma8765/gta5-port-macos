@@ -52,6 +52,20 @@ public:
     bool common_initialized() const { return common_; }
     bool save_dialog_initialized() const { return save_dialog_; }
 
+    // AnyPS5 7251c7a8 libSceSaveDataDialog.native/Export.cpp:38-55,157-166.
+    // Scoped callers check the module separately. No UI or mounted save.
+    uint32_t scoped_save_dialog_initialize() {
+        if (save_dialog_) return 0x80b80004;
+        save_dialog_ = true;
+        return 0;
+    }
+
+    uint32_t scoped_save_dialog_terminate() {
+        if (!save_dialog_) return 0x80b80003;
+        save_dialog_ = false;
+        return 0;
+    }
+
     uint32_t initialize_save_data(uint64_t init) {
         if (init) throw std::runtime_error("unsupported_save_data_parameters");
         if (save_data_) throw std::runtime_error("save_data_already_initialized");

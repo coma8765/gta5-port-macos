@@ -57,6 +57,17 @@ class ScopedDialogs {
 public:
     template<class A> void checkpoint(A& ar) { ar(common, loads, initialized, finished); }
 
+    static constexpr uint16_t save_module_id = 0xa0;
+    bool save_initialized() const { return common.save_dialog_initialized(); }
+    void reset_save() { common.scoped_save_dialog_terminate(); }
+    uint32_t save(std::string_view nid, bool loaded) {
+        if (!loaded) throw std::runtime_error("save_dialog_not_loaded");
+        if (nid == save_dialog_initialize_nid) return common.scoped_save_dialog_initialize();
+        if (nid == save_dialog_update_nid) return save_initialized() ? 1 : 0;
+        if (nid == "YuH2FA7azqQ") return common.scoped_save_dialog_terminate();
+        throw std::runtime_error("unsupported_save_dialog");
+    }
+
     static constexpr uint16_t module_id = 164;
     uint32_t load() {
         if (loads == INT32_MAX) throw std::runtime_error("sysmodule_load_limit");

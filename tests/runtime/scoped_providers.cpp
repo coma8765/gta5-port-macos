@@ -1316,6 +1316,17 @@ int main() try {
     init_call.required.version = init_call.selected->identity.version = "257/1";
     stops("invalid_scoped_call", initialize);
     services::ScopedDialogs dialogs;
+    auto save_dialog = [&](std::string_view id) { return dialogs.save(id, true); };
+    stops("save_dialog_not_loaded", [&] { dialogs.save("s9e3+YpRnzw", false); });
+    check(!save_dialog("KK3Bdg1RWK0") && save_dialog("YuH2FA7azqQ") == 0x80b80003 &&
+          !save_dialog("s9e3+YpRnzw") && dialogs.save_initialized() &&
+          save_dialog("s9e3+YpRnzw") == 0x80b80004 && save_dialog("KK3Bdg1RWK0") == 1,
+          "scoped save dialog initialization");
+    stops("unsupported_save_dialog", [&] { save_dialog("unknown"); });
+    check(!save_dialog("YuH2FA7azqQ") && !save_dialog("KK3Bdg1RWK0") &&
+          !save_dialog("s9e3+YpRnzw"), "scoped save dialog reinitialize");
+    dialogs.reset_save();
+    check(!dialogs.save_initialized(), "save dialog unload");
     auto dialog = [&](std::string_view nid, uint64_t param = 0) {
         const auto& b = binding(nid);
         return dispatch_scoped(*engine, libc, b, b.value, {.rdi = param}, &files, nullptr, nullptr, &dialogs);
