@@ -26,7 +26,7 @@ inline size_t scoped_graphics_sync_words(std::span<const uint32_t> remaining) {
 // relative to this span. The caller owns target validation, ordered execution
 // and checking that interrupt releases also terminate the enclosing stream.
 inline std::vector<SyncStep> decode_scoped_graphics_sync(std::span<const uint32_t> words,
-                                                         uint64_t base = 0) {
+                                                         uint64_t base = 0, bool after_buffer_flush = false) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_submission");
     };
@@ -44,7 +44,8 @@ inline std::vector<SyncStep> decode_scoped_graphics_sync(std::span<const uint32_
             steps.push_back({SyncStep::event, at, length, 0, p[1]});
         } else if (p[0] == 0xc0065800) {
             require(p[3] == 0xff && !p[5] && p[6] == 0x19);
-            require((!p[1] && p[2] == UINT32_MAX && !p[4] && p[7] == 0x103c0) ||
+            require((!p[1] && p[2] == UINT32_MAX && !p[4] &&
+                     (p[7] == 0x103c0 || (after_buffer_flush && p[7] == 0x103e0))) ||
                     (p[1] == 0x4000 && p[2] == 0xfffffffe && p[4] == 1 && !p[7]));
             steps.push_back({SyncStep::acquire, at, length, 0, p[7]});
         } else if (p[0] == 0xc0064900) {

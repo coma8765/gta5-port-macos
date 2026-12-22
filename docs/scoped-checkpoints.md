@@ -160,6 +160,18 @@ and writes that alias a draw input. Compute results, attachment and labels
 commit together. Register restores followed by synchronization and a
 terminal interrupt can complete without counting a flip.
 
+A compute-only graphics submission can also copy between compatible
+single-mip Standard64KB integer images. The runtime validates the registered
+shader, constant range, destination descriptor, bounds and array layer.
+It preserves pixels outside the copy rectangle and tile padding. These
+submissions retire without a display flip.
+
+Independent formatted buffer fills may share a final flush and global
+acquire before indexed drawing. The single-component R32_UINT view writes
+one dword per record even when the shader loads four components. The
+journal preserves record gaps and checks the entire written allocation
+against immutable inputs before publishing the batch.
+
 The indexed renderer matches registered vertex and fragment programs
 before selecting a Metal implementation. Supported masks include 512×512
 and 512×256 images with ten mip levels and a 128×128 palette image with

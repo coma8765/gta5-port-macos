@@ -2,6 +2,7 @@
 
 #include "gpu/submission.hpp"
 #include "services/scoped_map.hpp"
+#include "services/scoped_vm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,7 @@ class ScopedWriteSet {
     };
     cpu::Engine& engine;
     const services::ScopedMap& mappings;
+    const services::ScopedVm* reservations;
     gpu::WordBuffer commands;
     std::vector<gpu::BufferRange> immutable;
     std::vector<Write> writes;
@@ -108,8 +110,9 @@ class ScopedWriteSet {
 
 public:
     ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
-                   const gpu::SubmissionCapture& capture, uint64_t descriptor)
-        : engine(cpu), mappings(owners) {
+                   const gpu::SubmissionCapture& capture, uint64_t descriptor,
+                   const services::ScopedVm* vm = nullptr)
+        : engine(cpu), mappings(owners), reservations(vm) {
         gpu::validate_submission(capture);
         if (capture.origin != gpu::Origin::live || !descriptor || descriptor % 8 ||
             descriptor > UINT64_MAX - 16 || !capture.commands.address)
@@ -127,12 +130,52 @@ public:
     ScopedWriteSet(const ScopedWriteSet&) = delete;
     ScopedWriteSet& operator=(const ScopedWriteSet&) = delete;
 
+    // Large read-only images are consumed directly from paused shared
+    // memory. Protect them before staging any sync or image outputs.
+    void protect_image(uint64_t address, size_t bytes) {
+        if (closed || !writes.empty() || !bytes || !mappings.owns_virtual(address, bytes) ||
+            !engine.gpu_readable(address, bytes) || overlaps(address, bytes, commands.address, command_bytes()))
+            throw std::runtime_error("invalid_scoped_image_input");
+        immutable.push_back({address, bytes});
+    }
+
     size_t size() const { return writes.size(); }
     size_t bytes() const { return pending.size(); }
 
     void stage(uint64_t address, std::span<const uint8_t> data) {
         begin();
         append(address, data, false);
+    }
+    // Preserve the untouched bytes of each structured record. Reuse the
+    // large-store budget and exclusive overlap rules for whole tile ranges.
+    void stage_strided_fill(uint64_t address, size_t records, size_t stride,
+                            std::span<const uint8_t> value) {
+        begin();
+        constexpr size_t tile = 65536;
+        if (!records || !stride || value.empty() || value.size() > stride ||
+            records > (4u << 20) / stride || tile % stride || address % tile)
+            throw std::runtime_error("invalid_scoped_fill_layout");
+        const auto bytes = records * stride;
+        if (bytes % tile || bytes > (8u << 20) - dense_bytes)
+            throw std::runtime_error("invalid_scoped_fill_layout");
+        // Only these structured fills can span maps, never arbitrary
+        // command or attachment writes. Each tile remains independently
+        // owned and is rechecked by commit before the first store.
+        if (!mappings.owns_virtual(address, bytes) &&
+            (!reservations || !reservations->contains(address, bytes) ||
+             !mappings.covers_virtual(address, bytes)))
+            throw std::runtime_error("unowned_scoped_fill");
+        std::vector<uint8_t> data(tile);
+        for (size_t off = 0; off < bytes; off += tile) {
+            if (off) begin();
+            check_target(address + off, tile);
+            if (engine.memory().read(address + off, data) != cpu::CopyResult::ok)
+                throw std::runtime_error("unreadable_scoped_write_target");
+            for (size_t i = 0; i < tile; i += stride)
+                std::memcpy(data.data() + i, value.data(), value.size());
+            dense_bytes += tile;
+            append(address + off, data, false, true);
+        }
     }
     // One-level full-tile stores have their own aggregate allowance.
     void stage_dense_image(uint64_t address, std::span<const uint8_t> data) {

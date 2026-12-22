@@ -55,7 +55,7 @@ inline void check_indexed_stage(const gpu::SubmissionCapture& capture, cpu::Engi
 inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
-        auto&& owned, auto&& counter, bool* varied) {
+        auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm) {
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
                      .indexed_dependencies();
@@ -76,7 +76,9 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
             throw std::runtime_error("invalid_indexed_compute_entry");
         std::array<uint32_t, scoped_extra_words> prefix{};
         std::memcpy(prefix.data(), bytes.data() + offset, std::min<size_t>(bytes.size() - offset, sizeof(prefix)));
-        if (!decode_scoped_image_store(prefix))
+        const auto kind = decode_scoped_extra(prefix);
+        if (kind != ScopedExtraKernel::buffer_x && kind != ScopedExtraKernel::buffer_xyzw &&
+            !decode_scoped_image_store(prefix))
             throw std::runtime_error("unsupported_indexed_compute");
         return prefix;
     });
@@ -110,7 +112,7 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
     // persistent user-data banks survive this self-contained draw pass.
     for (const auto& [reg, value] : final_sh)
         (void)pending.update(reg, std::span(&value, 1));
-    ScopedWriteSet journal(engine, mappings, capture, descriptor);
+    ScopedWriteSet journal(engine, mappings, capture, descriptor, &vm);
     // This path only accepts independent stores. All indexed inputs are
     // immutable, and the journal publishes compute, attachment and sync
     // writes together after rendering succeeds.

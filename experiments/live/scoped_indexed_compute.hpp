@@ -59,7 +59,7 @@ inline std::vector<ScopedDispatchState> capture_indexed_compute(
             require(states.size() < offsets.size() && offsets[states.size()] == at &&
                     program && p[1] && p[2] && p[3] && p[4] == 0x41 &&
                     state.resource2 && std::ranges::all_of(state.threads, [](Word v) { return v != 0; }) &&
-                    std::ranges::all_of(std::span(state.present).first(12), [](bool v) { return v; }));
+                    std::ranges::all_of(std::span(state.present).first(state.resource2 == 0x90 ? 8 : 12), [](bool v) { return v; }));
             state.offset = at;
             state.code = verified_prefix(*program);
             states.push_back(state);

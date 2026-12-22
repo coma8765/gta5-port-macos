@@ -28,13 +28,16 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
             words.size() <= (UINT64_MAX - base) / 4);
     ScopedIndexedPlan plan;
     uint64_t predicate = 0;
-    bool flipped = false;
+    size_t buffer_acquire = SIZE_MAX;
+    bool flipped = false, fresh_sh = false;
     for (size_t at = 0; at < words.size();) {
         const auto p = words.subspan(at);
+        const bool after_sh = fresh_sh;
+        fresh_sh = p[0] == 0xc0036300;
         if (const auto n = scoped_graphics_sync_words(p)) {
             require(n <= p.size());
             uint32_t label = 0;
-            for (auto step : decode_scoped_graphics_sync(p.first(n), base + at * 4)) {
+            for (auto step : decode_scoped_graphics_sync(p.first(n), base + at * 4, at == buffer_acquire)) {
                 step.offset += at;
                 switch (step.kind) {
                 case SyncStep::nop: case SyncStep::event: break;
@@ -71,7 +74,24 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
         case 0xc0039f00: case 0xc0036300: case 0xc0036400:
             require((p[1] || p[2]) && !(p[1] % 4) && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff);
             break;
-        case 0xc0087600: require(p[1] == 0x8c); break;
+        case 0xc00e7600: // Restore the previous compute user bank without launching.
+            require(!plan.handle && p[1] == 0x240);
+            break;
+        case 0xc0087600: {
+            if (p[1] == 0x8c) break;
+            // Independent one-dimensional stores share a final partial
+            // flush and global acquire. Each launch has fresh SH state.
+            require(after_sh && !plan.handle && p[1] == 0x240 && p.size() >= 25 &&
+                    p[10] == 0xc0031500 && p[11] && p[12] == 1 && p[13] == 1 &&
+                    p[14] == 0x41 && plan.dispatches.size() < gpu::max_submission_resources);
+            const auto tail = p.subspan(15);
+            require((tail[0] == 0xc0036300 && tail[5] == 0xc0087600 && tail[6] == 0x240) ||
+                    (tail[0] == 0xc0004600 && tail[1] == 0x407 && tail[2] == 0xc0065800 && !tail[3]));
+            if (tail[0] == 0xc0004600) buffer_acquire = at + 17;
+            plan.dispatches.push_back(at + 10);
+            at += 15;
+            continue;
+        }
         case 0xc0147600: require(p[1] == 0xc); break;
         case 0xc0107600: require(p[1] == 0xc || p[1] == 0x240); break;
         case 0xc00c7600: {

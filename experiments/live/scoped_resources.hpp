@@ -2,6 +2,7 @@
 #include "../gpu/scoped_mip.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
+#include "scoped_extra_inputs.hpp"
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include <string_view>
@@ -58,6 +59,7 @@ class Snapshotter {
     size_t fork_budget = 1u << 20; // aggregate register entries copied
     const gpu::OfflineDisplay* display;
     bool indexed_inputs = false;
+    bool copy_inputs = false;
     CapturedResources result;
     size_t indirect_budget = 4ull << 20;
     std::set<Address> active_buffers;
@@ -287,9 +289,37 @@ class Snapshotter {
     void bindings(const Registers& state, bool compute, Word count = 0) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
+        if (copy_inputs && compute) {
+            const auto uniform = at<4>(state.sh, 0x248);
+            const auto target = at<2>(state.sh, 0x24c);
+            if (!uniform || !target) throw std::runtime_error("missing_copy_descriptors");
+            // Overlapping final constant lane and first descriptor word
+            // share a single immutable snapshot in the paused submission.
+            const gpu::Float4Buffer constants(*uniform, 3);
+            fetch(constants.address(), constants.size_bytes());
+            fetch(pointer(*target), 32);
+            return;
+        }
         if (indexed_inputs && compute) {
-            // Mixed execution admits only the decoded image-store kernel.
-            // Its first eight user words describe a write-only image. Keep
+            const auto resource = at<1>(state.sh, 0x213);
+            if (resource && resource->front() == 0x90) {
+                // The eight-word buffer kernels load either one or four
+                // dwords. Never consume stale image words above their bank.
+                const auto pair = at<2>(state.sh, 0x20c);
+                const auto user = at<8>(state.sh, 0x240);
+                if (!pair || !user) throw std::runtime_error("missing_compute_user_data");
+                const auto entry = (pointer(*pair) & 0xffffffffffull) << 8;
+                const auto it = data.find(entry);
+                std::array<Word,scoped_extra_words> code{};
+                if (it == data.end() || it->second.size() < sizeof(code))
+                    throw std::runtime_error("missing_indexed_buffer_program");
+                std::memcpy(code.data(), it->second.data(), sizeof(code));
+                const auto input = scoped_extra_input(code, *user);
+                if (!input) throw std::runtime_error("unsupported_indexed_buffer_program");
+                fetch(input->address, input->bytes);
+                return;
+            }
+            // The first eight image words describe a write-only image. Keep
             // the float4 read immutable even if it aliases that output.
             // Full stream observation still snapshots the original image.
             const auto uniform = at<4>(state.sh, 0x248);
@@ -656,6 +686,11 @@ public:
     Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
                 const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration)
         : engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration) {}
+
+    CapturedResources copy_dependencies() {
+        copy_inputs = true;
+        return indexed_dependencies();
+    }
 
     CapturedResources indexed_dependencies() {
         // Preserve all reads, including an input that aliases a release label.

@@ -4,6 +4,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_write_set.hpp"
 #include "scoped_graphics.hpp"
+#include "scoped_copy_plan.hpp"
 #include <string_view>
 
 using namespace ps5;
@@ -15,6 +16,7 @@ void check(bool value) {
 }
 
 int main() try {
+    runtime::live_profile::test_scoped_copy_plan();
     constexpr uint64_t page = 0x4000, slot = 0x100000, descriptor = slot + 16;
     constexpr uint64_t base = 0x9000000000, commands = base + page - 8;
     constexpr uint64_t pc = 0x60000000, caller = 0x401000;
@@ -739,6 +741,44 @@ int main() try {
             constexpr uint8_t expected[]{0,128,255,255};
             for (size_t i = 0; i < block.size(); ++i) check(block[i] == expected[i % 4]);
         }
+        ScopedWriteSet strided(*engine, mappings, capture, desc);
+        strided.stage_strided_fill(image, bytes/256, 256, std::span(raw).first(4));
+        const auto before = block;
+        engine->read(image, block);
+        check(block == before);
+        strided.commit();
+        engine->read(image, block);
+        for (size_t i = 0; i < block.size(); ++i)
+            check(block[i] == (i%256 < 4 ? raw[i%256] : before[i]));
+        ScopedWriteSet collision(*engine, mappings, capture, desc);
+        collision.protect_image(image, bytes);
+        rejected("scoped_write_input_alias", [&] {
+            collision.stage_strided_fill(image, bytes/256, 256, std::span(raw).first(4));
+        });
+        rejected("closed_scoped_write_set", [&] { collision.commit(); });
+
+        constexpr uint64_t slab = services::ScopedVm::base, tile = 65536;
+        services::ScopedVm combined, split;
+        store(slot, slab);
+        check(!combined.reserve(engine->memory(), slot, 2*tile, 0x10, tile));
+        for (uint64_t off : {0ull, 65536ull}) {
+            store(slot, slab + off);
+            check(!split.reserve(engine->memory(), slot, tile, 0x10, tile));
+            check(!mappings.map(*engine, {.rdi=slot, .rsi=tile, .rdx=0x32, .rcx=0x10,
+                                          .r8=(16u << 20) + off}, all, all));
+            ScopedWriteSet denied(*engine, mappings, capture, desc, off ? &split : &combined);
+            rejected("unowned_scoped_fill", [&] {
+                denied.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
+            });
+            rejected("closed_scoped_write_set", [&] { denied.commit(); });
+        }
+        ScopedWriteSet across(*engine, mappings, capture, desc, &combined);
+        across.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
+        across.commit();
+        std::vector<uint8_t> output(2*tile);
+        engine->read(slab, output);
+        for (size_t i = 0; i < output.size(); ++i)
+            check(output[i] == (i%256 < 4 ? raw[i%256] : 0));
     }
     check(!engine->began_execution());
     return 0;

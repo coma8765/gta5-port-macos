@@ -15,6 +15,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_indexed.hpp"
+#include "scoped_image_copy.hpp"
 #include "scoped_register_sync.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
@@ -514,12 +515,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         if (!video.fresh_graphics() && matches_scoped_register_sync(capture)) {
                             result = execute_scoped_register_sync(engine, mappings, capture, queue_registers,
                                                                   descriptor, clock_ticks);
+                        } else if (!video.fresh_graphics() && matches_scoped_copy(capture)) {
+                            graphics = true;
+                            result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
+                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
+                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                                });
                         } else if (!video.fresh_graphics()) {
                             graphics = true;
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                                 capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
                                     return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr);
+                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
                         } else {

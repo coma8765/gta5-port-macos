@@ -87,6 +87,34 @@ int main() try {
                                    prefix.begin(), prefix.end());
         reject(late);
     }
+    {
+        std::vector<uint32_t> prefix{0xc00e7600, 0x240};
+        prefix.resize(16, 0xc0031500);
+        std::vector<size_t> launches;
+        for (auto groups : {4u, 16u, 8u, 32u}) {
+            prefix.insert(prefix.end(), {0xc0036300, 0x900000, 0, 0x80000000, 2, 0xc0087600, 0x240});
+            prefix.resize(prefix.size() + 8, 0xc0031500);
+            launches.push_back(prefix.size());
+            prefix.insert(prefix.end(), {0xc0031500, groups, 1, 1, 0x41});
+        }
+        const auto flush = prefix.size();
+        prefix.insert(prefix.end(), {0xc0004600, 0x407, 0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103e0});
+        auto mixed = capture;
+        mixed.commands.words.insert(mixed.commands.words.begin(), prefix.begin(), prefix.end());
+        mixed.commands.address -= prefix.size() * 4;
+        const auto checked = plan_scoped_indexed(mixed);
+        check(checked.dispatches == launches && checked.draws.front() == offsets.front() + prefix.size() &&
+              checked.sync.acquires == 2 && checked.sync.interrupt);
+        for (size_t pos : {size_t(1), launches[0]-9, launches[0]+1, launches[1]+2,
+                           launches[2]+3, launches[3]+4, flush+1, flush+2, flush+9}) {
+            auto bad = mixed;
+            bad.commands.words[pos] = 0;
+            reject(bad);
+        }
+        auto bad = mixed;
+        bad.commands.words[16] = 0xc0039f00; // missing first SH table
+        reject(bad);
+    }
     auto mutate = [&](size_t at, uint32_t value) {
         auto bad = capture;
         bad.commands.words.at(at) = value;

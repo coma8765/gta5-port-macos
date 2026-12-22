@@ -139,7 +139,7 @@ inline void capture_scoped_state(cpu::Engine& engine, const services::ScopedMap&
                 const auto extra = decode_scoped_extra(*kernel);
                 const bool rgba = decode_scoped_image_store(*kernel);
                 if (rgba || extra != K::unknown) {
-                    const size_t first = extra == K::volume ? 12 : extra == K::buffer_x ? 4 : 8;
+                    const size_t first = extra == K::volume ? 12 : extra == K::image_x || rgba ? 8 : 4;
                     for (size_t i = first; i < first + 4; ++i)
                         if (!present[i]) throw std::runtime_error("missing_compute_user_data");
                     const auto input = rgba ? scoped_image_store_input(*kernel, user)

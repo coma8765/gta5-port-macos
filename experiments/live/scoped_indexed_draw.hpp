@@ -176,7 +176,14 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             }
             break;
         }
-        case 0xc00c7600:
+        case 0xc0087600:
+            if (p[1] == 0x8c) {
+                require(!flipped && !child);
+                for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
+                break;
+            }
+            [[fallthrough]];
+        case 0xc00e7600: case 0xc00c7600:
             // Only cross compute packets matched by the structural plan.
             // The caller validates and stages each corresponding dispatch.
             require(!waited && p[1] == 0x240);
@@ -187,8 +194,8 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             dispatches = dispatches.subspan(1);
             n += 5;
             break;
-        case 0xc0087600: case 0xc0107600: case 0xc0147600:
-            require(!flipped && !child && (n == 10 ? p[1] == 0x8c : (p[1] == 12 || (n == 18 && p[1] == 0x240))));
+        case 0xc0107600: case 0xc0147600:
+            require(!flipped && !child && (p[1] == 12 || (n == 18 && p[1] == 0x240)));
             if (p[1] == 12) pixel_words = n - 2;
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
             break;
