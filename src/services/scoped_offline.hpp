@@ -1,5 +1,6 @@
 #pragma once
 #include "services/extra_save.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -56,7 +57,21 @@ public:
         const std::string_view path(reinterpret_cast<const char*>(name.data()));
         if (path.empty() || path == "." || path == ".." ||
             path.find_first_of("/\\:") != std::string_view::npos) return parameter;
-        if (mode & 0x24) throw std::runtime_error("unsupported_save_mount_create");
+        if (mode & 0x24) {
+            // AnyPS5 mount3, Export.cpp:1743-1752. This offline store
+            // has zero writable blocks. Report the entire shortfall and
+            // leave the mount point empty, without probing the host disk.
+            constexpr uint64_t max_blocks = 16384;
+            constexpr uint32_t no_space_fs = 0x809f000a;
+            uint64_t blocks{};
+            std::memcpy(&blocks, request.data() + 16, sizeof(blocks));
+            const auto required = blocks ? std::min(blocks, max_blocks) : max_blocks;
+            std::array<uint8_t, 64> result{};
+            std::memcpy(result.data() + 16, &required, sizeof(required));
+            if (r.rsi > UINT64_MAX - (result.size() - 1) ||
+                memory.write(r.rsi, result) != cpu::CopyResult::ok) return parameter;
+            return no_space_fs;
+        }
         if (!(mode & 3)) throw std::runtime_error("unsupported_save_mount_mode");
         return not_found;
     }

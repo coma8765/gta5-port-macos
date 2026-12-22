@@ -12,8 +12,14 @@ struct Memory : cpu::GuestMemory {
         std::copy_n(data.data() + address, out.size(), out.begin());
         return cpu::CopyResult::ok;
     }
-    cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
-        throw std::runtime_error("unexpected save output");
+    bool result_enabled{}, denied{};
+    cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
+        if (!result_enabled) throw std::runtime_error("unexpected save output");
+        if (address > data.size() || bytes.size() > data.size() - address)
+            return cpu::CopyResult::unmapped;
+        if (denied) return cpu::CopyResult::protected_access;
+        std::copy(bytes.begin(), bytes.end(), data.begin() + address);
+        return cpu::CopyResult::ok;
     }
 };
 void check(bool ok) {
@@ -38,21 +44,45 @@ int main() {
         request[0] = request[2] = 0;
         request[4] = 2;
         check(mount() == 0x809f0008);
-        for (unsigned mode : {0u, 5u, 0x22u}) {
-            request[4] = mode;
-            bool rejected = false;
-            try { (void)mount(); }
-            catch (const std::runtime_error& e) {
-                rejected = std::string_view(e.what()) == (mode ? "unsupported_save_mount_create"
-                                                               : "unsupported_save_mount_mode");
-            }
-            check(rejected);
+        request[4] = 0;
+        bool rejected = false;
+        try { (void)mount(); }
+        catch (const std::runtime_error& e) {
+            rejected = std::string_view(e.what()) == "unsupported_save_mount_mode";
         }
+        check(rejected);
+        for (unsigned mode : {5u, 0x22u}) {
+            request[4] = mode;
+            probe.result_enabled = true;
+            for (uint64_t blocks : std::array<uint64_t,5>{0, 17, 16384, 16385, UINT64_MAX}) {
+                request[2] = blocks;
+                std::fill(probe.data.begin() + 144, probe.data.end(), 0xa5);
+                std::memcpy(probe.data.data() + 8, request.data(), sizeof(request));
+                auto expected = probe.data;
+                std::fill_n(expected.begin() + 160, 64, 0);
+                const uint64_t required = blocks && blocks < 16384 ? blocks : 16384;
+                std::memcpy(expected.data() + 176, &required, sizeof(required));
+                check(mount() == 0x809f000a && probe.data == expected);
+            }
+            std::fill(probe.data.begin() + 144, probe.data.end(), 0xa5);
+            const auto before = probe.data;
+            probe.denied = true;
+            check(mount() == 0x809f0000 && probe.data == before);
+            probe.denied = false;
+            for (uint64_t output : std::array<uint64_t,4>{0, 193, 256, UINT64_MAX - 62})
+                check(mount(8, output) == 0x809f0000 && probe.data == before);
+            probe.result_enabled = false;
+        }
+        request[2] = 0;
         request[4] = 1;
         for (auto name : {"", ".", "..", "a/b", "a\\b", "a:b", "12345678901234567890123456789012"}) {
             std::memcpy(probe.data.data() + 96, name, std::strlen(name) + 1);
-            check(mount() == 0x809f0000);
+            for (unsigned mode : {1u, 5u, 0x22u}) {
+                request[4] = mode;
+                check(mount() == 0x809f0000);
+            }
         }
+        request[4] = 1;
         request[1] = UINT64_MAX;
         check(mount() == 0x809f0000);
         request[1] = 0;

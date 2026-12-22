@@ -194,8 +194,9 @@ access fail without a partial copy.
 
 Scoped save probes use an empty offline store. A valid open for an absent
 slot returns the guest's missing-save error and leaves the output untouched.
-Create requests remain unsupported. Restoring a checkpoint does not grant
-access to host saves.
+The offline store has zero writable blocks. Create requests return
+`SAVE_DATA_ERROR_NO_SPACE_FS` with the required block count and an empty
+mount point. Restoring a checkpoint does not grant access to host saves.
 
 An explicit submission capture stops before publication. Resource collection
 and write planning are diagnostic in that mode. A raw command buffer can
