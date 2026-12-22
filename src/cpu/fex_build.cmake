@@ -52,7 +52,7 @@ function(ps5_prepare_fex)
     endforeach()
     foreach(feature IN ITEMS CODE_MAP HOT_REGIONS VECTOR_BOUNDS ENTRYPAIR30 FAST_TLB POLL_SHARE
                              BLOCK_BUDGET REGION_POLL VALIDATED_RANGE LAZY_FLAGS REGION_REGS
-                             CHEAP_GUARDS)
+                             CHEAP_GUARDS CHEAP_MEMORY)
         if("$ENV{PS5_FEX_BUILD_${feature}}" STREQUAL "1")
             string(APPEND key ":${feature}")
         endif()

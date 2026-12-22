@@ -360,6 +360,11 @@ if(PS5_FEXCORE)
                         "$<TARGET_FILE:fex_entryfast_test>")
                     set_tests_properties(cpu.cheap_guards PROPERTIES TIMEOUT 60)
                 endif()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_cheapmemory
+                    REGEX "^#define FEXCORE_CHECKED_CHEAP_MEMORY_V1 ")
+                if(fex_cheapmemory)
+                    ps5_continuous_case(fex_cheapmemory)
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
                     REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
                 if(poll_share)

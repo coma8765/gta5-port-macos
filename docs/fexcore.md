@@ -967,3 +967,22 @@ instruction-cache costs. Run `cpu.cheap_guards` before measuring.
 `FEX_CHEAP_GUARDS N` counts specialized guard sites at translation time.
 Zero means the switch was requested but no sites qualified. With the
 switch off the marker is absent. Use a fresh process for each setting.
+
+### Optional interleaved memory checks
+
+Build a fresh prefix with `PS5_FEX_BUILD_CHEAP_MEMORY=1`. Set
+`PS5_FEX_CHEAP_MEMORY=1` with RAM_INLINE active for primary continuous
+execution. The default is off. The option occupies checked-plan bit 47.
+
+For interleaved accesses the translator retains a second full checked
+address in the same block. Reuse requires matching address inputs,
+compatible alignment and sufficient permissions. Contained spans use
+the checked pointer directly. Forward fields retain the page-boundary
+guard and full probe on a page change. The guest load or store still
+executes with the original ordering. This path can use the adjacent-field
+IR even with PS5_FEX_ADJACENT disabled, so FEX_ADJACENT alone cannot
+identify which optimization ran.
+
+Run `cpu.continuous_fex_cheapmemory` and check for positive
+`FEX_CHEAP_MEMORY N` translation sites on eligible inputs. Zero indicates
+no eligible sites. The marker is absent when the switch is off.
