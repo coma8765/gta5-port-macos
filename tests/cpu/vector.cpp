@@ -109,6 +109,9 @@ void packed_differential() {
             std::copy_n(std::bit_cast<Ymm>(operand).begin(), out.size(), out.begin());
             return CopyResult::ok;
         }
+        CopyResult probe_write(uint64_t, size_t) {
+            throw std::runtime_error("unexpected packed probe");
+        }
         CopyResult write(uint64_t, std::span<const uint8_t>) {
             throw std::runtime_error("unexpected packed store");
         }
@@ -1077,6 +1080,101 @@ void subtract_unpack(bool guarded) {
     }
 }
 
+void reciprocal_estimates(bool guarded) {
+    auto verify = [&](Words input, Words expected) {
+        auto cpu = program({
+            0x0f,0xae,0x57,64,            // ldmxcsr
+            0xc5,0xfe,0x6f,0x27,
+            0xc5,0xfc,0x53,0xec,          // vrcpps ymm5, ymm4
+            0xc5,0xfe,0x7f,0x6f,32,
+            0xc5,0xf8,0x53,0xe4,          // vrcpps xmm4, xmm4
+            0xc5,0xfe,0x7f,0x27, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(input));
+        cpu->write(data+64, std::bit_cast<Ymm>(Words{0x5fa0}));
+        const auto id = cpu->create({.rip=code, .rdi=data});
+        check(run(*cpu,id).reason == Reason::service && cpu->jump_state(id).mxcsr == 0x5fa0 &&
+              read(*cpu,data+32) == std::bit_cast<Ymm>(expected), "VRCPPS YMM estimate and MXCSR");
+        std::fill(expected.begin()+4, expected.end(), 0);
+        check(read(*cpu,data) == std::bit_cast<Ymm>(expected), "VRCPPS XMM alias and upper clear");
+    };
+    verify({0,0x80000000,1,0x807fffff,0x7f800000,0xff800000,0x7fc01234,0xff800123},
+           {0x7f800000,0xff800000,0x7f800000,0xff800000,0,0x80000000,0x7fc01234,0xffc00123});
+    verify({0x3f800000,0xc0000000,0x40400000,0x3fc00000,0x00800000,0x7e800000,0x7e800001,0xff7fffff},
+           {0x3f800000,0xbf000000,0x3eaaaaab,0x3f2aaaab,0x7e800000,0x00800000,0,0x80000000});
+}
+
+void masked_float_memory(bool guarded) {
+    constexpr uint64_t edge = data + page;
+    constexpr uint32_t sign = 0x80000000u;
+    const Words input{11,22,33,44,55,66,77,88};
+    for (bool wide : {false,true}) for (bool disabled : {false,true}) {
+        const uint8_t control = wide ? 0x75 : 0x71;
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x0f, 0xc5,0xfe,0x6f,0x57,32,
+            0xc4,0xe2,control,0x2e,0x16,  // vmaskmovps [rsi], mask1, data2
+            0xc4,0xe2,control,0x2c,0x0e,  // vmaskmovps dst1, mask1, [rsi]
+            0xc5,0xfe,0x7f,0x4f,64, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        const unsigned count = wide ? 7 : 3;
+        const auto base = edge - count * 4;
+        Words mask{}, loaded{}, backing{};
+        backing.fill(99);
+        cpu->write(edge-32, std::bit_cast<Ymm>(backing));
+        for (unsigned lane=0; lane<count; ++lane) {
+            if (disabled || lane%2) mask[lane] = 0x7fffffff;
+            else {
+                mask[lane] = lane ? UINT32_MAX : sign;
+                loaded[lane] = backing[8-count+lane] = input[lane];
+            }
+        }
+        if (!wide) mask[4] = sign; // XMM must ignore the upper mask, too.
+        cpu->write(data, std::bit_cast<Ymm>(mask));
+        cpu->write(data+32, std::bit_cast<Ymm>(input));
+        const auto id = cpu->create({.rip=code, .rdi=data, .rsi=disabled ? 0 : base});
+        check(run(*cpu,id).reason == Reason::service && read(*cpu,data+64) == std::bit_cast<Ymm>(loaded) &&
+              read(*cpu,edge-32) == std::bit_cast<Ymm>(backing), "VMASKMOVPS sign masks, alias and fault suppression");
+    }
+    for (bool store : {false,true}) {
+        const uint8_t opcode = store ? 0x2e : 0x2c;
+        auto cpu = program({0xc5,0xfe,0x6f,0x0f, 0xc4,0xe2,0x75,opcode,0x0e, 0xcc});
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Words{sign,0,sign}));
+        cpu->write(edge-32, std::bit_cast<Ymm>(input));
+        const auto id = cpu->create({.rip=code, .rdi=data, .rsi=edge-8});
+        const auto fault = run(*cpu,id);
+        check(fault.reason == Reason::fault && fault.state.rip == code+4 && fault.fault_address == edge &&
+              fault.detail == (store ? "write_unmapped" : "read_unmapped") &&
+              read(*cpu,edge-32) == std::bit_cast<Ymm>(input), "VMASKMOVPS enabled lane fault and atomic store");
+    }
+}
+
+void scoped_equality(bool guarded) {
+    for (bool signaling : {false,true}) {
+        const Words a{0x80000000,1,0x7f800000,0x3f800000,0x7fc01234,0xff800000,0,0x40000000};
+        const Words b{0,0,0x7f800000,0x40000000,0x7fc01234,0x7f800000,signaling ? 0xff800001u : 0xffc00001u,0x40000000};
+        const Words equal{UINT32_MAX,UINT32_MAX,UINT32_MAX,0,0,0,0,UINT32_MAX};
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x27, 0xc5,0xfe,0x6f,0x5f,32, 0x0f,0xae,0x57,64,
+            0xc5,0xdc,0xc2,0xfb,0x00, // vcmpeqps ymm7, ymm4, ymm3
+            0xc5,0xdc,0xc2,0xdb,0x04, // vcmpneqps ymm3, ymm4, ymm3
+            0xc5,0xfe,0x7f,0x3f, 0xc5,0xfe,0x7f,0x5f,32, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        enable_scoped_vdivss(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(a));
+        cpu->write(data+32, std::bit_cast<Ymm>(b));
+        cpu->write(data+64, std::bit_cast<Ymm>(Words{0x9fc4}));
+        const auto id = cpu->create({.rip=code, .rdi=data});
+        check(run(*cpu,id).reason == Reason::service && cpu->jump_state(id).mxcsr == (signaling ? 0x9fc5u : 0x9fc4u) &&
+              read(*cpu,data) == std::bit_cast<Ymm>(equal), "VCMPEQPS ordered quiet and sticky invalid");
+        const auto unequal = std::bit_cast<Words>(read(*cpu,data+32));
+        for (unsigned i=0; i<8; ++i) check(unequal[i] == ~equal[i], "VCMPNEQPS unordered quiet");
+    }
+}
+
 void scoped_compare_mask(bool guarded) {
     constexpr uint32_t yes = UINT32_MAX, sign = 0x80000000u, one = 0x3f800000u, inf = 0x7f800000u;
     const Words a{sign, one, sign|one, inf, 0x7fc00001, 0, 1, sign|inf};
@@ -1111,7 +1209,9 @@ void scoped_compare_mask(bool guarded) {
 
     Words out = a;
     uint32_t status = 0x1f80;
-    check(detail::packed_float(0xc2,0,2,a,b,out,status) &&
+    check(detail::packed_float(0xc2,0,0,a,b,out,status) &&
+          detail::packed_float(0xc2,0,4,a,b,out,status) &&
+          detail::packed_float(0xc2,0,2,a,b,out,status) &&
           detail::packed_float(0xc2,0,3,a,b,out,status,false,true,true) &&
           out == a && status == 0x1f80, "CMPPS unsupported predicate isolation");
     check(!detail::packed_float(0xc2,0,0xe2,a,b,out,status,false,true,true) &&
@@ -3562,6 +3662,9 @@ void unsupported() {
         check(result.reason == Reason::fault && result.detail == "invalid_instruction" &&
               result.state.rip == code, "reserved VEX encoding accepted");
     };
+    invalid({0xc5, 0xf4, 0x53, 0xec, 0xcc});       // VRCPPS reserved vvvv
+    invalid({0xc4, 0xe2, 0x75, 0x2c, 0xc9, 0xcc}); // VMASKMOVPS load requires memory
+    invalid({0xc4, 0xe2, 0x75, 0x2e, 0xc9, 0xcc}); // VMASKMOVPS store requires memory
     invalid({0xc4, 0xe2, 0x75, 0x30, 0xc9, 0xcc}); // VPMOVZXBW reserved vvvv
     invalid({0xc4, 0xe2, 0x71, 0x31, 0x02, 0xcc}); // VPMOVZXBD reserved vvvv
     invalid({0xc4, 0xe2, 0x75, 0x31, 0xc0, 0xcc}); // VPMOVZXBD YMM reserved vvvv
@@ -3628,6 +3731,9 @@ int main(int argc, char** argv) try {
         scoped_divide(guarded);
         scoped_scalar_modes(guarded);
         scoped_packed_modes(guarded);
+        reciprocal_estimates(guarded);
+        masked_float_memory(guarded);
+        scoped_equality(guarded);
         scoped_compare_mask(guarded);
         scalar_register_merge(guarded);
         extract_ps(guarded);

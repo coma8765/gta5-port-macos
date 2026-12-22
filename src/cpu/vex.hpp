@@ -167,6 +167,7 @@ struct VexMemory {
         return CopyResult::ok;
     }
     CopyResult read(uint64_t address, std::span<uint8_t> bytes) { return memory.read(address, bytes); }
+    CopyResult probe_write(uint64_t address, size_t size) const { return memory.probe_write(address, size); }
     CopyResult write(uint64_t address, std::span<const uint8_t> bytes) { return memory.write(address, bytes); }
 };
 
