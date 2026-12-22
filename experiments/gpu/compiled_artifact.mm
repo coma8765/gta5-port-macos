@@ -3,6 +3,10 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "compiled_artifact.hpp"
+#include "gpu/indexed_raster.hpp"
+#include "gpu/indexed_streams.hpp"
+#include "gpu/indexed_surface.hpp"
+#include "gpu/indexed_stage_resources.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
 #include "native_metal_stage.hpp"
@@ -168,7 +172,8 @@ struct StageInput {
 
 StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv,
                  const char* json, NSString* reflection_hash = nil,
-                 std::optional<Word> guarded_storage_element = std::nullopt) {
+                 std::optional<Word> guarded_storage_element = std::nullopt,
+                 const IndexedDrawStep* indexed = nullptr) {
     const auto metadata = read(json);
     if (reflection_hash && ![digest(metadata) isEqual:reflection_hash])
         fail("compiled_storage_proof_reflection_mismatch");
@@ -186,8 +191,19 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     input.queue = word(draw[@"queue"]);
     input.sequence = word(draw[@"sequence"]);
     input.offset = word(draw[@"packet_word_offset"]);
-    input.first_vertex = word(draw[@"first_vertex"]);
-    input.vertex_count = word(draw[@"vertex_count"]);
+    if (indexed) {
+        const auto& p = indexed->indices;
+        if (input.offset != p.draw_offset || word(draw[@"instance_count"]) != 1 ||
+            integer(draw[@"index_address"],UINT64_MAX) != p.address || word(draw[@"index_width"]) != p.width ||
+            word(draw[@"index_count"]) != p.count || word(draw[@"first_index"]) != p.first ||
+            word(draw[@"base_vertex"]) != register_value(indexed->registers,0xc24a))
+            fail("indexed_packet_identity");
+        input.first_vertex = word(draw[@"minimum_vertex"]);
+        input.vertex_count = word(draw[@"maximum_vertex"]);
+    } else {
+        input.first_vertex = word(draw[@"first_vertex"]);
+        input.vertex_count = word(draw[@"vertex_count"]);
+    }
     auto& module = input.module;
     module.stage = expected;
     module.guest_entry = integer(fields[@"guest_entry"], (Address{1} << 48) - 1);
@@ -255,14 +271,16 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     }
     return input;
 }
-struct StageResources {
+template<size_t Count> struct StageBindings {
     std::array<uint8_t,128> push{};
-    std::array<Word,3> sizes{};
-    std::array<std::span<const uint8_t>, 2> buffers;
+    std::array<Word,Count+1> sizes{};
+    std::array<std::span<const uint8_t>, Count> buffers;
     size_t buffer_count{};
     std::span<const Word> shader_data;
     Word storage_base = 1;
 };
+
+using StageResources = StageBindings<2>;
 
 StageResources stage_resources(const CompiledModule& module, const CompiledBinding& storage,
                                std::span<const Snapshot> snapshots, const FillBatch& fills,
@@ -368,8 +386,9 @@ private:
     bool tried{};
 };
 
+template<size_t Count>
 void bind_stage(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
-                const StageResources& resources, bool vertex, std::size_t offset, DrawUploads* uploads) {
+                const StageBindings<Count>& resources, bool vertex, std::size_t offset, DrawUploads* uploads) {
     const auto upload = [&](std::span<const uint8_t> payload) {
         return uploads ? uploads->copy(device, payload, 0) : DrawUploads::standalone(device, payload, 0);
     };
@@ -2760,6 +2779,218 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
         }
         if (result.size() != entries.count) fail("extra_ordered_draw_artifact");
         return result;
+    }
+}
+}
+
+namespace ps5::gpu {
+namespace {
+// Explicit host-provided shader packs only. Guest bytes never supply MSL.
+struct IndexedStage {
+    StageInput input;
+    StageBindings<8> bindings{};
+    IndexedStageResources resources;
+    id<MTLFunction> function;
+};
+
+IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const SubmissionCapture& capture,
+                                const IndexedDrawStep& draw, std::span<const Snapshot> memory,
+                                const std::filesystem::path& dir, NSDictionary* manifest, CompiledStage kind) {
+    const bool vertex = kind == CompiledStage::vertex;
+    const std::string name = vertex ? "vertex" : "fragment";
+    const auto file = [&](const char* suffix) { return dir / (name + suffix); };
+    auto expected = [&](const char* suffix) -> NSString* {
+        NSString* key = [NSString stringWithUTF8String:(name + suffix).c_str()];
+        id value = manifest[key];
+        if (![value isKindOfClass:[NSString class]] || [value length] != 64)
+            fail("invalid_indexed_manifest");
+        return value;
+    };
+    IndexedStage result{};
+    auto& input = result.input;
+    input = stage(hash, kind, file(".spv").c_str(), file(".json").c_str(), expected(".json"), {}, &draw);
+    const auto& module = input.module;
+    const auto program = bind_indexed_program(capture.resources,draw,vertex ?
+        IndexedProgramStage::primitive : IndexedProgramStage::pixel);
+    if (input.queue != capture.queue_id || input.sequence != capture.sequence ||
+        program.entry != module.guest_entry || module.physical_addresses ||
+        module.push_constants.size() > result.bindings.push.size() || !module.specialization.empty())
+        fail("indexed_stage_identity");
+    result.resources = resolve_indexed_stage_resources(module,draw,memory);
+    for (const auto& [address, data] : {std::pair{program.header_address, program.header},
+                                       std::pair{program.code_address, program.code}})
+        if (!std::ranges::equal(data, resource_range(address, data.size(), memory)))
+            fail("changed_indexed_shader");
+    const auto abi_data = read(file(".abi.json").c_str());
+    const auto source = read(file(".metal").c_str());
+    if (![digest(module.spirv) isEqual:expected(".spv")] ||
+        ![digest(abi_data) isEqual:expected(".abi.json")] ||
+        ![digest(source) isEqual:expected(".metal")])
+        fail("indexed_pack_hash_mismatch");
+    const auto abi = json_bytes(abi_data);
+    NSString* entry = vertex ? @"vertex_main" : @"fragment_main";
+    const auto push = object(abi[@"push_constant"]);
+    if (![entry isEqual:abi[@"entry_point"]] || word(abi[@"buffer_size_table_index"]) != 25 ||
+        word(push[@"metal_index"]) || word(push[@"declared_bytes"]) != 128 ||
+        array(abi[@"resources"],16).count != module.bindings.size())
+        fail("indexed_translation_abi");
+    std::set<Word> consumed;
+    for (id item in array(abi[@"resources"],16)) {
+        auto b = object(item);
+        const auto slot = word(b[@"binding"]);
+        auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
+        if (word(b[@"set"]) || it == module.bindings.end() || !consumed.insert(slot).second ||
+            word(b[@"count"]) != it->count) fail("indexed_translation_resource");
+        const bool storage = it->kind == CompiledBindingKind::storage_buffer;
+        NSString* type = storage ? @"storage_buffer" :
+            (it->kind == CompiledBindingKind::sampled_image ? @"sampled_image" : @"sampler");
+        if (![type isEqual:b[@"type"]] || word(b[@"metal_index"]) != Word(storage) ||
+            boolean(b[@"needs_byte_size"]) != storage)
+            fail("indexed_translation_slot");
+    }
+    auto& bindings = result.bindings;
+    std::ranges::copy(module.push_constants,bindings.push.begin());
+    for (const auto& b : result.resources.buffers) {
+        if (bindings.buffer_count == bindings.buffers.size() || b.bytes.size() > max_submission_bytes)
+            fail("indexed_storage_budget");
+        bindings.buffers[bindings.buffer_count++] = b.bytes;
+        bindings.sizes[bindings.buffer_count] = Word(b.bytes.size());
+    }
+    NSString* text = [[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding];
+    if (!text) fail("invalid_indexed_translation");
+    auto options = [MTLCompileOptions new];
+    if (@available(macOS 15, *)) options.mathMode = MTLMathModeSafe;
+    else fail("indexed_math_mode_unavailable");
+    auto library = [device newLibraryWithSource:text options:options error:nil];
+    result.function = native_metal::resolve(device,library,entry,vertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment);
+    if (!result.function) fail("indexed_stage_compile");
+    return result;
+}
+
+id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s) {
+    const auto format = s.format == IndexedSurfaceFormat::bgra8_unorm ?
+        MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGB10A2Unorm;
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:s.width height:s.height mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = s.target ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
+    auto t = [device newTextureWithDescriptor:d];
+    if (!t || s.linear.size() != size_t(s.width)*s.height*4) fail("indexed_surface_allocation");
+    [t replaceRegion:MTLRegionMake2D(0,0,s.width,s.height) mipmapLevel:0 withBytes:s.linear.data() bytesPerRow:s.width*4];
+    return t;
+}
+
+// AnyPS5 GuestSamplerResource.cpp, normalized coordinates, one mip,
+// weighted averaging and clamp-to-edge on both axes.
+id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,4>& s) {
+    const Word ratio = s[0] >> 9, filter = (s[2] >> 20) & 3;
+    if (((s[0]&511) != 0x92 && (s[0]&511) != 0x12) || ratio > 4 || s[1] != 0xfff000 || s[3] ||
+        (s[2] & ~0xf00000u) != 0x06000000 || filter != ((s[2] >> 22) & 3) || !(filter & 1))
+        fail("unsupported_indexed_sampler");
+    auto d = [MTLSamplerDescriptor new];
+    d.sAddressMode = d.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    d.rAddressMode = (s[0]&0x1c0) ? MTLSamplerAddressModeClampToEdge : MTLSamplerAddressModeRepeat;
+    d.minFilter = d.magFilter = MTLSamplerMinMagFilterLinear;
+    d.mipFilter = MTLSamplerMipFilterNearest;
+    d.maxAnisotropy = filter == 3 ? 1u << ratio : 1;
+    return [device newSamplerStateWithDescriptor:d];
+}
+}
+
+IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::span<const uint8_t> original,
+                                     const IndexedDrawStep& draw, std::span<const Snapshot> memory,
+                                     const char* pair) {
+    @autoreleasepool {
+        const auto& p = draw.indices;
+        auto device = MTLCreateSystemDefaultDevice();
+        if (!device || !device.hasUnifiedMemory) fail("indexed_uma_required");
+        auto hash = digest(original);
+        // The operator supplies a trusted local compiler output directory.
+        // Its manifest detects stale or mixed products, not authenticity.
+        const auto manifest = json_file((std::filesystem::path(pair) / "manifest.json").c_str());
+        if (manifest.count != 8) fail("invalid_indexed_manifest");
+        auto vs = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::vertex);
+        auto ps = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::fragment);
+        const auto fetch = indexed_streams(capture,draw,vs.input.module,memory);
+        for (const auto* input : {&vs.input,&ps.input})
+            if (input->first_vertex != fetch.minimum || input->vertex_count != fetch.maximum)
+                fail("indexed_vertex_bounds_mismatch");
+        if (fetch.streams.size() > 16 || ps.resources.images.size() != 1 || ps.resources.samplers.size() != 1)
+            fail("indexed_resource_count");
+        auto target = indexed_target(draw,memory);
+        const auto sampled = indexed_texture(ps.resources.images.front(),memory);
+        if (indexed_surfaces_overlap(target,sampled)) fail("indexed_target_feedback");
+        auto state = indexed_raster(draw,target.width,target.height);
+        auto texture = indexed_texture_uma(device,sampled);
+        auto output = indexed_texture_uma(device,target);
+        auto sampler = indexed_sampler(device,ps.resources.samplers.front());
+        auto desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = vs.function;
+        desc.fragmentFunction = ps.function;
+        desc.colorAttachments[0].pixelFormat = output.pixelFormat;
+        auto layout = [MTLVertexDescriptor vertexDescriptor];
+        DrawUploads uploads;
+        std::vector<DrawUpload> streams;
+        // 0 is push data, 1..8 storage and 25 the byte-size table.
+        constexpr size_t first = 9;
+        for (const auto& stream : fetch.streams) {
+            const size_t slot = first + streams.size();
+            auto attr = layout.attributes[stream.location];
+            attr.bufferIndex = slot;
+            switch (stream.format) {
+            case 20: attr.format = MTLVertexFormatUInt; break;
+            case 64: attr.format = MTLVertexFormatFloat2; break;
+            case 74: attr.format = MTLVertexFormatFloat3; break;
+            case 77: attr.format = MTLVertexFormatFloat4; break;
+            default: fail("indexed_stream_format");
+            }
+            layout.layouts[slot].stride = stream.stride;
+            layout.layouts[slot].stepFunction = stream.instance ?
+                MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+            streams.push_back(uploads.copy(device,stream.bytes,stream.prefix));
+            if (!streams.back().buffer) fail("indexed_vertex_allocation");
+        }
+        desc.vertexDescriptor = layout;
+        NSError* error = nil;
+        auto pipeline = native_metal::pipeline(device,desc,nullptr,&error);
+        const auto index = uploads.copy(device,fetch.indices,0);
+        auto queue = [device newCommandQueue];
+        auto commands = [queue commandBuffer];
+        if (!pipeline || !commands || !sampler || !index.buffer) fail("indexed_pipeline_setup");
+        auto encoder = begin_compiled_render(commands,output,nil,p.draw_offset);
+        [encoder setRenderPipelineState:pipeline];
+        bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
+        bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
+        for (size_t i=0; i<streams.size(); ++i)
+            [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
+        [encoder setFragmentTexture:texture atIndex:0];
+        [encoder setFragmentSamplerState:sampler atIndex:0];
+        const auto& r = state.raster;
+        [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
+        [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
+        [encoder setFrontFacingWinding:state.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
+        [encoder setCullMode:state.cull_back ? MTLCullModeBack : MTLCullModeNone];
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:p.count
+            indexType:(p.width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
+            indexBuffer:index.buffer indexBufferOffset:index.offset instanceCount:1 baseVertex:fetch.base baseInstance:0];
+        [encoder endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        if (commands.status != MTLCommandBufferStatusCompleted) fail("indexed_draw_failed");
+        std::vector<uint8_t> pixels(target.linear.size());
+        [output getBytes:pixels.data() bytesPerRow:target.width*4
+              fromRegion:MTLRegionMake2D(0,0,target.width,target.height) mipmapLevel:0];
+        size_t changed = 0;
+        for (size_t i=0; i<pixels.size(); i+=4)
+            changed += std::memcmp(pixels.data()+i,target.linear.data()+i,4) != 0;
+        // Distinguish an alpha-only change or clear from varied RGB.
+        std::set<Word> colors;
+        const Word mask = target.format == IndexedSurfaceFormat::bgra8_unorm ? 0xffffff : 0x3fffffff;
+        for (size_t i=0; i<pixels.size() && colors.size()<256; i+=4) {
+            Word value;
+            std::memcpy(&value,pixels.data()+i,4);
+            colors.insert(value & mask);
+        }
+        return {indexed_writeback(target,pixels),changed,colors.size()};
     }
 }
 }

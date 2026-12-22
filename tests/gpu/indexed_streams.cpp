@@ -1,0 +1,130 @@
+#include "gpu/indexed_streams.hpp"
+
+#include <array>
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5::gpu;
+
+namespace {
+constexpr Word header = 0x10000, code = 0x20000, table = 0x30000, attrs = 0x40000;
+constexpr Word indices = 0x50000, instances = 0x60000;
+constexpr Address selected = 0x100000020ull;
+constexpr std::string_view mismatch = "indexed_vertex_binding_mismatch";
+
+void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) throw std::runtime_error("indexed stream assertion at " + std::to_string(line));
+}
+
+IndexedDrawStep step(Word width, Word base = 1, Word first_instance = 0) {
+    const std::array<Word,4> uc{0x24a,base,0x24b,first_instance};
+    const std::array<Snapshot,1> memory{{{0x70000,{reinterpret_cast<const uint8_t*>(uc.data()),sizeof(uc)}}}};
+    const Word type = width == 2 ? 0x400 : 0x401;
+    const std::array<Word,35> words{
+        0xc0036400,0x70000,0,0x80000000,2,
+        0xc0027600,0xc8,code>>8,0,
+        0xc0097600,0x8b,16,0,0,0,0,table,0,attrs,0,
+        0xc0002f00,1,0xc0012600,indices,0,0xc0001300,4,0xc0017a00,0x20000243,type,
+        0xc0033500,3,1,3,0};
+    auto queue = CommandReducer{}.reduce_indexed({words,memory},0x80000);
+    return std::get<IndexedDrawStep>(queue.steps.at(0));
+}
+
+struct Fixture {
+    SubmissionCapture capture{};
+    CompiledModule vertex{};
+    IndexedDrawStep draw;
+
+    explicit Fixture(Word width = 2) : draw(step(width)) {
+        // Relocated primitive, two sparse semantics and distinct V# slots.
+        std::array<Word,52> h{};
+        h[0]=0x34333231; h[1]=0x18; h[2]=header+96; h[4]=code;
+        h[8]=header+184; h[12]=header+176; h[16]=sizeof(h); h[17]=16;
+        h[20]=2; h[22]=2u<<16; h[23]=2; h[24]=header+152; h[35]=11;
+        h[42]=4; h[43]=6; h[44]=2; h[45]=5;
+        h[46]=0xc8; h[47]=code>>8; h[48]=0xc9;
+        auto add = [&](Address address, auto words) {
+            const auto* p = reinterpret_cast<const uint8_t*>(words.data());
+            capture.resources.push_back({address,{p,p+sizeof(words)}});
+        };
+        add(header,h);
+        add(code,std::array<Word,4>{0xbf810000});
+        if (width == 2) add(indices,std::array<uint16_t,4>{99,3,1,2});
+        else add(indices,std::array<Word,4>{99,3,1,2});
+        // float3 at byte 4 crosses the low address word. Its table format
+        // overrides the raw descriptor. Instance zero needs just one float.
+        add(attrs+8,std::array<Word,1>{3 | (74u<<7) | (2u<<5) | (4u<<14)});
+        add(attrs+20,std::array<Word,1>{1 | (1u<<26)});
+        add(table+48,std::array<Word,4>{0xfffffffc,16u<<16,5,0x5204});
+        add(table+16,std::array<Word,4>{instances,4u<<16,1,0x14204});
+        add(selected,std::array<Word,11>{11,12,13,0,21,22,23,0,31,32,33});
+        add(instances,std::array<Word,1>{42});
+        vertex.stage = CompiledStage::vertex;
+        vertex.guest_entry = code;
+        // Deliberately reverse reflection order. The shader consumes only
+        // two lanes of the float3 but the stream still needs all 12 bytes.
+        vertex.vertex_attributes = {{5,4,1,1,{instances,4u<<16,1,0x14204}},
+                                    {2,4,0,2,{0,(16u<<16)|1,5,0x4a3ac}}};
+    }
+
+    IndexedStreams resolve() const {
+        std::vector<Snapshot> memory;
+        for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+        return indexed_streams(capture,draw,vertex,memory);
+    }
+};
+
+void positive(Word width) {
+    Fixture f(width);
+    const auto out = f.resolve();
+    check(out.base == 1 && out.minimum == 2 && out.maximum == 4);
+    check(out.indices.data() == f.capture.resources[2].bytes.data()+width &&
+          out.indices.size() == 3*width && out.indices[0] == 3 && out.indices[width] == 1);
+    check(out.streams.size() == 2);
+    const auto& pos = out.streams[0];
+    check(pos.location == 2 && pos.format == 74 && pos.stride == 16 && !pos.instance);
+    check(pos.address == selected && pos.prefix == 32 && pos.bytes.size() == 44 &&
+          pos.bytes[0] == 11 && pos.bytes[40] == 33);
+    const auto& instance = out.streams[1];
+    check(instance.location == 5 && instance.format == 20 && instance.stride == 4 && instance.instance);
+    check(instance.address == instances && !instance.prefix && instance.bytes.size() == 4 &&
+          instance.bytes[0] == 42);
+}
+
+void reject(auto mutate, std::string_view reason = mismatch) {
+    Fixture f;
+    mutate(f);
+    try { (void)f.resolve(); }
+    catch (const Error& e) {
+        check(reason == e.reason);
+        if (reason == mismatch) check(e.offset == f.draw.indices.draw_offset);
+        return;
+    }
+    throw std::runtime_error("accepted invalid indexed stream");
+}
+}
+
+int main() {
+    positive(2);
+    positive(4);
+    reject([](Fixture& f) { f.vertex.stage = CompiledStage::fragment; });
+    reject([](Fixture& f) { f.vertex.guest_entry += 256; });
+    reject([](Fixture& f) { f.vertex.vertex_attributes.pop_back(); });
+    reject([](Fixture& f) { f.vertex.vertex_attributes[0].location = 2; });
+    reject([](Fixture& f) { f.vertex.vertex_attributes[1].components = 3; });
+    reject([](Fixture& f) { f.vertex.vertex_attributes[0].format_components = 0; });
+    reject([](Fixture& f) { f.vertex.vertex_attributes[1].format_components = 4; });
+    reject([](Fixture& f) { f.vertex.vertex_attributes[0].fetch_index = 0; });
+    reject([](Fixture& f) { f.vertex.vertex_attributes[1].guest_descriptor[1] ^= 1; });
+    reject([](Fixture& f) { f.capture.resources[0].bytes[180] = 2; });
+    reject([](Fixture& f) { f.capture.resources[0].bytes[168] = 7; });
+    reject([](Fixture& f) { f.draw = step(2,1,1); });
+    reject([](Fixture& f) { f.draw = step(2,UINT32_MAX); });
+    reject([](Fixture& f) { f.draw.indices.bytes--; });
+    reject([](Fixture& f) { f.capture.resources[2].bytes[2] = 4; });
+    reject([](Fixture& f) { f.capture.resources[3].bytes[2] = 2; }); // float3 spills past stride
+    reject([](Fixture& f) { f.capture.resources[6].bytes[12] = 0; }, "unsupported_indexed_vertex_format");
+    for (size_t i = 2; i < 9; ++i)
+        reject([i](Fixture& f) { f.capture.resources[i].bytes.pop_back(); }, "missing_range");
+    reject([](Fixture& f) { f.capture.resources.push_back({selected+4,{0}}); }, "overlapping_snapshot");
+}

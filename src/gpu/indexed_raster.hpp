@@ -1,0 +1,86 @@
+#pragma once
+
+#include "gpu/indexed_queue.hpp"
+#include "gpu/raster.hpp"
+
+#include <algorithm>
+
+namespace ps5::gpu {
+struct IndexedRaster {
+    RasterState raster;
+    Word write_mask;
+    bool cull_back;
+    bool front_clockwise;
+};
+
+// Single-sample, single-color triangle lists. The reducer must start at
+// queue initialization or carry all previous writes. Optional CX defaults
+// follow AnyPS5 7251c7a8 QueueState.hpp BuildInitialContextRegisters.
+inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Word height) {
+    const auto at = draw.indices.draw_offset;
+    const auto read = [&](Word reg) { return register_value(draw.registers, reg); };
+    const auto require = [&](Word reg) {
+        const auto value = read(reg);
+        if (!value) throw Error{"missing_indexed_register", at, reg, 4};
+        return *value;
+    };
+    const auto expect = [&](Word reg, Word initial, const char* reason) {
+        if (read(reg).value_or(initial) != initial) throw Error{reason, at, reg, 4};
+    };
+    if (require(0xc242) != Word(PrimitiveTopology::triangle_list))
+        throw Error{"unsupported_topology", at};
+    // Indexed offsets select index bytes, not a consecutive vertex range.
+    // The vertex base is applied independently by effective_indices().
+    if (require(0xa200) || require(0xa203) != 0x10)
+        throw Error{"unsupported_depth_stencil", at};
+    expect(0xa000, 0, "unsupported_depth_stencil");
+    if (require(0xa2f8)) throw Error{"unsupported_multisampling", at};
+    expect(0xa30e, UINT32_MAX, "unsupported_sample_mask");
+    expect(0xa30f, UINT32_MAX, "unsupported_sample_mask");
+    expect(0xa202, 0xcc0010, "unsupported_color_control");
+    const auto mask = require(0xa08e);
+    // State.cpp ColorWriteMask: exports to disabled targets cannot write.
+    if (mask != 15 || (require(0xa08f) & 15) != 15)
+        throw Error{"unsupported_color_mask", at};
+    const auto blend = decode_blend_equations(require(0xa1e0), at);
+    if (blend.enabled) throw Error{"unsupported_blend", at};
+
+    // State.cpp DecodeState: filled faces, first provoking vertex, no
+    // polygon offset. FACE is clockwise when bit 2 is set.
+    const Word mode = require(0xa205);
+    if ((mode & ~6u) != 0x240) throw Error{"unsupported_raster_mode", at};
+    expect(0xa2f9, 0x2d, "unsupported_raster_mode");
+    expect(0xa08c, 0xaa99aaaa, "unsupported_raster_mode");
+    expect(0xa206, 0x43f, "unsupported_viewport");
+    if (require(0xa207) || require(0xa204) != 0x01080000)
+        throw Error{"unsupported_clip_control", at};
+    const auto fp = [&](Word reg) -> double { return std::bit_cast<float>(require(reg)); };
+    if (fp(0xa0b4) != 0 || fp(0xa0b5) != 1 || fp(0xa113) != 1 || fp(0xa114) != 0)
+        throw Error{"unsupported_viewport", at};
+    const double sx = fp(0xa10f), ox = fp(0xa110), sy = fp(0xa111), oy = fp(0xa112);
+
+    expect(0xa080, 0, "unsupported_window_offset");
+    expect(0xa08d, 0, "unsupported_window_offset");
+    expect(0xa083, 0xffff, "unsupported_clip_rectangles");
+    if (require(0xa292) != 2) throw Error{"unsupported_scissor_mode", at};
+    Word left = 0, top = 0, right = width, bottom = height;
+    // State.cpp intersect: screen, window, generic and viewport 0.
+    for (Word reg : {0xa00cu, 0xa081u, 0xa090u, 0xa094u}) {
+        const bool screen = reg == 0xa00c;
+        const bool optional = reg == 0xa081 || reg == 0xa090;
+        const Word tl = optional ? read(reg).value_or(0x80000000u) : require(reg);
+        const Word br = optional ? read(reg+1).value_or(0x40004000u) : require(reg+1);
+        if (!screen && ((tl & 0x8000u) || (br & 0x80008000u)))
+            throw Error{"unsupported_scissor", at};
+        left = std::max(left, tl & 0xffffu);
+        top = std::max(top, (tl >> 16) & (screen ? 0xffffu : 0x7fffu));
+        right = std::min(right, br & 0xffffu);
+        bottom = std::min(bottom, br >> 16);
+    }
+    if (left >= right || top >= bottom) throw Error{"unsupported_scissor", at};
+    RasterState raster{ox-sx, oy+sy, 2*sx, -2*sy, left, top, right-left, bottom-top,
+                       BlendMode::disabled, draw.indices.count, 0, PrimitiveTopology::triangle_list, blend};
+    validate_raster(raster, width, height, at, FramePolicy::generic);
+    return {raster, mask, bool(mode & 2), bool(mode & 4)};
+}
+}

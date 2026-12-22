@@ -140,3 +140,13 @@ public:
     OrderedReplayCompletion run(const SubmissionCapture&, const OrderedReplayInput&, const ResolveDraw&);
 };
 }
+
+namespace ps5::gpu {
+struct IndexedDrawStep;
+struct IndexedPassResult {
+    std::vector<Resource> writes;
+    size_t changed_pixels{}, distinct_rgb{};
+};
+IndexedPassResult replay_indexed_draw(const SubmissionCapture&, std::span<const uint8_t> original,
+                                     const IndexedDrawStep&, std::span<const Snapshot>, const char* pair);
+}

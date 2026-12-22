@@ -27,6 +27,7 @@ class ScopedWriteSet {
     const services::ScopedVm* reservations;
     gpu::WordBuffer commands;
     std::vector<gpu::BufferRange> immutable;
+    std::vector<gpu::BufferRange> split_offscreen;
     std::vector<Write> writes;
     std::vector<uint8_t> original, pending;
     std::map<uint64_t, size_t> spans;
@@ -43,6 +44,23 @@ class ScopedWriteSet {
         if (!address || !n || address > UINT64_MAX - n || !mappings.owns_virtual(address, n) ||
             !engine.gpu_readable(address, n) || !engine.gpu_writable(address, n))
             throw std::runtime_error("invalid_scoped_write_target");
+    }
+
+    // Complete color planes may span adjacent mappings only at 64 KiB
+    // tile boundaries in one reservation. DCC key pages stay in a single
+    // mapping. This check does not grant write authority.
+    size_t offscreen_chunk(uint64_t address, size_t n) {
+        constexpr size_t tile = 65536, key_page = 4096;
+        const bool keys = n <= 4 * key_page && !(n % key_page) && !(address % key_page);
+        if (!address || !n || n > (4u << 20) || address > UINT64_MAX - n ||
+            (!keys && (address % tile || n % tile)))
+            throw std::runtime_error("invalid_scoped_offscreen_extent");
+        if (mappings.owns_virtual(address, n)) return n;
+        if (keys || !reservations || !reservations->contains(address, n) ||
+            !mappings.covers_virtual(address, n))
+            throw std::runtime_error("unowned_scoped_offscreen");
+        split_offscreen.push_back({address, n});
+        return tile;
     }
 
     // Only a real packet boundary authorizes the fixed scratch NOP. A NOP
@@ -139,6 +157,18 @@ public:
         immutable.push_back({address, bytes});
     }
 
+    void protect_offscreen(uint64_t address, size_t bytes) {
+        begin();
+        if (!writes.empty() || overlaps(address, bytes, commands.address, command_bytes()))
+            throw std::runtime_error("invalid_scoped_image_input");
+        const auto chunk = offscreen_chunk(address, bytes);
+        for (size_t off = 0; off < bytes; off += chunk)
+            if (!mappings.owns_virtual(address + off, chunk) || !engine.gpu_readable(address + off, chunk))
+                throw std::runtime_error("invalid_scoped_image_input");
+        immutable.push_back({address, bytes});
+        closed = false;
+    }
+
     size_t size() const { return writes.size(); }
     size_t bytes() const { return pending.size(); }
 
@@ -158,8 +188,8 @@ public:
         const auto bytes = records * stride;
         if (bytes % tile || bytes > (8u << 20) - dense_bytes)
             throw std::runtime_error("invalid_scoped_fill_layout");
-        // Only these structured fills can span maps, never arbitrary
-        // command or attachment writes. Each tile remains independently
+        // Structured fills can span maps, never arbitrary command
+        // or attachment writes. Each tile remains independently
         // owned and is rechecked by commit before the first store.
         if (!mappings.owns_virtual(address, bytes) &&
             (!reservations || !reservations->contains(address, bytes) ||
@@ -186,6 +216,19 @@ public:
         dense_bytes += data.size();
         append(address, data, false, true);
     }
+    // Stage each final offscreen plane only once. Share the dense budget
+    // and reject any earlier or later writes to the same bytes.
+    void stage_offscreen(uint64_t address, std::span<const uint8_t> data) {
+        begin();
+        if (data.size() > (8u << 20) - dense_bytes)
+            throw std::runtime_error("invalid_scoped_offscreen_extent");
+        const auto chunk = offscreen_chunk(address, data.size());
+        for (size_t off = 0; off < data.size(); off += chunk) {
+            if (off) begin();
+            dense_bytes += chunk;
+            append(address + off, data.subspan(off, chunk), false, true);
+        }
+    }
     // Permit one checked display attachment in addition to the ordinary
     // packet budget. Keep the same alias checks and atomic rollback.
     void stage_attachment(uint64_t address, std::span<const uint8_t> data) {
@@ -205,6 +248,9 @@ public:
 
     void commit() {
         begin();
+        for (const auto& plane : split_offscreen)
+            if (!reservations || !reservations->contains(plane.address, plane.bytes))
+                throw std::runtime_error("unowned_scoped_offscreen");
         auto& memory = engine.memory();
         std::vector<uint8_t> live(command_bytes());
         if (!mappings.owns_virtual(commands.address, live.size()) ||

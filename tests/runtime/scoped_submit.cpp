@@ -788,7 +788,7 @@ int main() try {
         constexpr uint64_t slab = services::ScopedVm::base, tile = 65536;
         services::ScopedVm combined, split;
         store(slot, slab);
-        check(!combined.reserve(engine->memory(), slot, 2*tile, 0x10, tile));
+        check(!combined.reserve(engine->memory(), slot, bytes, 0x10, tile));
         for (uint64_t off : {0ull, 65536ull}) {
             store(slot, slab + off);
             check(!split.reserve(engine->memory(), slot, tile, 0x10, tile));
@@ -799,6 +799,13 @@ int main() try {
                 denied.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
             });
             rejected("closed_scoped_write_set", [&] { denied.commit(); });
+            // First iteration leaves a hole. Second covers the plane but
+            // uses two distinct reservations.
+            ScopedWriteSet plane(*engine, mappings, capture, desc, off ? &split : &combined);
+            rejected("unowned_scoped_offscreen", [&] {
+                plane.stage_offscreen(slab, std::span(block).first(2*tile));
+            });
+            rejected("closed_scoped_write_set", [&] { plane.commit(); });
         }
         ScopedWriteSet across(*engine, mappings, capture, desc, &combined);
         across.stage_strided_fill(slab, 512, 256, std::span(raw).first(4));
@@ -807,6 +814,90 @@ int main() try {
         engine->read(slab, output);
         for (size_t i = 0; i < output.size(); ++i)
             check(output[i] == (i%256 < 4 ? raw[i%256] : 0));
+
+        store(slot, slab + 2*tile);
+        check(!mappings.map(*engine, {.rdi=slot, .rsi=bytes-2*tile, .rdx=0x32, .rcx=0x10,
+                                      .r8=(16u << 20) + 2*tile}, all, all));
+        constexpr uint64_t keys = image + bytes;
+        const std::vector<uint8_t> key_data(page, 0xff), linear(4*tile, 0x55);
+        std::ranges::fill(block, 0x93);
+        {
+            // Complete coverage is insufficient if a mapping boundary
+            // splits a tile or the owner never granted GPU permission.
+            constexpr uint64_t cut = slab + bytes;
+            store(slot, cut);
+            check(!combined.reserve(engine->memory(), slot, 2*tile, 0x10, tile));
+            for (uint64_t off : {uint64_t{0}, page, tile}) {
+                store(slot, cut + off);
+                const auto n = off == page ? tile-page : off ? tile : page;
+                check(!mappings.map(*engine, {.rdi=slot, .rsi=n, .rdx=off == tile ? 2u : 0x32u,
+                    .rcx=0x10, .r8=(20u << 20) + off}, all, all));
+            }
+            check(mappings.covers_virtual(cut, tile) && !mappings.owns_virtual(cut, tile));
+            for (auto at : {cut, cut+tile}) {
+                ScopedWriteSet denied(*engine, mappings, capture, desc, &combined);
+                rejected("invalid_scoped_write_target", [&] {
+                    denied.stage_offscreen(at, std::span(block).first(tile));
+                });
+                rejected("closed_scoped_write_set", [&] { denied.commit(); });
+                ScopedWriteSet unreadable(*engine, mappings, capture, desc, &combined);
+                rejected("invalid_scoped_image_input", [&] { unreadable.protect_offscreen(at, tile); });
+            }
+        }
+        {
+            ScopedWriteSet offscreen(*engine, mappings, capture, desc, &combined);
+            offscreen.protect_offscreen(slab, bytes);
+            offscreen.stage_offscreen(keys, key_data);
+            rejected("scoped_write_input_alias", [&] { offscreen.stage_offscreen(slab + tile, linear); });
+            rejected("closed_scoped_write_set", [&] { offscreen.commit(); });
+        }
+        {
+            ScopedWriteSet offscreen(*engine, mappings, capture, desc, &combined);
+            offscreen.stage_offscreen(keys, key_data);
+            rejected("scoped_write_input_alias", [&] { offscreen.stage(keys, raw); });
+            rejected("closed_scoped_write_set", [&] { offscreen.commit(); });
+        }
+        {
+            ScopedWriteSet offscreen(*engine, mappings, capture, desc, &combined);
+            offscreen.stage_dense_image(image, block);
+            offscreen.stage_offscreen(slab, block);
+            rejected("invalid_scoped_offscreen_extent", [&] { offscreen.stage_offscreen(keys, key_data); });
+            rejected("closed_scoped_write_set", [&] { offscreen.commit(); });
+        }
+        {
+            auto expired = combined;
+            ScopedWriteSet offscreen(*engine, mappings, capture, desc, &expired);
+            offscreen.stage_offscreen(slab, block);
+            check(!expired.munmap(slab, bytes));
+            rejected("unowned_scoped_offscreen", [&] { offscreen.commit(); });
+        }
+        auto planes = [&](ScopedWriteSet& offscreen) {
+            offscreen.stage_offscreen(image, linear);
+            offscreen.stage_offscreen(keys, key_data);
+            offscreen.stage_offscreen(slab, block);
+            check(offscreen.bytes() == bytes + linear.size() + key_data.size());
+        };
+        std::vector<uint8_t> prior(linear.size()), prior_keys(page);
+        engine->read(image, prior);
+        engine->read(keys, prior_keys);
+        ScopedWriteSet late(*engine, mappings, capture, desc, &combined);
+        planes(late);
+        store(slab + bytes - 4, 0x12345678u);
+        rejected("stale_scoped_write_target", [&] { late.commit(); });
+        auto verify = [&](uint64_t address, const std::vector<uint8_t>& expected) {
+            std::vector<uint8_t> actual(expected.size());
+            engine->read(address, actual);
+            check(actual == expected);
+        };
+        verify(image, prior);
+        verify(keys, prior_keys);
+        verify(slab, output);
+        ScopedWriteSet final_planes(*engine, mappings, capture, desc, &combined);
+        planes(final_planes);
+        final_planes.commit();
+        verify(image, linear);
+        verify(keys, key_data);
+        verify(slab, block);
     }
     check(!engine->began_execution());
     return 0;

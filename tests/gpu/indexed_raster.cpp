@@ -1,0 +1,99 @@
+#include "gpu/indexed_raster.hpp"
+
+#include <map>
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5::gpu;
+
+namespace {
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("indexed raster mismatch");
+}
+
+using Bank = std::map<Word, Word>;
+Bank context(Word size, bool cull) {
+    const Word half = std::bit_cast<Word>(float(size) / 2);
+    const Word corner = size | (size << 16);
+    return {{0x0c,0}, {0x0d,corner}, {0x8e,15}, {0x8f,cull ? 0xffffffu : 15u},
+            {0x94,0}, {0x95,corner}, {0xb4,0}, {0xb5,0x3f800000},
+            {0x10f,half}, {0x110,half}, {0x111,half | 0x80000000u}, {0x112,half},
+            {0x113,0x3f800000}, {0x114,0}, {0x1e0,0x20010001}, {0x200,0},
+            {0x203,0x10}, {0x204,0x01080000}, {0x205,cull ? 0x242u : 0x240u},
+            {0x207,0}, {0x292,2}, {0x2f8,0}};
+}
+
+IndexedDrawStep draw(const Bank& cx, Word topology = 4) {
+    std::vector<uint8_t> bytes;
+    for (auto [reg,value] : cx) {
+        for (Word word : {reg,value})
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                bytes.push_back(uint8_t(word >> shift));
+    }
+    const std::array<uint8_t,8> uc{0x42,2,0,0,uint8_t(topology),0,0,0};
+    const std::array<Snapshot,2> snapshots{{{0x20000,bytes},{0x30000,uc}}};
+    const std::array<Word,25> words{
+        0xc0039f00,0x20000,0,0x80000000,Word(cx.size()), 0xc0036400,0x30000,0,0x80000000,1,
+        0xc0002f00,1, 0xc0012600,0x40000,0, 0xc0001300,9, 0xc0017a00,0x20000243,0x400,
+        0xc0033500,6,3,6,0};
+    auto queue = CommandReducer{}.reduce_indexed({words,snapshots}, 0x10000);
+    return std::get<IndexedDrawStep>(queue.steps.at(0));
+}
+
+void reject(const IndexedDrawStep& step, std::string_view why) {
+    try { (void)indexed_raster(step, 256, 256); }
+    catch (const Error& e) {
+        check(why == e.reason && e.offset == 20);
+        return;
+    }
+    throw std::runtime_error("accepted unsupported indexed state");
+}
+}
+
+int main() {
+    for (Word size : {1024u, 256u}) {
+        const bool cull = size == 256;
+        const auto state = indexed_raster(draw(context(size,cull)), size, size);
+        const auto& r = state.raster;
+        check(!r.x && !r.y && r.width == size && r.height == size);
+        check(!r.left && !r.top && r.scissor_width == size && r.scissor_height == size);
+        check(r.vertex_count == 6 && r.first_vertex == 0 && r.topology == PrimitiveTopology::triangle_list);
+        check(r.blend_equations && !r.blend_equations->enabled && state.write_mask == 15);
+        check(!state.front_clockwise && state.cull_back == cull);
+    }
+    auto cx = context(256,true);
+    cx[0x205] |= 4;
+    cx[0xc] = 0x00040001;
+    cx[0x81] = 0x80010006;
+    cx[0x91] = 0x00e000ff;
+    cx[0x95] = 0x01000080;
+    const auto state = indexed_raster(draw(cx), 256, 256);
+    const auto& r = state.raster;
+    check(state.front_clockwise && state.cull_back);
+    check(r.left == 6 && r.top == 4 && r.scissor_width == 122 && r.scissor_height == 220);
+    reject(draw(cx,2), "unsupported_topology");
+    auto bad = [&](Word reg, Word value, std::string_view why) {
+        auto changed = cx;
+        changed[reg] = value;
+        reject(draw(changed), why);
+    };
+    bad(0x200,2,"unsupported_depth_stencil");
+    bad(0x203,0x11,"unsupported_depth_stencil");
+    bad(0x205,0x241,"unsupported_raster_mode");
+    bad(0x205,0xa40,"unsupported_raster_mode");
+    bad(0x204,0,"unsupported_clip_control");
+    bad(0x2f8,1,"unsupported_multisampling");
+    bad(0x30e,0,"unsupported_sample_mask");
+    bad(0x1e0,0x65010504,"unsupported_blend");
+    bad(0x202,0,"unsupported_color_control");
+    bad(0x8e,0xff,"unsupported_color_mask");
+    bad(0x8f,0xfffffe,"unsupported_color_mask");
+    bad(0x80,1,"unsupported_window_offset");
+    bad(0x91,0x00010001,"unsupported_scissor");
+    bad(0x94,0x8000,"unsupported_scissor");
+    bad(0x111,0x7fc00000,"unsupported_viewport");
+    bad(0x110,0x43800000,"unsupported_viewport");
+    bad(0x113,0,"unsupported_viewport");
+    cx.erase(0x200);
+    reject(draw(cx),"missing_indexed_register");
+}

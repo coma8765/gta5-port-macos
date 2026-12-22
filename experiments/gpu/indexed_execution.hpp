@@ -1,0 +1,86 @@
+#pragma once
+
+#include "compiled_artifact.hpp"
+#include "indexed_clear.hpp"
+
+namespace ps5::gpu {
+struct IndexedExecution {
+    std::vector<Resource> writes;
+    std::vector<std::size_t> changed_pixels, distinct_rgb;
+    std::size_t grids{};
+};
+
+// Synchronous, offscreen work only. All shader snapshots borrow the initial
+// submission. A new version becomes visible only after a global acquire.
+// Queue-label effects and presentation are separate submitter obligations.
+inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
+                                               auto&& render) {
+    IndexedExecution out;
+    std::vector<Snapshot> memory;
+    for (const auto& resource : input.resources) memory.push_back({resource.address,resource.bytes});
+    // Release labels belong to the submitter. Hide them from all passes,
+    // including indirect table resolution, until label execution is modeled.
+    for (const auto& step : queue.steps) {
+        const auto* sync = std::get_if<SyncStep>(&step);
+        if (!sync || sync->kind != SyncStep::release || sync->mask != UINT64_MAX) continue;
+        const auto address = sync->address;
+        if (address < input.commands.address ? input.commands.address - address < 8 :
+            address - input.commands.address < input.commands.words.size()*sizeof(Word))
+            throw Error{"indexed_label_alias",sync->offset,address,8};
+        std::erase_if(memory,[&](const Snapshot& r) {
+            return address < r.address ? r.address - address < 8 : address - r.address < r.data.size();
+        });
+    }
+    const auto packets = inspect({input.commands.words,memory});
+    size_t budget = 128u << 20;
+    auto stage = [&](Resource result, size_t offset) {
+        const auto size = result.bytes.size();
+        if (!size || size > budget) throw Error{"indexed_working_set_limit",offset};
+        budget -= size;
+        // The reducer already read all tables from the initial snapshots.
+        for (const auto& packet : packets) {
+            if (packet.pairs.empty()) continue;
+            if (result.address < packet.address ? packet.address - result.address < size :
+                result.address - packet.address < packet.pairs.size()*sizeof(Word))
+                throw Error{"indexed_write_table_alias",offset,result.address,size};
+        }
+        auto prior = std::ranges::find(memory,result.address,&Snapshot::address);
+        if (prior == memory.end() || prior->data.size() != size)
+            throw Error{"indexed_write_extent_mismatch",offset,result.address,size};
+        auto current = std::ranges::find(out.writes,result.address,&Resource::address);
+        if (current == out.writes.end()) {
+            out.writes.push_back(std::move(result));
+            prior->data = out.writes.back().bytes;
+        } else {
+            current->bytes = std::move(result.bytes);
+            prior->data = current->bytes;
+        }
+    };
+    bool pending = false;
+    for (const auto& step : queue.steps) {
+        if (auto sync = std::get_if<SyncStep>(&step)) {
+            if (sync->kind == SyncStep::blank_flip) throw Error{"indexed_flip_in_offscreen",sync->offset};
+            if (sync->kind == SyncStep::acquire && (sync->value == 0x103c0 || sync->value == 0x103e0))
+                pending = false;
+            continue;
+        }
+        if (auto grid = std::get_if<GridStep>(&step)) {
+            if (pending) throw Error{"missing_indexed_acquire",grid->offset};
+            stage(indexed_clear(input,*grid,memory),grid->offset);
+            ++out.grids;
+        } else {
+            const auto& draw = std::get<IndexedDrawStep>(step);
+            const auto offset = draw.indices.draw_offset;
+            if (pending) throw Error{"missing_indexed_acquire",offset};
+            auto pass = render(draw,std::span<const Snapshot>(memory),out.changed_pixels.size());
+            if (pass.writes.empty()) throw Error{"empty_indexed_draw_result",offset};
+            for (auto& write : pass.writes) stage(std::move(write),offset);
+            out.changed_pixels.push_back(pass.changed_pixels);
+            out.distinct_rgb.push_back(pass.distinct_rgb);
+        }
+        pending = true;
+    }
+    if (out.changed_pixels.empty()) throw Error{"missing_indexed_draw",0};
+    return out;
+}
+}

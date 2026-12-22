@@ -118,6 +118,8 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[2]) == "--check-graphics")
         return archive_graphics::scan(argv[1]);
 #endif
+    if (argc == 4 && std::string_view(argv[2]) == "--probe-indexed-initial")
+        return probe_indexed_initial(argv[1], argv[3]);
     if (argc == 3 && std::string_view(argv[2]) == "--analyze-all")
         return offline_stream(argv[1], nullptr);
     if (argc == 5 && std::string_view(argv[2]) == "--render" && std::string_view(argv[3]) == "--output")

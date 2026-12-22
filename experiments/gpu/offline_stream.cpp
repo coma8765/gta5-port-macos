@@ -1,4 +1,5 @@
 #include "offline_stream.hpp"
+#include "indexed_execution.hpp"
 #include "capture_stream.hpp"
 #include "diagnostics.hpp"
 #include "offline_analysis.hpp"
@@ -345,6 +346,48 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
     } catch (const std::exception&) {
         error_record(index, Error{"offline_io_failure", 0});
     }
+    return 1;
+}
+}
+
+
+namespace ps5::gpu {
+// Explicit analysis under queue-initial defaults for registers absent
+// from the capture. Never infer a fresh live queue or retire a submission.
+int probe_indexed_initial(const char* input, const char* pack) try {
+    const auto entries = journal(input);
+    require(entries.size() == 1 && entries.front().queue == 1,"expected_single_graphics_capture");
+    const auto& item = entries.front();
+    const auto bytes = read_file(item.file,max_submission_bytes);
+    require(submission_checksum(bytes) == item.checksum,"capture_submission_checksum");
+    auto capture = decode_submission(bytes);
+    require(capture.queue_id == item.queue && capture.sequence == item.serial,"capture_position_mismatch");
+    require(extend(item,capture).empty(),"missing_indexed_inputs");
+    std::vector<Snapshot> memory;
+    for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+    auto queue = CommandReducer{}.reduce_indexed({capture.commands.words,memory},capture.commands.address);
+    auto result = execute_indexed_passes(capture,queue,[&](const IndexedDrawStep& draw,
+            std::span<const Snapshot> current, size_t ordinal) {
+        const auto path = fs::path(pack) / ("pair"+std::to_string(ordinal));
+        return replay_indexed_draw(capture,bytes,draw,current,path.c_str());
+    });
+    std::cout << R"({"mode":"indexed_initial","retired":false,"grids":)" << result.grids
+              << R"(,"changed_pixels":[)";
+    for (size_t i=0; i<result.changed_pixels.size(); ++i)
+        std::cout << (i ? "," : "") << result.changed_pixels[i];
+    std::cout << R"(],"distinct_rgb_capped_256":[)";
+    for (size_t i=0; i<result.distinct_rgb.size(); ++i)
+        std::cout << (i ? "," : "") << result.distinct_rgb[i];
+    std::cout << R"(],"write_checksums":[)";
+    for (size_t i=0; i<result.writes.size(); ++i)
+        std::cout << (i ? "," : "") << checksum(result.writes[i].bytes);
+    std::cout << "]}\n";
+    return 0;
+} catch (const Error& error) {
+    error_record(1,error);
+    return 1;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
     return 1;
 }
 }

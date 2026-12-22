@@ -289,6 +289,12 @@ if(BUILD_TESTING)
     target_link_libraries(gpu_dcc_test PRIVATE ps5_gpu)
     add_test(NAME gpu.dcc COMMAND gpu_dcc_test)
 
+    foreach(case IN ITEMS indexed_clear indexed_stage_resources indexed_raster indexed_streams indexed_surface)
+        add_executable(gpu_${case}_test ../../tests/gpu/${case}.cpp)
+        target_link_libraries(gpu_${case}_test PRIVATE ps5_gpu)
+        add_test(NAME gpu.${case} COMMAND gpu_${case}_test)
+    endforeach()
+
     add_executable(gpu_indexed_fetch_test ../../tests/gpu/indexed_fetch.cpp)
     target_link_libraries(gpu_indexed_fetch_test PRIVATE ps5_gpu)
     add_test(NAME gpu.indexed_fetch COMMAND gpu_indexed_fetch_test)
