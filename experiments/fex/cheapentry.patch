@@ -1,0 +1,93 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -114,2 +114,3 @@ struct CheckedRun {
+   bool CheapEntry{};
++#define FEXCORE_CHECKED_CHEAP_ENTRY_V1 1
+   uint64_t CheapEntrySites{};
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -398,2 +398,7 @@
+       Run->CheckpointPages = Run->PageMask(Run->Stop) | Run->PageMask(Run->Service);
++      // Register cuts keep the prefix in x24. Its unused frame slot
++      // can mirror this dispatch's page filter, never the live cancel byte.
++      if (Run->CheapEntry && Run->RegisterCut) {
++        Thread->CurrentFrame->State.CheckedCut = Run->CheckpointPages;
++      }
+     }
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -264,3 +264,7 @@
+     }
+-    Bad = _CheckedReserve(Word, Base, PC, static_cast<uint32_t>(Size), static_cast<uint32_t>(Count));
++    // Invalid Run input selects frame-relative admission. The exact
++    // checkpoint path alone needs the stable address of CheckedRun.
++    const bool FrameEntry = Run->CheapEntry && Run->RegisterCut && State::CheckPageEnabled() &&
++                            (PC & 4095) + Size <= 4096 && (Count == 1 || Run->MaskedPrefix(Count));
++    Bad = _CheckedReserve(Word, FrameEntry ? Invalid() : Base, PC, static_cast<uint32_t>(Size), static_cast<uint32_t>(Count));
+   } else {
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -167,3 +167,3 @@
+   const auto Op = IROp->C<IR::IROp_CheckedReserve>();
+-  const auto Base = GetReg(Op->Run);
++  const auto Base = Op->Run.IsInvalid() ? TMP1.R() : GetReg(Op->Run);
+   const auto Bad = GetReg(Node);
+@@ -180,2 +180,10 @@
+   const bool Filter = State::CheckPageEnabled() && (Op->GuestPC & 4095) + Op->Span <= 4096;
++  auto ReportOne = [] {
++    // Emit the singleton marker for both admission paths.
++    static const bool ReportedOne = [] {
++      std::fprintf(stderr, "FEX_SINGLE_ENTRY 1\n");
++      return true;
++    }();
++    return ReportedOne;
++  };
+   if (Filter) {
+@@ -185,2 +193,39 @@
+     }();
++    if (Op->Run.IsInvalid()) {
++      if (Op->Count == 1) ReportOne();
++      auto* EntryRun = CTX->SyscallHandler->GetCheckedRun();
++      ++EntryRun->CheapEntrySites;
++      ldr(TMP3, STATE, offsetof(Core::CPUState, CheckedCancel));
++      ldr(TMP4, STATE, offsetof(Core::CPUState, CheckedCut));
++      ldarb(TMP3.W(), TMP3);
++      // Singletons and masked prefixes both test Remaining < Count.
++      // With packed accounting only bit 11 is the reservation sign.
++      auto Sign = REG_CHECKED_BUDGET.R();
++#ifdef FEXCORE_CHECKED_BLOCK_BUDGET_V1
++      if (EntryRun->PackedBudget()) {
++        add(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, 4096 - Op->Count);
++        lsl(X, TMP2, REG_CHECKED_BUDGET, 52);
++        Sign = TMP2.R();
++      } else
++#endif
++      {
++        sub(X, REG_CHECKED_BUDGET, REG_CHECKED_BUDGET, Op->Count);
++      }
++      // Preserve NZCV and the sign until both unsigned span probes finish.
++      ARMEmitter::ForwardLabel Clear {};
++      (void)tbz(TMP4, State::PageBit(Op->GuestPC), &Clear);
++      LoadConstant(X, TMP1, reinterpret_cast<uint64_t>(EntryRun));
++      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP4, TMP1, offsetof(State, Stop));
++      LoadConstant(X, Bad, Op->GuestPC);
++      sub(X, TMP1, TMP1, Bad);
++      sub(X, TMP4, TMP4, Bad);
++      for (auto Distance : {TMP1, TMP4}) {
++        sub(X, Bad, Distance, Op->Span);
++        bic(X, Bad, Bad, Distance);
++        orr(X, TMP3, TMP3, Bad, ARMEmitter::ShiftType::LSR, 63);
++      }
++      (void)Bind(&Clear);
++      orr(X, Bad, TMP3, Sign, ARMEmitter::ShiftType::LSR, 63);
++      return;
++    }
+     (void)ReportedPage;
+@@ -194,6 +239,3 @@
+     // No interior guard or cold prefix calculation consumes a cut.
+-    static const bool ReportedSingle = [] {
+-      std::fprintf(stderr, "FEX_SINGLE_ENTRY 1\n");
+-      return true;
+-    }();
++    const bool ReportedSingle = ReportOne();
+     (void)ReportedSingle;
