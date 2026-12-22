@@ -666,6 +666,10 @@ struct FexExecutor::Impl {
     uint16_t live_vectors{}, dirty_vectors{};
     unsigned long long resumes{}, spills{};
     bool primary_execution{}, banks{}, detailed_timing{true};
+    bool deadline_500x{};
+    unsigned long long deadline_reads{}, deadline_skips{};
+    static constexpr uint64_t dispatch_limit = 1024;
+    static constexpr uint64_t deadline_interval = 500 * dispatch_limit;
     bool fp_helper = [] {
         const auto* option = std::getenv("PS5_FEX_FP_HELPER");
         return option && std::string_view(option) == "1";
@@ -1103,6 +1107,7 @@ struct FexExecutor::Impl {
     // The checked frontend uses guest RIP throughout. The engine owner
     // serializes publication of mappings, code writes, and guest execution.
     // Never dispatch a private fragment through the guest-address context.
+    template<bool WideDeadline>
     Boundary continuous(uc_engine* uc, Run& r, uint32_t flags) {
         auto& run = hooks.run;
         auto& frame = *thread->CurrentFrame;
@@ -1180,12 +1185,24 @@ struct FexExecutor::Impl {
             if (!r.remaining) return leave(Boundary::budget);
             if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
                 return leave(Boundary::cancelled);
-            const uint64_t until_poll = (r.remaining - 1) & 1023;
-            // Unicorn charges the instruction before testing the deadline,
-            // without retiring it. Hand off at the unchanged RIP and budget
-            // so its poll owns both the charge and the fallback counters.
-            if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
-                return decline(Decline::poll);
+            // Preserve every 1024-charge dispatch boundary, including the
+            // short first slice. Packed x24 must never see the clock period.
+            const uint64_t until_slice = (r.remaining - 1) & (dispatch_limit - 1);
+            if (!until_slice) {
+                bool due = true;
+                if constexpr (WideDeadline) {
+                    // Anchor to the last charge just like the reference.
+                    // Refills, helper charges and Unicorn fallback cannot
+                    // reset the phase. run_quantum checks expiry on entry.
+                    due = (r.remaining - 1) % deadline_interval == 0;
+                    if (due) ++deadline_reads;
+                    else ++deadline_skips;
+                }
+                // Every due point is also a Unicorn poll. Hand off at the
+                // unchanged RIP so Unicorn owns its pre-retirement charge.
+                if (due && std::chrono::steady_clock::now() >= r.deadline)
+                    return decline(Decline::poll);
+            }
             // The engine owner invalidates the affected TLB tags before
             // publication. Absent that proof, retain the global handoff.
             if (r.gpu_pending && !memory.has_gpu_fences()) return decline(Decline::memory_gpu);
@@ -1236,9 +1253,7 @@ struct FexExecutor::Impl {
                 ctx->SetFlagsFromCompactedEFLAGS(thread, flags);
                 imported = true;
             }
-            // The current deadline poll just succeeded. The next one
-            // precedes the instruction 1024 charges from here.
-            uint64_t limit = until_poll ? until_poll : std::min<uint64_t>(1024, r.remaining);
+            uint64_t limit = until_slice ? until_slice : std::min(dispatch_limit, r.remaining);
             if (byte_sums && !retries && limit >= byte_add::cost && !r.gpu_pending &&
                 !(flags & 0x40100) && r.pc < (1ULL << 47)) {
                 // A poll can land anywhere in the loop. Let FEX execute
@@ -1554,6 +1569,8 @@ struct FexExecutor::Impl {
             if (dirty_gprs || vector_hints)
                 std::fprintf(stderr, "FEX_BANK_REUSE vector_hints=%d dirty_gprs=%d\n", !!vector_hints, dirty_gprs);
             if (primary_execution) {
+                const auto* wide = std::getenv("PS5_FEX_DEADLINE_500X");
+                deadline_500x = !aot && wide && std::string_view(wide) == "1";
 #if !defined(FEXCORE_CHECKED_RAM_LIVE_V1) || !defined(FEXCORE_CHECKED_RAM_INLINE_V1) || \
     !defined(FEXCORE_CHECKED_VECTOR_PROOFS_V1) || !defined(FEXCORE_CHECKED_DIVSS_V1)
                 const auto* preset = std::getenv("PS5_FEX_GOAL30");
@@ -1641,6 +1658,9 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+        if (deadline_500x)
+            std::fprintf(stderr, "FEX_DEADLINE_500X interval=%llu polls=%llu skipped=%llu\n",
+                         static_cast<unsigned long long>(deadline_interval), deadline_reads, deadline_skips);
 #ifdef FEXCORE_CHECKED_BLOCK_BUDGET_V1
         if (hooks.guest && hooks.run.PackedBudget())
             std::fprintf(stderr, "FEX_BLOCK_BUDGET %llu\n", hooks.run.BlockBudgetSites);
@@ -2086,7 +2106,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     const auto entry_budget = r.remaining;
     if (flags & 0x100) { r.decline = Decline::single_step; return Boundary::fallback; }
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
-    if (x.hooks.guest) return x.continuous(uc, r, flags);
+    if (x.hooks.guest) {
+        if (x.deadline_500x) [[unlikely]] return x.continuous<true>(uc, r, flags);
+        return x.continuous<false>(uc, r, flags);
+    }
 #endif
     const auto entry_pc = r.pc;
     const auto entry_calls = x.calls;

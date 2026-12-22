@@ -1013,3 +1013,29 @@ retain the existing lowering, including any configured paired path.
 Run `cpu.cheap_entry` to compare accounting and checked-plan reuse.
 `FEX_CHEAP_ENTRY N` reports translated sites, including zero when none
 qualified. The marker is absent with this switch off.
+
+### Experimental native deadline clock interval
+
+Set `PS5_FEX_DEADLINE_500X=1` before creating a continuous primary FEX JIT
+engine. Unset it or use `0` for the usual 1,024-charge clock interval.
+This opt-in can detect an expired deadline **later**. The timeout value
+does not change. The next native poll can be up to 512,000 guest charges
+away, with no fixed wall-time bound on the delay.
+
+The engine still checks the deadline on quantum entry. During native
+execution the clock is due before an instruction when
+`(remaining - 1) % 512000 == 0`. For a positive uninterrupted budget
+the first such poll follows `(budget - 1) % 512000` charges, and the
+final charge always has a poll if reached. Refills, helper instructions
+and fallback preserve the remaining-budget phase. Unicorn retains
+its own checks, including the charge on an expired native handoff.
+AOT and other engines retain their normal behavior.
+
+Only clock reads change. ExecuteThread slices stay at most 1,024 charges
+to preserve the packed x24 representation. Cancellation, breakpoints,
+service stops, fault and budget handling are unchanged. The teardown
+line `FEX_DEADLINE_500X interval=512000 polls=N skipped=M` counts native
+interval clock reads and omitted checks, including repeated visits to
+the same boundary. It excludes entry and fallback checks. Short runs
+need not reduce clock reads by a factor of 500. Use
+`cpu.continuous_fex_deadline500` for boundary and fallback checks.
