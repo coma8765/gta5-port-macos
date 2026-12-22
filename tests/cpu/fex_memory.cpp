@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <stdexcept>
 #include <string_view>
 
@@ -38,15 +39,21 @@ void expired_poll() {
         if (expected == B::fallback)
             check(run.decline == FexExecutor::Decline::poll, "poll attribution");
         uint64_t rip{};
-        check(run.remaining == budget && run.pc == base &&
-              uc_reg_read(raw, UC_X86_REG_RIP, &rip) == UC_ERR_OK && rip == base,
-              "poll charged or advanced before handoff");
+        const uint64_t charge = expected == B::service;
+        check(run.remaining == budget - charge && run.pc == base + charge &&
+              uc_reg_read(raw, UC_X86_REG_RIP, &rip) == UC_ERR_OK && rip == base + charge,
+              "incorrect poll charge or RIP");
     };
     probe(1, 0, 0, B::fallback);
-    probe(1025, 0, 0, B::fallback);
+    probe(512001, 0, 0, B::fallback);
+    probe(512001, 0, 1, B::cancelled);
     probe(1025, 0, 1, B::cancelled);
     probe(0, 0, 1, B::budget);
     probe(0, base, 1, B::stop);
+    // Only the wider native cadence can advance past this dispatch boundary.
+    const auto* wide = std::getenv("PS5_FEX_DEADLINE_500X");
+    const bool skip = executor.primary_execution() && wide && std::string_view(wide) == "1";
+    probe(1025, 0, 0, skip ? B::service : B::fallback);
 }
 
 void private_code() {
