@@ -6,6 +6,10 @@
 
 #include <unistd.h>
 #include <fstream>
+#include <iostream>
+#include <algorithm>
+#include <chrono>
+#include <CommonCrypto/CommonDigest.h>
 
 using namespace ps5::gpu;
 
@@ -66,7 +70,54 @@ bool test_relocation_guards() {
     return !packed_selectors(selectors);
 }
 
-int main() {
+bool test_read_set(const std::filesystem::path& root) {
+    const auto path = root / "library";
+    std::ofstream(path) << "abc";
+    ArtifactReadSet inputs;
+    CC_SHA256("abc", 3, inputs.files[path.string()].data());
+    if (!inputs.current()) return false;
+    const auto stamp = std::filesystem::last_write_time(path);
+    std::ofstream(path) << "abd";
+    std::filesystem::last_write_time(path, stamp);
+    return !inputs.current();
+}
+
+#ifdef PS5_TEST_VERIFIED_PACK
+// Optional private test. Supply a completed live projection and the digest
+// of pack/pack.json. Import timing excludes compilation and live binding.
+bool test_verified_pack(const std::filesystem::path& directory, std::string digest) {
+    using namespace std::chrono;
+    VerifiedShaderPacks cache;
+    auto start = steady_clock::now();
+    const auto pack = cache.restore(directory, digest);
+    const auto cold = duration_cast<microseconds>(steady_clock::now() - start);
+    if (!pack || pack->draws.empty()) return false;
+    for (const auto& item : pack->draws)
+        validate_compiled_draw(item.artifact.draw, pack->capture, item.draw);
+    std::array<long long, 21> samples{};
+    for (auto& sample : samples) {
+        start = steady_clock::now();
+        const auto again = cache.restore(directory, digest);
+        sample = duration_cast<microseconds>(steady_clock::now() - start).count();
+        if (again != pack) return false;
+    }
+    std::sort(samples.begin(), samples.end());
+    std::cout << "draws=" << pack->draws.size() << " import_us=" << cold.count()
+              << " restore_median_us=" << samples[10] << " restore_p95_us=" << samples[19] << '\n';
+    digest[0] = digest[0] == 'a' ? 'b' : 'a';
+    try { cache.restore(directory, digest); }
+    catch (const Error& e) { return std::string_view(e.reason) == "realtime_prewarm_identity_mismatch"; }
+    return false;
+}
+#endif
+
+int main(int argc, char** argv) {
+#ifdef PS5_TEST_VERIFIED_PACK
+    if (argc == 3 && !test_verified_pack(argv[1], argv[2])) return 30;
+#else
+    (void)argc;
+    (void)argv;
+#endif
     if (!test_relocation_guards()) return 28;
     // A legacy shader subtracts the exact original start. A smaller ID
     // would wrap before modulo, even for a matching residue.
@@ -75,6 +126,23 @@ int main() {
     legacy.draw.first_vertex = 10;
     legacy.draw.vertex_count = 6;
     legacy.basis_offset = 10;
+    {
+        auto rebound = legacy;
+        rebound.shared_draw = std::make_shared<const CompiledDraw>(legacy.draw);
+        if (!rebound.shared_range_matches()) return 31;
+        rebound.draw.first_vertex += 3;
+        if (rebound.shared_range_matches()) return 32;
+        rebound.rebound_range = true;
+        if (!rebound.shared_range_matches()) return 33;
+        rebound.draw.first_vertex++;
+        if (rebound.shared_range_matches()) return 34;
+        rebound.basis_offset.reset();
+        if (rebound.shared_range_matches()) return 35;
+        rebound.range_independent = true;
+        if (!rebound.shared_range_matches()) return 36;
+        rebound.storage = OrderedStorageRange{};
+        if (rebound.shared_range_matches()) return 37;
+    }
     phases.remember("old", legacy);
     phases.index_range("triangles", "old");
     if (!phases.lookup_range("triangles", 13, 9) || phases.lookup_range("triangles", 7, 6) ||
@@ -169,7 +237,7 @@ int main() {
 
     char root[] = "shader-cache-XXXXXX";
     if (!mkdtemp(root)) return 10;
-    const bool passed = test_requests(std::filesystem::path(root) / "requests");
+    const bool passed = test_read_set(root) && test_requests(std::filesystem::path(root) / "requests");
     std::filesystem::remove_all(root);
     if (!passed) return 11;
 }

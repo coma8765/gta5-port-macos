@@ -5,6 +5,7 @@
 #include "compiled_artifact.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
+#include "realtime_pipeline_archive.hpp"
 #include "realtime_tiled_readback.hpp"
 #include "realtime_upload.hpp"
 #include "realtime_zero.hpp"
@@ -37,6 +38,21 @@ namespace {
     throw Error{reason, 0, 0, 0, "artifact"};
 }
 
+// A foreground restore and a preload can run concurrently. Scope tracking
+// to the synchronous importer and restore the previous slot on exceptions.
+thread_local ArtifactReadSet* recording = nullptr;
+struct RecordImport {
+    ArtifactReadSet* previous = recording;
+    explicit RecordImport(ArtifactReadSet* files) { recording = files; }
+    ~RecordImport() { recording = previous; }
+};
+
+auto content_hash(std::span<const uint8_t> bytes) {
+    std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> hash;
+    CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), hash.data());
+    return hash;
+}
+
 std::vector<uint8_t> read(const char* path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) fail("compiled_artifact_unavailable");
@@ -46,15 +62,23 @@ std::vector<uint8_t> read(const char* path) {
     if (!file.seekg(0).read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
         file.peek() != std::char_traits<char>::eof())
         fail("compiled_artifact_read_failed");
+    if (recording) {
+        auto hash = content_hash(bytes);
+        auto [it, inserted] = recording->files.try_emplace(path, hash);
+        if (!inserted && it->second != hash) fail("realtime_shader_changed_during_import");
+    }
     return bytes;
 }
 
 NSString* digest(std::span<const uint8_t> bytes) {
-    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), hash);
-    NSMutableString* text = [NSMutableString stringWithCapacity:2 * sizeof(hash)];
-    for (const auto b : hash) [text appendFormat:@"%02x", unsigned(b)];
-    return text;
+    constexpr char digits[] = "0123456789abcdef";
+    char text[2 * CC_SHA256_DIGEST_LENGTH];
+    size_t n = 0;
+    for (unsigned char b : content_hash(bytes)) {
+        text[n++] = digits[b >> 4];
+        text[n++] = digits[b & 15];
+    }
+    return [[NSString alloc] initWithBytes:text length:n encoding:NSASCIIStringEncoding];
 }
 
 NSString* digest(std::span<const Word> words) {
@@ -419,7 +443,10 @@ struct ReplayCache {
     FillRenderer fills;
     DrawUploads uploads;
     id<MTLBuffer> initial_upload;
-    explicit ReplayCache(bool optimize = false) : optimized(optimize) {}
+    explicit ReplayCache(bool optimize = false) : optimized(optimize) {
+        archive.configure(device, std::getenv("PS5_RT_PIPELINE_ARCHIVE"),
+                          std::getenv("PS5_RT_CAPTURE_PIPELINES"));
+    }
     const bool optimized;
     static bool enabled(const char* name) {
         const char* value = std::getenv(name);
@@ -440,6 +467,7 @@ struct ReplayCache {
         inline_draws += shader == Shader::inlined;
         zero_draws += shader == Shader::zero;
     }
+    realtime_detail::PipelineArchive archive;
     RealtimeTiledReadback tiler;
     // Retain only CPU snapshots of read-only sampled textures. Never trust
     // the guest address as evidence that bytes survived the last frame.
@@ -455,6 +483,7 @@ struct ReplayCache {
     using PipelineKey = std::tuple<MTLPixelFormat, size_t, Word, Word, PipelineVariant, std::string>;
     struct Program {
         id<MTLLibrary> library;
+        id<MTLFunction> vertex, fragment;
         std::map<PipelineKey, Pipeline> pipelines;
         std::string identity, fragment_id;
         std::vector<Word> last_fragment;
@@ -462,7 +491,7 @@ struct ReplayCache {
         std::vector<Word> null_sampling_spirv;
         Word guarded_element{};
     };
-    using LibraryBytes = std::shared_ptr<const std::vector<uint8_t>>;
+    using LibraryBytes = realtime_detail::LibraryBytes;
     std::map<LibraryBytes, Program, std::owner_less<>> programs;
     size_t program_bytes{}, pipeline_count{};
 
@@ -629,7 +658,8 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     }
     NSError* error = nil;
     if (!library) {
-        auto library_bytes = dispatch_data_create(lib.data(), lib.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        auto library_bytes = program ? realtime_detail::retained_library_data(stable_library) :
+            dispatch_data_create(lib.data(), lib.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         library = [device newLibraryWithData:library_bytes error:&error];
         if (program) program->library = library;
     }
@@ -646,7 +676,11 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
 
     auto descriptor = [MTLRenderPipelineDescriptor new];
     descriptor.vertexDescriptor = vertex_descriptor;
-    descriptor.vertexFunction = [library newFunctionWithName:@"vertex_main"];
+    // Fixed-function variants share entry points on the same immutable
+    // library. Replacement fragment libraries have distinct identities.
+    descriptor.vertexFunction = program && program->vertex ? program->vertex :
+        [library newFunctionWithName:@"vertex_main"];
+    if (program) program->vertex = descriptor.vertexFunction;
     auto selected = ReplayCache::Shader::original;
     id<MTLLibrary> fragment_library = library;
     if (composition || precise || zero) {
@@ -674,7 +708,10 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
                 precise ? ReplayCache::Shader::inlined : ReplayCache::Shader::terminal;
         }
     }
-    descriptor.fragmentFunction = [fragment_library newFunctionWithName:@"fragment_main"];
+    const bool original = program && selected == ReplayCache::Shader::original;
+    descriptor.fragmentFunction = original && program->fragment ? program->fragment :
+        [fragment_library newFunctionWithName:@"fragment_main"];
+    if (original) program->fragment = descriptor.fragmentFunction;
     if (!descriptor.vertexFunction || !descriptor.fragmentFunction)
         throw reject("compiled_metal_entry_missing");
     descriptor.rasterSampleCount = 1;
@@ -686,7 +723,8 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
                       (write_mask & 4 ? MTLColorWriteMaskBlue : MTLColorWriteMaskNone) |
                       (write_mask & 8 ? MTLColorWriteMaskAlpha : MTLColorWriteMaskNone);
     if (variant == PipelineVariant::mask_coverage) configure_mask_coverage(color);
-    auto pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    auto pipeline = program ? cache->archive.create(device, descriptor, &error) :
+        [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
     if (!pipeline) throw reject("compiled_metal_pipeline_failed");
     if (program) {
         program->pipelines.emplace(key, ReplayCache::Pipeline{pipeline, selected});
@@ -2343,6 +2381,13 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         std::vector<Snapshot> snapshots;
         for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
         const auto entries = profile_control ? @[] : array(manifest[@"draws"], 128);
+        // Offline imports have independent storage for each validated draw.
+        // Intern exact library bytes so repeated draws share the same pipeline
+        // cache as persistent replay. Keep charging the full per-draw budget.
+        const auto by_bytes = [](const ReplayCache::LibraryBytes& a, const ReplayCache::LibraryBytes& b) {
+            return *a < *b;
+        };
+        std::set<ReplayCache::LibraryBytes, decltype(by_bytes)> libraries(by_bytes);
         size_t artifact_budget = 64u * 1024 * 1024;
         const auto load_artifact = [&](NSDictionary* entry, const StorageProof* proof) {
             const auto vertex = object(entry[@"vertex"]);
@@ -2424,6 +2469,10 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 }
                 if (artifact.library.size() > artifact_budget) fail("ordered_frame_artifact_budget");
                 artifact_budget -= artifact.library.size();
+                if (!artifact.library.empty()) {
+                    auto owned = std::make_shared<const std::vector<uint8_t>>(std::move(artifact.library));
+                    artifact.stable_library = *libraries.insert(std::move(owned)).first;
+                }
                 artifact.sampler = sampled.sampler;
                 artifact.linear = sampled.linear;
                 artifacts.push_back(std::move(artifact));
@@ -2564,8 +2613,7 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
                     // the current packet's shader addresses for the cached ones.
                     artifact.draw.vertex.guest_entry = compiled.vertex.guest_entry;
                     artifact.draw.fragment.guest_entry = compiled.fragment.guest_entry;
-                    if (compiled.first_vertex != artifact.draw.first_vertex ||
-                        compiled.vertex_count != artifact.draw.vertex_count)
+                    if (!artifact.shared_range_matches())
                         throw Error{"compiled_draw_packet_mismatch", packet.offset, 0, 0, "packet"};
                 }
                 bindings.validate(artifact.draw, packet);
@@ -2628,10 +2676,18 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
 }
 
 namespace ps5::gpu {
+bool ArtifactReadSet::current() const {
+    if (files.empty()) return false;
+    for (const auto& [path, hash] : files)
+        if (content_hash(read(path.c_str())) != hash) return false;
+    return true;
+}
+
 std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
     const SubmissionCapture& capture, std::span<const uint8_t> bytes, const char* manifest_path,
     const char* pack_path, const char* storage_proof_path,
-    const char* expected_pack, const char* expected_toolchain) {
+    const char* expected_pack, const char* expected_toolchain, ArtifactReadSet* dependencies) {
+    RecordImport scope(dependencies);
     @autoreleasepool {
         const auto root = std::filesystem::path(manifest_path).parent_path();
         const auto pack_root = std::filesystem::path(pack_path).parent_path();

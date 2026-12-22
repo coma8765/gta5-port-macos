@@ -25,11 +25,12 @@ class WindowShaderStore {
     using Cache = gpu::RealtimeShaderCache;
     using Keys = std::set<std::string>;
     struct Batch {
-        gpu::SubmissionCapture capture;
+        std::shared_ptr<const gpu::VerifiedShaderPack> pack;
         std::string pack_digest;
-        std::vector<std::pair<gpu::CommandEvent, gpu::OrderedReplayArtifact>> draws;
+        std::vector<size_t> indices;
     };
     Path root;
+    gpu::VerifiedShaderPacks packs;
     // Only aliases actually used from this session's fresh exports are written.
     std::map<std::string, std::string> exported;
     Keys written;
@@ -79,39 +80,25 @@ class WindowShaderStore {
             record[65] != '/' || record.find_first_of("\n\r\0", 65, 3) != record.npos) return {};
         return record;
     }
-    static std::unique_ptr<Batch> load(const std::string& record, Keys wanted) {
-        const Path dir = record.substr(65);
-        const auto pack = dir / "pack/pack.json";
-        if (digest(pack) != record.substr(0, 64)) return {};
-        const auto bytes = read(dir / "frame.ps5s", 16u << 20);
+    std::unique_ptr<Batch> load(const std::string& record, Keys wanted) {
         auto batch = std::make_unique<Batch>();
         batch->pack_digest = record.substr(0, 64);
-        auto& capture = batch->capture;
-        capture = gpu::decode_submission(bytes);
-        if (capture.origin != gpu::Origin::live) return {};
-        const auto proof = dir / "draw70-storage-proof.json";
-        auto artifacts = gpu::import_realtime_shader_artifacts(capture, bytes,
-            (dir / "export/frame.json").c_str(), pack.c_str(),
-            std::filesystem::exists(proof) ? proof.c_str() : nullptr);
-        const auto resources = snapshots(capture);
-        gpu::RealtimeShaderKeys keys(capture, resources);
-        auto frame = gpu::CommandReducer{}.reduce_frame({capture.commands.words, resources},
-            capture.commands.address, gpu::FramePolicy::generic);
-        size_t ordinal = 0;
-        for (auto& event : frame.events) {
-            auto* draw = std::get_if<gpu::CommandEvent>(&event);
-            if (!draw || draw->kind != gpu::CommandKind::draw) continue;
-            auto& artifact = artifacts.at(ordinal++);
-            if (wanted.erase(keys.key(*draw)))
-                batch->draws.emplace_back(std::move(*draw), std::move(artifact));
-        }
-        if (!wanted.empty() || ordinal != artifacts.size()) return {};
+        batch->pack = packs.restore(record.substr(65), batch->pack_digest);
+        if (!batch->pack) return {};
+        // An import can contain unrelated draws. Publish only entries whose
+        // exact keys are vouched for by this set of persistent markers.
+        const auto& draws = batch->pack->draws;
+        for (size_t i = 0; i < draws.size() && !wanted.empty(); ++i)
+            if (wanted.erase(draws[i].key)) batch->indices.push_back(i);
+        if (!wanted.empty()) return {};
         return batch;
     }
     static size_t publish(Cache& cache, const Batch& batch) {
         size_t count = 0;
-        for (const auto& [draw, artifact] : batch.draws)
-            count += cache.remember_persisted(batch.capture, draw, artifact, batch.pack_digest);
+        for (auto index : batch.indices) {
+            const auto& item = batch.pack->draws[index];
+            count += cache.remember_persisted(batch.pack->capture, item.draw, item.artifact, batch.pack_digest);
+        }
         return count;
     }
     void write_record(const Path& target, const std::string& record) {
@@ -204,8 +191,23 @@ public:
             auto record = marker(root / wanted);
             if (record.empty()) return restore_alias(cache, capture, draw, wanted);
             auto batch = load(record, {wanted});
-            if (!batch) return false;
-            return publish(cache, *batch) == 1;
+            if (!batch || publish(cache, *batch) != 1) return false;
+            // Small projected requests commonly contain several misses in
+            // one pack. Admit verified siblings only if their own markers
+            // still name this exact pack. Do not displace a live entry or
+            // spend reserved seed slots to speculate on future draws.
+            const auto& peers = batch->pack->draws;
+            if (peers.size() <= 32) for (const auto& peer : peers) {
+                if (!cache.has_spare_capacity()) break;
+                if (peer.key == wanted) continue;
+                try {
+                    if (marker(root / peer.key) == record)
+                        cache.remember_persisted(batch->pack->capture, peer.draw,
+                                                 peer.artifact, batch->pack_digest);
+                } catch (const gpu::Error&) { /* keep the requested exact hit */ }
+                catch (const std::exception&) { /* independently stale marker */ }
+            }
+            return true;
         } catch (const gpu::Error&) { return false; }
         catch (const std::exception&) { return false; }
     }

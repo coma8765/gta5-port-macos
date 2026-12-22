@@ -2,6 +2,9 @@
 #include "metal_stage.hpp"
 #include "bridge_bindings.hpp"
 #include <span>
+#include <list>
+#include <memory>
+#include "../../../experiments/gpu/realtime_pipeline_archive.hpp"
 #include <type_traits>
 #include "uniform_vote.hpp"
 #include "wave_quad.hpp"
@@ -114,18 +117,8 @@ inline Stage prepare(id<MTLDevice> device, std::vector<uint32_t> words, bool ver
     return {fn,plan,targets,depth,quadBase>=0 && !packed,packed,vertex && !independent_quads(words)};
 }
 
-constexpr unsigned extent = 8;
-using Readback = std::array<float,extent*extent*4>;
-template<class T = float>
-inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, const Bindings& vb,
-                        const Stage& ps, const Bindings& pb, bool clearSentinel = false) {
-    require_binding(!clearSentinel || ps.targets, "clear sentinel requires color targets");
-    static_assert(std::is_same_v<T,float> || std::is_same_v<T,Readback>);
-    if constexpr (std::is_same_v<T,Readback>)
-        require_binding(ps.targets != 0 && !ps.depth, "expected color-only targets");
-    require_binding(vs.plan.vertex && !ps.plan.vertex, "invalid stage pair");
-    validate(vs.plan,vb,device);
-    validate(ps.plan,pb,device);
+inline id<MTLRenderPipelineState> draw_pipeline(id<MTLDevice> device, const Stage& vs, const Stage& ps,
+        ps5::gpu::realtime_detail::PipelineArchive* archive = nullptr) {
     auto desc = [MTLRenderPipelineDescriptor new];
     desc.vertexFunction = vs.function;
     desc.fragmentFunction = ps.function;
@@ -136,8 +129,86 @@ inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, cons
     for (unsigned i = 0; i < ps.targets; ++i)
         desc.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA32Float;
     NSError* error = nil;
-    auto state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    auto state = archive ? archive->create(device,desc,&error)
+                         : [device newRenderPipelineStateWithDescriptor:desc error:&error];
     if (!state) throw std::runtime_error(error.localizedDescription.UTF8String);
+    return state;
+}
+
+struct PreparedDraw {
+    Stage vertex, fragment;
+    id<MTLRenderPipelineState> pipeline;
+};
+
+// One owner per replay device. Keep the immutable pair and its fixed 8x8
+// replay descriptor together. Resources and push values are always rebound.
+class DrawCache {
+    struct Entry {
+        std::vector<uint32_t> vertex, fragment;
+        int base;
+        bool reference;
+        std::shared_ptr<const PreparedDraw> draw;
+    };
+    id<MTLDevice> device;
+    ps5::gpu::realtime_detail::PipelineArchive archive;
+    std::list<Entry> recent;
+    size_t words = 0;
+public:
+    explicit DrawCache(id<MTLDevice> dev, const char* input=nullptr, const char* output=nullptr)
+        : device(dev) { archive.configure(device,input,output); }
+
+    std::shared_ptr<const PreparedDraw> get(const std::vector<uint32_t>& vertex,
+            const std::vector<uint32_t>& fragment, int base=-1, bool reference=false) {
+        // A distinct pair can still reuse one or both compiled stages.
+        // The wave profile only participates in fragment translation.
+        const Stage* vertexHit = nullptr;
+        const Stage* fragmentHit = nullptr;
+        for (auto it=recent.begin(); it!=recent.end(); ++it) {
+            const bool sameVertex = it->vertex==vertex;
+            const bool sameFragment = it->base==base && it->reference==reference && it->fragment==fragment;
+            if (sameVertex) vertexHit = &it->draw->vertex;
+            if (sameFragment) fragmentHit = &it->draw->fragment;
+            if (sameVertex && sameFragment) {
+                recent.splice(recent.begin(),recent,it);
+                return recent.front().draw;
+            }
+        }
+        auto vs = vertexHit ? *vertexHit : prepare(device,vertex,true);
+        auto ps = fragmentHit ? *fragmentHit : prepare(device,fragment,false,base,reference);
+        auto state=draw_pipeline(device,vs,ps,&archive);
+        auto draw=std::make_shared<const PreparedDraw>(PreparedDraw{std::move(vs),std::move(ps),state});
+        const auto count=vertex.size()+fragment.size();
+        constexpr size_t limit=(32u<<20)/sizeof(uint32_t);
+        if (count<=limit) {
+            while (recent.size()>=32 || words+count>limit) {
+                words-=recent.back().vertex.size()+recent.back().fragment.size();
+                recent.pop_back();
+            }
+            recent.push_front({vertex,fragment,base,reference,draw});
+            words+=count;
+        }
+        return draw;
+    }
+};
+
+constexpr unsigned extent = 8;
+using Readback = std::array<float,extent*extent*4>;
+template<class T = float>
+inline std::vector<T> execute_pixels(id<MTLDevice> device, const Stage& vs, const Bindings& vb,
+                        const Stage& ps, const Bindings& pb, bool clearSentinel = false,
+                        const PreparedDraw* prepared = nullptr) {
+    require_binding(!clearSentinel || ps.targets, "clear sentinel requires color targets");
+    static_assert(std::is_same_v<T,float> || std::is_same_v<T,Readback>);
+    if constexpr (std::is_same_v<T,Readback>)
+        require_binding(ps.targets != 0 && !ps.depth, "expected color-only targets");
+    require_binding(vs.plan.vertex && !ps.plan.vertex, "invalid stage pair");
+    validate(vs.plan,vb,device);
+    validate(ps.plan,pb,device);
+    const bool store = ps.plan.image_output >= 0;
+    if (prepared)
+        require_binding(&prepared->vertex==&vs && &prepared->fragment==&ps &&
+                        prepared->pipeline.device==device, "prepared pipeline mismatch");
+    auto state = prepared ? prepared->pipeline : draw_pipeline(device,vs,ps);
     auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
                                width:extent height:extent mipmapped:NO];
     td.storageMode = MTLStorageModeShared;

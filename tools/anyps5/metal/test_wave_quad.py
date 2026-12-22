@@ -122,7 +122,7 @@ def main(exe, tool):
         assemble(tool, vertex(0), vs)
         assemble(tool, FRAGMENT, ps)
         for base in (0, 28, 32, 60, 3, 64):
-            result = subprocess.run([exe, "--wave-quad", str(base), vs, ps, tmp], capture_output=True)
+            result = subprocess.run([exe, "--wave-quad", str(base), "--measure-preparation", vs, ps, tmp], capture_output=True)
             if result.returncode == 77:
                 sys.exit(77)
             if base in (3, 64):
@@ -133,6 +133,7 @@ def main(exe, tool):
             reference = subprocess.run([exe, "--wave-quad-reference", str(base), vs, ps, tmp],
                                        capture_output=True, check=True)
             assert result.stdout == reference.stdout
+            assert b"cached_ms=" in result.stderr
             assert len(result.stdout) == 1024
             for i, value in enumerate(struct.iter_unpack("<4f", result.stdout)):
                 x, y = i % 8, i // 8

@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <list>
 #include <string_view>
 #include <unordered_set>
 
@@ -61,6 +63,88 @@ using Library = std::shared_ptr<const std::vector<uint8_t>>;
 using LibraryDigest = std::array<unsigned char, CC_SHA256_DIGEST_LENGTH>;
 }
 
+struct VerifiedShaderPacks::State {
+    struct Entry {
+        std::filesystem::path root;
+        std::string digest;
+        LibraryDigest capture;
+        ArtifactReadSet dependencies;
+        std::shared_ptr<const VerifiedShaderPack> pack;
+        size_t bytes;
+    };
+    std::mutex mutex;
+    std::list<std::shared_ptr<const Entry>> recent;
+};
+
+VerifiedShaderPacks::VerifiedShaderPacks() : state(std::make_unique<State>()) {}
+VerifiedShaderPacks::~VerifiedShaderPacks() = default;
+
+std::shared_ptr<const VerifiedShaderPack> VerifiedShaderPacks::restore(
+        const std::filesystem::path& root, const std::string& digest) {
+    if (!root.is_absolute() || digest.size() != 64 ||
+        digest.find_first_not_of("0123456789abcdef") != digest.npos)
+        fail("invalid_realtime_shader_source");
+    const auto bytes = read_file(root / "frame.ps5s", 16u << 20);
+    const auto proof = root / "draw70-storage-proof.json";
+    const bool has_proof = std::filesystem::exists(proof);
+    LibraryDigest capture_hash;
+    CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), capture_hash.data());
+    // Keep proof-dependent packs on the full importer. Never hold the
+    // handoff lock across I/O, parsing, or GPU-side validation.
+    std::shared_ptr<const State::Entry> hit;
+    if (!has_proof) {
+        std::lock_guard lock(state->mutex);
+        auto& recent = state->recent;
+        for (auto it = recent.begin(); it != recent.end(); ++it) {
+            if ((*it)->root != root || (*it)->digest != digest || (*it)->capture != capture_hash) continue;
+            hit = *it;
+            recent.splice(recent.begin(), recent, it);
+            break;
+        }
+    }
+    if (hit && hit->dependencies.current()) return hit->pack;
+
+    auto result = std::make_shared<VerifiedShaderPack>();
+    auto& capture = result->capture;
+    capture = decode_submission(bytes);
+    if (capture.origin != Origin::live) fail("realtime_shader_source_not_live");
+    ArtifactReadSet dependencies;
+    auto artifacts = import_realtime_shader_artifacts(capture, bytes,
+        (root / "export/frame.json").c_str(), (root / "pack/pack.json").c_str(),
+        has_proof ? proof.c_str() : nullptr, digest.c_str(), nullptr, has_proof ? nullptr : &dependencies);
+    const auto memory = resources(capture);
+    RealtimeShaderKeys keys(capture, memory);
+    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
+        capture.commands.address, FramePolicy::generic);
+    size_t retained = bytes.size();
+    result->draws.reserve(artifacts.size());
+    for (const auto& event : frame.events) {
+        const auto* draw = std::get_if<CommandEvent>(&event);
+        if (!draw || draw->kind != CommandKind::draw) continue;
+        auto& artifact = artifacts.at(result->draws.size());
+        retained += artifact.library->size() +
+            (artifact.draw.vertex.spirv.size() + artifact.draw.fragment.spirv.size()) * sizeof(Word);
+        result->draws.push_back({keys.key(*draw), *draw, std::move(artifact)});
+    }
+    if (result->draws.size() != artifacts.size()) fail("realtime_shader_source_draw_count");
+    // Bound the number of manifests and total retained code and capture payload.
+    constexpr size_t budget = 64u << 20;
+    if (!has_proof && retained <= budget) {
+        auto entry = std::make_shared<const State::Entry>(State::Entry{
+            root, digest, capture_hash, std::move(dependencies), result, retained});
+        std::lock_guard lock(state->mutex);
+        auto& recent = state->recent;
+        recent.remove_if([&](const auto& item) { return item->root == root; });
+        for (const auto& item : recent) retained += item->bytes;
+        while (recent.size() >= 8 || retained > budget) {
+            retained -= recent.back()->bytes;
+            recent.pop_back();
+        }
+        recent.push_front(std::move(entry));
+    }
+    return result;
+}
+
 struct RealtimeShaderCache::State {
     static bool enabled(const char* name) {
         const char* value = std::getenv(name);
@@ -80,7 +164,26 @@ struct RealtimeShaderCache::State {
     };
     std::vector<Source> sources;
     std::unordered_map<std::string, size_t> deferred;
-    std::map<LibraryDigest, Library> libraries;
+    // The interning table never keeps evicted dynamic code alive.
+    std::map<LibraryDigest, std::weak_ptr<const std::vector<uint8_t>>> libraries;
+
+    Library intern(const Library& library, size_t offset) {
+        if (!library || library->empty() || library->size() > max_compiled_draw_bytes)
+            fail("missing_realtime_shader_library", offset);
+        LibraryDigest digest;
+        CC_SHA256(library->data(), static_cast<CC_LONG>(library->size()), digest.data());
+        if (auto it = libraries.find(digest); it != libraries.end()) {
+            if (auto previous = it->second.lock()) {
+                if (previous != library && *previous != *library)
+                    fail("conflicting_realtime_shader_library", offset);
+                return previous;
+            }
+        }
+        if (libraries.size() >= entries.capacity() * 2)
+            std::erase_if(libraries, [](const auto& pair) { return pair.second.expired(); });
+        if (libraries.size() < entries.capacity() * 2) libraries[digest] = library;
+        return library;
+    }
     std::function<void(bool)> loading;
     OrderedReplayArtifact shared(OrderedReplayArtifact artifact) const {
         artifact.shared_draw = std::make_shared<const CompiledDraw>(std::move(artifact.draw));
@@ -121,15 +224,7 @@ struct RealtimeShaderCache::State {
                 std::string family;
                 const auto key = keys.key(*draw, source.toolchain.empty() ? nullptr : &family);
                 if (!pending.erase(key)) continue;
-                if (!artifact.library || artifact.library->empty())
-                    fail("missing_realtime_shader_library", draw->offset);
-                LibraryDigest digest;
-                const auto& library = *artifact.library;
-                CC_SHA256(library.data(), static_cast<CC_LONG>(library.size()), digest.data());
-                auto [existing, inserted] = libraries.try_emplace(digest, artifact.library);
-                if (!inserted && *existing->second != library)
-                    fail("conflicting_realtime_shader_library", draw->offset);
-                artifact.library = existing->second;
+                artifact.library = intern(artifact.library, draw->offset);
                 if (artifact.shared_draw) fail("expected_owned_realtime_shader");
                 if (!family.empty() && artifact.accepts_range(draw->first_vertex(), draw->count))
                     ranges.emplace_back(std::move(family), key);
@@ -219,6 +314,8 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory,
 
 RealtimeShaderCache::~RealtimeShaderCache() = default;
 
+bool RealtimeShaderCache::has_spare_capacity() const { return state->entries.has_spare_capacity(); }
+
 uint64_t RealtimeShaderCache::range_hits() const { return state->range_hits; }
 
 void RealtimeShaderCache::remember(const SubmissionCapture& capture, const CommandEvent& event,
@@ -246,6 +343,7 @@ bool RealtimeShaderCache::admit(const SubmissionCapture& capture, const CommandE
     // entry would make the subsequent whole-pack seed fail as a duplicate.
     if (state->deferred.contains(key) || state->entries.lookup(key)) return false;
     auto candidate = state->share ? state->shared(artifact) : artifact;
+    if (state->share) candidate.library = state->intern(candidate.library, event.offset);
     // Older retained packs may come from a different translation toolchain.
     // They can prove an exact key but must never authorize sibling ranges.
     if (persisted) candidate.range_independent = false;
@@ -289,6 +387,8 @@ OrderedReplayArtifact RealtimeShaderCache::Frame::bind(const CommandEvent& event
         result.draw.vertex = result.shared_draw->vertex;
         result.draw.fragment = result.shared_draw->fragment;
         result.shared_draw.reset();
+        if (result.rebound_range) result.basis_offset.reset();
+        result.rebound_range = false;
     }
     return result;
 }
@@ -308,13 +408,10 @@ OrderedReplayArtifact RealtimeShaderCache::Frame::bind_for_replay(const CommandE
 
     auto result = *found;
     if (range_hit) {
-        // Rebind a private copy. The normal live draw checks still inspect
-        // both guest program entries, vertex ranges and resource bindings.
-        if (result.shared_draw) {
-            result.draw = *result.shared_draw;
-            result.shared_draw.reset();
-        }
-        result.basis_offset.reset();
+        // Only the live packet fields change. Keep the immutable modules
+        // shared and retain any basis proof for the replay-side range check.
+        result.rebound_range = bool(result.shared_draw);
+        if (!result.shared_draw) result.basis_offset.reset();
         alias.first = key;
         ++cache.state->range_hits;
     }
@@ -323,7 +420,7 @@ OrderedReplayArtifact RealtimeShaderCache::Frame::bind_for_replay(const CommandE
     result.draw.packet_word_offset = event.offset;
     // The key includes first/count. Preserve the imported values on shared
     // hits so the live binding check also verifies the exact range.
-    if (!result.shared_draw) {
+    if (!result.shared_draw || range_hit) {
         result.draw.first_vertex = event.first_vertex();
         result.draw.vertex_count = event.count;
     }
