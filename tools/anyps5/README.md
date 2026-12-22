@@ -343,3 +343,18 @@ the toolchain, compiler resources, environment, generator sources, stage
 inputs and output digests. The exporter still verifies the pack and the
 live importer validates the actual draw. An incompatible entry triggers
 recompilation. A new shader may still require synchronous work.
+
+`metal_pack.py` and `test_metal_pack.py` accept `--jobs 1` through `--jobs 8`
+(default 4). Independent SPIR-V checks, stage translations, library links
+and library checks run in bounded batches. Each base stage and library has
+one writer per pack. Per-draw reflection and varying checks still run on
+every use. Sidecars and the final manifest retain capture order. Use
+`--jobs 1` for serial diagnostics. The worker limit does not affect cache
+identity. Rebuild `translate_stage` with the matching source before using
+the default scalar region translation.
+
+With an artifact cache, the compiler can reuse its precompiled Metal
+headers under the same private toolchain and resource identity. If the
+compiler rejects the shared cache, the stage is retried with a fresh
+module directory. An artifact miss still invokes the compiler. For fully
+cold measurements use a new empty directory per run.

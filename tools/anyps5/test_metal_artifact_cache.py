@@ -33,6 +33,33 @@ class CacheTest(unittest.TestCase):
     def cache(self, version="v1"):
         return ArtifactCache(self.root, {"compiler": version}, self.resources, [self.script])
 
+    def test_shared_instance_counts_parallel_hits_and_misses(self):
+        def restore(index):
+            outputs = {role: self.tmp / f"{index}.{role}" for role in self.outputs}
+            key = self.inputs if index % 2 else ["absent", index]
+            return self.initial.restore(key, outputs)
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            results = list(workers.map(restore, range(32)))
+        self.assertEqual(results, [False, True] * 16)
+        self.assertEqual((self.initial.hits, self.initial.misses), (16, 16))
+
+    def test_compiler_modules_private_and_bound_to_resources(self):
+        directory = self.initial.compiler_modules()
+        self.assertEqual(directory, self.cache().compiler_modules())
+        self.header.write_bytes(b"updated")
+        self.assertNotEqual(directory, self.cache().compiler_modules())
+        directory.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "metal_cache_directory_not_private"):
+            self.initial.compiler_modules()
+
+    def test_reject_symlinked_compiler_cache(self):
+        target = self.tmp / "elsewhere"
+        target.mkdir(mode=0o700)
+        (self.initial.directory / "module-cache").symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "metal_cache_directory_not_private"):
+            self.initial.compiler_modules()
+
     def test_new_session_revalidates_identity(self):
         cache = self.cache()
         self.assertTrue(cache.restore(self.inputs, self.outputs))

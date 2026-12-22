@@ -142,3 +142,30 @@ support [sparse fragment quads](wave-quad.md), [dense fragment wave64](dense_fra
 and [wave64 vertex capture](wave-dispatch.md)
 with [checked physical reads](physical-reads.md). A matching readback
 covers only the supplied state and compared outputs.
+
+### Reusing an immutable Metal draw
+
+Keep one `bridge::DrawCache` on the replay owner for each Metal device.
+Its optional second and third constructor arguments are the read and
+capture paths for Metal binary archives. A lookup compares both complete
+SPIR-V modules, the sparse wave base and reference mode. New pairs can reuse an existing vertex or fragment function. The cache
+retains at most 32 pairs and 32 MiB of SPIR-V keys. Eviction releases the cache's
+reference while existing handles stay valid.
+
+```cpp
+bridge::DrawCache cache(device);
+auto pair = cache.get(vertexWords, fragmentWords, quadBase);
+auto pixels = bridge::execute_pixels(device, pair->vertex, vertexBindings,
+                                     pair->fragment, fragmentBindings, false, pair.get());
+```
+
+Reuse the cache between submissions. Resolve the current resources against
+each stage's plan and keep them alive for the draw. Every execution validates
+the bindings, even when the immutable pipeline is already prepared.
+
+Use `execute_draw --wave-quad 0 --measure-preparation vertex.spv fragment.spv resources`
+for a sparse probe. Standard error reports the first in-process translation,
+reflection, Metal library and render pipeline preparation, then median and
+p95 over 21 repeat lookups. File loading, resource creation and GPU execution
+are outside this timer. The driver may already have compiled code cached.
+The command writes the normal draw readback to standard output.

@@ -1,15 +1,41 @@
 """Verify the pack, both stages and each linked library against its source frame."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Barrier
 import unittest
 
 from frame_manifest import sha
 from metal_pack import (check_varyings, constant_storage_address_space, inline_precise_arithmetic,
-                        json_bytes, push_dwords, readonly_fragment_modules)
+                        json_bytes, prepare_stages, push_dwords, readonly_fragment_modules)
+
+
+class SchedulingTests(unittest.TestCase):
+    def test_distinct_stages_overlap_and_duplicates_are_not_compiled_twice(self):
+        draws = [{"vertex": {"module": "a.spv", "module_sha256": "a"},
+                  "fragment": {"module": "b.spv", "module_sha256": "b"}},
+                 {"vertex": {"module": "a.spv", "module_sha256": "a"},
+                  "fragment": {"error": "missing"}}]
+        started = Barrier(2)
+        seen = []
+
+        def compile_stage(stage, source):
+            seen.append((stage, source["module"]))
+            started.wait(timeout=5)
+
+        prepare_stages(draws, compile_stage, 2)
+        self.assertCountEqual(seen, [("vertex", "a.spv"), ("fragment", "b.spv")])
+
+    def test_stage_worker_error_bubbles_up(self):
+        def fail(stage, source):
+            raise ValueError("translation failure")
+
+        with self.assertRaisesRegex(ValueError, "translation failure"):
+            prepare_stages([{"vertex": {"module": "a.spv", "module_sha256": "a"}}], fail, 2)
 
 
 class AbiTests(unittest.TestCase):
@@ -89,7 +115,7 @@ class AbiTests(unittest.TestCase):
             check_varyings({"outputs": [item]}, {"inputs": [item]}, [guest])
 
 
-def verify_pack(directory, capture_path, frame_path, metal_nm, validator):
+def verify_pack(directory, capture_path, frame_path, metal_nm, validator, jobs=4):
     if not __debug__:
         raise RuntimeError("metal_pack_verification_requires_assertions")
     capture_sha = sha(capture_path.read_bytes())
@@ -166,11 +192,14 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator):
                 assert abi[role] == row[stage][role]
             for role in ("translated_spirv_path", "translated_spirv_sha256"):
                 assert abi.get(role) == row[stage].get(role)
-        if library not in tested:
-            symbols = subprocess.run([metal_nm, library], check=True, capture_output=True, text=True).stdout
-            assert {"vertex_main", "fragment_main"} <= {line.split()[-1] for line in symbols.splitlines() if line}
-            subprocess.run([validator, library], check=True)
-            tested.add(library)
+        tested.add(library)
+    def check_library(library):
+        symbols = subprocess.run([metal_nm, library], check=True, capture_output=True, text=True).stdout
+        assert {"vertex_main", "fragment_main"} <= {line.split()[-1] for line in symbols.splitlines() if line}
+        subprocess.run([validator, library], check=True)
+
+    with ThreadPoolExecutor(max_workers=jobs) as workers:
+        list(workers.map(check_library, sorted(tested)))
     assert len(stages) == pack["unique_stage_attempts"]
     assert len(tested) == pack["unique_linked_libraries"]
     assert linked_count == pack["translated_pairs"]
@@ -182,6 +211,7 @@ def main():
     parser.add_argument("pack", nargs="?", type=Path)
     parser.add_argument("capture", nargs="?", type=Path)
     parser.add_argument("frame", nargs="?", type=Path)
+    parser.add_argument("--jobs", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--metal-nm", type=Path)
     parser.add_argument("--air-validate", type=Path)
     args = parser.parse_args()
@@ -195,7 +225,7 @@ def main():
             metal = Path(subprocess.check_output(["xcrun", "--find", "metal"], text=True).strip())
             args.metal_nm = args.metal_nm or metal.with_name("metal-nm")
             args.air_validate = args.air_validate or metal.with_name("air-validate")
-        verify_pack(args.pack, args.capture, args.frame, args.metal_nm, args.air_validate)
+        verify_pack(args.pack, args.capture, args.frame, args.metal_nm, args.air_validate, args.jobs)
     return 0
 
 

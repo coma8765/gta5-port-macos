@@ -5,6 +5,8 @@
 
 #include <functional>
 #include <memory>
+#include <map>
+#include <string>
 
 namespace ps5::gpu {
 CompiledDraw read_compiled_draw(std::span<const uint8_t> capture, const char* const paths[4]);
@@ -37,6 +39,15 @@ struct OrderedReplayArtifact {
     // Validated constant in the triangle basis expression, including legacy packs.
     std::optional<Word> basis_offset{};
 
+    // Set only by the cache after matching the verified range family.
+    bool rebound_range{};
+
+    bool shared_range_matches() const {
+        return shared_draw &&
+            ((shared_draw->first_vertex == draw.first_vertex && shared_draw->vertex_count == draw.vertex_count) ||
+             (rebound_range && accepts_range(draw.first_vertex, draw.vertex_count)));
+    }
+
     bool accepts_range(Word first, Word count) const {
         if (storage) return false;
         if (!basis_offset) return range_independent;
@@ -47,12 +58,20 @@ struct OrderedReplayArtifact {
     }
 };
 
+// Exact files consumed by a successful import. A cache hit must recheck
+// every recorded digest. Capture bytes are supplied separately by the caller.
+struct ArtifactReadSet {
+    std::map<std::string, std::array<unsigned char, 32>> files;
+    bool current() const;
+};
+
 // Import verified shader artifacts before live replay begins. The resolver
 // checks draw identity and guest resources again for every live submission.
 std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
     const SubmissionCapture&, std::span<const uint8_t> bytes, const char* manifest_path,
     const char* pack_path, const char* storage_proof_path = nullptr,
-    const char* expected_pack = nullptr, const char* expected_toolchain = nullptr);
+    const char* expected_pack = nullptr, const char* expected_toolchain = nullptr,
+    ArtifactReadSet* dependencies = nullptr);
 
 struct OrderedReplayBacking {
     std::array<Word, 8> descriptor;

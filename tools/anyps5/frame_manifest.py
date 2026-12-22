@@ -1,5 +1,6 @@
 """Check ordered shader artifacts against the exact PS5S capture."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import struct
@@ -87,7 +88,7 @@ def entry_point(blob, execution_model):
     require(entries == [(execution_model, b'main')], "wrong_spirv_entry")
 
 
-def verify(data, directory, validator):
+def verify(data, directory, validator, jobs=1):
     identity, draws = capture_draws(data)
     capture_sha = sha(data)
     manifest = json.loads((directory / "frame.json").read_bytes())
@@ -125,7 +126,6 @@ def verify(data, directory, validator):
                 blob = module.read_bytes()
                 require(sha(blob) == key, "spirv_digest_mismatch")
                 entry_point(blob, model)
-                subprocess.run([validator, "--target-env", "vulkan1.1", module], check=True)
                 modules[key] = (len(blob), model)
             require(modules[key][1] == model, "module_execution_model_changed")
             require(reflection['stage'] == stage and reflection['entry_point'] == 'main', "reflection_stage_mismatch")
@@ -149,4 +149,9 @@ def verify(data, directory, validator):
     require(manifest['draws_with_input_diagnostics'] == with_diagnostics, "input_diagnostic_count_mismatch")
     require(manifest['unique_modules'] == len(modules), "module_count_mismatch")
     require(manifest['stage_compile_attempts'] == len(attempts), "request_count_mismatch")
+    def validate(key):
+        subprocess.run([validator, "--target-env", "vulkan1.1", directory / (key + ".spv")], check=True)
+
+    with ThreadPoolExecutor(max_workers=jobs) as workers:
+        list(workers.map(validate, modules))
     return manifest

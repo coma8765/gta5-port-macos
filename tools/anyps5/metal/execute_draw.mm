@@ -1,6 +1,8 @@
 #include "draw_bridge.hpp"
 #include "cli_resources.hpp"
 #include <charconv>
+#include <chrono>
+#include <cstdlib>
 
 int archive_draw_main(int argc, char** argv) try {
     @autoreleasepool {
@@ -38,18 +40,38 @@ int archive_draw_main(int argc, char** argv) try {
             --argc;
             ++argv;
         }
+        const bool measure = argc >= 2 && std::string_view(argv[1])=="--measure-preparation";
+        if (measure) { --argc; ++argv; }
         if (argc != 4) {
-            std::cerr << "usage: execute_draw [--wave-quad BASE | --wave-quad-reference BASE] [--clear-sentinel] vertex.spv fragment.spv resource-directory\n";
+            std::cerr << "usage: execute_draw [--wave-quad BASE | --wave-quad-reference BASE] [--clear-sentinel] [--measure-preparation] vertex.spv fragment.spv resource-directory\n";
             return 2;
         }
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
-        auto vs = bridge::prepare(device,bridge::load_module(argv[1]),true);
-        auto ps = bridge::prepare(device,bridge::load_module(argv[2]),false,quadBase,reference);
+        bridge::DrawCache cache(device,std::getenv("PS5_RT_PIPELINE_ARCHIVE"),std::getenv("PS5_RT_CAPTURE_PIPELINES"));
+        const auto vertex=bridge::load_module(argv[1]), fragment=bridge::load_module(argv[2]);
+        using namespace std::chrono;
+        auto start=steady_clock::now();
+        const auto pair=cache.get(vertex,fragment,quadBase,reference);
+        if (measure) {
+            const auto first=duration<double,std::milli>(steady_clock::now()-start).count();
+            std::array<double,21> samples{};
+            for (auto& sample : samples) {
+                start=steady_clock::now();
+                auto again=cache.get(vertex,fragment,quadBase,reference);
+                sample=duration<double,std::milli>(steady_clock::now()-start).count();
+                bridge::require_binding(again==pair,"prepared pair not retained");
+            }
+            std::sort(samples.begin(),samples.end());
+            std::cerr << "PREP first_ms=" << first << " cached_ms=" << samples[10]
+                      << " p95_ms=" << samples[19] << '\n';
+        }
+        const auto& vs=pair->vertex;
+        const auto& ps=pair->fragment;
         std::cerr << bridge::describe(vs.plan) << '\n' << bridge::describe(ps.plan) << '\n';
         auto vb = bridge::resources(device,vs.plan,argv[1],argv[3]);
         auto pb = bridge::resources(device,ps.plan,argv[2],argv[3]);
-        auto pixels = bridge::execute_pixels(device,vs,vb,ps,pb,clearSentinel);
+        auto pixels = bridge::execute_pixels(device,vs,vb,ps,pb,clearSentinel,pair.get());
         return std::cout.write(reinterpret_cast<const char*>(pixels.data()),pixels.size()*sizeof(pixels.front())) ? 0 : 1;
     }
 } catch (const std::exception& e) {

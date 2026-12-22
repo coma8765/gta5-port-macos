@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include "../../experiments/live/window_shader_store.hpp"
 
 using namespace ps5;
@@ -30,6 +32,68 @@ void reject(const fs::path& path) {
         return;
     }
     check(false);
+}
+
+// Time the actual store and per-frame bind paths using a private completed
+// projection. The initial import is from disk, not a fresh shader compile.
+void measure(const fs::path& dir, const fs::path& root) {
+    using namespace std::chrono;
+    std::ifstream file(dir / "frame.ps5s", std::ios::binary);
+    std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(file), {});
+    auto capture = gpu::decode_submission(bytes);
+    std::vector<gpu::Snapshot> resources;
+    for (const auto& r : capture.resources) resources.push_back({r.address, r.bytes});
+    const auto reduced = gpu::CommandReducer{}.reduce_frame({capture.commands.words, resources},
+        capture.commands.address, gpu::FramePolicy::generic);
+    std::vector<const gpu::CommandEvent*> draws;
+    const auto index = root / "markers";
+    {
+        Store writer(index);
+        for (const auto& event : reduced.events) {
+            const auto* draw = std::get_if<gpu::CommandEvent>(&event);
+            if (!draw || draw->kind != gpu::CommandKind::draw) continue;
+            draws.push_back(draw);
+            writer.remember(dir, capture, *draw);
+        }
+    }
+    check(!draws.empty());
+    Store reader(index);
+    auto run = [&](Cache& cache, bool warm) {
+        auto start = steady_clock::now();
+        Cache::Frame frame(cache, capture);
+        size_t restores = 0;
+        for (const auto* draw : draws) {
+            gpu::OrderedReplayArtifact bound;
+            try { bound = frame.bind_for_replay(*draw); }
+            catch (const gpu::Error& e) {
+                check(!warm && std::string_view(e.reason) == "realtime_shader_cache_miss");
+                check(reader.restore(cache, capture, *draw));
+                ++restores;
+                bound = frame.bind_for_replay(*draw);
+            }
+            check(bound.library && !bound.library->empty());
+            auto owned = bound.draw;
+            if (bound.shared_draw) {
+                owned.vertex = bound.shared_draw->vertex;
+                owned.fragment = bound.shared_draw->fragment;
+            }
+            gpu::validate_compiled_draw(owned, capture, *draw);
+        }
+        if (!warm && draws.size() <= 32) check(restores == 1);
+        return duration_cast<microseconds>(steady_clock::now() - start).count();
+    };
+    Cache cache(root, Cache::Bootstrap::on_demand, true);
+    const auto initial = run(cache, false);
+    std::array<long long, 21> warm{}, retained{};
+    for (size_t i = 0; i < warm.size(); ++i) {
+        warm[i] = run(cache, true);
+        Cache empty(root, Cache::Bootstrap::on_demand, true);
+        retained[i] = run(empty, false);
+    }
+    std::sort(warm.begin(), warm.end());
+    std::sort(retained.begin(), retained.end());
+    std::cout << capture.sequence << ',' << draws.size() << ',' << initial << ','
+              << retained[10] << ',' << retained[19] << ',' << warm[10] << ',' << warm[19] << '\n';
 }
 
 // Optional private test. Pass an existing completed frame request directory.
@@ -165,6 +229,18 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
         gpu::validate_compiled_draw(bound.draw, capture, *first);
         check(bound.library && !bound.library->empty());
         check(!bound.range_independent);
+        // A peer in the same imported pack has no authority without its
+        // own marker, even though its modules have already been verified.
+        for (const auto& event : frame.events) {
+            auto* peer = std::get_if<gpu::CommandEvent>(&event);
+            if (!peer || peer->kind != gpu::CommandKind::draw ||
+                gpu::realtime_shader_key(capture, *peer, resources) == key) continue;
+            bool missed = false;
+            try { Cache::Frame(cache, capture).bind(*peer); }
+            catch (const gpu::Error& e) { missed = std::string_view(e.reason) == "realtime_shader_cache_miss"; }
+            check(missed);
+            break;
+        }
     }
     {
         const auto pinned = root / "pinned";
@@ -215,6 +291,12 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
 
 int main(int argc, char** argv) {
     gpu::RealtimeShaderCacheEntries entries;
+    check(entries.has_spare_capacity());
+    gpu::RealtimeShaderCacheEntries reserved;
+    reserved.reserve_seeds(reserved.capacity() - 1);
+    check(reserved.has_spare_capacity());
+    reserved.remember("dynamic", {});
+    check(!reserved.has_spare_capacity());
     entries.remember("source", {});
     entries.retain_provenance("source", "family", "pack");
     check(entries.retained("source", "family", "pack"));
@@ -246,4 +328,5 @@ int main(int argc, char** argv) {
     enabled.preload();
     enabled.preload();
     if (argc == 2) roundtrip(argv[1], root);
+    if (argc == 3 && std::string_view(argv[1]) == "--measure") measure(argv[2], root);
 }

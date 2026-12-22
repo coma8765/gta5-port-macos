@@ -36,6 +36,7 @@ public:
 
     size_t capacity() const { return capacity_; }
     size_t size() const { return entries.size(); }
+    bool has_spare_capacity() const { return size() + reserved_ < capacity(); }
 
     // Index keys are pinned before their source packs are read. Dynamic
     // entries may only use the remainder of the configured budget.

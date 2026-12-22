@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import tempfile
+from threading import Lock
 
 
 def digest(value):
@@ -43,8 +44,16 @@ class ArtifactCache:
         self.directory = root / digest(encode(identity))
         private_directory(root)
         private_directory(self.directory)
+        self._counts = Lock()
         self.hits = 0
         self.misses = 0
+
+    def compiler_modules(self):
+        # Only the Metal frontend owns these files and its module locks.
+        # Never share precompiled headers across toolchain identities.
+        directory = self.directory / "module-cache"
+        private_directory(directory)
+        return directory
 
     def path(self, inputs):
         return self.directory / (digest(encode(inputs)) + ".json")
@@ -67,11 +76,13 @@ class ArtifactCache:
                     raise ValueError("metal_cache_artifact_mismatch")
                 artifacts[name] = data
         except (KeyError, OSError, TypeError, ValueError, RecursionError):
-            self.misses += 1
+            with self._counts:
+                self.misses += 1
             return False
         for name, data in artifacts.items():
             outputs[name].write_bytes(data)
-        self.hits += 1
+        with self._counts:
+            self.hits += 1
         return True
 
     def store(self, inputs, outputs):

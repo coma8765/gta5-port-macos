@@ -18,6 +18,28 @@ inline bool realtime_shader_index_missing(const std::filesystem::path& directory
     return !std::filesystem::is_symlink(directory) || std::filesystem::is_directory(directory);
 }
 
+// Thread-safe, bounded reuse of immutable imports from the persistent
+// store. Live packet validation and exact-key admission still run separately.
+struct VerifiedShaderPack {
+    struct Draw {
+        std::string key;
+        CommandEvent draw;
+        OrderedReplayArtifact artifact;
+    };
+    SubmissionCapture capture;
+    std::vector<Draw> draws;
+};
+
+class VerifiedShaderPacks {
+    struct State;
+    std::unique_ptr<State> state;
+public:
+    VerifiedShaderPacks();
+    ~VerifiedShaderPacks();
+    std::shared_ptr<const VerifiedShaderPack> restore(const std::filesystem::path& directory,
+                                                       const std::string& pack_digest);
+};
+
 // Experimental cache of validated offline shader translations. A lookup uses
 // the current draw's compiler inputs and fails if its variant is absent.
 class RealtimeShaderCache {
@@ -34,6 +56,7 @@ public:
                                  Capacity = Capacity::standard,
                                  std::function<void(bool)> loading = {}, bool reuse_ranges = false);
     uint64_t range_hits() const;
+    bool has_spare_capacity() const;
     ~RealtimeShaderCache();
     void remember(const SubmissionCapture&, const CommandEvent&, const OrderedReplayArtifact&);
     // Retained packs are exact-only and never shadow configured seed keys.

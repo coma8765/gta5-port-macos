@@ -1,6 +1,7 @@
 """Produce a private, capture-bound offline Metal translation pack."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -279,21 +280,45 @@ def constant_storage_address_space(msl, abi):
                   lambda match: "constant " if match.group(1) in structures else match.group(), msl)
 
 
+def prepare_stages(draws, translate, jobs):
+    # Every base stage is requested unconditionally below. Assign a single
+    # writer per input before dispatching, independent of draw completion
+    # order. Per-use reflection checks still run for every draw.
+    unique = {}
+    for draw in draws:
+        for stage in STAGES:
+            source = draw.get(stage, {})
+            if "module" in source:
+                unique.setdefault((stage, source["module_sha256"]), source)
+    with ThreadPoolExecutor(max_workers=jobs) as workers:
+        futures = [workers.submit(translate, stage, source)
+                   for (stage, _), source in unique.items()]
+        for future in futures:
+            future.result()
+
+
 def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
          inline_precise=True, constant_fragment_buffers=True, artifact_cache_dir=None,
-         scalar_regions=True):
+         scalar_regions=True, jobs=4):
+    require(1 <= jobs <= 8, "invalid_metal_jobs")
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
     frame_data = json.loads(frame_bytes)
     require(frame_data["capture_sha256"] == sha(capture_data), "capture_digest_mismatch")
     require(frame_data["compiler_revision"] == PRODUCER_REVISION and frame_data["spirv_target"] == "vulkan1.1",
             "unsupported_shader_producer")
-    require(run(helper, "--revision") == CROSS_REVISION, "unexpected_spirv_cross_revision")
+    with ThreadPoolExecutor(max_workers=jobs) as workers:
+        revision = workers.submit(run, helper, "--revision")
+        metal_version = workers.submit(run, metal, "--version")
+        library_version = workers.submit(run, metallib, "--version")
+        if artifact_cache_dir is not None:
+            resources = workers.submit(run, metal, "-print-resource-dir")
+        require(revision.result() == CROSS_REVISION, "unexpected_spirv_cross_revision")
 
     toolchain = {"spirv_cross_revision": CROSS_REVISION, "translator_sha256": sha(helper.read_bytes()),
                  "validator_sha256": sha(validator.read_bytes()), "metal_sha256": sha(metal.read_bytes()),
-                 "metallib_sha256": sha(metallib.read_bytes()), "metal_version": run(metal, "--version"),
-                 "metallib_version": run(metallib, "--version"), "standard": METAL_STANDARD,
+                 "metallib_sha256": sha(metallib.read_bytes()), "metal_version": metal_version.result(),
+                 "metallib_version": library_version.result(), "standard": METAL_STANDARD,
                  "resource_mode": "discrete"}
     if assembler is not None:
         toolchain["spirv_assembler_sha256"] = sha(assembler.read_bytes())
@@ -310,21 +335,21 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
     if artifact_cache_dir is not None:
         from metal_artifact_cache import ArtifactCache
         source = Path(__file__).resolve()
-        artifact_cache = ArtifactCache(artifact_cache_dir, toolchain, Path(run(metal, "-print-resource-dir")),
+        artifact_cache = ArtifactCache(artifact_cache_dir, toolchain, Path(resources.result()),
                                        [source, source.with_name("barycentric.py"), source.with_name("frame_manifest.py"),
                                         source.with_name("metal_artifact_cache.py"), source.with_name("metal_regions.py"),
                                         source.with_name("metal_ranges.py")])
     with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
         snapshot = Path(scratch)
         snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
-        manifest = verify(capture_data, snapshot, validator)
+        manifest = verify(capture_data, snapshot, validator, jobs=jobs)
         constant_modules = readonly_fragment_modules(manifest, snapshot) if constant_fragment_buffers else set()
         _, commands = capture_draws(capture_data)
         output.mkdir()
         (output / "metal").mkdir()
         (output / "artifacts").mkdir()
         (output / "diagnostics").mkdir()
-        cache = snapshot / "module-cache"
+        cache = artifact_cache.compiler_modules() if artifact_cache else snapshot / "module-cache"
         stage_cache, pair_cache, lowered = {}, {}, {}
 
         def translate(stage, result, replacement=None):
@@ -367,8 +392,18 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 remap = stage_abi(bindings, source_text)
                 save_json(abi, remap)
                 if not restored:
-                    result_log = run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={cache}",
-                                     "-c", msl, "-o", air)
+                    def compile_air(modules):
+                        return run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={modules}",
+                                   "-c", msl, "-o", air)
+
+                    try:
+                        result_log = compile_air(cache)
+                    except ValueError:
+                        if not artifact_cache:
+                            raise
+                        # Corrupt or outdated compiler-owned headers must not
+                        # strand a valid shader. Leave concurrent users alone.
+                        result_log = compile_air(snapshot / "module-cache")
                     if result_log:
                         (output / f"diagnostics/{key}.log").write_text(result_log + "\n")
                 require(air.stat().st_size > 0, "empty_metal_air")
@@ -409,24 +444,25 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 lowered[recipe] = path, digest
             return lowered[recipe]
 
-        def link(vertex, fragment):
-            key = vertex["translation_key"], fragment["translation_key"]
-            if key not in pair_cache:
-                path = f"artifacts/{sha(''.join(key).encode('ascii'))}.metallib"
-                artifact = output / path
-                inputs = ["link", *key, vertex["air_sha256"], fragment["air_sha256"]]
-                outputs = {"metallib": artifact}
-                restored = artifact_cache and artifact_cache.restore(inputs, outputs)
-                if not restored:
-                    run(metallib, output / vertex["air_path"], output / fragment["air_path"], "-o", artifact)
-                library = artifact.read_bytes()
-                require(library.startswith(b"MTLB"), "invalid_metal_library_header")
-                if artifact_cache and not restored:
-                    artifact_cache.store(inputs, outputs)
-                pair_cache[key] = path, sha(library)
-            return pair_cache[key]
+        def link(key):
+            vertex, fragment = (stage_cache[k] for k in key)
+            path = f"artifacts/{sha(''.join(key).encode('ascii'))}.metallib"
+            artifact = output / path
+            inputs = ["link", *key, vertex["air_sha256"], fragment["air_sha256"]]
+            outputs = {"metallib": artifact}
+            restored = artifact_cache and artifact_cache.restore(inputs, outputs)
+            if not restored:
+                run(metallib, output / vertex["air_path"], output / fragment["air_path"], "-o", artifact)
+            library = artifact.read_bytes()
+            require(library.startswith(b"MTLB"), "invalid_metal_library_header")
+            if artifact_cache and not restored:
+                artifact_cache.store(inputs, outputs)
+            return path, sha(library)
 
-        rows = []
+        if jobs > 1:
+            prepare_stages(manifest["draws"], translate, jobs)
+
+        rows, pending = [], []
         for draw, command in zip(manifest["draws"], commands):
             row = {k: draw[k] for k in ("ordinal", "packet_word_offset", "vertex_count", "first_vertex")}
             row["source_status"] = draw["status"]
@@ -474,12 +510,30 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                             require(row[stage]["status"] == "translated", "barycentric_stage_translation_unavailable")
                     check_varyings(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
                                    reflections["fragment"]["fragment_parameters"], lowering)
-                    artifact, digest = link(*(row[s] for s in STAGES))
+                    key = tuple(row[stage]["translation_key"] for stage in STAGES)
+                    pair_cache[key] = None
+                except (ValueError, OSError) as error:
+                    sidecar["reason"] = row["reason"] = str(error)
+                    key = None
+                pending.append((row, sidecar, key))
+            else:
+                row["reason"] = "source_pair_unavailable"
+            rows.append(row)
+
+        # Dispatch each verified pair once. Publish sidecars in capture
+        # order so duplicate IDs still require byte-identical contents.
+        with ThreadPoolExecutor(max_workers=jobs) as workers:
+            for key in pair_cache:
+                pair_cache[key] = workers.submit(link, key)
+        for row, sidecar, key in pending:
+            if key is not None:
+                try:
+                    artifact, digest = pair_cache[key].result()
                     sidecar.update(status="translated", artifact_path=artifact, artifact_sha256=digest)
                     for stage in STAGES:
                         sidecar[stage] = {k: row[stage][k] for k in (
                             "request_sha256", "module_sha256", "entry_point", "binding_remap", "translation_key")}
-                        if lowering is not None:
+                        if "barycentric_lowering" in row:
                             for field in ("translated_spirv_path", "translated_spirv_sha256"):
                                 sidecar[stage][field] = row[stage][field]
                         sidecar[stage].update(artifact_path=artifact, artifact_sha256=digest)
@@ -487,15 +541,13 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 except (ValueError, OSError) as error:
                     sidecar["reason"] = str(error)
                     row["reason"] = str(error)
-                path = output / row["metal_translation_manifest"]
-                if path.exists():
-                    require(path.read_bytes() == json_bytes(sidecar), "conflicting_pair_sidecar")
-                else:
-                    save_json(path, sidecar)
-                row["metal_translation_manifest_sha256"] = sha(path.read_bytes())
+            path = output / row["metal_translation_manifest"]
+            if path.exists():
+                require(path.read_bytes() == json_bytes(sidecar), "conflicting_pair_sidecar")
             else:
-                row["reason"] = "source_pair_unavailable"
-            rows.append(row)
+                save_json(path, sidecar)
+            row["metal_translation_manifest_sha256"] = sha(path.read_bytes())
+        linked = sum(job.exception() is None for job in pair_cache.values())
         translated = sum(row["status"] == "translated" for row in rows)
         save_json(output / "pack.json", {
             "version": 1, "capture_sha256": manifest["capture_sha256"], "source_frame_sha256": sha(frame_bytes),
@@ -503,11 +555,11 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
             "queue": manifest["queue"], "sequence": manifest["sequence"],
             "toolchain": toolchain, "toolchain_sha256": toolchain_sha, "draws": rows,
             "draw_count": len(rows), "translated_pairs": translated,
-            "unique_stage_attempts": len(stage_cache), "unique_linked_libraries": len(pair_cache),
+            "unique_stage_attempts": len(stage_cache), "unique_linked_libraries": linked,
             "bound": False, "rendered": False, "presented": False,
         })
         print(f"ordered Metal pack draws={len(rows)} translated_pairs={translated} "
-              f"stage_attempts={len(stage_cache)} linked_libraries={len(pair_cache)}")
+              f"stage_attempts={len(stage_cache)} linked_libraries={linked}")
         if artifact_cache:
             print(f"Metal artifact cache hits={artifact_cache.hits} misses={artifact_cache.misses}")
         return 0 if rows and translated == len(rows) else 3
@@ -517,6 +569,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("capture", "frame", "output", "helper", "validator"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--jobs", type=int, choices=range(1, 9), default=4,
+                        help="Concurrent compiler processes per pack (default 4, 1 for serial)")
     parser.add_argument("--artifact-cache", type=Path, help="Private directory for reusable verified compiler artifacts")
     parser.add_argument("--metal", type=Path)
     parser.add_argument("--metallib", type=Path)
@@ -541,7 +595,7 @@ def main():
                     inline_precise=args.inline_precise_metal_ops,
                     constant_fragment_buffers=args.constant_fragment_buffers,
                     scalar_regions=args.scalar_regions,
-                    artifact_cache_dir=args.artifact_cache)
+                    artifact_cache_dir=args.artifact_cache, jobs=args.jobs)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"metal_pack_error={error}", file=sys.stderr)
         return 1
