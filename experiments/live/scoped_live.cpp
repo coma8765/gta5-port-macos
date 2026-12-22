@@ -958,7 +958,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = services::scoped_printf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {
                 const auto [base, exponent] = engine.scalar_args(thread);
-                engine.set_scalar_result(thread, services::guest_powf(base, exponent));
+                engine.set_scalar_result(thread, services::scoped_powf(base, exponent));
                 value = regs.rax;
             } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
                 value = regs.rax;
