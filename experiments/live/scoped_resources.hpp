@@ -6,6 +6,9 @@
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include "gpu/indexed_packet.hpp"
+#include "gpu/indexed_fetch.hpp"
+#include "gpu/dcc.hpp"
+#include "gpu/linear_color.hpp"
 #include <string_view>
 #include "gpu/tiled.hpp"
 #include "gpu/vertex_range.hpp"
@@ -68,7 +71,8 @@ class Snapshotter {
     std::map<Address, std::vector<uint8_t>> data;
     std::set<std::pair<Address, size_t>> absent;
     std::set<std::pair<Word, Address>> programs;
-    std::set<Address> verified_primitives;
+    std::set<std::array<Word,2>> verified_primitives;
+    std::map<std::array<Word,2>, gpu::IndexedFetchLayout> layouts;
     size_t index_budget = gpu::generic_vertex_budget;
     size_t read_budget = 128ull << 20;
     size_t table_budget = 1ull << 20;
@@ -82,7 +86,8 @@ class Snapshotter {
     // Requests can be repeated, nested or partially overlapping. Never
     // merge adjacent allocations. Never authorize a read from an address
     // alone, including references embedded in descriptor or index tables.
-    std::span<const uint8_t> fetch(Address base, size_t n, bool registered = false) {
+    enum class Source { mapping, registered_shader, color_plane };
+    std::span<const uint8_t> fetch(Address base, size_t n, Source source = Source::mapping) {
         constexpr Address end = 1ull << 48;
         if (!n || absent.contains({base, n})) return {};
         if (!base || base >= end || n > end - base) {
@@ -124,9 +129,16 @@ class Snapshotter {
                 return {};
             }
         }
-        if (length > read_budget || data.size() >= 4096 ||
-            (registered && length != n) ||
-            (!registered && (!engine.gpu_readable(lo, length) || !mappings.owns_virtual(lo, length)))) {
+        // A tiled plane may span remapped physical chunks. Require
+        // complete virtual coverage and GPU permission over the exact
+        // plane. This grants no command or write authority.
+        const auto authorized = [&] {
+            if (source == Source::registered_shader) return length == n;
+            if (!engine.gpu_readable(lo, length)) return false;
+            if (source == Source::color_plane && length == n) return mappings.covers_virtual(lo, length);
+            return mappings.owns_virtual(lo, length);
+        };
+        if (length > read_budget || data.size() >= 4096 || !authorized()) {
             missing(base, n);
             return {};
         }
@@ -156,7 +168,7 @@ class Snapshotter {
         const auto pair = at<2>(state.sh, slot);
         if (!pair) return;
         const auto entry = (pointer(*pair) & 0xffffffffffull) << 8;
-        if (!entry || !programs.emplace(slot, entry).second) return;
+        if (!entry || !programs.emplace(slot, pointer(*pair)).second) return;
         bool found = false;
         shaders.for_each_shader([&](const services::Shader::Record& r, size_t n, auto image) {
             const auto& regs = services::Shader::program_registers;
@@ -165,13 +177,28 @@ class Snapshotter {
             found = true;
             // Shader metadata may have been registered from the guest heap
             // or the image. Never follow pointers from a changed header.
-            auto header = fetch(r.header, image.size(), true);
+            auto header = fetch(r.header, image.size(), Source::registered_shader);
             if (!std::ranges::equal(header, image)) {
                 missing(r.header, image.size());
                 return;
             }
-            if (!engine.gpu_readable(r.code, n)) missing(r.code, n);
-            else if (fetch(r.code, n, true).size() == n && slot == 0xc8) verified_primitives.insert(entry);
+            if (!engine.gpu_readable(r.code, n)) {
+                missing(r.code, n);
+                return;
+            }
+            // Copy layout before fetching code, which may coalesce snapshots.
+            auto layout = !indexed_inputs && slot == 0xc8
+                ? gpu::indexed_fetch_layout(r.header, header) : std::nullopt;
+            if (fetch(r.code, n, Source::registered_shader).size() != n || slot != 0xc8) return;
+            // Shared code addresses do not authorize a different HI pair,
+            // even for the legacy eight-word attribute path.
+            const auto bound = shaders.verified_program(engine.memory(),
+                {slot, (*pair)[0], slot+1, (*pair)[1]}, [&](Address a, size_t bytes, bool code) {
+                    return code ? a == r.code && bytes == n : a == r.header && bytes == image.size();
+                });
+            if (!bound) return;
+            verified_primitives.insert(*pair);
+            if (layout) layouts.emplace(*pair, std::move(*layout));
         });
         if (!found) missing(entry, 4);
     }
@@ -224,6 +251,13 @@ class Snapshotter {
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
         const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
         const Word height = 1 + ((image[2] >> 14) & 0x3fff);
+        if (image[3] == 0xd0000f2e) {
+            gpu::LinearColor layout;
+            try { layout = gpu::linear_bgra_image(image.first<8>()); }
+            catch (const gpu::Error&) { missing(base, 4); return; }
+            fetch(layout.address, layout.bytes);
+            return;
+        }
         const Word format = (image[1] >> 20) & 511;
         const Word control = image[3] & ~0xfffu;
         if ((image[1] & ~0xdff000ffu) || (image[2] & ~0x0fffcfffu) ||
@@ -232,6 +266,11 @@ class Snapshotter {
             return;
         }
         const Address layers = image[4] + 1;
+        if (image[3] == 0x90900f2e && format == 56 && layers == 1 && !(base % 65536)) {
+            // Standard 64 KiB, BGRA8, one mip. Each block is 128 x 128.
+            fetch(base, Address((width+127)/128)*((height+127)/128)*65536, Source::color_plane);
+            return;
+        }
         if (control == 0xa0000000 && format == 60) {
             fetch(base, Address((width + 63) & ~63u) * height * 4 * layers);
             return;
@@ -288,7 +327,7 @@ class Snapshotter {
 
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
-    void bindings(const Registers& state, bool compute, Word count = 0) {
+    void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
         if (copy_inputs && compute) {
@@ -330,6 +369,8 @@ class Snapshotter {
             fetch(constants.load_address<4>(0), 16);
             return;
         }
+        const auto primitive = at<2>(state.sh, 0xc8);
+        const bool declared = indexed && primitive && layouts.contains(*primitive);
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
             for (Word i = 0; i < 32; i += 4) {
@@ -338,6 +379,24 @@ class Snapshotter {
                 auto& d = *desc;
                 const auto stride = d[1] >> 16;
                 const auto address = pointer(d) & 0xffffffffffffull;
+                // Embedded fetch programs also read typed buffers within
+                // the declared banks. Ignore stale trailing registers.
+                if (declared && (bank == 0x8c || bank == 0xc)) {
+                    const auto rsrc = at<1>(state.sh, bank-1);
+                    const auto r = rsrc ? rsrc->front() : 0;
+                    const auto words = ((r >> 1) & 31) | ((r >> 22) & 32);
+                    if (words <= 32 && i + 4 <= words && d[2] &&
+                        ((stride == 16 && d[3] == 0x5204) || // R8_UINT
+                         (stride == 4 && (d[3] == 0x1d22c || d[3] == 0x39fac)))) { // RG16F, RGBA8_SNORM
+                        fetch(address, size_t(stride) * d[2]);
+                        continue;
+                    }
+                    if (bank == 0xc && words <= 32 && i + 8 <= words && d[3] == 0x90900f2e) {
+                        if (auto image = at<8>(state.sh, bank + i)) storage_image(*image);
+                        i += 4;
+                        continue;
+                    }
+                }
                 if (((d[3] == 0x14204 || d[3] == 0x14004) && stride == 4) ||
                     (d[3] == 0x5004 && stride == 1)) {
                     fetch(address, size_t(stride) * d[2]);
@@ -369,15 +428,25 @@ class Snapshotter {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = at<8>(state.sh, bank + i);
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
+                    std::optional<gpu::DccLayout> packed;
+                    std::optional<gpu::TiledSurface> plain;
                     try {
-                        auto t = gpu::tiled_image_geometry(*image, gpu::TiledFormatPolicy::compiled);
-                        fetch(t.address, t.size);
-                    } catch (const gpu::Error&) { missing((address << 8) & 0xffffffffffffull, 4); }
+                        if (!indexed_inputs && ((*image)[6] & (1u << 21)))
+                            packed.emplace(gpu::dcc_sampled_layout(*image));
+                        else plain = gpu::tiled_image_geometry(*image, gpu::TiledFormatPolicy::compiled);
+                    } catch (const gpu::Error&) {
+                        missing((address << 8) & 0xffffffffffffull, 4);
+                        continue;
+                    }
+                    if (packed) {
+                        fetch(packed->key_address, packed->key_bytes);
+                        fetch(packed->address, packed->bytes, Source::color_plane);
+                    } else fetch(plain->address, plain->size);
                 }
             }
         }
         if (compute) return;
-        if (auto pair = at<2>(state.sh, 0x94); pair && pointer(*pair)) {
+        if (auto pair = at<2>(state.sh, 0x94); !declared && pair && pointer(*pair)) {
             const auto address = pointer(*pair);
             auto raw = fetch(address, 32);
             if (!raw.empty()) {
@@ -405,6 +474,17 @@ class Snapshotter {
                 fetch(target, Address(width)*height*4);
                 continue;
             }
+            const auto read_cx = [&](Word reg) -> std::optional<Word> {
+                if (const auto value = at<1>(state.cx, reg)) return value->front();
+                return {};
+            };
+            if (mode && mode->front() == 0x4dc00000 && info->front() == 0x8828) {
+                gpu::LinearColor layout;
+                try { layout = gpu::linear_bgra_target_from_cx(read_cx, i); }
+                catch (const gpu::Error&) { missing(target, 4); continue; }
+                fetch(layout.address, layout.bytes);
+                continue;
+            }
             if (!mode || mode->front() != 0x4dc6c000) { missing(target, 4); continue; }
             // CB_COLOR_INFO swap does not affect byte extent. Fast-clear
             // adds separate pipe-aligned metadata (AnyPS5 DecodeColorBuffer,
@@ -418,6 +498,14 @@ class Snapshotter {
                     continue;
                 }
                 fetch(mask, 4096ull * ((width + 1023) / 1024) * ((height + 511) / 512));
+            }
+            if (info->front() & (1u << 28)) {
+                std::optional<gpu::DccLayout> layout;
+                try { layout.emplace(gpu::dcc_target_layout_from_cx(read_cx, i)); }
+                catch (const gpu::Error&) { missing(target, 4); continue; }
+                fetch(layout->key_address, layout->key_bytes);
+                fetch(layout->address, layout->bytes, Source::color_plane);
+                continue;
             }
             gpu::TiledPixelFormat format;
             switch (info->front() & ~0x2000u) {
@@ -449,14 +537,27 @@ class Snapshotter {
         auto topology = at<1>(state.uc, 0x242);
         auto offset = at<1>(state.uc, 0x24a);
         auto user = at<8>(state.sh, 0x8c);
-        if (!primitive || !resource || !topology || topology->front() != 4 || !offset || !user ||
-            !verified_primitives.contains((pointer(*primitive) & 0xffffffffffull) << 8)) return;
+        if (!primitive || !resource || !topology || topology->front() != 4 || !offset ||
+            !verified_primitives.contains(*primitive)) return;
         const Word r = resource->front();
-        if (((r >> 1) & 31) != 8 || (r & (1u << 27))) return;
+        const auto words = ((r >> 1) & 31) | ((r >> 22) & 32);
+        const auto layout = layouts.find(*primitive);
+        if (words > 32 || (layout == layouts.end() && (words != 8 || !user))) return;
         if (count > index_budget) throw gpu::Error{"capture_index_limit", 0, base, bytes.size()};
         index_budget -= count;
         try {
             const auto effective = gpu::effective_indices(bytes, Word(width), offset->front());
+            if (layout != layouts.end()) {
+                std::vector<Word> bank;
+                for (Word i = 0; i < words; ++i) {
+                    const auto value = at<1>(state.sh, 0x8c+i);
+                    if (!value) return;
+                    bank.push_back(value->front());
+                }
+                gpu::observe_indexed_fetch(layout->second, bank, effective,
+                    [&](Address a, size_t n) { return fetch(a, n); });
+                return;
+            }
             gpu::resolve_indexed_attributes(*user, effective,
                 [&](Address a, size_t n) { return fetch(a, n); }, gpu::AttributeMetadata::scoped_padding);
         } catch (const gpu::Error& e) {
@@ -561,11 +662,11 @@ class Snapshotter {
             break;
         case 0x27:
             if (n == 6) indices(state, addr(2), 0, p[4], true);
-            bindings(state, false);
+            bindings(state, false, 0, true);
             break;
         case 0x35:
             if (n == 5) indices(state, state.index_base, p[2], p[3], true);
-            bindings(state, false);
+            bindings(state, false, 0, true);
             break;
         case 0x2d: bindings(state, false, p[1]); break;
         case 0x24: case 0x25: case 0x2c: case 0x38: {

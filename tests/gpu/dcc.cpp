@@ -1,0 +1,212 @@
+#include "gpu/dcc.hpp"
+#include "gpu/linear_color.hpp"
+
+#include <map>
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5::gpu;
+namespace {
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("DCC validation mismatch");
+}
+
+void reject(std::string_view reason, auto&& call) {
+    try { call(); }
+    catch (const Error& e) { check(e.reason == reason); return; }
+    throw std::runtime_error("invalid DCC state accepted");
+}
+
+constexpr Address color = 0x123456780000, metadata = 0xab1234567000;
+
+void linear() {
+    std::array<Word,8> image{Word(color >> 8), Word(color >> 40) | 0xc3800000,
+                             0x3fc03f, 0xd0000f2e, 0, 0x700000, 0, 0};
+    constexpr Word slot = 2, stride = 0xf * slot;
+    std::map<Word, Word> cx{
+        {0x318 + stride, Word(color >> 8)}, {0x390 + slot, Word(color >> 40)},
+        {0x31b + stride, 0}, {0x31c + stride, 0x8828}, {0x31d + stride, 0},
+        {0x31e + stride, 0x48}, {0x3b0 + slot, 0x3fc0ff}, {0x3b8 + slot, 0x4dc00000}
+    };
+    auto get = [&](Word reg) -> std::optional<Word> {
+        if (auto it = cx.find(reg); it != cx.end()) return it->second;
+        return {};
+    };
+    auto target = [&] { return linear_bgra_target_from_cx(get, slot); };
+    const auto surface = linear_bgra_image(image);
+    check(surface == LinearColor{color, 256, 256, 256 * 256 * 4} && target() == surface);
+    cx[0x3b0 + slot] = (127u << 14) | 255;
+    check(target() != surface);
+    image[2] = (255u << 14) | 31;
+    check(target() == linear_bgra_image(image) && target().width == 128);
+    ++cx[0x318 + stride];
+    check(target() != linear_bgra_image(image));
+    --cx[0x318 + stride];
+    for (Word reg : {0x31b + stride, 0x31c + stride, 0x31d + stride,
+                     0x31e + stride, 0x3b8 + slot}) {
+        cx[reg] ^= 1;
+        reject("unsupported_linear_bgra_target", target);
+        cx[reg] ^= 1;
+    }
+    cx[0x3b0 + slot] ^= 1u << 14;
+    reject("invalid_linear_bgra_extent", target);
+    cx[0x3b0 + slot] |= 1u << 28;
+    reject("unsupported_linear_bgra_target", target);
+    cx.erase(0x390 + slot);
+    reject("missing_linear_bgra_register", target);
+    reject("unsupported_linear_bgra_target", [&] { linear_bgra_target_from_cx(get, 8); });
+    for (unsigned i : {3u, 4u, 5u, 6u, 7u}) {
+        auto bad = image;
+        bad[i] ^= 1;
+        reject("unsupported_linear_bgra_image", [&] { linear_bgra_image(bad); });
+    }
+    image[1] ^= 1u << 30;
+    reject("invalid_linear_bgra_extent", [&] { linear_bgra_image(image); });
+    image[0] = 0xffffffff;
+    image[1] = 0xc38000ff;
+    reject("invalid_linear_bgra_extent", [&] { linear_bgra_image(image); });
+}
+
+auto descriptor(Word width, Word height, Address keys) {
+    return std::array<Word,8>{
+        Word(color >> 8), Word(color >> 40) | (50u << 20) | ((width-1) << 30),
+        ((width-1) >> 2) | ((height-1) << 14), 0x91b00fac, 0, 0x700000,
+        0x6b0000 | (Word(keys >> 8) << 24), Word(keys >> 16)
+    };
+}
+
+void sampling() {
+    const auto layout = dcc_sampled_layout(descriptor(513, 128, metadata));
+    check(layout.address == color && layout.key_address == metadata && !layout.render_target);
+    check(layout.width == 513 && layout.height == 128 && layout.bytes == 5 * 65536 &&
+          layout.key_bytes == 2 * 4096);
+    check(dcc_sampled_layout(descriptor(1, 1, metadata)).key_bytes == 4096);
+    check(dcc_sampled_layout(descriptor(512, 512, metadata)).key_bytes == 4096);
+    check(dcc_sampled_layout(descriptor(513, 1025, metadata)).key_bytes == 6 * 4096);
+    std::vector<uint8_t> keys(layout.key_bytes, 0xff);
+    const Snapshot view{metadata, keys};
+    check(!dcc_clear_texel(layout, view));
+    constexpr std::array<Word,4> expected{0, 0xc0000000, 0x3fffffff, UINT32_MAX};
+    for (unsigned i = 0; i < expected.size(); ++i) {
+        std::ranges::fill(keys, uint8_t(i << 6));
+        check(dcc_clear_texel(layout, view) == expected[i]);
+    }
+    keys.back() = 0xff;
+    reject("mixed_dcc_keys", [&] { dcc_clear_texel(layout, view); });
+    for (uint8_t value : {0x20, 0x10, 0x41, 0xfe}) {
+        std::ranges::fill(keys, value);
+        reject("unsupported_dcc_key", [&] { dcc_clear_texel(layout, view); });
+    }
+    reject("invalid_dcc_snapshot", [&] { dcc_clear_texel(layout, {metadata+256, keys}); });
+    reject("invalid_dcc_snapshot", [&] { dcc_clear_texel(layout, {metadata, view.data.first(4096)}); });
+    reject("invalid_dcc_snapshot", [&] { dcc_clear_texel(layout, {metadata, {}}); });
+    reject("invalid_dcc_snapshot", [&] {
+        dcc_clear_texel(dcc_sampled_layout(descriptor(128, 128, metadata)), view);
+    });
+    reject("invalid_dcc_range", [&] { dcc_sampled_layout(descriptor(256, 256, color + 65536)); });
+    reject("invalid_dcc_range", [&] { dcc_sampled_layout(descriptor(513, 128, color - 4096)); });
+    constexpr Address end = Address{1} << 48;
+    check(dcc_sampled_layout(descriptor(128, 128, end - 4096)).key_address == end - 4096);
+    reject("buffer_overflow", [&] { dcc_sampled_layout(descriptor(513, 128, end - 4096)); });
+    const std::vector<uint8_t> data(layout.bytes);
+    reject("invalid_dcc_output", [&] { dcc_output_keys(layout, {color, data}); });
+}
+
+void materialization() {
+    const auto layout = dcc_sampled_layout(descriptor(129, 128, metadata));
+    check(layout.bytes == 2 * 65536 && layout.key_bytes == 4096);
+    std::vector<uint8_t> keys(layout.key_bytes, 0x10), bytes(layout.bytes, 0xad);
+    for (std::size_t i = 0; i < bytes.size(); i += 256) {
+        bytes[i] = uint8_t(i >> 8);
+        bytes[i+1] = uint8_t(i >> 16);
+        bytes[i+2] = 0x45;
+        bytes[i+3] = 0xf8;
+    }
+    const auto original = bytes;
+    const Snapshot plane{metadata, keys}, backing{color, bytes};
+    const auto expand = [&] { return dcc_materialize_color(layout, plane, backing); };
+    const auto expanded = expand();
+    check(expanded.size() == bytes.size() && original == bytes);
+    for (std::size_t i = 0; i < expanded.size(); ++i)
+        check(expanded[i] == original[(i / 256) * 256 + i % 4]);
+    reject("invalid_dcc_color", [&] { dcc_materialize_color(layout, plane, {color+256, bytes}); });
+    reject("invalid_dcc_color", [&] {
+        dcc_materialize_color(layout, plane, {color, backing.data.first(layout.bytes-4)});
+    });
+    reject("invalid_dcc_snapshot", [&] {
+        dcc_materialize_color(layout, {metadata, plane.data.first(layout.bytes/256)}, backing);
+    });
+    keys.back() = 0xff;
+    reject("mixed_dcc_keys", expand);
+    std::ranges::fill(keys, 0x20);
+    reject("unsupported_dcc_key", expand);
+    std::ranges::fill(keys, 0xff);
+    check(expand() == original);
+    std::ranges::fill(keys, 0x40);
+    const auto constant = expand();
+    for (std::size_t i = 0; i < constant.size(); ++i)
+        check(constant[i] == (i % 4 == 3 ? 0xc0 : 0));
+}
+
+void target() {
+    constexpr Word slot = 2, stride = 15 * slot;
+    std::map<Word,Word> cx{
+        {0x318+stride, Word(color >> 8)}, {0x390+slot, Word(color >> 40)},
+        {0x31b+stride, 0}, {0x31c+stride, 0x10008024}, {0x31d+stride, 0},
+        {0x31e + stride, 0x180028}, {0x3b0+slot, (127u << 14) | 255u},
+        {0x3b8+slot, 0x4dc6c000}, {0x325+stride, Word(metadata >> 8)},
+        {0x3a8+slot, Word(metadata >> 40)}
+    };
+    const auto get = [&](Word reg) -> std::optional<Word> {
+        if (auto it = cx.find(reg); it != cx.end()) return it->second;
+        return {};
+    };
+    const auto layout = dcc_target_layout_from_cx(get, slot);
+    check(layout.address == color && layout.key_address == metadata && layout.render_target &&
+          layout.width == 128 && layout.height == 256 && layout.bytes == 131072 && layout.key_bytes == 4096);
+    const std::vector<uint8_t> pixels(layout.bytes, 0xa5);
+    const auto keys = dcc_output_keys(layout, {color, pixels});
+    check(keys == std::vector<uint8_t>(4096, 0xff));
+    check(!dcc_clear_texel(dcc_sampled_layout(descriptor(128, 256, metadata)), {metadata, keys}));
+    reject("invalid_dcc_output", [&] { dcc_output_keys(layout, {color, std::span(pixels).first(65536)}); });
+    reject("invalid_dcc_output", [&] { dcc_output_keys(layout, {color+65536, pixels}); });
+    reject("invalid_dcc_slot", [&] { dcc_target_layout_from_cx(get, 8); });
+
+    // Resolve the same slot from an immutable register snapshot and ensure
+    // malformed metadata is reported against the draw, not the table.
+    auto indexed = [&] {
+        std::vector<uint8_t> bytes;
+        for (const auto& [reg,value] : cx) {
+            for (Word word : {reg,value}) for (unsigned i = 0; i < 4; ++i)
+                bytes.push_back(uint8_t(word >> (8*i)));
+        }
+        const std::array resources{Snapshot{0x20000, bytes}};
+        const std::array<Word,20> commands{
+            0xc0039f00, 0x20000, 0, 0x80000000, Word(cx.size()),
+            0xc0002f00, 1, 0xc0012600, 0x30000, 0, 0xc0001300, 6,
+            0xc0017a00, 0x20000243, 0x400, 0xc0033500, 6, 0, 6, 0
+        };
+        const auto queue = CommandReducer{}.reduce_indexed({commands, resources}, 0x10000);
+        return std::get<IndexedDrawStep>(queue.steps.at(0));
+    };
+    const auto valid = indexed();
+    check(dcc_target_layout(valid, slot).key_address == metadata);
+    cx[0x3a8+slot] = 256;
+    reject("invalid_dcc_address", [&] { dcc_target_layout_from_cx(get, slot); });
+    cx.erase(0x3a8+slot);
+    const auto missing = indexed();
+    reject("invalid_dcc_address", [&] {
+        try { dcc_target_layout(missing, slot); }
+        catch (const Error& e) { check(e.offset == 15); throw; }
+    });
+    cx[0x3a8+slot] = cx[0x325+stride] = 0;
+    reject("invalid_dcc_range", [&] { dcc_target_layout_from_cx(get, slot); });
+}
+}
+
+int main() {
+    linear();
+    sampling();
+    materialization();
+    target();
+}

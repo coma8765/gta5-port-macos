@@ -1,0 +1,88 @@
+#pragma once
+
+#include "gpu/commands.hpp"
+#include <algorithm>
+#include <cstring>
+
+namespace ps5::gpu {
+// AnyPS5 7251c7a8 ShaderInputState.cpp DecodeVertexStageInfo. These are
+// declared user-bank offsets, independent of the shader's first SGPR.
+struct IndexedFetchLayout {
+    Word buffers, attributes;
+    std::vector<uint8_t> semantics;
+};
+
+// Called only on a relocated, registered primitive image. Keep the compact
+// layout by value because subsequent snapshot reads may coalesce its storage.
+inline std::optional<IndexedFetchLayout> indexed_fetch_layout(Address address, std::span<const uint8_t> h) {
+    constexpr Address limit = Address{1} << 48;
+    if (!address || address % 8 || h.size() < 96 || h.size() > 65536 ||
+        address > limit - h.size() || h[90] != 2) return {};
+    auto read = [&](size_t at, unsigned bytes) {
+        Address value = 0;
+        for (unsigned i = 0; i < bytes; ++i) value |= Address(h[at+i]) << (8*i);
+        return value;
+    };
+    auto inside = [&](Address at, Address bytes, Word alignment) {
+        return at >= 96 && at <= h.size() && bytes <= h.size() - at && !(at % alignment);
+    };
+    const auto user = read(8,8) - address;
+    const auto inputs = read(48,8) - address;
+    const auto count = read(80,4);
+    if (!inside(user,56,8) || !count || count > 32 || !inside(inputs,count*4,4) ||
+        read(user+44,2) != 11) return {};
+    const auto direct = read(user,8) - address;
+    if (!inside(direct,22,2)) return {};
+    IndexedFetchLayout result{Word(read(direct+16,2)),Word(read(direct+20,2)),{}};
+    if (result.buffers >= 31 || result.attributes >= 31) return {};
+    for (size_t i = 0; i < count; ++i) {
+        if (h[inputs+4*i+3] & 6) return {}; // Static table or attribute.
+        result.semantics.push_back(h[inputs+4*i]);
+    }
+    return result;
+}
+
+// Snapshot observation only. A V# proves the byte interval to inspect,
+// while the shader consumer must still validate attribute formats and use.
+template<class Fetch>
+bool observe_indexed_fetch(const IndexedFetchLayout& layout, std::span<const Word> users,
+                           std::span<const Word> indices, Fetch&& fetch) {
+    if (indices.empty() || indices.size() > generic_vertex_budget ||
+        users.size() > 32 || layout.semantics.empty() || layout.semantics.size() > 32 ||
+        size_t(layout.buffers)+1 >= users.size() || size_t(layout.attributes)+1 >= users.size())
+        return false;
+    const auto pointer = [&](Word i) { return users[i] | (Address(users[i+1]) << 32); };
+    const auto table = pointer(layout.buffers), attributes = pointer(layout.attributes);
+    constexpr Address limit = Address{1} << 48;
+    if (!table || !attributes || table % 4 || attributes % 4 || table >= limit || attributes >= limit)
+        return false;
+    const auto [first,last] = std::minmax_element(indices.begin(), indices.end());
+    std::array<Word,2> seen{};
+    for (auto semantic : layout.semantics) {
+        const Address at = attributes + 4u * semantic;
+        if (at > limit - 4) return false;
+        const auto attribute = fetch(at, 4);
+        if (attribute.size() != 4) return false;
+        const Word slot = attribute[0] & 31;
+        // The single-instance consumer separately proves the instance
+        // count and zero base. A slot may serve both indexing modes.
+        const auto instance = (attribute[3] >> 2) & 1u;
+        if (seen[instance] & (1u << slot)) continue;
+        seen[instance] |= 1u << slot;
+        const Address descriptor = table + slot * 16;
+        if (descriptor > limit - 16) return false;
+        const auto bytes = fetch(descriptor, 16);
+        if (bytes.size() != 16) return false;
+        std::array<Word,4> d;
+        std::memcpy(d.data(), bytes.data(), 16);
+        const Address base = d[0] | (Address(d[1] & 65535) << 32);
+        const Address stride = d[1] >> 16;
+        const Word lo = instance ? 0 : *first, hi = instance ? 0 : *last;
+        if (!base || !stride || stride >= 16384 || hi >= d[2] || d[2]*stride > limit-base)
+            return false;
+        const auto n = (Address(hi)-lo+1)*stride;
+        if (fetch(base + stride * lo, n).size() != n) return false;
+    }
+    return true;
+}
+}

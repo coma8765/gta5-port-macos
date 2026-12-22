@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/linear_color.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <utility>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -103,15 +105,32 @@ inline ScopedTexel encode_scoped_texel(std::span<const uint32_t> d,
 inline std::pair<uint64_t, std::vector<uint8_t>> encode_dense_image(
         std::span<const uint32_t> d, const std::array<uint32_t,4>& raw,
         uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) {
-    if (d.size() != 8 || (d[1] & ~0xc00000ffu) != (56u << 20) ||
-        (d[2] & ~0x0fffcfffu) ||
-        (d[3] != 0xd1b00f2e && d[3] != 0xd1b00fac && d[3] != 0xd0000f2e) ||
-        d[4] || (d[5] & ~0x00700000u) || d[6] || d[7])
-        throw std::runtime_error("unsupported_scoped_dense_image");
-    const auto width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);
-    const auto height = 1 + (d[2] >> 14);
-    const size_t bytes = size_t(width) * height * 4;
-    const uint64_t address = (uint64_t(d[0]) << 8) | (uint64_t(d[1] & 255) << 40);
+    if (d.size() != 8) throw std::runtime_error("unsupported_scoped_dense_image");
+    uint32_t width, height;
+    uint64_t address;
+    size_t bytes;
+    if (d[3] == 0xd0000f2e) {
+        try {
+            const auto image = gpu::linear_bgra_image(d.first<8>());
+            address = image.address;
+            width = image.width;
+            height = image.height;
+            bytes = image.bytes;
+        } catch (const gpu::Error& e) {
+            if (std::string_view(e.reason) == "invalid_linear_bgra_extent")
+                throw std::runtime_error("invalid_scoped_dense_extent");
+            throw std::runtime_error("unsupported_scoped_dense_image");
+        }
+    } else {
+        if ((d[1] & ~0xc00000ffu) != (56u << 20) || (d[2] & ~0x0fffcfffu) ||
+            (d[3] != 0xd1b00f2e && d[3] != 0xd1b00fac) ||
+            d[4] || (d[5] & ~0x00700000u) || d[6] || d[7])
+            throw std::runtime_error("unsupported_scoped_dense_image");
+        width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);
+        height = 1 + (d[2] >> 14);
+        bytes = size_t(width) * height * 4;
+        address = (uint64_t(d[0]) << 8) | (uint64_t(d[1] & 255) << 40);
+    }
     if (!address || address % 65536 || address > (1ull << 48) - bytes ||
         width % 128 || height % 128 || groups_x != width / 8 || groups_y != height / 8 ||
         groups_z != 1 || bytes > (4u << 20))

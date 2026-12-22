@@ -52,6 +52,140 @@ int main() try {
     auto make = [=](std::vector<uint32_t> words) {
         return gpu::SubmissionCapture{gpu::Origin::live, 1, 1, 0x7000, {base+8192, std::move(words)}, {}, {}, {}};
     };
+    // A registered primitive declares its tables at the end of a 24-word
+    // user bank. Only the effective vertex interval belongs in the snapshot.
+    {
+        constexpr uint32_t vh = header + 256, vc = code + 256;
+        constexpr uint32_t descriptors = base + 1024, attr = base + 1152, stream = base + 1280;
+        std::array<uint32_t, 52> vertex{};
+        vertex[0] = 0x34333231;
+        vertex[1] = 0x18;
+        vertex[2] = 96-8;
+        vertex[8] = 184-32;
+        vertex[12] = 176-48;
+        vertex[16] = sizeof(vertex);
+        vertex[17] = 16;
+        vertex[20] = 2;
+        vertex[22] = 2u << 16;
+        vertex[23] = 2;
+        vertex[24] = 152-96;
+        vertex[35] = 11;
+        vertex[42] = 20;
+        vertex[43] = 22;
+        vertex[44] = 0;
+        vertex[45] = 1;
+        vertex[46] = 0xc8;
+        vertex[48] = 0xc9;
+        write(vh, vertex);
+        services::ScopedShader registry;
+        check(!registry.create(engine->memory(), slot+16, vh, vc, [](auto...) { return true; }));
+        write(attr, std::array<uint32_t,2>{0,0});
+        write(descriptors, std::array<uint32_t,4>{stream, 16u<<16, 8, 0x5204});
+        write(stream+32, uint32_t(0x23));
+        write(indices+16, std::array<uint16_t,3>{1,3,2});
+        std::vector<uint32_t> words{
+            0xc0027600,0xc8,vc>>8,0, 0xc0017900,0x242,4, 0xc0017900,0x24a,1,
+            0xc0197600,0x8b,48};
+        words.resize(words.size()+20);
+        words.insert(words.end(),{descriptors,0,attr,0, 0xc0012600,indices+16,0,
+                                   0xc0017a00,0x20000243,0x400, 0xc0033500,3,0,3,0});
+        auto capture = make(words);
+        auto ranges = capture_resources(*engine, mappings, capture, registry);
+        check(ranges.missing.empty() && ranges.overflow.empty());
+        const auto selected = std::ranges::find(capture.resources, stream+32, &gpu::Resource::address);
+        check(selected != capture.resources.end() && selected->bytes.size() == 48 && selected->bytes[0] == 0x23);
+        auto typed = words;
+        const std::array<uint32_t,12> buffers{
+            base+2048,16u<<16,5,0x5204, base+2176,4u<<16,4,0x1d22c, base+2240,4u<<16,8,0x39fac};
+        std::ranges::copy(buffers,typed.begin()+13);
+        typed.insert(typed.begin(), {0xc0097600,0xb,16,texture>>8,0xc3800000,0x1fc01f,
+                                     0x90900f2e,0,0x700000,0,0});
+        auto inputs = make(typed);
+        const auto observed = capture_resources(*engine,mappings,inputs,registry);
+        check(observed.missing.empty());
+        auto extent = [&](uint32_t at, size_t n) {
+            auto it = std::ranges::find(inputs.resources, at, &gpu::Resource::address);
+            check(it != inputs.resources.end() && it->bytes.size() == n);
+        };
+        extent(base+2048,80);
+        extent(base+2176,16);
+        extent(base+2240,32);
+        extent(texture,65536);
+        typed[2] = 8; // Texture descriptor extends beyond the new pixel user count.
+        auto short_bank = make(typed);
+        capture_resources(*engine,mappings,short_bank,registry);
+        check(std::ranges::find(short_bank.resources, texture, &gpu::Resource::address) ==
+              short_bank.resources.end());
+        words[3] = 0x100; // The entry address is unchanged but HI flags differ.
+        auto stale = make(words);
+        capture_resources(*engine, mappings, stale, registry);
+        check(std::ranges::find(stale.resources, stream+32, &gpu::Resource::address) == stale.resources.end());
+        // An earlier mismatched HI must not suppress a later valid binding
+        // of the same entry within one submission.
+        words.insert(words.end(), {0xc0017600,0xc9,0, 0xc0033500,3,0,3,0});
+        auto rebound = make(words);
+        capture_resources(*engine, mappings, rebound, registry);
+        const auto recovered = std::ranges::find(rebound.resources, stream+32, &gpu::Resource::address);
+        check(recovered != rebound.resources.end() && recovered->bytes == selected->bytes);
+    }
+    // Keep both metadata planes separate from the corresponding color.
+    {
+        constexpr uint32_t source_keys = base + 0x50000, target_keys = base + 0x60000;
+        write(source_keys, uint32_t(0x40404040));
+        write(target_keys, uint32_t(0xffffffff));
+        auto capture = make({0xc0087600,0xc,texture>>8,50u<<20,0,0x91b00fac,0,0x700000,
+                             0x6b0000,source_keys>>16, 0xc0016900,0x318,target>>8,
+                             0xc0046900,0x31b,0,0x10008024,0,0x180028,
+                             0xc0016900,0x325,target_keys>>8,0xc0016900,0x390,0,
+                             0xc0016900,0x3a8,0,0xc0016900,0x3b0,0,0xc0016900,0x3b8,0x4dc6c000,
+                             0xc0012d00,3,2});
+        const auto ranges = capture_resources(*engine, mappings, capture, shaders);
+        check(ranges.missing.empty() && ranges.overflow.empty() && capture.resources.size() == 4);
+        auto plane = [&](uint32_t address, size_t size, uint8_t first) {
+            const auto it = std::ranges::find(capture.resources, address, &gpu::Resource::address);
+            check(it != capture.resources.end() && it->bytes.size() == size && it->bytes[0] == first);
+        };
+        plane(texture,65536,61);
+        plane(target,65536,62);
+        plane(source_keys,4096,0x40);
+        plane(target_keys,4096,0xff);
+
+        // The tiled extent can cross a remap boundary. A gap or a
+        // non-visible mapping still fails the whole observation.
+        constexpr uint32_t split = base + (8u << 20);
+        auto map_half = [&](uint32_t offset) {
+            write(slot, uint64_t(split + offset));
+            check(!mappings.map(*engine, {.rdi=slot, .rsi=32768, .rdx=0x32, .rcx=0x10,
+                .r8=(16u << 20)+offset}, all, all));
+        };
+        map_half(0);
+        capture.commands.words[2] = split >> 8;
+        capture.resources.clear();
+        auto incomplete = capture_resources(*engine, mappings, capture, shaders);
+        check(incomplete.missing.size() == 1 && incomplete.missing.front().address == split);
+        map_half(32768);
+        check(!mappings.owns_virtual(split,65536) && mappings.covers_virtual(split,65536));
+        write(split+32768, uint32_t(0x12345678));
+        capture.resources.clear();
+        auto complete = capture_resources(*engine, mappings, capture, shaders);
+        check(complete.missing.empty());
+        plane(split,65536,0);
+        check(std::ranges::find(capture.resources,split,&gpu::Resource::address)->bytes[32768] == 0x78);
+        write(slot, uint64_t(base));
+    }
+    // A compute store and a later draw can describe the same linear image.
+    // Snapshot the shared allocation once and leave its guest bytes intact.
+    {
+        auto capture = make({0xc0087600,0x240,target>>8,0xc3800000,0x1fc01f,0xd0000f2e,0,0x700000,0,0,
+                             0xc0031500,16,16,1,0x41,
+                             0xc0016900,0x318,target>>8,0xc0046900,0x31b,0,0x8828,0,0x48,
+                             0xc0016900,0x390,0,0xc0016900,0x3b0,0x1fc07f,0xc0016900,0x3b8,0x4dc00000,
+                             0xc0012d00,3,2});
+        const auto ranges = capture_resources(*engine, mappings, capture, shaders);
+        check(ranges.missing.empty() && ranges.overflow.empty() && capture.resources.size() == 1);
+        const auto& image = capture.resources.front();
+        check(image.address == target && image.bytes.size() == 65536 && image.bytes.front() == 62);
+    }
     // A banked GE_INDEX_TYPE controls both offset and byte extent.
     for (auto [type, width] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{0, 2}, {1, 4}, {2, 1}}}) {
         auto draw = make({0xc0012600, indices, 0, 0xc0017a00, 0x20000243, 0x400 | type,
@@ -114,6 +248,14 @@ int main() try {
         verify(meta, 16, uint8_t(77*128+96));
         verify(meta+16, 16, uint8_t(stream));
         std::swap(indexed, second);
+        // A later stale HI cannot borrow the legacy binding to fetch vertex
+        // zero. Its inclusion would extend the original interval backwards.
+        auto commands = indexed.commands.words;
+        commands.insert(commands.end(), {0xc0017600,0xc9,0x100, 0xc0017900,0x24a,0,
+                                         0xc0033500,3,0,3,0});
+        auto stale = make(std::move(commands));
+        capture_resources(*engine, mappings, stale, shaders);
+        check(stale.resources == indexed.resources);
     }
     verify(indices, 6, 99);
     verify(label, 8, 77);

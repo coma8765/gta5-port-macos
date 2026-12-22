@@ -285,6 +285,14 @@ if(BUILD_TESTING AND TARGET ps5_cpu)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(gpu_dcc_test ../../tests/gpu/dcc.cpp)
+    target_link_libraries(gpu_dcc_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.dcc COMMAND gpu_dcc_test)
+
+    add_executable(gpu_indexed_fetch_test ../../tests/gpu/indexed_fetch.cpp)
+    target_link_libraries(gpu_indexed_fetch_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.indexed_fetch COMMAND gpu_indexed_fetch_test)
+
     add_executable(gpu_indexed_packet_test ../../tests/gpu/indexed_packet.cpp)
     target_link_libraries(gpu_indexed_packet_test PRIVATE ps5_gpu)
     add_test(NAME gpu.indexed_packet COMMAND gpu_indexed_packet_test)

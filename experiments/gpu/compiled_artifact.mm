@@ -1711,6 +1711,7 @@ void export_completion(const char* directory_name, const OrderedFrameReplay& pla
             entry[@"pixel_bytes"] = @(surface.pixel_bytes());
             switch (surface.format) {
             case TiledPixelFormat::rgba8_unorm: entry[@"format"] = @"rgba8_unorm"; break;
+            case TiledPixelFormat::rgb10a2_unorm: entry[@"format"] = @"rgb10a2_unorm"; break;
             case TiledPixelFormat::rg16_float: entry[@"format"] = @"rg16_float"; break;
             case TiledPixelFormat::rgba16_float: entry[@"format"] = @"rgba16_float"; break;
             }
