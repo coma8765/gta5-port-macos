@@ -302,6 +302,21 @@ void packed_differential() {
         memory.operand = initial[2] = {11, 12, 13, 14, 15, 16, 17, 18};
         wide({0xc4, 0xe3, 0x75, 0x4b}, 0x0f, 32, {1, 2, 13, 14, 15, 16, 7, 8},
              "VBLENDVPD YMM mask and source aliases");
+        // Reuse the same dwords to distinguish sign per dword from
+        // sign per qword. wide checks register aliases, RIP-relative
+        // memory, protected-read atomicity and preserved status flags.
+        wide({0xc4, 0xe3, 0x71, 0x4a}, 0x0f, 16, {11, 2, 3, 14},
+             "VBLENDVPS XMM mask alias and upper clearing");
+        wide({0xc4, 0xe3, 0x75, 0x4a}, 0x0f, 32, {11, 2, 3, 14, 15, 16, 17, 8},
+             "VBLENDVPS YMM dword signs and aliases");
+        alignas(uint64_t) const Words high_mask{1, 0x80000000, 0xff800001, 0x7fffffff,
+                                                0, 0x80000001, 0x7fc00000, m};
+        check(uc_reg_write(raw, UC_X86_REG_YMM15, high_mask.data()) == UC_ERR_OK,
+              "VBLENDVPS high mask seed");
+        wide({0xc4, 0xe3, 0x71, 0x4a}, 0xf1, 16, {1, 12, 13, 4},
+             "VBLENDVPS XMM high mask, ignored low nibble");
+        wide({0xc4, 0xe3, 0x75, 0x4a}, 0xf2, 32, {1, 12, 13, 4, 5, 16, 7, 18},
+             "VBLENDVPS YMM high mask, ignored low nibble");
         wide({0xc4, 0xe3, 0x79, 0x04}, 0x1b, 16, {14, 13, 12, 11},
              "VPERMILPS immediate XMM reverse and upper clearing");
         memory.expected_address = code + 9;

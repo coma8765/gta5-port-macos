@@ -388,7 +388,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x16 || (opcode == 0x12 && !wide && direct));
     // VPBLENDD and VBLENDPS select identical 32-bit lanes without conversion.
     const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
-    const bool blend_vpd = map == 3 && pp == 1 && !w && opcode == 0x4b;
+    // VBLENDVPS and VBLENDVPD both consume a full register or m128/m256
+    // operand, even when no element is selected by the mask.
+    const bool blend_variable = map == 3 && pp == 1 && !w && (opcode == 0x4a || opcode == 0x4b);
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     const bool reciprocal = map == 1 && !pp && opcode == 0x53;
     const bool mask_move = map == 2 && pp == 1 && (opcode == 0x2c || opcode == 0x2e);
@@ -400,7 +402,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !add_qwords && !subtract_qwords && !unpack_low_ps && !variable_shift && !shared_shift &&
         !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
-        !shuffle_bytes && !widen_bytes && !expand_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_vpd) return delegate;
+        !shuffle_bytes && !widen_bytes && !expand_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
@@ -532,7 +534,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         kind = Kind::expand_bytes; // VPMOVZXBD xmm/ymm, xmm or m32/m64
         length = wide ? 8 : 4;
-    } else if (blend_vpd || (map == 3 && pp == 1 && !w && direct && opcode == 0x4a)) {
+    } else if (blend_variable) {
         kind = Kind::blend;
     } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4c) {
         kind = Kind::blend; // VPBLENDVB xmm, xmm, xmm, xmm
