@@ -48,7 +48,7 @@ def run(enabled, direct, reuse):
     cheap = sites("CHEAP_MEMORY", enabled)
     inline = sites("RAM_INLINE")
     sites("RAM_LIVE")
-    if lines.count("FEX_ADJACENT 1") != reuse:
+    if [s for s in lines if s.startswith("FEX_ADJACENT ")] != ["FEX_ADJACENT 1"] * reuse:
         raise RuntimeError("unexpected adjacent probe emission")
     print(f"{enabled=} {reuse=} {direct=} {cheap=} {inline=}")
     return inline, cheap
@@ -58,7 +58,8 @@ for page in (0, 1):
     for other_reuse in (0, 1):
         before, _ = run(0, page, other_reuse)
         after, hits = run(1, page, other_reuse)
-        # With other proofs disabled each reuse must replace one full probe.
         # Exactly five programs qualify: exact, slice, overwrite, oldest, field.
-        if not other_reuse and (hits != 5 or before - after != hits):
+        # The other proofs already cover four. Only the field program
+        # needs a pointer from a successful adjacent probe.
+        if hits != 5 or before - after != (1 if other_reuse else hits):
             raise RuntimeError(f"unexpected proof accounting {page=} {before=} {after=} {hits=}")
