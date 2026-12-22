@@ -358,3 +358,11 @@ headers under the same private toolchain and resource identity. If the
 compiler rejects the shared cache, the stage is retried with a fresh
 module directory. An artifact miss still invokes the compiler. For fully
 cold measurements use a new empty directory per run.
+
+### Preparation performance regression
+
+The [unified regression](shader-perf.md) checks 13 retained Animal Well
+shader requests and 457 Pathless sparse wave64 fixtures. It measures
+cold preparation, persistent restoration and resident hits, then checks
+exact GPU readback. The full run requires private inputs. The report
+contract tests run without them.
