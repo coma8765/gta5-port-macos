@@ -335,6 +335,36 @@ Generated code can grow, and the benefit depends on the input data.
 This pass applies to offline Metal packs, including those loaded by replay.
 The direct archive compiler does not run the Python pack pass.
 
+### Verified compiler worker
+
+A long-lived Python exporter can keep the toolchain ready while accepting
+new shader requests. Use absolute `Path` objects and a private workspace.
+
+```python
+from metal_pack import MetalCompiler
+
+compiler = MetalCompiler(translate_stage, spirv_bin, metal_bin, jobs=8)
+compiler.prepare_headers(private_workspace / "headers")
+# For each new export, choose a fresh output directory.
+hits, misses = compiler.build_verified(capture, frame_json, output, artifact_cache)
+```
+
+The optional setup compiles only Metal's standard library and SIMD headers.
+It reads no game or shader inputs. Keep the new header directory alive while
+the worker is running and discard it on shutdown. Start a new worker when
+the toolchain, SDK, generator sources or environment change. Each request
+still validates SPIR-V, checks reflection, generates missing artifacts,
+links the required pairs and verifies the pack, symbols and AIR. The caller
+can publish the output only after a successful return. Discard partial
+output on failure. Run with Python assertions enabled.
+
+Omit `prepare_headers` for a one-shot request. This avoids building a
+reusable module cache. The CLI offers the same option with `--single-use`
+and can run pack verification before returning with `--verify`. The latter
+looks for `metal-nm` and `air-validate` alongside `metal`. These options
+preserve the normal pack format. Default CLI compilation still uses the
+module cache. The three compiler modes have separate artifact namespaces.
+
 ### Metal build cache
 
 Pass `--artifact-cache DIR` to `metal_pack.py` to retain validated lowering,

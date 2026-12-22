@@ -21,6 +21,7 @@ WORKERS = 3
 
 def validate(rows):
     seen = set()
+    has_worker = any("worker_cold_ms" in row or "worker_setup_ms" in row for row in rows)
     for row in rows:
         name = row["id"]
         if name in seen:
@@ -37,8 +38,11 @@ def validate(rows):
         for digest in ("input_sha256", "output_sha256"):
             if not re.fullmatch("[0-9a-f]{64}", row[digest]):
                 raise ValueError(f"invalid {digest} for {name}")
-        for key in TOLERANCE:
-            value = row[key]
+        metrics = list(TOLERANCE)
+        if has_worker and name.startswith("aw-"):
+            metrics.extend(("worker_cold_ms", "worker_setup_ms"))
+        for key in metrics:
+            value = row.get(key)
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"invalid {key} for {name}")
         if row["resident_p95_ms"] < row["resident_ms"]:
@@ -52,7 +56,10 @@ def summarize(rows):
     for cohort in COHORTS:
         group = [r for r in rows if r["id"].startswith(cohort + "-")]
         result[cohort] = {}
-        for key in TOLERANCE:
+        metrics = list(TOLERANCE)
+        if cohort == "aw" and "worker_cold_ms" in group[0]:
+            metrics.extend(("worker_cold_ms", "worker_setup_ms"))
+        for key in metrics:
             values = sorted(r[key] for r in group)
             result[cohort][key] = dict(median=median(values), p95=values[math.ceil(.95*len(values))-1],
                                        maximum=values[-1])
@@ -75,7 +82,12 @@ def compare(baseline, current):
     before, after = (summarize(report["rows"]) for report in (baseline, current))
     failures = []
     for group in COHORTS:
-        for metric, floor in TOLERANCE.items():
+        thresholds = TOLERANCE.copy()
+        if "worker_cold_ms" in before[group]:
+            if "worker_cold_ms" not in after[group]:
+                raise ValueError("missing worker measurements")
+            thresholds["worker_cold_ms"] = TOLERANCE["cold_ms"]
+        for metric, floor in thresholds.items():
             for stat in ("median", "p95"):
                 prev = before[group][metric][stat]
                 now = after[group][metric][stat]

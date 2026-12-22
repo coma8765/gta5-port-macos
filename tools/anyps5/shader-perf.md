@@ -76,9 +76,20 @@ the timers except for the pack and draw validation explicitly listed below.
 
 | Mode | Animal Well request | Pathless pair |
 |---|---|---|
-| Cold | New output and empty private compiler and artifact caches. SPIR-V to Metal pack plus external verification, including subprocess time. | Fresh process, no supplied archive. Translation, reflection, libraries and render pipeline creation. |
+| Cold | Fresh compiler instance, no precompiled headers, empty artifact cache. Includes tool identification, SPIR-V to Metal pack and verification, including external tool time. | Fresh process, no supplied archive. Translation, reflection, libraries and render pipeline creation. |
 | Persistent | First disk restore and binding from a retained pack in a new process with a populated marker index. | Separate process loading a newly recorded archive. Stage translation still runs. Recording is untimed. |
 | Resident | Per-request median and p95 for binding and validating all live draws with populated entries. | Median and p95 of exact prepared-pair lookup within the archive-load process. |
+
+The Animal Well runner calls the [verified worker API](README.md#verified-compiler-worker)
+in process. It also rebuilds every request with the same toolchain and a
+precompiled standard header in a separate empty artifact directory. This
+second run must also have zero artifact hits and match the retained GPU
+output. `worker_setup_ms` records the single toolchain and header setup
+cost once per suite, repeated in each Animal Well row. `worker_cold_ms`
+measures each new shader request after setup. The original `cold_ms` gate
+always uses the fully cold path. Baselines that contain worker timings
+add a second gate for `worker_cold_ms` with the cold tolerance. The one-time
+setup cost is informational.
 
 The two workloads have different timing boundaries. Animal Well starts
 with exported SPIR-V and excludes live guest export. Its extra `reverified`

@@ -4,10 +4,8 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
@@ -17,7 +15,6 @@ AW_DRAWS = {
     981: 2, 2020: 17, 2071: 1, 2083: 1, 2158: 2, 2430: 3, 2590: 3,
     2606: 1, 2630: 2, 3094: 3, 3110: 2, 3147: 1, 4368: 4,
 }
-HERE = Path(__file__).resolve().parent
 
 
 def _run(*command):
@@ -51,7 +48,8 @@ def _source_identity(directory, sequence, count):
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def _cold(directory, helper, spirv, metal):
+def _cold(directory, helper, spirv, metal, worker=None):
+    from metal_pack import MetalCompiler
     capture = directory / "frame.ps5s"
     manifest = directory / "export/frame.json"
     pack = directory / "pack"
@@ -59,14 +57,10 @@ def _cold(directory, helper, spirv, metal):
     if pack.exists() or cache.exists():
         raise ValueError("AW cold preparation requires an empty workspace")
     start = perf_counter_ns()
-    report = _run(sys.executable, "-B", HERE / "metal_pack.py", capture, manifest,
-                  pack, helper, spirv / "spirv-val", "--spirv-as", spirv / "spirv-as",
-                  "--spirv-dis", spirv / "spirv-dis", "--metal", metal / "metal",
-                  "--metallib", metal / "metallib", "--artifact-cache", cache)
-    _run(sys.executable, "-B", HERE / "test_metal_pack.py", pack, capture, manifest,
-         "--metal-nm", metal / "metal-nm", "--air-validate", metal / "air-validate")
+    compiler = worker or MetalCompiler(helper, spirv, metal)
+    hits, misses = compiler.build_verified(capture, manifest, pack, cache)
     elapsed = perf_counter_ns() - start
-    if not re.search(rb"^Metal artifact cache hits=0 misses=[1-9][0-9]*$", report, re.MULTILINE):
+    if hits or not misses:
         raise RuntimeError("AW compiler did not confirm an entirely cold artifact cache")
     return elapsed / 1e6
 
@@ -98,6 +92,12 @@ def run_aw(root, project_build, metal_build, tools, scratch):
     helper = Path(metal_build).resolve() / "translate_stage"
     spirv, metal = (Path(tools[key]).resolve() for key in ("spirv", "metal"))
     probe = gpu / "aw_projection_probe"
+    from metal_pack import MetalCompiler
+    start = perf_counter_ns()
+    worker = MetalCompiler(helper, spirv, metal)
+    worker.prepare_headers(scratch / "standard-headers")
+    setup_ms = (perf_counter_ns() - start) / 1e6
+    print(f"Metal worker setup {setup_ms:.3f} ms", flush=True)
     for sequence, count in AW_DRAWS.items():
         source = Path(root).resolve() / str(sequence)
         identity = _source_identity(source, sequence, count)
@@ -113,9 +113,17 @@ def run_aw(root, project_build, metal_build, tools, scratch):
             if actual != expected:
                 byte = next(i for i, pair in enumerate(zip(actual, expected)) if pair[0] != pair[1])
                 raise ValueError(f"AW {sequence} GPU mismatch at draw {byte // 1024}, byte {byte % 1024}")
+            prepared = work / "worker"
+            prepared.mkdir()
+            shutil.copyfile(work / "frame.ps5s", prepared / "frame.ps5s")
+            shutil.copytree(work / "export", prepared / "export")
+            worker_ms = _cold(prepared, helper, spirv, metal, worker)
+            if _pixels(probe, prepared, count) != expected:
+                raise ValueError(f"AW {sequence} worker GPU mismatch")
             if _source_identity(source, sequence, count) != identity:
                 raise ValueError(f"AW source changed during measurement at {sequence}")
         yield {
             "id": f"aw-{sequence}", "draws": count, "cold_ms": cold, **timings,
+            "worker_cold_ms": worker_ms, "worker_setup_ms": setup_ms,
             "input_sha256": identity, "output_sha256": sha256(actual).hexdigest(),
         }

@@ -1,11 +1,13 @@
 """Private, content-addressed storage for successful Metal compiler outputs."""
 
 from base64 import b64decode, b64encode
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import platform
+import sys
 import tempfile
 from threading import Lock
 
@@ -25,23 +27,64 @@ def private_directory(path):
         raise ValueError("metal_cache_directory_not_private")
 
 
+def platform_identity():
+    # platform.platform() can launch uname and file on every pack process.
+    if sys.platform != "darwin":
+        return platform.platform()
+    host = os.uname()
+    return (host.sysname, host.release, host.version, host.machine, platform.mac_ver(), sys.maxsize)
+
+
+def resource_digests(resources):
+    files = sorted(path for path in resources.rglob("*") if path.is_file())
+    if not files:
+        raise ValueError("metal_cache_missing_compiler_resources")
+
+    def hash_batch(paths):
+        return {str(path.relative_to(resources)): digest(path.read_bytes()) for path in paths}
+
+    # Interleave chunks to spread large headers across workers. Every file
+    # contributes its contents even when its size and mtime are unchanged.
+    if len(files) < 16:
+        return hash_batch(files)
+    result = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch in pool.map(hash_batch, (files[i::4] for i in range(4))):
+            result.update(batch)
+    return result
+
+
 class ArtifactCache:
-    def __init__(self, root, toolchain, resources, sources):
-        resource_files = sorted(path for path in resources.rglob("*") if path.is_file())
-        if not resource_files:
-            raise ValueError("metal_cache_missing_compiler_resources")
+    @staticmethod
+    def namespace(toolchain, resources, sources):
         identity = {
             "toolchain": toolchain,
-            "resources": {str(path.relative_to(resources)): digest(path.read_bytes()) for path in resource_files},
+            "resources": resource_digests(resources),
             "source": [digest(path.read_bytes()) for path in sources],
-            "platform": platform.platform(),
+            "platform": platform_identity(),
             "environment": {key: os.environ.get(key) for key in (
                 "PATH", "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET",
                 "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH",
                 "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_INSERT_LIBRARIES",
             )},
         }
-        self.directory = root / digest(encode(identity))
+        return digest(encode(identity))
+
+    def __init__(self, root, toolchain, resources, sources):
+        self._initialize(root, self.namespace(toolchain, resources, sources))
+
+    @classmethod
+    def from_namespace(cls, root, namespace):
+        """Reuse a namespace computed by this worker for an unchanged toolchain."""
+        cache = cls.__new__(cls)
+        cache._initialize(root, namespace)
+        return cache
+
+    def _initialize(self, root, identity):
+        if (not isinstance(identity, str) or len(identity) != 64
+                or any(c not in "0123456789abcdef" for c in identity)):
+            raise ValueError("invalid_metal_cache_identity")
+        self.directory = root / identity
         private_directory(root)
         private_directory(self.directory)
         self._counts = Lock()
