@@ -6,7 +6,8 @@ import sys
 # Charged, native, dispatches with fallback. Each affected dispatch makes
 # exactly one fallback call. The final three intervals resume the same store.
 expected = ([(4, 3, 0)] * 8 + [(4, 2, 1), (3, 2, 1), (4, 3, 1)] +
-            [(3, 2, 1)] * 3 + [(4, 3, 0), (2, 2, 0), (1, 0, 1), (2, 1, 0)])
+            [(3, 2, 1)] * 3 + [(4, 3, 0)] + [(6, 5, 0)] * 2 + [(7, 6, 0)] +
+            [(5, 4, 0)] * 2 + [(2, 2, 0), (1, 0, 1), (2, 1, 0)])
 
 
 def run(enabled, direct, reuse):
@@ -47,16 +48,17 @@ def run(enabled, direct, reuse):
     cheap = sites("CHEAP_MEMORY", enabled)
     inline = sites("RAM_INLINE")
     sites("RAM_LIVE")
-    if not reuse and lines.count("FEX_ADJACENT 1") != enabled:
-        raise RuntimeError("unexpected interleaved forward-field emission")
+    if lines.count("FEX_ADJACENT 1") != reuse:
+        raise RuntimeError("unexpected adjacent probe emission")
     print(f"{enabled=} {reuse=} {direct=} {cheap=} {inline=}")
-    return inline
+    return inline, cheap
 
 
 for page in (0, 1):
     for other_reuse in (0, 1):
-        before = run(0, page, other_reuse)
-        after = run(1, page, other_reuse)
-        # Existing range proofs can already remove the same inline probes.
-        if not other_reuse and after >= before:
-            raise RuntimeError(f"no reduction in inline probes {page=} {before=} {after=}")
+        before, _ = run(0, page, other_reuse)
+        after, hits = run(1, page, other_reuse)
+        # With other proofs disabled each reuse must replace one full probe.
+        # Exactly five programs qualify: exact, slice, overwrite, oldest, field.
+        if not other_reuse and (hits != 5 or before - after != hits):
+            raise RuntimeError(f"unexpected proof accounting {page=} {before=} {after=} {hits=}")
