@@ -1498,7 +1498,7 @@ struct FexExecutor::Impl {
             if (const char* value = std::getenv("PS5_FEX_CHEAP_GUARDS"))
                 hooks.run.CheapGuards = std::string_view(value) == "1";
 #endif
-#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V1
+#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V2
             if (const char* value = std::getenv("PS5_FEX_CHEAP_MEMORY"))
                 hooks.run.CheapMemory = std::string_view(value) == "1";
 #endif
@@ -1665,7 +1665,7 @@ struct FexExecutor::Impl {
         if (hooks.guest && hooks.run.CheapGuards)
             std::fprintf(stderr, "FEX_CHEAP_GUARDS %llu\n", hooks.run.CheapGuardsSites);
 #endif
-#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V1
+#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V2
         if (hooks.guest && hooks.run.CheapMemory)
             std::fprintf(stderr, "FEX_CHEAP_MEMORY %llu\n", hooks.run.CheapMemorySites);
 #endif
@@ -1929,8 +1929,8 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef FEXCORE_CHECKED_CHEAP_GUARDS_V1
         if (x.hooks.run.CheapGuards) settings |= uint64_t{1} << 46;
 #endif
-#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V1
-        if (x.hooks.run.CheapMemory) settings |= uint64_t{1} << 47;
+#ifdef FEXCORE_CHECKED_CHEAP_MEMORY_V2
+        if (x.hooks.run.CheapMemory) settings |= uint64_t{1} << 49;
 #endif
 #ifdef FEXCORE_CHECKED_CHEAP_ENTRY_V1
         if (x.hooks.run.CheapEntry) settings |= uint64_t{1} << 48;

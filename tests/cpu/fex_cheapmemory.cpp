@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -22,9 +23,8 @@ auto state(const Exit& e) {
                     r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp);
 }
 
-// Every sequence interleaves one independent memory operation between
-// a checked address and a potential use of its host pointer.
-enum Program { exact, slice, forward, overwrite, upgrade, forward_store, base, indexed };
+// Interleave probes between an initial check and a possible pointer reuse.
+enum Program { exact, slice, forward, overwrite, upgrade, forward_store, base, indexed, oldest, evicted, field, downstream };
 const Bytes programs[]{
     // Store RAX, store R8 (possibly aliasing), then reload all or part of RAX.
     {0x48,0x89,7, 0x4c,0x89,6, 0x48,0x8b,0x0f},
@@ -38,10 +38,21 @@ const Bytes programs[]{
     // Change the base via the intervening load, or only CL of the index.
     {0x48,0x89,7, 0x48,0x8b,0x3e, 0x48,0x8b,0x0f},
     {0x48,0x89,4,0x0f, 0x4c,0x89,6, 0xb1,8, 0x48,0x8b,4,0x0f},
+    // A/B/C/D/A retains A. A/B/C/D/E/A must evict it. The second
+    // store can alias A without invalidating the translated address.
+    {0x48,0x89,7, 0x4c,0x89,6, 0x4c,0x89,2, 0x4d,0x89,1, 0x48,0x8b,0x0f},
+    {0x48,0x89,7, 0x4c,0x89,6, 0x4c,0x89,2, 0x4d,0x89,1, 0x4d,0x89,3, 0x48,0x8b,0x0f},
+    // A, A+8, B, A+8. A successful adjacent probe can itself supply
+    // the final pointer, including after a page change.
+    {0x48,0x89,7, 0x48,0x89,0x47,8, 0x4c,0x89,6, 0x48,0x8b,0x4f,8},
+    // Store A,C,B,A, then load B+24, B+16, B+8. Eliding the second
+    // A must still make A the current base for adjacent selection.
+    {0x48,0x89,7, 0x4c,0x89,2, 0x4c,0x89,6, 0x48,0x89,7,
+     0x48,0x8b,0x4e,24, 0x48,0x8b,0x46,16, 0x48,0x8b,0x56,8},
 };
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     auto ref = unicorn(), trial = fexcore();
     for (auto* cpu : {ref.get(), trial.get()}) {
         cpu->map(code, 4096, 5);
@@ -65,8 +76,8 @@ int main() try {
     unsigned seq = 0;
     auto run = [&](Program p, uint64_t rdi, uint64_t rsi, unsigned fault = 0, bool cut = false) {
         const auto pc = code + 32 * p;
-        const Registers regs{.rip=pc, .rsp=slot+16, .rax=end, .rdi=rdi, .rsi=rsi, .rdx=third,
-                             .r8=0x123456789abcdef0ULL, .rbp=end};
+        const Registers regs{.rip=pc, .rsp=slot+16, .rax=end, .rdi=rdi, .r11=slot+256, .rsi=rsi,
+                             .rdx=third, .r8=0x123456789abcdef0ULL, .r9=slot+192, .rbp=end};
         const auto a = ref->create(regs), b = trial->create(regs);
         auto step = [&](unsigned budget, Reason reason, unsigned offset) {
             const auto deadline = std::chrono::steady_clock::now() + 3s;
@@ -96,6 +107,11 @@ int main() try {
             step(64, fault ? Reason::fault : Reason::service, fault);
         }
     };
+    if (argc != 1) {
+        if (argc != 2 || std::string_view(argv[1]) != "--downstream") return 2;
+        run(downstream, slot, second);
+        return 0;
+    }
     run(exact, slot, second);
     run(exact, slot, slot);
     run(slice, slot, slot);
@@ -116,6 +132,11 @@ int main() try {
     run(forward_store, neighbor-8, second, 6);
     for (auto* cpu : {ref.get(), trial.get()}) cpu->protect_data(neighbor, size, 6);
     run(forward_store, neighbor-8, second);
+    run(oldest, slot, second);
+    run(oldest, slot, slot);
+    run(evicted, slot, second);
+    run(field, slot, slot+8);
+    run(field, neighbor-8, neighbor);
     run(overwrite, slot, second, 0, true); // re-enter after permission downgrade
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

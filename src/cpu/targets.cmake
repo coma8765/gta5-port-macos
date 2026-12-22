@@ -361,7 +361,7 @@ if(PS5_FEXCORE)
                     set_tests_properties(cpu.cheap_guards PROPERTIES TIMEOUT 60)
                 endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_cheapmemory
-                    REGEX "^#define FEXCORE_CHECKED_CHEAP_MEMORY_V1 ")
+                    REGEX "^#define FEXCORE_CHECKED_CHEAP_MEMORY_V2 ")
                 if(fex_cheapmemory)
                     ps5_continuous_case(fex_cheapmemory)
                 endif()
