@@ -365,6 +365,16 @@ if(PS5_FEXCORE)
                 if(fex_cheapmemory)
                     ps5_continuous_case(fex_cheapmemory)
                 endif()
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_cheapentry
+                    REGEX "^#define FEXCORE_CHECKED_CHEAP_ENTRY_V1 ")
+                if(fex_cheapentry)
+                    add_test(NAME cpu.cheap_entry COMMAND "${Python3_EXECUTABLE}" -B
+                        "${PROJECT_SOURCE_DIR}/tests/cpu/fex_cheapentry.py"
+                        "$<TARGET_FILE:fex_cutmask_test>"
+                        "$<TARGET_FILE:fex_entryfast_test>"
+                        "$<TARGET_FILE:fex_budgetreg_test>")
+                    set_tests_properties(cpu.cheap_entry PROPERTIES TIMEOUT 60)
+                endif()
                 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" poll_share
                     REGEX "^#define FEXCORE_CHECKED_POLL_SHARE_V1 ")
                 if(poll_share)

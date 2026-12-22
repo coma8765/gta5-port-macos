@@ -986,3 +986,21 @@ identify which optimization ran.
 Run `cpu.continuous_fex_cheapmemory` and check for positive
 `FEX_CHEAP_MEMORY N` translation sites on eligible inputs. Zero indicates
 no eligible sites. The marker is absent when the switch is off.
+
+### Optional frame-relative admission
+
+Build a fresh prefix with `PS5_FEX_BUILD_CHEAP_ENTRY=1`. Set
+`PS5_FEX_CHEAP_ENTRY=1` for primary continuous execution with prefix
+polls, fast guards, FASTCUT, BUDGETREG, REGCUT, ENTRY_FAST and CHECKPAGE.
+The default is off. The option occupies checked-plan bit 48.
+
+For same-page singleton entries with SINGLE_ENTRY or eligible masked
+prefixes with CUTMASK, the JIT reads the dispatch page filter from the
+frame slot left free by register cuts. It still reads cancellation with
+acquire ordering and checks both exact addresses on a page hit. Packed
+and ordinary budgets retain their respective sign tests. Other entries
+retain the existing lowering, including any configured paired path.
+
+Run `cpu.cheap_entry` to compare accounting and checked-plan reuse.
+`FEX_CHEAP_ENTRY N` reports translated sites, including zero when none
+qualified. The marker is absent with this switch off.
