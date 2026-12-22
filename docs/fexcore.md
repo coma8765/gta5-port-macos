@@ -968,24 +968,33 @@ instruction-cache costs. Run `cpu.cheap_guards` before measuring.
 Zero means the switch was requested but no sites qualified. With the
 switch off the marker is absent. Use a fresh process for each setting.
 
-### Optional interleaved memory checks
+### Optional reuse of proven memory addresses
 
-Build a fresh prefix with `PS5_FEX_BUILD_CHEAP_MEMORY=1`. Set
-`PS5_FEX_CHEAP_MEMORY=1` with RAM_INLINE active for primary continuous
-execution. The default is off. The option occupies checked-plan bit 47.
+Build a fresh prefix with `PS5_FEX_BUILD_CHEAP_MEMORY=1`. Enable
+`PS5_FEX_CHEAP_MEMORY=1` and `PS5_FEX_RAM_INLINE=1` in a new primary
+continuous process. The default is off. The V2 capability uses checked-plan
+bit 49. Rebuild older prefixes and regenerate enabled plans from bit 47.
 
-For interleaved accesses the translator retains a second full checked
-address in the same block. Reuse requires matching address inputs,
-compatible alignment and sufficient permissions. Contained spans use
-the checked pointer directly. Forward fields retain the page-boundary
-guard and full probe on a page change. The guest load or store still
-executes with the original ordering. This path can use the adjacent-field
-IR even with PS5_FEX_ADJACENT disabled, so FEX_ADJACENT alone cannot
-identify which optimization ran.
+The translator remembers up to four successful inline probes on the
+same straight-line path. A later access can use a translated pointer plus
+a constant offset when its address inputs match and one probe covers
+every byte with sufficient permissions and alignment. This emits no new
+validation branch. A write cannot use a read proof. The ordered guest
+load or store still executes. Guest entry and slow guard exits prevent
+reuse across dispatches, including retries after remaps or GPU fences.
 
-Run `cpu.continuous_fex_cheapmemory` and check for positive
-`FEX_CHEAP_MEMORY N` translation sites on eligible inputs. Zero indicates
-no eligible sites. The marker is absent when the switch is off.
+Unproven accesses use the usual checked path. `PS5_FEX_ADJACENT` remains
+independent. It can supply a checked pointer after either a same-page hit
+or a successful probe on the neighboring page. CHEAP_MEMORY never enables
+that boundary check by itself. RANGE_REUSE can already eliminate some
+probes by reconstructing the host address from the table. Reusing the
+pointer directly can save that lookup without reducing the probe count.
+
+Run `cpu.continuous_fex_cheapmemory`. The teardown marker
+`FEX_CHEAP_MEMORY N` counts translated accesses that consumed a proven
+pointer, excluding the existing exact last-address shortcut. It is absent
+when disabled. For isolated probe counts disable ADJACENT, RANGE_REUSE
+and VALIDATED_RANGE and compare `FEX_RAM_INLINE` on the same executable.
 
 ### Optional frame-relative admission
 
