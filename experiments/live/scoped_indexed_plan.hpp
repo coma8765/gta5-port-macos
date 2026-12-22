@@ -9,6 +9,7 @@ namespace ps5::runtime::live_profile {
 struct ScopedIndexedPlan {
     uint32_t handle{}, index{};
     uint64_t argument{};
+    size_t offscreen_draw{}, offscreen_dispatch{};
     std::vector<size_t> dispatches; // DISPATCH_DIRECT offsets before the rendering wait
     std::vector<size_t> draws; // DRAW_INDEX_OFFSET_2 header offsets in dwords
     std::vector<SyncStep> effects;
@@ -17,7 +18,8 @@ struct ScopedIndexedPlan {
 
 // Structural planning only. The caller must prove the register bindings,
 // attachment, resource ownership and successful draws before publication.
-inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& capture) {
+namespace scoped_detail {
+inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, auto&& check_predicate) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_indexed_submission");
     };
@@ -95,6 +97,44 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
             at += 15;
             continue;
         }
+        case 0xc01e7600: {
+            // One pre-display quad: 30 pixel user words, UC table,
+            // u16 indices, fresh SH table, 14 compute words, a complete
+            // barrier and a single 128x128 copy. Shader, resource and
+            // coverage proofs belong to the executor.
+            require(!plan.handle && !plan.offscreen_draw && p[1] == 0xc &&
+                    p.size() >= n + 5 + 15 + 21 + 55 + 5);
+            auto table = [&](auto t, uint32_t header) {
+                const auto address = t[1] | (uint64_t(t[2]) << 32);
+                require(t[0] == header && address && !(address % 4) && t[3] == 0x80000000 &&
+                        t[4] && t[4] <= 0x3fff && address <= (uint64_t{1} << 48) - 8ull * t[4]);
+            };
+            table(p.subspan(n), 0xc0036400);
+            const auto q = p.subspan(n + 5);
+            const auto address = q[3] | (uint64_t(q[4]) << 32);
+            require(q[0] == 0xc0002f00 && q[1] == 1 && q[2] == 0xc0012600 &&
+                    address && !(address % 2) && q[5] == 0xc0001300 && q[6] >= 6 &&
+                    address <= (uint64_t{1} << 48) - 2ull * q[6] && q[7] == 0xc0017a00 &&
+                    q[8] == 0x20000243 && q[9] == 0x400 && q[10] == 0xc0033500 &&
+                    q[11] == 6 && !q[12] && q[13] == 6 && !q[14]);
+            table(q.subspan(15), 0xc0036300);
+            require(q[20] == 0xc00e7600 && q[21] == 0x240);
+            const auto barrier = q.subspan(36);
+            size_t j = 0;
+            for (auto event : {0x407u, 0x410u, 0x2eu, 0x2cu}) {
+                require(barrier[j] == 0xc0004600 && barrier[j + 1] == event);
+                j += 2;
+            }
+            require(barrier[j] == 0xc0081000);
+            plan.offscreen_draw = at + n + 5 + 10;
+            at += n + 5 + 36; // Leave all sync effects to the shared decoder.
+            plan.offscreen_dispatch = at + 55;
+            continue;
+        }
+        case 0xc0031500:
+            require(at == plan.offscreen_dispatch && plan.offscreen_draw && !plan.handle &&
+                    p[1] == 16 && p[2] == 16 && p[3] == 1 && p[4] == 0x41);
+            break;
         case 0xc0147600: require(p[1] == 0xc); break;
         case 0xc0107600: require(p[1] == 0xc || p[1] == 0x240); break;
         case 0xc00c7600: {
@@ -127,11 +167,7 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
             require(!plan.draws.empty() && p.size() >= 12);
             const auto jump = scoped_predicated_jump(p.first(12));
             predicate = jump.predicate;
-            const auto it = std::ranges::find(capture.resources, predicate, &gpu::Resource::address);
-            // Only the proven inactive branch is supported. The journal
-            // also treats these eight bytes as an immutable dependency.
-            require(it != capture.resources.end() && it->bytes.size() == 8 &&
-                    std::ranges::all_of(it->bytes, [](auto b) { return b == 0; }));
+            check_predicate(predicate);
             at += 12;
             continue;
         }
@@ -144,11 +180,31 @@ inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& captu
         }
         at += n;
     }
-    require(plan.sync.interrupt);
+    require(plan.sync.interrupt && (!plan.offscreen_draw || plan.dispatches.empty()));
     if (predicate)
         for (const auto& step : plan.effects)
             if (step.kind == SyncStep::release) require(step.address != predicate);
     return plan;
+}
+
+} // namespace scoped_detail
+
+// Determine which inputs must be evaluated in order. This preliminary
+// scan returns no executable plan: predicate bytes are still unavailable.
+inline std::pair<size_t,size_t> scoped_feedback_offsets(const gpu::SubmissionCapture& capture) {
+    const auto p = scoped_detail::scan_indexed(capture, [](uint64_t) {});
+    return {p.offscreen_draw, p.offscreen_dispatch};
+}
+
+inline ScopedIndexedPlan plan_scoped_indexed(const gpu::SubmissionCapture& capture) {
+    return scoped_detail::scan_indexed(capture, [&](uint64_t predicate) {
+        // Only the proven inactive branch is supported. The journal
+        // also treats these eight bytes as an immutable dependency.
+        const auto it = std::ranges::find(capture.resources, predicate, &gpu::Resource::address);
+        if (it == capture.resources.end() || it->bytes.size() != 8 ||
+            !std::ranges::all_of(it->bytes, [](auto b) { return b == 0; }))
+            throw std::runtime_error("unsupported_scoped_indexed_submission");
+    });
 }
 
 // Use a fresh journal for this submission. Scratch initialization is a

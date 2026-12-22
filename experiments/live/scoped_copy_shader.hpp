@@ -1,6 +1,6 @@
 #pragma once
 
-#include "checkpoint/archive.hpp"
+#include "scoped_shader_key.hpp"
 #include "gpu/scalar_views.hpp"
 #include "scoped_indexed_compute.hpp"
 
@@ -63,18 +63,11 @@ inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture
     require(result.entry && code != capture.resources.end());
     result.code_bytes = code->bytes.size();
     require(result.code_bytes == 384 || result.code_bytes == 336);
-    checkpoint::Hash hash;
-    hash.add(code->bytes.data(), result.code_bytes);
-    std::string key;
-    constexpr char hex[] = "0123456789abcdef";
-    for (auto byte : hash.finish()) {
-        key += hex[byte >> 4];
-        key += hex[byte & 15];
-    }
+    const auto key = scoped_shader_key(code->bytes);
     // GFX1010 IMAGE_LOAD 2D, followed by IMAGE_STORE 2D_ARRAY or 2D.
     result.array = result.code_bytes == 384;
     if (key != (result.array ? "589f5fe3b7d8ea84098d460280118247d68041b14d3462d08e783cb5b31693f7"
-                            : "86911c73412351b0fa064b919161f40e85035f5956dce3d95780ea5a4388b60e"))
+                            : scoped_copy_2d_key))
         throw std::runtime_error("unsupported_scoped_copy_shader");
 
     std::copy_n(words.begin() + dispatch_offset + 1, 3, result.grid.begin());

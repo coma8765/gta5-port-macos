@@ -126,6 +126,49 @@ int main() try {
         bad.commands.words[16] = 0xc0039f00; // missing first SH table
         reject(bad);
     }
+    {
+        std::vector<uint32_t> prefix{0xc01e7600, 0xc};
+        prefix.resize(32, 0xc0031500);
+        prefix.insert(prefix.end(), {
+            0xc0036400, 0x900000, 0, 0x80000000, 1,
+            0xc0002f00, 1, 0xc0012600, 0x800002, 0, 0xc0001300, 9,
+            0xc0017a00, 0x20000243, 0x400, 0xc0033500, 6, 0, 6, 0,
+            0xc0036300, 0x910000, 0, 0x80000000, 10, 0xc00e7600, 0x240});
+        prefix.resize(prefix.size() + 14);
+        prefix.insert(prefix.end(), {0xc0004600, 0x407, 0xc0004600, 0x410,
+                                    0xc0004600, 0x2e, 0xc0004600, 0x2c});
+        const auto pad = prefix.size();
+        prefix.insert(prefix.end(), w.begin() + nop, w.begin() + nop + 47);
+        const auto dispatch = prefix.size();
+        prefix.insert(prefix.end(), {0xc0031500, 16, 16, 1, 0x41});
+        auto mixed = capture;
+        auto& b = mixed.commands;
+        b.address -= prefix.size() * 4;
+        for (auto pos : {14, 20, 28, 31}) prefix[pad + pos] = uint32_t(b.address + (pad + 1) * 4);
+        b.words.insert(b.words.begin(), prefix.begin(), prefix.end());
+        const auto checked = plan_scoped_indexed(mixed);
+        auto raw = mixed;
+        raw.resources.clear();
+        check(scoped_feedback_offsets(raw) == std::pair<size_t,size_t>{47,dispatch});
+        reject(raw);
+        check(checked.offscreen_draw == 47 && checked.offscreen_dispatch == dispatch &&
+              checked.dispatches.empty() && checked.draws.size() == 2 &&
+              checked.draws.front() == offsets.front() + prefix.size() &&
+              checked.sync.acquires == 2 && checked.sync.waits == 2 &&
+              checked.sync.releases == plan.sync.releases + 1 && checked.sync.interrupt);
+        for (auto pos : {1, 32, 35, 40, 43, 46, 47, 48, 50, 52, 55, 56, 57, 58, 74, 81,
+                         114, 128, 129, 130, 131, 132}) {
+            auto bad = mixed;
+            bad.commands.words[pos] = 0;
+            reject(bad);
+        }
+        auto duplicate = mixed;
+        duplicate.commands.words.insert(duplicate.commands.words.begin() + prefix.size(),
+                                         prefix.begin(), prefix.end());
+        reject(duplicate);
+        b.words.resize(dispatch + 4);
+        reject(mixed);
+    }
     auto mutate = [&](size_t at, uint32_t value) {
         auto bad = capture;
         bad.commands.words.at(at) = value;

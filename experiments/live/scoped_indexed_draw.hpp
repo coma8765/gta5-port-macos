@@ -116,13 +116,21 @@ inline Bytes program(const gpu::SubmissionCapture& capture, const Bank& sh, bool
 }
 } // namespace indexed_detail
 
+// Retain the state at the offscreen draw, before any later display
+// program or user bank overwrites it. The caller verifies both programs.
+struct OffscreenBindings {
+    size_t draw{}, dispatch{};
+    uint64_t index{};
+    indexed_detail::Bank cx, sh, uc;
+};
+
 // Only resolves draw inputs. The caller must verify stage semantics, queue
 // effects (including prior writes to inputs or predicates), display ownership
 // and initial attachment contents before consuming the returned records.
 inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
     const gpu::SubmissionCapture& capture, uint32_t handle, uint32_t slot,
     uint64_t target, uint32_t width, uint32_t height, indexed_detail::Bank* final_sh = nullptr,
-    std::span<const size_t> dispatches = {}) {
+    std::span<const size_t> dispatches = {}, OffscreenBindings* offscreen = nullptr) {
     using namespace indexed_detail;
     static_assert(std::endian::native == std::endian::little);
     gpu::validate_submission(capture, gpu::Layout::disjoint);
@@ -194,6 +202,12 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             dispatches = dispatches.subspan(1);
             n += 5;
             break;
+        case 0xc0031500:
+            require(offscreen && offscreen->index && i == offscreen->dispatch && !waited);
+            break;
+        case 0xc01e7600:
+            require(offscreen && !waited && p[1] == 12);
+            [[fallthrough]];
         case 0xc0107600: case 0xc0147600:
             require(!flipped && !child && (p[1] == 12 || (n == 18 && p[1] == 0x240)));
             if (p[1] == 12) pixel_words = n - 2;
@@ -203,7 +217,7 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
         case 0xc0012600: base = p[1] | (A(p[2]) << 32); break;
         case 0xc0001300: capacity = p[1]; break;
         case 0xc0017a00:
-            require(p[1] == 0x20000243 && p[2] == 0x401);
+            require(p[1] == 0x20000243 && (p[2] == 0x401 || (offscreen && !waited && p[2] == 0x400)));
             uc[0x243] = p[2];
             break;
         case 0xc0021018:
@@ -223,6 +237,15 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
             flipped = true;
             break;
         case 0xc0033500: {
+            if (offscreen && i == offscreen->draw) {
+                require(!waited && !child && pixel_words == 30 && instances == 1 && base &&
+                        !(base % 2) && capacity >= 6 && p[1] == 6 && !p[2] && p[3] == 6 && !p[4]);
+                offscreen->index = base;
+                offscreen->cx = cx;
+                offscreen->sh = sh;
+                offscreen->uc = uc;
+                break;
+            }
             require(waited && !flipped && !child && instances == 1 && base && !(base % 4));
             require(get(uc,0x242) == 4 && get(uc,0x243) == 0x401 && get(uc,0x24a) == 0);
             const W count = p[3];

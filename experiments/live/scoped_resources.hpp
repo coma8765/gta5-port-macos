@@ -60,6 +60,7 @@ class Snapshotter {
     const gpu::OfflineDisplay* display;
     bool indexed_inputs = false;
     bool copy_inputs = false;
+    size_t feedback_draw{}, feedback_copy{};
     CapturedResources result;
     size_t indirect_budget = 4ull << 20;
     std::set<Address> active_buffers;
@@ -485,6 +486,18 @@ class Snapshotter {
                 if (slot == 0x243) state.index_type = value & 3;
             }
         };
+        // The paired pass reads a texture, writes a linear target and
+        // stores back to the same texture. Its owner verifies those live
+        // ranges in order, outside the immutable display input set.
+        if (feedback_draw && p.data() == submission.commands.words.data() + feedback_draw) {
+            program(state, 8);
+            program(state, 0xc8);
+            return;
+        }
+        if (feedback_copy && p.data() == submission.commands.words.data() + feedback_copy) {
+            program(state, 0x20c);
+            return;
+        }
         switch (op) {
         case 0x20:
             // AnyPS5 Pm4.cpp PredicationBytes. Observe the operand even
@@ -692,7 +705,11 @@ public:
         return indexed_dependencies();
     }
 
-    CapturedResources indexed_dependencies() {
+    CapturedResources indexed_dependencies(size_t draw = 0, size_t dispatch = 0) {
+        if (draw >= submission.commands.words.size() || dispatch >= submission.commands.words.size())
+            throw std::runtime_error("invalid_feedback_offsets");
+        feedback_draw = draw;
+        feedback_copy = dispatch;
         // Preserve all reads, including an input that aliases a release label.
         // The write journal must reject such a label before publication.
         indexed_inputs = true;

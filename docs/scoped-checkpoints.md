@@ -172,6 +172,15 @@ one dword per record even when the shader loads four components. The
 journal preserves record gaps and checks the entire written allocation
 against immutable inputs before publishing the batch.
 
+A bounded offscreen pass accepts a verified full-coverage quad with
+16-bit indices and nearest-clamp sampling of a uniform RG16F texture.
+It applies two independent red-channel masks and scalar adjustments,
+then clamps and rounds the two outputs toward zero in binary16. A
+validated barrier precedes a full linear-to-tiled integer copy. The copy
+uses the newly computed values. Both writes remain pending until the
+display pass succeeds. Nonuniform source textures require a separate
+sampling implementation and fail explicitly.
+
 The indexed renderer matches registered vertex and fragment programs
 before selecting a Metal implementation. Supported masks include 512×512
 and 512×256 images with ten mip levels and a 128×128 palette image with
