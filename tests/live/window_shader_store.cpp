@@ -162,6 +162,17 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
         {
             Store reader(aliases);
             Cache cache(root, Cache::Bootstrap::on_demand, true, Cache::Capacity::extended, {}, true);
+            reader.preload();
+            check(reader.prewarm(cache) == 1);
+            check(!reader.prewarm(cache));
+            // A warm source alone must not bind an unobserved range.
+            check(!reader.restore(cache, sibling, unseen));
+            check(reader.restore(cache, target, changed));
+            gpu::validate_compiled_draw(Cache::Frame(cache, target).bind(changed).draw, target, changed);
+        }
+        {
+            Store reader(aliases);
+            Cache cache(root, Cache::Bootstrap::on_demand, true, Cache::Capacity::extended, {}, true);
             check(reader.restore(cache, target, changed));
             auto bound = Cache::Frame(cache, target).bind(changed);
             gpu::validate_compiled_draw(bound.draw, target, changed);
@@ -263,13 +274,20 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
     {
         Cache cache(root, Cache::Bootstrap::on_demand, true);
         Store reader(index);
+        // Stale keys pointing at a valid pack cannot veto the real one.
+        // They must not count as published, either.
+        const auto stale = index / std::string(64, key.front() == 'a' ? 'b' : 'a');
+        fs::copy_file(index / key, stale);
         reader.preload();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        check(!reader.prewarm(cache, std::chrono::milliseconds(0)));
+        size_t published = 0;
         for (;;) {
-            reader.drain(cache);
+            published += reader.drain(cache);
             try {
                 auto bound = Cache::Frame(cache, capture).bind(*first);
                 gpu::validate_compiled_draw(bound.draw, capture, *first);
+                check(published == 1 && !reader.drain(cache));
                 break;
             } catch (const gpu::Error& e) {
                 check(std::string_view(e.reason) == "realtime_shader_cache_miss");
@@ -314,6 +332,8 @@ int main(int argc, char** argv) {
     const auto directory = root / "private";
     Store disabled({});
     disabled.preload();
+    Cache empty(root, Cache::Bootstrap::on_demand, true);
+    check(!disabled.prewarm(empty) && !disabled.drain(empty));
     Store enabled(directory);
     check(fs::is_directory(directory));
     const auto unsafe = root / "unsafe";
@@ -327,6 +347,7 @@ int main(int argc, char** argv) {
     std::ofstream(directory / std::string(64, '2')) << std::string(64, 'f') << "\n/no-such-frame";
     enabled.preload();
     enabled.preload();
+    check(!enabled.prewarm(empty) && !enabled.drain(empty));
     if (argc == 2) roundtrip(argv[1], root);
     if (argc == 3 && std::string_view(argv[1]) == "--measure") measure(argv[2], root);
 }

@@ -16,6 +16,25 @@ binary="$1/ps5_live"
 [[ -r $3/index.json ]] || fail 'missing shader index'
 [[ -r $4/prepare_live_shader_handoff.py ]] || fail 'missing trusted shader exporter'
 [[ -n $5 ]] || fail 'empty state directory'
+# Resolve the exporter toolchain before a cold shader request interrupts play.
+metal_root="$4/apple-toolchain/mounted/Metal.xctoolchain/usr/metal"
+metal_bin=${METAL_BIN_DIR:-"$metal_root/current/bin"}
+if [[ -z ${METAL_BIN_DIR:-} && ! -d $metal_bin ]]; then
+    metal_bin="$metal_root/32023/bin"
+fi
+for tool in metal metallib metal-nm air-validate; do
+    [[ -f $metal_bin/$tool && -x $metal_bin/$tool ]] ||
+        fail "missing $metal_bin/$tool. Set METAL_BIN_DIR to a complete Metal toolchain bin directory."
+done
+METAL_BIN_DIR=$(cd "$metal_bin" && pwd -P)
+export METAL_BIN_DIR
+translator="$4/metal-build/translate_stage"
+[[ -x $translator ]] || fail "missing $translator"
+# The current helper checks the stage before opening files. Older helpers
+# reject the extra argument before reaching that check.
+probe=$("$translator" /dev/null probe /dev/null /dev/null --inline-precise --scalar-regions 2>&1 || true)
+[[ $probe == *unsupported_stage* ]] ||
+    fail "incompatible $translator. Rebuild translate_stage from tools/anyps5/metal with --inline-precise --scalar-regions support."
 mkdir -p -- "$5"
 state=$(cd -- "$5" && pwd -P)
 session=$(mktemp -d "$state/window.XXXXXXXX")
