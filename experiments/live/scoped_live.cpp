@@ -15,6 +15,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_indexed.hpp"
+#include "scoped_history.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_register_sync.hpp"
 #include "../gpu/save.hpp"
@@ -280,6 +281,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
+    ScopedRegisterHistory history(options.observe != 0, progress.retired_submissions == 0 && !progress.serials[0]);
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted) {
@@ -450,6 +452,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.commands.scalar(progress.command_words);
                     progress.commands.add(capture.commands.words.data(), progress.command_words * sizeof(uint32_t));
                 }
+                if (!compute) history.submit(engine, mappings, shaders, capture);
                 if (progress.stream) progress.stream->submit(engine, mappings, shaders, capture, video.registration(1), video.fresh_graphics());
                 if (progress.capture_path) {
                     std::vector<ScopedDispatchState> states;
@@ -560,6 +563,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;
                 ++progress.retired_submissions;
+                if (!compute) history.retire();
                 if (progress.stream) progress.stream->retire();
                 value = 0;
             } else if (pc >= web_model_end && pc < extended_end) {

@@ -16,7 +16,9 @@
 #include "services/scoped_shader.hpp"
 
 #include <cstring>
+#include <functional>
 #include <map>
+#include <memory>
 #include <set>
 
 namespace ps5::runtime::live_profile {
@@ -59,6 +61,9 @@ class Snapshotter {
     const services::ScopedShader& shaders;
     using Registers = ScopedResourceRegisters;
     using Paths = std::vector<Registers>;
+    using RegisterObserver = std::function<void(size_t, const Paths&, const Registers&)>;
+    RegisterObserver observe;
+    std::unique_ptr<Registers> root_writes;
     ScopedResourceState& queue;
     size_t fork_budget = 1u << 20; // aggregate register entries copied
     const gpu::OfflineDisplay* display;
@@ -728,6 +733,7 @@ class Snapshotter {
     }
 
     void indirect(Words p, Paths& paths) {
+        if (observe && p.size() != 4) throw gpu::Error{"incomplete_history_ib", 0};
         if (p.size() != 4) return;
         const auto base = pointer(p.subspan(1));
         const size_t bytes = (p[3] & 0xfffffu) * 4;
@@ -770,16 +776,33 @@ class Snapshotter {
                 continue;
             }
             const auto length = 2 + ((words.front() >> 16) & 0x3fff);
-            if ((words.front() >> 30) != 3 || length > words.size()) break;
+            if ((words.front() >> 30) != 3 || length > words.size()) {
+                if (observe) throw gpu::Error{"incomplete_history_packet", 0};
+                break;
+            }
             const auto p = words.first(length);
             const auto op = (p[0] >> 8) & 255;
+            const bool table_write = op == 0x63 || op == 0x64 || op == 0x9f;
+            if (observe) {
+                // Only follow command buffers and register tables. Do not
+                // collect draw, dispatch, index, texture or sync payloads.
+                if (op == 0x22 || op == 0x33 || (op != 0x3f && (p[0] & 1)))
+                    throw gpu::Error{"unsupported_history_predicate", 0};
+                if (active_buffers.empty() && (op == 0x35 || op == 0x27))
+                    observe(p.data() - submission.commands.words.data(), paths, *root_writes);
+                if (!(table_write || op == 0x3f || op == 0x69 || op == 0x76 ||
+                      op == 0x79 || op == 0x7a || op == 0x10 || op == 0x12)) {
+                    words = words.subspan(length);
+                    continue;
+                }
+            }
             if (op == 0x3f) {
                 indirect(p, paths);
             } else {
                 // A table has one address and length regardless of the
                 // register history. Charge and read it once per command.
                 std::span<const uint8_t> table;
-                if ((op == 0x63 || op == 0x64 || op == 0x9f) && length == 5 &&
+                if (table_write && length == 5 &&
                     p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff && !(p[1] & 3)) {
                     const auto bytes = size_t(p[4]) * 8;
                     const auto base = pointer(p.subspan(1));
@@ -787,8 +810,12 @@ class Snapshotter {
                     table_budget -= bytes;
                     table = fetch(base, bytes);
                 }
+                if (observe && table_write && table.empty() && (length != 5 || p[4]))
+                    throw gpu::Error{"incomplete_history_table", 0};
+                if (observe && active_buffers.empty()) packet(p, *root_writes, table);
                 for (auto& state : paths) packet(p, state, table);
             }
+            if (observe && !result.missing.empty()) throw gpu::Error{"incomplete_history_read", 0};
             words = words.subspan(length);
         }
     }
@@ -797,6 +824,18 @@ public:
     Snapshotter(cpu::Engine& e, const services::ScopedMap& m, gpu::SubmissionCapture& s,
                 const services::ScopedShader& sh, ScopedResourceState& saved, const gpu::OfflineDisplay* registration)
         : engine(e), mappings(m), submission(s), shaders(sh), queue(saved), display(registration) {}
+
+    // Single-use observation. No resources are appended to the submission.
+    // Keep a second bank of root writes so a missing local register can be
+    // distinguished from an explicit zero or a write in a nested buffer.
+    void observe_registers(RegisterObserver callback) && {
+        root_writes = std::make_unique<Registers>();
+        observe = std::move(callback);
+        auto paths = queue.paths;
+        scan(submission.commands.words, paths);
+        coalesce(paths);
+        queue.paths = std::move(paths);
+    }
 
     CapturedResources copy_dependencies() {
         copy_inputs = true;
