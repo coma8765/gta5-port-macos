@@ -4,6 +4,8 @@
 #include "SceShaders.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
+#include "gpu/shader/indexed_program.hpp"
+#include <charconv>
 
 #include <CommonCrypto/CommonDigest.h>
 
@@ -66,8 +68,13 @@ std::vector<T> read_header_array(const ProgramObservation& program, const void* 
     return result;
 }
 
-VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent& draw, const ProgramObservation& primitive, bool require_payload = true) {
-    if (draw.kind != ps5::gpu::CommandKind::draw) throw std::runtime_error("not_a_draw");
+struct VertexTables {
+    Word buffer_reg, attrib_reg;
+    Address buffer_table, attrib_table;
+    std::vector<ShaderSemantic> semantics;
+};
+
+VertexTables vertex_tables(const ProgramObservation& primitive, std::span<const Word> users) {
     const auto shader = read_header<Shader>(primitive, reinterpret_cast<const void*>(primitive.header));
     if (shader.type != 2u) throw std::runtime_error("vertex_program_type_not_plain");
     const auto user_data = read_header<ShaderUserData>(primitive, shader.user_data);
@@ -82,8 +89,6 @@ VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent
         if (i == static_cast<std::size_t>(ShaderRegs::AgcDirectResourceType::PtrVertexAttribDescTable)) attrib_reg = direct[i];
     }
     if (buffer_reg == UINT32_MAX || attrib_reg == UINT32_MAX) throw std::runtime_error("vertex_tables_not_declared");
-    const auto count = require_user_count(draw, 0x08bu);
-    const auto users = user_words(draw, 0x08cu, count);
     if (buffer_reg + 1u >= users.size() || attrib_reg + 1u >= users.size()) throw std::runtime_error("vertex_user_span_short");
     const auto table_address = [&](std::uint32_t reg) {
         return Address(users[reg]) | (Address(users[reg + 1u]) << 32u);
@@ -93,6 +98,14 @@ VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent
     const auto semantics = read_header_array<ShaderSemantic>(primitive, shader.input_semantics, shader.num_input_semantics);
     if (semantics.empty() || semantics.size() > ShaderVertexStageInfo::MaxResources) throw std::runtime_error("vertex_semantics_invalid");
 
+    return {buffer_reg, attrib_reg, buffer_table, attrib_table, semantics};
+}
+
+VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent& draw, const ProgramObservation& primitive, bool require_payload = true) {
+    if (draw.kind != ps5::gpu::CommandKind::draw) throw std::runtime_error("not_a_draw");
+    const auto count = require_user_count(draw, 0x08bu);
+    const auto users = user_words(draw, 0x08cu, count);
+    const auto [buffer_reg, attrib_reg, buffer_table, attrib_table, semantics] = vertex_tables(primitive, users);
     VertexSummary result{};
     result.info.fetchEmbedded = true;
     result.info.fetchAttribReg = attrib_reg;
@@ -148,7 +161,7 @@ VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent
     return result;
 }
 
-std::optional<ShaderFloatMode> primitive_float_mode(const Resource& header) {
+std::optional<ShaderFloatMode> primitive_float_mode(const Resource& header, Word reg = 0x00au) {
     if (header.bytes.size() < 96u) return std::nullopt;
     const auto read = [&](std::size_t offset) {
         Word value = 0;
@@ -162,7 +175,7 @@ std::optional<ShaderFloatMode> primitive_float_mode(const Resource& header) {
         throw std::runtime_error("invalid_vertex_shader_register_table");
     for (std::size_t i = 0; i < count; ++i) {
         const auto position = static_cast<std::size_t>(table - header.address) + i * 8u;
-        if (read(position) != 0x00au) continue;
+        if (read(position) != reg) continue;
         const auto value = read(position + 4u);
         return ShaderFloatMode{(value >> 12u) & 0xffu, ((value >> 21u) & 1u) != 0u, ((value >> 23u) & 1u) != 0u, ((value >> 31u) & 1u) != 0u};
     }
@@ -196,7 +209,27 @@ std::string sha256(std::span<const std::byte> bytes) {
     return result;
 }
 
-void write_metadata(const char* path, const RecompileResult& result, const CommandEvent& draw,
+struct IndexedSelection {
+    const ps5::gpu::IndexedDrawStep& step;
+    Word base_vertex, minimum, maximum;
+    auto get(Word reg) const { return ps5::gpu::register_value(step.registers, reg); }
+};
+
+void write_draw(std::ostream& out, const CommandEvent& draw) {
+    out << R"(,"packet_word_offset":)" << draw.offset
+        << R"(,"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count;
+}
+
+void write_draw(std::ostream& out, const IndexedSelection& draw) {
+    const auto& packet = draw.step.indices;
+    out << R"(,"packet_word_offset":)" << packet.draw_offset
+        << R"(,"index_address":)" << packet.address << R"(,"index_count":)" << packet.count
+        << R"(,"first_index":)" << packet.first << R"(,"index_width":)" << packet.width
+        << R"(,"base_vertex":)" << draw.base_vertex << R"(,"minimum_vertex":)" << draw.minimum
+        << R"(,"maximum_vertex":)" << draw.maximum << R"(,"instance_count":1)";
+}
+
+void write_metadata(const char* path, const RecompileResult& result, const auto& draw,
                     const SubmissionCapture& capture, std::string_view capture_hash,
                     const ShaderBinary& binary) {
     const bool fragment = binary.stage == ShaderStage::Fragment;
@@ -211,10 +244,9 @@ void write_metadata(const char* path, const RecompileResult& result, const Comma
         << R"(","guest_entry":)" << binary.codeAddress
         << R"(,"push_constant_offset_bytes":0)"
         << R"(,"draw":{"queue":)" << capture.queue_id
-        << R"(,"sequence":)" << capture.sequence
-        << R"(,"packet_word_offset":)" << draw.offset
-        << R"(,"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count
-        << R"(},"runtime_abi_version":)" << result.runtimeAbiVersion
+        << R"(,"sequence":)" << capture.sequence;
+    write_draw(out, draw);
+    out << R"(},"runtime_abi_version":)" << result.runtimeAbiVersion
         << R"(,"bda_abi_version":)" << result.bdaAbiVersion
         << R"(,"runtime_image_count":)" << result.runtimeImageCount
         << R"(,"vertex_offset_sgpr":)" << result.vertexOffsetSgpr
@@ -320,10 +352,14 @@ struct PairPrograms {
     const std::array<LinkedProgram, 2> linked;
 
     PairPrograms(const ProgramObservation& vertex, const ProgramObservation& fragment, const CommandEvent& draw)
+        : PairPrograms(vertex, fragment, user_words(draw, 0x08cu, require_user_count(draw, 0x08bu)),
+                       user_words(draw, 0x00cu, require_user_count(draw, 0x00bu))) {}
+
+    PairPrograms(const ProgramObservation& vertex, const ProgramObservation& fragment,
+                 std::vector<Word> vs, std::vector<Word> ps)
         : vertex(vertex), fragment(fragment), vertex_code(words_from(*vertex.code_resource)),
           fragment_code(words_from(*fragment.code_resource)),
-          vertex_users(user_words(draw, 0x08cu, require_user_count(draw, 0x08bu))),
-          fragment_users(user_words(draw, 0x00cu, require_user_count(draw, 0x00bu))),
+          vertex_users(std::move(vs)), fragment_users(std::move(ps)),
           linked{LinkedProgram{ProgramRole::Main, shader_binary(vertex, ShaderStage::Vertex, vertex_code), 0x08cu, 8u, vertex_users},
                  LinkedProgram{ProgramRole::Fragment, shader_binary(fragment, ShaderStage::Fragment, fragment_code), 0x00cu, 0u, fragment_users}} {}
 };
@@ -603,6 +639,12 @@ int run_frame(const char* path, const std::filesystem::path& directory) {
     return draws && available == draws ? 0 : 3;
 }
 
+} // namespace
+
+#include "indexed_request.hpp"
+
+namespace {
+
 int run_control(const char* path, bool compile_mode, const char* output, const char* metadata, const char* pair_dir) {
     if (same_path(path, output) || same_path(path, metadata) || same_path(output, metadata))
         throw std::runtime_error("artifact_paths_must_be_distinct");
@@ -675,15 +717,17 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool indexed_mode = argc == 5 && std::string_view(argv[1]) == "--indexed-pair";
     const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
-    const char* path = compile_mode || frame_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
+    const char* path = compile_mode || frame_mode || indexed_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
+        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s DRAW_ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {
+        if (indexed_mode) return run_indexed_pair(path, argv[3], argv[4]);
         if (frame_mode) return run_frame(path, argv[3]);
         return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
                            compile_mode && argc == 5 ? argv[4] : nullptr, pair_mode ? argv[3] : nullptr);

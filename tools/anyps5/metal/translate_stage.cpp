@@ -1,3 +1,4 @@
+#include "vertex_vote.hpp"
 #include "scalar_product.hpp"
 #include "precise_arithmetic.hpp"
 #include "spirv_msl.hpp"
@@ -92,12 +93,26 @@ std::string identifier(std::string name, const char* fallback) {
     return name;
 }
 
-void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path, bool inline_precise, bool scalar_regions) {
+void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path,
+               bool inline_precise, bool scalar_regions, bool simd32_vertex) {
     const bool vertex = stage == "vertex";
     if (!vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
     const auto model = vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
     const auto entry = vertex ? "vertex_main" : "fragment_main";
-    CompilerMSL compiler(read_words(source));
+    auto words = read_words(source);
+    if (simd32_vertex) {
+        if (!vertex) throw std::runtime_error("expected_simd32_vertex_stage");
+        if (!bridge::simplify_vertex_vote(words)) {
+            for (size_t i=5; i<words.size();) {
+                const size_t n=words[i]>>16;
+                if (!n || n>words.size()-i) throw std::runtime_error("invalid_spirv_instruction");
+                if ((words[i]&65535)==spv::OpGroupNonUniformBallot)
+                    throw std::runtime_error("unproven_simd32_vertex_ballot");
+                i+=n;
+            }
+        }
+    }
+    CompilerMSL compiler(std::move(words));
     const auto entries = compiler.get_entry_points_and_stages();
     if (entries.size() != 1 || entries[0].execution_model != model || entries[0].name != "main")
         throw std::runtime_error("unexpected_spirv_entry_point");
@@ -193,11 +208,14 @@ int main(int argc, char** argv) try {
         std::cout << revision << '\n';
         return 0;
     }
+    // Only use for validated paired compiler modules targeting 32 lanes.
+    const bool simd32_vertex = argc >= 6 && std::string_view(argv[argc-1]) == "--simd32-vertex";
+    if (simd32_vertex) --argc;
     const bool inline_precise = argc >= 6 && std::string_view(argv[5]) == "--inline-precise";
     const bool regions = inline_precise && argc == 7 && std::string_view(argv[6]) == "--scalar-regions";
     if (argc != 5 && !(argc == 6 && inline_precise) && !regions)
-        throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]]");
-    translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions);
+        throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex]");
+    translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions, simd32_vertex);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

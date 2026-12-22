@@ -118,7 +118,7 @@ ProgramObservation observe_program(const SubmissionCapture& capture, const Comma
     return {registered.binding.entry(), code, code_bytes, header_resource->address, header_resource->bytes.size(), header_resource, &code_resource};
 }
 
-std::uint32_t require_context(const CommandEvent& draw, std::uint32_t offset) {
+std::uint32_t require_context(const auto& draw, std::uint32_t offset) {
     const auto value = draw.get(0xa000u + offset);
     if (!value) throw std::runtime_error("missing_pixel_context_register_0x" + [&] {
         char text[16];
@@ -153,11 +153,11 @@ std::vector<std::uint32_t> words_from(const Resource& resource) {
     return words;
 }
 
-std::uint32_t optional_context(const CommandEvent& draw, std::uint32_t offset) {
+std::uint32_t optional_context(const auto& draw, std::uint32_t offset) {
     return draw.get(0xa000u + offset).value_or(0u);
 }
 
-bool stencil_operation_value_replaces(const CommandEvent& draw) {
+bool stencil_operation_value_replaces(const auto& draw) {
     const auto value = [&](std::uint32_t offset) { return optional_context(draw, offset); };
     if ((value(0x203u) & 6u) != 4u) return false;
     const auto depth_control = value(0x200u);
@@ -170,7 +170,7 @@ bool stencil_operation_value_replaces(const CommandEvent& draw) {
     const auto ops = value(0x10bu);
     return replaces(ops, value(0x10cu)) || ((depth_control & 0x80u) != 0u && replaces(ops >> 12u, value(0x10du)));
 }
-ShaderPixelStageInfo decode_pixel_context(const CommandEvent& draw, std::size_t header_input_count) {
+ShaderPixelStageInfo decode_pixel_context(const auto& draw, std::size_t header_input_count) {
     constexpr std::uint32_t input_control = 0x1b6u;
     constexpr std::uint32_t input_enable = 0x1b3u;
     constexpr std::uint32_t input_address = 0x1b4u;
@@ -266,7 +266,7 @@ std::size_t header_input_count(const Resource& header) {
     return value;
 }
 
-std::array<std::uint8_t, 8> export_mappings(const CommandEvent& draw) {
+std::array<std::uint8_t, 8> export_mappings(const auto& draw, bool indexed = false) {
     std::array<std::uint8_t, 8> mappings{};
     mappings.fill(0xe4u);
     const auto shader_mask = require_context(draw, 0x08fu);
@@ -297,7 +297,11 @@ std::array<std::uint8_t, 8> export_mappings(const CommandEvent& draw) {
         const bool known = (format == 10u && number == 0u) ||
                            (format == 5u && number == 7u) ||
                            (format == 12u && number == 7u);
-        if (!known || swap != 0u) throw std::runtime_error("unsupported_color_export_mapping");
+        // DecodeColorFormatRaw: the UNORM 10:10:10:2 and alternate
+        // BGRA8 formats carry their channel order in the attachment.
+        const bool indexed_identity = indexed && number == 0 &&
+            ((format == 9 && swap <= 1) || (format == 10 && swap == 1));
+        if (!indexed_identity && (!known || swap != 0u)) throw std::runtime_error("unsupported_color_export_mapping");
         mappings[index] = 0xe4u;
     }
     return mappings;
@@ -326,7 +330,7 @@ std::optional<ShaderFloatMode> fragment_float_mode(const Resource& header) {
     return std::nullopt;
 }
 
-void validate_vertex_route(const CommandEvent& draw) {
+void validate_vertex_route(const auto& draw) {
     const auto stages = require_context(draw, 0x2d5u);
     const auto primitive = draw.get(0xc000u + 0x242u);
     if (!primitive) throw std::runtime_error("missing_vertex_primitive_register");

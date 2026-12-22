@@ -3,7 +3,7 @@
 This optional offline tool reduces a real PS5S submission, selects its first draw,
 resolves Main/Vertex and Fragment programs, decodes captured vertex descriptors,
 and invokes the pinned AnyPS5 recompiler with bounded request memory.
-It uses the existing two-descriptor generic vertex range policy and fails closed
+The automatic draw path uses the two-descriptor vertex policy and fails closed
 when metadata or owned bytes are missing. It does not render a frame.
 
 Build with an existing x86_64 private compiler slice from AnyPS5
@@ -21,8 +21,9 @@ ANYPS5_NO_SHADER_CACHE=1 /private/tmp/first-draw-build/first_draw \
 spirv-val --target-env vulkan1.1 /private/path/vertex.spv
 ```
 
-The compiler slice must provide `libshader_recompiler_private.a`,
-`liblibc.dylib`, and the glslang SPIRV and glslang static libraries.
+The compiler slice must provide `libshader_recompiler_private.a` and the
+glslang SPIRV and glslang static libraries. For builds that require runtime
+symbols, supply `liblibc.dylib` in the same compiler build directory.
 The capture decoder is rebuilt from this checkout rather than imported from an
 unrelated build. The metadata mode never invokes the compiler. Compile errors
 return nonzero and retain the compiler diagnostic. Artifact paths are optional;
@@ -49,6 +50,37 @@ are packed as bytes starting at `memory_offset_dword * 4` in the stage push
 constants when push constants are present. A renderer must map that ABI and the
 descriptor arrays through its SPIR-V translator and verify backing ranges
 against the captured resources before issuing the draw.
+
+## Indexed queue export
+
+Run `first_draw --indexed-pair CAPTURE.ps5s DRAW_ORDINAL NEW_DIRECTORY`
+for a zero-based indexed draw in an offscreen submission. Only indexed
+draws advance the ordinal. Both stages use the same immutable register
+state and declared user banks. The adapter checks selected indices and
+reads vertex streams via the relocated primitive header and its semantic
+table. Required data must be present in the supplied capture. Unavailable
+state, missing bytes and unsupported fetch modes fail closed.
+
+The output filenames match paired export. The draw object records the
+selected index address, width in bytes, first index, count, base vertex,
+effective minimum and maximum, and instance count. The selected address
+already includes the first index offset. Do not apply that offset twice.
+Validate each module with `spirv-val` before translation. A successful
+compile does not validate texture contents, draw ordering or presentation.
+
+For independently validated vertex modules from the paired SIMD32 target,
+append `--simd32-vertex` to `translate_stage` after the other options. It
+checks a masked register update whose subgroup ballot tests each lane's
+own bit. The branch can use the local predicate only when all inactive
+results match the bypass values and the body has no observable side effects.
+Unproved ballots fail translation in this mode. Omit the option for other
+targets and for fragment stages.
+
+The input is the pre-submission snapshot. If an earlier operation in the
+queue writes a shader dependency, the execution path must resolve that
+version before using the compiled stages. Large color planes may reside in
+the stream's `ranges.bin` sidecar. Check both color and metadata extents
+before materializing compressed inputs.
 
 ## Ordered frame export and renderer contract
 

@@ -1,0 +1,169 @@
+#pragma once
+
+// Private first_draw adapter. The capture and linked stage storage outlive
+// both calls to Recompile, including the borrowed guest-memory views.
+namespace {
+ProgramObservation indexed_program(const SubmissionCapture& capture, const ps5::gpu::IndexedDrawStep& draw,
+                                   ps5::gpu::IndexedProgramStage stage) {
+    const auto p = ps5::gpu::bind_indexed_program(capture.resources, draw, stage);
+    return {p.entry, p.code_address, p.code.size(), p.header_address, p.header.size(),
+            &find_resource(capture, p.header_address), &find_resource(capture, p.code_address)};
+}
+
+// Byte sizes of the plain RDNA IrBufferFormat entries, before conversion
+// to floating-point or integer shader inputs. Reject non-buffer formats.
+Word attribute_size(Word format) {
+    if (!format || format > 77) throw std::runtime_error("unsupported_indexed_buffer_format");
+    if (format <= 6) return 1;
+    if (format <= 19) return 2;
+    if (format <= 61) return 4;
+    if (format <= 71) return 8;
+    return format <= 74 ? 12 : 16;
+}
+
+ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const PairPrograms& programs,
+                                     const IndexedSelection& draw, std::span<const ps5::gpu::Snapshot> memory) {
+    // AnyPS5 7251c7a8 ShaderInputState.cpp::DecodeVertexStageInfo. Each
+    // semantic can modify the format and byte offset of the same raw V#.
+    const auto tables = vertex_tables(programs.vertex, programs.vertex_users);
+    auto address = [](Address base, Address bytes) {
+        if (!base || base % 4) throw std::runtime_error("invalid_vertex_table");
+        ps5::gpu::check_resource_range(base, bytes);
+    };
+    address(tables.attrib_table, 4);
+    address(tables.buffer_table, 16);
+    ShaderVertexStageInfo info{};
+    info.fetchEmbedded = true;
+    info.fetchAttribReg = tables.attrib_reg;
+    info.fetchBufferReg = tables.buffer_reg;
+    info.paClVsOutCntl = require_context(draw, 0x207);
+    for (const auto& semantic : tables.semantics) {
+        if (semantic.static_vb_index || semantic.static_attribute)
+            throw std::runtime_error("unsupported_static_vertex_attribute");
+        const auto attrib = read_word(capture, tables.attrib_table + 4u * semantic.semantic);
+        const auto slot = attrib & 31u;
+        if (slot >= ShaderVertexStageInfo::MaxResources) throw std::runtime_error("vertex_buffer_index");
+        const auto descriptor = ps5::gpu::resource_range(tables.buffer_table + 16u * slot, 16, memory);
+        auto& fields = info.resources[info.resourcesNum].fields;
+        static_assert(sizeof(fields) == 16 && std::endian::native == std::endian::little);
+        std::memcpy(fields.data(), descriptor.data(), sizeof(fields));
+        const Address base = fields[0] | (Address(fields[1] & 0xffffu) << 32);
+        const auto stride = (fields[1] >> 16) & 0x3fffu;
+        const auto offset = (attrib >> 14) & 0xfffu;
+        const auto format = (attrib >> 5) & 0x1ffu;
+        if (format) {
+            const auto channels = (format & 3u) + 1u;
+            const auto selectors = 4u | ((channels > 1 ? 5u : 0u) << 3u) |
+                ((channels > 2 ? 6u : 0u) << 6u) | ((channels > 3 ? 7u : 1u) << 9u);
+            fields[3] = (fields[3] & ~0x7ffffu) | ((format >> 2) << 12) | selectors;
+        }
+        const auto bytes = attribute_size((fields[3] >> 12) & 127u);
+        const auto fetch = (attrib >> 26) & 1u;
+        // ResolveDraw starts the single instance at zero. Reject a nonzero
+        // compiler-reported offset before publishing either module below.
+        const Word first = fetch ? 0u : draw.minimum;
+        const Word last = fetch ? 0u : draw.maximum;
+        if (!base || (fields[1] >> 30) || !stride || last >= fields[2] ||
+            offset > stride || bytes > stride - offset)
+            throw std::runtime_error("invalid_indexed_vertex_extent");
+        ps5::gpu::check_resource_range(base, Address(fields[2]) * stride);
+        const auto adjusted = base + offset;
+        ps5::gpu::resource_range(adjusted + Address(first) * stride, Address(last - first) * stride + bytes, memory);
+        fields[0] = Word(adjusted);
+        fields[1] = (fields[1] & 0xffff0000u) | Word(adjusted >> 32);
+        auto& dst = info.resourcesDst[info.resourcesNum++];
+        dst.registerStart = semantic.hardware_mapping;
+        dst.registersNum = semantic.size_in_elements;
+        dst.attrId = semantic.semantic;
+        dst.fetchIndex = fetch;
+    }
+    return info;
+}
+
+int run_indexed_pair(const char* path, std::string_view selection, const char* pair_dir) {
+    std::size_t ordinal{};
+    const auto end = selection.data() + selection.size();
+    const auto parsed = std::from_chars(selection.data(), end, ordinal);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) throw std::runtime_error("invalid_indexed_draw_ordinal");
+    const std::filesystem::path dir(pair_dir);
+    if (std::filesystem::exists(dir)) throw std::runtime_error("pair_output_directory_exists");
+    const auto bytes = read_file(path);
+    const auto capture = ps5::gpu::decode_submission(bytes);
+    ps5::gpu::validate_submission(capture);
+    std::vector<ps5::gpu::Snapshot> snapshots;
+    std::vector<MemoryRegion> memory;
+    for (const auto& r : capture.resources) {
+        snapshots.push_back({r.address, r.bytes});
+        memory.push_back({r.address, std::as_bytes(std::span(r.bytes))});
+    }
+    const auto queue = ps5::gpu::CommandReducer{}.reduce_indexed(
+        {capture.commands.words, snapshots}, capture.commands.address);
+    std::size_t n = 0;
+    for (const auto& event : queue.steps) {
+        const auto* draw = std::get_if<ps5::gpu::IndexedDrawStep>(&event);
+        if (!draw || n++ != ordinal) continue;
+        const auto& packet = draw->indices;
+        auto reg = [&](Word key) { return ps5::gpu::register_value(draw->registers, key); };
+        const auto base = reg(0xc24a);
+        if (!base || *base > INT32_MAX || reg(0xc242) != 4u || reg(0xc24b).value_or(0u) || packet.count % 3)
+            throw std::runtime_error("unsupported_indexed_draw_state");
+        const auto raw = ps5::gpu::resource_range(packet.address, packet.bytes, snapshots);
+        const auto indices = ps5::gpu::effective_indices(raw, packet.width, *base);
+        const auto [minimum, maximum] = std::minmax_element(indices.begin(), indices.end());
+        const IndexedSelection selected{*draw, *base, *minimum, *maximum};
+        validate_vertex_route(selected);
+        const auto vs = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::primitive);
+        const auto ps = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::pixel);
+        const auto vs_users = ps5::gpu::graphics_users(*draw, true);
+        const auto ps_users = ps5::gpu::graphics_users(*draw, false);
+        const PairPrograms pair(vs, ps, vs_users.words, ps_users.words);
+        const auto vertex = indexed_vertex(capture, pair, selected, snapshots);
+        auto pixel = decode_pixel_context(selected, header_input_count(*ps.header_resource));
+        pixel.targetExportMapping = export_mappings(selected, true);
+
+        const GraphicsDrawParameters params{packet.address, packet.count, packet.width, 1u};
+        const GraphicsCompileContext vg{vs_users.first_sgpr, pair.linked, std::nullopt, std::nullopt, params, std::nullopt, false};
+        const GraphicsCompileContext pg{ps_users.first_sgpr, pair.linked, std::nullopt, std::nullopt, params, std::nullopt, false};
+        const GuestContext vc{(require_context(selected, 0x2d5u) & 0x00400000u) ? 32u : 64u,
+            vs_users.first_sgpr, pair.vertex_users, std::nullopt, std::nullopt, vertex, memory,
+            primitive_float_mode(*vs.header_resource, 0x08au), {}, {}};
+        const GuestContext pc{pixel.wave32 ? 32u : 64u, ps_users.first_sgpr, pair.fragment_users,
+            std::nullopt, pixel, std::nullopt, memory, fragment_float_mode(*ps.header_resource), {}, {}};
+        RequestMemoryView bounded(memory);
+        const auto compile = [&](const RecompileRequest& request) {
+            const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);
+            if (!runtime.readMemory || !runtime.accessible) throw std::runtime_error("bounded_runtime_callbacks_missing");
+            try {
+                return Recompile(request);
+            } catch (const std::exception& error) {
+                std::string_view text(error.what());
+                const char* stage = request.shader.stage == ShaderStage::Vertex ? "vertex" : "fragment";
+                throw std::runtime_error(std::string(stage) + "_compile_failed: " +
+                    std::string(text.substr(0, std::min<std::size_t>(text.find("RecompileRequest:"), 512))));
+            }
+        };
+        const auto vertex_result = compile({pair.linked[0].binary, vc, Target(), {0u, 0u, 0u, 124u}, vg, false});
+        // AnyPS5 Driver::FoldDrawOffsets can change the selected records
+        // after recompilation. Only publish if the proved ranges still apply.
+        for (const auto sgpr : {vertex_result.vertexOffsetSgpr, vertex_result.instanceOffsetSgpr}) {
+            if (sgpr < 0) continue;
+            const auto slot = Word(sgpr) - vs_users.first_sgpr;
+            if (slot >= vs_users.words.size() || vs_users.words[slot])
+                throw std::runtime_error("unsupported_indexed_shader_offset");
+        }
+        const auto pixel_result = compile({pair.linked[1].binary, pc, Target(), {0u, 0u, 0u, 128u}, pg, false});
+        write_module(nullptr, vertex_result);
+        write_module(nullptr, pixel_result);
+        const auto hash = sha256(std::as_bytes(std::span(bytes)));
+        if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
+        write_module((dir / "vertex.spv").c_str(), vertex_result);
+        write_metadata((dir / "vertex.json").c_str(), vertex_result, selected, capture, hash, pair.linked[0].binary);
+        write_module((dir / "fragment.spv").c_str(), pixel_result);
+        write_metadata((dir / "fragment.json").c_str(), pixel_result, selected, capture, hash, pair.linked[1].binary);
+        std::printf("mode=indexed_pair ordinal=%zu packet_word_offset=%zu index_count=%u index_width=%u compile_success=1\n",
+                    ordinal, packet.draw_offset, packet.count, packet.width);
+        return 0;
+    }
+    throw std::runtime_error("indexed_draw_ordinal_out_of_range");
+}
+}

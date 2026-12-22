@@ -53,6 +53,6 @@ foreach(component RdnaDecoder ControlFlow IntermediateRepresentation Translation
   target_include_directories(${tool} PRIVATE "${ANYPS5_ROOT}/core/shader/recompiler/${component}/include")
 endforeach()
 target_link_libraries(${tool} PRIVATE capture "${ANYPS5_BUILD}/libshader_recompiler_private.a" "${ANYPS5_BUILD}/3rdparty/glslang/SPIRV/libSPIRV.a" "${ANYPS5_BUILD}/3rdparty/glslang/glslang/libglslang.a")
-if(NOT ARCHIVE_SPIRV_ONLY)
+if(NOT ARCHIVE_SPIRV_ONLY AND EXISTS "${ANYPS5_BUILD}/liblibc.dylib")
   target_link_libraries(first_draw PRIVATE "${ANYPS5_BUILD}/liblibc.dylib")
 endif()
