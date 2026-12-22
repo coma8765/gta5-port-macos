@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -32,6 +33,37 @@ class CacheTest(unittest.TestCase):
 
     def cache(self, version="v1"):
         return ArtifactCache(self.root, {"compiler": version}, self.resources, [self.script])
+
+    def test_reuse_namespace_with_independent_roots_and_counters(self):
+        namespace = ArtifactCache.namespace({"compiler": "v1"}, self.resources, [self.script])
+        with patch.object(ArtifactCache, "namespace", side_effect=AssertionError):
+            same = ArtifactCache.from_namespace(self.root, namespace)
+            fresh = ArtifactCache.from_namespace(self.tmp / "cold", namespace)
+        self.assertEqual(same.directory, self.initial.directory)
+        self.assertTrue(same.restore(self.inputs, self.outputs))
+        self.assertFalse(fresh.restore(self.inputs, self.outputs))
+        self.assertEqual((same.hits, same.misses), (1, 0))
+        self.assertEqual((fresh.hits, fresh.misses), (0, 1))
+
+    def test_invalid_namespace_rejected_before_creating_directories(self):
+        root = self.tmp / "unused"
+        for identity in (None, "", "a" * 63, "a" * 65, "../" + "a" * 61, "G" * 64):
+            with self.assertRaisesRegex(ValueError, "invalid_metal_cache_identity"):
+                ArtifactCache.from_namespace(root, identity)
+        self.assertFalse(root.exists())
+
+    def test_parallel_header_identity(self):
+        for i in range(17):
+            (self.resources / str(i)).write_bytes(bytes([i]))
+        identity = self.cache().directory
+        self.assertEqual(identity, self.cache().directory)
+        for i in range(17):
+            path = self.resources / str(i)
+            info = path.stat()
+            path.write_bytes(b"x")
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertNotEqual(identity, self.cache().directory)
+            path.write_bytes(bytes([i]))
 
     def test_shared_instance_counts_parallel_hits_and_misses(self):
         def restore(index):

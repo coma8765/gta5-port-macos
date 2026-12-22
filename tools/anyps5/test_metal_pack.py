@@ -1,20 +1,109 @@
 """Verify the pack, both stages and each linked library against its source frame."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 from threading import Barrier
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from frame_manifest import sha
+import metal_pack
+from metal_pack_verify import check_symbols, verify_pack
 from metal_pack import (check_varyings, constant_storage_address_space, inline_precise_arithmetic,
-                        json_bytes, prepare_stages, push_dwords, readonly_fragment_modules)
+                        prepare_stages, push_dwords, readonly_fragment_modules)
+
+
+class CompilerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.request = tuple(self.root / name for name in ("capture", "frame", "pack", "cache"))
+        self.helper = self.root / "translate"
+        for name in ("translate", "metal", "metallib", "spirv-val", "spirv-as", "spirv-dis"):
+            (self.root / name).write_text(name)
+        self.resources = self.root / "resources"
+        self.resources.mkdir()
+        (self.resources / "metal_stdlib").write_text("headers")
+
+        def identify(tool, flag):
+            return {"--revision": metal_pack.CROSS_REVISION, "--version": "1",
+                    "-print-resource-dir": str(self.resources)}[flag]
+
+        commands = patch("metal_pack.run", side_effect=identify)
+        commands.start()
+        self.addCleanup(commands.stop)
+        self.worker = metal_pack.MetalCompiler(self.helper, self.root, self.root, jobs=2)
+
+    def test_standalone_identity_rechecks_tools_and_resources(self):
+        def identify(cached):
+            return metal_pack._identify(*self.worker.tools, True, True, True, 2, cached)
+
+        tools, namespace = identify(True)
+        self.assertEqual(identify(False), (tools, None))
+        (self.resources / "metal_stdlib").write_text("changed")
+        updated, new_namespace = identify(True)
+        self.assertEqual(updated, tools)
+        self.assertNotEqual(new_namespace, namespace)
+        self.helper.write_text("updated")
+        updated, namespace = identify(True)
+        self.assertNotEqual(tools["translator_sha256"], updated["translator_sha256"])
+        self.assertNotEqual(namespace, new_namespace)
+
+    def test_headers_only_compile_standard_includes(self):
+        directory = self.root / "private"
+        with patch("metal_pack.run") as run:
+            self.worker.prepare_headers(directory)
+        source = directory / "headers.metal"
+        self.assertEqual(source.read_text(), "#include <metal_stdlib>\n#include <simd/simd.h>\n")
+        self.assertEqual(directory.stat().st_mode & 0o077, 0)
+        self.assertEqual(self.worker.headers, (directory / "standard.pch").resolve())
+        run.assert_called_once_with(self.root / "metal", f"-std={metal_pack.METAL_STANDARD}",
+                                    "-fno-modules", "-x", "metal-header", source, "-o", directory / "standard.pch")
+        with patch("metal_pack._pack") as build, patch("metal_pack_verify.verify_pack"):
+            build.return_value = (0, SimpleNamespace(hits=0, misses=3))
+            self.worker.build_verified(*self.request)
+        self.assertEqual(build.call_args.kwargs["headers"], self.worker.headers)
+        self.assertFalse(build.call_args.kwargs["single_use"])
+
+    @patch("metal_pack_verify.verify_pack")
+    @patch("metal_pack._pack")
+    def test_header_failure_leaves_plain_compile_available(self, build, verify):
+        with patch("metal_pack.run", side_effect=ValueError("precompile failed")):
+            with self.assertRaisesRegex(ValueError, "precompile failed"):
+                self.worker.prepare_headers(self.root / "private")
+        build.return_value = (0, SimpleNamespace(hits=2, misses=3))
+        self.assertEqual(self.worker.build_verified(*self.request), (2, 3))
+        self.assertIsNone(build.call_args.kwargs["headers"])
+        self.assertTrue(build.call_args.kwargs["single_use"])
+        capture, frame, output, _ = self.request
+        verify.assert_called_once_with(output, capture, frame, self.root / "metal-nm", self.root / "air-validate", 2)
+
+    @patch("metal_pack_verify.verify_pack")
+    @patch("metal_pack._pack")
+    def test_worker_rejects_incomplete_or_unverified_results(self, build, verify):
+        build.return_value = (3, None)
+        with self.assertRaisesRegex(ValueError, "incomplete_metal_pack"):
+            self.worker.build_verified(*self.request)
+        verify.assert_not_called()
+        build.return_value = (0, SimpleNamespace(hits=0, misses=1))
+        verify.side_effect = ValueError("invalid library")
+        with self.assertRaisesRegex(ValueError, "invalid library"):
+            self.worker.build_verified(*self.request)
 
 
 class SchedulingTests(unittest.TestCase):
+    def test_batched_symbols_are_checked_per_library(self):
+        libraries = [Path("a:b c.metallib"), Path("d.metallib")]
+        symbols = [f"{path}: 0000 T {entry}_main" for path in libraries for entry in ("vertex", "fragment")]
+        check_symbols(libraries, "\n".join(symbols))
+        # The union still contains both entries when one library is incomplete.
+        with self.assertRaisesRegex(ValueError, "d.metallib"):
+            check_symbols(libraries, "\n".join(symbols[:-1]))
+
     def test_distinct_stages_overlap_and_duplicates_are_not_compiled_twice(self):
         draws = [{"vertex": {"module": "a.spv", "module_sha256": "a"},
                   "fragment": {"module": "b.spv", "module_sha256": "b"}},
@@ -113,97 +202,6 @@ class AbiTests(unittest.TestCase):
         guest = dict(location=0, source_location=0, custom=False, flat=True, per_vertex=False)
         with self.assertRaisesRegex(ValueError, "incompatible_guest_interpolation_location_0"):
             check_varyings({"outputs": [item]}, {"inputs": [item]}, [guest])
-
-
-def verify_pack(directory, capture_path, frame_path, metal_nm, validator, jobs=4):
-    if not __debug__:
-        raise RuntimeError("metal_pack_verification_requires_assertions")
-    capture_sha = sha(capture_path.read_bytes())
-    frame_bytes = frame_path.read_bytes()
-    frame = json.loads(frame_bytes)
-    pack = json.loads((directory / "pack.json").read_bytes())
-    frame_sha = sha(frame_bytes)
-    assert frame["capture_sha256"] == pack["capture_sha256"] == capture_sha
-    assert pack["source_frame_sha256"] == frame_sha
-    assert pack["toolchain_sha256"] == sha(json_bytes(pack["toolchain"]))
-    assert pack["bound"] is pack["rendered"] is pack["presented"] is False
-    assert pack["draw_count"] == len(pack["draws"]) == len(frame["draws"])
-    tested = set()
-    stages = set()
-    linked_count = 0
-    for row, source in zip(pack["draws"], frame["draws"]):
-        for name in ("ordinal", "packet_word_offset", "vertex_count", "first_vertex"):
-            assert row[name] == source[name]
-        assert row["source_status"] == source["status"]
-        assert row["input_diagnostics"] == source["missing_or_unsupported_inputs"]
-        if "barycentric_lowering" in row:
-            rule = row["barycentric_lowering"]
-            assert rule["vertex_start"] == source["first_vertex"]
-            assert rule["vertex_count"] == source["vertex_count"]
-            assert rule["kind"] == "perspective_triangle_list_basis"
-            assert rule["interpolation"] == "center_perspective"
-            if pack["toolchain"]["barycentric_lowering"] == "perspective_triangle_list_phase_v1":
-                assert rule["basis_offset"] == source["first_vertex"] % 3
-        stages.update(row.get("unlowered_stage_keys", []))
-        for stage in ("vertex", "fragment"):
-            result = row[stage]
-            if "translation_key" in result:
-                stages.add(result["translation_key"])
-            if result["status"] != "translated":
-                continue
-            producer = source[stage]
-            reflection = frame_path.parent / producer["reflection"]
-            assert result["reflection_path"] == producer["reflection"]
-            assert result["reflection_sha256"] == sha(reflection.read_bytes())
-            assert result["module_sha256"] == producer["module_sha256"]
-            assert result["request_sha256"] == producer["request_sha256"]
-            assert result["guest_entry"] == producer["guest_entry"]
-            for role in ("msl", "air", "abi"):
-                assert result[f"{role}_sha256"] == sha((directory / result[f"{role}_path"]).read_bytes())
-            assert result["binding_remap"] == json.loads((directory / result["abi_path"]).read_bytes())
-            if "barycentric_lowering" in row:
-                spv = (directory / result["translated_spirv_path"]).read_bytes()
-                assert sha(spv) == result["translated_spirv_sha256"] != producer["module_sha256"]
-
-        if "pair_id" not in source:
-            assert row["status"] == "unavailable" and "metal_translation_manifest" not in row
-            continue
-        assert row["pair_id"] == source["pair_id"]
-        assert row["metal_translation_manifest"] == source["metal_translation_manifest"]
-        sidecar_bytes = (directory / row["metal_translation_manifest"]).read_bytes()
-        assert sha(sidecar_bytes) == row["metal_translation_manifest_sha256"]
-        sidecar = json.loads(sidecar_bytes)
-        assert sidecar["source_frame_sha256"] == frame_sha and sidecar["capture_sha256"] == capture_sha
-        assert sidecar["pair_id"] == row["pair_id"] and sidecar["toolchain_sha256"] == pack["toolchain_sha256"]
-        assert sidecar["status"] == row["status"]
-        assert sidecar.get("barycentric_lowering") == row.get("barycentric_lowering")
-        if row["status"] == "unavailable":
-            assert "reason" in sidecar and "artifact_path" not in sidecar
-            continue
-
-        linked_count += 1
-        library = directory / sidecar["artifact_path"]
-        digest = sha(library.read_bytes())
-        assert digest == sidecar["artifact_sha256"]
-        for stage in ("vertex", "fragment"):
-            abi = sidecar[stage]
-            assert abi["artifact_path"] == sidecar["artifact_path"] and abi["artifact_sha256"] == digest
-            for role in ("entry_point", "binding_remap", "request_sha256", "module_sha256", "translation_key"):
-                assert abi[role] == row[stage][role]
-            for role in ("translated_spirv_path", "translated_spirv_sha256"):
-                assert abi.get(role) == row[stage].get(role)
-        tested.add(library)
-    def check_library(library):
-        symbols = subprocess.run([metal_nm, library], check=True, capture_output=True, text=True).stdout
-        assert {"vertex_main", "fragment_main"} <= {line.split()[-1] for line in symbols.splitlines() if line}
-        subprocess.run([validator, library], check=True)
-
-    with ThreadPoolExecutor(max_workers=jobs) as workers:
-        list(workers.map(check_library, sorted(tested)))
-    assert len(stages) == pack["unique_stage_attempts"]
-    assert len(tested) == pack["unique_linked_libraries"]
-    assert linked_count == pack["translated_pairs"]
-    print(f"verified {pack['draw_count']} rows, {linked_count} linked pairs and {len(tested)} Metal libraries")
 
 
 def main():

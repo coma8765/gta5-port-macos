@@ -54,6 +54,22 @@ class ShaderPerfTests(unittest.TestCase):
         after["rows"][0]["cold_ms"] = 400
         self.assertEqual(perf.compare(report(), after), ["aw cold_ms p95 200 -> 400"])
 
+    def test_worker_timings_preserve_cold_gate(self):
+        worker = report()
+        for row in worker["rows"][:13]:
+            row.update(worker_cold_ms=100, worker_setup_ms=250)
+        self.assertEqual(perf.compare(report(), worker), [])
+        with self.assertRaisesRegex(ValueError, "missing worker"):
+            perf.compare(worker, report())
+        changed = copy.deepcopy(worker)
+        changed["rows"][0]["worker_cold_ms"] = 150
+        self.assertEqual(perf.compare(worker, changed), ["aw worker_cold_ms p95 100 -> 150"])
+        changed["rows"][0]["cold_ms"] = 400
+        self.assertEqual(perf.compare(report(), changed), ["aw cold_ms p95 200 -> 400"])
+        changed["rows"][0].pop("worker_setup_ms")
+        with self.assertRaisesRegex(ValueError, "worker_setup_ms"):
+            perf.validate(changed["rows"])
+
     def test_platform_change(self):
         after = report()
         after["profile"]["version"] = 2

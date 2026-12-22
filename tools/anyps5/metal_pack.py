@@ -297,32 +297,26 @@ def prepare_stages(draws, translate, jobs):
             future.result()
 
 
-def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
-         inline_precise=True, constant_fragment_buffers=True, artifact_cache_dir=None,
-         scalar_regions=True, jobs=4):
-    require(1 <= jobs <= 8, "invalid_metal_jobs")
-    capture_data = capture.read_bytes()
-    frame_bytes = frame.read_bytes()
-    frame_data = json.loads(frame_bytes)
-    require(frame_data["capture_sha256"] == sha(capture_data), "capture_digest_mismatch")
-    require(frame_data["compiler_revision"] == PRODUCER_REVISION and frame_data["spirv_target"] == "vulkan1.1",
-            "unsupported_shader_producer")
+def _identify(helper, validator, metal, metallib, assembler, disassembler, inline_precise,
+              constant_fragment_buffers, scalar_regions, jobs, cached):
     with ThreadPoolExecutor(max_workers=jobs) as workers:
         revision = workers.submit(run, helper, "--revision")
         metal_version = workers.submit(run, metal, "--version")
         library_version = workers.submit(run, metallib, "--version")
-        if artifact_cache_dir is not None:
+        if cached:
             resources = workers.submit(run, metal, "-print-resource-dir")
+        files = {"translator": helper, "validator": validator, "metal": metal, "metallib": metallib}
+        if assembler is not None:
+            files.update(spirv_assembler=assembler, spirv_disassembler=disassembler)
+        # Overlap reading tool binaries with the version probes.
+        digests = workers.map(lambda path: sha(path.read_bytes()), files.values())
+        toolchain = {f"{name}_sha256": value for name, value in zip(files, digests)}
         require(revision.result() == CROSS_REVISION, "unexpected_spirv_cross_revision")
 
-    toolchain = {"spirv_cross_revision": CROSS_REVISION, "translator_sha256": sha(helper.read_bytes()),
-                 "validator_sha256": sha(validator.read_bytes()), "metal_sha256": sha(metal.read_bytes()),
-                 "metallib_sha256": sha(metallib.read_bytes()), "metal_version": metal_version.result(),
-                 "metallib_version": library_version.result(), "standard": METAL_STANDARD,
-                 "resource_mode": "discrete"}
+    toolchain.update(spirv_cross_revision=CROSS_REVISION, metal_version=metal_version.result(),
+                     metallib_version=library_version.result(), standard=METAL_STANDARD,
+                     resource_mode="discrete")
     if assembler is not None:
-        toolchain["spirv_assembler_sha256"] = sha(assembler.read_bytes())
-        toolchain["spirv_disassembler_sha256"] = sha(disassembler.read_bytes())
         toolchain["barycentric_lowering"] = "perspective_triangle_list_phase_v1"
     if inline_precise:
         toolchain["precise_arithmetic"] = "inline_no_contraction_v2"
@@ -330,15 +324,76 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
         toolchain["fragment_storage"] = "constant_readonly_v1"
     if scalar_regions and inline_precise:
         toolchain["scalar_regions"] = "guarded_binary32_v2"
+    if not cached:
+        return toolchain, None
+    from metal_artifact_cache import ArtifactCache
+    source = Path(__file__).resolve()
+    namespace = ArtifactCache.namespace(toolchain, Path(resources.result()),
+        [source, source.with_name("barycentric.py"), source.with_name("frame_manifest.py"),
+         source.with_name("metal_artifact_cache.py"), source.with_name("metal_regions.py"),
+         source.with_name("metal_ranges.py")])
+    return toolchain, namespace
+
+
+class MetalCompiler:
+    """One worker with fixed, immutable compiler installation and environment."""
+
+    def __init__(self, helper, spirv_bin, metal_bin, jobs=8):
+        require(1 <= jobs <= 8, "invalid_metal_jobs")
+        self.jobs = jobs
+        self.bin = metal_bin
+        self.tools = (helper, spirv_bin / "spirv-val", metal_bin / "metal", metal_bin / "metallib",
+                      spirv_bin / "spirv-as", spirv_bin / "spirv-dis")
+        self.identity = _identify(*self.tools, True, True, True, jobs, True)
+        self.headers = None
+
+    def prepare_headers(self, directory):
+        """Build only the standard library in a new, private worker directory."""
+        directory.mkdir(mode=0o700)
+        source = directory / "headers.metal"
+        source.write_text("#include <metal_stdlib>\n#include <simd/simd.h>\n")
+        run(self.bin / "metal", f"-std={METAL_STANDARD}", "-fno-modules",
+            "-x", "metal-header", source, "-o", directory / "standard.pch")
+        self.headers = (directory / "standard.pch").resolve()
+
+    def build_verified(self, capture, frame, output, cache):
+        from metal_pack_verify import verify_pack
+        status, artifacts = _pack(capture, frame, output, *self.tools, artifact_cache_dir=cache,
+                                  jobs=self.jobs, identity=self.identity, headers=self.headers,
+                                  single_use=self.headers is None)
+        require(status == 0, "incomplete_metal_pack")
+        verify_pack(output, capture, frame, self.bin / "metal-nm", self.bin / "air-validate", self.jobs)
+        return artifacts.hits, artifacts.misses
+
+
+def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
+         inline_precise=True, constant_fragment_buffers=True, artifact_cache_dir=None,
+         scalar_regions=True, jobs=4):
+    return _pack(capture, frame, output, helper, validator, metal, metallib, assembler, disassembler,
+                 inline_precise, constant_fragment_buffers, artifact_cache_dir, scalar_regions, jobs)[0]
+
+
+def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None,
+         inline_precise=True, constant_fragment_buffers=True, artifact_cache_dir=None,
+         scalar_regions=True, jobs=4, identity=None, headers=None, single_use=False):
+    require(1 <= jobs <= 8, "invalid_metal_jobs")
+    capture_data = capture.read_bytes()
+    frame_bytes = frame.read_bytes()
+    frame_data = json.loads(frame_bytes)
+    require(frame_data["capture_sha256"] == sha(capture_data), "capture_digest_mismatch")
+    require(frame_data["compiler_revision"] == PRODUCER_REVISION and frame_data["spirv_target"] == "vulkan1.1",
+            "unsupported_shader_producer")
+    toolchain, namespace = identity or _identify(
+        helper, validator, metal, metallib, assembler, disassembler, inline_precise,
+        constant_fragment_buffers, scalar_regions, jobs, artifact_cache_dir is not None)
     toolchain_sha = sha(json_bytes(toolchain))
     artifact_cache = None
     if artifact_cache_dir is not None:
         from metal_artifact_cache import ArtifactCache
-        source = Path(__file__).resolve()
-        artifact_cache = ArtifactCache(artifact_cache_dir, toolchain, Path(resources.result()),
-                                       [source, source.with_name("barycentric.py"), source.with_name("frame_manifest.py"),
-                                        source.with_name("metal_artifact_cache.py"), source.with_name("metal_regions.py"),
-                                        source.with_name("metal_ranges.py")])
+        if headers or single_use:
+            mode = "standard-pch-v1" if headers else "no-modules-v1"
+            namespace = sha(json_bytes([namespace, mode]))
+        artifact_cache = ArtifactCache.from_namespace(artifact_cache_dir, namespace)
     with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
         snapshot = Path(scratch)
         snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
@@ -392,14 +447,17 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                 remap = stage_abi(bindings, source_text)
                 save_json(abi, remap)
                 if not restored:
-                    def compile_air(modules):
+                    def compile_air(modules, flags=()):
                         return run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={modules}",
-                                   "-c", msl, "-o", air)
+                                   *flags, "-c", msl, "-o", air)
 
                     try:
-                        result_log = compile_air(cache)
+                        flags = ["-fno-modules"] if single_use else []
+                        if headers:
+                            flags = ["-fno-modules", "-include-pch", headers]
+                        result_log = compile_air(cache, flags)
                     except ValueError:
-                        if not artifact_cache:
+                        if not (artifact_cache or flags):
                             raise
                         # Corrupt or outdated compiler-owned headers must not
                         # strand a valid shader. Leave concurrent users alone.
@@ -505,9 +563,13 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
                     if lowering is not None:
                         row["unlowered_stage_keys"] = [row[stage]["translation_key"] for stage in STAGES]
                         row["barycentric_lowering"] = sidecar["barycentric_lowering"] = lowering
-                        for stage in STAGES:
-                            row[stage] = make_stage(stage, lowering)
-                            require(row[stage]["status"] == "translated", "barycentric_stage_translation_unavailable")
+                        # Lowered recipes include the stage. Join both writers before
+                        # advancing to another draw that may reuse either recipe.
+                        with ThreadPoolExecutor(max_workers=min(jobs, 2)) as workers:
+                            results = list(workers.map(lambda stage: make_stage(stage, lowering), STAGES))
+                        for stage, result in zip(STAGES, results):
+                            row[stage] = result
+                            require(result["status"] == "translated", "barycentric_stage_translation_unavailable")
                     check_varyings(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
                                    reflections["fragment"]["fragment_parameters"], lowering)
                     key = tuple(row[stage]["translation_key"] for stage in STAGES)
@@ -562,7 +624,7 @@ def pack(capture, frame, output, helper, validator, metal, metallib, assembler=N
               f"stage_attempts={len(stage_cache)} linked_libraries={linked}")
         if artifact_cache:
             print(f"Metal artifact cache hits={artifact_cache.hits} misses={artifact_cache.misses}")
-        return 0 if rows and translated == len(rows) else 3
+        return (0 if rows and translated == len(rows) else 3), artifact_cache
 
 
 def main():
@@ -572,6 +634,10 @@ def main():
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=4,
                         help="Concurrent compiler processes per pack (default 4, 1 for serial)")
     parser.add_argument("--artifact-cache", type=Path, help="Private directory for reusable verified compiler artifacts")
+    parser.add_argument("--verify", action="store_true",
+                        help="Check the resulting pack, entry points and AIR in this process")
+    parser.add_argument("--single-use", action="store_true",
+                        help="Avoid building reusable modules for an empty one-shot cache")
     parser.add_argument("--metal", type=Path)
     parser.add_argument("--metallib", type=Path)
     parser.add_argument("--spirv-as", type=Path, help="Enable verified triangle-list barycentric lowering")
@@ -588,15 +654,21 @@ def main():
         metal = args.metal or Path(run("xcrun", "--find", "metal"))
         metallib = args.metallib or metal.with_name("metallib")
         require((args.spirv_as is None) == (args.spirv_dis is None), "supply_both_spirv_assembly_tools")
-        return pack(args.capture, args.frame, args.output.resolve(), args.helper.resolve(),
-                    args.validator.resolve(), metal.resolve(), metallib,
-                    args.spirv_as.resolve() if args.spirv_as else None,
-                    args.spirv_dis.resolve() if args.spirv_dis else None,
-                    inline_precise=args.inline_precise_metal_ops,
-                    constant_fragment_buffers=args.constant_fragment_buffers,
-                    scalar_regions=args.scalar_regions,
-                    artifact_cache_dir=args.artifact_cache, jobs=args.jobs)
-    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
+        status, _ = _pack(
+            args.capture, args.frame, args.output.resolve(), args.helper.resolve(),
+            args.validator.resolve(), metal.resolve(), metallib,
+            args.spirv_as.resolve() if args.spirv_as else None,
+            args.spirv_dis.resolve() if args.spirv_dis else None,
+            inline_precise=args.inline_precise_metal_ops,
+            constant_fragment_buffers=args.constant_fragment_buffers,
+            scalar_regions=args.scalar_regions,
+            artifact_cache_dir=args.artifact_cache, jobs=args.jobs, single_use=args.single_use)
+        if args.verify and status == 0:
+            from metal_pack_verify import verify_pack
+            verify_pack(args.output.resolve(), args.capture, args.frame, metal.with_name("metal-nm"),
+                        metal.with_name("air-validate"), args.jobs)
+        return status
+    except (AssertionError, RuntimeError, ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"metal_pack_error={error}", file=sys.stderr)
         return 1
 
