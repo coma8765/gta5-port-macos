@@ -35,6 +35,19 @@ class BlockProfile(unittest.TestCase):
         self.assertEqual(r["hot"][0]["samples"], 2)
         self.assertEqual(r["hot"][0]["arm64"][0]["pc"], "0x1010")
 
+    @patch.object(profile, "disassemble", lambda pc, data: [(pc, "nop")])
+    def test_same_entry_recompiled_at_same_base(self):
+        stream = StringIO("fex-block-v2\t7\nregion\t1000\ta0\t1\n"
+                          "10\t1\tBlockEntry\t1f2003d5\n"
+                          "region\t1000\ta0\t2\n10\t1\tBlockEntry\t1f2003d5\n"
+                          "14\t1\tCheckedTLB\t1f2003d5\n")
+        profile.line(stream)
+        ns = Counter({0x1010: 1000000, 0x1015: 2000000})
+        r = profile.rank(stream, ns, Counter(ns.keys()), 1, 2)
+        self.assertEqual(r["excluded_ms_frame"], {"ambiguous": 1})
+        self.assertEqual(r["hot"][0]["publication"], 2)
+        self.assertEqual([x["sampled_ms_frame"] for x in r["hot"][0]["arm64"]], [0, 2])
+
     def test_incomplete(self):
         for data in ("", "0\t1\tA\t00\n", "0\t1\tA\t12345678"):
             with self.assertRaises(ValueError):

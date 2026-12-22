@@ -934,7 +934,14 @@ on-CPU milliseconds per frame and inclusive FEX elapsed milliseconds measure
 different quantities. Do not normalize one to force agreement with the other.
 A 25% category reduction is a sensitivity scenario, not a projected gain.
 
-Each region has a guest entry and host base. Positive block IDs are FEX IR
+Each region has a guest entry, host base and publication number in map
+order. Recompiling at the same base produces a separate listing. Samples
+covered by more than one publication remain ambiguous. The private JSON
+also contains addresses and disassembly. Share only sanitized aggregates.
+
+`BlockEntry` can include a deferred branch from the previous block and
+suspend checks. It measures an emission range, not just the prologue.
+Positive block IDs are FEX IR
 block IDs plus one, not guest addresses. Zero groups shared exit paths.
 Listings capture publication-time ARM64 bytes before runtime link edits.
 Emitter categories are heuristic and a sample can land after the causal

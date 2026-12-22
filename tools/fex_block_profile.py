@@ -28,6 +28,9 @@ def line(stream):
 
 
 def regions(stream):
+    # The same guest entry and host base can recur after code cache reuse.
+    # Number publications in file order so both passes select the same bytes.
+    publication = 0
     while True:
         header = stream.readline()
         if not header:
@@ -37,6 +40,7 @@ def regions(stream):
         if (tag != "region" or not header.endswith("\n") or count < 0
                 or base % 4 or not 0 < base < 2**64 or not 0 <= entry < 2**64):
             raise ValueError("bad region header")
+        publication += 1
         end = base
         for _ in range(count):
             offset, block, op, data = line(stream)
@@ -46,7 +50,7 @@ def regions(stream):
                     or len(code) % 4 or start + len(code) > 2**64):
                 raise ValueError("invalid or overlapping emission")
             end = start + len(code)
-            yield (entry, base, block), start, op, code
+            yield (entry, base, block, publication), start, op, code
 
 
 def sample_weights(path, pid, tid, begin, end):
@@ -143,7 +147,7 @@ def rank(stream, ns, counts, frames, top):
             listing[key].append((start, op, code))
     result = []
     for key, weight in hot:
-        entry, base, block = key
+        entry, base, block, publication = key
         asm = []
         for start, op, code in listing[key]:
             for addr, text in disassemble(start, code):
@@ -153,6 +157,7 @@ def rank(stream, ns, counts, frames, top):
                            if owner.get(pc) == (key, op))
                 asm.append(dict(pc=hex(addr), ir=op, asm=text, sampled_ms_frame=cost/scale))
         result.append(dict(guest_region=hex(entry), host_base=hex(base), ir_block=block,
+                           publication=publication,
                            samples=hits[key], sampled_ms_frame=weight/scale, arm64=asm))
     # A sensitivity calculation, never an assertion that this work can be removed.
     scenarios = {k: v * 0.25 / scale for k, v in categories.most_common()}
