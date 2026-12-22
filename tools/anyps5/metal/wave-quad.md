@@ -8,24 +8,33 @@ execute_draw --wave-quad 60 --plans fragment.spv
 execute_draw --wave-quad 60 vertex.spv fragment.spv resources > pixels.bin
 ```
 
-The diagnostic draws one aligned 2×2 raster quad per render pass and
-preserves the 8×8 attachments between passes. Each quad forms a **separate
-guest wave** with 60 inactive lanes plus any uncovered samples. The first
-guest lane can be 0, 4, …, 60. At the API boundary pass the same base as
-the optional final argument of `bridge::prepare` for the fragment only.
-The default path still rejects unproven subgroup behavior.
+Each aligned 2×2 raster quad forms a **separate guest wave** with 60
+inactive lanes plus any uncovered samples. The first guest lane can be
+0, 4, …, 60. Pass the same base to `bridge::prepare` for the fragment
+only. The default draw still rejects unproven subgroup behavior.
 
-The translation assigns guest lanes in raster order from integer pixel
-coordinates. It reconstructs each guest ballot bit with an independent
-predicate vote excluding helper invocations. Both low and high words are
-supported. The least-significant set bit scan uses the occupied word.
+For eligible modules the bridge draws all 16 quads in one 8×8 pass.
+It assigns guest lanes by integer pixel parity. Each live invocation
+contributes its predicate bit at the guest offset within its word. Metal
+`quad_or` combines those bits inside each raster quad. Helper invocations
+contribute zero. Both low and high words are supported. The least-significant
+set bit scan uses the occupied word.
+
+Use `--wave-quad-reference BASE` or set the final `reference` parameter of
+`prepare` to true for the original 16 scissored passes, one vote per bit.
+The bridge also keeps that route when independent execution is uncertain,
+including shared stores. Raster derivatives remain in the fragment stage.
+Vertex stages with possible shared writes also retain
+16 draws to preserve the number of vertex invocations. Use the
+[dense probe](dense_fragment.md) only for fully covered 64-lane inputs.
+
 For recognized packed quad permutations and first-active-lane reads,
-each source contributes its value to a subgroup OR and other lanes
+each source contributes its value to a quad-local OR and other lanes
 contribute zero. The shader selects among these gathered values using
 its original guest index. Unrecognized shuffle indices fail translation.
 
 The host must execute the raster quad together. Run the generated
-`metal.wave_quad` test before interpreting results. It checks full and
+`metal.wave_quad` test before interpreting results. It compares both paths for full and
 partially covered quads, masks, permutation, first-active reads and both
 guest words at bases 0, 28, 32 and 60. As with SPIR-V, a shuffle from an
 inactive invocation has undefined results. Use inputs where required

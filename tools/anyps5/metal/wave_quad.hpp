@@ -5,14 +5,12 @@
 #include <stdexcept>
 #include <vector>
 #include <unordered_map>
+#include "quad_profile.hpp"
 
 namespace bridge {
-// Trusted, validated logical modules only. Each pass has one aligned raster
-// quad, mapped to an explicitly selected quartet of a sparse guest wave64.
-// Compute the logical lane from pixel parity, never from Metal's SIMD order.
-// Each guest bit votes separately, so no assumption about native ballot bit
-// order, word boundaries or helper lane participation enters the guest mask.
-inline std::vector<uint32_t> wave_quad(std::span<const uint32_t> words, unsigned base) {
+// Each aligned raster quad maps to its own sparse guest wave64. Compute
+// guest lanes from pixel parity, independently of Metal SIMD lane order.
+inline std::vector<uint32_t> wave_quad(std::span<const uint32_t> words, unsigned base, bool packed = false) {
     using namespace spv;
     using Id = uint32_t;
     auto check = [](bool ok) { if (!ok) throw std::runtime_error("unsupported wave quad profile"); };
@@ -138,7 +136,7 @@ inline std::vector<uint32_t> wave_quad(std::span<const uint32_t> words, unsigned
         return index;
     };
     emit(OpCapability,{CapabilityGroupNonUniformVote});
-    if (shuffle) emit(OpCapability,{CapabilityGroupNonUniformArithmetic});
+    if (shuffle || packed) emit(OpCapability,{CapabilityGroupNonUniformArithmetic});
     bool annotated{}, declared{};
     walk([&](Op op, auto a) {
         if (!position && op==OpEntryPoint) {
@@ -222,7 +220,15 @@ inline std::vector<uint32_t> wave_quad(std::span<const uint32_t> words, unsigned
             emit(OpLoad,{b,h,helper});
             emit(OpLogicalNot,{b,live,h});
             emit(OpLogicalAnd,{b,vote,a[4],live});
-            for (Id i=0; i<4; ++i) {
+            if (packed) {
+                // Contribute one bit per live pixel. The Metal backend scopes
+                // this reduction to a raster quad, never an entire SIMD group.
+                Id value=alloc(), shifted=alloc();
+                mask=alloc();
+                emit(OpSelect,{u,value,vote,bits[0],zero});
+                emit(OpShiftLeftLogical,{u,shifted,value,index});
+                emit(OpGroupNonUniformBitwiseOr,{u,mask,scope,GroupOperationReduce,shifted});
+            } else for (Id i=0; i<4; ++i) {
                 Id equal=alloc(), selected=alloc(), any=alloc(), bit=alloc(), next=alloc();
                 emit(OpIEqual,{b,equal,index,indices[i]});
                 emit(OpLogicalAnd,{b,selected,equal,vote});
