@@ -1,3 +1,4 @@
+#include "scoped_release.hpp"
 #include "scoped_history.hpp"
 
 #include <cstdlib>
@@ -179,6 +180,51 @@ void malformed() {
 }
 
 int main() try {
+    {
+        File bad;
+        ScopedQueueRegisters regs;
+        uint8_t tag = 3;
+        checkpoint::Archive{}.save(bad.path, {}, [&](auto& ar) {
+            ar(regs.words, tag, regs.present, regs.pixel, regs.pixel_present, regs.vertex, regs.vertex_present);
+        });
+        rejected([&] { checkpoint::Archive{}.load(bad.path, {}, [&](auto& ar) { ar(regs); }); });
+    }
+    for (bool first : {false, true}) {
+        File old, current;
+        ScopedQueueRegisters regs;
+        regs.present[0] = first;
+        regs.present[15] = true;
+        std::array<uint32_t,20> ps{};
+        std::array<uint32_t,8> vs{};
+        std::array<bool,20> ps_set{};
+        std::array<bool,8> vs_set{};
+        ps.back() = 91;
+        ps_set.back() = vs_set.back() = true;
+        uint32_t tail = 44;
+        checkpoint::Archive{}.save(old.path, {}, [&](auto& ar) {
+            ar(regs.words, regs.present, ps, ps_set, vs, vs_set, tail);
+        });
+        regs.pixel_present.fill(true);
+        regs.vertex.fill(17);
+        auto restore = [&](File& file) {
+            tail = 0;
+            checkpoint::Archive{}.load(file.path, {}, [&](auto& ar) { ar(regs, tail); });
+            check(tail == 44 && regs.present[0] == first && regs.present[15]);
+            check(regs.pixel_present[19] && regs.pixel[19] == 91 &&
+                  regs.vertex_present[7] && !regs.vertex[7]);
+        };
+        regs.present[0] = !first;
+        regs.present[15] = false;
+        restore(old);
+        check(!regs.pixel_present[20] && !regs.vertex_present[8] && !regs.vertex[31]);
+        regs.vertex_present[31] = regs.pixel_present[31] = true;
+        regs.vertex[31] = 88;
+        checkpoint::Archive{}.save(current.path, {}, [&](auto& ar) { ar(regs, tail); });
+        regs = {};
+        restore(current);
+        check(regs.vertex_present[31] && regs.vertex[31] == 88 &&
+              regs.pixel_present[31] && !regs.pixel[31]);
+    }
     malformed();
     Fixture fixture;
     legacy(fixture);

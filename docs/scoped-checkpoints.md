@@ -226,7 +226,12 @@ host input. The guest cannot choose the store directory.
 
 Only a shader-store save appends the versioned graphics register history.
 The archive checksum includes the trailer, queue serial and submission count.
-Ordinary saves retain the original format. A legacy checkpoint from before
+Ordinary saves omit the history trailer. Both save modes now write version 2
+of the queue register fields, with 32 pixel and 32 vertex user words and
+their presence bits. Older binaries cannot read these saves. Current builds
+can read the prior 20/8 layout and mark the extra slots unwritten.
+
+A legacy checkpoint from before
 the first submission can start a chain. A later legacy checkpoint lacks the
 prefix needed to verify inherited raster state and cannot authorize this
 offscreen path. Loading a new checkpoint and saving without the store also

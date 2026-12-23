@@ -120,13 +120,33 @@ struct ScopedQueueRegisters {
     std::array<uint32_t, 16> words{};
     std::array<bool, 16> present{};
 
-    std::array<uint32_t, 20> pixel{};
-    std::array<bool, 20> pixel_present{};
-    std::array<uint32_t, 8> vertex{};
-    std::array<bool, 8> vertex_present{};
+    // AnyPS5 7251c7a8 DrawRegisterKey.cpp tracks 32 user slots at 0xc and 0x8c.
+    std::array<uint32_t, 32> pixel{};
+    std::array<bool, 32> pixel_present{};
+    std::array<uint32_t, 32> vertex{};
+    std::array<bool, 32> vertex_present{};
 
     template<class A> void checkpoint(A& ar) {
-        ar(words, present, pixel, pixel_present, vertex, vertex_present);
+        // Original archives serialized the compute presence bits immediately
+        // after words. A version tag outside the boolean domain distinguishes
+        // complete graphics user banks from the old 20/8-slot projections.
+        uint8_t version = 2;
+        ar(words, version);
+        if (version == 2) {
+            ar(present, pixel, pixel_present, vertex, vertex_present);
+            return;
+        }
+        if (version > 1) throw std::runtime_error("checkpoint_invalid_queue_registers");
+        present[0] = version != 0;
+        for (size_t i = 1; i < present.size(); ++i) ar(present[i]);
+        auto legacy = [&](auto& bank, size_t count) {
+            bank.fill({});
+            for (size_t i = 0; i < count; ++i) ar(bank[i]);
+        };
+        legacy(pixel, 20);
+        legacy(pixel_present, 20);
+        legacy(vertex, 8);
+        legacy(vertex_present, 8);
     }
 
     bool update(uint32_t reg, std::span<const uint32_t> values) {

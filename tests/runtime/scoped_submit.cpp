@@ -271,7 +271,7 @@ int main() try {
         std::ranges::copy(release(immediate, dcb + 8, payload), stream.begin() + 34);
         reject_stream(stream, stream.size(), "invalid_scoped_release_target");
 
-        // Interleave both graphics banks, touching each end and leaving holes.
+        // Interleave both graphics banks, leaving holes and crossing the old projection limits.
         // A written zero must remain distinguishable from an untouched slot.
         std::array<uint32_t, 32> graphics{
             0xc0027600, 0x0c, 0, 11,
@@ -287,19 +287,19 @@ int main() try {
         engine->read(labels - 8, result);
         check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, sentinel, sentinel});
         check(registers.words == expected && std::ranges::all_of(registers.present, [](bool b) { return b; }));
-        check(registers.pixel == std::array<uint32_t, 20>{0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18, 19} &&
-              registers.vertex == std::array<uint32_t, 8>{20, 21, 0, 0, 0, 0, 26, 27});
+        check(registers.pixel == std::array<uint32_t, 32>{0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18, 19} &&
+              registers.vertex == std::array<uint32_t, 32>{20, 21, 0, 0, 0, 0, 26, 27});
         for (size_t i = 0; i < registers.pixel_present.size(); ++i)
-            check(registers.pixel_present[i] == (i < 2 || i >= 18));
+            check(registers.pixel_present[i] == (i < 2 || (i >= 18 && i < 20)));
         for (size_t i = 0; i < registers.vertex_present.size(); ++i)
-            check(registers.vertex_present[i] == (i < 2 || i >= 6));
+            check(registers.vertex_present[i] == (i < 2 || (i >= 6 && i < 8)));
 
         // Pending updates would change both values and presence masks.
         ++graphics[1];
         ++graphics[5];
         for (auto index : {9u, 13u}) {
             auto overrun = graphics;
-            ++overrun[index]; // two values starting at the final slot
+            overrun[index] = index == 9 ? 0x2b : 0xab; // two values starting at the final slot
             reject_stream(overrun, overrun.size());
         }
         std::ranges::copy(release(immediate, desc, payload), graphics.begin() + 24);

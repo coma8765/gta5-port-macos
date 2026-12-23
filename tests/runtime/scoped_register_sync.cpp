@@ -1,4 +1,5 @@
 #include "scoped_register_sync.hpp"
+#include <utility>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -86,6 +87,63 @@ int main() try {
     std::memcpy(expected.data() + (label - base), values.data(), sizeof(values));
     expected[scratch - base] = 1;
     check(snapshot() == expected);
+
+    // An inline release-only tail may restore both extended graphics banks.
+    // No interrupt, scratch traffic, dispatch or draw is implied.
+    auto restore = [&](uint32_t pixels, uint32_t vertices) {
+        w.clear();
+        auto bank = [&](uint32_t first, uint32_t count, uint32_t value) {
+            w.insert(w.end(), {0xc0007600u | (count << 16), first});
+            for (uint32_t i = 0; i < count; ++i) w.push_back(value + i);
+        };
+        bank(0x240, 12, 100);
+        bank(0xc, pixels, 200);
+        bank(0x8c, vertices, 300);
+        w.insert(w.end(), {0xc0064900, 0x06000528, 0x60000000, label, 0, 0, 0, 0,
+                           0xc0064900, 0x06000528, 0x60000000, label + 8, 0, 0, 0, 0,
+                           0xc0064900, 0x06000528, 0x40000000, label + 16, 0,
+                           0x76543210, 0xfedcba98, 0});
+    };
+    restore(32, 32);
+    check(ScopedQueueRegisters::matches(capture));
+    for (auto counts : {std::pair{33u,32u}, std::pair{32u,33u}}) {
+        restore(counts.first, counts.second);
+        check(!ScopedQueueRegisters::matches(capture));
+    }
+    restore(28, 24);
+    check(ScopedQueueRegisters::matches(capture) && !matches_scoped_register_sync(capture));
+    const auto initial = regs;
+    auto same = [&](const ScopedQueueRegisters& ref) {
+        return regs.words == ref.words && regs.present == ref.present &&
+               regs.pixel == ref.pixel && regs.pixel_present == ref.pixel_present &&
+               regs.vertex == ref.vertex && regs.vertex_present == ref.vertex_present;
+    };
+    constexpr uint64_t start = 0x1234567800000000ull;
+    uint64_t ticks = start;
+    auto release = [&] {
+        return regs.execute(*engine, mappings, capture, [&]{ return ++ticks; }, descriptor);
+    };
+    for (bool malformed : {false, true}) {
+        if (malformed) w.back() = 1;
+        else w[w.size()-5] = descriptor;
+        check(ScopedQueueRegisters::matches(capture) == !malformed);
+        upload();
+        const auto before = snapshot();
+        bool failed = false;
+        try { (void)release(); } catch (const std::runtime_error&) { failed = true; }
+        check(failed && snapshot() == before && same(initial) && ticks == start);
+        restore(28, 24);
+    }
+    upload();
+    expected = snapshot();
+    check(release() == 3 && ticks == start + 2);
+    const std::array<uint64_t,3> labels{start + 1, start + 2, 0xfedcba9876543210ull};
+    std::memcpy(expected.data() + (label - base), labels.data(), sizeof(labels));
+    auto restored = initial;
+    for (size_t i = 0; i < 12; ++i) { restored.words[i] = 100+i; restored.present[i] = true; }
+    for (size_t i = 0; i < 28; ++i) { restored.pixel[i] = 200+i; restored.pixel_present[i] = true; }
+    for (size_t i = 0; i < 24; ++i) { restored.vertex[i] = 300+i; restored.vertex_present[i] = true; }
+    check(snapshot() == expected && same(restored));
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
