@@ -6,7 +6,10 @@ import sys
 # Exercise ordinary block reservations and both primary polling strategies.
 for primary, prefix in ((0, 0), (1, 0), (1, 1)):
     for reuse in (0, 1):
+        # This fixture counts reconstruction from secondary 4 KiB TLB slots.
+        # Host windows bypass those slots and have their own exact-count test.
         env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
+                   PS5_FEX_HOST_RAM="0", PS5_FEX_HOST_RAM_COUNTS="0",
                    PS5_FEX_AOT_CACHE="", PS5_FEX_COVERAGE="0", PS5_FEX_PROFIT="0",
                    PS5_FEX_PRIMARY=str(primary), PS5_FEX_PREFIX_POLLS=str(prefix),
                    PS5_FEX_RANGE_REUSE=str(reuse))

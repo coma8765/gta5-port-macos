@@ -11,7 +11,10 @@ regular = ([(4, 3, 0)] * 8 + [(4, 2, 1), (3, 2, 1), (4, 3, 1)] +
 
 
 def run(enabled, direct, reuse, validated, downstream=False):
+    # This fixture counts reconstruction from secondary 4 KiB TLB slots.
+    # Host windows bypass those slots and have their own exact-count test.
     env = dict(os.environ, PS5_FEX_CONTINUOUS="1", PS5_FEX_MULTIBLOCK="1",
+               PS5_FEX_HOST_RAM="0", PS5_FEX_HOST_RAM_COUNTS="0",
                PS5_FEX_AOT_CACHE="", PS5_FEX_CHECKED_PLAN="", PS5_FEX_ADMIT="0",
                PS5_FEX_PRIMARY="1", PS5_FEX_PREFIX_POLLS="1", PS5_FEX_FAST_GUARDS="1",
                PS5_FEX_PROFIT="0", PS5_FEX_COVERAGE="0", PS5_FEX_RAM_INLINE="1",

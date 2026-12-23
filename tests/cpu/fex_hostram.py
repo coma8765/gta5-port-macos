@@ -24,7 +24,11 @@ def run(enabled, count, reuse):
         if len(markers) != 1:
             raise RuntimeError(f"missing host RAM counters {markers}")
         sites, windows, hits = map(int, markers[0])
-        if not sites or not windows or bool(hits) != bool(count):
+        # A/B/A must check A again even with RANGE_REUSE. B replaced A's
+        # ordinary TLB slot, and the direct hit never repopulates that slot.
+        # Both reuse policies therefore have the same eight sites and
+        # forty successful translations, with only one occupied alias slot.
+        if (sites, windows, hits) != (8, 1, 40 if count else 0):
             raise RuntimeError(f"incorrect host RAM counters {markers} {count=}")
     elif markers:
         raise RuntimeError("unexpected host RAM activation")
