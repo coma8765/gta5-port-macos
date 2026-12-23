@@ -281,7 +281,7 @@ protected:
     uint64_t fallback_start{}, reentry_pc{};
     std::array<uint64_t, 16> recent_exits{};
     unsigned exits_seen{};
-    size_t thread_count() const { return threads.size(); }
+    bool owner_call(unsigned id) const { return threads.at(id).owner_call; }
     uint64_t unspent() const { return remaining; }
 private:
 #endif
@@ -289,7 +289,7 @@ private:
     struct Thread {
         Context saved;
         uint64_t service_stop{};
-        bool at_service{};
+        bool at_service{}, owner_call{};
     };
     std::vector<Thread> threads;
     // While resident, the engine owns this thread's registers. All other
@@ -1114,6 +1114,12 @@ public:
         return threads.size() - 1;
     }
 
+    unsigned create_call(Registers regs) override {
+        auto id = create(regs);
+        threads.at(id).owner_call = true;
+        return id;
+    }
+
     void set_service_stop(unsigned thread, uint64_t entry) override {
         auto& t = threads.at(thread);
         if (entry && !checked.immutable_text(engine.get(), entry))
@@ -1696,8 +1702,7 @@ public:
     }
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
         if (workers) {
-            if (thread >= thread_count()) throw std::out_of_range("unknown guest thread");
-            return workers->run(thread, limit, [&] { return execute(thread, budget, limit, stop); });
+            return workers->run(thread, owner_call(thread), limit, [&] { return execute(thread, budget, limit, stop); });
         }
         return execute(thread, budget, limit, stop);
     }

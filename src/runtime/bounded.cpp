@@ -754,7 +754,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         const auto ret = std::bit_cast<std::array<uint8_t, 8>>(startup.landing);
         if (engine.memory().write(entry.rsp - 8, ret) != cpu::CopyResult::ok)
             throw std::runtime_error("startup_write_denied");
-        dispatch(engine.create({address, entry.rsp - 8, entry.fs}), startup.landing);
+        dispatch(engine.create_call({address, entry.rsp - 8, entry.fs}), startup.landing);
         if (result.exit.reason != cpu::Reason::stopped) return {};
         const auto& regs = result.exit.state;
         if (regs.rip != startup.landing || regs.rsp != entry.rsp || regs.fs != entry.fs)

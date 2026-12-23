@@ -1573,7 +1573,9 @@ struct FexExecutor::Impl {
                 std::fprintf(stderr, "FEX_BANK_REUSE vector_hints=%d dirty_gprs=%d\n", !!vector_hints, dirty_gprs);
             if (primary_execution) {
                 const auto* wide = std::getenv("PS5_FEX_DEADLINE_500X");
-                deadline_500x = !aot && wide && std::string_view(wide) == "1";
+                const auto* workers = std::getenv("PS5_FEX_THREAD_WORKERS");
+                deadline_500x = !aot && wide && std::string_view(wide) == "1" &&
+                                !(workers && std::string_view(workers) == "1");
 #if !defined(FEXCORE_CHECKED_RAM_LIVE_V1) || !defined(FEXCORE_CHECKED_RAM_INLINE_V1) || \
     !defined(FEXCORE_CHECKED_VECTOR_PROOFS_V1) || !defined(FEXCORE_CHECKED_DIVSS_V1)
                 const auto* preset = std::getenv("PS5_FEX_GOAL30");

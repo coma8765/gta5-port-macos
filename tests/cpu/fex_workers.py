@@ -25,7 +25,7 @@ for enabled in ("0", "1"):
         continue
     if len(markers) != 1 or any(int(n) < 1 for n in markers[0]) or int(markers[0][0]) != 3:
         raise RuntimeError(f"wrong worker counters {markers}")
-    if (len(ids) != 3 or {int(g) for g, _, _ in ids} != {0, 1, 2} or
+    if (len(ids) != 3 or {int(g) for g, _, _ in ids} != {1, 2, 3} or
             len({h for _, h, _ in ids}) != 3 or any(int(h) == 0 or int(n) < 2 for _, h, n in ids)):
         raise RuntimeError(f"unexpected worker affinity {ids}")
     frames = [line.split() for line in result.stderr.splitlines() if line.startswith("FEX_FRAME ")]

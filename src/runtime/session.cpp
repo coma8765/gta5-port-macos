@@ -150,7 +150,7 @@ Event Session::finish_exit(Event event, const AtexitSite& site, std::stop_token 
         if (callback == site.landing || sp < 8 || sp % 16 ||
             engine.memory().write(sp - 8, landing) != cpu::CopyResult::ok)
             throw std::runtime_error("invalid_exit_frame");
-        runnable.front() = engine.create({callback, sp - 8, fs});
+        runnable.front() = engine.create_call({callback, sp - 8, fs});
         event = dispatch({}, site.landing);
         if (event.exit.reason != cpu::Reason::stopped) return event;
         const auto& after = event.exit.state;

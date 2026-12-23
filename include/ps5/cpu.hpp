@@ -103,6 +103,9 @@ struct Engine {
     virtual void unmap_data(uint64_t, uint64_t) {
         throw std::runtime_error("unsupported_data_unmap");
     }
+    // A temporary call on the owner (initializer or exit handler), not
+    // another schedulable guest. Keep existing collector slots unchanged.
+    virtual unsigned create_call(Registers regs) { return create(regs); }
 };
 std::unique_ptr<Engine> unicorn();
 std::unique_ptr<Engine> fexcore(bool aot = false);

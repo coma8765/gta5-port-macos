@@ -34,6 +34,8 @@ int main() try {
     constexpr uint8_t program[]{0x8b,0x17, 0x83,0xc0,1, 0x83,0xe9,1, 0x75,0xf8, 0xcc};
     cpu->map(code, 4096, 5);
     cpu->write(code, program);
+    auto init = cpu->create_call({.rip=loop, .rcx=1});
+    check(cpu->run(init, 16, Clock::now()+5s).reason == Reason::service, "initializer");
     const auto main = cpu->create({.rip=loop, .rax=100, .rcx=iterations});
     const auto child = cpu->create({.rip=loop, .rax=200, .rcx=iterations});
     const auto reader = cpu->create({.rip=code, .rdi=data, .rcx=1});

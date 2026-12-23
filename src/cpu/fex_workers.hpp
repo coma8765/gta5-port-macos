@@ -120,7 +120,8 @@ public:
         else callback();
     }
     template<class F>
-    Exit run(unsigned id, Time deadline, F execute) {
+    Exit run(unsigned id, bool owner_call, Time deadline, F execute) {
+        if (active) throw std::logic_error("recursive_fex_worker_dispatch");
         // The only writer is the serialized caller. The timer only reads
         // limit under the mutex, including when publishing expiry.
         if (deadline != limit) {
@@ -132,6 +133,7 @@ public:
             }
             changed.notify_one();
         }
+        if (owner_call) return execute();
         auto& guest = guests[id];
         if (!first) first = &guest;
         auto visit = [&] {
