@@ -61,6 +61,17 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(agc_size_dispatch_test PRIVATE ps5_runtime)
     ps5_sign_cpu(agc_size_dispatch_test)
     add_test(NAME runtime.agc_size_dispatch COMMAND agc_size_dispatch_test)
+    foreach(name IN ITEMS scoped_validation scoped_validation_class)
+        add_executable(${name}_test tests/runtime/${name}.cpp)
+        target_include_directories(${name}_test PRIVATE experiments/live src include)
+        add_test(NAME runtime.${name} COMMAND ${name}_test)
+    endforeach()
+    add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
+    add_test(NAME runtime.scoped_validation_live COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_validation_live.py"
+        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+    set_tests_properties(runtime.scoped_validation_live PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+
     add_executable(scoped_providers_test tests/runtime/scoped_providers.cpp)
     target_include_directories(scoped_providers_test PRIVATE experiments/live)
     target_link_libraries(scoped_providers_test PRIVATE ps5_runtime)

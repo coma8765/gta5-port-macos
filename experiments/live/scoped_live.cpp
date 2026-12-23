@@ -1,5 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
+#include "scoped_validation.hpp"
 #include "runtime/additional_services.hpp"
 #include "scoped_stream.hpp"
 #include "scoped_sync.hpp"
@@ -45,6 +46,8 @@ struct Progress {
     uint64_t map_prot{}, map_bytes{}, map_result{}, mapped_bytes{}, rejected_at_bytes{};
     uint64_t fill_bytes{}, batches{}, batch_result{};
     std::optional<ScopedCapture> stream;
+    // Diagnostic state belongs to this host pass only, never to the archive.
+    std::unique_ptr<ScopedValidation> validation;
     const char* capture_path{};
     const char* submission = "not_reached";
     bool saved{};
@@ -87,10 +90,12 @@ struct Progress {
         if (ar.loading()) submission = graphics ? "graphics" : synchronized ? "synchronization" : retired_submissions ? "release_only" : "not_reached";
     }
 
-    void print(std::string_view reason) const {
+    void print(std::string_view reason, const gpu::Error* gpu_error = nullptr) const {
         constexpr std::string_view safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-";
         if (reason.empty() || reason.size() > 96 || reason.find_first_not_of(safe) != reason.npos)
             reason = "scoped_execution_error";
+        if (validation && reason != "checkpoint_saved")
+            validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << std::boolalpha << "{\"executed\":" << executed
                   << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
                   << ",\"fallback_calls\":" << fallback_calls
@@ -280,9 +285,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
+    auto* const validation = progress.validation.get();
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted) {
+        if (validation) validation->boundary();
         if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized) || options.before_event == progress.events + 1)) {
@@ -291,7 +298,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             transfer(false);
             return;
         }
-        if (options.enabled()) {
+        if (options.enabled() || validation) {
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
@@ -319,6 +326,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto& exit = event.exit;
         const auto& regs = exit.state;
         const auto pc = exit.trap_pc;
+        if (validation) validation->select(thread, exit);
         progress.pc = regs.rip;
         progress.trap = pc;
         progress.caller = 0;
@@ -377,10 +385,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         const auto& b = *startup.targets.at(pc);
         progress.nid = b.symbol.substr(0, 11);
+        if (validation) validation->begin(progress.events, regs, progress.nid,
+                                          b.required.module ? std::string_view(*b.required.module) : std::string_view{});
         std::array<uint8_t, 8> bytes{};
         check(regs.rsp >= context.worker.bottom && regs.rsp <= context.worker.top - 8 &&
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
         progress.caller = std::bit_cast<uint64_t>(bytes);
+        if (validation) validation->caller(progress.caller);
         schedule.validate(progress.caller);
         ++recent[progress.caller];
         if (++window == 4096) {
@@ -867,6 +878,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     } else ++progress.worker_create_errors;
                 }
                 value = scoped_worker_result(nid, error);
+                if (validation && error) validation->provider_error();
             } else if (pc >= fallback_base && pc < fallback_end) {
                 if (std::ranges::find(services::scoped_resolver_nids, nid) != services::scoped_resolver_nids.end()) {
                     checked_fallback_offer(pc, b);
@@ -898,11 +910,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
             else if (b.required.module == "libkernel.prx" && pc == scoped_services + 0x414 && nid == scoped_query_nid)
                 value = services::scoped_virtual_query(engine.memory(), regs, vm, mappings, direct);
-            else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid)
+            else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid) {
                 value = map_direct(regs);
-            else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
+                if (validation && value) validation->provider_error();
+            } else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
                 ++progress.batches;
                 value = progress.batch_result = services::scoped_batch(engine, regs, map_direct);
+                if (validation && value) validation->provider_error();
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
                 if (nid == services::scoped_direct_nids[2]) {
                     value = mappings.release_direct(engine, direct, regs.rdi, regs.rsi);
@@ -914,6 +928,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 const auto op = services::scoped_posix::operation(nid);
                 value = op == nid ? posix.dispatch(nid, engine.memory(), regs, regs.fs)
                                   : posix.dispatch_kernel(nid, engine.memory(), regs, regs.fs);
+                if (validation && value && op != services::scoped_posix::thread_self)
+                    validation->provider_error();
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
                     schedule.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
@@ -1007,6 +1023,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
+        if (validation) validation->returned(value);
         schedule.wake();
         if (thread != main_thread) ++progress.worker_calls;
         if (!init_trap && !progress.calls) initialized = true;
@@ -1021,6 +1038,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
     try {
+        if (options.validate_runtime) progress.validation = std::make_unique<ScopedValidation>();
         auto tree = content::open_tree(source);
         const auto entry = content::describe(*tree).entry;
         uint64_t remaining = module_read_budget;
@@ -1089,7 +1107,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         return 0;
     } catch (const gpu::Error& error) {
         progress.executed = engine && engine->began_execution();
-        progress.print(error.reason);
+        progress.print(error.reason, &error);
     } catch (const std::exception& error) {
         progress.executed = engine && engine->began_execution();
         progress.print(error.what());

@@ -11,12 +11,13 @@ struct Checkpoints {
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
-    bool extended_mappings{};
+    bool extended_mappings{}, validate_runtime{};
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, char** argv) {
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
+            if (flag == "--validate-runtime" && !validate_runtime) { validate_runtime = true; continue; }
             if (flag == "--extended-mappings") {
                 if (extended_mappings) return false;
                 extended_mappings = true;
