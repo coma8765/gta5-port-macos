@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_history.hpp"
+#include "gpu/indexed_segments.hpp"
 #include "scoped_offscreen_programs.hpp"
 #include "scoped_offscreen_commit.hpp"
 #include "scoped_shader_key.hpp"
@@ -45,11 +46,22 @@ inline ScopedSyncResult execute_scoped_offscreen(cpu::Engine& engine, const serv
     const auto path = std::filesystem::path(store) / scoped_shader_key(original);
     for (auto& r : ranges.overflow) capture.resources.push_back(std::move(r));
     std::vector<gpu::Snapshot> memory;
-    for (const auto& r : capture.resources) {
-        exclude_display(r.address,r.bytes.size());
-        memory.push_back({r.address,r.bytes});
+    for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+    const auto plan = gpu::plan_indexed_segments({capture.commands.words,memory},capture.commands.address);
+    if (plan.flip) {
+        video.validate_surface(engine,mappings,plan.flip->handle,plan.flip->buffer);
+        for (const auto& segment : plan.segments) {
+            exclude_display(segment.address,segment.words*4);
+            history.check_defaults(segment.queue);
+            verify_scoped_offscreen_programs(engine,shaders,capture,segment.queue,owned);
+        }
+        // The existing journal and shader packs cover only one physical DCB.
+        // Never retire the root separately from its presentation tail.
+        throw std::runtime_error("unsupported_indexed_display_chain");
     }
-    auto queue = gpu::CommandReducer{}.reduce_indexed({capture.commands.words,memory},capture.commands.address);
+    for (const auto& r : capture.resources) exclude_display(r.address,r.bytes.size());
+    if (plan.segments.size() != 1) throw std::runtime_error("unsupported_indexed_offscreen_chain");
+    const auto& queue = plan.segments.front().queue;
     history.check_defaults(queue);
     verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned);
     if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");

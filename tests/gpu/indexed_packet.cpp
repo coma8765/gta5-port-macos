@@ -1,5 +1,6 @@
 #include "gpu/indexed_packet.hpp"
 #include "gpu/indexed_queue.hpp"
+#include "gpu/indexed_segments.hpp"
 #include "gpu/shader/graphics_users.hpp"
 
 #include <algorithm>
@@ -78,6 +79,107 @@ void graphics_user_banks() {
     reject({0xc0017600, 0x8b, 0x10000000}, true, "shared_vgpr_not_supported", 0x2c8b);
     reject({0xc0027600, 0x0b, 6, 9, 0xc0017600, 0x0e, 5}, false, "missing_stage_user_word", 0x2c0d);
     reject({0xc0017600, 0x8b, 2, 0xc0017600, 0x0c, 9}, true, "missing_stage_user_word", 0x2c8c);
+}
+
+void indexed_segments() {
+    constexpr Address base = 0x100000, child = 0x100400000ull;
+    using Words = std::vector<Word>;
+    const auto indices = packet(0x200000, 0x400, 9, 3, 6);
+    Words tail{0xc0021018, 1, 0, 0};
+    tail.insert(tail.end(), indices.begin(), indices.end());
+    tail.insert(tail.end(), {0xc004105c, 1, 0, 1, 0, 0,
+                             0xc0064900, 0x528, 0x42000000, 0x500000, 0, 9, 0, 0});
+    Words root{0xc0017600, 0xc, 77};
+    root.insert(root.end(), indices.begin(), indices.end());
+    root.insert(root.end(), {0xc00c3f00, 1, 0, 0, 0, 0, 0, 0,
+                             Word(child), Word(child >> 32), Word(tail.size()), 0, 0, 0});
+    auto snapshot = [](Address address, const Words& words) -> Snapshot {
+        return {address, {reinterpret_cast<const uint8_t*>(words.data()), words.size()*sizeof(Word)}};
+    };
+    const auto target = snapshot(child, tail);
+    const std::array memory{target};
+    const auto plan = plan_indexed_segments({root, memory}, base);
+    check(plan.segments.size() == 2 && plan.draws == 2);
+    const auto& first = plan.segments[0];
+    const auto& second = plan.segments[1];
+    check(first.address == base && first.offset == 0 &&
+          second.address == child && second.offset == root.size());
+    const auto& draw = std::get<IndexedDrawStep>(first.queue.steps.at(0));
+    check(draw.indices.draw_offset == 13 && register_value(draw.registers, 0x2c0c) == 77);
+    const auto& steps = second.queue.steps;
+    const auto it = std::find_if(steps.begin(), steps.end(), [](const auto& step) {
+        return std::holds_alternative<IndexedDrawStep>(step);
+    });
+    check(it != steps.end());
+    const auto& inherited = std::get<IndexedDrawStep>(*it);
+    check(inherited.indices.draw_offset == 14 && register_value(inherited.registers, 0x2c0c) == 77);
+    const auto& release = std::get<SyncStep>(steps.back());
+    check(release.offset == 25 && release.kind == SyncStep::release && release.interrupt &&
+          release.address == 0x500000 && release.value == 9);
+    check(plan.wait && plan.wait->offset == 32 && plan.wait->handle == 1 && plan.wait->index == 0 &&
+          plan.flip && plan.flip->offset == 51 && plan.flip->handle == 1 &&
+          plan.flip->buffer == 0 && plan.flip->mode == 1 && !plan.before_flip);
+
+    auto reject = [&](const Words& words, std::initializer_list<Snapshot> resources) {
+        try { (void)plan_indexed_segments({words, resources}, base); }
+        catch (const Error&) { return; }
+        throw std::runtime_error("accepted invalid indexed chain");
+    };
+    reject(root, {});
+    reject(root, {{child, target.data.first(target.data.size()-1)}});
+    reject(root, {target, {child + 4, target.data.subspan(4)}});
+    auto cycle = root;
+    cycle[28] = Word(root.size());
+    reject(cycle, {snapshot(child, cycle)});
+    auto alias = root;
+    alias[26] = Word(base + 4);
+    alias[27] = 0;
+    reject(alias, {snapshot(base + 4, tail)});
+    // A branch discards the suffix for execution, but it remains command storage.
+    const Address suffix = base + root.size()*sizeof(Word);
+    auto discarded = root;
+    discarded.insert(discarded.end(), tail.begin(), tail.end());
+    const auto skipped = plan_indexed_segments({discarded, memory}, base);
+    check(skipped.draws == 2 && skipped.segments.at(1).offset == 32 &&
+          skipped.wait && skipped.wait->offset == 32 && skipped.flip && skipped.flip->offset == 51);
+    discarded[26] = Word(suffix);
+    discarded[27] = 0;
+    reject(discarded, {snapshot(suffix, tail)});
+
+    const Words pair{0xc, 77};
+    auto table_root = root, table_tail = tail;
+    table_root.insert(table_root.end(), pair.begin(), pair.end());
+    table_tail.insert(table_tail.begin()+4, {0xc0036300, Word(suffix), 0, 0x80000000, 1});
+    table_root[28] = Word(table_tail.size());
+    reject(table_root, {snapshot(suffix, pair), snapshot(child, table_tail)});
+
+    auto call_root = root, call_tail = tail;
+    call_tail.insert(call_tail.begin()+19, {0xc0022000, 0x31100, 0x600000, 2,
+                                          0xc0023f01, 0x700000, 3, 0x0f200023,
+                                          0xc0022000, 0x1100, 0, 0});
+    call_root[28] = Word(call_tail.size());
+    const std::array call_memory{snapshot(child, call_tail)};
+    const auto call = plan_indexed_segments({call_root, call_memory}, base);
+    check(call.wait && call.wait->offset == 32 && call.flip && call.flip->offset == 63 &&
+          call.before_flip && call.before_flip->predicate == 0x200600000ull &&
+          call.before_flip->child == 0x300700000ull && call.before_flip->count == 35);
+    call_tail[23] = 0xc0023f00; // Unguarded call inside the predicate wrapper.
+    reject(call_root, {snapshot(child, call_tail)});
+    auto early = root;
+    early.insert(early.begin()+18, tail.begin()+25, tail.end());
+    reject(early, {target});
+    auto mismatch = tail;
+    mismatch[20] = 2;
+    reject(root, {snapshot(child, mismatch)});
+    auto over = root;
+    over[4] = generic_vertex_budget / 6; // Valid alone, insufficient budget for the child.
+    reject(over, {target});
+    auto conditional = root;
+    conditional[19] = 0x301;
+    reject(conditional, {target});
+    auto guarded = root;
+    guarded.insert(guarded.begin()+18, {0xc0032200, 0x50000, 0, 0, 14});
+    reject(guarded, {target});
 }
 
 void indexed_queue() {
@@ -166,6 +268,7 @@ int main() {
     selected_indices();
     graphics_user_banks();
     indexed_queue();
+    indexed_segments();
     constexpr Address limit = Address{1} << 48;
     std::array<Word,33> stream{};
     const auto small = packet(0x1234fffffffe, 0x400, 9, 3, 6);

@@ -1,5 +1,6 @@
 #include "offline_stream.hpp"
 #include "indexed_execution.hpp"
+#include "gpu/indexed_segments.hpp"
 #include "capture_stream.hpp"
 #include "diagnostics.hpp"
 #include "offline_analysis.hpp"
@@ -365,7 +366,22 @@ int probe_indexed_initial(const char* input, const char* pack) try {
     require(extend(item,capture).empty(),"missing_indexed_inputs");
     std::vector<Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
-    auto queue = CommandReducer{}.reduce_indexed({capture.commands.words,memory},capture.commands.address);
+    const auto plan = plan_indexed_segments({capture.commands.words,memory},capture.commands.address);
+    if (plan.flip || plan.segments.size() != 1) {
+        size_t grids = 0;
+        for (const auto& segment : plan.segments)
+            for (const auto& step : segment.queue.steps)
+                grids += std::holds_alternative<GridStep>(step);
+        std::cout << R"({"mode":"indexed_plan","retired":false,"executed":false,"segments":)"
+                  << plan.segments.size() << R"(,"draws":)" << plan.draws << R"(,"grids":)" << grids
+                  << R"(,"pending_predicate":)" << (plan.before_flip ? "true" : "false");
+        if (plan.flip)
+            std::cout << R"(,"wait_offset":)" << plan.wait->offset << R"(,"flip_offset":)" << plan.flip->offset
+                      << R"(,"requested_buffer":)" << plan.flip->buffer;
+        std::cout << "}\n";
+        return 1; // No shader pack was executed.
+    }
+    const auto& queue = plan.segments.front().queue;
     auto result = execute_indexed_passes(capture,queue,[&](const IndexedDrawStep& draw,
             std::span<const Snapshot> current, size_t ordinal) {
         const auto path = fs::path(pack) / ("pair"+std::to_string(ordinal));
