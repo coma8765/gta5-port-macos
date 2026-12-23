@@ -1682,6 +1682,7 @@ public:
     void profile_frame(uint64_t sequence) override {
         CheckedEngine::profile_frame(sequence);
         native.frame(sequence);
+        if (workers) workers->frame(sequence);
         if (!single_fallback) single_fallback = native.enable_coverage(sequence);
 #ifdef PS5_FEX_REPLAY
         replay.boundary(sequence);
