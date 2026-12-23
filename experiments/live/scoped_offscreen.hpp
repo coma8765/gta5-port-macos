@@ -1,6 +1,8 @@
 #pragma once
 #include "scoped_history.hpp"
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_stream.hpp"
+#include "../gpu/capture_stream.hpp"
 #include "scoped_offscreen_programs.hpp"
 #include "scoped_offscreen_commit.hpp"
 #include "scoped_shader_key.hpp"
@@ -42,8 +44,9 @@ inline ScopedSyncResult execute_scoped_offscreen(cpu::Engine& engine, const serv
     exclude_display(descriptor,16);
     auto ranges = capture_resources(engine,mappings,capture,shaders,nullptr,&display);
     if (!ranges.missing.empty()) throw std::runtime_error("incomplete_offscreen_ranges");
-    const auto original = gpu::encode_submission(capture);
-    const auto path = std::filesystem::path(store) / scoped_shader_key(original);
+    auto original = gpu::encode_submission(capture);
+    const bool extended = !ranges.overflow.empty();
+    if (extended) original = gpu::indexed_identity(original,gpu::stream::encode_ranges(ranges.overflow,{}));
     for (auto& r : ranges.overflow) capture.resources.push_back(std::move(r));
     std::vector<gpu::Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
@@ -64,11 +67,14 @@ inline ScopedSyncResult execute_scoped_offscreen(cpu::Engine& engine, const serv
     const auto& queue = plan.segments.front().queue;
     history.check_defaults(queue);
     verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned);
+    const auto path = std::filesystem::path(store) / scoped_shader_key(original);
     if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");
     auto result = gpu::execute_indexed_passes(capture,queue,[&](const gpu::IndexedDrawStep& draw,
             std::span<const gpu::Snapshot> current, size_t ordinal) {
         const auto pair = path / ("pair"+std::to_string(ordinal));
-        return gpu::replay_indexed_draw(capture,original,draw,current,pair.c_str());
+        std::optional<gpu::IndexedStreamPosition> position;
+        if (extended) position = gpu::IndexedStreamPosition{capture.commands.address,ordinal};
+        return gpu::replay_indexed_draw(capture,original,draw,current,pair.c_str(),position);
     });
     return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,descriptor,clock_ticks);
 } catch (const gpu::Error& e) {

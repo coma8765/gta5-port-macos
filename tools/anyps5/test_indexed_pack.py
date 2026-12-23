@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,10 +26,21 @@ class IndexedPack(unittest.TestCase):
         self.argv = [str(self.capture), str(self.output), "--sha256", self.sha, "--count", "2",
                      "--first-draw", tool, "--spirv-val", tool, "--translate-stage", tool]
         self.calls = []
+        self.ranges = None
+        self.bad_draw = {}
         self.fault = ""
         mock = patch.object(indexed_pack.subprocess, "run", side_effect=self.tool)
         self.addCleanup(mock.stop)
         mock.start()
+
+    def stream(self):
+        self.ranges = self.root / "saved ; ranges.bin"
+        self.ranges.write_bytes(b"ranges\x00\xff")
+        frame, ranges = self.capture.read_bytes(), self.ranges.read_bytes()
+        self.sha = hashlib.sha256(b"PS5I1" + struct.pack("<Q", len(frame)) + frame +
+                                  struct.pack("<Q", len(ranges)) + ranges).hexdigest()
+        self.argv[self.argv.index("--sha256") + 1] = self.sha
+        self.argv.extend(["--ranges", str(self.ranges)])
 
     def tool(self, cmd, *, cwd, env, stdin, check):
         self.assertTrue(check)
@@ -36,8 +48,20 @@ class IndexedPack(unittest.TestCase):
         self.assertEqual(env["ANYPS5_NO_SHADER_CACHE"], "1")
         self.assertEqual(cwd.stat().st_mode & 0o777, 0o700)
         self.assertFalse(self.output.exists())
-        if cmd[1] == "--indexed-pair":
-            _, _, snapshot, ordinal, pair = cmd
+        if cmd[1] in ("--indexed-pair", "--indexed-stream-pair"):
+            if self.ranges is None:
+                _, flag, snapshot, ordinal, pair = cmd
+                self.assertEqual(flag, "--indexed-pair")
+            else:
+                _, flag, snapshot, ranges, ordinal, pair = cmd
+                self.assertEqual(flag, "--indexed-stream-pair")
+                self.assertNotEqual(ranges, self.ranges)
+                self.assertEqual(ranges.parent, cwd)
+                self.assertEqual(ranges.stat().st_mode & 0o777, 0o400)
+                self.assertEqual(ranges.read_bytes(), b"ranges\x00\xff")
+                self.snapshots = {"frame": snapshot, "ranges": ranges}
+            self.assertEqual(snapshot.parent, cwd)
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o400)
             self.assertNotEqual(snapshot, self.capture)
             self.assertEqual(snapshot.read_bytes(), b"generated capture")
             self.assertEqual(pair.name, "pair" + ordinal)
@@ -48,6 +72,9 @@ class IndexedPack(unittest.TestCase):
                 (pair / (stage + ".spv")).write_bytes(data)
                 meta = dict(stage=stage, capture_sha256=self.sha, spirv_sha256=hashlib.sha256(data).hexdigest(),
                             draw=dict(index_count=3, packet_word_offset=100 + int(ordinal)))
+                if self.ranges is not None:
+                    meta["draw"].update(segment_address=0x100000004, ordinal=int(ordinal))
+                    meta["draw"].update(self.bad_draw)
                 if self.fault == "capture":
                     meta["capture_sha256"] = "0" * 64
                 if self.fault == "module":
@@ -76,8 +103,53 @@ class IndexedPack(unittest.TestCase):
             elif self.fault != "missing":
                 metal.write_text(stage)
             abi.write_text(json.dumps(dict(entry_point=stage + "_main")))
+            if self.fault in ("frame", "ranges") and spv.parent.name == "pair1" and stage == "fragment":
+                path = self.snapshots[self.fault]
+                path.chmod(0o600)
+                path.write_bytes(bytes(path.stat().st_size))
+
+    def test_stream_success(self):
+        self.stream()
+        self.check_success()
+        self.assertTrue(all(not p.exists() for p in self.snapshots.values()))
+
+    def test_stream_reject_before_tool(self):
+        self.stream()
+        self.ranges.write_bytes(b"changed")
+        self.failed(self.argv)
+        self.ranges.unlink()
+        self.failed(self.argv)
+        self.assertEqual(self.calls, [])
+
+    def test_empty_stream_uses_frame_mode(self):
+        self.stream()
+        self.ranges.write_bytes(bytes(16))
+        self.argv[3] = indexed_pack.capture_digest(self.capture, self.ranges)
+        self.failed(self.argv)
+        self.assertEqual(self.calls, [])
+
+    def test_stream_metadata(self):
+        self.stream()
+        for key, bad in (("segment_address", [None, 0, -4, 5, 0x100000004 * 1.0]),
+                         ("ordinal", [None, 1, False, 0.0])):
+            for value in bad:
+                with self.subTest(key=key, value=value):
+                    self.bad_draw = {key: value}
+                    self.failed(self.argv)
+
+    def test_stream_recheck_after_tools(self):
+        self.stream()
+        for fault in ("frame", "ranges"):
+            with self.subTest(fault=fault):
+                self.fault = fault
+                self.failed(self.argv)
+                self.assertEqual(self.capture.read_bytes(), b"generated capture")
+                self.assertEqual(self.ranges.read_bytes(), b"ranges\x00\xff")
 
     def test_success(self):
+        self.check_success()
+
+    def check_success(self):
         indexed_pack.main(self.argv)
         order = ["validate vertex", "translate vertex", "validate fragment", "translate fragment"]
         self.assertEqual(self.calls, ["pair0", *order, "pair1", *order])

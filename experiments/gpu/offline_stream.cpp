@@ -1,6 +1,7 @@
 #include "offline_stream.hpp"
 #include "indexed_execution.hpp"
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_stream.hpp"
 #include "capture_stream.hpp"
 #include "diagnostics.hpp"
 #include "offline_analysis.hpp"
@@ -146,45 +147,14 @@ std::vector<Entry> inventory(const fs::path& path) {
     return result;
 }
 
-std::vector<BufferRange> extend(const Entry& item, SubmissionCapture& capture) {
-    auto bytes = read_file(item.file.parent_path() / "ranges.bin", max_payload + 16 + 32 * max_ranges);
+std::vector<BufferRange> extend(const Entry& item, SubmissionCapture& capture, Bytes* identity = nullptr) {
+    static_assert(max_ranges == indexed_range_count_limit && max_payload == indexed_range_payload_limit);
+    auto bytes = read_file(item.file.parent_path() / "ranges.bin", indexed_ranges_limit);
     require(checksum(bytes) == item.ranges, "capture_resource_checksum");
-    std::span<const uint8_t> data(bytes);
-    auto next = [&] {
-        require(data.size() >= 8, "truncated_capture_range");
-        uint64_t n{};
-        for (int i = 0; i < 8; ++i) n |= uint64_t(data[i]) << (8*i);
-        data = data.subspan(8);
-        return n;
-    };
-    const auto count = next(), missing = next();
-    require(count <= max_ranges && missing <= max_ranges, "too_many_capture_ranges");
-    std::map<Address, Address> occupied;
-    auto insert = [&](Address start, size_t size) {
-        if (!size) return;
-        require(size-1 <= UINT64_MAX-start, "capture_range_overflow");
-        auto end = start + (size-1);
-        auto it = occupied.lower_bound(start);
-        require((it == occupied.end() || it->first > end) &&
-                (it == occupied.begin() || std::prev(it)->second < start), "overlapping_capture_ranges");
-        occupied.emplace(start, end);
-    };
-    for (auto* b : {&capture.commands, &capture.vertex, &capture.fragment})
-        insert(b->address, b->words.size()*4);
-    for (auto& b : capture.resources) insert(b.address, b.bytes.size());
-    size_t remaining = max_payload;
-    for (size_t i = 0; i < count; ++i) {
-        auto base = next(), size = next();
-        require(size && size <= remaining && size <= data.size(), "invalid_capture_range");
-        insert(base, size);
-        capture.resources.push_back({base, Bytes(data.begin(), data.begin()+size)});
-        data = data.subspan(size);
-        remaining -= size;
-    }
-    std::vector<BufferRange> unresolved;
-    for (size_t i = 0; i < missing; ++i) unresolved.push_back({next(), next()});
-    require(data.empty(), "trailing_capture_range");
-    return unresolved;
+    const auto before = capture.resources.size();
+    auto missing = append_indexed_ranges(capture, bytes);
+    if (identity && capture.resources.size() != before) *identity = indexed_identity(*identity,bytes);
+    return missing;
 }
 
 void error_record(size_t index, const Error& error) {
@@ -359,11 +329,12 @@ int probe_indexed_initial(const char* input, const char* pack) try {
     const auto entries = journal(input);
     require(entries.size() == 1 && entries.front().queue == 1,"expected_single_graphics_capture");
     const auto& item = entries.front();
-    const auto bytes = read_file(item.file,max_submission_bytes);
+    auto bytes = read_file(item.file,max_submission_bytes);
     require(submission_checksum(bytes) == item.checksum,"capture_submission_checksum");
     auto capture = decode_submission(bytes);
     require(capture.queue_id == item.queue && capture.sequence == item.serial,"capture_position_mismatch");
-    require(extend(item,capture).empty(),"missing_indexed_inputs");
+    const auto initial = capture.resources.size();
+    require(extend(item,capture,&bytes).empty(),"missing_indexed_inputs");
     std::vector<Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
     const auto plan = plan_indexed_segments({capture.commands.words,memory},capture.commands.address);
@@ -385,7 +356,9 @@ int probe_indexed_initial(const char* input, const char* pack) try {
     auto result = execute_indexed_passes(capture,queue,[&](const IndexedDrawStep& draw,
             std::span<const Snapshot> current, size_t ordinal) {
         const auto path = fs::path(pack) / ("pair"+std::to_string(ordinal));
-        return replay_indexed_draw(capture,bytes,draw,current,path.c_str());
+        std::optional<IndexedStreamPosition> position;
+        if (capture.resources.size() != initial) position = IndexedStreamPosition{capture.commands.address,ordinal};
+        return replay_indexed_draw(capture,bytes,draw,current,path.c_str(),position);
     });
     std::cout << R"({"mode":"indexed_initial","retired":false,"grids":)" << result.grids
               << R"(,"changed_pixels":[)";

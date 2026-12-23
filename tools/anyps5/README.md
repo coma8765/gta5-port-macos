@@ -61,6 +61,21 @@ reads vertex streams via the relocated primitive header and its semantic
 table. Required data must be present in the supplied capture. Unavailable
 state, missing bytes and unsupported fetch modes fail closed.
 
+If the submission has extra resources, run
+`first_draw --indexed-stream-pair FRAME.ps5s ranges.bin DRAW_ORDINAL NEW_DIRECTORY`.
+The ordinal counts indexed draws across physical command buffers in issue
+order. Each stage records the segment address, local packet offset and
+global ordinal. Missing ranges, ambiguous aliases and truncated inputs
+are rejected before compilation.
+
+For this mode pass `--ranges ranges.bin` to `indexed_pack.py`. The
+`--sha256` value is the SHA-256 of the five ASCII bytes `PS5I1`, then
+the frame and the ranges file, each preceded by its unsigned 64-bit
+little-endian byte length. Regenerate older packs for extended captures.
+When the extra resource count is zero, omit `--ranges` and use the frame
+digest. The indexed probe reports a plan and returns a nonzero status
+when a chain requires execution across command buffers.
+
 The output filenames match paired export. The draw object records the
 selected index address, width in bytes, first index, count, base vertex,
 effective minimum and maximum, and instance count. The selected address

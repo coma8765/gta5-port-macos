@@ -56,8 +56,7 @@ SpirvTarget Target() {
     return target;
 }
 
-std::vector<std::uint8_t> read_file(const char* path) {
-    constexpr std::uintmax_t max_file_bytes = 16u * 1024u * 1024u;
+std::vector<std::uint8_t> read_file(const char* path, std::uintmax_t max_file_bytes = 16u * 1024u * 1024u) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) throw std::runtime_error("cannot_open_ps5s");
     const auto end = input.tellg();

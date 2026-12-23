@@ -143,10 +143,15 @@ public:
 
 namespace ps5::gpu {
 struct IndexedDrawStep;
+struct IndexedStreamPosition {
+    Address segment;
+    size_t ordinal;
+};
 struct IndexedPassResult {
     std::vector<Resource> writes;
     size_t changed_pixels{}, distinct_rgb{};
 };
 IndexedPassResult replay_indexed_draw(const SubmissionCapture&, std::span<const uint8_t> original,
-                                     const IndexedDrawStep&, std::span<const Snapshot>, const char* pair);
+                                     const IndexedDrawStep&, std::span<const Snapshot>, const char* pair,
+                                     std::optional<IndexedStreamPosition> position = {});
 }

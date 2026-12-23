@@ -173,7 +173,8 @@ struct StageInput {
 StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv,
                  const char* json, NSString* reflection_hash = nil,
                  std::optional<Word> guarded_storage_element = std::nullopt,
-                 const IndexedDrawStep* indexed = nullptr) {
+                 const IndexedDrawStep* indexed = nullptr,
+                 std::optional<IndexedStreamPosition> position = {}) {
     const auto metadata = read(json);
     if (reflection_hash && ![digest(metadata) isEqual:reflection_hash])
         fail("compiled_storage_proof_reflection_mismatch");
@@ -192,6 +193,15 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     input.sequence = word(draw[@"sequence"]);
     input.offset = word(draw[@"packet_word_offset"]);
     if (indexed) {
+        if (position) {
+            if (integer(draw[@"segment_address"], (Address{1} << 48)-1) != position->segment ||
+                word(draw[@"ordinal"]) != position->ordinal ||
+                CFNumberIsFloatType((__bridge CFNumberRef)draw[@"segment_address"]) ||
+                CFNumberIsFloatType((__bridge CFNumberRef)draw[@"ordinal"]))
+                fail("indexed_segment_identity");
+        } else if (draw[@"segment_address"] || draw[@"ordinal"]) {
+            fail("unexpected_indexed_segment");
+        }
         const auto& p = indexed->indices;
         if (input.offset != p.draw_offset || word(draw[@"instance_count"]) != p.instances ||
             integer(draw[@"index_address"],UINT64_MAX) != p.address || word(draw[@"index_width"]) != p.width ||
@@ -2795,7 +2805,8 @@ struct IndexedStage {
 
 IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const SubmissionCapture& capture,
                                 const IndexedDrawStep& draw, std::span<const Snapshot> memory,
-                                const std::filesystem::path& dir, NSDictionary* manifest, CompiledStage kind) {
+                                const std::filesystem::path& dir, NSDictionary* manifest, CompiledStage kind,
+                                std::optional<IndexedStreamPosition> position) {
     const bool vertex = kind == CompiledStage::vertex;
     const std::string name = vertex ? "vertex" : "fragment";
     const auto file = [&](const char* suffix) { return dir / (name + suffix); };
@@ -2808,7 +2819,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
     };
     IndexedStage result{};
     auto& input = result.input;
-    input = stage(hash, kind, file(".spv").c_str(), file(".json").c_str(), expected(".json"), {}, &draw);
+    input = stage(hash, kind, file(".spv").c_str(), file(".json").c_str(), expected(".json"), {}, &draw, position);
     const auto& module = input.module;
     const auto program = bind_indexed_program(capture.resources,draw,vertex ?
         IndexedProgramStage::primitive : IndexedProgramStage::pixel);
@@ -2898,7 +2909,7 @@ id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,
 
 IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::span<const uint8_t> original,
                                      const IndexedDrawStep& draw, std::span<const Snapshot> memory,
-                                     const char* pair) {
+                                     const char* pair, std::optional<IndexedStreamPosition> position) {
     @autoreleasepool {
         const auto& p = draw.indices;
         auto device = MTLCreateSystemDefaultDevice();
@@ -2908,8 +2919,8 @@ IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::spa
         // Its manifest detects stale or mixed products, not authenticity.
         const auto manifest = json_file((std::filesystem::path(pair) / "manifest.json").c_str());
         if (manifest.count != 8) fail("invalid_indexed_manifest");
-        auto vs = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::vertex);
-        auto ps = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::fragment);
+        auto vs = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::vertex,position);
+        auto ps = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::fragment,position);
         const auto fetch = indexed_streams(capture,draw,vs.input.module,memory);
         for (const auto* input : {&vs.input,&ps.input})
             if (input->first_vertex != fetch.minimum || input->vertex_count != fetch.maximum)

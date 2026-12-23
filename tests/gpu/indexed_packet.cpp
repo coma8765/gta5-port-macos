@@ -1,6 +1,7 @@
 #include "gpu/indexed_packet.hpp"
 #include "gpu/indexed_queue.hpp"
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_stream.hpp"
 #include "gpu/shader/graphics_users.hpp"
 
 #include <algorithm>
@@ -19,6 +20,69 @@ constexpr auto packet(Address base, Word type, Word capacity, Word first, Word c
     return std::array<Word,15>{0xc0002f00, 1, 0xc0012600, Word(base), Word(base >> 32),
                                0xc0001300, capacity, 0xc0017a00, 0x20000243, type,
                                0xc0033500, count, first, count, 0};
+}
+
+void indexed_ranges() {
+    using Bytes = std::vector<uint8_t>;
+    const Bytes frame{1,2}, sidecar{3};
+    check(indexed_identity(frame,sidecar) == Bytes{
+        'P','S','5','I','1', 2,0,0,0,0,0,0,0, 1,2, 1,0,0,0,0,0,0,0, 3});
+    check(indexed_identity(frame,sidecar) != indexed_identity(Bytes{1},Bytes{2,3}));
+    check(indexed_identity(frame,sidecar) != indexed_identity(frame,Bytes{4}));
+    const auto longer = indexed_identity(Bytes(256), {});
+    check(longer.size() == 277 && longer[5] == 0 && longer[6] == 1);
+
+    const SubmissionCapture initial{Origin::generated,1,1,1,{0x1000,{0x80000000}},
+                                    {0x2000,{1}},{0x3000,{2}},{{0x4000,{1,2}}}};
+    auto put = [](Bytes& bytes, uint64_t n) {
+        for (unsigned i = 0; i < 8; ++i) bytes.push_back(uint8_t(n >> (8*i)));
+    };
+    auto ranges = [&](Address second, uint64_t size = 2) {
+        Bytes bytes;
+        put(bytes,2);
+        put(bytes,1);
+        put(bytes,0x100005000ull);
+        put(bytes,1);
+        bytes.push_back(7);
+        put(bytes,second);
+        put(bytes,size);
+        bytes.insert(bytes.end(),{8,9});
+        put(bytes,0x6000);
+        put(bytes,48);
+        return bytes;
+    };
+    const auto valid = ranges(0x100005001ull);
+    auto capture = initial;
+    auto unresolved = append_indexed_ranges(capture,valid);
+    check(capture.resources.size() == 3 && capture.resources[0] == initial.resources[0] &&
+          capture.resources[1] == Resource{0x100005000ull,{7}} &&
+          capture.resources[2] == Resource{0x100005001ull,{8,9}});
+    check(unresolved.size() == 1 && unresolved[0].address == 0x6000 && unresolved[0].bytes == 48);
+    auto reject = [&](const Bytes& data, std::string_view why) {
+        auto candidate = initial;
+        try { (void)append_indexed_ranges(candidate,data); }
+        catch (const Error& error) {
+            check(why == error.reason && candidate == initial);
+            return;
+        }
+        throw std::runtime_error("accepted invalid indexed ranges");
+    };
+    for (Address address : {0x1003ull,0x2003ull,0x2fffull,0x4001ull,0x100005000ull})
+        reject(ranges(address),"overlapping_capture_ranges");
+    reject(ranges(UINT64_MAX),"capture_range_overflow");
+    reject(ranges(0x5000,0),"invalid_capture_range");
+    reject(ranges(0x5000,128u << 20),"invalid_capture_range");
+    auto truncated = valid;
+    truncated.pop_back();
+    reject(truncated,"truncated_capture_range");
+    auto trailing = valid;
+    trailing.push_back(0);
+    reject(trailing,"trailing_capture_range");
+    for (unsigned i : {1u,9u}) {
+        Bytes excessive(16);
+        excessive[i] = 17;
+        reject(excessive,"too_many_capture_ranges");
+    }
 }
 
 void selected_indices() {
@@ -265,6 +329,7 @@ void indexed_queue() {
 }
 
 int main() {
+    indexed_ranges();
     selected_indices();
     graphics_user_banks();
     indexed_queue();

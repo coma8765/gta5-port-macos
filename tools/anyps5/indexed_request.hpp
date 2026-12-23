@@ -84,7 +84,8 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
     return info;
 }
 
-int run_indexed_pair(const char* path, std::string_view selection, const char* pair_dir) {
+int run_indexed_pair(const char* path, std::string_view selection, const char* pair_dir,
+                     const char* ranges_path = nullptr) {
     std::size_t ordinal{};
     const auto end = selection.data() + selection.size();
     const auto parsed = std::from_chars(selection.data(), end, ordinal);
@@ -92,18 +93,40 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
     const std::filesystem::path dir(pair_dir);
     if (std::filesystem::exists(dir)) throw std::runtime_error("pair_output_directory_exists");
     const auto bytes = read_file(path);
-    const auto capture = ps5::gpu::decode_submission(bytes);
+    auto capture = ps5::gpu::decode_submission(bytes);
     ps5::gpu::validate_submission(capture);
+    std::string hash;
+    if (ranges_path) {
+        const auto ranges = read_file(ranges_path, ps5::gpu::indexed_ranges_limit);
+        const auto initial = capture.resources.size();
+        if (!ps5::gpu::append_indexed_ranges(capture, ranges).empty())
+            throw std::runtime_error("incomplete_indexed_ranges");
+        if (capture.resources.size() == initial)
+            throw std::runtime_error("empty_indexed_ranges_use_indexed_pair");
+        const auto identity = ps5::gpu::indexed_identity(bytes, ranges);
+        hash = sha256(std::as_bytes(std::span(identity)));
+    } else {
+        hash = sha256(std::as_bytes(std::span(bytes)));
+    }
+    // Ranges can reallocate capture.resources. Borrow storage only after extension.
     std::vector<ps5::gpu::Snapshot> snapshots;
     std::vector<MemoryRegion> memory;
     for (const auto& r : capture.resources) {
         snapshots.push_back({r.address, r.bytes});
         memory.push_back({r.address, std::as_bytes(std::span(r.bytes))});
     }
-    const auto queue = ps5::gpu::CommandReducer{}.reduce_indexed(
-        {capture.commands.words, snapshots}, capture.commands.address);
+    const ps5::gpu::Submission input{capture.commands.words, snapshots};
+    const auto address = capture.commands.address;
+    ps5::gpu::IndexedSegments plan;
+    if (ranges_path) {
+        plan = ps5::gpu::plan_indexed_segments(input, address);
+    } else {
+        auto queue = ps5::gpu::CommandReducer{}.reduce_indexed(input, address);
+        plan.segments.push_back({address, 0, std::move(queue), input.words.size(), input.words.size()});
+    }
+    // Ordinals span the chain, but packet offsets stay local to their physical segment.
     std::size_t n = 0;
-    for (const auto& event : queue.steps) {
+    for (const auto& segment : plan.segments) for (const auto& event : segment.queue.steps) {
         const auto* draw = std::get_if<ps5::gpu::IndexedDrawStep>(&event);
         if (!draw || n++ != ordinal) continue;
         const auto& packet = draw->indices;
@@ -114,7 +137,8 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         const auto raw = ps5::gpu::resource_range(packet.address, packet.bytes, snapshots);
         const auto indices = ps5::gpu::effective_indices(raw, packet.width, *base);
         const auto [minimum, maximum] = std::minmax_element(indices.begin(), indices.end());
-        const IndexedSelection selected{*draw, *base, *minimum, *maximum};
+        const IndexedSelection selected{*draw, *base, *minimum, *maximum,
+                                        ranges_path ? std::optional{segment.address} : std::nullopt, ordinal};
         validate_vertex_route(selected);
         const auto vs = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::primitive);
         const auto ps = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::pixel);
@@ -158,13 +182,13 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         const auto pixel_result = compile({pair.linked[1].binary, pc, Target(), {0u, 0u, 0u, 128u}, pg, false});
         write_module(nullptr, vertex_result);
         write_module(nullptr, pixel_result);
-        const auto hash = sha256(std::as_bytes(std::span(bytes)));
         if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
         write_module((dir / "vertex.spv").c_str(), vertex_result);
         write_metadata((dir / "vertex.json").c_str(), vertex_result, selected, capture, hash, pair.linked[0].binary);
         write_module((dir / "fragment.spv").c_str(), pixel_result);
         write_metadata((dir / "fragment.json").c_str(), pixel_result, selected, capture, hash, pair.linked[1].binary);
-        std::printf("mode=indexed_pair ordinal=%zu packet_word_offset=%zu index_count=%u index_width=%u compile_success=1\n",
+        std::printf("mode=%s ordinal=%zu packet_word_offset=%zu index_count=%u index_width=%u compile_success=1\n",
+                    ranges_path ? "indexed_stream_pair" : "indexed_pair",
                     ordinal, packet.draw_offset, packet.count, packet.width);
         return 0;
     }

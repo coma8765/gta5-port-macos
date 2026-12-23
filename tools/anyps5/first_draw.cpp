@@ -5,6 +5,8 @@
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
 #include "gpu/indexed_fetch.hpp"
+#include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_stream.hpp"
 #include "gpu/shader/indexed_program.hpp"
 #include <charconv>
 
@@ -213,6 +215,8 @@ std::string sha256(std::span<const std::byte> bytes) {
 struct IndexedSelection {
     const ps5::gpu::IndexedDrawStep& step;
     Word base_vertex, minimum, maximum;
+    std::optional<Address> segment_address;
+    std::size_t ordinal;
     auto get(Word reg) const { return ps5::gpu::register_value(step.registers, reg); }
 };
 
@@ -228,6 +232,8 @@ void write_draw(std::ostream& out, const IndexedSelection& draw) {
         << R"(,"first_index":)" << packet.first << R"(,"index_width":)" << packet.width
         << R"(,"base_vertex":)" << draw.base_vertex << R"(,"minimum_vertex":)" << draw.minimum
         << R"(,"maximum_vertex":)" << draw.maximum << R"(,"instance_count":)" << packet.instances;
+    if (draw.segment_address)
+        out << R"(,"segment_address":)" << *draw.segment_address << R"(,"ordinal":)" << draw.ordinal;
 }
 
 void write_metadata(const char* path, const RecompileResult& result, const auto& draw,
@@ -719,15 +725,17 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 
 int main(int argc, char** argv) {
     const bool indexed_mode = argc == 5 && std::string_view(argv[1]) == "--indexed-pair";
+    const bool stream_mode = argc == 6 && std::string_view(argv[1]) == "--indexed-stream-pair";
     const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
-    const char* path = compile_mode || frame_mode || indexed_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
+    const char* path = compile_mode || frame_mode || indexed_mode || stream_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s DRAW_ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
+        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s DRAW_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-pair CAPTURE.ps5s RANGES.bin DRAW_ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {
+        if (stream_mode) return run_indexed_pair(path, argv[4], argv[5], argv[3]);
         if (indexed_mode) return run_indexed_pair(path, argv[3], argv[4]);
         if (frame_mode) return run_frame(path, argv[3]);
         return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
