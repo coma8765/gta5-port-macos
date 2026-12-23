@@ -107,6 +107,64 @@ void reject(auto mutate, std::string_view reason = mismatch) {
 int main() {
     positive(2);
     positive(4);
+    auto multi = [](Fixture& f) {
+        f.draw.indices.instances = 5;
+        f.capture.resources[6].bytes[8] = 5;
+        f.vertex.vertex_attributes[0].guest_descriptor[2] = 5;
+        f.capture.resources[8].bytes.resize(20, 7);
+    };
+    Fixture expanded;
+    multi(expanded);
+    auto out = expanded.resolve();
+    check(out.streams[1].bytes.size() == 20 && out.streams[1].bytes[19] == 7 &&
+          out.streams[0].bytes.size() == 44 && out.indices.size() == 6);
+    // A packed normalized color consumes one dword per instance.
+    auto color = [&](Fixture& f) {
+        multi(f);
+        const Word attr = 1 | (1u<<26) | (56u<<7) | (3u<<5);
+        std::memcpy(f.capture.resources[4].bytes.data(), &attr, sizeof(attr));
+        auto& input = f.vertex.vertex_attributes[0];
+        input.format_components = 4;
+        input.guest_descriptor[3] = 0x38fac;
+    };
+    Fixture colors;
+    color(colors);
+    const auto normalized = colors.resolve();
+    check(normalized.streams[1].format == 56 && normalized.streams[1].bytes.size() == 20 &&
+          normalized.streams[1].stride == 4 && normalized.streams[1].instance);
+    reject([&](Fixture& f) { color(f); f.capture.resources[8].bytes.pop_back(); }, "missing_range");
+    reject([](Fixture& f) { f.draw.indices.instances = 0; });
+    colors.draw.indices.instances = 32;
+    colors.vertex.vertex_attributes[0].guest_descriptor[2] = 14;
+    colors.capture.resources[6].bytes[8] = 14;
+    colors.capture.resources[8].bytes.resize(128, 55);
+    const auto padded = colors.resolve();
+    const auto& stream = padded.streams.at(1);
+    check(stream.bytes.size() == 56 && stream.tail == 72);
+    std::array<uint8_t,128> backing;
+    backing.fill(0xff);
+    stream.write_padded(backing);
+    check(backing[55] == 55 && std::ranges::all_of(std::span(backing).last(72), [](auto b){ return !b; }));
+    check(colors.capture.resources[8].bytes[56] == 55);
+    auto shortened = [&](Fixture& f) {
+        color(f);
+        f.draw.indices.instances = 32;
+        f.vertex.vertex_attributes[0].guest_descriptor[2] = 14;
+        f.capture.resources[6].bytes[8] = 14;
+        f.capture.resources[8].bytes.resize(56, 55);
+    };
+    Fixture exact;
+    shortened(exact);
+    const auto exact_streams = exact.resolve();
+    check(exact_streams.streams[1].bytes.size() == 56 && exact_streams.streams[1].tail == 72);
+    reject([&](Fixture& f) { shortened(f); f.capture.resources[8].bytes.pop_back(); }, "missing_range");
+    reject([&](Fixture& f) { shortened(f); f.draw.indices.instances = (1u << 22) + 1; });
+    reject([](Fixture& f) { f.draw.indices.instances = 2; f.capture.resources[6].bytes[8] = 0; });
+    for (Word select : {1u, 2u, 3u})
+        check(!indexed_instance_records(32,14,select << 28,0));
+    check(!indexed_instance_records(32,14,0,4));
+    reject([](Fixture& f) { f.draw.indices.instances = UINT32_MAX; });
+    reject([&](Fixture& f) { multi(f); f.capture.resources[8].bytes.pop_back(); }, "missing_range");
     reject([](Fixture& f) { f.vertex.stage = CompiledStage::fragment; });
     reject([](Fixture& f) { f.vertex.guest_entry += 256; });
     reject([](Fixture& f) { f.vertex.vertex_attributes.pop_back(); });

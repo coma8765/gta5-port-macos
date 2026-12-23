@@ -248,6 +248,36 @@ int main() try {
         verify(meta, 16, uint8_t(77*128+96));
         verify(meta+16, 16, uint8_t(stream));
         std::swap(indexed, second);
+        {
+            // A previous program left a typed descriptor beyond the current
+            // eight user words. Neither half is an independent pointer.
+            auto prefix = indexed.commands.words;
+            prefix.insert(prefix.begin(), {0xc0047600, 0x94, target, 4u << 16, 8, 0x39fac});
+            auto residual = make(prefix);
+            const auto extra = capture_resources(*engine, mappings, residual, shaders);
+            check(extra.missing.empty() && residual.resources == indexed.resources);
+            // A predicated call may replace the VS with a program that
+            // declares no user data. The observer still explores both paths.
+            constexpr auto child = base + 0x600000;
+            const std::array<uint32_t,6> body{0xc0017600,0x8b,0x30000, 0xc0012d00,3,2};
+            write(child,body);
+            auto both = prefix;
+            both.insert(both.end(), {0xc0023f01, child, 0, 0x0f200006});
+            auto fork = make(both);
+            const auto branches = capture_resources(*engine, mappings, fork, shaders);
+            check(branches.missing.empty() && fork.resources.size() == indexed.resources.size()+1);
+            // The same positions really are pointer pairs when declared.
+            prefix[2] = vdesc;
+            prefix[3] = 0;
+            prefix[4] = label;
+            prefix[5] = 0;
+            prefix[12] = 0x30018;
+            auto pointers = make(prefix);
+            const auto live = capture_resources(*engine, mappings, pointers, shaders);
+            check(live.missing.empty());
+            for (auto address : {vdesc, label})
+                check(std::ranges::find(pointers.resources, address, &gpu::Resource::address) != pointers.resources.end());
+        }
         // A later stale HI cannot borrow the legacy binding to fetch vertex
         // zero. Its inclusion would extend the original interval backwards.
         auto commands = indexed.commands.words;

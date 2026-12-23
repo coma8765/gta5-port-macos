@@ -108,7 +108,23 @@ void indexed_queue() {
 
     check(register_value(first.registers, 0xc243) == 0x400 &&
           register_value(last.registers, 0xc243) == 0x401);
+    auto multi = small;
+    multi[1] = 128;
+    CommandReducer instanced;
+    const auto expanded = instanced.reduce_indexed({multi, {}}, commands);
+    const auto packet_info = std::get<IndexedDrawStep>(expanded.steps.front()).indices;
+    check(packet_info.instances == 128 && packet_info.count == first.indices.count &&
+          packet_info.bytes == first.indices.bytes);
     const auto saved = reducer.register_state();
+    for (Word instances : {UINT32_MAX, Word(generic_vertex_budget / packet_info.count)}) {
+        multi[1] = instances;
+        std::vector<Word> pair(multi.begin(), multi.end());
+        pair.insert(pair.end(), multi.begin(), multi.end());
+        bool limited = false;
+        try { (void)reducer.reduce_indexed({pair, {}}, commands); }
+        catch (const Error& e) { limited = std::string_view(e.reason) == "index_limit"; }
+        check(limited && reducer.register_state() == saved);
+    }
     auto reject = [&](std::initializer_list<Word> tail) {
         std::vector<Word> bad{0xc0017600, 0xc, 99};
         bad.insert(bad.end(), small.begin(), small.end());

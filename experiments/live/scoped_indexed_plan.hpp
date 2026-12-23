@@ -113,7 +113,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
             table(p.subspan(n), 0xc0036400);
             const auto q = p.subspan(n + 5);
             const auto packet = gpu::decode_indexed_packet(words, at + n + 5);
-            require(packet && packet->width == 2 && !packet->first && packet->count == 6);
+            require(packet && packet->instances == 1 && packet->width == 2 && !packet->first && packet->count == 6);
             table(q.subspan(15), 0xc0036300);
             require(q[20] == 0xc00e7600 && q[21] == 0x240);
             const auto barrier = q.subspan(36);
@@ -149,7 +149,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, aut
         }
         case 0xc0002f00: {
             const auto packet = gpu::decode_indexed_packet(words, at);
-            require(plan.handle && packet && packet->width == 4);
+            require(plan.handle && packet && packet->instances == 1 && packet->width == 4);
             plan.draws.push_back(packet->draw_offset);
             at = packet->next_offset;
             continue;

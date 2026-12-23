@@ -92,6 +92,9 @@ int main() try {
     };
     constexpr auto invalid = "invalid_scoped_offscreen_submission";
     auto bad = queue;
+    std::get<gpu::IndexedDrawStep>(bad.steps.front()).indices.instances = 2;
+    reject(c,bad,invalid);
+    bad = queue;
     std::get<gpu::SyncStep>(bad.steps.back()).address = indices;
     reject(c,bad,invalid);
     bad = queue;

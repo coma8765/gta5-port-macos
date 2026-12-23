@@ -37,9 +37,10 @@ struct IndexedPacket {
     Address base, address;
     Word capacity, first, count, width;
     uint64_t bytes;
+    Word instances{1};
 };
 
-// Decode a self-contained one-instance sequence. Never borrow an index
+// Decode a self-contained indexed sequence. Never borrow an index
 // type or base from an earlier draw. Topology, resource ownership and the
 // budget for consuming the selected bytes are checked by the caller.
 inline constexpr std::optional<IndexedPacket> decode_indexed_packet(
@@ -47,7 +48,7 @@ inline constexpr std::optional<IndexedPacket> decode_indexed_packet(
     constexpr std::size_t length = 15;
     if (at > words.size() || words.size() - at < length) return std::nullopt;
     const auto p = words.subspan(at, length);
-    if (p[0] != 0xc0002f00 || p[1] != 1 ||                // NUM_INSTANCES
+    if (p[0] != 0xc0002f00 || !p[1] ||                // NUM_INSTANCES
         p[2] != 0xc0012600 || p[5] != 0xc0001300 ||       // INDEX_BASE, INDEX_BUFFER_SIZE
         p[7] != 0xc0017a00 || p[8] != 0x20000243 ||       // VGT_INDEX_TYPE
         (p[9] != 0x400 && p[9] != 0x401) ||
@@ -62,6 +63,6 @@ inline constexpr std::optional<IndexedPacket> decode_indexed_packet(
         !count || first > capacity || count > capacity - first)
         return std::nullopt;
     return IndexedPacket{at + 10, at + length, base, base + uint64_t(first) * width,
-                         capacity, first, count, width, uint64_t(count) * width};
+                         capacity, first, count, width, uint64_t(count) * width, p[1]};
 }
 }

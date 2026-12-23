@@ -46,7 +46,7 @@ struct Fixture {
     }
 
     bool mixed = false;
-    bool observe(const IndexedFetchLayout& layout, Word words, Address truncate = 0) {
+    bool observe(const IndexedFetchLayout& layout, Word words, Address truncate = 0, Word instances = 1) {
         reads.clear();
         std::array<uint8_t,96> scratch{};
         return observe_indexed_fetch(layout, std::span(users).first(words), indices,
@@ -58,10 +58,10 @@ struct Fixture {
                 else if (at == attributes+1000) scratch[0] = 31;
                 else if (at == table+32) std::memcpy(scratch.data(), stream.data(), 16);
                 else if (at == table+496) std::memcpy(scratch.data(), other.data(), 16);
-                else if (at != first && at != first+48 && at != second+12) return {};
+                else if (at != first && at != first+48 && at != first+12 && at != second+12) return {};
                 check(n && n <= scratch.size());
                 return std::span(scratch).first(n - (at == truncate));
-            });
+            }, instances);
     }
 };
 }
@@ -80,6 +80,20 @@ int main() {
             {attributes+1000,4}, {table+496,16}, {second+12,24}, {attributes+12,4}});
         f.mixed = true;
         check(f.observe(*layout,words) && std::ranges::count(f.reads, std::pair<Address,size_t>{first,16}) == 1);
+        check(f.observe(*layout,words,0,5) && std::ranges::count(f.reads, std::pair<Address,size_t>{first,80}) == 1);
+        check(!f.observe(*layout,words,first,5));
+        const auto control = f.stream[3];
+        f.stream[3] |= 1u << 28;
+        check(!f.observe(*layout,words,0,10));
+        f.stream[3] = control;
+        f.stream[1] = (4u << 16) | Word(first >> 32);
+        f.stream[2] = 14;
+        check(f.observe(*layout,words,0,32) && std::ranges::count(f.reads, std::pair<Address,size_t>{first,56}) == 1);
+        check(!f.observe(*layout,words,first,32));
+        f.stream[1] = (16u << 16) | Word(first >> 32);
+        f.stream[2] = 9;
+        check(!f.observe(*layout,words,0,0) && f.reads.empty());
+        check(!f.observe(*layout,words,0,UINT32_MAX) && f.reads.empty());
         f.mixed = false;
         for (Address at : {attributes+12, table+32, first+48, attributes+1000, table+496, second+12})
             check(!f.observe(*layout, words, at) && f.reads.back().first == at);

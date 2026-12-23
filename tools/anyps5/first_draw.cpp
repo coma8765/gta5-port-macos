@@ -4,6 +4,7 @@
 #include "SceShaders.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
+#include "gpu/indexed_fetch.hpp"
 #include "gpu/shader/indexed_program.hpp"
 #include <charconv>
 
@@ -226,7 +227,7 @@ void write_draw(std::ostream& out, const IndexedSelection& draw) {
         << R"(,"index_address":)" << packet.address << R"(,"index_count":)" << packet.count
         << R"(,"first_index":)" << packet.first << R"(,"index_width":)" << packet.width
         << R"(,"base_vertex":)" << draw.base_vertex << R"(,"minimum_vertex":)" << draw.minimum
-        << R"(,"maximum_vertex":)" << draw.maximum << R"(,"instance_count":1)";
+        << R"(,"maximum_vertex":)" << draw.maximum << R"(,"instance_count":)" << packet.instances;
 }
 
 void write_metadata(const char* path, const RecompileResult& result, const auto& draw,

@@ -193,7 +193,7 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     input.offset = word(draw[@"packet_word_offset"]);
     if (indexed) {
         const auto& p = indexed->indices;
-        if (input.offset != p.draw_offset || word(draw[@"instance_count"]) != 1 ||
+        if (input.offset != p.draw_offset || word(draw[@"instance_count"]) != p.instances ||
             integer(draw[@"index_address"],UINT64_MAX) != p.address || word(draw[@"index_width"]) != p.width ||
             word(draw[@"index_count"]) != p.count || word(draw[@"first_index"]) != p.first ||
             word(draw[@"base_vertex"]) != register_value(indexed->registers,0xc24a))
@@ -2938,15 +2938,23 @@ IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::spa
             attr.bufferIndex = slot;
             switch (stream.format) {
             case 20: attr.format = MTLVertexFormatUInt; break;
+            case 56: attr.format = MTLVertexFormatUChar4Normalized; break;
             case 64: attr.format = MTLVertexFormatFloat2; break;
             case 74: attr.format = MTLVertexFormatFloat3; break;
             case 77: attr.format = MTLVertexFormatFloat4; break;
             default: fail("indexed_stream_format");
             }
             layout.layouts[slot].stride = stream.stride;
+            layout.layouts[slot].stepRate = 1;
             layout.layouts[slot].stepFunction = stream.instance ?
                 MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
-            streams.push_back(uploads.copy(device,stream.bytes,stream.prefix));
+            if (stream.tail) {
+                const auto size = stream.bytes.size() + stream.tail;
+                auto padded = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+                if (!padded) fail("indexed_vertex_allocation");
+                stream.write_padded({static_cast<uint8_t*>(padded.contents),size});
+                streams.push_back({padded,0});
+            } else streams.push_back(uploads.copy(device,stream.bytes,stream.prefix));
             if (!streams.back().buffer) fail("indexed_vertex_allocation");
         }
         desc.vertexDescriptor = layout;
@@ -2971,7 +2979,7 @@ IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::spa
         [encoder setCullMode:state.cull_back ? MTLCullModeBack : MTLCullModeNone];
         [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:p.count
             indexType:(p.width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
-            indexBuffer:index.buffer indexBufferOffset:index.offset instanceCount:1 baseVertex:fetch.base baseInstance:0];
+            indexBuffer:index.buffer indexBufferOffset:index.offset instanceCount:p.instances baseVertex:fetch.base baseInstance:0];
         [encoder endEncoding];
         [commands commit];
         [commands waitUntilCompleted];

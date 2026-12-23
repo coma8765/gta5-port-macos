@@ -42,12 +42,21 @@ inline std::optional<IndexedFetchLayout> indexed_fetch_layout(Address address, s
     return result;
 }
 
+// AnyPS5 7251c7a8 VertexInput.hpp VertexBufferReadSize and Draw.cpp
+// CopyZeroPaddedDrawInput. For OOB_SELECT=0, a strided instance binding
+// can extend past NUM_RECORDS. Capture only the real prefix. Restrict
+// padding to nonempty, zero-offset records with no widened fetch.
+inline constexpr Word indexed_instance_records(Word instances, Word records, Word control, Word offset) {
+    if (instances <= records) return instances;
+    return !offset && ((control >> 28) & 3) == 0 ? records : 0;
+}
+
 // Snapshot observation only. A V# proves the byte interval to inspect,
 // while the shader consumer must still validate attribute formats and use.
 template<class Fetch>
 bool observe_indexed_fetch(const IndexedFetchLayout& layout, std::span<const Word> users,
-                           std::span<const Word> indices, Fetch&& fetch) {
-    if (indices.empty() || indices.size() > generic_vertex_budget ||
+                           std::span<const Word> indices, Fetch&& fetch, Word instances = 1) {
+    if (!instances || indices.empty() || indices.size() > generic_vertex_budget / instances ||
         users.size() > 32 || layout.semantics.empty() || layout.semantics.size() > 32 ||
         size_t(layout.buffers)+1 >= users.size() || size_t(layout.attributes)+1 >= users.size())
         return false;
@@ -63,10 +72,12 @@ bool observe_indexed_fetch(const IndexedFetchLayout& layout, std::span<const Wor
         if (at > limit - 4) return false;
         const auto attribute = fetch(at, 4);
         if (attribute.size() != 4) return false;
-        const Word slot = attribute[0] & 31;
-        // The single-instance consumer separately proves the instance
+        Word attr;
+        std::memcpy(&attr,attribute.data(),sizeof(attr));
+        const Word slot = attr & 31;
+        // The draw consumer separately proves the instance
         // count and zero base. A slot may serve both indexing modes.
-        const auto instance = (attribute[3] >> 2) & 1u;
+        const auto instance = (attr >> 26) & 1u;
         if (seen[instance] & (1u << slot)) continue;
         seen[instance] |= 1u << slot;
         const Address descriptor = table + slot * 16;
@@ -77,7 +88,9 @@ bool observe_indexed_fetch(const IndexedFetchLayout& layout, std::span<const Wor
         std::memcpy(d.data(), bytes.data(), 16);
         const Address base = d[0] | (Address(d[1] & 65535) << 32);
         const Address stride = d[1] >> 16;
-        const Word lo = instance ? 0 : *first, hi = instance ? 0 : *last;
+        const auto records = indexed_instance_records(instances,d[2],d[3],(attr >> 14) & 4095);
+        if (instance && !records) return false;
+        const Word lo = instance ? 0 : *first, hi = instance ? records - 1 : *last;
         if (!base || !stride || stride >= 16384 || hi >= d[2] || d[2]*stride > limit-base)
             return false;
         const auto n = (Address(hi)-lo+1)*stride;

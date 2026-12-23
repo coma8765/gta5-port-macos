@@ -130,6 +130,92 @@ void branches(Fixture& fixture) {
     inherited(restored, 0xa206); // Only the taken path disagrees with defaults.
 }
 
+void conditional_indirect(Fixture& fixture) {
+    using Words = std::vector<uint32_t>;
+    auto resource = [](gpu::Address address, const Words& words) {
+        gpu::Resource result{address, std::vector<uint8_t>(words.size() * 4)};
+        std::memcpy(result.bytes.data(), words.data(), result.bytes.size());
+        return result;
+    };
+    // Neither the comparison address nor the else target is readable.
+    const Words branch{0xc00c3f00, 1, 0x50000, 0, 0, 0, 0, 0,
+                       0x20003, 0xabcd0010, 0x0f200003, 0x60000, 0, 3};
+    const auto selected = gpu::decode_conditional_indirect(branch);
+    check(selected && selected->address == 0x1000020000ull && selected->words == 3);
+    check(!gpu::decode_conditional_indirect(std::span(branch).first(13)));
+    const auto target = resource(selected->address, {0xc0016900, 0x206, 7});
+    {
+        Words guarded{0xc0032200, 0x50000, 0, 0, 14};
+        guarded.insert(guarded.end(), branch.begin(), branch.end());
+        gpu::SubmissionCapture capture{gpu::Origin::live, 1, 1, 0x7000,
+                                       {0x30000, guarded}, {}, {}, {target, resource(0x50000, {1})}};
+        ScopedResourceState state;
+        bool refused = false;
+        try { (void)capture_resources(fixture.engine, fixture.mappings, capture, fixture.shaders, &state); }
+        catch (const gpu::Error& e) {
+            refused = std::string_view(e.reason) == "unsupported_conditional_indirect" && e.offset == 5;
+        }
+        check(refused && state.paths.front().cx.empty());
+    }
+    for (uint32_t mode : {1, 2}) {
+        auto segment = branch;
+        segment[1] = mode;
+        segment.insert(segment.end(), {0xc0016900, 0x206, 0x43f});
+        gpu::SubmissionCapture capture{gpu::Origin::live, 1, 1, 0x7000,
+                                       {0x30000, segment}, {}, {}, {target}};
+        ScopedResourceState state;
+        const auto reads = capture_resources(fixture.engine, fixture.mappings, capture, fixture.shaders, &state);
+        check(reads.missing.empty() && state.paths.size() == 1 && state.paths[0].cx.at(0x206) == 7);
+        ScopedRegisterHistory history(true, true);
+        fixture.submit(history, 1, segment, {target});
+        history.retire();
+        fixture.submit(history, 2);
+        inherited(history, 0xa206);
+    }
+    {
+        // Replace only the called segment. Its caller must resume.
+        auto segment = branch;
+        segment.insert(segment.end(), {0xc0016900, 0x206, 0x43f});
+        ScopedRegisterHistory history(true, true);
+        fixture.submit(history, 1, {0xc0023f00, 0x40000, 0, uint32_t(segment.size()),
+                                    0xc0017600, 0x204, 1}, {resource(0x40000, segment), target});
+        history.retire();
+        fixture.submit(history, 2);
+        inherited(history, 0xa206);
+        inherited(history, 0x2e04);
+    }
+    {
+        auto empty = branch;
+        empty[10] = 0;
+        empty.insert(empty.end(), {0xc0016900, 0x206, 7});
+        ScopedRegisterHistory history(true, true);
+        fixture.submit(history, 1, empty);
+        history.retire();
+        fixture.submit(history, 2);
+        inherited(history, 0xa206);
+    }
+    auto denied = [&](const Words& packet, std::vector<gpu::Resource> resources = {}) {
+        ScopedRegisterHistory history(true, true);
+        fixture.submit(history, 1, packet, std::move(resources));
+        try { history.check_defaults({}); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "missing_offscreen_queue_history");
+            return;
+        }
+        throw std::runtime_error("invalid conditional IB accepted");
+    };
+    for (auto [slot, value] : {std::pair{1u, 0u}, {1u, 3u}, {1u, 0x301u}, {0u, 0xc00c3f01u}}) {
+        auto invalid = branch;
+        invalid[slot] = value;
+        check(!gpu::decode_conditional_indirect(invalid));
+        denied(invalid, {target});
+    }
+    denied(branch); // missing target
+    auto cycle = branch;
+    cycle[10] = uint32_t(cycle.size());
+    denied(cycle, {resource(selected->address, cycle)});
+}
+
 void legacy(Fixture& fixture) {
     File legacy, ordinary;
     checkpoint::Archive{}.save(legacy.path, {}, [](auto&) {});
@@ -230,6 +316,7 @@ int main() try {
     legacy(fixture);
     roundtrip(fixture);
     branches(fixture);
+    conditional_indirect(fixture);
     for (bool pop : {true,false}) {
         ScopedRegisterHistory history(true,true);
         if (pop) fixture.submit(history,1,{0xc0001200,2});

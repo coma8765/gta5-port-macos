@@ -359,6 +359,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         // Retain the original command base and extent for label and alias checks.
         body = body.subspan(prefix_count, packet_count);
     }
+    uint64_t indexed_budget = generic_vertex_budget;
     // An indexed draw or scratch sequence validates several complete
     // packets together. Skip only the interiors of those checked spans.
     std::size_t consumed = 0;
@@ -413,6 +414,9 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (header == 0xc0002f00) {
                 const auto indices = decode_indexed_packet(input.words, p.offset);
                 if (!indices) throw Error{"unsupported_indexed_draw", p.offset};
+                const uint64_t vertices = uint64_t(indices->count) * indices->instances;
+                if (vertices > indexed_budget) throw Error{"index_limit", p.offset};
+                indexed_budget -= vertices;
                 write(uc, 0x243, remaining[9]);
                 indexed->steps.emplace_back(IndexedDrawStep{*indices, current});
                 pending.reset();

@@ -68,7 +68,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 require(gpu::register_value(left, reg) == gpu::register_value(right, reg));
     };
     auto packet_fields = [](const gpu::IndexedPacket& p) {
-        return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes);
+        return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes,p.instances);
     };
     bool pending = false, drawn = false;
     for (size_t i = 0; i < checked.steps.size(); ++i) {

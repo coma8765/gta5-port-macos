@@ -12,6 +12,14 @@ struct IndexedStream {
     Address address;
     size_t prefix;
     std::span<const uint8_t> bytes;
+    size_t tail{};
+
+    void write_padded(std::span<uint8_t> output) const {
+        if (!instance || prefix || !tail || output.size() < tail || output.size() - tail != bytes.size())
+            throw Error{"invalid_indexed_padding",0};
+        std::ranges::copy(bytes,output.begin());
+        std::ranges::fill(output.last(tail),0);
+    }
 };
 
 struct IndexedStreams {
@@ -28,6 +36,7 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
     auto require = [&](bool ok) {
         if (!ok) throw Error{"indexed_vertex_binding_mismatch", p.draw_offset};
     };
+    require(p.instances && p.count <= generic_vertex_budget / p.instances);
     const auto program = bind_indexed_program(capture.resources, draw, IndexedProgramStage::primitive);
     const auto layout = indexed_fetch_layout(program.header_address, program.header);
     require(module.stage == CompiledStage::vertex && program.entry == module.guest_entry &&
@@ -66,18 +75,22 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
         }
         const Word offset = (attr >> 14) & 4095, stride = d[1] >> 16;
         const bool instance = (attr >> 26) & 1;
-        const Word first = instance ? 0 : *lo, last = instance ? 0 : *hi;
+        const auto records = indexed_instance_records(p.instances,d[2],d[3],offset);
+        require(!instance || records);
+        const Word first = instance ? 0 : *lo, last = instance ? records - 1 : *hi;
         const Address start = d[0] | (Address(d[1]&65535)<<32);
         Word components{};
         switch (d[3]) {
         case 0x14204: components=1; break;
+        case 0x38fac: components=4; break; // four normalized bytes
         case 0x4022c: components=2; break;
         case 0x4a3ac: components=3; break;
         case 0x4dfac: components=4; break;
         default: throw Error{"unsupported_indexed_vertex_format",p.draw_offset};
         }
+        const Word element_bytes = d[3] == 0x38fac ? 4 : components * 4;
         require(start && !(start%4) && !(offset%4) && !(stride%4) && stride <= 2048 &&
-                offset+components*4 <= stride && last < d[2]);
+                offset+element_bytes <= stride && last < d[2]);
         check_resource_range(start, Address(stride)*d[2]);
         d[0] = Word(start+offset);
         d[1] = (stride<<16) | Word((start+offset)>>32);
@@ -85,12 +98,14 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
                 it->fetch_index == instance &&
                 std::ranges::equal(d,it->guest_descriptor));
         const auto prefix = Address(first)*stride;
-        const auto size = Address(last-first)*stride + components*4;
-        require(prefix + size <= budget);
-        budget -= prefix + size;
+        const auto size = Address(last-first)*stride + element_bytes;
+        const Address tail = instance ? Address(p.instances - records) * stride : 0;
+        require(!tail || stride == element_bytes);
+        require(prefix + size + tail <= budget);
+        budget -= prefix + size + tail;
         const auto address = start + offset + prefix;
         out.streams.push_back({semantic,d[3]>>12,stride,instance,address,prefix,
-                               resource_range(address,size,memory)});
+                               resource_range(address,size,memory),tail});
     }
     return out;
 }

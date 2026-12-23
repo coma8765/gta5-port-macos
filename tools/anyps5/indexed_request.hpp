@@ -59,10 +59,14 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
         }
         const auto bytes = attribute_size((fields[3] >> 12) & 127u);
         const auto fetch = (attrib >> 26) & 1u;
-        // ResolveDraw starts the single instance at zero. Reject a nonzero
+        // ResolveDraw starts instances at zero. Reject a nonzero
         // compiler-reported offset before publishing either module below.
         const Word first = fetch ? 0u : draw.minimum;
-        const Word last = fetch ? 0u : draw.maximum;
+        const auto instances = draw.step.indices.instances;
+        const auto records = ps5::gpu::indexed_instance_records(instances, fields[2], fields[3], offset);
+        if (fetch && (!records || (instances > records && stride != bytes)))
+            throw std::runtime_error("invalid_indexed_instance_extent");
+        const Word last = fetch ? records - 1 : draw.maximum;
         if (!base || (fields[1] >> 30) || !stride || last >= fields[2] ||
             offset > stride || bytes > stride - offset)
             throw std::runtime_error("invalid_indexed_vertex_extent");
@@ -121,7 +125,7 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         auto pixel = decode_pixel_context(selected, header_input_count(*ps.header_resource));
         pixel.targetExportMapping = export_mappings(selected, true);
 
-        const GraphicsDrawParameters params{packet.address, packet.count, packet.width, 1u};
+        const GraphicsDrawParameters params{packet.address, packet.count, packet.width, packet.instances};
         const GraphicsCompileContext vg{vs_users.first_sgpr, pair.linked, std::nullopt, std::nullopt, params, std::nullopt, false};
         const GraphicsCompileContext pg{ps_users.first_sgpr, pair.linked, std::nullopt, std::nullopt, params, std::nullopt, false};
         const GuestContext vc{(require_context(selected, 0x2d5u) & 0x00400000u) ? 32u : 64u,
