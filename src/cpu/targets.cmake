@@ -289,6 +289,7 @@ if(PS5_FEXCORE)
             ps5_continuous_case(fex_checked_plan)
             ps5_continuous_case(fex_budgetreg)
             ps5_continuous_case(fex_deadline500)
+            ps5_continuous_case(fex_workers)
             ps5_continuous_case(fex_alignpath)
             ps5_continuous_case(fex_regionsopt)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" hot_regions

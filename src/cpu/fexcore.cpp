@@ -1107,7 +1107,7 @@ struct FexExecutor::Impl {
     // The checked frontend uses guest RIP throughout. The engine owner
     // serializes publication of mappings, code writes, and guest execution.
     // Never dispatch a private fragment through the guest-address context.
-    template<bool WideDeadline>
+    template<bool WideDeadline, bool AsyncDeadline = false>
     Boundary continuous(uc_engine* uc, Run& r, uint32_t flags) {
         auto& run = hooks.run;
         auto& frame = *thread->CurrentFrame;
@@ -1200,8 +1200,11 @@ struct FexExecutor::Impl {
                 }
                 // Every due point is also a Unicorn poll. Hand off at the
                 // unchanged RIP so Unicorn owns its pre-retirement charge.
-                if (due && std::chrono::steady_clock::now() >= r.deadline)
+                if constexpr (AsyncDeadline) {
+                    if (r.timer->load(std::memory_order_acquire)) return decline(Decline::poll);
+                } else if (due && std::chrono::steady_clock::now() >= r.deadline) {
                     return decline(Decline::poll);
+                }
             }
             // The engine owner invalidates the affected TLB tags before
             // publication. Absent that proof, retain the global handoff.
@@ -2107,6 +2110,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     if (flags & 0x100) { r.decline = Decline::single_step; return Boundary::fallback; }
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     if (x.hooks.guest) {
+        if (r.timer) [[unlikely]] return x.continuous<false, true>(uc, r, flags);
         if (x.deadline_500x) [[unlikely]] return x.continuous<true>(uc, r, flags);
         return x.continuous<false>(uc, r, flags);
     }

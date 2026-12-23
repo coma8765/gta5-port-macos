@@ -4,6 +4,7 @@
 #ifdef PS5_FEXCORE
 #include "fex_memory.hpp"
 #include "fexcore.hpp"
+#include "fex_workers.hpp"
 #endif
 #include "vex.hpp"
 #include "aes_rounds.hpp"
@@ -272,6 +273,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 #ifdef PS5_FEXCORE
     FexMemory* shared_memory{};
 protected:
+    std::unique_ptr<FexWorkers> workers;
     bool checked_gpu_pages{};
     FexExecutor* executor{};
     FexExecutor* lazy{};
@@ -279,6 +281,7 @@ protected:
     uint64_t fallback_start{}, reentry_pc{};
     std::array<uint64_t, 16> recent_exits{};
     unsigned exits_seen{};
+    size_t thread_count() const { return threads.size(); }
     uint64_t unspent() const { return remaining; }
 private:
 #endif
@@ -1040,7 +1043,11 @@ public:
             ticket_rewritten = false;
             prior_ticket.reset();
             ticket.reset();
-            callback();
+#ifdef PS5_FEXCORE
+            if (workers) workers->retire(std::move(callback));
+            else
+#endif
+                callback();
             if (preserve) check(uc_mem_write(engine.get(), address, &acknowledged, 8));
         } catch (...) {
             gpu_failure = std::current_exception();
@@ -1326,6 +1333,7 @@ public:
             } else if constexpr (PrimaryFex) {
                 FexExecutor::Run run{0, remaining, checkpoint, service_stop, cancelled, deadline,
                                      bool(retire), exits_seen == 0};
+                if (workers) run.timer = workers->expired();
                 auto boundary = executor->dispatch(engine.get(), run);
                 if (exits_seen && reenter && boundary == FexExecutor::Boundary::fallback)
                     executor->observe_reentry(reentry_pc, remaining - run.remaining);
@@ -1675,6 +1683,9 @@ public:
     }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
+        const auto* enabled = std::getenv("PS5_FEX_THREAD_WORKERS");
+        if (!aot && native.primary_execution() && enabled && std::string_view(enabled) == "1")
+            workers = std::make_unique<FexWorkers>();
         const auto* gpu_pages = std::getenv("PS5_FEX_GPU_PAGES");
         checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
         time_fallback = native.detailed_timing();
@@ -1684,6 +1695,14 @@ public:
         std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");
     }
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+        if (workers) {
+            if (thread >= thread_count()) throw std::out_of_range("unknown guest thread");
+            return workers->run(thread, limit, [&] { return execute(thread, budget, limit, stop); });
+        }
+        return execute(thread, budget, limit, stop);
+    }
+private:
+    Exit execute(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) {
 #ifdef PS5_FEX_REPLAY
         const auto pc = replay.before(*this, thread, budget, stop);
 #endif

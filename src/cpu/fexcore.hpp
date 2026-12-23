@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <atomic>
 #include <memory>
 #include <chrono>
 #include <unicorn/unicorn.h>
@@ -28,6 +29,7 @@ public:
         bool gpu_pending, primary;
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
+        const std::atomic<bool>* timer{};
     };
     bool enable_lazy_state();
     void materialize(uc_engine*);
