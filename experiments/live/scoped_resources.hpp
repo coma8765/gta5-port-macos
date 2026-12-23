@@ -643,6 +643,12 @@ class Snapshotter {
                 if (custom == 9) state = {};
                 if (custom != 0x1a) break;
             }
+            // Only the actual queue paths own a context stack. The
+            // diagnostic root-write mask starts empty for every submission.
+            if (observe && &state != root_writes.get() &&
+                (p[1] > 3 || (p[1] == 2 && !state.saved) ||
+                 ((p[1] == 1 || p[1] == 3) && state.saved)))
+                throw gpu::Error{"invalid_history_context",0};
             if (p[1] == 1 || p[1] == 3) state.saved = state.cx;
             if (p[1] == 0 || p[1] == 3) state.cx.clear();
             if (p[1] == 2 && state.saved) { state.cx = std::move(*state.saved); state.saved.reset(); }

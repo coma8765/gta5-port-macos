@@ -1,0 +1,199 @@
+#include "scoped_history.hpp"
+
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) throw std::runtime_error("history assertion at " + std::to_string(line));
+}
+
+void rejected(auto&& fn) {
+    try { fn(); }
+    catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()).starts_with("checkpoint_invalid"));
+        return;
+    }
+    throw std::runtime_error("expected invalid checkpoint");
+}
+
+struct File {
+    char path[32] = "scoped-history-XXXXXX";
+    File() {
+        const int fd = mkstemp(path);
+        check(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    }
+    ~File() { std::remove(path); }
+    auto bytes() const {
+        std::ifstream in(path, std::ios::binary);
+        check(bool(in));
+        return std::vector<char>(std::istreambuf_iterator<char>(in), {});
+    }
+};
+
+void save(File& f, ScopedRegisterHistory& history, uint32_t serial, uint64_t count, bool store = true) {
+    checkpoint::Archive{}.save(f.path, {}, [&](auto& ar) { history.checkpoint(ar, store, serial, count); });
+}
+
+void load(File& f, ScopedRegisterHistory& history, uint32_t serial, uint64_t count, bool store = true) {
+    checkpoint::Archive{}.load(f.path, {}, [&](auto& ar) { history.checkpoint(ar, store, serial, count); });
+}
+
+// The register observer must resolve all packets from the supplied capture.
+struct NoGuest final : cpu::Engine {
+    cpu::GuestMemory& memory() override { std::abort(); }
+    void map(uint64_t, uint64_t, unsigned) override { std::abort(); }
+    void write(uint64_t, std::span<const uint8_t>) override { std::abort(); }
+    void read(uint64_t, std::span<uint8_t>) override { std::abort(); }
+    unsigned create(cpu::Registers) override { std::abort(); }
+    void set_r11(unsigned, uint64_t) override { std::abort(); }
+    cpu::Exit run(unsigned, uint64_t, std::chrono::steady_clock::time_point, uint64_t) override { std::abort(); }
+    bool began_execution() const override { return false; }
+    void cancel() override { std::abort(); }
+};
+
+struct Fixture {
+    NoGuest engine;
+    services::ScopedMap mappings;
+    services::ScopedShader shaders;
+
+    void submit(ScopedRegisterHistory& history, uint32_t sequence,
+                std::vector<uint32_t> words = {0x80000000}, std::vector<gpu::Resource> resources = {}) {
+        gpu::SubmissionCapture capture{gpu::Origin::live, 1, sequence, 0x7000,
+                                       {0x30000, std::move(words)}, {}, {}, std::move(resources)};
+        history.submit(engine, mappings, shaders, capture);
+    }
+};
+
+void inherited(const ScopedRegisterHistory& history, uint32_t reg) {
+    gpu::IndexedQueue queue;
+    if (reg < 0x3000) queue.steps.emplace_back(gpu::GridStep{});
+    else queue.steps.emplace_back(gpu::IndexedDrawStep{});
+    try { history.check_defaults(queue); }
+    catch (const gpu::Error& e) {
+        check(std::string_view(e.reason) == "inherited_offscreen_state" && e.address == reg);
+        return;
+    }
+    throw std::runtime_error("lost inherited register");
+}
+
+void roundtrip(Fixture& fixture) {
+    ScopedRegisterHistory history(true, true);
+    fixture.submit(history, 1, {0xc0016900, 0x81, 42, 0xc0031068, 3, 0, 0, 0,
+                                0xc0017900, 0x24b, 8, 0xc0017600, 0x204, 1});
+    File first, second;
+    rejected([&] { save(first, history, 1, 1); });
+    history.retire();
+    // Suspends consume queue positions independently of the retirement count.
+    save(first, history, 2, 1);
+    ScopedRegisterHistory restored(true, true);
+    load(first, restored, 2, 1);
+    save(second, restored, 2, 1);
+    check(first.bytes() == second.bytes());
+    fixture.submit(restored, 3, {0xc0011068, 2, 0, 0xc0017900, 0x24b, 0});
+    inherited(restored, 0xc24b);
+    inherited(restored, 0x2e04);
+    restored.retire();
+    fixture.submit(restored, 4);
+    inherited(restored, 0xa081);
+
+    ScopedRegisterHistory wrong(true, true);
+    rejected([&] { load(first, wrong, 3, 1); });
+    rejected([&] { load(first, wrong, 2, 2); });
+    load(first, wrong, 2, 1, false);
+
+    // The ordinary archive checksum covers the new bytes too.
+    std::fstream corrupt(first.path, std::ios::in | std::ios::out | std::ios::binary);
+    corrupt.seekp(32);
+    corrupt.put('X');
+    corrupt.close();
+    rejected([&] { load(first, wrong, 2, 1); });
+}
+
+void branches(Fixture& fixture) {
+    ScopedRegisterHistory history(true, true);
+    const std::array<uint32_t, 3> words{0xc0016900, 0x206, 0};
+    gpu::Resource nested{0x20000, std::vector<uint8_t>(sizeof(words))};
+    std::memcpy(nested.bytes.data(), words.data(), sizeof(words));
+    fixture.submit(history, 1, {0xc0023f01, 0x20000, 0, 0x0f200003}, {nested});
+    history.retire();
+    File file;
+    save(file, history, 1, 1);
+    ScopedRegisterHistory restored(true, true);
+    load(file, restored, 1, 1);
+    fixture.submit(restored, 2);
+    inherited(restored, 0xa206); // Only the taken path disagrees with defaults.
+}
+
+void legacy(Fixture& fixture) {
+    File legacy, ordinary;
+    checkpoint::Archive{}.save(legacy.path, {}, [](auto&) {});
+    ScopedRegisterHistory startup(true, true);
+    save(ordinary, startup, 0, 0, false);
+    check(legacy.bytes() == ordinary.bytes());
+    load(legacy, startup, 0, 0);
+    fixture.submit(startup, 1);
+    startup.check_defaults({});
+    for (auto [serial, count] : {std::pair{0,1}, {1,0}, {1,1}}) {
+        ScopedRegisterHistory late(true, true);
+        load(legacy, late, serial, count);
+        fixture.submit(late, serial+1);
+        bool denied = false;
+        try { late.check_defaults({}); }
+        catch (const std::runtime_error& e) { denied = std::string_view(e.what()) == "missing_offscreen_queue_history"; }
+        check(denied);
+        File invalid;
+        rejected([&] { save(invalid, late, serial, count); });
+    }
+}
+
+void malformed() {
+    // Recompute a valid outer SHA-256 so these failures test the decoder.
+    auto invalid = [](std::vector<uint32_t> words, std::vector<uint8_t> tail = {0}) {
+        File f;
+        checkpoint::Archive{}.save(f.path, {}, [&](auto& ar) {
+            ar.bytes(words.data(), words.size() * 4);
+            ar.bytes(tail.data(), tail.size());
+        });
+        ScopedRegisterHistory restored(true, true);
+        rejected([&] { load(f, restored, 1, 1); });
+    };
+    constexpr uint32_t tag = 0x48524753;
+    invalid({tag+1,1,1,1,0,1,0,0,0});
+    invalid({tag,2,1,1,0,1,0,0,0});
+    invalid({tag,1,1,1,0,0}, {});
+    invalid({tag,1,1,1,0,9});
+    invalid({tag,1,1,1,0,1,1025});
+    invalid({tag,1,1,1,0,1,1,0x400,0,0,0});
+    invalid({tag,1,1,1,0,1,2,1,0,1,1,0,0});
+    invalid({tag,1,1,1,0,1,2,2,0,1,1,0,0});
+    invalid({tag,1,1,1,0,1,0,0,0}, {}); // missing saved flag
+    invalid({tag,1,1,1,0,1,0,0,0}, {2}); // noncanonical bool
+    invalid({tag,1,1,1,0,1,0,0,0}, {0,0}); // trailing byte
+    invalid({tag,1,1,1,0,2,0,0,0}, std::vector<uint8_t>(14)); // duplicate paths
+}
+}
+
+int main() try {
+    malformed();
+    Fixture fixture;
+    legacy(fixture);
+    roundtrip(fixture);
+    branches(fixture);
+    for (bool pop : {true,false}) {
+        ScopedRegisterHistory history(true,true);
+        if (pop) fixture.submit(history,1,{0xc0001200,2});
+        else fixture.submit(history,1,{0xc0001200,1,0xc0001200,3});
+        history.retire();
+        File file;
+        rejected([&] { save(file,history,1,1); });
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

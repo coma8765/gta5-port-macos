@@ -160,6 +160,7 @@ public:
     Archive(const Archive&) = delete;
     Archive& operator=(const Archive&) = delete;
     bool loading() const { return !out; }
+    bool load_at_end() const { return loading() && cursor == input.size(); }
     void resume_clock() { if (loading()) epoch = Clock::now(); }
     template<class... T> void operator()(T&... values) { (item(values), ...); }
     // Borrow from the already verified private image until the visitor returns.

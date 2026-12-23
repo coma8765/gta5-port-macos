@@ -1,0 +1,124 @@
+#include "scoped_offscreen.hpp"
+#include "scoped_live.hpp"
+
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+namespace {
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("scoped_offscreen_commit_mismatch");
+}
+}
+
+int main() try {
+    const std::array<uint32_t,5> draw{0xc0033500,6,0,6,0};
+    check(offscreen_indexed(draw));
+    check(!offscreen_indexed(std::span(draw).first(4)));
+    check(!offscreen_indexed(std::array<uint32_t,2>{0xc0001000,0xc0033500}));
+    std::vector<uint32_t> sequence(draw.begin(),draw.end());
+    sequence.insert(sequence.end(),{0xc0021018,1,0,0});
+    check(!offscreen_indexed(sequence));
+    sequence.insert(sequence.begin(),{0xc004105c,1,0,1,0,0});
+    check(!offscreen_indexed(std::span(sequence).first(11)));
+    auto store = [](const char* path) {
+        Checkpoints options;
+        const char* args[]{"runner","game","--execute-scoped","--shader-store",path};
+        return options.parse(5,args);
+    };
+    check(store("/tmp/local-store") && !store("relative"));
+    constexpr uint32_t slot = 0x100000, base = 0x1000000, descriptor = base + 0x800;
+    constexpr uint32_t cx = base+0x1000, label = base+0x2000, indices = base+0x3000;
+    constexpr uint32_t image = base + 65536, size = 65536;
+    auto engine = cpu::unicorn();
+    engine->map(slot, 16384, 6);
+    engine->protect_data(slot, 16384, 6);
+    engine->write(slot, std::bit_cast<std::array<uint8_t,8>>(uint64_t(base)));
+    services::ScopedMap mappings;
+    services::ScopedVm vm;
+    auto all = [](uint64_t,uint64_t) { return true; };
+    check(!mappings.map(*engine, {.rdi=slot, .rsi=2*size, .rdx=0x32, .rcx=0x10}, all, all));
+    gpu::SubmissionCapture c{};
+    c.origin = gpu::Origin::live;
+    c.queue_id = c.sequence = 1;
+    c.submit_pc = 0x400000;
+    c.commands.address = base;
+    const std::array<uint32_t,16> context{
+        0x318, image >> 8, 0x390, 0, 0x31b, 0, 0x31c, 0x8828, 0x31d, 0,
+        0x31e, 0x48, 0x3b0, (127 << 14) | 127, 0x3b8, 0x4dc00000};
+    const auto table = std::bit_cast<std::array<uint8_t,sizeof(context)>>(context);
+    c.resources = {{cx, {table.begin(), table.end()}}, {label, std::vector<uint8_t>(8)},
+                   {indices, std::vector<uint8_t>(12)}, {image, std::vector<uint8_t>(size, 0xf1)}};
+    auto& w = c.commands.words;
+    w = {0xc0039f00, cx, 0, 0x80000000, 8, 0xc0017600, 0x8c, 7,
+         0xc0002f00, 1, 0xc0012600, indices, 0, 0xc0001300, 6, 0xc0017a00, 0x20000243,
+         0x400, 0xc0033500, 6, 0, 6, 0};
+    const auto scratch = base + uint32_t(w.size()+1)*4;
+    w.insert(w.end(), {
+        0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xc0055000, 0x40000000, 0, 0, scratch, 0, 4,
+        0xc0064900, 0x514, 0x20000000, scratch, 0, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000, scratch,
+        0xc0053c00, 0x13, scratch, 0, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103c0,
+        0xc0017600, 0xc, 23, 0xc0064900, 0x528, 0x60000000, label, 0, 0, 0, 0});
+    engine->write(base, {reinterpret_cast<const uint8_t*>(w.data()), w.size()*4});
+    std::vector<gpu::Snapshot> memory;
+    for (const auto& r : c.resources) {
+        memory.push_back({r.address, r.bytes});
+        engine->write(r.address,r.bytes);
+    }
+    const auto queue = gpu::CommandReducer{}.reduce_indexed({w, memory}, base);
+    std::array writes{gpu::Resource{image, std::vector<uint8_t>(size, 0x78)}};
+    ScopedQueueRegisters regs;
+    auto commit = [&](const auto& source, const auto& steps) {
+        return commit_scoped_offscreen(*engine, mappings, vm, regs, source, steps, writes, descriptor,
+                                       [] { return uint64_t{0x1122334455667788}; });
+    };
+    auto snapshot = [&] {
+        std::vector<uint8_t> result(2*size);
+        engine->read(base,result);
+        return result;
+    };
+    auto expected = snapshot();
+    auto reject = [&](const auto& source, const auto& steps, std::string_view reason) {
+        const auto before = snapshot();
+        try { commit(source, steps); }
+        catch (const std::runtime_error& e) {
+            check(e.what() == reason && before == snapshot() &&
+                  !regs.vertex_present[0] && !regs.pixel_present[0]);
+            return;
+        }
+        throw std::runtime_error("offscreen_commit_accepted");
+    };
+    constexpr auto invalid = "invalid_scoped_offscreen_submission";
+    auto bad = queue;
+    std::get<gpu::SyncStep>(bad.steps.back()).address = indices;
+    reject(c,bad,invalid);
+    bad = queue;
+    std::get<gpu::IndexedDrawStep>(bad.steps.front()).registers.reset();
+    reject(c,bad,invalid);
+    auto larger = c;
+    larger.resources[1].bytes.resize(16);
+    reject(larger,queue,invalid);
+    writes.front().address = indices;
+    reject(c,queue,invalid);
+    writes.front().address = image;
+    for (auto address : {label, indices, image+size-1}) {
+        engine->write(address, std::array<uint8_t,1>{0x99});
+        reject(c,queue,"stale_scoped_offscreen_snapshot");
+        engine->write(address, std::span(expected).subspan(address-base,1));
+    }
+    const auto result = commit(c,queue);
+    check(result.acquires == 1 && result.releases == 2 && result.waits == 1 && result.dma == 1 &&
+          !result.interrupt && !result.blank_flip);
+    check(regs.vertex_present[0] && regs.vertex[0] == 7 && regs.pixel_present[0] && regs.pixel[0] == 23);
+    std::ranges::copy(writes.front().bytes, expected.begin()+size);
+    expected[scratch-base] = 1;
+    const auto timestamp = std::bit_cast<std::array<uint8_t,8>>(uint64_t{0x1122334455667788});
+    std::ranges::copy(timestamp, expected.begin()+(label-base));
+    check(snapshot() == expected && !engine->began_execution());
+    return 0;
+} catch (const std::runtime_error& e) {
+    if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

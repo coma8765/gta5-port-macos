@@ -15,7 +15,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_indexed.hpp"
-#include "scoped_history.hpp"
+#include "scoped_offscreen.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_register_sync.hpp"
 #include "../gpu/save.hpp"
@@ -255,6 +255,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     bool initialized = false;
     // Only the loader and immutable callback targets are rebuilt. All mutable
     // scoped providers live here, including the state behind file_stat.
+    ScopedRegisterHistory history(options.shader_store || options.observe, true, options.observe != 0);
     auto state = [&](checkpoint::Archive& ar) {
         engine.checkpoint_state(ar);
         ar.resume_clock();
@@ -262,6 +263,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
+        history.checkpoint(ar, options.shader_store != nullptr, progress.serials[0], progress.retired_submissions);
     };
     auto transfer = [&](bool load) {
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
@@ -281,7 +283,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
-    ScopedRegisterHistory history(options.observe != 0, progress.retired_submissions == 0 && !progress.serials[0]);
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted) {
@@ -524,6 +525,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
                                     return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
                                 });
+                        } else if (!video.fresh_graphics() && options.shader_store && offscreen_indexed(words)) {
+                            graphics = true;
+                            result = execute_scoped_offscreen(engine, mappings, shaders, video, queue_registers,
+                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
+                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                                }, vm, history, options.shader_store);
                         } else if (!video.fresh_graphics()) {
                             graphics = true;
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,

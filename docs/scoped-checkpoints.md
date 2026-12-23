@@ -214,3 +214,28 @@ committed indexed flip and between consecutive committed indexed flips.
 Restores retain the unused allowance. Labels and failed draws never renew
 it. The six-minute per-run deadline remains independent, and the service
 and event counters remain cumulative.
+
+### Indexed offscreen register history
+
+For a scoped session with a trusted local compiler store, pass
+`--shader-store /absolute/path` at every step, starting before the first
+submission. The store contains one directory per lowercase SHA-256 of the
+encoded PS5S submission. Each directory contains the pair manifests described
+in [offline replay](offline-gpu-replay.md). Treat these files as executable
+host input. The guest cannot choose the store directory.
+
+Only a shader-store save appends the versioned graphics register history.
+The archive checksum includes the trailer, queue serial and submission count.
+Ordinary saves retain the original format. A legacy checkpoint from before
+the first submission can start a chain. A later legacy checkpoint lacks the
+prefix needed to verify inherited raster state and cannot authorize this
+offscreen path. Loading a new checkpoint and saving without the store also
+drops this evidence. A diagnostic trace alone does not persist it.
+
+The observer tracks possible register banks across conditional calls. A
+pending bank is published only on successful retirement. Unreadable tables,
+invalid context stacks and disagreement with required defaults prevent use
+of the new path. For a missing pack, restore immediately before the affected
+submission and start a **new single-submission** capture directory there.
+Earlier stateful captures may contain additional ranges and have a different
+identity. A successful offscreen write does not advance display flips.

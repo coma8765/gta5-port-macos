@@ -1,0 +1,51 @@
+#pragma once
+
+#include "gpu/shader/indexed_program.hpp"
+#include "services/scoped_shader.hpp"
+
+#include <set>
+
+namespace ps5::runtime::live_profile {
+// The queue is reduced from capture while guest execution remains paused.
+// Repeated bindings may share this proof only within the same submission.
+inline void verify_scoped_offscreen_programs(cpu::Engine& engine, const services::ScopedShader& shaders,
+                                             const gpu::SubmissionCapture& capture,
+                                             const gpu::IndexedQueue& queue, auto&& owned) {
+    using Stage = gpu::IndexedProgramStage;
+    std::set<services::Shader::ProgramPair> verified;
+    auto verify = [&](const auto& registers, Stage stage, size_t offset) {
+        const auto reg = gpu::indexed_program_register(stage);
+        const auto lo = gpu::register_value(registers, 0x2c00 + reg);
+        const auto hi = gpu::register_value(registers, 0x2c00 + reg + 1);
+        if (!lo || !hi) throw gpu::Error{"missing_indexed_program_register", offset, 0, 0, "resource"};
+        const services::Shader::ProgramPair pair{reg, *lo, reg+1, *hi};
+        if (!verified.insert(pair).second) return;
+
+        // The pair selects an entry, which can be inside the allocation.
+        // Both proofs must agree on the full allocation, including its prefix.
+        const auto bound = gpu::bind_indexed_program(capture.resources, stage, *lo, *hi, offset);
+        const auto live = shaders.verified_program(engine.memory(), pair, owned);
+        if (!live || live->record.type != uint8_t(stage) ||
+            live->record.header != bound.header_address || live->sizes.header != bound.header.size() ||
+            live->record.code != bound.code_address || live->sizes.code != bound.code.size() ||
+            !engine.gpu_readable(bound.code_address, bound.code.size()))
+            throw gpu::Error{"unverified_offscreen_program", offset, bound.entry, 0, "resource"};
+        auto compare = [&](gpu::Address address, std::span<const uint8_t> expected) {
+            std::vector<uint8_t> current(expected.size());
+            if (engine.memory().read(address, current) != cpu::CopyResult::ok ||
+                !std::ranges::equal(current, expected))
+                throw gpu::Error{"changed_offscreen_program", offset, address, expected.size(), "resource"};
+        };
+        compare(bound.header_address, bound.header);
+        compare(bound.code_address, bound.code);
+    };
+    for (const auto& step : queue.steps) {
+        if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
+            verify(draw->registers, Stage::primitive, draw->indices.draw_offset);
+            verify(draw->registers, Stage::pixel, draw->indices.draw_offset);
+        } else if (const auto* grid = std::get_if<gpu::GridStep>(&step)) {
+            verify(grid->registers, Stage::compute, grid->offset);
+        }
+    }
+}
+}

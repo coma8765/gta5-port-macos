@@ -1,17 +1,19 @@
 #pragma once
 
 #include "scoped_resources.hpp"
+#include "checkpoint/archive.hpp"
+#include "gpu/indexed_queue.hpp"
 #include <cstdio>
 
 namespace ps5::runtime::live_profile {
-// Diagnostic only. The register banks are never inputs to execution or
-// checkpoint serialization. Submission N+1 inherits only retired state.
+// Gate queue-initial assumptions against earlier retired submissions.
+// An older checkpoint without a queue prefix cannot satisfy this proof.
 class ScopedRegisterHistory {
     using Registers = ScopedResourceRegisters;
     using Paths = std::vector<Registers>;
     using Word = gpu::Word;
 
-    bool enabled;
+    bool enabled, trace;
     std::optional<ScopedResourceState> retired, pending;
 
     static std::optional<Word> read(const Registers::Bank& bank, Word reg) {
@@ -54,9 +56,83 @@ class ScopedRegisterHistory {
         std::fprintf(stderr, "indexed_history uncertain=%s\n", reason);
     }
 
+    static void require(bool valid) {
+        if (!valid) throw std::runtime_error("checkpoint_invalid_register_history");
+    }
+
+    // Use a bounded count and canonical ascending slot order before map
+    // allocation. CX, UC and SH contain bank-relative 10-bit offsets.
+    static void bank(checkpoint::Archive& ar, Registers::Bank& values) {
+        require(values.size() <= 0x400);
+        Word count = Word(values.size());
+        ar(count);
+        require(count <= 0x400);
+        if (ar.loading()) {
+            for (Word i = 0; i < count; ++i) {
+                Word slot{}, value{};
+                ar(slot, value);
+                require(slot < 0x400 && (values.empty() || values.rbegin()->first < slot));
+                values.emplace_hint(values.end(), slot, value);
+            }
+        } else {
+            for (const auto& [key, data] : values) {
+                Word slot = key, value = data;
+                require(slot < 0x400);
+                ar(slot, value);
+            }
+        }
+    }
+
 public:
-    ScopedRegisterHistory(bool requested, bool fresh) noexcept : enabled(requested) {
+    ScopedRegisterHistory(bool requested, bool fresh, bool verbose = false) noexcept : enabled(requested), trace(verbose) {
         if (enabled && !fresh) stop("missing_queue_prefix");
+    }
+
+    // Last visitor in the archive. Its existing SHA-256 covers the entire
+    // trailer, including the binding to the graphics queue serial (suspends
+    // consume serials too) and the global number of successful submissions.
+    void checkpoint(checkpoint::Archive& ar, bool shader_store, Word serial, uint64_t submissions) {
+        if (!ar.loading() && !shader_store) return;
+        require(!pending);
+        if (ar.load_at_end()) {
+            retired.reset();
+            if (enabled && (submissions || serial)) stop("missing_queue_prefix");
+            return;
+        }
+        if (!ar.loading()) require(enabled);
+        constexpr Word tag = 0x48524753; // SGRH
+        Word marker = tag, version = 1, position = serial;
+        uint64_t completed = submissions;
+        ar(marker, version, position, completed);
+        require(marker == tag && version == 1 && position == serial && completed == submissions);
+        ScopedResourceState staged;
+        auto& paths = !ar.loading() && retired ? retired->paths : staged.paths;
+        Word count = Word(paths.size());
+        ar(count);
+        require(count && count <= ScopedResourceState::max_paths);
+        if (ar.loading()) paths.resize(count);
+        for (auto& path : paths) {
+            bank(ar, path.sh);
+            bank(ar, path.cx);
+            bank(ar, path.uc);
+            bool saved = path.saved.has_value();
+            ar(saved);
+            if (saved) {
+                if (ar.loading()) path.saved.emplace();
+                bank(ar, *path.saved);
+            }
+            // The register-only observer skips index/base commands.
+            if (ar.loading()) {
+                if (const auto type = read(path.uc, 0x243)) path.index_type = *type & 3;
+            }
+        }
+        if (!serial || !submissions) require(count == 1 && paths.front() == Registers{});
+        if (ar.loading()) {
+            require(ar.load_at_end());
+            for (auto it = paths.begin(); it != paths.end(); ++it)
+                require(std::find(paths.begin(), it, *it) == it);
+            retired = std::move(staged);
+        }
     }
 
     void submit(cpu::Engine& engine, const services::ScopedMap& mappings,
@@ -64,16 +140,45 @@ public:
         if (!enabled) return;
         try {
             if (capture.queue_id != 1 || pending) return stop("unexpected_submission");
-            if (retired) pending = std::move(retired);
+            if (retired) pending = *retired;
             else pending.emplace();
             resource_detail::Snapshotter(engine, mappings, capture, shaders, *pending, nullptr)
                 .observe_registers([&](size_t offset, const Paths& paths, const Registers& local) {
-                    report(capture.sequence, offset, paths, local);
+                    if (trace) report(capture.sequence, offset, paths, local);
                 });
         } catch (const gpu::Error& error) {
             stop(error.reason);
         } catch (...) {
             stop("register_scan_failed");
+        }
+    }
+
+    void check_defaults(const gpu::IndexedQueue& queue) const {
+        if (!enabled || !pending) throw std::runtime_error("missing_offscreen_queue_history");
+        if (!retired) return;
+        for (const auto& path : retired->paths) {
+            for (const auto& step : queue.steps) {
+                auto check = [&](const auto& registers, const Registers::Bank& bank, Word base,
+                                 Word reg, Word initial) {
+                    if (!gpu::register_value(registers, base + reg) && read(bank, reg).value_or(initial) != initial)
+                        throw gpu::Error{"inherited_offscreen_state",0,base + reg,4};
+                };
+                if (const auto* grid = std::get_if<gpu::GridStep>(&step)) {
+                    for (Word reg = 0x204; reg <= 0x206; ++reg)
+                        check(grid->registers,path.sh,0x2c00,reg,0);
+                } else if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
+                    check(draw->registers,path.uc,0xc000,0x24b,0);
+                    // Only optional slots use initial values. Required slots
+                    // still have to be established by this submission.
+                    constexpr Word defaults[][2] = {
+                        {0,0},{0x30e,UINT32_MAX},{0x30f,UINT32_MAX},{0x202,0xcc0010},
+                        {0x2f9,0x2d},{0x8c,0xaa99aaaa},{0x206,0x43f},{0x80,0},{0x8d,0},
+                        {0x83,0xffff},{0x81,0x80000000},{0x82,0x40004000},
+                        {0x90,0x80000000},{0x91,0x40004000}};
+                    for (auto& [reg,value] : defaults)
+                        check(draw->registers,path.cx,0xa000,reg,value);
+                }
+            }
         }
     }
 

@@ -1,0 +1,187 @@
+#pragma once
+
+#include "gpu/dcc.hpp"
+#include "gpu/linear_color.hpp"
+#include "scoped_indexed_plan.hpp"
+#include <set>
+#include <tuple>
+
+namespace ps5::runtime::live_profile {
+// The submitter keeps the engine paused, verifies live shader registration
+// and passes only the final outputs from execute_indexed_passes on this
+// capture. No display ownership or presentation is granted here.
+inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const services::ScopedMap& mappings,
+        const services::ScopedVm& vm, ScopedQueueRegisters& registers,
+        const gpu::SubmissionCapture& capture, const gpu::IndexedQueue& queue,
+        std::span<const gpu::Resource> writes, uint64_t descriptor, auto&& clock_ticks) {
+    using gpu::Address;
+    using gpu::Word;
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("invalid_scoped_offscreen_submission");
+    };
+    require(capture.origin == gpu::Origin::live && capture.queue_id == 1 && !writes.empty() &&
+            capture.resources.size() <= 4096 && capture.commands.words.size() <= gpu::max_submission_words &&
+            capture.vertex.words.empty() && capture.fragment.words.empty());
+    // The extended capture can exceed PS5S's file budget. Keep only small,
+    // immutable inputs in the journal capture. Check ALL ranges, including
+    // the sidecar, before selecting any mutable ones.
+    gpu::SubmissionCapture base{capture.origin, capture.queue_id, capture.sequence, capture.submit_pc,
+                                capture.commands, {}, {}, {}};
+    gpu::validate_submission(base);
+    std::vector<gpu::Snapshot> memory;
+    std::map<Address, size_t> extents;
+    auto add = [&](Address a, size_t n) {
+        gpu::check_resource_range(a, n);
+        auto next = extents.lower_bound(a);
+        require(a && (next == extents.end() || a+n <= next->first) &&
+                (next == extents.begin() || a-std::prev(next)->first >= std::prev(next)->second));
+        extents.emplace_hint(next, a, n);
+    };
+    add(descriptor, 16);
+    add(base.commands.address, base.commands.words.size()*4);
+    size_t remaining = 128u << 20;
+    for (const auto& r : capture.resources) {
+        require(r.bytes.size() <= remaining);
+        remaining -= r.bytes.size();
+        add(r.address, r.bytes.size());
+        memory.push_back({r.address, r.bytes});
+    }
+    const gpu::Submission input{capture.commands.words, memory};
+    gpu::CommandReducer reducer;
+    const auto checked = reducer.reduce_indexed(input, capture.commands.address);
+    require(checked.steps.size() == queue.steps.size());
+    ScopedIndexedPlan plan;
+    std::set<Address> labels;
+    std::map<Address,size_t> outputs;
+    auto output = [&](Address address, size_t bytes) {
+        auto [it, inserted] = outputs.emplace(address, bytes);
+        require(inserted || it->second == bytes);
+    };
+    auto sync_fields = [](const SyncStep& s) {
+        return std::tie(s.kind,s.offset,s.length,s.address,s.value,s.mask,s.timestamp,s.interrupt);
+    };
+    // Match the execution queue to the fresh reduction, including the
+    // indirect state used by the shader verifier and the renderer.
+    auto same_state = [&](const auto& left, const auto& right) {
+        for (Word bank : {0x2c00u, 0xa000u, 0xc000u})
+            for (Word reg = bank; reg < bank + 0x400; ++reg)
+                require(gpu::register_value(left, reg) == gpu::register_value(right, reg));
+    };
+    auto packet_fields = [](const gpu::IndexedPacket& p) {
+        return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes);
+    };
+    bool pending = false, drawn = false;
+    for (size_t i = 0; i < checked.steps.size(); ++i) {
+        const auto& step = checked.steps[i];
+        const auto& supplied = queue.steps[i];
+        require(step.index() == supplied.index());
+        if (const auto* s = std::get_if<SyncStep>(&step)) {
+            require(sync_fields(*s) == sync_fields(std::get<SyncStep>(supplied)));
+            plan.effects.push_back(*s);
+            switch (s->kind) {
+            case SyncStep::blank_flip: require(false); break;
+            case SyncStep::dma: ++plan.sync.dma; break;
+            case SyncStep::wait: ++plan.sync.waits; break;
+            case SyncStep::release:
+                ++plan.sync.releases;
+                plan.sync.interrupt |= s->interrupt;
+                if (s->mask == UINT64_MAX && s->address) labels.insert(s->address);
+                break;
+            case SyncStep::acquire:
+                ++plan.sync.acquires;
+                if (s->value == 0x103c0 || s->value == 0x103e0) pending = false;
+                break;
+            default: break;
+            }
+            continue;
+        }
+        require(!pending);
+        pending = true;
+        if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
+            const auto& other = std::get<gpu::IndexedDrawStep>(supplied);
+            require(packet_fields(other.indices) == packet_fields(draw->indices));
+            same_state(other.registers, draw->registers);
+            auto get = [&](Word reg) { return gpu::register_value(draw->registers, 0xa000 + reg); };
+            if (get(0x31c) == 0x8828) {
+                const auto shape = gpu::linear_bgra_target_from_cx(get);
+                output(shape.address, shape.bytes);
+            } else {
+                const auto shape = gpu::dcc_target_layout(*draw);
+                output(shape.address, shape.bytes);
+                output(shape.key_address, shape.key_bytes);
+            }
+            drawn = true;
+        } else {
+            const auto& grid = std::get<gpu::GridStep>(step);
+            const auto& other = std::get<gpu::GridStep>(supplied);
+            require(std::tie(grid.offset,grid.x,grid.y,grid.z,grid.control) ==
+                    std::tie(other.offset,other.x,other.y,other.z,other.control));
+            same_state(other.registers, grid.registers);
+            std::array<Word,8> image;
+            for (Word j = 0; j < image.size(); ++j) {
+                const auto word = gpu::register_value(grid.registers, 0x2e40+j);
+                require(word.has_value());
+                image[j] = *word;
+            }
+            const auto shape = gpu::linear_bgra_image(image);
+            output(shape.address, shape.bytes);
+        }
+    }
+    require(drawn && writes.size() == outputs.size());
+    // Never turn a bound table or an index interval into a mutable label.
+    auto immutable = [&](Address a, size_t n) {
+        const auto end = extents.upper_bound(a);
+        require(end != extents.begin());
+        const auto range = std::prev(end);
+        require(a-range->first < range->second && n <= range->second-(a-range->first) &&
+                !labels.contains(range->first) && !outputs.contains(range->first));
+    };
+    for (const auto& packet : gpu::inspect(input))
+        if (!packet.pairs.empty()) immutable(packet.address, packet.pairs.size()*4);
+    for (const auto& step : checked.steps)
+        if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
+            gpu::resource_range(draw->indices.address, draw->indices.bytes, memory);
+            immutable(draw->indices.address, draw->indices.bytes);
+        }
+
+    std::vector<gpu::BufferRange> large;
+    size_t captured_outputs = 0;
+    for (const auto& r : capture.resources) {
+        const auto n = r.bytes.size();
+        if (labels.erase(r.address)) require(n == 8 && !outputs.contains(r.address));
+        else if (auto it = outputs.find(r.address); it != outputs.end()) {
+            require(it->second == n);
+            ++captured_outputs;
+        }
+        else if (n >= 65536 && !(n % 65536) && !(r.address % 65536)) large.push_back({r.address,n});
+        else base.resources.push_back(r);
+    }
+    require(labels.empty() && captured_outputs == outputs.size());
+    ScopedWriteSet journal(engine, mappings, base, descriptor, &vm);
+    for (auto r : large) journal.protect_offscreen(r.address,r.bytes);
+    for (const auto& write : writes) {
+        auto it = outputs.find(write.address);
+        require(it != outputs.end() && it->second == write.bytes.size());
+        gpu::resource_range(write.address, write.bytes.size(), memory);
+        outputs.erase(it);
+        journal.stage_offscreen(write.address,write.bytes);
+    }
+    stage_scoped_indexed_sync(plan, journal, clock_ticks);
+    std::array<uint8_t,65536> block;
+    for (const auto& [address,data] : memory)
+        for (size_t off = 0; off < data.size(); off += block.size()) {
+            const auto part = std::span(block).first(std::min(block.size(), data.size()-off));
+            if (engine.memory().read(address+off, part) != cpu::CopyResult::ok ||
+                std::memcmp(part.data(), data.data()+off, part.size()))
+                throw std::runtime_error("stale_scoped_offscreen_snapshot");
+        }
+    auto next = registers;
+    const auto final = reducer.register_state();
+    for (Word reg = 0; reg < 0x400; ++reg)
+        if (const auto value = gpu::register_value(final, 0x2c00 + reg))
+            (void)next.update(reg, std::span(&*value, 1));
+    journal.commit();
+    registers = next;
+    return plan.sync;
+}
+}

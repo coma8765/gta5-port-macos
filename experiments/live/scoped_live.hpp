@@ -6,7 +6,7 @@
 
 namespace ps5::runtime::live_profile {
 struct Checkpoints {
-    const char *load{}, *save{}, *capture{}, *gpu_directory{};
+    const char *load{}, *save{}, *capture{}, *gpu_directory{}, *shader_store{};
     std::string_view nid;
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{};
@@ -14,7 +14,7 @@ struct Checkpoints {
     bool extended_mappings{};
 
     bool enabled() const { return load || save || observe; }
-    bool parse(int argc, char** argv) {
+    bool parse(int argc, const char* const* argv) {
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
             if (flag == "--extended-mappings") {
@@ -27,7 +27,8 @@ struct Checkpoints {
             if (flag == "--checkpoint-before-failure" && !failure) { failure = true; continue; }
             if (++i >= argc || !*argv[i]) return false;
             std::string_view arg(argv[i]);
-            if (flag == "--checkpoint-save" && !save) save = argv[i];
+            if (flag == "--shader-store" && !shader_store && arg.front() == '/') shader_store = argv[i];
+            else if (flag == "--checkpoint-save" && !save) save = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
