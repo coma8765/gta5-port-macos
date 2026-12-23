@@ -74,6 +74,7 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     if [[ ${PS5_FEX_BUILD_CHEAP_MEMORY:-0} == 1 ]]; then patches+=("$here/cheapmemory.patch"); fi
     if [[ ${PS5_FEX_BUILD_CHEAP_ENTRY:-0} == 1 ]]; then patches+=("$here/cheapentry.patch"); fi
     if [[ ${PS5_FEX_BUILD_BLOCK_PROFILE:-0} == 1 ]]; then patches+=("$here/block-profile.patch"); fi
+    patches+=("$here/hostram.patch")
     for patch in "${patches[@]}"; do git apply --cached "$patch"; done
     if ! git diff --quiet; then
         # Only patch a clean pinned checkout. In particular, reject stale

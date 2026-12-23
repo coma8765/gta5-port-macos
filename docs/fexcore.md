@@ -1039,3 +1039,33 @@ interval clock reads and omitted checks, including repeated visits to
 the same boundary. It excludes entry and fallback checks. Short runs
 need not reduce clock reads by a factor of 500. Use
 `cpu.continuous_fex_deadline500` for boundary and fallback checks.
+
+### Experimental direct host RAM windows
+
+A fresh checked FEX build includes `FEXCORE_CHECKED_HOST_RAM_V1`. Set
+`PS5_FEX_HOST_RAM=1`, `PS5_FEX_RAM_INLINE=1` and `PS5_FEX_DIRECT_PAGE=0`
+before creating a continuous FEX engine to opt in. No worker threads are
+required. The default keeps the original page path. Rebuild older external
+FEX prefixes before requesting this mode.
+
+Each opted-in engine allocates a 1 MiB table of 65,536 guest base and
+host bias pairs. A 64 KiB guest window qualifies only when all sixteen
+4 KiB pages belong to one contiguous allocation, have ordinary read/write
+permissions and have no pending GPU overlap. Accesses check the complete
+guest base, including high bits, before adding the bias to the guest
+address. The generated address points into the same memory shared with
+the fallback engine. A tag mismatch takes the ordinary checked path.
+The usual alignment, page crossing, memory ordering and fault rules apply.
+
+The serialized engine owner invalidates affected windows during permission
+changes, rollback and GPU publication scheduling. A refill may restore
+a window after checking all its pages again. Direct hits do not publish
+a 4 KiB TLB slot, so a later range reuse must retain the actual host
+pointer. Both the window option and its counters participate in the
+checked-plan key.
+
+At teardown `FEX_HOST_RAM sites=N windows=N hits=N` reports translated
+sites and occupied slots. The hit count is zero unless the separate
+diagnostic option `PS5_FEX_HOST_RAM_COUNTS=1` was enabled. It counts
+successful direct translations only. It omits accesses that reuse an
+existing pointer. Leave diagnostic counting off for timing comparisons.

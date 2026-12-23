@@ -92,6 +92,13 @@ ps5_fex_complete("${FEX_ROOT}" fex_complete)
 if(NOT fex_complete)
     message(FATAL_ERROR "Incomplete FEX_ROOT. Supply a prefix from experiments/fex/build.sh or clear FEX_ROOT")
 endif()
+if("$ENV{PS5_FEX_HOST_RAM}" STREQUAL "1")
+    file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" host_ram_capability
+        REGEX "^#define FEXCORE_CHECKED_HOST_RAM_V1 1$")
+    if(NOT host_ram_capability)
+        message(FATAL_ERROR "PS5_FEX_HOST_RAM requires a fresh FEX prefix. Rebuild or clear FEX_ROOT")
+    endif()
+endif()
 file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_vex
     REGEX "^#define FEXCORE_CHECKED_VEX_(V1|DOUBLE_V1) 1")
 if("#define FEXCORE_CHECKED_VEX_V1 1" IN_LIST fex_vex AND

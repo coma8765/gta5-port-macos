@@ -313,6 +313,11 @@ if(PS5_FEXCORE)
             file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" restored
                 REGEX "^#define FEXCORE_CHECKED_RAM_INLINE_V1 ")
             if(admission AND restored)
+                file(STRINGS "${FEX_ROOT}/include/FEXCore/HLE/SyscallHandler.h" fex_hostram
+                    REGEX "^#define FEXCORE_CHECKED_HOST_RAM_V1 ")
+                if(fex_hostram)
+                    ps5_continuous_case(fex_hostram)
+                endif()
                 foreach(case IN ITEMS raminline ramlive adjacent guardlit entryfast fastcut regcut cutmask checkpage vecproof)
                     ps5_continuous_case(fex_${case})
                     set_property(TEST cpu.continuous_fex_${case} APPEND PROPERTY ENVIRONMENT PS5_FEX_ADMIT=0)

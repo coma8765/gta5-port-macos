@@ -1,0 +1,80 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -93,2 +93,5 @@
+   bool RAMInline{}; // fixed before translation
++#define FEXCORE_CHECKED_HOST_RAM_V1 1
++  uint64_t HostRAM{}, HostRAMSites{}, HostRAMHits{};
++  bool CountHostRAM{};
+   uint64_t RAMInlineSites{}; // translation count only
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -7023,2 +7023,5 @@
+             Prior.Scale != Current.Scale || (Write && !Prior.Write)) continue;
++        // Direct windows never fill the 4 KiB TLB. Only retain the actual
++        // pointer from a dominating hit, never reconstruct it from a slot.
++        if (Run->HostRAM && (&Prior != &CheckedRanges[0] || Last.Block != GetCurrentBlock())) continue;
+         const uint64_t Delta = Current.Offset - Prior.Offset;
+@@ -7109,3 +7112,3 @@
+     }
+-    if (!ScratchTable) Values[N++] = Adjacent ? Last.Host : Constant(Table);
++    if (!ScratchTable) Values[N++] = Adjacent ? Last.Host : Constant(Run->HostRAM && !Run->DirectPage ? Run->HostRAM : Table);
+     for (auto Bits = Snapshot; Bits; Bits &= Bits - 1) {
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -184,2 +184,47 @@
+ 
++  // The serialized owner publishes {guest64KBase, hostBias} pairs for
++  // uniformly RW windows. All-ones invalid tags cannot match a base.
++  // Preserve NZCV and Addr until all miss edges have passed.
++  ARMEmitter::ForwardLabel HostDone;
++  auto* HostRun = CTX->SyscallHandler->GetCheckedRun();
++  const bool Host = HostRun && HostRun->HostRAM && !Op->Mirror;
++  if (Host) {
++    ++HostRun->HostRAMSites;
++    ARMEmitter::ForwardLabel Normal;
++    ubfx(X, TMP1, Addr, 16, 16);
++    // The common path receives the stable window base as an SSA value.
++    // Preserve the original operand layout for adjacent and spill cases.
++    const bool Scratch = Op->ScratchTable || Op->Adjacent;
++    if (Scratch) LoadConstant(X, TMP2, HostRun->HostRAM);
++    const auto Windows = Scratch ? TMP2.R() : GetReg(Op->TableOrValue);
++    add(X, TMP1, Windows, TMP1, ARMEmitter::ShiftType::LSL, 4);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
++    and_(X, TMP1, Addr, ~65535ULL);
++    eor(X, TMP1, TMP1, TMP2);
++    // A naturally aligned power-of-two access fits its guest page.
++    // OR cannot hide a mismatch in any of the guest tag bits.
++    const unsigned Width = Op->Width;
++    const bool NaturalHost = !(Op->Access & 8) && Width > 1 && Width <= 4096 && std::has_single_bit(Width);
++    if (NaturalHost) orr(X, TMP1, TMP1, Addr, ARMEmitter::ShiftType::LSL, 64 - std::countr_zero(Width));
++    cbnz_OrRestart(X, TMP1, &Normal);
++    if (Width > 1 && !NaturalHost) {
++      if (Op->Access & 8) {
++        and_(X, TMP1, Addr, 4095);
++        add(X, TMP1, TMP1, Width - 1);
++        tbnz_OrRestart(TMP1, 12, Miss);
++      } else {
++        b_OrRestart(&Normal);
++      }
++    }
++    if (HostRun->CountHostRAM) {
++      LoadConstant(X, TMP1, reinterpret_cast<uint64_t>(&HostRun->HostRAMHits));
++      ldr(TMP2, TMP1, uint32_t{0});
++      add(X, TMP2, TMP2, 1);
++      str(TMP2, TMP1, uint32_t{0});
++    }
++    add(X, GetReg(Node), TMP3, Addr);
++    b_OrRestart(&HostDone);
++    BindOrRestart(&Normal);
++  }
++
+   // One direct-mapped slot, one paired load. The table belongs to the
+@@ -190,3 +235,3 @@
+   // until the last branch, so the destination can alias any killed input.
+-  const bool MaterializeTable = Op->ScratchTable || Op->Adjacent;
++  const bool MaterializeTable = Host || Op->ScratchTable || Op->Adjacent;
+   if (MaterializeTable) LoadConstant(X, TMP2, CTX->SyscallHandler->CheckedMemoryTable());
+@@ -208,2 +253,3 @@
+   add(X, GetReg(Node), TMP3, TMP4);
++  if (Host) BindOrRestart(&HostDone);
+   if (Op->Adjacent || Op->Mirror) BindOrRestart(&Done);

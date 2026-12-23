@@ -3,6 +3,7 @@
 #include "ps5/cpu.hpp"
 #include <array>
 #include <map>
+#include <memory>
 #include <vector>
 
 namespace ps5::cpu {
@@ -33,6 +34,17 @@ class FexMemory final {
         uint8_t* host{};
     };
     mutable std::array<Translation, 256> tlb{};
+    // Direct windows borrow existing region storage. Only the engine owner
+    // updates the table, never during native execution. No negative entries.
+    static constexpr uint64_t window_size = 65536;
+    struct Window {
+        uint64_t base{UINT64_MAX};
+        uint64_t bias{};
+    };
+    using Windows = std::array<Window, 65536>;
+    std::unique_ptr<Windows> windows;
+    void publish_window(const Region&, uint64_t base) const;
+    void revoke_windows(uint64_t address, uint64_t size);
     // Sorted, disjoint byte ranges copied at a paused-engine boundary.
     std::vector<GpuWriteRange> gpu_ranges;
     uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
@@ -58,6 +70,8 @@ public:
             if ((region.permissions.front() & 3) == 1)
                 visit(region.start, std::span<const uint8_t>(region.bytes, end - region.start));
     }
+    uintptr_t enable_host_ram();
+    size_t host_window_count() const;
     FexMemory() = default;
     FexMemory(const FexMemory&) = delete;
     FexMemory& operator=(const FexMemory&) = delete;

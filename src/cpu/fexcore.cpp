@@ -1539,6 +1539,17 @@ struct FexExecutor::Impl {
             const auto* direct = std::getenv("PS5_FEX_DIRECT_PAGE");
             hooks.run.DirectPage = direct && std::string_view(direct) == "1";
 #endif
+#ifdef FEXCORE_CHECKED_HOST_RAM_V1
+            if (const auto* host = std::getenv("PS5_FEX_HOST_RAM");
+                host && std::string_view(host) == "1" && hooks.run.RAMInline && !hooks.run.DirectPage) {
+                hooks.run.HostRAM = m.enable_host_ram();
+                const auto* count = std::getenv("PS5_FEX_HOST_RAM_COUNTS");
+                hooks.run.CountHostRAM = count && std::string_view(count) == "1";
+            }
+#else
+            if (const auto* host = std::getenv("PS5_FEX_HOST_RAM"); host && std::string_view(host) == "1")
+                throw std::runtime_error("fex_host_ram_requires_fresh_prefix");
+#endif
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
             const auto* jumps = std::getenv("PS5_FEX_JUMPMEM");
             hooks.run.EnableJumpPages = jumps && std::string_view(jumps) == "1";
@@ -1714,6 +1725,11 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_VECTOR_PROOFS_V1
         if (hooks.guest && hooks.run.VectorProofs)
             std::fprintf(stderr, "FEX_VECTOR_PROOFS %llu %llu\n", hooks.run.VectorGuardElisions, hooks.run.VectorDirtyElisions);
+#endif
+#ifdef FEXCORE_CHECKED_HOST_RAM_V1
+        if (hooks.guest && hooks.run.HostRAM)
+            std::fprintf(stderr, "FEX_HOST_RAM sites=%llu windows=%zu hits=%llu\n",
+                         hooks.run.HostRAMSites, memory.host_window_count(), hooks.run.HostRAMHits);
 #endif
 #ifdef FEXCORE_CHECKED_RAM_INLINE_V1
         if (hooks.guest && hooks.run.RAMInline)
@@ -1925,6 +1941,10 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #endif
 #ifdef FEXCORE_CHECKED_POLL_SHARE_V1
         if (x.hooks.run.SharePollAddress()) settings |= uint64_t{1} << 40;
+#endif
+#ifdef FEXCORE_CHECKED_HOST_RAM_V1
+        if (x.hooks.run.HostRAM) settings |= uint64_t{1} << 50;
+        if (x.hooks.run.CountHostRAM) settings |= uint64_t{1} << 51;
 #endif
         if (x.byte_sums) settings |= uint64_t{1} << 35;
 #ifdef FEXCORE_CHECKED_ENTRYPAIR30_V1
