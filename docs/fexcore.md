@@ -1069,3 +1069,16 @@ ID and run count. `FEX_THREAD_WORKERS` reports distinct scheduled guests,
 inline runs, secondary handoffs, timer arms and expirations. Counts span
 the engine lifetime, excluding temporary calls and fast service returns.
 Use `cpu.continuous_fex_workers` for the differential fixture.
+
+The owner takes a direct path after its first run. Secondary workers
+exchange a borrowed operation and result using an atomic mailbox. Neither
+the operation nor a GPU callback outlives its synchronous caller. The
+owner and worker alternate access to the single engine.
+
+`FEX_WORKER_FRAME sequence inline handed net_ns` records cumulative
+counts and handoff time. Subtract two boundaries to measure an interval.
+The timer starts after worker creation and subtracts the worker's execution
+time, which includes synchronous GPU callbacks. This measures submit and
+return latency for secondary guests. It excludes other overhead such as
+timer management, context saves and the inline path. Zero secondary
+handoffs do not establish zero total scheduling cost.
