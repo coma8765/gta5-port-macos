@@ -5,6 +5,7 @@
 
 #include <bit>
 #include <cstring>
+#include <limits>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -638,7 +639,11 @@ int main() try {
         check(std::isfinite(services::fallback_math(nid, 1.f)), "scalar offer");
     check(services::fallback_math("RQXLbdT2lc4", 1.f) == 0.f &&
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
-    stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
+    stops("unsupported_float_math_arguments", [] { services::fallback_math("lhpd6Wk6ccs", 0.f); });
+    stops("unsupported_float_math_arguments", [] { services::fallback_math("Q+xU11-h0xQ", -1.f); });
+    stops("unsupported_float_math_arguments", [] {
+        services::fallback_math("GAUuLKGhsCw", std::numeric_limits<float>::infinity());
+    });
     const auto actual = scoped_profile(nullptr);
     {
         const auto dep = std::ranges::find_if(actual.native_dependencies, [](const auto& item) {
@@ -1174,6 +1179,54 @@ int main() try {
           load<uint32_t>(*engine, err) == 45, "APR errno");
     check(!apr_call("WT-5NKy42fw", {.rdi = slots, .rdx = output}) &&
           load<uint32_t>(*engine, err) == 45, "success cleared errno");
+    {
+        auto b = seed;
+        constexpr std::string_view nid = "RQXLbdT2lc4";
+        const auto offer = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offer != libc_dep->exports.end(), "missing logf fallback");
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offer->address;
+        const auto thread_err = err + 4;
+        auto invoke = [&](float input, uint64_t address) {
+            engine->set_scalar_result(math_thread, input);
+            check(fallback_dispatch(kernel, engine->memory(), b.value, b, {.rax = 19},
+                  nullptr, engine.get(), math_thread, nullptr, 0, nullptr, nullptr, nullptr, address) == 19,
+                  "logf changed RAX");
+            return engine->scalar_args(math_thread)[0];
+        };
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        for (float zero : {0.f, -0.f}) {
+            engine->write(thread_err, std::array<uint8_t,4>{});
+            check(invoke(zero, thread_err) == -inf && load<uint32_t>(*engine, thread_err) == 34,
+                  "logf signed zero range");
+        }
+        for (float negative : {-2.f, -inf}) {
+            engine->write(thread_err, std::array<uint8_t,4>{});
+            check(std::isnan(invoke(negative, thread_err)) && load<uint32_t>(*engine, thread_err) == 33,
+                  "logf negative domain");
+        }
+        check(invoke(inf, thread_err) == inf && load<uint32_t>(*engine, thread_err) == 33,
+              "logf positive infinity");
+        constexpr uint32_t nan_bits = 0x7fc12345;
+        check(std::bit_cast<uint32_t>(invoke(std::bit_cast<float>(nan_bits), thread_err)) == nan_bits &&
+              load<uint32_t>(*engine, thread_err) == 33, "logf quiet NaN propagation");
+        check(invoke(2.f, thread_err) == std::log(2.f) && load<uint32_t>(*engine, thread_err) == 33,
+              "logf success cleared errno");
+        for (uint32_t bits : {0x7f812345u, 0xff812345u, 0xffc12345u}) {
+            engine->write(thread_err, std::array<uint8_t,4>{});
+            const float value = invoke(std::bit_cast<float>(bits), thread_err);
+            check(std::bit_cast<uint32_t>(value) == (bits | 0x00400000u) &&
+                  load<uint32_t>(*engine, thread_err) == (bits >> 31 ? 33u : 0u), "logf NaN quieting");
+        }
+        for (float input : {-0.f, -2.f}) {
+            stops("scoped_errno_write_denied", [&] { invoke(input, UINT64_MAX); });
+            check(std::bit_cast<uint32_t>(engine->scalar_args(math_thread)[0]) == std::bit_cast<uint32_t>(input),
+                  "logf changed XMM0 before failed errno write");
+        }
+        check(load<uint32_t>(*engine, err) == 45 && load<uint32_t>(*engine, thread_err) == 33,
+              "logf errno isolation");
+    }
     services::NativeLibc libc;
     libc.preopen(token, {1, 2, 3, 4});
     auto binding = [&](std::string_view nid) -> const loader::Binding& {
