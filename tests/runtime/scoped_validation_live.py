@@ -1,0 +1,92 @@
+"""Exercise the real scoped loader, providers and checkpoint retry with generated ELF files."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+live, fixture = sys.argv[1:]
+validate = "--validate-runtime"
+
+
+def run(image, *options, status=1):
+    result = subprocess.run([live, image, "--execute-scoped", *options],
+                            capture_output=True, text=True, timeout=180)
+    outputs = [json.loads(line) for line in result.stdout.splitlines()]
+    if outputs and outputs[0].get("reason") == "backend_unqualified":
+        print(result.stderr[-2000:], file=sys.stderr)
+        sys.exit(77)
+    assert result.returncode == status, (result.returncode, outputs, result.stderr[-2000:])
+    reports = [json.loads(line) for line in result.stderr.splitlines()
+               if line.startswith('{"type":"runtime_validation"')]
+    return outputs, reports
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    guest = root / "guest"
+    subprocess.run([fixture, guest, "300"], check=True)
+    baseline, disabled = run(guest)
+    assert not disabled and len(baseline) == 1
+    assert baseline[0]["reason"] == "unresolved_call" and baseline[0]["service_count"] == 303, baseline
+    checked, (report,) = run(guest, validate)
+    assert checked == baseline
+    assert report["category"] == "unresolved_import" and report["reason"] == "unresolved_call"
+    assert report["event"] == 304 and report["service_count"] == 303
+    call = report["current"]
+    assert call["nid"] == "BBBBBBBBBBB" and call["module"] == "libc.prx"
+    assert call["status"] == "failed" and call["result"] is None and call["args"][0] == 1
+    for key in ("guest_pc", "trap_pc", "return_pc"):
+        assert call[key] == baseline[0][key] != 0
+    assert report["last_provider_error"] is None
+    history = report["history"]
+    assert [row["args"][1] for row in history] == list(range(256, 0, -1))
+    assert [row["event"] for row in history] == list(range(48, 304))
+    assert all(row["thread"] == call["thread"] and row["nid"] == "8G2LB+A3rzg" and
+               row["status"] == "returned" and row["result"] == 0 for row in history)
+
+    # A checked failure search emits one diagnostic. The second pass saves
+    # before the failing event and must not emit a duplicate or persist history.
+    state = root / "before.ps5state"
+    outputs, (discovered,) = run(guest, validate, "--checkpoint-before-failure",
+                                 "--checkpoint-save", state, status=0)
+    assert outputs[0] == baseline[0] and outputs[1]["reason"] == "checkpoint_saved"
+    assert discovered == report
+    restored, (again,) = run(guest, "--checkpoint-load", state, validate)
+    assert restored[0]["reason"] == "unresolved_call" and again["current"] == call
+    assert again["history"] == []
+    unchecked, disabled = run(guest, "--checkpoint-load", state)
+    assert unchecked == restored and not disabled
+
+    # Same guest layout, but call an implemented provider with a bad callback.
+    invalid = root / "invalid"
+    subprocess.run([fixture, invalid, "1", "invalid"], check=True)
+    outputs, (report,) = run(invalid, validate)
+    assert outputs[0]["reason"] == report["reason"] == "invalid_scoped_exit_callback"
+    assert report["category"] == "invalid_guest_argument"
+    assert report["current"]["nid"] == "8G2LB+A3rzg" and report["current"]["args"][0] == 1
+    assert len(report["history"]) == 4
+    run(invalid, validate, validate, status=2)
+
+    # A provider can reject an operation long before a terminal failure.
+    worker = root / "worker"
+    subprocess.run([fixture, worker, "300", "worker"], check=True)
+    baseline, disabled = run(worker)
+    checked, (report,) = run(worker, validate)
+    assert checked == baseline and not disabled and checked[0]["worker_create_errors"] == 1
+    assert report["reason"] == "unresolved_call"
+    error = report["last_provider_error"]
+    assert error["service"] == "scePthreadCreate" and error["result"] == 0x80020016
+    assert error["finding"] == "null_thread_output" and error["status"] == "provider_error"
+    assert error["event"] < report["history"][0]["event"]
+
+    # A fault between imports must not be attributed to the last provider.
+    fault = root / "fault"
+    subprocess.run([fixture, fault, "1", "fault"], check=True)
+    baseline, disabled = run(fault)
+    checked, (report,) = run(fault, validate)
+    assert checked == baseline and not disabled
+    assert report["category"] == "memory_access" and report["reason"] == "read_unmapped"
+    assert report["fault_address"] == 0 and report["current"] is None
+    assert report["guest_pc"] == checked[0]["guest_pc"] != 0
+    assert report["history"][-1]["status"] == "returned"

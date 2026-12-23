@@ -1,0 +1,172 @@
+#pragma once
+#include "scoped_validation_class.hpp"
+#include "gpu/commands.hpp"
+#include "ps5/cpu.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <optional>
+#include <ostream>
+#include <sstream>
+
+namespace ps5::runtime::live_profile {
+// Per execution pass. No guest reads, host handles or borrowed loader strings.
+// One extra slot keeps the failing attempt separate from the previous 256.
+class ScopedValidation {
+    static constexpr size_t capacity = 256;
+    struct Call {
+        uint64_t event, guest_pc, trap_pc, caller, result;
+        std::array<uint64_t, 6> args;
+        unsigned thread;
+        char nid[11], module[64];
+        uint8_t nid_bytes, module_bytes;
+        bool returned, rejected, caller_known;
+    };
+    std::array<Call, capacity + 1> calls{};
+    size_t next{}, count{};
+    bool active{};
+    std::optional<Call> last_error;
+    std::optional<unsigned> thread;
+    uint64_t rip{}, trap{};
+    std::optional<uint64_t> fault;
+
+    static void quote(std::ostream& out, std::string_view value) {
+        out << '"';
+        constexpr char hex[] = "0123456789abcdef";
+        for (unsigned char c : value) {
+            if (c >= 32 && c < 127 && c != '"' && c != '\\') out << c;
+            else out << "\\u00" << hex[c >> 4] << hex[c & 15];
+        }
+        out << '"';
+    }
+
+    // Explain only checks whose ABI is known. Do not dereference pointers
+    // from earlier events, since those mappings may already have changed.
+    static std::string_view finding(const Call& c, std::string_view nid) {
+        const auto [a,b,n,d,e,f] = c.args;
+        if (nid == "6UgtwV+0zb4" || nid == "OxhIB8LB-PQ" || nid == "Jmi+9w9u0E4") {
+            if (!a) return "null_thread_output";
+            if (!n) return "null_thread_entry";
+            if (b && (a < b ? b-a : a-b) < 8) return "overlapping_thread_slots";
+        }
+        if (nid == "L-Q3LEjIbgA") {
+            if (!a) return "null_mapping_output";
+            if (!b || b % 0x4000 || e % 0x4000) return "invalid_direct_mapping_range";
+            if (f && (f < 0x4000 || !std::has_single_bit(f))) return "invalid_mapping_alignment";
+        }
+        if (nid == "2SKEx6bSq-4") {
+            if (!a) return "null_batch_entries";
+            if (uint32_t(b) > 8192) return "scoped_batch_limit";
+        }
+        if (n && (nid == "Q3VBxCXhUHs" || nid == "+P6FRGH4LfA" || nid == "8zTFvBIAIN8")) {
+            if (!a || n-1 > UINT64_MAX-a) return "invalid_destination_range";
+            if (nid != "8zTFvBIAIN8" && (!b || n-1 > UINT64_MAX-b)) return "invalid_source_range";
+            if (nid == "Q3VBxCXhUHs" && (a < b ? b-a : a-b) < n) return "overlapping_memcpy";
+        }
+        return {};
+    }
+
+    static void write_call(std::ostream& out, const Call& c, bool failing = false) {
+        const std::string_view nid(c.nid, c.nid_bytes);
+        out << R"({"event":)" << c.event << R"(,"thread":)" << c.thread << R"(,"nid":)";
+        quote(out, nid);
+        out << R"(,"module":)";
+        quote(out, {c.module, c.module_bytes});
+        if (auto name = validation_service(nid); !name.empty()) out << R"(,"service":")" << name << '"';
+        out << R"(,"guest_pc":)" << c.guest_pc << R"(,"trap_pc":)" << c.trap_pc << R"(,"return_pc":)";
+        if (c.caller_known) out << c.caller;
+        else out << "null";
+        out << R"(,"args":[)";
+        for (size_t i = 0; i < c.args.size(); ++i) out << (i ? "," : "") << c.args[i];
+        out << R"(],"result":)";
+        if (c.returned) out << c.result;
+        else out << "null";
+        out << R"(,"status":")" << (failing ? "failed" : c.rejected ? "provider_error" :
+                                    c.returned ? "returned" : "no_direct_return") << '"';
+        if (auto issue = finding(c, nid); !issue.empty()) out << R"(,"finding":")" << issue << '"';
+        out << '}';
+    }
+
+    void finish() {
+        if (++next == calls.size()) next = 0;
+        if (count < capacity) ++count;
+        active = false;
+    }
+public:
+    // A park, guest callback or thread exit may leave without a direct
+    // return. Keep the attempt, without inventing an RAX value.
+    void boundary() {
+        if (active) finish();
+        thread.reset();
+        fault.reset();
+    }
+    void select(unsigned id, const cpu::Exit& exit) {
+        thread = id;
+        rip = exit.state.rip;
+        trap = exit.trap_pc;
+        fault = exit.fault_address;
+    }
+    void begin(uint64_t event, const cpu::Registers& r, std::string_view nid, std::string_view module) {
+        auto& c = calls[next];
+        c.event = event;
+        c.thread = *thread;
+        c.guest_pc = rip;
+        c.trap_pc = trap;
+        c.args = {r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9};
+        c.nid_bytes = std::min(nid.size(), sizeof(c.nid));
+        c.module_bytes = std::min(module.size(), sizeof(c.module));
+        if (c.nid_bytes) std::memcpy(c.nid, nid.data(), c.nid_bytes);
+        if (c.module_bytes) std::memcpy(c.module, module.data(), c.module_bytes);
+        c.caller_known = c.returned = c.rejected = false;
+        active = true;
+    }
+    void caller(uint64_t address) {
+        calls[next].caller = address;
+        calls[next].caller_known = true;
+    }
+    // Only call at sites with a known zero-on-success contract.
+    void provider_error() { calls[next].rejected = true; }
+    void returned(uint64_t result) {
+        auto& c = calls[next];
+        c.returned = true;
+        c.result = result;
+        if (c.rejected) last_error = c;
+        finish();
+    }
+
+    void report(std::ostream& sink, std::string_view reason, uint64_t event, uint64_t services,
+                const gpu::Error* gpu_error = nullptr) const {
+        std::ostringstream out;
+        out << R"({"type":"runtime_validation","version":1,"reason":)";
+        quote(out, reason);
+        out << R"(,"category":")" << validation_category(reason)
+            << R"(","event":)" << event << R"(,"service_count":)" << services;
+        if (thread) out << R"(,"thread":)" << *thread << R"(,"guest_pc":)" << rip << R"(,"trap_pc":)" << trap;
+        if (fault) out << R"(,"fault_address":)" << *fault;
+        if (gpu_error) {
+            out << R"(,"gpu":{"offset":)" << gpu_error->offset << R"(,"address":)" << gpu_error->address
+                << R"(,"bytes":)" << gpu_error->bytes;
+            if (gpu_error->operation) out << R"(,"operation":)" << *gpu_error->operation;
+            if (gpu_error->stage) {
+                out << R"(,"stage":)";
+                quote(out, gpu_error->stage);
+            }
+            out << '}';
+        }
+        out << R"(,"current":)";
+        if (active) write_call(out, calls[next], true);
+        else out << "null";
+        out << R"(,"last_provider_error":)";
+        if (last_error) write_call(out, *last_error);
+        else out << "null";
+        out << R"(,"history":[)";
+        for (size_t i = 0; i < count; ++i) {
+            if (i) out << ',';
+            write_call(out, calls[(next + calls.size() - count + i) % calls.size()]);
+        }
+        out << "]}\n";
+        sink << out.str();
+    }
+};
+}
