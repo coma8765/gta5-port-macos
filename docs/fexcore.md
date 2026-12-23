@@ -1039,3 +1039,33 @@ interval clock reads and omitted checks, including repeated visits to
 the same boundary. It excludes entry and fallback checks. Short runs
 need not reduce clock reads by a factor of 500. Use
 `cpu.continuous_fex_deadline500` for boundary and fallback checks.
+
+### Experimental host workers
+
+Set `PS5_FEX_THREAD_WORKERS=1` before creating a continuous primary FEX
+JIT engine. It defaults to off. Keep the engine owner on the same host
+thread for its lifetime. The first scheduled guest runs inline on that
+thread. Each additional guest gets a persistent host thread on its first
+run. Initializers and exit handlers keep using the owner. The caller waits
+for a secondary run and services any GPU publication request synchronously.
+Workers live until engine teardown.
+
+The scheduler still grants one execution turn at a time. Guest registers,
+the JIT frame, Unicorn fallback, memory and service ordering use the same
+serialized engine. Consecutive turns of the current resident guest keep
+its register state where supported. A real guest switch still saves and
+restores architectural state. This option cannot run a parked guest early
+or enable workloads requiring parallel execution.
+
+A watchdog waits on the current absolute deadline. At the existing 1,024
+charge boundaries the primary native loop reads the watchdog flag instead
+of reading the clock. Scheduler, quantum entry, service, and fallback checks
+remain. The watchdog can publish late under scheduler contention. The
+timeout duration, cancellation checks and instruction limits do not change.
+This mode takes precedence over `PS5_FEX_DEADLINE_500X`.
+
+At teardown, `FEX_WORKER_ID` reports guest ID, first observed host thread
+ID and run count. `FEX_THREAD_WORKERS` reports distinct scheduled guests,
+inline runs, secondary handoffs, timer arms and expirations. Counts span
+the engine lifetime, excluding temporary calls and fast service returns.
+Use `cpu.continuous_fex_workers` for the differential fixture.
