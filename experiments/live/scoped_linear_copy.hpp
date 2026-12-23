@@ -5,8 +5,8 @@
 namespace ps5::runtime::live_profile {
 // Caller proves shader identity and 8x8x1 threads, then supplies snapshots
 // from the two scalar pointers. This specialization copies an entire linear
-// attachment back to its sampled image. Only uniform bit patterns are
-// invariant under tiling; the caller must separately prove uniformity.
+// attachment back to its sampled image. The caller must apply the
+// guest tile layout to the completed linear output before publication.
 inline void validate_linear_copy(std::span<const uint32_t> user14,
                                  std::span<const uint32_t> constants12,
                                  std::span<const uint32_t> dst8,

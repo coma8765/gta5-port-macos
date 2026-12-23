@@ -23,11 +23,16 @@ inline void stage_scoped_feedback(cpu::Engine& engine, const services::ScopedMap
             throw std::runtime_error("invalid_feedback_program");
         const auto key = scoped_shader_key(it->bytes);
         if (key != digest) throw std::runtime_error("unsupported_feedback_shader");
+        return *program;
     };
     auto sh = [&](uint32_t reg) { return indexed_detail::get(pass.sh, reg); };
     authenticate({0xc8,sh(0xc8),0xc9,sh(0xc9)}, 704,
         "31627e2f06841aaa1690c5d0d0f2121a7a15cef5c3227f34d799140c31e31c86");
-    authenticate({8,sh(8),9,sh(9)}, 448, constant_pixel_hash);
+    const auto fragment = authenticate({8,sh(8),9,sh(9)}, 448, constant_pixel_hash);
+    const auto header = std::ranges::find(capture.resources,fragment.record.header,&gpu::Resource::address);
+    if (header == capture.resources.end() || header->bytes.size() != fragment.sizes.header ||
+        feedback_float_mode(*header) != sh(0xa))
+        throw std::runtime_error("invalid_feedback_float_mode");
     const std::array launches{pass.dispatch};
     const auto compute = capture_indexed_compute(capture, launches, [&](auto pair) {
         authenticate(pair, 336, scoped_copy_2d_key);
@@ -75,14 +80,10 @@ inline void stage_scoped_feedback(cpu::Engine& engine, const services::ScopedMap
 
     // The sampled base is the only read-then-write range. Its original
     // bytes remain in the journal through commit and rollback.
-    const auto texel = constant_pixel(read(base, 65536, false),
-        read(uint64_t(pixel[8]) << 8, 4), read(uint64_t(pixel[16]) << 8, 4), values);
-    std::vector<uint8_t> linear(65536);
-    for (size_t i = 0; i < linear.size(); i += texel.size())
-        std::memcpy(linear.data()+i, texel.data(), texel.size());
-    journal.stage_dense_image(target, linear);
-    // The full-tile integer copy preserves every bit. The swizzle is a
-    // permutation of identical texels, so no read of stale target memory.
-    journal.stage_dense_image(base, linear);
+    const auto surface = gpu::tiled_image_geometry(std::span(pixel).first<8>(), gpu::TiledFormatPolicy::compiled);
+    const auto images = feedback_pixels(surface, read(base, 65536, false),
+        read(uint64_t(pixel[8]) << 8, 4), read(uint64_t(pixel[16]) << 8, 4), values, sh(0xa));
+    journal.stage_dense_image(target, images.linear);
+    journal.stage_dense_image(base, images.tiled);
 }
 }
