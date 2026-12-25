@@ -222,6 +222,25 @@ submission interval including services. First frame time starts at the first
 process monitor sample and includes launch qualification. Cold and warm
 refer to the entry plan, not OS file caches.
 
+### Host timing and contention
+
+On macOS, `tools/fex_bench.py` stamps each completed host poll in
+`load.jsonl` with `clock=CLOCK_MONOTONIC_RAW`. Its `monotonic_ns` field
+uses the same clock as the live launcher's C++ `steady_clock`. Both
+include system sleep. The separate `uptime_ns` field excludes sleep.
+Scoring rejects a change of more than 20 ms in the difference between
+those clocks relative to the first poll. This tolerance allows for
+scheduling delays between the two reads. Live runs check the offset
+again after process exit to cover the final wait. That clock read does
+not count as a load sample.
+
+Scoring requires increasing timestamps and at least one poll at or after
+the loading frame's `resume_ns`. A contended poll at that boundary or
+later invalidates the run. Polling can miss short bursts of activity.
+The first retirement must be at or after the first poll. Older logs lack
+the clock marker and may use a different epoch for host samples. Collect
+fresh logs to score them with these checks. Input manifests are unchanged.
+
 ## Measuring checked instruction coverage
 
 Use a scored Unicorn control with the same inputs. From the comparison

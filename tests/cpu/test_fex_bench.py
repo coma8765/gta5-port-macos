@@ -9,6 +9,7 @@ import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import fex_bench as bench
@@ -28,6 +29,71 @@ def sample(seq, a, b=None):
     if b is not None:
         buckets["repeat_pc.memory_gpu"] = b
     return f"FEX_FALLBACK {seq} " + json.dumps(buckets)
+
+
+class MonitorClockTests(unittest.TestCase):
+    # macOS uptime omits prior sleep, whereas the frame clock includes it.
+    start = 60_000_000_000_000
+    offset = 58_844_828_000_000
+    load = start + 4_000_000_000
+    retire = start + 500_000_000
+
+    def poll(self, stamp, contended=False):
+        return dict(clock="CLOCK_MONOTONIC_RAW", monotonic_ns=stamp,
+                    uptime_ns=stamp - self.offset, contended=contended)
+
+    def test_stamp_and_startup_across_large_sleep_offset(self):
+        clocks = {4: self.start, 8: self.start - self.offset}
+        timer = SimpleNamespace(CLOCK_MONOTONIC_RAW=4, CLOCK_UPTIME_RAW=8,
+                                clock_gettime_ns=clocks.__getitem__)
+        first = dict(contended=False)
+        with patch.object(bench, "time", timer):
+            bench.stamp_sample(first)
+        self.assertEqual(first, self.poll(self.start))
+        rows = [first, self.poll(self.load - 1, True), self.poll(self.load)]
+        self.assertEqual(bench.check_monitor(iter(rows), self.load, self.retire), 0.5)
+        with self.assertRaises(ValueError):
+            bench.check_monitor(rows, self.load, self.start - 1)
+
+    def test_contention_at_or_after_load_rejects_score(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(output=root, load=2, frames=2)
+            records = [dict(retire_ns=self.retire), dict(resume_ns=self.load)]
+            (root / "stderr.log").write_text("".join("RT_FRAME " + json.dumps(r) + "\n" for r in records))
+            for when in (self.load, self.load + 1):
+                rows = [self.poll(self.start), self.poll(when, True), self.poll(self.load + 2)]
+                (root / "load.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+                with self.subTest(when=when), self.assertRaisesRegex(ValueError, "contention"):
+                    bench.score(args, 0)
+
+    def test_monitor_rejects_unusable_or_mixed_samples(self):
+        first, last = self.poll(self.start), self.poll(self.load)
+        legacy = dict(monotonic_ns=first["uptime_ns"], contended=False)
+        for rows in ([], [first], [legacy, last], [first, dict(last, clock="CLOCK_UPTIME_RAW")],
+                     [first, dict(last, uptime_ns=None)], [first, dict(last, contended=0)],
+                     [first, last, last], [first, last, self.poll(self.load - 1)]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                bench.check_monitor(rows, self.load, self.retire)
+
+    def test_monitor_rejects_accumulated_sleep(self):
+        rows = [self.poll(self.start), self.poll(self.load), self.poll(self.load + 2_000_000_000)]
+        rows[1]["uptime_ns"] -= 10_000_000
+        self.assertEqual(bench.check_monitor(rows, self.load, self.retire), 0.5)
+        rows[2]["uptime_ns"] -= 21_000_000
+        with self.assertRaises(ValueError):
+            bench.check_monitor(rows, self.load, self.retire)
+
+    def test_exit_checks_sleep_but_does_not_count_as_a_load_poll(self):
+        rows = [self.poll(self.start), self.poll(self.load)]
+        end = self.poll(self.load + 1_000_000_000)
+        del end["contended"]
+        self.assertEqual(bench.check_monitor(rows, self.load, self.retire, exit_sample=end), 0.5)
+        with self.assertRaisesRegex(ValueError, "no monitor sample"):
+            bench.check_monitor(rows[:1], self.load, self.retire, exit_sample=end)
+        end["uptime_ns"] -= 21_000_000
+        with self.assertRaisesRegex(ValueError, "drift or sleep"):
+            bench.check_monitor(rows, self.load, self.retire, exit_sample=end)
 
 
 class GameplayLagTests(unittest.TestCase):

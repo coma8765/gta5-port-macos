@@ -324,7 +324,47 @@ def check_lag(records, lag):
         require(any(f.get("cross_frame") is True for f in records), "no cross-frame progress")
 
 
-def score(args, peers, rss):
+def stamp_sample(sample):
+    # Darwin libc++ steady_clock (RT_FRAME) includes sleep. Python's
+    # monotonic_ns uses mach_absolute_time, which excludes it.
+    sample["clock"] = "CLOCK_MONOTONIC_RAW"
+    sample["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    sample["uptime_ns"] = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+
+
+def check_monitor(samples, load_ns, first_retire_ns, *, exit_sample=None):
+    """Check contention and startup against the same recorded frame clock."""
+    def check_stamp(sample):
+        require(isinstance(sample, dict) and sample.get("clock") == "CLOCK_MONOTONIC_RAW",
+                "missing or incompatible monitor clock")
+        stamp, uptime = sample.get("monotonic_ns"), sample.get("uptime_ns")
+        require(type(stamp) is int and type(uptime) is int and
+                stamp > previous and uptime > previous_uptime, "invalid monitor timestamps")
+        # Allow scheduling jitter between clock reads, but reject a change
+        # in the sleep offset across the run, including during startup.
+        if first is not None:
+            require(abs(stamp - uptime - offset) <= 20_000_000, "monitor clock drift or sleep")
+        return stamp, uptime
+
+    first = None
+    previous = previous_uptime = -1
+    for sample in samples:
+        stamp, uptime = check_stamp(sample)
+        require(type(sample.get("contended")) is bool, "missing contention status")
+        if first is None:
+            first, offset = stamp, stamp - uptime
+        require(stamp < load_ns or not sample["contended"], "contention at load or during gameplay")
+        previous, previous_uptime = stamp, uptime
+    require(first is not None and previous >= load_ns, "no monitor sample from load onward")
+    require(first <= first_retire_ns, "first retirement precedes first monitor sample")
+    # The guest may finish during the last proc.wait(). Check that interval
+    # for sleep without treating the exit clock read as a host load poll.
+    if exit_sample is not None:
+        check_stamp(exit_sample)
+    return (first_retire_ns - first) / 1e9
+
+
+def score(args, rss, *, exit_sample=None):
     run = args.output
     log = run / "stderr.log"
     lines = log.read_text().splitlines()
@@ -335,9 +375,9 @@ def score(args, peers, rss):
     require(not any(x.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")) for x in lines), "diagnostic execution is unscored")
     records = frames(log)
     require(len(records) == args.frames, "incomplete frames")
-    # Reject any peer activity or CPU contention from loading through gameplay.
-    require(peers < records[args.load - 1]["resume_ns"],
-            "contention at load or during gameplay")
+    with (run / "load.jsonl").open() as monitor:
+        startup = check_monitor(map(json.loads, monitor), records[args.load - 1]["resume_ns"],
+                                records[0]["retire_ns"], exit_sample=exit_sample)
     require(not any(x.startswith("RT_SHADER_REQUEST") for x in lines), "cold shader request")
     counters = check_backend(lines, args.backend, counters_only=counters_only)
     result = bench.score(run, "native", args, peak_peers=None)
@@ -355,10 +395,8 @@ def score(args, peers, rss):
                   cpu_p95_ms=times[math.ceil(.95 * len(times)) - 1] / 1000,
                   cpu_p99_ms=times[math.ceil(.99 * len(times)) - 1] / 1000,
                   gpu=warm["phases"]["gpu"], fps=warm["fps"], frame_ms=warm["mean_ms"],
-                  children_peak_rss_bytes=rss, launch_fex_counters=counters)
-    with (run / "load.jsonl").open() as monitor:
-        report["first_retire_from_first_poll_s"] = (records[0]["retire_ns"] -
-            json.loads(next(monitor))["monotonic_ns"]) / 1e9
+                  children_peak_rss_bytes=rss, launch_fex_counters=counters,
+                  first_retire_from_first_poll_s=startup)
     per_frame = {}
     if counters:
         report["steady"] = steady(lines, args.warmup, args.frames, per_frame=per_frame,
@@ -605,18 +643,15 @@ def run_locked(args, power_source, lease):
     save_inputs(args, run)
     bench.save(run / "context.json", dict(binary=bench.digest(binary), command=list(map(str, cmd)),
                power_source=power_source, interactive_peer=bool(idle), model=bench.output("sysctl", "-n", "machdep.cpu.brand_string"), power=bench.output("pmset", "-g")))
-    peers = 0
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
             (run / "load.jsonl").open("w") as load:
         with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                               pass_fds=(lease.fileno(),)) as proc:
             while proc.poll() is None:
                 sample = bench.sample_load(proc.pid)
-                sample["monotonic_ns"] = time.monotonic_ns()
                 sample["contended"] = contention(proc.pid, idle) or sample["other_cpu"] > 400
+                stamp_sample(sample)
                 print(json.dumps(sample), file=load, flush=True)
-                if sample["contended"]:
-                    peers = time.monotonic_ns()
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
@@ -625,8 +660,10 @@ def run_locked(args, power_source, lease):
     require(proc.returncode == 0, f"ps5_live exited {proc.returncode}, see {run}")
     if args.coverage_only:
         return coverage_report(args)
+    exit_sample = {}
+    stamp_sample(exit_sample)
     require(not contention(proc.pid, idle), "concurrent runner at exit")
-    score(args, peers, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    score(args, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, exit_sample=exit_sample)
 
 
 if __name__ == "__main__":
