@@ -61,7 +61,10 @@ void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, 
             const Word y = code[pc++], op = (x>>18)&255;
             const Word base = (x&63)*2, dst = (x>>6)&127, offset = y>>25;
             const Word width = 1u << (op&7);
-            if ((op > 2 && (op < 8 || op > 10)) || dst+width > 106) return;
+            // AnyPS5 7251c7a8 RdnaMemoryOpDecoder.cpp: S_BUFFER_LOAD_DWORD
+            // through X16 are opaque here. Invalidate every destination,
+            // including selector provenance, without following a buffer.
+            if ((op > 2 && (op < 8 || op > 12)) || dst+width > 106) return;
             for (Word i=dst; i<dst+width; ++i) if (pending[i]) return;
             if (op < 8) {
                 if (base < 8 || base+2 > users.size()+8 || !original[base] ||

@@ -34,6 +34,26 @@ void scalar_mesh_inputs() {
     };
     const std::vector<Access> expected{{selectors,8},{table+80,16},{table+32,16}};
     check(observe(loads,4)==expected);
+    // The merged shader may interleave scalar buffer loads with
+    // selector arithmetic. Their destinations remain unknown after wait.
+    for (Word op : {11u,12u}) {
+        auto with_buffer = [&](Word dst) {
+            std::vector<Word> code(loads.begin(),loads.begin()+3);
+            code.insert(code.end(),{0xf4000000u | (op<<18) | (dst<<6) | 4u,0xfa000000,0xbf8cc07f});
+            code.insert(code.end(),loads.begin()+3,loads.end());
+            return observe(code,4);
+        };
+        check(with_buffer(48)==expected);
+        check(with_buffer(8)==std::vector<Access>{{selectors,8}});
+        check(with_buffer(16)==std::vector<Access>{{selectors,8}});
+        check(with_buffer(100)==std::vector<Access>{{selectors,8}});
+    }
+    // Shift the loaded selector in-place through VCC_LO. The later
+    // wide buffer read neither aliases it nor resolves its own data.
+    const std::array<Word,11> scalar{
+        0xf4001005,0xfa000000,0xf4300804,0xfa000000,0xbf8cc07f,
+        0x876a9f40,0xf42c1404,0xfa000000,0x8f6a846a,0xf4081304,106u<<25};
+    check(observe(scalar,4)==std::vector<Access>{{selectors,4},{table+32,16}});
     check(observe(loads,3).empty());
     const std::array<Word,4> descriptor{0x4000,0x100005,4,0x5204};
     auto vertices = [&](auto code, auto v) {
