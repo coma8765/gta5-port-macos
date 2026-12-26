@@ -298,6 +298,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         if (pending && !(pending_compute && std::holds_alternative<gpu::GridStep>(step))) {
             require(previous && adjacent &&
                     (gpu::same_indexed_attachment(*previous,*adjacent) ||
+                     (!pending_compute && gpu::indexed_stencil_continuation(*previous,*adjacent)) ||
                      (adjacent->occlusion_address && !pending_compute)));
         }
         pending = true;

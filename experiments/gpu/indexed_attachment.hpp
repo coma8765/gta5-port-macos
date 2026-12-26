@@ -166,6 +166,33 @@ inline IndexedDualTargets indexed_dual_targets(const IndexedDrawStep& draw,
 
 // Layered draws may vary per-slot blending inside the same pass, but
 // neither their complete volume geometry nor any plane may change.
+// A stencil toggle ends a Metal encoder, but ordered attachment loads
+// may continue on the same planes. This grants no shader visibility.
+inline bool indexed_stencil_continuation(const IndexedDrawStep& a, const IndexedDrawStep& b) try {
+    if (a.occlusion_address || b.occlusion_address || a.indices.automatic || b.indices.automatic)
+        return false;
+    const bool post = indexed_post_depth_route(a);
+    if (post == indexed_post_depth_route(b)) return false;
+    const auto& plain = post ? b : a;
+    if (register_value(plain.registers,0xa200) != 0 ||
+        register_value(plain.registers,0xa31c) != 0x10040730 ||
+        register_value(plain.registers,0xa2d5) != 0x02002000 ||
+        register_value(plain.registers,0xa08e).value_or(~0u) > 15) return false;
+    const auto same = [&](Word reg) {
+        return register_value(a.registers,reg)==register_value(b.registers,reg);
+    };
+    for (Word reg=0xa000; reg<0xa020; ++reg) if (!same(reg)) return false;
+    for (Word reg=0xa318; reg<0xa32c; ++reg) if (!same(reg)) return false;
+    const auto db = indexed_post_depth_layout(post ? a : b);
+    const auto x = indexed_attachment(a), y = indexed_attachment(b);
+    return db.write_stencil && !db.write_depth && db.depth_only_keys &&
+           x.width == y.width && x.height == y.height &&
+           x.color.address == y.color.address && x.color.bytes == y.color.bytes &&
+           x.keys.address == y.keys.address && x.keys.bytes == y.keys.bytes;
+} catch (const Error&) {
+    return false;
+}
+
 inline bool same_indexed_attachment(const IndexedDrawStep& a, const IndexedDrawStep& b) {
     try {
         if (a.occlusion_address || b.occlusion_address)
@@ -199,7 +226,11 @@ inline bool same_indexed_attachment(const IndexedDrawStep& a, const IndexedDrawS
             const IndexedGeometryPass pb{{},indexed_post_depth_layout(b)};
             return pa == pb && left.color.address == right.color.address &&
                    left.keys.address == right.keys.address &&
-                   register_value(a.registers,0xa08e) == register_value(b.registers,0xa08e);
+                   left.color.bytes == right.color.bytes &&
+                   // Blend/write masks and depth comparisons are set per
+                   // draw. Only a zero mask changes the writeback planes.
+                   bool(register_value(a.registers,0xa08e).value_or(0)) ==
+                   bool(register_value(b.registers,0xa08e).value_or(0));
         }
         if (!left.linear_rg16) return false;
         const auto right = indexed_attachment(b);

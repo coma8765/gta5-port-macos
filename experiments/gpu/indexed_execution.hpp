@@ -344,7 +344,11 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             const auto& draw = std::get<IndexedDrawStep>(step);
             const auto offset = draw.indices.draw_offset;
             const bool query = draw.occlusion_address != 0;
-            if (pending && (!query || pending_compute)) throw Error{"missing_indexed_acquire",offset};
+            const auto previous = i ? std::get_if<IndexedDrawStep>(locate(i-1).step) : nullptr;
+            const bool continuing = pending && !pending_compute && previous &&
+                                    indexed_stencil_continuation(*previous,draw);
+            if (pending && !continuing && (!query || pending_compute))
+                throw Error{"missing_indexed_acquire",offset};
             // Consecutive draws sharing compatible attachments run inside a
             // single encoder. No synchronization or compute step is crossed.
             std::vector<IndexedBatchItem> batch{{&draw,location.segment,ordinal++}};
@@ -452,7 +456,20 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 if (batch.size()!=1) throw Error{"invalid_indexed_display_draw",offset};
                 memory.push_back(tail.color);
             }
-            auto pass = render(std::span<const IndexedBatchItem>(batch),std::span<const Snapshot>(memory));
+            std::vector<Snapshot> filtered;
+            std::span<const Snapshot> visible = memory;
+            if (continuing) {
+                // Only attached planes can load pending results. The encoder
+                // excludes those attachments from its shader resource views.
+                const auto cb = indexed_attachment(draw,memory);
+                const auto stencil = post ? indexed_post_depth_layout(draw).stencil.address : 0;
+                for (const auto& r : memory)
+                    if (!pending_outputs.contains(r.address) || r.address == cb.color.address ||
+                        r.address == cb.keys.address || r.address == stencil)
+                        filtered.push_back(r);
+                visible = filtered;
+            }
+            auto pass = render(std::span<const IndexedBatchItem>(batch),visible);
             if (&draw == tail.draw && (pass.writes.size()!=2 ||
                 pass.writes[0].address!=tail.color.address || pass.writes[0].bytes.size()!=tail.color.data.size() ||
                 pass.writes[1].address!=tail.mask.address || pass.writes[1].bytes.size()!=tail.mask.data.size() ||
