@@ -996,7 +996,7 @@ public:
     // up to one 64-byte operand across fragments of the same instruction.
     uint64_t tail_end{};
 
-    // Checked VEX operations bypass the Unicorn tail hook. The host page
+    // Checked operations bypass the Unicorn tail hook. The host page
     // exists, but guest access ends at tail_end. Report the first denied
     // byte just as tail_access does for ordinary loads and stores.
     VectorStep tail_fault(VectorStep step) const {
@@ -1511,6 +1511,26 @@ public:
     }
 #endif
 
+    // AMD CLZERO implicitly addresses the cache line containing RAX (EAX
+    // with address-size override). Do not read the line or modify flags.
+    VectorStep clzero_step(uint64_t pc) {
+        std::array<uint8_t, 4> op{};
+        if (checked.fetch(pc, std::span(op).first(3)) != CopyResult::ok) return {};
+        const bool addr32 = op[0] == 0x67;
+        if (addr32 && checked.fetch(pc, op) != CopyResult::ok) return {};
+        const unsigned size = addr32 ? 4 : 3;
+        if (op[size - 3] != 0x0f || op[size - 2] != 0x01 || op[size - 1] != 0xfc ||
+            pc > UINT64_MAX - size) return {};
+        uint64_t rax{};
+        check(uc_reg_read(engine.get(), UC_X86_REG_RAX, &rax));
+        static constexpr std::array<uint8_t, 64> zero{};
+        const uint64_t line = (addr32 ? uint32_t(rax) : rax) & ~uint64_t{63};
+        const auto status = checked.write(line, zero);
+        if (status != CopyResult::ok)
+            return {0, line, status == CopyResult::protected_access ? "write_protected" : "write_unmapped"};
+        return {pc + size};
+    }
+
     // Both adapters own saved uc_contexts for runtime interoperability.
     // Select the primary dispatcher once at the quantum boundary.
     template<bool PrimaryFex>
@@ -1652,6 +1672,7 @@ public:
             }
             auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
+            if (!step.next && !step.detail) step = clzero_step(pc);
             if (!step.next) {
                 if (step.detail && std::string_view(step.detail) != "invalid_instruction") {
                     step = tail_fault(step);
