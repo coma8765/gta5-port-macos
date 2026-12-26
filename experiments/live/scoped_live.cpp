@@ -15,6 +15,7 @@
 #include "scoped_dma.hpp"
 #include "scoped_patch.hpp"
 #include "scoped_video.hpp"
+#include "scoped_driver.hpp"
 #include "scoped_shader_image.hpp"
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
@@ -678,6 +679,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 ++progress.retired_submissions;
                 if (progress.stream) progress.stream->retire();
                 value = 0;
+            } else if (b.required.module == "libSceAgcDriver.prx" && pc >= user_trap && pc <= user_trap + 216) {
+                const auto status = scoped_driver_registration(b, pc, engine.memory(), regs);
+                check(status.has_value(), "unsupported_scoped_service");
+                value = *status;
             } else if (pc >= batch_first && pc < batch_end) {
                 const auto& module = *b.required.module;
                 if (module == "libSceNpAuth.prx") check(np.count(0x9d), "extended_module_not_loaded");
@@ -767,7 +772,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
                        nid == agc_suspend_point_nid) {
                 value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
-            } else if (const auto idx = services::progression_index(b, pc);
+            } else if (const auto idx = b.required.module == "libSceAgcDriver.prx"
+                                            ? scoped_driver_progression_index(b, pc)
+                                            : services::progression_index(b, pc);
                        idx && services::progression_imports[*idx].group != services::ProviderGroup::basic) {
                 const auto& entry = services::progression_imports[*idx];
                 if (entry.group == services::ProviderGroup::agc) {

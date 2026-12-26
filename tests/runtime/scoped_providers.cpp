@@ -1,4 +1,5 @@
 #include "scoped_providers.hpp"
+#include "scoped_driver.hpp"
 #include "runtime/generated_startup.hpp"
 #include "services/scoped_json.hpp"
 #include "services/scoped_vsnprintf.hpp"
@@ -1248,6 +1249,85 @@ int main() try {
                                           &NativeDependency::dependency);
     check(driver != actual.native_dependencies.end() &&
           std::ranges::count(driver->exports, agc_nid, &NativeExport::nid) == 1, "AGC event export");
+    // Disabled registration leaves owner words untouched and reports zero
+    // bytes for the separate memory requirements query.
+    struct Registration { const char* nid; unsigned offset; const char* error; };
+    constexpr Registration registrations[]{
+        {"X-Nm5KLREeg", 216, "invalid_register_owner_output"},
+        {"F0ZXt5q0ZTA", 82, "invalid_default_owner_output"},
+        {"uJziRsODk1c", 84, "invalid_max_name_length_output"},
+        {"AOLcoIkQDgM", 74, "registration_output_unwritable"}
+    };
+    auto driver_binding = [&](std::string_view nid) {
+        const auto symbol = std::ranges::find(driver->exports, nid, &NativeExport::nid);
+        check(symbol != driver->exports.end() && symbol->kind == SymbolKind::function &&
+              std::ranges::count(driver->exports, nid, &NativeExport::nid) == 1, "AGC registration export");
+        auto b = seed;
+        b.symbol = std::string(nid) + "#a#Y";
+        b.target = slots + 4080;
+        b.required = {"libSceAgcDriver.prx", 0x209, "257/1", SymbolKind::function, b.symbol};
+        b.value = symbol->address;
+        b.selected = Provider{b.required, ProviderSource::runtime, b.value};
+        return b;
+    };
+    auto local_indices = [&](Binding& b, auto accepts) {
+        const auto saved = b;
+        for (auto suffix : {"#A#B", "#a#Y", "#9#z", "#-#+", "#!#Y", "#A#?"}) {
+            b.symbol = b.symbol.substr(0, 11) + suffix;
+            b.required.identifier = b.selected->identity.identifier = b.symbol;
+            for (auto type : {1, 6, 7, 8}) {
+                b.type = type;
+                const bool valid = type != 8 && suffix[1] != '!' && suffix[3] != '?';
+                check(accepts() == valid, "driver binding local index or relocation validation");
+            }
+        }
+        b = saved;
+        b.selected->identity.identifier = b.symbol.substr(0, 11) + "#A#B";
+        check(!accepts(), "mismatched driver identity");
+        b = saved;
+        b.target = 0;
+        check(!accepts(), "missing driver relocation target");
+        b = saved;
+    };
+    for (const auto& [nid, offset, error] : registrations) {
+        auto b = driver_binding(nid);
+        check(b.value == user_trap + offset, "AGC registration trap");
+        constexpr auto tail = slots + 4096 - 8;
+        const auto saved = load<uint64_t>(*engine, tail);
+        engine->write(tail, std::bit_cast<std::array<uint8_t, 8>>(UINT64_MAX));
+        const bool query = offset == 74;
+        // The owner name is optional and must not be dereferenced.
+        cpu::Registers args{.rdi=query ? tail : tail + 4, .rsi=query ? 128u : UINT64_MAX, .rdx=64};
+        auto invoke = [&] { return scoped_driver_registration(b, b.value, engine->memory(), args); };
+        b.required.module = "libSceAgc.prx";
+        check(!invoke(), "driver registration accepted wrong module");
+        b.required = b.selected->identity;
+        b.selected->address = b.value += 2;
+        check(!invoke(), "driver registration accepted wrong trap");
+        b.selected->address = b.value = user_trap + offset;
+        if (offset == 216) local_indices(b, [&] { return invoke().has_value(); });
+        ++args.rdi;
+        stops(error, invoke);
+        --args.rdi;
+        if (query) {
+            ++args.rdx;
+            stops("unsupported_registration_query", invoke);
+            --args.rdx;
+        }
+        check(load<uint64_t>(*engine, tail) == UINT64_MAX, "rejected AGC registration changed output");
+        check(invoke() == 0x8a6c9018u && load<uint64_t>(*engine, tail) == (query ? 0 : UINT64_MAX),
+              "incorrect AGC registration status or output");
+        engine->write(tail, std::bit_cast<std::array<uint8_t, 8>>(saved));
+    }
+    {
+        auto b = driver_binding("W5z4eZrjEas");
+        const auto index = scoped_driver_progression_index(b, b.value);
+        check(index && services::progression_imports.at(*index).nid == "W5z4eZrjEas" &&
+              !scoped_driver_progression_index(b, b.value + 2), "AGC resource registration binding");
+        local_indices(b, [&] { return scoped_driver_progression_index(b, b.value).has_value(); });
+        b.required.module = b.selected->identity.module = "libSceAgc.prx";
+        check(!scoped_driver_progression_index(b, b.value), "wrong module for resource registration");
+    }
     const auto agc_module = std::ranges::find(actual.native_dependencies, "libSceAgc.prx",
                                               &NativeDependency::dependency);
     check(agc_module != actual.native_dependencies.end(), "missing scoped AGC");
