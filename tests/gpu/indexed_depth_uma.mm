@@ -1,0 +1,118 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+using Word = uint32_t;
+[[noreturn]] void fail(const char* reason) { throw std::runtime_error(reason); }
+
+#include "indexed_depth_uma.inc"
+
+constexpr Word width = 7, height = 5, covered = 3;
+
+void draw(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder) {
+    // One oversized triangle. The scissor leaves four columns at their clear values.
+    auto source = @"#include <metal_stdlib>\n"
+                   "using namespace metal;\n"
+                   "vertex float4 vs(uint id [[vertex_id]]) {"
+                   "    return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.5, 1);"
+                   "}";
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:source options:nil error:&error];
+    if (!library) fail(error.localizedDescription.UTF8String ?: "test library failed");
+    auto descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.vertexFunction = [library newFunctionWithName:@"vs"];
+    descriptor.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    descriptor.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    auto pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    if (!pipeline) fail(error.localizedDescription.UTF8String ?: "test pipeline failed");
+
+    auto face = [MTLStencilDescriptor new];
+    face.stencilCompareFunction = MTLCompareFunctionAlways;
+    face.depthStencilPassOperation = MTLStencilOperationReplace;
+    face.writeMask = 0xf0;
+    auto tests = [MTLDepthStencilDescriptor new];
+    tests.depthWriteEnabled = YES;
+    tests.depthCompareFunction = MTLCompareFunctionGreaterEqual;
+    tests.frontFaceStencil = face;
+    tests.backFaceStencil = face;
+    auto state = [device newDepthStencilStateWithDescriptor:tests];
+    if (!state) fail("test depth state failed");
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setDepthStencilState:state];
+    [encoder setStencilReferenceValue:0x80];
+    [encoder setScissorRect:MTLScissorRect{0,0,covered,height}];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
+void exercise(id<MTLDevice> device) {
+    auto queue = [device newCommandQueue];
+    if (!queue) fail("test queue failed");
+    const std::vector<float> initial(width*height,0.25f);
+    const std::span depth(reinterpret_cast<const uint8_t*>(initial.data()),initial.size()*sizeof(float));
+    std::vector<uint8_t> stencil(width*height,0x17);
+    auto reject = [&](std::span<const uint8_t> bytes, std::string_view expected) {
+        IndexedDepthUma target;
+        try {
+            target.prepare(device,[MTLRenderPassDescriptor new],width,height,depth,bytes);
+        } catch (const std::runtime_error& e) {
+            if (expected == e.what()) return;
+            throw;
+        }
+        fail("accepted invalid stencil input");
+    };
+    reject(std::span(stencil).first(stencil.size()-1),"invalid_indexed_stencil_extent");
+    stencil.back() = 0;
+    reject(stencil,"nonuniform_indexed_stencil");
+    stencil.back() = 0x17;
+
+    for (bool packed : {false,true}) {
+        auto commands = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor new];
+        IndexedDepthUma target;
+        if (packed) target.prepare(device,pass,width,height,depth,stencil);
+        else target.prepare(device,pass,width,height,depth);
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) fail("test encoder failed");
+        if (packed) draw(device,encoder);
+        [encoder endEncoding];
+        target.resolve(device,commands);
+        [commands commit];
+        [commands waitUntilCompleted];
+        if (commands.error) fail(commands.error.localizedDescription.UTF8String ?: "test submission failed");
+        const auto z = target.pixels(), s = target.stencil_pixels();
+        if (z.size() != depth.size() || s.size() != (packed ? stencil.size() : 0))
+            fail("incorrect plane lengths");
+        for (size_t i = 0; i < initial.size(); ++i) {
+            const bool written = packed && i % width < covered;
+            float value;
+            std::memcpy(&value,z.data()+i*sizeof(float),sizeof(float));
+            if (value != (written ? 0.5f : 0.25f)) fail("incorrect depth");
+            if (packed && s[i] != (written ? 0x87 : 0x17)) fail("incorrect stencil mask");
+        }
+    }
+}
+}
+
+int main() {
+    @autoreleasepool {
+        auto device = MTLCreateSystemDefaultDevice();
+        if (!device || !device.hasUnifiedMemory) return 77;
+        if (@available(macOS 15, *)) {
+            try {
+                exercise(device);
+            } catch (const std::exception& e) {
+                std::cerr << e.what() << '\n';
+                return 1;
+            }
+        } else return 77;
+    }
+    return 0;
+}
