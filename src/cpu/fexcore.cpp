@@ -1159,6 +1159,10 @@ struct FexExecutor::Impl {
         bool resume_native = false;
         bool fp_checked = false;
         bool fp_enabled = false;
+        // Before the first JIT handoff only generated ARM code needs the
+        // condition codes. No compact state survives this continuous call.
+        bool compact = WideDeadline && arm;
+        uint32_t compact_flags = flags;
 #endif
         run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
         auto* const vector_hint = vector_hints
@@ -1170,6 +1174,10 @@ struct FexExecutor::Impl {
                 fesetenv(&env);
                 if (r.remaining != initial) {
                     FexExit out{r.pc, flags, nullptr};
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
+                    out.compact = compact;
+                    out.compact_flags = compact_flags;
+#endif
                     FexRegs outputs{.write = 0xffff, .flags = true, .banks = banks};
                     if (dirty_gprs) {
                         // Unicorn is paused for this entire interval. A GPR
@@ -1287,7 +1295,10 @@ struct FexExecutor::Impl {
 #endif
                 static_assert(sizeof(entry_gprs) == sizeof(cpu.gregs));
                 if (dirty_gprs) std::memcpy(entry_gprs, cpu.gregs, sizeof(entry_gprs));
-                ctx->SetFlagsFromCompactedEFLAGS(thread, flags);
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
+                if (!compact)
+#endif
+                    ctx->SetFlagsFromCompactedEFLAGS(thread, flags);
                 imported = true;
             }
             uint64_t limit = until_slice ? until_slice : std::min(dispatch_limit, r.remaining);
@@ -1305,7 +1316,8 @@ struct FexExecutor::Impl {
                         throw std::runtime_error("arm_native_vector_import");
                     run.VectorLive |= missing;
                     uint16_t modified = 0;
-                    auto current = ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0);
+                    auto current = compact ? compact_flags :
+                        ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0);
                     // Native code carries its own guest budget across direct
                     // links. Only an external expiry request limits this run.
                     constexpr auto poll_span = WideDeadline ? deadline_interval : dispatch_limit;
@@ -1325,7 +1337,8 @@ struct FexExecutor::Impl {
                                      status, modified, current,
                                      r.pc, available, r.stop, r.service, r.cancelled);
                     if (n) {
-                        ctx->SetFlagsFromCompactedEFLAGS(thread, current);
+                        if (compact) compact_flags = current;
+                        else ctx->SetFlagsFromCompactedEFLAGS(thread, current);
                         if (fp_enabled && status != fp.mxcsr) {
                             fp.mxcsr = status;
                             fp.changed = true;
@@ -1340,6 +1353,13 @@ struct FexExecutor::Impl {
                     resume_native = true;
                     continue;
                 }
+            }
+            // Restore the ordinary FEX representation before *any* other
+            // consumer (including byte_sums). Even zero-retirement retries
+            // and later ARM continuations now use the normal mixed path.
+            if (compact) {
+                ctx->SetFlagsFromCompactedEFLAGS(thread, compact_flags);
+                compact = false;
             }
             // An unsupported operation can sit between two native blocks.
             // Give FEX one instruction to bridge that gap, including any

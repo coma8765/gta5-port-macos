@@ -22,6 +22,10 @@ struct FexExit {
     uint32_t flags;
     uint32_t* mxcsr;
     bool publish_pc{true};
+    // A native-only prefix can supply the arithmetic bits directly.
+    // flags still holds the unmodified Unicorn entry word.
+    bool compact{};
+    uint32_t compact_flags{};
 };
 
 // A failed export is fatal to the current run. Never replay after a
