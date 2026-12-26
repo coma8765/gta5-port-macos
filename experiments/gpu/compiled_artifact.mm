@@ -22,6 +22,11 @@
 
 #include <iostream>
 
+#include <mach/mach_time.h>
+#include <cstdio>
+#include <cstring>
+#include <new>
+#include <sstream>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -1830,6 +1835,154 @@ static_assert(gpu_busy_seconds(1, 2, 4, 6) == 3);
 static_assert(gpu_busy_seconds(1, 4, 3, 6) == 5);
 static_assert(gpu_busy_seconds(1, 6, 2, 3) == 5);
 
+// Private, opt-in diagnostic. Trace pre-existing optimized render encoders only.
+// Render work is entirely in the tail, even when the leading fills are split.
+struct StageTrace {
+    static bool selected(Word sequence) {
+        const char* s = std::getenv("PS5_RT_STAGE_WINDOW");
+        if (!s || !*s) return false;
+        const char* end = s + std::strlen(s);
+        Word first{}, last{};
+        auto a = std::from_chars(s, end, first);
+        if (a.ec != std::errc{} || a.ptr == end || *a.ptr != ':' || !first) return false;
+        auto b = std::from_chars(a.ptr + 1, end, last);
+        return b.ec == std::errc{} && b.ptr == end && first <= sequence && sequence <= last;
+    }
+    static constexpr size_t capacity = 1024;
+    struct Pass {
+        size_t draws, metal, width, height;
+        uint64_t t[4];
+    };
+    struct Pair {
+        uint64_t lo{}, hi{};
+        MTLTimestamp cpu{}, gpu{};
+        void sample(id<MTLDevice> device) {
+            lo = mach_absolute_time();
+            [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+            hi = mach_absolute_time();
+        }
+    } before, after;
+    const Word sequence;
+    id<MTLCounterSampleBuffer> buffer = nil;
+    std::unique_ptr<Pass[]> passes;
+    size_t limit, count = 0;
+    const char* error = "unavailable";
+
+    StageTrace(id<MTLDevice> device, Word frame, size_t draws)
+        : sequence(frame), limit(std::min(capacity, draws)) {
+        if (!limit || ![device respondsToSelector:@selector(sampleTimestamps:gpuTimestamp:)]) return;
+        if (@available(macOS 11.0, *)) {
+            if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return;
+        } else return;
+        id<MTLCounterSet> timestamps = nil;
+        for (id<MTLCounterSet> set in device.counterSets) {
+            if (![set.name isEqualToString:MTLCommonCounterSetTimestamp]) continue;
+            for (id<MTLCounter> c in set.counters)
+                if ([c.name isEqualToString:MTLCommonCounterTimestamp]) timestamps = set;
+        }
+        if (!timestamps) return;
+        passes.reset(new (std::nothrow) Pass[limit]);
+        if (!passes) return;
+        auto desc = [MTLCounterSampleBufferDescriptor new];
+        desc.counterSet = timestamps;
+        desc.storageMode = MTLStorageModeShared;
+        desc.sampleCount = limit * 4;
+        buffer = [device newCounterSampleBufferWithDescriptor:desc error:nil];
+        if (buffer) error = nullptr;
+    }
+
+    void attach(MTLRenderPassDescriptor* pass, id<MTLTexture> target) {
+        if (!buffer) return;
+        if (@available(macOS 11.0, *)) {
+            auto a = pass.sampleBufferAttachments[0];
+            if (count == limit || !a || error) {
+                error = count == limit ? "capacity" : "attachment";
+                // The descriptor may have been used by an earlier encoder.
+                a.sampleBuffer = nil;
+                a.startOfVertexSampleIndex = MTLCounterDontSample;
+                a.endOfVertexSampleIndex = MTLCounterDontSample;
+                a.startOfFragmentSampleIndex = MTLCounterDontSample;
+                a.endOfFragmentSampleIndex = MTLCounterDontSample;
+                return;
+            }
+            const auto base = 4 * count;
+            a.sampleBuffer = buffer;
+            a.startOfVertexSampleIndex = base;
+            a.endOfVertexSampleIndex = base + 1;
+            a.startOfFragmentSampleIndex = base + 2;
+            a.endOfFragmentSampleIndex = base + 3;
+            passes[count++] = {0, 0, target.width, target.height, {}};
+        }
+    }
+    void draw(bool coverage, bool indirect) {
+        if (error) return;
+        if (!count) { error = "missing_pass"; return; }
+        auto& p = passes[count - 1];
+        ++p.draws;
+        p.metal += 1 + unsigned(coverage) + unsigned(indirect);
+    }
+    void reject(const char* reason) const {
+        std::fprintf(stderr, "RT_STAGE {\"sequence\":%u,\"status\":\"%s\"}\n", unsigned(sequence), reason);
+    }
+    void report(id<MTLCommandBuffer> commands, size_t draws) {
+        if (error || !count) return reject(error ? error : "empty");
+        auto data = [buffer resolveCounterRange:NSMakeRange(0, count * 4)];
+        if (!data || data.length != count * 4 * sizeof(MTLCounterResultTimestamp))
+            return reject("unresolved");
+        mach_timebase_info_data_t info{};
+        if (mach_timebase_info(&info) || !info.denom || !before.cpu || !before.gpu ||
+            after.lo <= before.hi || after.cpu <= before.cpu || after.gpu <= before.gpu)
+            return reject("clock");
+        const double ns = double(info.numer) / info.denom;
+        const double lo = (after.lo - before.hi) * ns / (after.gpu - before.gpu);
+        const double hi = (after.hi - before.lo) * ns / (after.gpu - before.gpu);
+        // The smoke test found 1 ns per resolved timestamp. Reject a different
+        // timebase or a poorly bounded clock pair instead of assuming GPU Hz.
+        if (!(lo >= 0.99 && hi <= 1.01 && lo <= 1.0001 && hi >= 0.9999))
+            return reject("clock_units");
+        size_t total = 0;
+        uint64_t start = UINT64_MAX, end = 0;
+        std::set<std::pair<uint64_t,uint64_t>> intervals;
+        for (size_t i = 0; i < count; ++i) {
+            auto& p = passes[i];
+            if (!p.draws) return reject("empty_pass");
+            total += p.draws;
+            MTLCounterResultTimestamp t[4];
+            [data getBytes:t range:NSMakeRange(i * sizeof(t), sizeof(t))];
+            for (size_t j = 0; j < 4; ++j) {
+                const auto v = p.t[j] = t[j].timestamp;
+                if (!v || v == MTLCounterErrorValue || v < before.gpu || v > after.gpu)
+                    return reject("invalid_timestamp");
+                start = std::min(start, v);
+                end = std::max(end, v);
+            }
+            for (size_t j : {0u, 2u}) {
+                if (p.t[j] > p.t[j+1]) return reject("reversed");
+                if (p.t[j] == p.t[j+1] || !intervals.emplace(p.t[j], p.t[j+1]).second)
+                    return reject("compressed");
+            }
+        }
+        if (total != draws) return reject("draw_count");
+        const double tail = (commands.GPUEndTime - commands.GPUStartTime) * 1e9;
+        if (!(commands.GPUStartTime > 0 && (end - start) * hi <= tail))
+            return reject("buffer_span");
+        // Anonymous relative [pass, logical draws, Metal draws, width, height,
+        // vertex start/end, fragment start/end]. Stages may overlap.
+        std::ostringstream log;
+        log << "RT_STAGE {\"sequence\":" << sequence << ",\"status\":\"ok\",\"tail_ns\":"
+            << uint64_t(tail) << ",\"unit_ns_bounds\":[" << lo << ',' << hi << "],\"passes\":[";
+        for (size_t i = 0; i < count; ++i) {
+            auto& p = passes[i];
+            if (i) log << ',';
+            log << '[' << i << ',' << p.draws << ',' << p.metal << ',' << p.width << ',' << p.height;
+            for (auto v : p.t) log << ',' << v - start;
+            log << ']';
+        }
+        log << "]}\n";
+        std::clog << log.str() << std::flush;
+    }
+};
+
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>* rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
@@ -2055,6 +2208,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         realtime_color.loadAction = MTLLoadActionLoad;
         realtime_color.storeAction = MTLStoreActionStore;
     }
+    std::optional<StageTrace> stages;
+    if (realtime_color && StageTrace::selected(capture.sequence))
+        stages.emplace(device, capture.sequence, plan.draws.size());
     auto group = plan.groups.begin();
     id<MTLRenderCommandEncoder> open_pass = nil;
     Address open_target{};
@@ -2138,10 +2294,12 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                 color.loadAction = MTLLoadActionClear;
                 color.clearColor = *clear;
                 color.storeAction = MTLStoreActionStore;
+                if (stages) stages->attach(pass, target);
                 open_pass = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!open_pass) throw reject("compiled_metal_render_encoder", draw.packet.offset);
             } else if (realtime_color) {
                 realtime_color.texture = target;
+                if (stages) stages->attach(realtime_pass, target);
                 open_pass = [commands renderCommandEncoderWithDescriptor:realtime_pass];
                 if (!open_pass) throw reject("compiled_metal_render_encoder", draw.packet.offset);
             } else {
@@ -2154,6 +2312,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
                     target, std::span(samples).first(image.count), artifacts[i].sampler, nil, &cache, open_pass,
                     light_args, ready.alpha_only, ready.coverage);
+        if (stages) stages->draw(ready.coverage != nil, light_args != nil);
     }
     close_pass();
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
@@ -2176,9 +2335,11 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         }
     }
     const double encode_end = prefix.buffer ? NSProcessInfo.processInfo.systemUptime : 0;
+    if (stages && !stages->error) stages->before.sample(device);
     const auto wait_start = ReplayClock::now();
     [commands commit];
     [commands waitUntilCompleted];
+    if (stages && !stages->error) stages->after.sample(device);
     auto head = prefix.buffer;
     if (head) {
         [head waitUntilCompleted];
@@ -2279,6 +2440,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         completion->byte_storage = cache.completion_bytes;
         completion->labels = std::move(labels);
         completion->readback_us = elapsed_us(readback_start);
+        if (stages) stages->report(commands, plan.draws.size());
     }
     if (rgba) {
         rgba->resize(size_t(output.width) * output.height * 4);
