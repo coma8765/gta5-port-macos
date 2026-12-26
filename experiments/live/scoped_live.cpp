@@ -173,7 +173,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
     using scoped_detail::check;
     services::ScopedVm vm;
-    services::ScopedDirect direct;
+    auto direct = options.large_mappings ? services::ScopedDirect::large() : services::ScopedDirect{};
     auto mappings = options.large_mappings ? services::ScopedMap::large()
                                            : services::ScopedMap(options.extended_mappings);
     const auto map_direct = [&](const cpu::Registers& args) {

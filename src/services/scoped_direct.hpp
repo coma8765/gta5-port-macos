@@ -25,6 +25,7 @@ inline constexpr std::array<std::string_view, 3> scoped_direct_nids{
 class ScopedDirect {
 public:
     template<class A> void checkpoint(A& ar) {
+        if (block_limit != max_blocks) throw std::runtime_error("checkpoint_large_mappings");
         if (installing) throw std::runtime_error("checkpoint_direct_install");
         ar(blocks, mapped);
         if (blocks.size() > max_blocks || mapped.size() > max_blocks)
@@ -43,6 +44,14 @@ public:
     static constexpr uint64_t page = 0x4000;
     static constexpr uint64_t capacity = 13824ull << 20;
     static constexpr size_t max_blocks = 4096;
+
+    // Opt-in live sessions can track one disjoint allocation or pin per
+    // physical page. Grow metadata on demand without increasing the pool.
+    static ScopedDirect large() {
+        ScopedDirect result;
+        result.block_limit = capacity / page;
+        return result;
+    }
 
     // AnyPS5 DirectMemory/Export.cpp:324-346. A zero upper limit is a
     // sentinel only for a nonzero lower limit inside the physical pool.
@@ -92,7 +101,7 @@ public:
         if (!owner) throw std::runtime_error("invalid_direct_allocation");
         if (installing || overlaps_mapping(physical, end))
             throw std::runtime_error("overlapping_direct_mapping");
-        if (mapped.size() == max_blocks) throw std::runtime_error("direct_mapping_limit");
+        if (mapped.size() >= block_limit) throw std::runtime_error("direct_mapping_limit");
         const auto type = owner->type;
         mapped.push_back({physical, end});
         installing = true;
@@ -136,6 +145,7 @@ private:
         uint64_t start, end;
         uint32_t type;
     };
+    size_t block_limit = max_blocks;
     std::vector<Block> blocks; // Sorted, disjoint, half-open physical ranges.
 
     // Number of adjacent blocks covering [0, first free page). This
@@ -191,7 +201,7 @@ private:
             }
         }
         if (start > upper || length > upper - start) return exhausted;
-        if (blocks.size() == max_blocks) return no_memory;
+        if (blocks.size() >= block_limit) return no_memory;
         if (output > UINT64_MAX - 7) return fault;
 
         // Secure metadata space before copy-out. Inserting a trivial Block
@@ -199,7 +209,7 @@ private:
         const auto index = next - blocks.begin();
         try {
             if (blocks.size() == blocks.capacity())
-                blocks.reserve(std::min(max_blocks, blocks.size() * 2 + 1));
+                blocks.reserve(std::min(block_limit, blocks.size() * 2 + 1));
         } catch (const std::bad_alloc&) {
             return no_memory;
         }
@@ -223,7 +233,7 @@ private:
         if (first == blocks.end() || first->start >= end) return 0;
         const auto index = size_t(first - blocks.begin());
         if (first->start < start && first->end > end) {
-            if (blocks.size() == max_blocks) return no_memory;
+            if (blocks.size() >= block_limit) return no_memory;
             try {
                 auto right = blocks.insert(first + 1, Block{end, first->end, first->type});
                 (right - 1)->end = start;
