@@ -11,17 +11,19 @@ id<MTLTexture> indexed_grid_sampled(id<MTLDevice> device, const std::array<Word,
         return indexed_sampled_uma(device,d,memory,mipmapped);
     }
 
-    if (binding == 10 && d[3] == 0x9000022c) {
-        const auto view = linear_data_image(d);
+    if (binding == 10 && (d[3] == 0x9000022c || d[3] == 0x90000204)) {
+        const bool r8 = d[3] == 0x90000204;
+        const auto view = r8 ? indexed_linear_r8_uint(d) : linear_data_image(d);
+        const auto format = r8 ? MTLPixelFormatR8Uint : MTLPixelFormatRG16Uint;
         const auto bytes = resource_range(view.address,view.bytes,memory);
-        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Uint
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                     width:view.width height:view.height mipmapped:NO];
         desc.storageMode = MTLStorageModeShared;
         desc.usage = MTLTextureUsageShaderRead;
         auto texture = [device newTextureWithDescriptor:desc];
         if (!texture) fail("indexed_grid_texture_allocation");
         [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
-                     withBytes:bytes.data() bytesPerRow:size_t(view.width)*4];
+                     withBytes:bytes.data() bytesPerRow:view.bytes/view.height];
         return texture;
     }
 

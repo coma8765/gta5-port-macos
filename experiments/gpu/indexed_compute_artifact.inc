@@ -263,7 +263,7 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
                     auto& texture=textures[index+element++];
                     if (storage) {
                         const auto& plane=a.views.outputs.at(output);
-                        const bool twoD = plane.layout == IndexedComputeImage::Layout::tiled_rg16_2d;
+                        const bool twoD = plane.two_dimensional();
                         if (slot!=(plane.volume ? 42 : twoD ? 38 : 39)) fail("invalid_grid_storage_shape");
                         const auto format=compute_texture_detail::layout(plane).format;
                         NSString* expectedScalar = format==MTLPixelFormatR32Float ? @"float" : @"uint";

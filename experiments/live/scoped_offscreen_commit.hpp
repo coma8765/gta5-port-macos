@@ -218,7 +218,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                         const auto [it,inserted] = rgba16_keys.emplace(view.keys.address,view.keys.bytes);
                         require(inserted || it->second==view.keys.bytes);
                     }
-                    if (view.layout == gpu::IndexedComputeImage::Layout::linear_rg16_array)
+                    if (view.dense())
                         single_mapping.insert(view.range.address);
                     else compute_images.insert(view.range.address);
                 }
@@ -236,7 +236,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 if (image) {
                     output(image->range.address,image->range.bytes);
                     // Linear grids and subsequent draws can share one RG16 plane.
-                    if (image->layout == gpu::IndexedComputeImage::Layout::linear_rg16_array)
+                    if (image->dense())
                         single_mapping.insert(image->range.address);
                     else compute_images.insert(image->range.address);
                 }

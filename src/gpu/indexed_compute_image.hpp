@@ -2,6 +2,7 @@
 
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_compute_buffers.hpp"
+#include "gpu/indexed_copy_views.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/scoped_storage_array.hpp"
@@ -15,14 +16,21 @@ struct IndexedComputeImage {
     bool volume;
     BufferRange keys{};
     std::span<const uint8_t> metadata{};
-    enum class Layout { standard, linear_rg16_array, tiled_rg16_2d };
+    enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d };
     Layout layout{};
+
+    bool dense() const {
+        return layout == Layout::linear_rg16_array || layout == Layout::linear_r8_2d;
+    }
+    bool two_dimensional() const {
+        return layout == Layout::tiled_rg16_2d || layout == Layout::linear_r8_2d;
+    }
 
     size_t offset(Word x, Word y, Word z) const {
         if (layout != Layout::standard) {
             if (x >= width || y >= height || z)
                 throw Error{"scoped_storage_coordinates",0,range.address,range.bytes,"resource"};
-            if (layout == Layout::linear_rg16_array) return (size_t(y)*width+x)*4;
+            if (dense()) return (size_t(y)*width+x)*texel_bytes;
             return guest_surface_offset({range.address,width,height,range.bytes},x,y);
         }
         if (keys.bytes) {
@@ -44,6 +52,13 @@ struct IndexedComputeImage {
         return ScopedStorageArray{range.address,range.bytes,width,height,depth,texel_bytes}.offset(x,y,z);
     }
 };
+
+inline LinearColor indexed_linear_r8_uint(std::span<const Word,8> d) {
+    const auto output = indexed_copy_destination(d);
+    if (d[3] != 0x90000204 || !output) throw Error{"unsupported_indexed_r8_storage",0};
+    return {output->color.address,1 + (d[1] >> 30) + ((d[2] & 4095) << 2),
+            1 + (d[2] >> 14),output->color.bytes};
+}
 
 namespace indexed_storage_detail {
 inline bool linear_rg16(const std::array<Word,8>& d) {
@@ -84,6 +99,10 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
         const Address keys = (Address(d[7]) << 16) | (Address(d[6] >> 24) << 8);
         const auto ranges = packed_mip_planes(base,keys,layers);
         image = {{base,ranges.bytes},{},256,256,layers,4,false,{keys,ranges.key_bytes}};
+    } else if (d[3] == 0x90000204) {
+        const auto r = indexed_linear_r8_uint(d);
+        image = {{r.address,r.bytes},{},r.width,r.height,1,1,false};
+        image.layout = IndexedComputeImage::Layout::linear_r8_2d;
     } else if (linear_rg16(d)) {
         image = linear_rg16_image(d);
     } else if (d[3] == 0x91b0022c) {
@@ -138,13 +157,14 @@ inline size_t linear_size(const IndexedComputeImage& image) {
     check_resource_range(image.range.address,image.range.bytes);
     using Layout = IndexedComputeImage::Layout;
     if (image.layout != Layout::standard) {
-        const bool dense = image.layout == Layout::linear_rg16_array;
-        const auto expected = dense ? size_t(image.width)*image.height*4 :
+        const bool dense = image.dense();
+        const Word stride = image.layout == Layout::linear_r8_2d ? 1 : 4;
+        const auto expected = dense ? size_t(image.width)*image.height*stride :
             size_t((image.width+127)/128)*((image.height+127)/128)*65536;
         if ((!dense && image.layout != Layout::tiled_rg16_2d) || image.volume ||
-            image.depth != 1 || image.texel_bytes != 4 || image.keys.bytes || image.keys.address ||
+            image.depth != 1 || image.texel_bytes != stride || image.keys.bytes || image.keys.address ||
             image.range.bytes != expected || image.range.address % (dense ? 256 : 65536) ||
-            (dense && image.width % 64))
+            (dense && (image.width*stride) % 256))
             throw Error{"invalid_indexed_compute_texture_extent",0};
     }
     if (image.keys.bytes) {

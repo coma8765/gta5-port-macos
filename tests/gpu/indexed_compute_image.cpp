@@ -67,6 +67,56 @@ void fails(std::string_view why, auto operation) {
     throw std::runtime_error("invalid storage image accepted");
 }
 
+void storage_r8() {
+    using Layout = IndexedComputeImage::Layout;
+    constexpr Image d{base>>8,0xc0500000,(2u<<14)|63,0x90000204,0,0x700000,0,0};
+    std::vector<uint8_t> bytes(256*3,0x68);
+    bytes[256] = 0xff;
+    const std::array memory{Snapshot{base,bytes}};
+    const auto view = indexed_storage_view(d,memory);
+    check(view.layout == Layout::linear_r8_2d && !view.volume && !view.keys.bytes);
+    check(view.width == 256 && view.height == 3 && view.depth == 1 && view.texel_bytes == 1);
+    check(view.range.address == base && view.range.bytes == bytes.size());
+    check(view.offset(255,0,0) == 255 && view.offset(0,1,0) == 256 && view.offset(255,2,0) == 767);
+    fails("scoped_storage_coordinates",[&] { view.offset(256,0,0); });
+    fails("scoped_storage_coordinates",[&] { view.offset(0,3,0); });
+    fails("scoped_storage_coordinates",[&] { view.offset(0,0,1); });
+    auto pixels = indexed_storage_linear(view);
+    check(pixels == bytes);
+    pixels[255] = 0x31;
+    pixels.back() = 0x72;
+    const auto writes = indexed_storage_results(view,pixels);
+    check(writes.size() == 1 && writes.front().address == base && writes.front().bytes == pixels);
+    check(bytes[255] == 0x68 && bytes.back() == 0x68);
+    fails("invalid_indexed_compute_texture_result",[&] { indexed_storage_results(view,std::span(pixels).first(767)); });
+    const std::array truncated{Snapshot{base,std::span(bytes).first(767)}};
+    fails("indexed_write_extent_mismatch",[&] { indexed_storage_view(d,truncated); });
+    auto bad = d;
+    auto reject_storage = [&] {
+        fails("unsupported_indexed_r8_storage",[&] { indexed_storage_view(bad,memory); });
+    };
+    bad[1] = 0xc0100000; // R8_UNORM cannot serve as an integer storage view.
+    reject_storage();
+    bad = d;
+    bad[2] = (5u<<14)|31; // Same active byte count but a 128-byte pitch.
+    reject_storage();
+    for (unsigned i : {1u,2u,4u,5u,6u,7u}) {
+        bad = d;
+        bad[i] ^= i==1 ? 0x100u : i==2 ? 0x1000u : 1u;
+        reject_storage();
+    }
+    auto forged = view;
+    forged.width = 128;
+    forged.height = 6;
+    fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(forged); });
+    forged = view;
+    forged.layout = Layout::linear_rg16_array;
+    fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(forged); });
+    forged = view;
+    forged.texel_bytes = 4;
+    fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(forged); });
+}
+
 void storage_rg16() {
     using Layout = IndexedComputeImage::Layout;
     constexpr Image direct{base>>8,0xc1d00000,0x1fc01f,0xd000022c,0,0x700000,0,0};
@@ -210,6 +260,7 @@ void storage_array() {
 }
 
 int main() {
+    storage_r8();
     storage_rg16();
     storage_volume();
     storage_array();
