@@ -313,6 +313,79 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         services::Batch4::on_flip(queues, argument, ticks);
         schedule.notify_queues(queues);
     };
+    const auto clock_ticks = [&] {
+        const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+        const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+        if (progress.stream) progress.stream->clock(tick);
+        return tick;
+    };
+    struct Parked {
+        ScopedCommandChain chain;
+        gpu::SubmissionCapture capture;
+        uint64_t descriptor;
+        ScopedChainState state;
+    };
+    std::optional<Parked> parked;
+    auto execute_segment = [&](ScopedCommandChain chain, gpu::SubmissionCapture& capture,
+                               uint64_t descriptor, ScopedChainState state) {
+        ScopedWriteSet journal(engine, mappings, capture, descriptor);
+        auto pending_registers = queue_registers;
+        const auto flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
+            [&](auto packets, ScopedWriteSet& writes, uint32_t, uint32_t) {
+                stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
+                    packets, writes, [&](uint64_t at, uint64_t bytes, bool code) {
+                        return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                    });
+            });
+        state.stage(journal);
+        if (flip.handle) {
+            video.validate_surface(engine, mappings, flip.handle, flip.index);
+            const auto& group = *video.registration(flip.handle);
+            const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
+            check(!attr[1] && !attr[5] && attr[8] == 0x22000000 && attr[9] == 0x80000000 &&
+                  state.last_target == group.addresses[flip.index] &&
+                  state.cx.at(0x3b0) == (((attr[3]-1)<<14) | (attr[4]-1)), "invalid_scoped_surface_flip");
+            const auto ticks = counter.read();
+            journal.commit();
+            video.retire_validated_flip(flip.index, flip.argument, ticks);
+            batch_flip(flip.argument, ticks);
+            ++progress.chain_flips;
+            session.begin_scoped_flip_interval();
+            dump_scoped_flip(engine, video, flip.handle, flip.index);
+        } else {
+            check(chain.rewind != 0, "missing_scoped_rewind");
+            journal.commit();
+            parked.emplace(Parked{std::move(chain), std::move(capture), descriptor, std::move(state)});
+        }
+        queue_registers = pending_registers;
+        return flip.sync;
+    };
+    auto resume_graphics = [&] {
+        if (!parked || !scoped_rewind_ready(engine, mappings, parked->chain, parked->capture)) return;
+        struct RewindTimer {
+            uint64_t flips;
+            uint64_t start = ServiceTimer::active() ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
+            ~RewindTimer() {
+                if (ServiceTimer::active())
+                    std::fprintf(stderr, "REWIND_NS %llu %llu\n", flips,
+                                 clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start);
+            }
+        } timer{progress.indexed_flips + progress.chain_flips};
+        auto current = std::move(*parked);
+        parked.reset();
+        auto chain = resume_scoped_chain(engine, mappings, current.chain, current.capture, current.descriptor);
+        const auto result = execute_segment(std::move(chain), current.capture,
+                                            current.descriptor, std::move(current.state));
+        progress.retired_releases += result.releases;
+        progress.retired_waits += result.waits;
+        progress.retired_acquires += result.acquires;
+        if (!parked) {
+            ++progress.retired_submissions;
+            progress.submission = "graphics";
+            if (progress.stream) progress.stream->retire();
+        }
+        schedule.wake();
+    };
     auto state = [&](checkpoint::Archive& ar) {
         engine.checkpoint_state(ar);
         ar.resume_clock();
@@ -325,6 +398,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         services::ScopedPrt::checkpoint(ar, engine, mappings, direct, mapper.amm_base, mapper.window);
     };
     auto transfer = [&](bool load) {
+        if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
@@ -351,6 +425,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted) {
         if (validation) validation->boundary();
+        if (parked) resume_graphics();
         if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized) || options.before_event == progress.events + 1)) {
@@ -364,6 +439,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.events;
         }
         auto event = pending ? std::move(*pending) : schedule.next(allowed, &interrupted);
+        // Direct guest stores can release the tail between two service calls.
+        if (parked) resume_graphics();
         pending.reset();
         if (!options.nid.empty() && event.exit.reason == cpu::Reason::service) {
             auto it = startup.targets.find(event.exit.trap_pc);
@@ -552,6 +629,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             const bool agr = nid == submit_agr_nid && b.required.module == "libSceAgcDriver.prx";
             if (agr) checked_fallback_offer(pc, b);
             if (b.required.module == "libSceAgcDriver.prx" && (nid == submit_dcb_nid || compute || agr)) {
+                if (parked) throw std::runtime_error("scoped_rewind_pending");
                 progress.submission = "rejected";
                 progress.guest_queue = compute ? uint32_t(regs.rdi) : 0;
                 progress.first_opcode = 0;
@@ -604,12 +682,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.saved = true;
                     throw std::runtime_error("scoped_submission_pending_execution");
                 }
-                const auto clock_ticks = [&] {
-                    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
-                    const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
-                    if (progress.stream) progress.stream->clock(tick);
-                    return tick;
-                };
                 const auto descriptor = compute ? regs.rsi : regs.rdi;
                 const auto& words = capture.commands.words;
                 bool release_only = words.size() % 8 == 0;
@@ -632,7 +704,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                                      descriptor, video.blank_handle());
                     } catch (const std::runtime_error& e) {
                         if (compute || std::string_view(e.what()) != "unsupported_scoped_submission") throw;
-                        if (!video.fresh_graphics() && matches_scoped_register_sync(capture)) {
+                        if (auto chain = resolve_scoped_chain(engine, mappings, capture, descriptor);
+                            !chain.parents.empty()) {
+                            result = execute_segment(std::move(chain), capture, descriptor, {});
+                            graphics = true;
+                        } else if (!video.fresh_graphics() && matches_scoped_register_sync(capture)) {
                             result = execute_scoped_register_sync(engine, mappings, capture, queue_registers,
                                                                   descriptor, clock_ticks);
                         } else if (!video.fresh_graphics() && matches_scoped_copy(capture)) {
@@ -650,28 +726,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             batch_flip(video.last_flip_argument(), video.last_flip_ticks());
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
-                        } else if (auto chain = resolve_scoped_chain(engine, mappings, capture, descriptor);
-                                   !chain.parents.empty()) {
-                            ScopedWriteSet journal(engine, mappings, capture, descriptor);
-                            auto pending_registers = queue_registers;
-                            const auto flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
-                                [&](auto packets, ScopedWriteSet& writes, uint32_t handle, uint32_t index) {
-                                    stage_scoped_chain_draw(engine, mappings, shaders, video, pending_registers,
-                                        packets, writes, handle, index, [&](uint64_t at, uint64_t bytes, bool code) {
-                                            return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                        });
-                                });
-                            video.validate_first_flip(engine, mappings, flip.handle, flip.index);
-                            const auto ticks = counter.read();
-                            journal.commit();
-                            queue_registers = pending_registers;
-                            video.retire_validated_flip(flip.index, flip.argument, ticks);
-                            batch_flip(flip.argument, ticks);
-                            result = flip.sync;
-                            graphics = true;
-                            ++progress.chain_flips;
-                            session.begin_scoped_flip_interval();
-                            dump_scoped_flip(engine, video, flip.handle, flip.index);
                         } else {
                             const auto units = plan_scoped_graphics(words, capture.commands.address);
                             std::vector<ScopedDispatchState> states;
@@ -707,8 +761,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;
-                ++progress.retired_submissions;
-                if (progress.stream) progress.stream->retire();
+                if (parked) progress.submission = "waiting_for_rewind";
+                else {
+                    ++progress.retired_submissions;
+                    if (progress.stream) progress.stream->retire();
+                }
                 value = 0;
             } else if (b.required.module == "libSceAgcDriver.prx" && pc >= user_trap && pc <= user_trap + 216) {
                 const auto status = scoped_driver_registration(b, pc, engine.memory(), regs);
@@ -805,6 +862,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
             } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
                        nid == agc_suspend_point_nid) {
+                if (parked) throw std::runtime_error("scoped_rewind_pending");
                 value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
             } else if (const auto idx = b.required.module == "libSceAgcDriver.prx"
                                             ? scoped_driver_progression_index(b, pc)

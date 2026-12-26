@@ -7,6 +7,41 @@ namespace {
 void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_indexed_plan_test_failed");
 }
+
+// Inject one failure after a partial publication. The journal must restore
+// both that surface and all preceding stores through the same guest API.
+class InterruptedCommit final : public cpu::Engine {
+    struct Memory final : cpu::GuestMemory {
+        cpu::GuestMemory& guest;
+        unsigned calls{};
+        explicit Memory(cpu::GuestMemory& guest) : guest(guest) {}
+        cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
+            return guest.read(address,bytes);
+        }
+        cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
+            if (++calls != 3) return guest.write(address,bytes);
+            check(guest.write(address,bytes.first(bytes.size()/2)) == cpu::CopyResult::ok);
+            return cpu::CopyResult::protected_access;
+        }
+    } proxy;
+    cpu::Engine& engine;
+public:
+    explicit InterruptedCommit(cpu::Engine& engine) : proxy(engine.memory()), engine(engine) {}
+    unsigned calls() const { return proxy.calls; }
+    cpu::GuestMemory& memory() override { return proxy; }
+    bool gpu_readable(uint64_t at, uint64_t n) const override { return engine.gpu_readable(at,n); }
+    bool gpu_writable(uint64_t at, uint64_t n) const override { return engine.gpu_writable(at,n); }
+    void map(uint64_t,uint64_t,unsigned) override { check(false); }
+    void read(uint64_t,std::span<uint8_t>) override { check(false); }
+    void write(uint64_t,std::span<const uint8_t>) override { check(false); }
+    unsigned create(cpu::Registers) override { throw std::runtime_error("unexpected_create"); }
+    void set_r11(unsigned,uint64_t) override { check(false); }
+    cpu::Exit run(unsigned,uint64_t,std::chrono::steady_clock::time_point,uint64_t) override {
+        throw std::runtime_error("unexpected_run");
+    }
+    bool began_execution() const override { return false; }
+    void cancel() override { check(false); }
+};
 }
 
 int main() try {
@@ -220,6 +255,50 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_attachment");
     };
+    // Chained draws share a budget across all distinct tiled attachments.
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage_chain_surface(image, block);
+        std::vector<uint8_t> full(64u<<20);
+        fails("invalid_scoped_attachment", [&] { journal.stage_chain_surface(image+tile, full); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage_chain_surface(image, block);
+        fails("scoped_write_input_alias", [&] { journal.stage_chain_surface(image, block); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.protect_draw_input(image+tile-4,8);
+        fails("scoped_write_input_alias", [&] { journal.stage_chain_surface(image+tile, block); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage_chain_surface(image, block);
+        fails("scoped_draw_read_after_write", [&] { journal.protect_draw_input(image+tile-4,8); });
+    }
+    {
+        InterruptedCommit interrupted(*engine);
+        ScopedWriteSet journal(interrupted, mappings, capture, descriptor);
+        std::vector<uint8_t> before(2*tile), after(before.size());
+        engine->read(image, before);
+        journal.stage(label, block.first(8));
+        journal.stage_chain_surface(image, block);
+        journal.stage_chain_surface(image+tile, block);
+        fails("scoped_write_failed", [&] { journal.commit(); });
+        engine->read(image, after);
+        check(interrupted.calls()==6 && before==after);
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage_chain_surface(image, block);
+        journal.stage_chain_surface(image+tile, std::span(pixels).subspan(tile));
+        journal.commit();
+        std::vector<uint8_t> after(pixels.size());
+        engine->read(image,after);
+        check(after==pixels);
+        engine->write(image,std::vector<uint8_t>(after.size()));
+    }
     // The extra allowance is available to only one display attachment.
     {
         ScopedWriteSet journal(*engine, mappings, capture, descriptor);

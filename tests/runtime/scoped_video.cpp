@@ -329,9 +329,25 @@ int main() try {
     active[14] = 1;
     status(flip_status, active);
     check(!video.fresh_graphics() && call(unregister, {.rdi=handle}) == 0x80290009u);
+    // An outstanding submission keeps the previously retired image visible.
+    bool rejected_repeat = false;
+    try { video.validate_first_flip(*engine, mappings, handle, 0); }
+    catch (const std::runtime_error& e) {
+        rejected_repeat = std::string_view(e.what()) == "invalid_scoped_surface_flip";
+    }
+    check(rejected_repeat);
+    video.validate_surface(*engine, mappings, handle, 0);
+    status(flip_status, active);
+    check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
+    video.retire_validated_flip(0, high | 8, services::Counter::frequency());
+    active[0] = 3;
+    active[6] = 8;
+    active[14] = 0;
+    status(flip_status, active);
+    check(video.retired_surface_sequence(0) == 3 && !video.retired_surface_sequence(1));
     video.retire_blank(services::Counter::frequency());
     check(!video.retired_surface_sequence(1) && !video.retired_surface_sequence(UINT32_MAX));
-    blank[0] = 3;
+    blank[0] = 4;
     status(flip_status, blank);
     check(!call(unregister, {.rdi=handle}));
     return 0;

@@ -1,8 +1,40 @@
 #pragma once
 
 #include "scoped_chain_sync.hpp"
+#include "scoped_chain_draw.hpp"
 
 namespace {
+void test_chain_forwarding() {
+    constexpr uint64_t source=0x10000, destination=0x20000;
+    ScopedChainState state;
+    auto& pixels=state.images[source].pixels;
+    pixels.resize(128);
+    for (unsigned i=0;i<pixels.size();++i) pixels[i]=uint8_t(i);
+    unsigned calls=0;
+    auto guest=[&](uint64_t,size_t n) {
+        ++calls;
+        return std::vector<uint8_t>(n,0xee);
+    };
+    check(state.read(destination,source,128,guest)==pixels);
+    check(state.read(destination,source+125,3,guest)==std::vector<uint8_t>{125,126,127});
+    auto reject=[&](uint64_t target,uint64_t at,size_t n,std::string_view reason) {
+        try { (void)state.read(target,at,n,guest); }
+        catch (const std::runtime_error& error) {
+            check(reason==error.what());
+            return;
+        }
+        throw std::runtime_error("accepted_invalid_forwarding");
+    };
+    reject(source,source+4,8,"scoped_chain_input_alias");
+    reject(destination,source-1,2,"scoped_chain_input_alias");
+    reject(destination,source+127,2,"scoped_chain_input_alias");
+    reject(destination,UINT64_MAX-2,4,"invalid_scoped_chain_input");
+    check(!calls);
+    for (auto at : {source-4,source+128})
+        check(state.read(destination,at,4,guest)==std::vector<uint8_t>(4,0xee));
+    check(calls==2);
+}
+
 void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
                        auto store, auto snapshot, auto recapture) {
     constexpr auto child = descriptor + 80;
@@ -11,7 +43,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     };
     constexpr std::array<uint32_t,20> parent{
         0xc0004600,0x40f, 0xc0004600,0x410, 0xc0004600,0x407, 0xc0004200,0,
-        0xc0065800,0,page>>8,0,lo(base>>8),hi(base>>8),0x19,0x2d388,
+        0xc0065800,0,guest_page>>8,0,lo(base>>8),hi(base>>8),0x19,0x2d388,
         0xc0023f00,lo(child),hi(child),0x2f3000b8};
     auto submit = [&](auto words) {
         store(dcb,words);
@@ -40,7 +72,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     reject(jump(child+1,4));
     reject(jump(descriptor,4));
     reject(jump(slot,4)); // GPU visible, outside the owner's mappings.
-    reject(jump(base+page-8,4));
+    reject(jump(base+guest_page-8,4));
     auto invalid = jump(child,4);
     invalid.back() ^= 1u<<20;
     reject(invalid);
@@ -58,7 +90,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     auto deep = submit(jump(child+16,4));
     check(resolve(deep).parents.size()==16 && deep.commands.address==child+16*16);
 
-    engine.protect_gpu_readonly(base,page);
+    engine.protect_gpu_readonly(base,guest_page);
     std::array<uint32_t,184> terminal{0xc0b61000};
     store(child,terminal);
     auto captured = submit(parent);
@@ -68,7 +100,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
           std::ranges::equal(captured.commands.words,terminal));
     store(child,0u);
     check(captured.commands.words.front()==terminal[0]);
-    engine.protect_data(base,page,6);
+    engine.protect_data(base,guest_page,6);
 
     // Two release/wait pairs bracket a synthetic draw. The callback consumes
     // only register and draw packets, with the flip still pending.
@@ -94,7 +126,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     const auto draw_end=words.size();
     append({0xc0004600,0x2e});
     signal(2);
-    append({0xc0065800,0x80000000,page>>8,0,lo(base>>8),hi(base>>8),0x19,0x9000,
+    append({0xc0065800,0x80000000,guest_page>>8,0,lo(base>>8),hi(base>>8),0x19,0x9000,
             0xc004105c,5,1,1,lo(payload),hi(payload),
             0xc0064900,0x04000528,0x60010000,lo(labels+32),hi(labels+32),0,0,0,
             0xc0064900,0x0630e528,0x40010000,lo(labels+40),hi(labels+40),1,0,0});
@@ -125,8 +157,8 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         catch (const std::runtime_error& error) {
             const auto after=snapshot();
             check(reason==error.what() &&
-                  std::ranges::equal(std::span(before).last(page-(labels-base)),
-                                     std::span(after).last(page-(labels-base))));
+                  std::ranges::equal(std::span(before).last(guest_page-(labels-base)),
+                                     std::span(after).last(guest_page-(labels-base))));
             return;
         }
         throw std::runtime_error("invalid_chain_stage_accepted");
@@ -147,5 +179,93 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     engine.read(labels,bytes);
     check(std::bit_cast<std::array<uint64_t,6>>(bytes)==std::array<uint64_t,6>{
         0xffffffff00000000,tick,0xffffffff00000004,0xffffffff00000002,tick+1,1});
+
+    // A later submission issues two draws before the guest has published
+    // its continuation. It has a new serial, but no display flip.
+    words.resize(162);
+    words[133]=0x52b;
+    words[155]=0x82000000;
+    append({0xc0027600,0x8c,5,6,0xc0012d00,3,2});
+    append({0xc0001000,0,0xc0005900,0,0xc0023f00,0,0,0x2f300000});
+    auto next_parent=parent;
+    next_parent.back()=0x2f300000|uint32_t(words.size());
+    auto pending=submit(next_parent);
+    pending.sequence=3;
+    engine.write(child,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+    const auto paused=resolve(pending);
+    const auto rewind=child+4*(words.size()-6);
+    check(paused.rewind==rewind && pending.commands.words==words && pending.sequence==3);
+    auto ready=[&] {return scoped_rewind_ready(engine,mappings,paused,pending);};
+    check(!ready());
+    const auto before=snapshot();
+    ScopedWriteSet journal(engine,mappings,pending,descriptor);
+    unsigned draws=0;
+    auto result=stage_scoped_chain(pending,paused,journal,[] {return tick+2;},
+        [&](auto span,auto& writes,uint32_t handle,uint32_t index) {
+            const auto expected=draws ? std::span(words).subspan(162,7) :
+                                        std::span(words).subspan(draw_at,draw_end-draw_at);
+            check(!handle && !index && std::ranges::equal(span,expected) && writes.size()==4+draws);
+            ++draws;
+        });
+    check(draws==2 && !result.handle && !result.sync.interrupt && result.sync.waits==2 &&
+          result.sync.releases==5 && snapshot()==before && !ready());
+    journal.commit();
+    engine.read(labels,bytes);
+    check(std::bit_cast<std::array<uint64_t,6>>(bytes)==std::array<uint64_t,6>{
+        0xffffffff00000000,tick+2,0xffffffff00000004,0xffffffff00000002,tick+1,1});
+    auto invalid_rewind=[&] {
+        try { ready(); }
+        catch (const std::runtime_error& error) {
+            check(std::string_view(error.what())=="invalid_scoped_rewind");
+            return;
+        }
+        throw std::runtime_error("invalid_rewind_accepted");
+    };
+    constexpr auto continuation=base+0x1000;
+    const std::array<uint32_t,14> tail{
+        0xc004105c,5,0,1,9,0,0xc0064900,0x528,0x40010000,lo(labels+40),hi(labels+40),2,0,0};
+    store(continuation,tail);
+    store(rewind+4,0x80000000u);
+    invalid_rewind(); // valid bit without a target
+    store(rewind+8,jump(slot,4));
+    invalid_rewind(); // outside the submitting owner's mappings
+    store(rewind+4,0u);
+    store(rewind+8,jump(continuation,tail.size()));
+    check(!ready()); // the guest may patch before publishing the valid bit
+    auto reject_resume=[&](std::string_view reason) {
+        auto copy=pending;
+        try { resume_scoped_chain(engine,mappings,paused,copy,descriptor); }
+        catch (const std::runtime_error& error) {
+            check(reason==error.what() && copy==pending);
+            return;
+        }
+        throw std::runtime_error("invalid_resume_accepted");
+    };
+    reject_resume("scoped_rewind_pending");
+    store(rewind+4,0x80000001u);
+    invalid_rewind();
+    store(rewind+4,0x80000000u);
+    store(child,0u);
+    invalid_rewind();
+    store(child,words[0]);
+    store(rewind+8,jump(child,8));
+    reject_resume("invalid_scoped_rewind"); // prefix already executed
+    store(rewind+8,jump(dcb,2));
+    reject_resume("invalid_scoped_rewind"); // original parent already executed
+    store(rewind+8,jump(continuation,tail.size()));
+    check(ready());
+    // Re-read the published jump and execute just the continuation. Neither
+    // the two completed draws nor the earlier labels may be replayed.
+    auto resume=pending;
+    auto resumed=resume_scoped_chain(engine,mappings,paused,resume,descriptor);
+    check(resumed.continuation && !resumed.rewind && resume.commands.address==continuation);
+    ScopedWriteSet tail_writes(engine,mappings,resume,descriptor);
+    const auto flip=stage_scoped_chain(resume,resumed,tail_writes,[] {return tick+3;},
+                                       [&](auto,auto&,auto,auto) {++draws;});
+    check(draws==2 && flip.handle==5 && !flip.index && flip.argument==9 && tail_writes.size()==1);
+    tail_writes.commit();
+    engine.read(labels,bytes);
+    check(std::bit_cast<std::array<uint64_t,6>>(bytes)==std::array<uint64_t,6>{
+        0xffffffff00000000,tick+2,0xffffffff00000004,0xffffffff00000002,tick+1,2});
 }
 }
