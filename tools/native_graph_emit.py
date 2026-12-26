@@ -1,4 +1,6 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
+import re
+
 from fex_regions_aot import literal
 from native_region import local
 
@@ -22,15 +24,17 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     yield f'  bool admit = m.stop - {literal(start)} >= {width} && m.service - {literal(start)} >= {width};'
     probes, slots = [], {}
     ranges, carry = {}, set()
-    scalar = None
+    scalar = budget = None
     if stack or offsets is not None:
         import graph_grants
         if offsets is None:
             probes, slots = graph_grants.grants(graph, blocks, fuse)
         else:
+            import graph_budget
             import graph_offsets
             if stack:
                 raise ValueError('select only one graph stack policy')
+            budget = graph_budget.plan(graph, blocks)
             plan = graph_offsets.plan(graph, blocks, fuse, offsets)
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
             import graph_scalar
@@ -52,6 +56,9 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     if scalar and scalar.reg is not None:
         yield '  uint64_t scalar;'
     yield '  uint64_t left = m.left, count = 0;'
+    if budget:
+        yield '  alignas(std::atomic_ref<uint8_t>::required_alignment) uint8_t short_budget{1};'
+        yield '  uint8_t* poll = &short_budget;'
     yield '  auto save = [&](uint64_t pc, bool fault=false) __attribute__((always_inline)) {'
     yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
     yield '    m.modified |= loaded;'
@@ -121,8 +128,18 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
             yield f'  if (!proof) {{ {event("misses")} {resume} }}'
         yield f'L{k}: {{'
-        yield f'  if (left < {len(seq)}) {{ {resume} }}'
-        yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
+        if budget:
+            # A short segment polls a constant one to retain the original
+            # budget-before-cancel order. A real cancellation is never reread.
+            if k in budget.gates:
+                yield f'  poll = left < {budget.need[k]} ? &short_budget : &m.cancel;'
+            yield '  if (std::atomic_ref(*poll).load(std::memory_order_relaxed)) [[unlikely]] {'
+            yield f'    if (left < {len(seq)}) {{ {resume} }}'
+            yield f'    if (poll == &m.cancel || std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
+            yield '  }'
+        else:
+            yield f'  if (left < {len(seq)}) {{ {resume} }}'
+            yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
         yield f'  m.record_entry({pc}); ++count;'
         removed = set()
         if stack or offsets is not None:
@@ -158,6 +175,9 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             elif j in operands:
                 body, _, _ = lower(i, operands[j])
             for line in body:
+                # Only the single --left below may charge a graph instruction.
+                if budget and re.search(r'\bleft\b', line):
+                    raise ValueError('variable graph instruction charge')
                 # Both predicted and unexpected returns read the real
                 # guest word. Only proven local destinations skip text().
                 if i.mnemonic == 'ret' and edges:

@@ -131,6 +131,12 @@ A check obtains one writable, non-executable host allocation through the normal 
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
 
+### Instruction budgets across graph edges
+
+With `--graph-offsets`, every graph root and every destination of a depth-first back edge checks whether the remaining budget covers the longest path up to the next check or exit. Cutting incoming edges to these nodes leaves an acyclic graph. Each successful instruction still costs one charge. A fault publishes only the completed prefix.
+
+If the budget covers that path, each block polls the real cancellation byte directly. With a smaller budget, a local byte set to one selects the original per-block budget test before polling cancellation. A shorter branch can therefore stay inside the graph. Only a block that cannot fit takes the ordinary short-budget path. Stack probes, service and stop guards retain their order.
+
 ### Loading vector operands
 
 On ARM64 a checked scalar load reads only the requested four or eight bytes into a zeroed vector, then writes one XMM register. This keeps the upper half of YMM unchanged. The data is visible to the next guest operation immediately. Generated graphs collect the modified-register bits for loads in a local mask. All exits, including fault and short-budget paths, merge that mask with any changes made by arithmetic helpers before the dispatcher or an ordinary block resumes. Helpers in a graph may add bits, but cannot consume or clear the mask while it is incomplete. Ordinary blocks and previously generated headers continue to update the mask directly.

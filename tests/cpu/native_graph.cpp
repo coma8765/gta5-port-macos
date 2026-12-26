@@ -259,6 +259,28 @@ void exercise(Runner run) {
     require(s == seed(0), "stale text");
 }
 
+void budget_paths() {
+    // The two roots reach the same interior header. Odd trips cost seven
+    // instructions and even trips eight. The last trip is always short
+    // of the proven maximum if the budget ends exactly at the final JNZ.
+    for (unsigned trips : {3u,4u}) {
+        auto s = seed(12);
+        const auto start = s.pc;
+        if (trips == 4) s.pc += 16;
+        const auto total = 2 + 7*trips + trips/2;
+        const auto blocks = 1 + 3*trips;
+        auto complete = s;
+        const auto stats = offset(complete,{.budget=total});
+        require(complete.retired == total && complete.blocks == blocks && complete.pc == start+105 &&
+                complete.r[1] == 0 && complete.r[0] == 3 + trips + trips/2 &&
+                word(complete,sp-8) == complete.r[0] && stats.regions == 1 &&
+                stats.blocks == blocks && stats.steps == total,"wrong budget gate or premature exit");
+        for (unsigned cut = 0; cut <= total+1; ++cut)
+            for (unsigned cancel = 0; cancel <= blocks; ++cancel)
+                compare(offset,s,{.budget=cut,.cancel_at=cancel});
+    }
+}
+
 void scalar_paths() {
     constexpr uint64_t first = 0xaabbccdd3fc00000ull, second = 0x7654321040200000ull;
     for (bool narrow : {false, true}) for (bool redefine : {false, true}) {
@@ -292,7 +314,10 @@ void scalar_paths() {
                     compare(offset,resumed,{});
                 }
             }
-            for (unsigned n = 1; n <= 7; ++n) compare(offset,initial,{.cancel_at=n});
+            for (unsigned n = 1; n <= 7; ++n) {
+                compare(offset,initial,{.cancel_at=n});
+                compare(offset,initial,{.budget=17,.cancel_at=n});
+            }
         }
         for (Run cfg : {Run{.protect=true},Run{.fence=data+4100},Run{.fence=data+8},
                         Run{.stop=s.pc+96},Run{.service=s.pc+192}}) compare(offset,s,cfg);
@@ -309,6 +334,7 @@ void scalar_paths() {
         miss.r[10] = data+4;
         compare(offset,miss,{});
         compare(offset,miss,{.cancel_at=3});
+        compare(offset,miss,{.budget=9,.cancel_at=3});
         const auto stats = offset(miss,{.cancel_at=3});
         require(stats.misses == 1 && miss.pc == s.pc+96 && miss.retired == 8 &&
                 miss.lo[8][0] == (narrow ? uint32_t(second) : second), "lost scalar on proof miss");
@@ -378,6 +404,7 @@ int main() try {
     exercise(granted);
     exercise(offset);
     offset_paths();
+    budget_paths();
     scalar_paths();
     std::printf("%u ordinary/graph comparisons\n",checks);
 } catch (const std::exception& e) {

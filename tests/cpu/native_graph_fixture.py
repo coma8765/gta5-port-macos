@@ -87,6 +87,12 @@ PROGRAMS = [
      (128, 'c5ba58d3 f7c201000000 7414 c57b1003 c57a114710 eb29'),
      (160, 'ffc0 eb1c'),
      (192, 'c578134708 eb19')],
+    # Two external entries set different loop counts. The interior loop
+    # header at +32 needs its own budget test, with unequal diamond arms.
+    [(0, 'b903000000 eb19'), (16, 'b904000000 eb09'),
+     (32, 'f7c101000000 7418 ffc0 eb34'),
+     (64, 'ffc0 ffc0 eb1a'),
+     (96, '48894424f8 ffc9 75b7')],
 ]
 
 
@@ -122,7 +128,8 @@ def program():
                 possible = edges[:1]
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
-        roots = (0, pcs.index(start+11)) if not j else (0,)
+        extra = {0: 11, 12: 16}.get(j)
+        roots = (0, pcs.index(start+extra)) if extra else (0,)
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -154,8 +161,12 @@ def generate(folder):
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
                 raise ValueError('missing scalar forwarding in graph fixture')
-        elif marker in output:
-            raise ValueError('scalar forwarding in control dispatcher')
+            loop = output.split(f'void graph{BASE + 12*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if (loop.count('poll = left < 2 ?') != 2 or loop.count('poll = left < 8 ?') != 1 or
+                    loop.count('poll = left <') != 3 or loop.count('std::atomic_ref(*poll)') != 6):
+                raise ValueError('missing budget gate or cancellation poll')
+        elif marker in output or 'poll = left <' in output:
+            raise ValueError('offset-only optimization in control dispatcher')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(
             '#define PS5_ARM_OFFSET_STATS 1\n'

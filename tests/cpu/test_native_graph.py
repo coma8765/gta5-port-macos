@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
+import graph_budget
 import graph_scalar
 import native_graph
 
@@ -70,6 +71,34 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(graph.nodes[0].kind, 'branch')
         self.assertEqual(graph.nodes[-1].kind, 'indirect')
         self.assertEqual(graph.nodes[-1].successors, ())
+
+    def test_budget_joins(self):
+        # A loop with two unequal arms and a longer exit. Entering an
+        # arm directly must also cut the proof at that arm on internal edges.
+        blocks, spans = inventory([(0, 'eb00 7504 90 eb05'), (8, '90 90 eb00 75f4 90 90 ffe0')])
+        graph, = choose(blocks, spans, [0, 2, 4, 12, 2, 8, 12, 14, None]*3)
+        for roots, gates, need in [((0,), {0, 1}, (1, 8, 6, 7, 4, 3)),
+                                   ((0, 3), {0, 1, 3}, (1, 7, 6, 7, 4, 3))]:
+            plan = graph_budget.plan(replace(graph, roots=roots), blocks)
+            self.assertEqual(plan.gates, gates)
+            self.assertEqual(plan.need, need)
+
+    def test_budget_rejects_stale_input(self):
+        blocks, spans = inventory([(0, 'eb00 90 ebfb')])
+        graph, = choose(blocks, spans, [0, 2]*3)
+        a, b = graph.nodes
+        for bad in (replace(graph, roots=(-1,)), replace(graph, nodes=(a, replace(b, steps=1))),
+                    replace(graph, roots=(0,), nodes=(replace(a, successors=()), b)),
+                    replace(graph, nodes=(replace(a, successors=(2,)), b))):
+            with self.assertRaises(ValueError):
+                graph_budget.plan(bad, blocks)
+        # Correct instruction count alone cannot authorize an extra charge.
+        blocks[b.pc][0][1].append('--left;')
+        with self.assertRaisesRegex(ValueError, 'variable graph instruction charge'):
+            list(arm.emit(blocks, spans, set(), graphs=[graph], offsets={}))
+        blocks[a.pc] = []
+        with self.assertRaises(ValueError):
+            graph_budget.plan(replace(graph, nodes=(replace(a, steps=0), b)), blocks)
 
     def test_scalar_weights(self):
         # Each arm forwards one load to a store, XMM0 vs XMM8.
