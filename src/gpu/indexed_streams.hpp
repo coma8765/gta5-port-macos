@@ -94,6 +94,7 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
         Word components{}, element_bytes = 4;
         switch (d[3]) {
         case 0x14204: components=1; break;
+        case 0x1b22c: components=2; break; // TextureFormat.cpp R16G16_UINT
         case 0x1d22c: components=2; break; // half2
         case 0x38fac: // RGBA8_UNORM
         case 0x39fac: // RGBA8_SNORM
