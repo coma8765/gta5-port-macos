@@ -14,9 +14,11 @@ namespace ps5::runtime::live_profile {
 // viewport's pixel centers and the top-left fill rule in fixed point.
 // The original tiled padding and uncovered texels must survive the draw.
 inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::TiledSurface surface,
-                                   std::span<uint8_t> pixels) {
+                                   std::vector<uint8_t>& pixels, std::span<const uint8_t> original = {}) {
+    const bool first = !original.empty();
     if (surface != gpu::rgba_tiles(surface.address, surface.width, surface.height) ||
-        pixels.size() != surface.size) throw std::runtime_error("invalid_scoped_triangle_surface");
+        (first ? (!pixels.empty() || original.size() != surface.size) : pixels.size() != surface.size))
+        throw std::runtime_error("invalid_scoped_triangle_surface");
     struct Point { int64_t x, y; };
     Point v[3];
     for (unsigned i = 0; i < 3; ++i) {
@@ -30,7 +32,10 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
         return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
     };
     const auto area = edge(v[0], v[1], v[2]);
-    if (!area) return;
+    if (!area) {
+        if (first) pixels.assign(original.begin(), original.end());
+        return;
+    }
     if (area < 0) std::swap(v[1], v[2]);
     // Each edge is affine in x. Solve its inclusive integer half-plane
     // once per scanline. Subtract one on excluded edges for exact top-left
@@ -59,7 +64,12 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
     const auto& offsets = gpu::realtime_detail::tile_offsets<4,128>();
     const auto color = triangle.rgba;
     const std::array<uint32_t,4> block{color,color,color,color};
-    auto* dst = pixels.data();
+    // On the first pass, append each tile exactly once. A fully covered
+    // tile needs no initialization from the guest. Partial or untouched
+    // tiles start from the captured pixels, including all padding.
+    if (first) pixels.reserve(surface.size);
+    std::vector<uint32_t> solid;
+    size_t offset = 0;
     for (uint32_t y = 0; y < surface.height; y += 128) {
         const auto count = std::min(128u, surface.height - y);
         std::array<Span,128> rows;
@@ -73,9 +83,17 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
                 any.right = std::max(any.right, row.right);
             }
         }
-        for (uint32_t x = 0; x < surface.width; x += 128, dst += 65536) {
+        for (uint32_t x = 0; x < surface.width; x += 128, offset += 65536) {
+            const bool covered = count == 128 && x >= full.left && x + 128 <= full.right;
+            if (first) {
+                if (covered && solid.empty()) solid.assign(65536/4, color);
+                const auto* src = covered ? reinterpret_cast<const uint8_t*>(solid.data()) : original.data() + offset;
+                pixels.insert(pixels.end(), src, src + 65536);
+                if (covered) continue;
+            }
             if (x >= any.right || x + 128 <= any.left) continue;
-            if (count == 128 && x >= full.left && x + 128 <= full.right) {
+            auto* dst = pixels.data() + offset;
+            if (covered) {
                 for (size_t i = 0; i < 65536; i += 4) std::memcpy(dst + i, &color, 4);
                 continue;
             }
@@ -218,12 +236,12 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     const auto vs = program(0xc8), ps = program(8);
     auto& image = state.images[address];
+    std::span<const uint8_t> original;
     if (image.pixels.empty()) {
         require(surface.size <= (64u << 20) - state.bytes);
         state.bytes += surface.size;
         image.surface = surface;
-        image.pixels.resize(surface.size);
-        engine.read(address, image.pixels);
+        original = journal.capture_chain_surface(address, surface.size);
     }
     require(image.surface == surface);
     if (get(sh,0x8b) == 0x30004) {
@@ -232,8 +250,9 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
                 get(sh,0xb) == 4 && get(sh,0x8c) == get(sh,0xc) && get(sh,0x8d) == get(sh,0xd));
         const auto base = (uint64_t(get(sh,0x8c)) << 4) | (uint64_t(get(sh,0x8d) & 0xfff) << 36);
         const auto data = input(base, uint64_t(get(sh,0x8d) >> 12) << 4);
-        raster_scoped_triangle(run_scoped_chain_shader(vs, ps, data, base), surface, image.pixels);
+        raster_scoped_triangle(run_scoped_chain_shader(vs, ps, data, base), surface, image.pixels, original);
     } else {
+        if (!original.empty()) image.pixels.assign(original.begin(), original.end());
         // Each shader load consumes its input before the next one.
         // Borrow prior private tile data until the draw finishes. Guest
         // reads retain their checked copy until the next guest load.

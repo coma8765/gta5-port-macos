@@ -39,6 +39,12 @@ class ScopedWriteSet {
     std::vector<uint8_t> original, pending;
     std::vector<Surface> surfaces;
     size_t owned_bytes{};
+    struct CapturedSurface {
+        size_t bytes;
+        std::unique_ptr<uint8_t[]> data;
+    };
+    std::map<uint64_t, CapturedSurface> captured;
+    size_t captured_bytes{};
 
     std::span<const uint8_t> snapshot(const Write& w) const {
         if (w.owned) return {surfaces[w.offset].original.get(), w.size};
@@ -122,14 +128,22 @@ class ScopedWriteSet {
         const auto off = transfer ? surfaces.size() : pending.size();
         std::span<uint8_t> before;
         if (transfer) {
-            surfaces.push_back({std::make_unique_for_overwrite<uint8_t[]>(n), std::move(*transfer)});
-            before = {surfaces.back().original.get(), n};
+            auto it = captured.find(address);
+            if (it != captured.end()) {
+                if (it->second.bytes != n) throw std::runtime_error("invalid_scoped_attachment");
+                surfaces.push_back({std::move(it->second.data), std::move(*transfer)});
+                captured_bytes -= n;
+                captured.erase(it);
+            } else {
+                surfaces.push_back({std::make_unique_for_overwrite<uint8_t[]>(n), std::move(*transfer)});
+                before = {surfaces.back().original.get(), n};
+            }
             owned_bytes += n;
         } else {
             original.resize(off + n);
             before = std::span(original).subspan(off, n);
         }
-        if (engine.memory().read(address, before) != cpu::CopyResult::ok)
+        if (!before.empty() && engine.memory().read(address, before) != cpu::CopyResult::ok)
             throw std::runtime_error("unreadable_scoped_write_target");
         if (!transfer) pending.insert(pending.end(), data.begin(), data.end());
         writes.push_back({address, off, n, transfer != nullptr});
@@ -243,11 +257,29 @@ public:
     // packet budget. Keep the same alias checks and atomic rollback.
     void stage_attachment(uint64_t address, std::span<const uint8_t> data) {
         begin();
-        if (attachment_bytes || data.empty() || data.size() > (64u << 20) ||
+        if (attachment_bytes || captured_bytes || data.empty() || data.size() > (64u << 20) ||
             address % 65536 || data.size() % 65536)
             throw std::runtime_error("invalid_scoped_attachment");
         attachment_bytes = data.size();
         append(address, data, false);
+    }
+    // Retain the first checked read as the immutable stale/rollback image.
+    // The renderer borrows it only to initialize the private output. All
+    // alias checks still run when the finished surface is staged.
+    std::span<const uint8_t> capture_chain_surface(uint64_t address, size_t n) {
+        begin();
+        if (!n || n > (64u << 20) - attachment_bytes - captured_bytes ||
+            address % 65536 || n % 65536 || captured.contains(address))
+            throw std::runtime_error("invalid_scoped_attachment");
+        check_target(address, n);
+        auto data = std::make_unique_for_overwrite<uint8_t[]>(n);
+        if (engine.memory().read(address, {data.get(), n}) != cpu::CopyResult::ok)
+            throw std::runtime_error("unreadable_scoped_write_target");
+        std::span<const uint8_t> result{data.get(), n};
+        captured.emplace(address, CapturedSurface{n, std::move(data)});
+        captured_bytes += n;
+        closed = false;
+        return result;
     }
     // Multiple offscreen passes may share the same aggregate image budget.
     // Each distinct allocation is published just once after forwarding.
@@ -260,7 +292,8 @@ public:
 private:
     void stage_surface(uint64_t address, std::span<const uint8_t> data, std::vector<uint8_t>* transfer) {
         begin();
-        if (data.empty() || data.size() > (64u << 20) - attachment_bytes ||
+        const auto reserved = transfer && captured.contains(address) ? captured.at(address).bytes : 0;
+        if (data.empty() || data.size() > (64u << 20) - attachment_bytes - (captured_bytes - reserved) ||
             address % 65536 || data.size() % 65536)
             throw std::runtime_error("invalid_scoped_attachment");
         attachment_bytes += data.size();
@@ -276,6 +309,7 @@ public:
 
     void commit() {
         begin();
+        if (!captured.empty()) throw std::runtime_error("incomplete_scoped_attachment");
         auto& memory = engine.memory();
         std::vector<uint8_t> live;
         auto verify = [&](const gpu::WordBuffer& buffer) {
