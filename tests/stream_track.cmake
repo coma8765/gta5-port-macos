@@ -1,0 +1,13 @@
+find_package(Threads REQUIRED)
+add_executable(archive_stream_bench "${CMAKE_CURRENT_LIST_DIR}/content/stream.cpp")
+target_link_libraries(archive_stream_bench PRIVATE ps5_content Threads::Threads)
+
+if(BUILD_TESTING)
+    add_test(NAME content.archive_stream COMMAND archive_stream_bench)
+    set_tests_properties(content.archive_stream PROPERTIES TIMEOUT 60)
+    set(PS5_STREAM_ROOT "" CACHE PATH "Optional split install for read-only archive streaming")
+    if(PS5_STREAM_ROOT)
+        add_test(NAME content.archive_stream_private COMMAND archive_stream_bench "${PS5_STREAM_ROOT}")
+        set_tests_properties(content.archive_stream_private PROPERTIES LABELS private TIMEOUT 180)
+    endif()
+endif()

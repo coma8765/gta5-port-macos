@@ -14,3 +14,12 @@ inline constexpr std::array<ps5::gpu::Word, 59> procedural_fixture{
     0x3e000000, 0xf0800708, 0x00400a14, 0xbf8c3f70, 0x5e1a170a, 0xd52f000e,
     0x0001e50c, 0xbefe041c, 0xf8001c0f, 0x00000e0d, 0xbf810000,
 };
+
+// llvm-mc -triple=amdgcn -mcpu=gfx1010 -mattr=+wavefrontsize64 -show-encoding
+inline constexpr auto capped_ramp = [] {
+    auto code = procedural_fixture;
+    code[35] = 0x0a260ef0; // v_subrev_f32_e32 v19, 0.5, v7
+    code[42] = 0x7c020f06; // v_cmp_lt_f32_e32 vcc, v6, v7
+    code[46] = 0x1e1c1cf0; // v_min_f32_e32 v14, 0.5, v14
+    return code;
+}();

@@ -29,6 +29,7 @@ public:
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
     };
+    void enable_scoped_ss();
     bool enable_lazy_state();
 #ifdef PS5_ARM_SERVICE_PROBE
     bool resident_arm_service() const;

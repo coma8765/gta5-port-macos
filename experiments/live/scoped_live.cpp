@@ -305,6 +305,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     if (options.load) {
         transfer(true);
+        schedule.validate_slots(workers, main_thread, scoped_errno_address,
+                                progress.workers_started, progress.workers_exited);
         if ((options.calls && options.calls < progress.calls) ||
             (options.submissions && options.submissions < progress.retired_submissions) ||
             (options.before_event && options.before_event <= progress.events))
@@ -895,14 +897,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (worker_op == scoped_worker_nids[2])
                     error = schedule.join(engine.memory(), regs.fs, regs.rdi, regs.rsi);
                 else {
-                    ScopedWorkers::Worker child{};
-                    uint64_t selected = 0;
-                    error = workers.create(attrs, regs, worker_op == scoped_worker_nids[0], child,
-                                           nid == services::thread_create_nid ? &selected : nullptr);
-                    if (!error) {
-                        schedule.start(child, initial, scoped_errno_address, selected);
-                        ++progress.workers_started;
-                    } else ++progress.worker_create_errors;
+                    error = schedule.create(workers, attrs, regs, worker_op == scoped_worker_nids[0],
+                                            nid == services::thread_create_nid, initial, scoped_errno_address);
+                    if (!error) ++progress.workers_started;
+                    else ++progress.worker_create_errors;
                 }
                 value = scoped_worker_result(nid, error);
                 if (validation && error) validation->provider_error();

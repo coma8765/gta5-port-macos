@@ -193,10 +193,11 @@ inline ProceduralProgram procedural_detail::decode(std::span<const Word> code,
         const auto inst = take();
         if (inst == 0xf0800708) break;
         const Word src = inst & 511, second = (inst >> 9) & 255;
-        if ((inst & 0xfffe0000) == 0x7c080000 && src >= 256) {
-            // V_CMP_GT_F32 replaces both halves of VCC. A later scalar
+        const Word compare = inst & 0xfffe0000;
+        if ((compare == 0x7c080000 || compare == 0x7c020000) && src >= 256) {
+            // V_CMP_GT_F32 or V_CMP_LT_F32 replaces both halves of VCC. A later scalar
             // use of the phase value in VCC_LO would read mask bits.
-            predicate = node(greater, read(src-256), read(second));
+            predicate = node(compare == 0x7c080000 ? greater : less, read(src-256), read(second));
             scalar[106] = 0;
             continue;
         }
@@ -250,7 +251,9 @@ inline ProceduralProgram procedural_detail::decode(std::span<const Word> code,
             switch (op) {
             case 3: value = node(add,x,y); break;
             case 4: value = node(subtract,x,y); break;
+            case 5: value = node(subtract,y,x); break; // V_SUBREV_F32
             case 8: value = node(multiply,x,y); break;
+            case 15: value = node(minimum,x,y); break; // V_MIN_F32
             case 16: value = node(maximum,x,y); break;
             case 31: value = node(mad,x,y,read(dst)); break;
             case 32: value = node(mad,x,immediate(),y); break; // MADMK

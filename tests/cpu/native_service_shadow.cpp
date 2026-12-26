@@ -10,7 +10,7 @@ void check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(what);
 }
 
-enum class Case { single, pending, fenced, bare, refused, stale, permissions, mapping, result };
+enum class Case { single, pending, fenced, bare, refused, stale, permissions, mapping, unmapping, result };
 
 void trial(Case kind) {
     using enum Case;
@@ -29,6 +29,7 @@ void trial(Case kind) {
     check(source != nullptr, "native service fixture disabled");
     engine->map(code,8192,5);
     engine->map(data,16384,6);
+    if (kind == unmapping) engine->map(data+32768,4096,6);
     engine->protect_data(data,16384,6);
     engine->write(code, image);
     engine->write(stub, std::array<uint8_t,2>{0xcc,0xc3});
@@ -64,6 +65,7 @@ void trial(Case kind) {
         check(source->read_service_operand(rsp,word),"stack read");
         check(source->read_service_operand(slot,word) == (kind != fenced),"slot read");
         if (kind != fenced) check(source->read_service_operand(stub,op),"stub read");
+        if (kind == unmapping && target == ret) engine->unmap_data(data+32768,4096);
         return source->observe_service(id,trap,slot,target);
     };
     check(!observe(ret+1).eligible,"wrong stack target");
@@ -77,7 +79,7 @@ void trial(Case kind) {
     }
     const auto pre = observe(ret);
     check(!joined && pre.resident && pre.charged == (kind != bare),"incorrect predecessor");
-    if (kind == bare || kind == fenced) {
+    if (kind == bare || kind == fenced || kind == unmapping) {
         check(!pre.eligible && !pre.operands,"unsafe witness");
         engine->finish_gpu_writes();
         check(joined == (kind == fenced),"unexpected publication");
@@ -107,7 +109,7 @@ void trial(Case kind) {
 
 int main() try {
     for (auto c : {Case::single, Case::pending, Case::fenced, Case::bare, Case::refused,
-                   Case::stale, Case::permissions, Case::mapping, Case::result}) trial(c);
+                   Case::stale, Case::permissions, Case::mapping, Case::unmapping, Case::result}) trial(c);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());
     return 1;

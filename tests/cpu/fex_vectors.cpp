@@ -106,14 +106,19 @@ void vector_boundaries(Engine& reference, Engine& candidate) {
         run(data + 1, budget, Reason::fault);
     }
 
-    // The aligned packed-double encoding remains unsupported.
+    // Aligned packed-double moves copy all four qwords.
     install({
-        0xc5,0xfd,0x28,0x07,        // vmovapd ymm0,[rdi]
+        0xc5,0xfd,0x28,0x06,        // vmovapd ymm0,[rsi]
         0xc5,0xfe,0x7f,0x47,0x40,   // compare seeded high lanes via vmovdqu
         0xcc,
     });
-    run(boundary, 3, Reason::fault);
-    run(boundary, 1, Reason::fault);
+    for (unsigned budget : {3u, 1u}) {
+        run(boundary, budget, budget == 1 ? Reason::budget : Reason::service);
+        std::array<uint8_t, 32> actual{};
+        candidate.read(data + 64, actual);
+        check(std::equal(actual.begin(), actual.end(), pattern.begin() + 32), "aligned VMOVAPD payload");
+        run(boundary + 1, budget, Reason::fault);
+    }
 
     install({
         0xc5,0xfe,0x6f,0x06,           // vmovdqu ymm0,[rsi] across RW/R
@@ -131,7 +136,6 @@ void vector_boundaries(Engine& reference, Engine& candidate) {
     candidate.read(data + 64, packed);
     check(std::equal(packed.begin(), packed.end(), pattern.begin() + 19), "unaligned packed load");
 
-    // The checked engine delegates VMOVSS/SD memory to legacy SSE.
     // Seed dirty YMMH in XMM8's parent, cross a linkable branch and
     // observe the complete register in the same block as the load.
     for (uint8_t prefix : {0x7a, 0x7b}) {
@@ -147,12 +151,12 @@ void vector_boundaries(Engine& reference, Engine& candidate) {
         candidate.read(data, expected);
         check(std::any_of(expected.begin() + 16, expected.end(), [](uint8_t v) { return v; }),
               "missing dirty YMMH seed");
-        std::fill_n(expected.begin(), 16, 0);
+        expected.fill(0);
         std::copy_n(pattern.begin() + 32, width, expected.begin());
         for (unsigned n = 0; n < 12; ++n) {
             run(boundary, 5, Reason::service);
             candidate.read(data + 64, packed);
-            check(packed == expected, "scalar load lost YMMH or merged stale XMM bits");
+            check(packed == expected, "scalar load retained stale YMM bits");
         }
         for (unsigned n = 1; n < 5; ++n) run(boundary, n, Reason::budget);
         run(boundary + extent, 5, Reason::fault);

@@ -105,6 +105,7 @@ int main() try {
             trial->read(data, right);
             if (left != right) throw std::runtime_error("YMM or MXCSR differential");
             auto expected = initial;
+            if (c.load) expected[0][2] = expected[0][3] = 0;
             expected[0][0] = c.convert ? 0xcf0000004b800000ULL : input[0];
             expected[0][1] = c.load ? 0 : 0x4f000000c0400000ULL;
             if (c.convert && c.mode == 0x3f84) {

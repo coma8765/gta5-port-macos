@@ -32,9 +32,14 @@ positive `native_instructions` value in `FEX_STATS`. Engine construction alone
 does not prove native retirement. The generated test compares the terminal
 import, service counts and retained call history against Unicorn.
 
-Use Unicorn for checkpoint save, load and observation. The FEX engine does
-not support the checkpoint wire format or scoped data unmapping. Treat
-`unsupported_data_unmap` as a stop and compare with a fresh Unicorn run.
+Use Unicorn for checkpoint save, load and observation. The FEX engine supports
+[scoped data unmapping and address reuse](fex-memory.md) during fresh execution.
+
+Rebuild older FEX dependencies in a **fresh prefix** before qualifying
+continuous execution. The `FEXCORE_CHECKED_VEX_MOVE_HIGH_V1` marker in
+`FEXCore/HLE/SyscallHandler.h` identifies builds with corrected VEX.128
+move semantics. Older binaries can leave stale bits in YMM registers.
+Run the [vector memory and unmap tests](fex-memory.md#verification) when upgrading.
 
 ## Build and selection
 
@@ -113,8 +118,8 @@ The loader installs owned host backing through uc_mem_map_ptr. A region
 lookup cache checks guest permissions in 4 KiB units independently of host
 page size. Only immutable executable bytes enter the compiler. A privileged
 code write invalidates Unicorn translations and every native dispatch
-rechecks the entire source span. The public engine has no general
-unmap/remap operation.
+rechecks the entire source span. The paused engine can remove ordinary
+data mappings. Executable mappings cannot be removed this way.
 
 The compiler decodes a bounded straight-line sequence, including an optional
 terminal relative branch. It handles 32/64-bit MOV and arithmetic, register
@@ -157,7 +162,8 @@ instructions, direct jump bookkeeping and runtime services are excluded
 from the FEX instruction numerator.
 
 Rebuild the checked FEX dependency in a fresh prefix for the corrected
-VEX.128 ADDPS, SUBPS and MULPS forms, VSUBSS and memory VMULSS. The
+VEX.128 ADDPS, SUBPS and MULPS forms, VSUBSS and the C4 register and
+memory forms of VADDSS and VMULSS. The
 checked prefix must also define `FEXCORE_CHECKED_VEX_DOUBLE_V1` for
 VADDPD, VSUBPD, VMULPD, VADDSD, VSUBSD, VMULSD and VDIVSD. These
 use VEX.vvvv for the left operand, merge scalar lanes from that register
@@ -166,6 +172,33 @@ precision and bounded inputs. Double-precision guard exits can use the
 same arithmetic as the reference on resident operands, including a
 captured memory source. A declined operation retains the original
 MXCSR and fault checks on the compatibility path.
+
+## Startup instruction checks
+
+Build the patched FEX prefix with `experiments/fex/build.sh`. Scoped
+execution uses `FEXCORE_CHECKED_SCOPED_SS_V1` for register VDIVSS with
+an aliased destination and routes signed dword VCVTSI2SS through the
+checked conversion helper. The helper merges lanes from VEX.vvvv and
+updates MXCSR precision under round-to-nearest. Older prefixes can
+retain stale upper lanes in these forms.
+
+```sh
+cmake --build build --target startup_isa_test
+ctest --test-dir build -R '^cpu[.]startup_(vectors|atomics)$' --output-on-failure
+```
+
+The tests assemble synthetic x86-64 programs and run them against both
+Unicorn and checked continuous FEX. The vector test compares 52 cases
+with a scalar oracle over 16 inputs each. It also checks narrow loads
+at the page boundary and masked reads and writes across unmapped pages.
+The atomic test interleaves four logical guest contexts over 32 rounds,
+including stale compare-exchange attempts and a switch before consuming
+ZF. It exercises serialized scheduling. Concurrent host threads require
+separate synchronization tests.
+
+Each group requires positive native instruction retirement. The totals
+include setup, branches and result capture, so individual instructions
+can still use checked fallback.
 
 ## Ahead-of-time experiment
 

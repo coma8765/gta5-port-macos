@@ -474,9 +474,10 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                     b.regs.read = m.inputs;
                     b.regs.vread = fp.inputs;
                     b.regs.vwrite = (1u << fp.dest) | (1u << m.reg);
-                    // The helper updates only the loaded XMM. Its YMMH
-                    // remains an input, also on a partial VMOV commit.
-                    b.regs.vread |= 1u << m.reg;
+                    // The helper writes only XMM, even on a partial VMOV
+                    // commit. Require YMMH to be zero before entering it.
+                    b.zero_high = 1u << m.reg;
+                    b.regs.vread |= b.zero_high;
                     b.accesses[b.nmem++].op = m;
                     break;
                 }
@@ -509,7 +510,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             }
             const unsigned bit = 1u << m.reg;
             const unsigned occupied = m.inputs | (m.vex ? 0 : bit);
-            const bool guard = m.vex && !m.store && m.width < 32 && !m.legacy_scalar_load();
+            const bool guard = m.vex && !m.store && m.width < 32;
             if (guard && (b.regs.vwrite & bit)) break;
             if (occupied & reserved) break;
             // Exclude RSP/R12 (SIB) and RBP/R13 (displacement escape).
@@ -534,7 +535,7 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                     b.zero_high |= bit;
                     b.regs.vread |= bit;
                 }
-                if (m.store || m.legacy_scalar_load()) b.regs.vread |= bit & ~b.regs.vwrite;
+                if (m.store) b.regs.vread |= bit & ~b.regs.vwrite;
                 if (!m.store) b.regs.vwrite |= bit;
             } else if (!m.store && !m.compare) b.regs.write |= bit;
             if (m.arithmetic) {
@@ -2428,6 +2429,11 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
     if (!impl->aot || impl->prepared) return false;
     impl->precompile(stop);
     return true;
+}
+void FexExecutor::enable_scoped_ss() {
+#ifdef FEXCORE_CHECKED_SCOPED_SS_V1
+    impl->hooks.run.ScopedSS = true;
+#endif
 }
 void FexExecutor::begin() {
 #ifdef PS5_ARM_SERVICE_PROBE

@@ -96,13 +96,83 @@ public:
         if (!active.empty()) throw std::runtime_error("checkpoint_missing_thread");
     }
 
+    // The live launcher creates the main thread first and one CPU slot per
+    // guarded stack. Recheck this relationship before relying on checkpoint
+    // metadata to unmap any retired stack or TLS.
+    void validate_slots(const ScopedWorkers& workers, unsigned main, uint64_t errno_base,
+                        uint64_t started, uint64_t exited) const {
+        auto require = [](bool ok) {
+            if (!ok) throw std::runtime_error("checkpoint_worker_identity");
+        };
+        require(started == workers.created && exited <= started &&
+                contexts.size() == 1 + std::min(workers.created, ScopedWorkers::max_workers));
+        std::set<uint64_t> identities;
+        uint64_t alive{};
+        for (const auto& [id, c] : contexts) {
+            const auto& w = c.worker;
+            require(id >= main && id - main < contexts.size() &&
+                    c.error_slot == errno_base + 4 * (id - main) && identities.insert(w.fs).second);
+            if (id == main) {
+                require(!c.result && !c.joined && !c.joining_fs);
+                continue;
+            }
+            const auto base = workers.arena + (id - main - 1) * workers.stride;
+            const bool original = w.fs == base + workers.stride - 2 * page;
+            const auto first = workers.next_fs(workers.max_workers);
+            const bool recycled = workers.created > workers.max_workers && w.fs >= first &&
+                                  w.fs < workers.next_fs(workers.created) &&
+                                  (w.fs - first) % workers.tls_stride == 0;
+            require((original || recycled) && w.bottom == base + workers.guard_size &&
+                    w.top > w.bottom && w.top - w.bottom <= workers.max_stack &&
+                    w.top % workers.guard_size == 0);
+            require(!c.joined || (c.result && !w.detached && !c.joining_fs));
+            require(!c.result || !c.bridge.active());
+            alive += !c.result;
+        }
+        require(alive == started - exited);
+        if (workers.created > workers.max_workers)
+            require(identities.contains(workers.next_fs(workers.created - 1)));
+    }
+
     void start(ScopedWorkers::Worker worker, const ScopedCallbacks& initial, uint64_t base, uint64_t selected = 0) {
         kernel.register_thread(worker.fs, worker.policy, worker.priority, selected);
-        auto& c = contexts.try_emplace(worker.thread).first->second;
+        auto [it, inserted] = contexts.try_emplace(worker.thread);
+        if (!inserted) throw std::runtime_error("duplicate_scoped_worker");
+        auto& c = it->second;
         c.worker = worker;
         c.bridge.inherit_slots(initial);
         c.error_slot = base + (contexts.size() - 1) * 4;
         session.enqueue(worker.thread);
+    }
+    // Retirement removes the thread from the runnable queue. Only detached
+    // exits and consumed joins are eligible. A pending join owns its result
+    // through wakeup, so even an exited joinable worker cannot be stolen.
+    uint32_t create(ScopedWorkers& workers, const services::ScopedThreadAttrs& attrs,
+                    const cpu::Registers& regs, bool named, bool use_affinity,
+                    const ScopedCallbacks& initial, uint64_t errno_base) {
+        auto candidate = contexts.end();
+        if (workers.created >= ScopedWorkers::max_workers) {
+            candidate = std::find_if(contexts.begin(), contexts.end(), [](const auto& item) {
+                const auto& c = item.second;
+                return c.result && (c.joined || c.worker.detached) && !c.joining_fs && !c.bridge.active();
+            });
+        }
+        ScopedWorkers::Worker child{};
+        uint64_t selected{};
+        auto error = workers.create_impl(attrs, regs, named, child, use_affinity ? &selected : nullptr,
+                                          candidate == contexts.end() ? nullptr : &candidate->second.worker);
+        if (error) return error;
+        if (candidate == contexts.end()) {
+            start(child, initial, errno_base, selected);
+        } else {
+            const auto slot = candidate->second.error_slot;
+            contexts.erase(candidate);
+            if (workers.engine.memory().write(slot, std::array<uint8_t, 4>{}) != cpu::CopyResult::ok)
+                throw std::runtime_error("worker_errno_reset_failed");
+            start(child, initial, errno_base, selected);
+            contexts.at(child.thread).error_slot = slot;
+        }
+        return 0;
     }
     auto& select(const Event& event) {
         auto& c = contexts.at(event.thread);

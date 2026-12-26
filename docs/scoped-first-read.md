@@ -18,7 +18,7 @@ python3 tools/scoped_first_read.py build "$GAME"
 
 The final command runs the actual executable once on Unicorn and twice on checked FEXCore. It requires native instruction retirement and matching first verified archive ranges. It exits with status 1 if no verified read occurs. The private game check is separate from CTest. Keep logs private.
 
-For one diagnostic run use the command below. Scoped FEX requires fresh execution. Checkpoint operations and data unmapping still require Unicorn.
+For one diagnostic run use the command below. Scoped FEX requires fresh execution. Checkpoint operations still require Unicorn. FEX supports [data unmapping](fex-memory.md).
 
 ```sh
 PS5_VERIFY_ARCHIVE_READ=1 build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtime

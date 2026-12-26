@@ -1,0 +1,9 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -853,5 +853,5 @@
+     const bool ScopedSS = CheckedSSRun && CheckedSSRun->ScopedSS;
+     const bool VexFloat = PackedMath || LegacySD || (ScopedSS && LegacyScalar && Divide && !Memory) ||
+-                          (LegacyScalar && Map == 1 && (Opcode == 0x5c || (Memory && (Opcode == 0x58 || Opcode == 0x59))));
++                          (LegacyScalar && Map == 1 && (Opcode == 0x5c || Opcode == 0x58 || Opcode == 0x59));
+     const unsigned LegacyWidth = PackedMath ? 16 : LegacySD ? 8 : 4;
+     const bool MinMax = Map == 1 && !Wide && PP >= 2 && !(C4 && (Ctrl & 128)) &&

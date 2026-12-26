@@ -1,0 +1,28 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -102,4 +102,6 @@
+ #define FEXCORE_CHECKED_DIVSS_V1 1
+   bool InlineDivSS{};
++#define FEXCORE_CHECKED_SCOPED_SS_V1 1
++  bool ScopedSS{};
+   uint64_t VectorGuardElisions{}, VectorDirtyElisions{}; // translation sites only
+   bool RAMLive{}; // immutable translation policy, requires RAMInline
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -878,5 +878,7 @@
+                           (Opcode == 0x58 || Opcode == 0x59 || Opcode == 0x5c || Opcode == 0x5e);
+     const bool Legacy = LegacyScalar || LegacySD || PackedMath;
+-    const bool VexFloat = PackedMath || LegacySD ||
++    const auto* CheckedSSRun = CTX->SyscallHandler->GetCheckedRun();
++    const bool ScopedSS = CheckedSSRun && CheckedSSRun->ScopedSS;
++    const bool VexFloat = PackedMath || LegacySD || (ScopedSS && LegacyScalar && Divide && !Memory) ||
+                           (LegacyScalar && Map == 1 && (Opcode == 0x5c || (Memory && (Opcode == 0x58 || Opcode == 0x59))));
+     const unsigned LegacyWidth = PackedMath ? 16 : LegacySD ? 8 : 4;
+@@ -891,4 +893,7 @@
+     const bool Convert = Map == 1 && !Wide && PP >= 2 && (ToFloat || Opcode == 0x2c || Opcode == 0x2d);
+     const bool Int64 = C4 && (Ctrl & 128);
++    // Scoped conversions need VEX merge lanes, a cleared YMMH and a
++    // precision flag update. The legacy conversion below models pinned SSE.
++    if (ScopedSS && Convert && ToFloat && !Int64 && PP == 2) return Stop();
+     const auto& Operand = Op->Src[ToFloat ? 1 : 0];
+     const bool Sqrt = Map == 1 && Opcode == 0x51;

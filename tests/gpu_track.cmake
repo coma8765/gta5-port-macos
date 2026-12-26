@@ -1,0 +1,5 @@
+if(BUILD_TESTING AND TARGET gpu_realtime_shader_key)
+    add_executable(gpu_scoped_procedural_test tests/gpu/scoped_procedural.cpp)
+    target_link_libraries(gpu_scoped_procedural_test PRIVATE gpu_realtime_shader_key)
+    add_test(NAME gpu.scoped.procedural COMMAND gpu_scoped_procedural_test)
+endif()
