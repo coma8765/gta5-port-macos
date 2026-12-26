@@ -7,6 +7,7 @@ namespace ps5::gpu {
 struct IndexedDrawStep {
     IndexedPacket indices;
     std::shared_ptr<const RegisterFile> registers;
+    Address occlusion_address{};
 };
 
 struct GridStep {

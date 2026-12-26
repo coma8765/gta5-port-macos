@@ -22,6 +22,80 @@ constexpr auto packet(Address base, Word type, Word capacity, Word first, Word c
                                0xc0033500, count, first, count, 0};
 }
 
+void indexed_occlusion() {
+    using Words = std::vector<Word>;
+    constexpr Address base = 0x100000, result = 0x1ffffff80ull;
+    constexpr auto draw = packet(0x200000,0x400,9,3,6);
+    constexpr auto uma = IndexedTailPolicy::uma;
+    auto query = [&](Address a) {
+        Words w{0xc0423700,0x40100200,Word(a),Word(a>>32)};
+        w.resize(68);
+        w.insert(w.end(),{0xc0024600,0x139,Word(a),Word(a>>32),0xc0017600,0xc,22});
+        w.insert(w.end(),draw.begin(),draw.end());
+        w.insert(w.end(),{0xc0024600,0x139,Word(a+8),Word((a+8)>>32),0xc0017600,0xc,33,
+                          0xc0064900,0x06200514,0x40000000,Word(a+256),Word((a+256)>>32),1,2,0});
+        return w;
+    };
+    auto reject = [](auto action) {
+        try { action(); }
+        catch (const Error&) { return; }
+        throw std::runtime_error("accepted invalid indexed query");
+    };
+    const auto w = query(result);
+    reject([&] { plan_indexed_segments({w,{}},base); });
+    auto invalid = [&](const Words& bad) {
+        reject([&] { plan_indexed_segments({bad,{}},base,uma); });
+    };
+    auto child = w;
+    child.insert(child.end(),draw.begin(),draw.end());
+    constexpr Word next = 0x400000;
+    const Words root{0xc0017600,0xd,11,0xc00c3f00,1,0,0,0,0,0,0,next,0,Word(child.size()),0,0,0};
+    const Snapshot snapshot{next,{reinterpret_cast<const uint8_t*>(child.data()),child.size()*4}};
+    auto chain = [&] { return plan_indexed_segments({root,{&snapshot,1}},base,uma); };
+    const auto plan = chain();
+    const auto& steps = plan.segments.at(1).queue.steps;
+    const size_t start = root.size();
+    check(plan.draws == 2 && steps.size() == 2 && plan.queries.size() == 1 &&
+          plan.queries.front() == IndexedOcclusionQuery{result,start,start+85,start+97,0x200000001ull});
+    const auto& a = std::get<IndexedDrawStep>(steps[0]);
+    const auto& b = std::get<IndexedDrawStep>(steps[1]);
+    check(a.occlusion_address == result && a.indices.draw_offset == 85 &&
+          b.occlusion_address == 0 && b.indices.draw_offset == w.size()+10 &&
+          register_value(a.registers,0x2c0d) == 11 && register_value(a.registers,0x2c0c) == 22 &&
+          register_value(b.registers,0x2c0c) == 33);
+    const auto alias = query(base);
+    std::copy(alias.begin(),alias.end(),child.begin());
+    reject(chain);
+    for (auto address : {Address{0},result+4,(Address{1}<<48)-256,base,Address{0x200000}})
+        invalid(query(address));
+    for (auto i : {0,1,4,67,68,69,70,71,72,75,85,90,91,92,93,94,97,98,99,100,101,104}) {
+        auto bad = w;
+        bad[i] ^= 1;
+        invalid(bad);
+    }
+    for (size_t size = 1; size < w.size(); ++size)
+        invalid(Words(w.begin(),w.begin()+size));
+    auto bad = w;
+    bad.insert(bad.begin()+90,draw.begin(),draw.end());
+    invalid(bad);
+    bad = w;
+    bad.insert(bad.begin(),{0xc0021018,1,0,0});
+    invalid(bad);
+    bad = w;
+    const auto overlap = query(result+256);
+    bad.insert(bad.end(),overlap.begin(),overlap.end());
+    invalid(bad);
+    Words many;
+    for (size_t i=0; i<256; ++i) {
+        const auto item = query(result+264*i);
+        many.insert(many.end(),item.begin(),item.end());
+    }
+    check(plan_indexed_segments({many,{}},base,uma).queries.size() == 256);
+    const auto extra = query(result+264*256);
+    many.insert(many.end(),extra.begin(),extra.end());
+    invalid(many);
+}
+
 void indexed_ranges() {
     IndexedSnapshotBudget budget;
     check(!budget.charge((128u << 20) + 1));
@@ -843,6 +917,7 @@ void indexed_queue() {
 }
 
 int main() {
+    indexed_occlusion();
     indexed_ranges();
     selected_indices();
     graphics_user_banks();

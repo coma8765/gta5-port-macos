@@ -31,6 +31,15 @@ struct IndexedTailCopy {
     bool operator==(const IndexedTailCopy&) const = default;
 };
 
+// ZPASS_DONE writes interleaved beginning and ending counter slots.
+// The live journal owns the 256-byte result and the following 64-bit label.
+struct IndexedOcclusionQuery {
+    Address address;
+    size_t offset, draw_offset, release_offset;
+    uint64_t release_value;
+    bool operator==(const IndexedOcclusionQuery&) const = default;
+};
+
 struct IndexedSegments {
     std::vector<IndexedTailCopy> copies;
     std::vector<IndexedSegment> segments;
@@ -49,6 +58,7 @@ struct IndexedSegments {
     std::vector<BufferRange> guard_inputs;
     std::vector<std::pair<size_t,std::shared_ptr<const RegisterFile>>> depth_entries;
     std::shared_ptr<const RegisterFile> final_state;
+    std::vector<IndexedOcclusionQuery> queries;
 
     void check_guard_write(Address a, size_t n, size_t offset) const {
         for (const auto& r : guard_inputs)
@@ -131,6 +141,61 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             if (const auto sync = graphics_sync_words(words.subspan(i))) {
                 if (sync > words.size()-i) throw Error{"unsupported_sync",total+i};
                 i += sync;
+                continue;
+            }
+            if (h == 0xc0423700 && tail == IndexedTailPolicy::uma) {
+                const Error invalid{"unsupported_indexed_occlusion",total+i};
+                const auto w = words.subspan(i,68);
+                const Address address = w[2] | (Address(w[3]) << 32);
+                if (plan.wait || !plan.copies.empty() || plan.queries.size() >= 256 ||
+                    w[1] != 0x40100200 || !address || address%8 ||
+                    address > (Address{1} << 48)-264 ||
+                    std::ranges::any_of(w.subspan(4), [](Word x) { return x != 0; }))
+                    throw invalid;
+                auto event = [&](size_t at, Address slot) {
+                    if (words.size()-at < 4 || words[at] != 0xc0024600 ||
+                        words[at+1] != 0x139 || words[at+2] != Word(slot) ||
+                        words[at+3] != Word(slot >> 32)) throw invalid;
+                    return at+4;
+                };
+                // Only locate the packet boundaries here. Both register spans
+                // still go through the normal reducer and table accounting.
+                auto registers_end = [&](size_t at) {
+                    while (at < words.size()) {
+                        const Word header = words[at];
+                        if (header != 0xc0039f00 && header != 0xc0036300 &&
+                            header != 0xc0036400 && (header & 0xc000ffffu) != 0xc0007600)
+                            break;
+                        const size_t length = 2+((header>>16)&0x3fff);
+                        if (length > words.size()-at) throw invalid;
+                        at += length;
+                    }
+                    return at;
+                };
+                const auto begin = event(i+68,address);
+                const auto draw = decode_indexed_packet(words,registers_end(begin));
+                if (!draw) throw invalid;
+                const auto end = event(draw->next_offset,address+8);
+                const auto release = registers_end(end);
+                if (words.size()-release < 8) throw invalid;
+                const auto r = words.subspan(release,8);
+                if (r[0] != 0xc0064900 || r[1] != 0x06200514 || r[2] != 0x40000000 ||
+                    r[3] != Word(address+256) || r[4] != Word((address+256)>>32) || r[7])
+                    throw invalid;
+                flush(i);
+                start = begin;
+                auto& steps = segment.queue.steps;
+                const auto previous = steps.size();
+                flush(draw->next_offset);
+                start = end;
+                flush(release);
+                if (steps.size() != previous+1) throw invalid;
+                auto* step = std::get_if<IndexedDrawStep>(&steps.back());
+                if (!step || step->indices.draw_offset != draw->draw_offset) throw invalid;
+                step->occlusion_address = address;
+                plan.queries.push_back({address,total+i,total+draw->draw_offset,total+release,
+                                        r[5] | (uint64_t(r[6]) << 32)});
+                start = i = release+8;
                 continue;
             }
             // A graphics WAIT_REG_MEM64 equality tag may read a completed
@@ -318,6 +383,31 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             if (auto sync = std::get_if<SyncStep>(&step);
                 sync && sync->kind == SyncStep::release && sync->address)
                 plan.check_guard_write(sync->address,8,part.offset+sync->offset);
+    }
+    // Later segments can introduce new dependencies, so validate the entire
+    // write footprint only after the whole chain has been inspected.
+    for (const auto& query : plan.queries) {
+        auto disjoint = [&](Address address, size_t bytes) {
+            if (bytes && overlaps(query.address,264,address,bytes))
+                throw Error{"indexed_occlusion_alias",query.offset,query.address,264};
+        };
+        for (const auto& other : plan.queries)
+            if (other.offset < query.offset) disjoint(other.address,264);
+        for (const auto& [address,size] : tables) disjoint(address,size);
+        for (const auto& r : plan.guard_inputs) disjoint(r.address,r.bytes);
+        for (const auto& copy : plan.copies) {
+            disjoint(copy.source,copy.bytes);
+            disjoint(copy.destination,copy.bytes);
+        }
+        for (const auto& part : plan.segments) {
+            disjoint(part.address,part.words*4);
+            for (const auto& step : part.queue.steps) {
+                if (const auto* draw = std::get_if<IndexedDrawStep>(&step))
+                    disjoint(draw->indices.address,draw->indices.bytes);
+                if (const auto* sync = std::get_if<SyncStep>(&step); sync && sync->address)
+                    disjoint(sync->address,8);
+            }
+        }
     }
     plan.final_state = reducer.register_state();
     return plan;
