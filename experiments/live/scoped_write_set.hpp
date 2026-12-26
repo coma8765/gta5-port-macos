@@ -10,8 +10,10 @@
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -21,6 +23,11 @@ class ScopedWriteSet {
     struct Write {
         uint64_t address;
         size_t offset, size;
+        bool owned{}; // offset indexes surfaces instead of the packed byte arrays
+    };
+    struct Surface {
+        std::unique_ptr<uint8_t[]> original;
+        std::vector<uint8_t> pending;
     };
     cpu::Engine& engine;
     const services::ScopedMap& mappings;
@@ -30,6 +37,17 @@ class ScopedWriteSet {
     std::vector<gpu::BufferRange> immutable;
     std::vector<Write> writes;
     std::vector<uint8_t> original, pending;
+    std::vector<Surface> surfaces;
+    size_t owned_bytes{};
+
+    std::span<const uint8_t> snapshot(const Write& w) const {
+        if (w.owned) return {surfaces[w.offset].original.get(), w.size};
+        return std::span(original).subspan(w.offset, w.size);
+    }
+    std::span<const uint8_t> output(const Write& w) const {
+        if (w.owned) return surfaces[w.offset].pending;
+        return std::span(pending).subspan(w.offset, w.size);
+    }
     std::map<uint64_t, size_t> spans;
     std::vector<bool> scratch_nops;
     bool closed{};
@@ -75,9 +93,10 @@ class ScopedWriteSet {
         if (closed) throw std::runtime_error("closed_scoped_write_set");
         closed = true; // A failed stage invalidates the entire plan.
     }
-    void append(uint64_t address, std::span<const uint8_t> data, bool scratch, bool dense = false) {
+    void append(uint64_t address, std::span<const uint8_t> data, bool scratch, bool dense = false,
+                std::vector<uint8_t>* transfer = nullptr) {
         const auto n = data.size();
-        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes - pending.size())
+        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes - bytes())
             throw std::runtime_error("scoped_write_budget");
         check_target(address, n);
         if (!scratch && overlaps(address, n, commands.address, command_bytes()))
@@ -97,12 +116,23 @@ class ScopedWriteSet {
                 throw std::runtime_error("partial_scoped_write_overlap");
             spans.emplace_hint(next, address, n);
         }
-        const auto off = pending.size();
-        original.resize(off + n);
-        if (engine.memory().read(address, std::span(original).subspan(off, n)) != cpu::CopyResult::ok)
+        // The renderer already owns a complete private result. Take it
+        // without relocating preceding labels or other multi-MiB images.
+        // Always retain an independent guest snapshot, including padding.
+        const auto off = transfer ? surfaces.size() : pending.size();
+        std::span<uint8_t> before;
+        if (transfer) {
+            surfaces.push_back({std::make_unique_for_overwrite<uint8_t[]>(n), std::move(*transfer)});
+            before = {surfaces.back().original.get(), n};
+            owned_bytes += n;
+        } else {
+            original.resize(off + n);
+            before = std::span(original).subspan(off, n);
+        }
+        if (engine.memory().read(address, before) != cpu::CopyResult::ok)
             throw std::runtime_error("unreadable_scoped_write_target");
-        pending.insert(pending.end(), data.begin(), data.end());
-        writes.push_back({address, off, n});
+        if (!transfer) pending.insert(pending.end(), data.begin(), data.end());
+        writes.push_back({address, off, n, transfer != nullptr});
         // Dense writes have exclusive ownership. Even an exact later
         // attachment, release or scratch alias must fail before commit.
         if (dense) immutable.push_back({address, n});
@@ -163,7 +193,7 @@ public:
     }
 
     size_t size() const { return writes.size(); }
-    size_t bytes() const { return pending.size(); }
+    size_t bytes() const { return pending.size() + owned_bytes; }
 
     void stage(uint64_t address, std::span<const uint8_t> data) {
         begin();
@@ -222,13 +252,21 @@ public:
     // Multiple offscreen passes may share the same aggregate image budget.
     // Each distinct allocation is published just once after forwarding.
     void stage_chain_surface(uint64_t address, std::span<const uint8_t> data) {
+        stage_surface(address, data, nullptr);
+    }
+    void stage_owned_chain_surface(uint64_t address, std::vector<uint8_t>&& data) {
+        stage_surface(address, data, &data);
+    }
+private:
+    void stage_surface(uint64_t address, std::span<const uint8_t> data, std::vector<uint8_t>* transfer) {
         begin();
         if (data.empty() || data.size() > (64u << 20) - attachment_bytes ||
             address % 65536 || data.size() % 65536)
             throw std::runtime_error("invalid_scoped_attachment");
         attachment_bytes += data.size();
-        append(address, data, false, true);
+        append(address, data, false, true, transfer);
     }
+public:
     void stage_scratch(size_t nop_word_offset, uint64_t address, uint32_t value) {
         static_assert(std::endian::native == std::endian::little);
         begin();
@@ -252,16 +290,22 @@ public:
         verify(commands);
         for (const auto& w : writes) {
             check_target(w.address, w.size);
-            live.resize(w.size);
-            if (memory.read(w.address, live) != cpu::CopyResult::ok ||
-                std::memcmp(live.data(), original.data() + w.offset, w.size))
-                throw std::runtime_error("stale_scoped_write_target");
+            // Stream the stale-image check through bounded scratch. No
+            // write is attempted until every snapshot has compared equal.
+            const auto before = snapshot(w);
+            live.resize(w.owned ? std::min<size_t>(w.size, 1u << 20) : w.size);
+            for (size_t at = 0; at < w.size; at += live.size()) {
+                auto part = std::span(live).first(std::min(live.size(), w.size - at));
+                if (memory.read(w.address + at, part) != cpu::CopyResult::ok ||
+                    std::memcmp(part.data(), before.data() + at, part.size()))
+                    throw std::runtime_error("stale_scoped_write_target");
+            }
         }
         size_t attempted = 0;
         try {
             for (const auto& w : writes) {
                 ++attempted;
-                if (memory.write(w.address, std::span(pending).subspan(w.offset, w.size)) != cpu::CopyResult::ok)
+                if (memory.write(w.address, output(w)) != cpu::CopyResult::ok)
                     throw std::runtime_error("scoped_write_failed");
             }
         } catch (...) {
@@ -269,7 +313,7 @@ public:
             while (attempted) {
                 const auto& w = writes[--attempted];
                 try {
-                    if (memory.write(w.address, std::span(original).subspan(w.offset, w.size)) != cpu::CopyResult::ok)
+                    if (memory.write(w.address, snapshot(w)) != cpu::CopyResult::ok)
                         restored = false;
                 } catch (...) { restored = false; }
             }

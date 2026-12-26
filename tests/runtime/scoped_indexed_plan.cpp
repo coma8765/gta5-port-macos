@@ -1,4 +1,5 @@
 #include "scoped_indexed_plan.hpp"
+#include "scoped_chain_draw.hpp"
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -261,6 +262,11 @@ int main() try {
         journal.stage_chain_surface(image, block);
         std::vector<uint8_t> full(64u<<20);
         fails("invalid_scoped_attachment", [&] { journal.stage_chain_surface(image+tile, full); });
+        ScopedWriteSet mixed(*engine, mappings, capture, descriptor);
+        mixed.stage_chain_surface(image, block);
+        fails("invalid_scoped_attachment", [&] {
+            mixed.stage_owned_chain_surface(image+tile, std::move(full));
+        });
     }
     {
         ScopedWriteSet journal(*engine, mappings, capture, descriptor);
@@ -277,17 +283,72 @@ int main() try {
         journal.stage_chain_surface(image, block);
         fails("scoped_draw_read_after_write", [&] { journal.protect_draw_input(image+tile-4,8); });
     }
-    {
+    for (unsigned owned : {0u,1u,2u}) {
         InterruptedCommit interrupted(*engine);
         ScopedWriteSet journal(interrupted, mappings, capture, descriptor);
         std::vector<uint8_t> before(2*tile), after(before.size());
         engine->read(image, before);
         journal.stage(label, block.first(8));
-        journal.stage_chain_surface(image, block);
-        journal.stage_chain_surface(image+tile, block);
+        for (unsigned i=1; i<=2; ++i) {
+            const auto target=image+(i-1)*tile;
+            if (owned==i) journal.stage_owned_chain_surface(target,std::vector<uint8_t>(tile,0x37));
+            else journal.stage_chain_surface(target,block);
+        }
+        check(journal.size()==3 && journal.bytes()==2*tile+8);
         fails("scoped_write_failed", [&] { journal.commit(); });
         engine->read(image, after);
         check(interrupted.calls()==6 && before==after);
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage_owned_chain_surface(image,std::vector<uint8_t>(tile,1));
+        fails("scoped_write_input_alias", [&] { journal.stage(image+tile-8,block.first(8)); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.protect_draw_input(image+tile-4,8);
+        fails("scoped_write_input_alias", [&] {
+            journal.stage_owned_chain_surface(image+tile,std::vector<uint8_t>(tile,1));
+        });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage(label,block.first(8));
+        journal.stage_owned_chain_surface(image,std::vector<uint8_t>(extent,0xa7));
+        journal.stage_chain_surface(image+extent,block);
+        // A changed byte in the last tile must veto even the first store.
+        engine->write(image+extent-1,std::array<uint8_t,1>{0xb1});
+        fails("stale_scoped_write_target", [&] { journal.commit(); });
+        std::vector<uint8_t> observed(extent+tile);
+        engine->read(image,observed);
+        check(observed[extent-1]==0xb1);
+        observed[extent-1]=0;
+        check(std::ranges::all_of(observed,[](auto x) { return !x; }));
+        engine->write(image+extent-1,std::array<uint8_t,1>{0});
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        // The caller discards its source before commit, then stages more
+        // data. Owned and borrowed inputs retain independent byte ranges.
+        ScopedChainState state;
+        auto& source=state.images[image].pixels;
+        source.assign(extent,0x17);
+        state.bytes=extent;
+        auto guest=[](uint64_t,size_t) -> std::span<const uint8_t> {
+            throw std::logic_error("forwarded pixels unexpectedly read from guest");
+        };
+        const auto borrowed=state.read(image+extent,image+16,128,guest);
+        check(borrowed.data()==source.data()+16 && borrowed.size()==128);
+        state.stage(journal);
+        check(state.images.empty() && !state.bytes);
+        journal.stage_chain_surface(image+extent,block);
+        check(journal.size()==2 && journal.bytes()==extent+tile);
+        journal.commit();
+        std::vector<uint8_t> observed(extent+tile);
+        engine->read(image,observed);
+        check(std::ranges::all_of(std::span(observed).first(extent),[](auto x) { return x==0x17; }));
+        check(std::ranges::equal(std::span(observed).last(tile),block));
+        engine->write(image,std::vector<uint8_t>(observed.size()));
     }
     {
         ScopedWriteSet journal(*engine, mappings, capture, descriptor);

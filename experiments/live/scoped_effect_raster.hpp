@@ -39,7 +39,9 @@ inline void raster_effect(const std::array<ScopedEffectVertex,3>& vertices, cons
     }
     const double top = vertices[0].position[2], bottom = vertices[1].position[2];
     require(bottom == vertices[2].position[2]);
-    std::vector<uint8_t> texture;
+    // Keep an owning result alive when the input provider copies. The
+    // chain provider instead lends the preceding draw's staged pixels.
+    decltype(input(uint64_t{}, size_t{})) texture{};
     if (pixel.textured) {
         // Identity normalized UVs and matching geometry place every sample
         // at a texel center, also for linear filtering. Swizzle is identical.
