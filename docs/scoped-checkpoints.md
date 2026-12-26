@@ -290,3 +290,18 @@ the scoped controller remains neutral.
 A session can load a checkpoint before attaching this input. External
 input cannot be replayed during a failure retry or serialized, so the
 launcher rejects all checkpoint saves with a live channel.
+
+### Interactive indexed presentation
+
+Run `ps5_live --window IMAGE --execute-scoped` with the same mapping,
+shader store and optional checkpoint load arguments used for headless
+execution. The window supplies the shared keyboard pad channel, so omit
+`--pad-stdin` and checkpoint save options. Closing the window cancels
+execution. Existing scoped execution limits still apply.
+
+Only a completed indexed flip supplies a display texture. The presenter
+reads the selected BGRA8Unorm texture on the same unified-memory device
+after guest writes and flip retirement. Offscreen attachments never go
+to the window. A later blank flip clears the view. The initial
+non-indexed submission has no presentation texture. Window drawable
+completion is separate from the guest flip counter.

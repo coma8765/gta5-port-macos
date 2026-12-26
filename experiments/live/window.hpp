@@ -22,12 +22,14 @@ inline services::Pad::Input window_pad_input(uint32_t buttons) {
     return input;
 }
 
-// Packed Metal buffer shared with the validated guest writeback. The
-// presenter must retain the lease until its own command buffer completes.
+// Exactly one lease from the validated guest writeback: a packed RGBA8
+// Metal buffer or a readable BGRA8Unorm texture. Hold it through completion.
 struct DisplayFrame {
     std::shared_ptr<const void> buffer;
     size_t offset{};
     uint32_t width{}, height{};
+    std::shared_ptr<const void> texture{};
+    bool blank{};
 };
 struct Window {
     std::shared_ptr<macos::PadChannel> pad = std::make_shared<macos::PadChannel>();
@@ -48,5 +50,5 @@ struct Window {
     virtual void present(DisplayFrame, uint32_t sequence, uint64_t guest_us, uint64_t gpu_us) = 0;
     virtual ~Window() = default;
 };
-int run_window(std::function<int(Window&)> launch);
+int run_window(std::function<int(Window&)> launch, bool indexed = false);
 }

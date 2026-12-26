@@ -1,4 +1,5 @@
 #include "scoped_indexed.hpp"
+#include "indexed_texture_lease.hpp"
 #include "scoped_mip.hpp"
 #include <cmath>
 #include "gpu/metal/metal_blend.hpp"
@@ -302,12 +303,15 @@ struct Pipeline {
 }
 
 std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
-                                          std::span<const ScopedIndexedDraw> draws) {
+                                          std::span<const ScopedIndexedDraw> draws,
+                                          IndexedPresentation* display) {
     validate(width, height, draws);
     @autoreleasepool {
         @try {
             static const Pipeline pipeline;
-            auto target = pipeline.texture(MTLPixelFormatBGRA8Unorm, width, height, MTLTextureUsageRenderTarget);
+            MTLTextureUsage usage = MTLTextureUsageRenderTarget;
+            if (display) usage |= MTLTextureUsageShaderRead;
+            auto target = pipeline.texture(MTLPixelFormatBGRA8Unorm, width, height, usage);
             std::vector<uint8_t> pixels(size_t(width) * height * 4);
             for (size_t i = 0; i < draws.size(); ++i) @autoreleasepool {
                 pipeline.render(target, draws[i], i == 0);
@@ -318,6 +322,7 @@ std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
                 if (!i) for (size_t a = 3; a < pixels.size(); a += 4)
                     require(pixels[a] == 255, "incomplete_indexed_coverage");
             }
+            if (display) retain_indexed_texture(*display,display->address,target);
             return pixels;
         } @catch (NSException*) {
             throw std::runtime_error("indexed_metal_exception");

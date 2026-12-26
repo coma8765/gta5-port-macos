@@ -9,6 +9,7 @@
 #include <string_view>
 
 using namespace ps5::gpu;
+void check_display(const IndexedPresentation&, std::span<const uint8_t>);
 namespace {
 struct Vertex {
     std::array<float, 4> uv{0, 0, 1, 1};
@@ -62,7 +63,21 @@ int main() try {
     tinted[3 * sizeof(Vertex) + 35] = 254;
     reject_translucent({indices, tinted, identity, controls, red});
 
-    const auto pixels = render_scoped_indexed(width, height, draws);
+    IndexedPresentation display{0x10000,width,height,{}};
+    const auto pixels = render_scoped_indexed(width, height, draws, &display);
+    if (!display.texture || display.selects(0x20000)) throw std::runtime_error("invalid display selection");
+    check_display(display,pixels);
+    auto reject_lease = [&](IndexedPresentation request, uint64_t target, uint32_t w) {
+        try { request.retain(target,w,height,display.texture); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "invalid_indexed_display_texture") return;
+            throw;
+        }
+        throw std::runtime_error("accepted mismatched display texture");
+    };
+    reject_lease(display,display.address,width);
+    reject_lease({display.address,width,height,{}},display.address+4,width);
+    reject_lease({display.address,width,height,{}},display.address,width+1);
     if (!indexed_rgb_varies(pixels)) throw std::runtime_error("missed two-color flip");
     if (pixels.size() != width * height * 4) throw std::runtime_error("indexed_extent");
     for (size_t i = 0; i < width * height; ++i) {

@@ -37,7 +37,7 @@ inline ScopedSyncResult execute_scoped_indexed_stream(cpu::Engine& engine, const
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned,
         const services::ScopedVm& vm, const ScopedRegisterHistory& history, const char* store,
-        auto&& counter, bool& presented, bool* varied) try {
+        auto&& counter, bool& presented, bool* varied, gpu::IndexedPresentation* display_request) try {
     const auto* registration = video.registration(1);
     if (!registration) throw std::runtime_error("missing_offscreen_display_bounds");
     const auto attr = std::bit_cast<std::array<uint32_t,20>>(registration->attribute);
@@ -70,9 +70,12 @@ inline ScopedSyncResult execute_scoped_indexed_stream(cpu::Engine& engine, const
         const auto path = std::filesystem::path(store) / scoped_shader_key(original);
         if (!extended || !std::filesystem::is_directory(path))
             throw std::runtime_error("missing_indexed_stream_pack");
+        if (display_request) *display_request = {address,display.width,display.height,{}};
         const auto rendered = gpu::execute_indexed_chain(capture,plan,address,[&](auto draws,auto current) {
-            return gpu::replay_indexed_batch(capture,original,draws,current,path.c_str());
+            return gpu::replay_indexed_batch(capture,original,draws,current,path.c_str(),display_request);
         });
+        if (display_request && !display_request->texture)
+            throw std::runtime_error("missing_indexed_display_texture");
         const auto ticks = counter();
         const auto result = commit_scoped_chain(engine,mappings,vm,registers,capture,plan,
                                                 rendered.writes,descriptor,clock_ticks,address);

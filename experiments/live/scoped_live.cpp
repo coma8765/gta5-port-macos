@@ -1,5 +1,6 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_live.hpp"
+#include "window.hpp"
 #include "runtime/additional_services.hpp"
 #include "scoped_stream.hpp"
 #include "scoped_sync.hpp"
@@ -138,7 +139,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity,
-             services::Pad::Source input) {
+             services::Pad::Source input, Window* window) {
     using scoped_detail::check;
     services::ScopedVm vm;
     services::ScopedDirect direct;
@@ -242,10 +243,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     Session session(engine, threads, 100000, 100'000'000,
                     std::chrono::steady_clock::now() + std::chrono::seconds(360));
     // Session::dispatch can execute many budget slices between services.
+    std::atomic_bool closed{};
     std::jthread cancel([&](std::stop_token stop) {
-        while (!stop.stop_requested() && !interrupted)
+        while (!stop.stop_requested() && !interrupted && !(window && window->closed))
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        if (interrupted) engine.cancel();
+        if (interrupted || (window && window->closed)) {
+            closed = true;
+            engine.cancel();
+        }
     });
     const auto& image = plan.modules.front();
     ScopedSchedule schedule(session, kernel, {main_thread, scoped_fs, top - scoped_stack_size, top, false},
@@ -253,7 +258,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // Retain only the busiest caller in the last completed 4096-call
     // window. This bounds diagnostic storage regardless of session length.
     std::unordered_map<uint64_t, unsigned> recent;
-    unsigned window = 0;
+    unsigned dispatch_window = 0;
     std::optional<Event> pending;
     bool initialized = false;
     // Only the loader and immutable callback targets are rebuilt. All mutable
@@ -267,7 +272,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto state = [&](checkpoint::Archive& ar) {
         engine.checkpoint_state(ar);
         ar.resume_clock();
-        ar(progress, pending, initialized, workers, schedule, recent, window,
+        ar(progress, pending, initialized, workers, schedule, recent, dispatch_window,
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
@@ -336,9 +341,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (progress.stream) progress.stream->retire();
         return true;
     };
+    uint32_t window_sequence = 0;
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
-    while (!interrupted) {
+    while (!interrupted && !closed) {
         if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized) || options.before_event == progress.events + 1)) {
@@ -352,7 +358,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
-        auto event = pending ? std::move(*pending) : schedule.next(allowed, &interrupted);
+        auto event = pending ? std::move(*pending) : schedule.next(allowed, window ? &closed : &interrupted);
         pending.reset();
         // Guest CPU instructions may signal the label on the way to this
         // trap. Keep the trap pending until retirement and checkpointing.
@@ -447,13 +453,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         progress.caller = std::bit_cast<uint64_t>(bytes);
         schedule.validate(progress.caller);
         ++recent[progress.caller];
-        if (++window == 4096) {
+        if (++dispatch_window == 4096) {
             const auto top_site = std::max_element(recent.begin(), recent.end(),
                 [](auto a, auto b) { return a.second < b.second || (a.second == b.second && a.first > b.first); });
             progress.busiest_return = top_site->first;
             progress.busiest_count = top_site->second;
-            progress.window_end += window;
-            window = 0;
+            progress.window_end += dispatch_window;
+            dispatch_window = 0;
             recent.clear();
         }
         const bool worker_tail = thread != main_thread && !bridge.active() &&
@@ -556,7 +562,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     release_only = words[i] == 0xc0064900;
                 if (release_only && words.size() >= 8 && words[words.size() - 6] == 0x42000000u)
                     release_only = false; // terminal interrupt requires graphics event delivery
-                bool deferred = false;
+                gpu::IndexedPresentation display_request;
+                bool deferred = false, blank = false;
                 if (compute && matches_scoped_volume(capture)) {
                     if (waiting) throw std::runtime_error("pending_compute_limit");
                     ScopedVolumeJob job(engine,mappings,shaders,std::move(capture),descriptor,
@@ -593,7 +600,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             bool presented = false;
                             result = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
                                 capture, descriptor, clock_ticks, owned_shader, vm, history, options.shader_store, [&] { return counter.read(); },
-                                   presented, options.varied ? &varied_flip : nullptr);
+                                   presented, options.varied ? &varied_flip : nullptr, window ? &display_request : nullptr);
                             if (presented) {
                                 ++progress.indexed_flips;
                                 session.begin_scoped_flip_interval();
@@ -601,7 +608,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         } else if (!video.fresh_graphics()) {
                             graphics = true;
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
-                                capture, descriptor, clock_ticks, owned_shader, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
+                                capture, descriptor, clock_ticks, owned_shader, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm,
+                                window ? &display_request : nullptr);
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
                         } else {
@@ -619,7 +627,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             graphics = true;
                         }
                     }
-                    if (result.blank_flip) video.retire_blank(counter.read());
+                    if (result.blank_flip) { video.retire_blank(counter.read()); blank = true; }
                     progress.retired_releases += result.releases;
                     progress.retired_dma += result.dma;
                     progress.retired_waits += result.waits;
@@ -636,6 +644,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     ++progress.retired_submissions;
                     if (!compute) history.retire();
                     if (progress.stream) progress.stream->retire();
+                    // A texture alone cannot authorize presentation. Both execution
+                    // paths have now committed guest writes and retired the flip.
+                    if (window && display_request.texture)
+                        window->present({{},0,display_request.width,display_request.height,
+                                         std::move(display_request.texture)},
+                                        ++window_sequence,0,0);
+                    else if (window && blank && window_sequence)
+                        window->present({.blank=true},++window_sequence,0,0);
                 }
                 value = 0;
             } else if (pc >= web_model_end && pc < extended_end) {
@@ -1098,8 +1114,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 
 int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
-                    services::Pad::Source input) {
-    if (bool(input) != options.pad_stdin || (input && options.save)) return 2;
+                    services::Pad::Source input, Window* window) {
+    if ((window && options.pad_stdin) || bool(input) != (options.pad_stdin || window) ||
+        (input && options.save)) return 2;
     Progress progress;
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
@@ -1160,7 +1177,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         try {
-            execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish(), std::move(input));
+            execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish(), std::move(input), window);
         } catch (...) {
             // A pending capture must not hide the execution failure.
             try { if (progress.stream) progress.stream->finish(); }
@@ -1178,6 +1195,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
     } catch (const std::exception& error) {
         progress.executed = engine && engine->began_execution();
         progress.print(error.what());
+        if (window && window->closed && std::string_view(error.what()) == "cancelled") return 0;
     }
     if (options.observe) progress.report_trace();
     if (options.failure && progress.executed && progress.events && !interrupted) {
@@ -1188,7 +1206,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         retry.before_event = progress.events;
         retry.expected_prefix = progress.previous_prefix;
         engine.reset();
-        return run_scoped_live(source, interrupted, retry, {});
+        return run_scoped_live(source, interrupted, retry, {}, nullptr);
     }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;

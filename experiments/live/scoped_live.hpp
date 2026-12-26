@@ -6,6 +6,7 @@
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
+struct Window;
 struct Checkpoints {
     const char *load{}, *save{}, *capture{}, *gpu_directory{}, *shader_store{};
     std::string_view nid;
@@ -56,5 +57,5 @@ struct Checkpoints {
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
-int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, services::Pad::Source);
+int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, services::Pad::Source, Window*);
 }

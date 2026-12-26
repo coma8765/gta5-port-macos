@@ -49,7 +49,8 @@ inline void check_indexed_stage(const gpu::SubmissionCapture& capture, cpu::Engi
 inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
-        auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm) {
+        auto&& owned, auto&& counter, bool* varied, const services::ScopedVm& vm,
+        gpu::IndexedPresentation* display_request) {
     const auto [draw_offset, copy_offset] = scoped_feedback_offsets(capture);
     ScopedResourceState fresh;
     auto extra = resource_detail::Snapshotter(engine, mappings, capture, shaders, fresh, nullptr)
@@ -123,7 +124,8 @@ inline ScopedSyncResult execute_scoped_indexed(cpu::Engine& engine, const servic
     // Fully opaque first-pass coverage is checked by Metal. Preserve tile
     // padding and mark the fully materialized, uncompressed surface expanded
     // (AnyPS5 Draw.cpp materializeCmaskClearOf).
-    auto linear = gpu::render_scoped_indexed(width, height, inputs);
+    if (display_request) *display_request = {target,width,height,{}};
+    auto linear = gpu::render_scoped_indexed(width, height, inputs, display_request);
     std::vector<uint8_t> tiled(surface.size);
     if (engine.memory().read(target, tiled) != cpu::CopyResult::ok)
         throw std::runtime_error("unreadable_indexed_target");

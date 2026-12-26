@@ -1,4 +1,5 @@
 #pragma once
+#include "indexed_presentation.hpp"
 
 #include <cstdint>
 #include <span>
@@ -26,5 +27,6 @@ inline bool indexed_rgb_varies(std::span<const uint8_t> pixels) {
 // Synchronous UMA rendering of ordered triangle lists. The first draw must
 // cover every pixel opaquely. Returns owned, tightly packed BGRA8 rows.
 std::vector<uint8_t> render_scoped_indexed(uint32_t width, uint32_t height,
-                                          std::span<const ScopedIndexedDraw> draws);
+                                          std::span<const ScopedIndexedDraw> draws,
+                                          IndexedPresentation* display = nullptr);
 }

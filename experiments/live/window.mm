@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include "window.hpp"
+#include "window_shader.hpp"
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -16,25 +17,10 @@ uint64_t ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
 
-// The same packed RGBA8 allocation used for guest writeback is bound as a
-// read-only Metal buffer. No staging texture, CPU downsampling or file I/O.
-constexpr auto program = R"(
-#include <metal_stdlib>
-using namespace metal;
-vertex float4 screen(uint index [[vertex_id]]) {
-    return float4(index == 1 ? 3 : -1, index == 2 ? 3 : -1, 0, 1);
-}
-fragment float4 show(float4 p [[position]], device const uchar4* pixels [[buffer(0)]],
-                     constant uint4& dims [[buffer(1)]]) {
-    uint2 xy = min(uint2(p.xy * float2(dims.xy) / float2(dims.zw)), dims.xy - 1);
-    return float4(float3(pixels[xy.y * dims.x + xy.x].rgb) / 255.0, 1.0);
-}
-)";
-
 struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
     CAMetalLayer* layer = [CAMetalLayer layer];
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> pipeline;
+    id<MTLRenderPipelineState> pipeline, texture_pipeline;
     dispatch_queue_t encoder = dispatch_queue_create("live.display", DISPATCH_QUEUE_SERIAL);
     dispatch_semaphore_t slots = dispatch_semaphore_create(2);
     std::atomic<uint64_t> submitted{}, shown{}, dropped{}, failed{}, completed{};
@@ -47,7 +33,7 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
     uint64_t first_ns{};
 
 
-    bool setup(NSSize size) {
+    bool setup(NSSize size, bool indexed) {
         auto device = MTLCreateSystemDefaultDevice();
         queue = [device newCommandQueue];
         layer.device = device;
@@ -56,15 +42,19 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         layer.maximumDrawableCount = 3;
         layer.allowsNextDrawableTimeout = YES;
         NSError* error = nil;
-        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:program] options:nil error:&error];
+        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:window_shader] options:nil error:&error];
         if (!lib || !queue) { NSLog(@"Display setup failed %@", error); return false; }
         auto desc = [MTLRenderPipelineDescriptor new];
         desc.vertexFunction = [lib newFunctionWithName:@"screen"];
         desc.fragmentFunction = [lib newFunctionWithName:@"show"];
         desc.colorAttachments[0].pixelFormat = layer.pixelFormat;
         pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-        if (!pipeline) NSLog(@"Display pipeline failed %@", error);
-        return pipeline != nil;
+        if (!pipeline) { NSLog(@"Display pipeline failed %@", error); return false; }
+        if (!indexed) return true;
+        desc.fragmentFunction = [lib newFunctionWithName:@"showTexture"];
+        texture_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (!texture_pipeline) NSLog(@"Texture display pipeline failed %@", error);
+        return texture_pipeline != nil;
     }
 
     void present(DisplayFrame frame, uint32_t seq, uint64_t cpu, uint64_t gpu) override {
@@ -88,9 +78,22 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
 
     bool encode(const DisplayFrame& frame) {
         const auto begin = ns();
+        if (frame.blank ? (frame.buffer || frame.texture || frame.offset || frame.width || frame.height)
+                        : (!frame.width || !frame.height || bool(frame.buffer) == bool(frame.texture))) {
+            ++failed; return false;
+        }
         auto buffer = (__bridge id<MTLBuffer>)frame.buffer.get();
-        if (!buffer || buffer.device != layer.device || !frame.width || !frame.height ||
-            frame.offset > buffer.length || frame.width > (buffer.length - frame.offset) / frame.height / 4) {
+        auto texture = (__bridge id<MTLTexture>)frame.texture.get();
+        if (texture) {
+            if (!texture_pipeline || frame.offset || texture.device != layer.device ||
+                texture.textureType != MTLTextureType2D || texture.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+                texture.width != frame.width || texture.height != frame.height || texture.sampleCount != 1 ||
+                texture.framebufferOnly || texture.storageMode == MTLStorageModeMemoryless ||
+                !(texture.usage & MTLTextureUsageShaderRead)) {
+                ++failed; return false;
+            }
+        } else if (buffer && (buffer.device != layer.device || frame.offset > buffer.length ||
+                   frame.width > (buffer.length - frame.offset) / frame.height / 4)) {
             ++failed; return false;
         }
         if (closed || !visible) { ++dropped; return false; }
@@ -101,19 +104,23 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         if (!drawable) { ++dropped; return false; }
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
-        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].loadAction = frame.blank ? MTLLoadActionClear : MTLLoadActionDontCare;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,1);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         auto command = [queue commandBuffer];
         auto render = [command renderCommandEncoderWithDescriptor:pass];
         if (!render) { ++failed; return false; }
-        const uint32_t dims[]{frame.width, frame.height, uint32_t(drawable.texture.width), uint32_t(drawable.texture.height)};
-        [render setRenderPipelineState:pipeline];
-        [render setFragmentBuffer:buffer offset:frame.offset atIndex:0];
-        [render setFragmentBytes:dims length:sizeof(dims) atIndex:1];
-        [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (!frame.blank) {
+            const uint32_t dims[]{frame.width, frame.height, uint32_t(drawable.texture.width), uint32_t(drawable.texture.height)};
+            [render setRenderPipelineState:(texture ? texture_pipeline : pipeline)];
+            if (texture) [render setFragmentTexture:texture atIndex:0];
+            else [render setFragmentBuffer:buffer offset:frame.offset atIndex:0];
+            [render setFragmentBytes:dims length:sizeof(dims) atIndex:1];
+            [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
         [render endEncoding];
         auto owner = shared_from_this();
-        auto lease = frame.buffer;
+        auto lease = frame.texture ? frame.texture : frame.buffer;
         [drawable addPresentedHandler:^(id<MTLDrawable> d) {
             if (d.presentedTime > 0 && ++owner->shown == 1) {
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -236,7 +243,7 @@ constexpr std::array<unsigned,128> keymap = [] {
 @end
 
 namespace ps5::runtime::live_profile {
-int run_window(std::function<int(Window&)> launch) {
+int run_window(std::function<int(Window&)> launch, bool indexed) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -254,13 +261,13 @@ int run_window(std::function<int(Window&)> launch) {
         // Keep the layer at window size while bounding display bandwidth on
         // Retina panels. This affects only the preview, never guest pixels.
         const auto preview = std::min(width, 960.);
-        if (!state->setup(NSMakeSize(preview,preview*9/16))) return 2;
+        if (!state->setup(NSMakeSize(preview,preview*9/16), indexed)) return 2;
         state->layer.magnificationFilter = kCAFilterNearest;
         auto box = NSMakeRect(0,0,width,height+54);
         NSWindow* __attribute__((objc_precise_lifetime)) win = [[NSWindow alloc] initWithContentRect:box styleMask:NSWindowStyleMaskTitled |
             NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO screen:screen];
         win.releasedWhenClosed = NO;
-        win.title = @"Animal Well   •   Interactive Metal";
+        win.title = indexed ? @"Interactive Metal" : @"Animal Well   •   Interactive Metal";
         auto view = [[LiveView alloc] initWithFrame:box];
         view->state = state;
         view.wantsLayer = YES;

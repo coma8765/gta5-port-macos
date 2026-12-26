@@ -410,7 +410,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     using ps5::runtime::LiveMode;
     if (argc >= 3 && std::string_view(argv[2]) == "--execute-scoped") {
         ps5::runtime::live_profile::Checkpoints options;
-        if (!options.parse(argc, argv)) {
+        if (!options.parse(argc, argv) || (window && (options.pad_stdin || options.save))) {
             std::cerr << "usage: ps5_live IMAGE --execute-scoped [--pad-stdin] [--extended-mappings] [--shader-store ABS_DIR] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
                          "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
                          "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
@@ -421,6 +421,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
         }
         std::signal(SIGINT, interrupt);
         ps5::services::Pad::Source input;
+        if (window) input = ps5::macos::pad_source(window->pad);
         if (options.pad_stdin) {
             input = ps5::macos::pad_source(STDIN_FILENO);
             if (!input) return 2;
@@ -431,7 +432,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             print(blocked);
             return 1;
         }
-        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, options, std::move(input));
+        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, options, std::move(input), window);
     }
     ps5::runtime::live_profile::GpuLaunch launch;
     ps5::runtime::live_profile::RealtimeOptions realtime_config;
@@ -631,7 +632,7 @@ int main(int argc, char** argv) {
         std::move(argv + 2, argv + argc + 1, argv + 1);
         return ps5::runtime::live_profile::run_window([&](auto& window) {
             return launch_live(argc - 1, argv, &window);
-        });
+        }, argc >= 4 && std::string_view(argv[2]) == "--execute-scoped");
     }
     return launch_live(argc, argv, nullptr);
 }

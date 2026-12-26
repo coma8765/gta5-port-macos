@@ -1,4 +1,5 @@
 #pragma once
+#include "indexed_presentation.hpp"
 
 #include "gpu/compiled_draw.hpp"
 #include "gpu/metal/ordered_frame.hpp"
@@ -158,7 +159,7 @@ struct IndexedPassResult {
 };
 IndexedPassResult replay_indexed_batch(const SubmissionCapture&, std::span<const uint8_t> identity,
                                        std::span<const IndexedBatchItem>, std::span<const Snapshot>,
-                                       const char* pack);
+                                       const char* pack, IndexedPresentation* display = nullptr);
 IndexedPassResult replay_indexed_draw(const SubmissionCapture&, std::span<const uint8_t> original,
                                      const IndexedDrawStep&, std::span<const Snapshot>, const char* pair,
                                      std::optional<IndexedStreamPosition> position = {});

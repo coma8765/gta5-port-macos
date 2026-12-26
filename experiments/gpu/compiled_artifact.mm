@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "compiled_artifact.hpp"
+#include "indexed_texture_lease.hpp"
 #include "scoped_mip.hpp"
 #include "gpu/indexed_raster.hpp"
 #include "gpu/indexed_streams.hpp"
@@ -2941,7 +2942,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
     return result;
 }
 
-id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s) {
+id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s, bool present = false) {
     MTLPixelFormat format;
     switch (s.format) {
     case IndexedSurfaceFormat::bgra8_unorm: format = MTLPixelFormatBGRA8Unorm; break;
@@ -2957,6 +2958,7 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     }
     d.storageMode = MTLStorageModeShared;
     d.usage = s.target ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
+    if (present) d.usage |= MTLTextureUsageShaderRead;
     auto t = [device newTextureWithDescriptor:d];
     if (!t || s.linear.size() != size_t(s.width)*s.height*4) fail("indexed_surface_allocation");
     [t replaceRegion:MTLRegionMake2D(0,0,s.width,s.height) mipmapLevel:0 slice:0
@@ -3012,7 +3014,7 @@ id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,
 namespace {
 IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::span<const uint8_t> original,
         std::span<const IndexedBatchItem> items, std::span<const Snapshot> current, const char* path,
-        bool single_pair) {
+        bool single_pair, IndexedPresentation* display = nullptr) {
     @autoreleasepool {
         if (items.empty() || !items.front().draw) fail("empty_indexed_pass");
         auto device = MTLCreateSystemDefaultDevice();
@@ -3028,7 +3030,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             };
             return overlaps(target.address,target.bytes) || overlaps(target.key_address,target.key_bytes);
         });
-        auto output = indexed_texture_uma(device,target);
+        const bool present = display && display->selects(target.address);
+        auto output = indexed_texture_uma(device,target,present);
         auto queue = [device newCommandQueue];
         auto commands = [queue commandBuffer];
         if (!commands) fail("indexed_pipeline_setup");
@@ -3180,14 +3183,17 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             std::memcpy(&value,pixels.data()+i,4);
             colors.insert(value & mask);
         }
-        return {indexed_writeback(target,pixels),changed,colors.size()};
+        auto writes = indexed_writeback(target,pixels);
+        if (present) retain_indexed_texture(*display,target.address,output);
+        return {std::move(writes),changed,colors.size()};
     }
 }
 }
 
 IndexedPassResult replay_indexed_batch(const SubmissionCapture& capture, std::span<const uint8_t> identity,
-        std::span<const IndexedBatchItem> items, std::span<const Snapshot> memory, const char* pack) {
-    return render_indexed_batch(capture,identity,items,memory,pack,false);
+        std::span<const IndexedBatchItem> items, std::span<const Snapshot> memory, const char* pack,
+        IndexedPresentation* display) {
+    return render_indexed_batch(capture,identity,items,memory,pack,false,display);
 }
 
 IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::span<const uint8_t> original,
