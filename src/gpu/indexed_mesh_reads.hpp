@@ -3,22 +3,32 @@
 #include "gpu/indexed_sampler_constants.hpp"
 #include <cstring>
 
-namespace ps5::runtime::live_profile::resource_detail {
+#include "gpu/submission.hpp"
+
+namespace ps5::gpu {
+inline std::optional<BufferRange> mesh_vertex_range(const std::array<Word,4>& v) {
+    const Address base = v[0] | (Address(v[1] & 65535) << 32);
+    const uint64_t bytes = uint64_t(v[2])*16;
+    if (v[3]!=0x5204 || v[1]>>16!=16 || !base || base%4 || !bytes ||
+        bytes>max_submission_bytes || base>(Address{1}<<48)-bytes) return {};
+    return BufferRange{base,size_t(bytes)};
+}
+
 // Observe only loads rooted in the registered merged program's user SGPRs.
 // Walk the fall-through side of an EXECZ guard up to its join. This plans
 // possible reads, never branch outcomes or GPU execution. Stop on an
 // unfamiliar instruction rather than searching for load-like words.
 template<class Read>
-void mesh_scalar_reads(std::span<const gpu::Word> code, std::span<const gpu::Word> users, Read read) {
-    using gpu::Word;
-    using gpu::Address;
+void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, Read read) {
     if (users.size() > 32) return;
     std::array<std::optional<Word>,108> values{};
-    std::bitset<108> original, pending;
+    std::bitset<108> original, pending, masked, table_offset;
     for (size_t i = 0; i < users.size(); ++i) original.set(i+8);
     auto invalidate = [&](Word dst, Word width) {
         for (Word i = dst; i < dst+width && i < values.size(); ++i) {
             original.reset(i);
+            masked.reset(i);
+            table_offset.reset(i);
             values[i].reset();
         }
     };
@@ -29,7 +39,7 @@ void mesh_scalar_reads(std::span<const gpu::Word> code, std::span<const gpu::Wor
             // V_ADD_NC_U32 with a register operand.
             if ((x>>25)==37 && (x&511)<128) continue;
             if ((x>>25)==62 && (x&511)==249) return; // SDWA can replace a scalar pair.
-            const auto n = gpu::sampler_detail::vector_words(x);
+            const auto n = sampler_detail::vector_words(x);
             if (!n || n-1 > end-pc) return;
             pc += n-1;
             if ((x >> 25) == 62) invalidate(106,2);
@@ -66,11 +76,19 @@ void mesh_scalar_reads(std::span<const gpu::Word> code, std::span<const gpu::Wor
                     address > (Address{1}<<48)-delta-width*4) return;
                 const auto data = read(address+delta,width*4);
                 if (data.size() != width*4) return;
+                const bool descriptor = width==4 && offset<108 && table_offset[offset];
                 invalidate(dst,width);
                 for (Word i=0; i<width; ++i) {
                     Word v;
                     std::memcpy(&v,data.data()+4*i,4);
                     values[dst+i] = v;
+                }
+                // Only follow V# records selected via (selector & 31) << 4.
+                // read() may coalesce the source snapshot. Copy all words first.
+                if (descriptor) {
+                    const auto range = mesh_vertex_range({*values[dst],*values[dst+1],
+                                                          *values[dst+2],*values[dst+3]});
+                    if (range) read(range->address,range->bytes);
                 }
             } else invalidate(dst,width);
             for (Word i=dst; i<dst+width; ++i) pending.set(i);
@@ -113,8 +131,13 @@ void mesh_scalar_reads(std::span<const gpu::Word> code, std::span<const gpu::Wor
             if (op==14) derived = *values[a] & (b-128);
             if (op==30) derived = *values[a] << ((b-128)&31);
         }
+        const bool selected = derived && op==30 && b==132 && masked[a];
         invalidate(dst,width);
-        if (dst<values.size()) values[dst]=derived;
+        if (dst<values.size()) {
+            values[dst]=derived;
+            masked[dst]=derived && op==14 && b==159;
+            table_offset[dst]=selected;
+        }
     }
 }
 }

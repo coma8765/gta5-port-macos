@@ -3,7 +3,7 @@
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
 #include "scoped_extra_inputs.hpp"
-#include "scoped_mesh_reads.hpp"
+#include "gpu/indexed_mesh_reads.hpp"
 #include "scoped_shader_key.hpp"
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
@@ -846,7 +846,7 @@ class Snapshotter {
                 if (it == state.sh.end()) return;
                 users[i] = it->second;
             }
-            mesh_scalar_reads(entry->second,Words(users).first(words),[&](Address a,size_t n) {
+            gpu::mesh_scalar_reads(entry->second,Words(users).first(words),[&](Address a,size_t n) {
                 return fetch(a,n);
             });
         }

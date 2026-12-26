@@ -2,6 +2,8 @@
 
 #include "gpu/shader/graphics_users.hpp"
 #include <algorithm>
+#include <array>
+#include <cstddef>
 
 namespace ps5::gpu {
 struct IndexedMeshPlan {
@@ -75,5 +77,49 @@ inline IndexedMeshPlan indexed_mesh_plan(const IndexedDrawStep& draw) {
     const bool last = register_value(draw.registers,0xa205).value_or(0) & (1u<<19);
     return {input,accepted,vertices,capacity,maximum,((threads + wave - 1) / wave) * wave,
             lds,last ? output : 0u,item,output + 1,perPrimitive};
+}
+
+struct IndexedMeshLimits {
+    Word x, y, z, total, threads;
+};
+
+struct IndexedMeshDispatch {
+    std::array<Word,3> groups, local;
+    std::array<Word,6> push;
+    static constexpr std::size_t push_offset = 104; // byte offset in the pipeline push block
+};
+
+// Direct automatic draws only. See AnyPS5 7251c7a8 Graphics/src/Draw.cpp
+// (MeshGridFor and mesh push constants). The compiled entry supplies the
+// physical local size, which can differ from the guest subgroup allocation.
+inline IndexedMeshDispatch indexed_mesh_dispatch(const IndexedDrawStep& draw,
+                                                 std::array<Word,3> local,
+                                                 IndexedMeshLimits limits) {
+    const auto mesh = indexed_mesh_plan(draw);
+    const auto& p = draw.indices;
+    const auto base = register_value(draw.registers,0xc24a);
+    if (!base || *base > INT32_MAX || !generic_draw_range(p.count,*base) ||
+        register_value(draw.registers,0xc24b).value_or(0))
+        throw Error{"invalid_mesh_draw",p.draw_offset};
+
+    Word available = limits.threads;
+    for (auto n : local) {
+        if (!n || n > available) throw Error{"invalid_mesh_local_size",p.draw_offset};
+        available /= n;
+    }
+    if (!limits.x || p.instances > limits.y)
+        throw Error{"invalid_mesh_grid",p.draw_offset};
+    const bool strip = mesh.inputPrimitive == Word(PrimitiveTopology::triangle_strip);
+    const Word primitives = strip ? p.count - 2 : p.count / 3;
+    auto ceil_div = [](Word n, Word d) { return (n - 1) / d + 1; };
+    const Word groups = ceil_div(primitives,mesh.primitivesPerGroup);
+    // A multi-layer grid encodes the layer stride in the high 16 bits
+    // of push word three. A single layer needs no stride.
+    const Word layers = groups <= limits.x ? 1 : ceil_div(groups,std::min(limits.x,0xffffu));
+    const Word columns = ceil_div(groups,layers);
+    if (layers > limits.z || columns > limits.total / p.instances / layers)
+        throw Error{"invalid_mesh_grid",p.draw_offset};
+    const Word stride = layers == 1 ? 0 : columns;
+    return {{columns,p.instances,layers},local,{p.count,*base,0,stride<<16,0,0}};
 }
 }

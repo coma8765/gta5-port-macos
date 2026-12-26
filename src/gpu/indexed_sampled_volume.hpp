@@ -1,0 +1,72 @@
+#pragma once
+
+#include "gpu/dcc.hpp"
+#include "gpu/guest_surface_write.hpp"
+#include "gpu/indexed_stream.hpp"
+
+namespace ps5::gpu {
+struct IndexedSampledVolume {
+    Word width, height, depth;
+    std::vector<uint8_t> linear;
+};
+
+// AnyPS5 7251c7a8 TextureDetile.comp equationOffset, thin R64KBX
+// equation 27 for eight-byte texels. guest_surface_offset handles the
+// in-block XY bits. Y6 and Z0..3 additionally XOR address bits 11..8.
+inline std::size_t indexed_volume_offset(TiledSurface slice, Word x, Word y, Word z) {
+    const Word z_xor = ((z & 1) << 11) | ((z & 2) << 9) | ((z & 4) << 7) | ((z & 8) << 5);
+    return z*slice.size + (guest_surface_offset(slice,x,y) ^ z_xor ^ ((y & 64) << 5));
+}
+
+inline std::vector<uint8_t> indexed_volume_linear(TiledSurface slice, Word depth,
+                                                   DccCaptureRanges ranges,
+                                                   std::span<const Snapshot> memory) {
+    const auto width = slice.width, height = slice.height;
+    if (width > 2048 || height > 2048 || !depth || depth > 2048 ||
+        ranges.bytes > indexed_range_payload_limit ||
+        slice != color_tiles(ranges.address,width,height,TiledPixelFormat::rgba16_float))
+        throw Error{"unsupported_rgba16_volume",0};
+    const auto expected = rgba16_dcc_planes(ranges.address,ranges.key_address,width,height,depth);
+    if (ranges.bytes != expected.bytes || ranges.key_bytes != expected.key_bytes)
+        throw Error{"invalid_dcc_range",0,ranges.key_address,ranges.key_bytes};
+    const auto color = resource_range(ranges.address,ranges.bytes,memory);
+    const auto keys = resource_range(ranges.key_address,ranges.key_bytes,memory);
+    const auto key = keys.front();
+    if (!std::ranges::all_of(keys,[key](uint8_t k) { return k == key; }))
+        throw Error{"mixed_dcc_keys",0,ranges.key_address,ranges.key_bytes,"resource"};
+
+    // DccMetadata.cpp ByteKeys, FillDccClear and ExpandSingleBlocks.
+    // The verified descriptor has DCC_ALPHA_ON_MSB and identity selectors.
+    std::array<uint8_t,8> clear{};
+    if (key != 0xff && key != 0x10) {
+        if (key & 0x3f) throw Error{"unsupported_dcc_key",0,ranges.key_address,ranges.key_bytes,"resource"};
+        if (key & 0x80) clear[1] = clear[3] = clear[5] = 0x3c;
+        if (key & 0x40) clear[7] = 0x3c;
+    }
+    std::vector<uint8_t> out(size_t(width)*height*depth*8);
+    auto dst = out.data();
+    for (Word z = 0; z < depth; ++z) {
+        for (Word y = 0; y < height; ++y) {
+            for (Word x = 0; x < width; ++x) {
+                const auto offset = indexed_volume_offset(slice,x,y,z);
+                const auto* src = key == 0xff ? color.data()+offset :
+                    key == 0x10 ? color.data()+(offset & ~size_t{255}) : clear.data();
+                std::memcpy(dst,src,8);
+                dst += 8;
+            }
+        }
+    }
+    return out;
+}
+
+inline IndexedSampledVolume indexed_sampled_volume(std::span<const Word,8> d,
+                                                   std::span<const Snapshot> memory) {
+    if (d[3] != 0xa1b00fac) throw Error{"unsupported_rgba16_volume",0};
+    const auto ranges = rgba16_dcc_sample_ranges(d);
+    const Word width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);
+    const Word height = 1 + (d[2] >> 14);
+    const Word depth = 1 + d[4];
+    const auto slice = color_tiles(ranges.address,width,height,TiledPixelFormat::rgba16_float);
+    return {width,height,depth,indexed_volume_linear(slice,depth,ranges,memory)};
+}
+}

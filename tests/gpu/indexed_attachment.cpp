@@ -1,5 +1,6 @@
 #include "../../experiments/gpu/indexed_attachment.hpp"
 #include "../../experiments/gpu/indexed_execution.hpp"
+#include "gpu/indexed_mesh_targets.hpp"
 
 #include <cstring>
 #include <map>
@@ -151,6 +152,87 @@ void wide() {
     reject(draw(cx),"unsupported_dcc_capture");
 }
 
+void mesh_targets() {
+    constexpr Word depth = 3, width = 65, height = 33;
+    constexpr size_t bytes = 65536 * depth;
+    Context cx{{0x2d5,0x2030},{0x1ff,70},{0x29b,2},{0x2ce,5},{0x2ab,7},
+               {0x200,0},{0x203,0x10},{0x2f8,0},{0x8e,0xff},{0x8f,0xff},{0x1c5,0x44},
+               {0x1e0,0x61010101},{0x1e1,0x20010001}};
+    for (Word slot : {0u,1u}) {
+        const Word stride = 15*slot;
+        for (auto [reg,v] : target(0x10040730,width,height))
+            cx[reg + (reg < 0x390 ? stride : slot)] = v;
+        cx[0x318 + stride] += slot * (bytes >> 8);
+        cx[0x325 + stride] += slot * (bytes >> 16);
+        cx[0x31b + stride] = depth << 13; // Last slice clamped to depth.
+        cx[0x3b8 + slot] = 0x4ec6c000 | (depth-1);
+        cx[0x323 + stride] = cx[0x324 + stride] = 0;
+    }
+    auto step = [](const Context& state) {
+        SubmissionCapture capture{};
+        capture.commands.address = 0x10000;
+        append(capture,state,0);
+        auto& words = capture.commands.words;
+        words.resize(5); // Preserve the CX table, supply mesh UC/SH and an automatic strip.
+        const std::array<Word,4> uc{0x242,6,0x25b,(12u<<9) | 13};
+        Resource table{0x30000,std::vector<uint8_t>(sizeof(uc))};
+        std::memcpy(table.bytes.data(),uc.data(),sizeof(uc));
+        capture.resources.push_back(std::move(table));
+        words.insert(words.end(),{0xc0036400,0x30000,0,0x80000000,2,
+            0xc0017600,0x8b,11u<<19,
+             0xc0002f00,depth,0xc0017a00,0x20000243,0x400,0xc0012d00,4,2});
+        return std::get<IndexedDrawStep>(reduce(capture).steps.front());
+    };
+    const std::vector<uint8_t> pixels(bytes), metadata(bytes/256);
+    std::vector<Snapshot> memory{{color,pixels},{keys,metadata},
+                                 {color+bytes,pixels},{keys+bytes/256,metadata}};
+    const auto both = indexed_mesh_targets(step(cx),memory);
+    check(both.width == width && both.height == height && both.depth == depth &&
+          both.targets.size() == 2 && both.targets[0].additive && !both.targets[1].additive);
+    for (size_t i=0; i<2; ++i) {
+        const auto& t = both.targets[i];
+        check(t.color.address == color+i*bytes && t.color.bytes == bytes && t.write_mask == 15 &&
+              t.keys.address == keys+i*bytes/256 && t.keys.bytes == bytes/256);
+    }
+    auto single = cx;
+    single[0x8e] = single[0x8f] = 15;
+    single[0x1c5] = 4;
+    check(indexed_mesh_targets(step(single),std::span(memory).first(2)).targets.size() == 1);
+    auto denied = [&](const Context& state, std::string_view why) {
+        const auto d = step(state);
+        try { (void)indexed_mesh_targets(d,memory); }
+        catch (const Error& e) {
+            check(e.offset == d.indices.draw_offset && e.reason == why);
+            return;
+        }
+        throw std::runtime_error("invalid mesh targets accepted");
+    };
+    auto changed = [&](Word reg, Word value) {
+        auto bad = cx;
+        bad.at(reg) = value;
+        return bad;
+    };
+    denied(changed(0x8e,0xf0),"unsupported_mesh_color_mask");
+    denied(changed(0x8f,0x7f),"unsupported_mesh_color_mask");
+    denied(changed(0x1c5,4),"unsupported_mesh_color_mask");
+    denied(changed(0x1e1,0x60010401),"unsupported_blend");
+    denied(changed(0x3b1,cx.at(0x3b0)+1),"mesh_target_dimensions");
+    denied(changed(0x3b9,cx.at(0x3b8)-1),"mesh_target_dimensions");
+    denied(changed(0x32a,1),"unsupported_rgba16_volume");
+    denied(changed(0x327,cx.at(0x318)),"mesh_target_alias");
+    denied(changed(0x334,cx.at(0x325)),"mesh_target_alias");
+    auto alias = changed(0x334,cx.at(0x318)+1);
+    alias.at(0x3a9) = cx.at(0x390);
+    denied(alias,"mesh_target_alias");
+    memory.push_back({color+256,std::span(pixels).first(4)});
+    denied(cx,"overlapping_snapshot");
+    memory.pop_back();
+    memory.back().data = std::span(pixels).first(bytes/256+1);
+    denied(cx,"invalid_mesh_snapshot");
+    memory.back().data = std::span(metadata).first(bytes/256-1);
+    denied(cx,"missing_range");
+}
+
 enum class Boundary { adjacent, changed, event, acquire };
 
 void grouping(Boundary boundary) {
@@ -206,6 +288,7 @@ int main() {
     dense();
     packed();
     wide();
+    mesh_targets();
     for (auto boundary : {Boundary::adjacent,Boundary::changed,Boundary::event,Boundary::acquire})
         grouping(boundary);
 }

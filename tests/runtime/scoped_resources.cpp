@@ -25,7 +25,7 @@ void scalar_mesh_inputs() {
     auto observe = [&](auto code, size_t words) {
         std::vector<Access> trace;
         const std::array<Word,4> values{0x102,0x305,0,0};
-        resource_detail::mesh_scalar_reads(code,std::span(users).first(words),
+        gpu::mesh_scalar_reads(code,std::span(users).first(words),
             [&](uint64_t a,size_t n) {
                 trace.emplace_back(a,n);
                 return std::span(reinterpret_cast<const uint8_t*>(values.data()),n);
@@ -35,6 +35,28 @@ void scalar_mesh_inputs() {
     const std::vector<Access> expected{{selectors,8},{table+80,16},{table+32,16}};
     check(observe(loads,4)==expected);
     check(observe(loads,3).empty());
+    const std::array<Word,4> descriptor{0x4000,0x100005,4,0x5204};
+    auto vertices = [&](auto code, auto v) {
+        const std::array<Word,2> indices{2,5};
+        std::vector<Access> reads;
+        gpu::mesh_scalar_reads(code,users,[&](uint64_t a,size_t n) -> std::span<const uint8_t> {
+            if (a==selectors) return {reinterpret_cast<const uint8_t*>(indices.data()),8};
+            if (a==table+80 || a==table+32) return {reinterpret_cast<const uint8_t*>(v.data()),16};
+            reads.emplace_back(a,n);
+            return {};
+        });
+        return reads;
+    };
+    check(vertices(loads,descriptor)==std::vector<Access>(2,{0x500004000ull,64}));
+    for (auto bad : {0u,1u,2u,3u}) {
+        auto v = descriptor;
+        v[bad] = std::array<Word,4>{3,0x200005,UINT32_MAX,0}[bad];
+        check(vertices(loads,v).empty());
+    }
+    auto other = loads;
+    other[3]=0x87148f11;
+    other[7]=0x87168f10;
+    check(vertices(other,descriptor).empty());
     for (Word unsupported : {0xc7000000u, 0x7c0000f9u}) {
         std::vector<Word> wide{unsupported};
         if (unsupported==0x7c0000f9u) wide.push_back(0);

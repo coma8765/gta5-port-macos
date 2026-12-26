@@ -1,4 +1,5 @@
 #include "gpu/indexed_stage_resources.hpp"
+#include "gpu/indexed_sampled_volume.hpp"
 
 #include <bit>
 #include <stdexcept>
@@ -15,11 +16,23 @@ void check(bool condition) {
     if (!condition) throw std::runtime_error("indexed stage resource assertion");
 }
 
-IndexedDrawStep draw_for(const Words& users, bool vertex) {
+IndexedDrawStep draw_for(const Words& users, bool vertex, bool mesh = false) {
     Words words{0xc0027600, vertex ? 0xc8u : 8u, 0x4455, 0x64000000,
                 0xc0007600 | (Word(users.size()+1) << 16), vertex ? 0x8bu : 0x0bu,
                 Word(users.size() * 2)};
     words.insert(words.end(), users.begin(), users.end());
+    if (mesh) {
+        const Word cx[]{0x1ff,96,0x29b,2,0x2ab,4,0x2ce,3,0x2d5,0x2030};
+        const Word uc[]{0x242,6,0x25b,(32u<<9)|32};
+        const std::array memory{
+            Snapshot{0x20000,{reinterpret_cast<const uint8_t*>(cx),sizeof(cx)}},
+            Snapshot{0x30000,{reinterpret_cast<const uint8_t*>(uc),sizeof(uc)}}};
+        words.insert(words.end(),{0xc0039f00,0x20000,0,0x80000000,5,
+            0xc0036400,0x30000,0,0x80000000,2,0xc0017600,0x8b,8u<<19,
+            0xc0002f00,2,0xc0017a00,0x20000243,0x400,0xc0012d00,4,2});
+        const auto queue = CommandReducer{}.reduce_indexed({words,memory},0x2000);
+        return std::get<IndexedDrawStep>(queue.steps.at(0));
+    }
     words.insert(words.end(), {0xc0002f00,1,0xc0012600,0x8000,0,0xc0001300,3,
         0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
     const auto queue = CommandReducer{}.reduce_indexed({words, {}}, 0x2000);
@@ -150,6 +163,122 @@ void sampling() {
     reject(m, draw, memory, "missing_indexed_sampling_pair");
 }
 
+void volume_binding() {
+    // The descriptor table and shader-data binding have independent order.
+    const Words users{0,high,1,0x4dfac,
+        0x10000,0xc4700000,0xc000,0xa1b00fac,1,0x700000,0x6b0000,0x102,
+        0x20000,0xc4700000,0xc000,0xa1b00fac,1,0x700000,0x6b0000,0x202,
+        0x92,0xfff000,0x06500000,0,0x92,0xfff000,0x06500000,0};
+    auto module = module_for(users,1,false);
+    module.bindings.front().guest_descriptor[3] = 0;
+    module.specialization = {{8237,0}};
+    module.push_constants.clear();
+    auto& data = module.bindings.emplace_back();
+    data.kind = CompiledBindingKind::storage_buffer;
+    data.role = CompiledBindingRole::shader_data;
+    data.binding = 127;
+    data.count = 1;
+    data.guest_descriptor = users;
+    data.guest_descriptor.push_back(0);
+    auto& images = module.bindings.emplace_back();
+    images.kind = CompiledBindingKind::sampled_image;
+    images.role = CompiledBindingRole::guest_images;
+    images.binding = 72;
+    images.count = 2;
+    images.image_shape = 4;
+    images.image_samplers = {1,2};
+    images.guest_descriptor.assign(users.begin()+12,users.begin()+20);
+    images.guest_descriptor.insert(images.guest_descriptor.end(),users.begin()+4,users.begin()+12);
+    auto& samplers = module.bindings.emplace_back();
+    samplers.kind = CompiledBindingKind::sampler;
+    samplers.role = CompiledBindingRole::guest_samplers;
+    samplers.binding = 122;
+    samplers.count = 2;
+    samplers.guest_descriptor.assign(users.begin()+20,users.end());
+    const auto draw = draw_for(users,false,true);
+    std::array<uint8_t,16> backing{};
+    const std::array memory{Snapshot{base,backing}};
+    const auto resolved = resolve_indexed_stage_resources(module,draw,memory);
+    check(resolved.images.size() == 2 && resolved.images[0][0] == users[12] &&
+          resolved.images[1][0] == users[4] && resolved.samplers.size() == 2 &&
+          resolved.buffers.size() == 1 && resolved.buffers[0].bytes.data() == backing.data());
+    reject(module,draw_for(users,false),memory,"unsupported_indexed_stage_abi");
+    auto invalid = [&](auto change, std::string_view why) {
+        auto bad = module;
+        change(bad);
+        reject(bad,draw,memory,why);
+    };
+    invalid([](auto& m){ m.specialization[0].value = 1; }, "unsupported_indexed_stage_abi");
+    invalid([](auto& m){ m.specialization[0].id++; }, "unsupported_indexed_stage_abi");
+    invalid([](auto& m){ m.bindings[1].guest_descriptor[0]++; }, "indexed_push_user_mismatch");
+    invalid([](auto& m){ m.bindings[1].guest_descriptor.back()++; }, "unsupported_indexed_memory_offset");
+    invalid([](auto& m){ m.push_constants.resize(4); }, "invalid_indexed_shader_data");
+    invalid([](auto& m){ m.bindings[2].image_shape = 2; }, "invalid_indexed_image_layout");
+    invalid([](auto& m){ m.bindings[2].image_samplers[0] = 4; }, "invalid_indexed_image_sampler");
+    invalid([](auto& m){ m.bindings[2].guest_descriptor[7]++; }, "indexed_descriptor_mismatch");
+
+    // A push-backed fragment can mix a 2D sample and a volume. Sort by
+    // binding number even when reflection lists the volume first.
+    auto mixed = users;
+    mixed[7] = 0x90900fac;
+    auto plain = module_for(mixed,1,false);
+    plain.bindings.push_back(module.bindings[2]);
+    plain.bindings.back().count = 1;
+    plain.bindings.back().guest_descriptor.resize(8);
+    plain.bindings.back().image_samplers = {2};
+    auto two_d = plain.bindings.back();
+    two_d.binding = 68;
+    two_d.image_shape = 1;
+    two_d.guest_descriptor.assign(mixed.begin()+4,mixed.begin()+12);
+    two_d.image_samplers = {1};
+    plain.bindings.push_back(two_d);
+    plain.bindings.push_back(module.bindings[3]);
+    const auto ordered = resolve_indexed_stage_resources(plain,draw_for(mixed,false),memory);
+    check(ordered.images.size() == 2 && ordered.images[0][0] == mixed[4] && ordered.images[1][0] == mixed[12]);
+    plain.bindings[2].binding = 72;
+    plain.bindings[2].image_shape = 4;
+    plain.bindings.erase(plain.bindings.begin()+1);
+    reject(plain,draw_for(mixed,false),memory,"invalid_indexed_image_layout");
+}
+
+void volume_bytes() {
+    const auto slice = color_tiles(0x1000000,4,65,TiledPixelFormat::rgba16_float);
+    check(indexed_volume_offset(slice,0,64,0) == 65536+2048 &&
+          indexed_volume_offset(slice,0,64,1) == slice.size+65536 &&
+          indexed_volume_offset(slice,0,0,14) == 14*slice.size+0x700);
+    // 4 x 4 x 2 active texels in two separately tiled, padded slices.
+    std::array<Word,8> d{0x10000,0xc4700000,0xc000,0xa1b00fac,1,0x700000,0x6b0000,0x102};
+    std::vector<uint8_t> color(2*65536), keys(512,0xff);
+    const std::array memory{Snapshot{0x1000000,color},Snapshot{0x1020000,keys}};
+    color[8] = 19;
+    color[65536+2048] = 27;
+    color[65536+2048+8] = 41;
+    const auto volume = indexed_sampled_volume(d,memory);
+    check(volume.width == 4 && volume.height == 4 && volume.depth == 2 &&
+          volume.linear.size() == 256 && volume.linear[8] == 19 &&
+          volume.linear[128] == 27 && volume.linear[136] == 41);
+    std::ranges::fill(keys,0x10);
+    check(indexed_sampled_volume(d,memory).linear[136] == 27);
+    std::ranges::fill(keys,0x40);
+    const auto clear = indexed_sampled_volume(d,memory);
+    check(clear.linear[1] == 0 && clear.linear[7] == 0x3c && clear.linear[255] == 0x3c);
+    auto invalid = [&](auto views, std::string_view reason) {
+        try { (void)indexed_sampled_volume(d,views); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("accepted invalid sampled volume");
+    };
+    keys.back() = 0xff;
+    invalid(memory,"mixed_dcc_keys");
+    std::ranges::fill(keys,0x20);
+    invalid(memory,"unsupported_dcc_key");
+    invalid(std::span(memory).first(1),"missing_range");
+    auto truncated = memory;
+    truncated[0].data = truncated[0].data.first(65536);
+    invalid(truncated,"missing_range");
+    d[3] = 0x91b00fac;
+    invalid(memory,"unsupported_rgba16_volume");
+}
+
 void extended_sampling() {
     // Direct array, unfiltered 2D input, sampler, and a pointer above 4 GiB.
     constexpr Address table = base+4096;
@@ -264,5 +393,7 @@ void extended_sampling() {
 int main() {
     storage();
     sampling();
+    volume_binding();
+    volume_bytes();
     extended_sampling();
 }

@@ -103,6 +103,48 @@ void mesh_groups() {
           strip.maxVertices == 70 && strip.maxPrimitives == 39 && strip.threadsPerGroup == 128 &&
           strip.ldsSizeDwords == 1408 && strip.provokingVertex == 2 && strip.esgsItemSize == 7 &&
           strip.outputPrimitiveSize == 3 && strip.verticesPerPrimitive == 5);
+    using Grid = std::array<Word,3>;
+    constexpr Grid local{96,1,1};
+    constexpr IndexedMeshLimits limits{5,2,2,16,96};
+    auto denied_dispatch = [](const IndexedDrawStep& d, Grid size, IndexedMeshLimits cap,
+                              std::string_view why) {
+        try { (void)indexed_mesh_dispatch(d,size,cap); }
+        catch (const Error& e) {
+            check(e.offset == d.indices.draw_offset && why == e.reason);
+            return;
+        }
+        throw std::runtime_error("accepted unsupported mesh dispatch");
+    };
+    denied_dispatch(step(),local,limits,"invalid_mesh_draw");
+    uc[0x24a] = 17;
+    uc[0x24b] = 1;
+    denied_dispatch(step(),local,limits,"invalid_mesh_draw");
+    uc.erase(0x24b);
+    {
+        cx[0x1ff] = 160;
+        auto d = step();
+        cx[0x1ff] = 70;
+        check(indexed_mesh_plan(d).threadsPerGroup == 192);
+        const auto single = indexed_mesh_dispatch(d,local,limits);
+        check(single.groups == Grid{1,2,1} && single.local == local &&
+              single.push_offset == 104 && single.push == std::array<Word,6>{6,17,0,0,0,0});
+        for (auto bad : {Grid{0,1,1},Grid{96,2,1},Grid{1,1,UINT32_MAX}})
+            denied_dispatch(d,bad,limits,"invalid_mesh_local_size");
+
+        d.indices.count = 52; // 50 strip triangles fit exactly five groups
+        check(indexed_mesh_dispatch(d,local,limits).groups == Grid{5,2,1});
+        d.indices.count = 63; // 61 triangles need seven groups, padded to eight
+        const auto split = indexed_mesh_dispatch(d,local,limits);
+        check(split.groups == Grid{4,2,2} &&
+              split.push == std::array<Word,6>{63,17,0,4u<<16,0,0});
+        for (auto cap : {IndexedMeshLimits{0,2,2,16,96},IndexedMeshLimits{5,1,2,16,96},
+                         IndexedMeshLimits{5,2,1,16,96},IndexedMeshLimits{5,2,2,15,96}})
+            denied_dispatch(d,local,cap,"invalid_mesh_grid");
+        // Even if X permits more groups, the packed stride is only 16 bits.
+        d.indices.count = 131071u * 10 + 2;
+        const auto wide = indexed_mesh_dispatch(d,local,{131070,2,3,UINT32_MAX,96});
+        check(wide.groups == Grid{43691,2,3} && wide.push[3] == 43691u<<16);
+    }
     auto invalid = step();
     invalid.indices.automatic = false;
     denied(invalid,"invalid_mesh_draw");
@@ -126,6 +168,9 @@ void mesh_groups() {
     const auto list = indexed_mesh_plan(step());
     check(list.inputPrimitive == 4 && list.primitivesPerGroup == 4 && list.verticesPerGroup == 12 &&
           list.threadsPerGroup == 96 && list.provokingVertex == 0);
+    auto list_draw = step();
+    list_draw.indices.count = 15;
+    check(indexed_mesh_dispatch(list_draw,local,limits).groups == Grid{2,2,1});
     cx[0x1ff] = 15;
     check(indexed_mesh_plan(step()).primitivesPerGroup == 3);
     uc[0x25b] = (12u<<9) | 2;

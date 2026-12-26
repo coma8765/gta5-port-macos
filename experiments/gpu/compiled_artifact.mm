@@ -14,6 +14,7 @@
 #include "gpu/indexed_bgra.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_stage_resources.hpp"
+#include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_sampler_constants.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
@@ -304,6 +305,7 @@ template<size_t Count> struct StageBindings {
     size_t buffer_count{};
     std::span<const Word> shader_data;
     Word storage_base = 1;
+    Word shader_data_index = 1;
 };
 
 using StageResources = StageBindings<2>;
@@ -428,7 +430,7 @@ void bind_stage(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
         const auto data = upload({reinterpret_cast<const uint8_t*>(resources.shader_data.data()),
                                   resources.shader_data.size_bytes()});
         if (!data.buffer) throw Error{"compiled_metal_shader_data_allocation", offset, 0, 0, "renderer"};
-        [encoder setFragmentBuffer:data.buffer offset:data.offset atIndex:1];
+        [encoder setFragmentBuffer:data.buffer offset:data.offset atIndex:resources.shader_data_index];
     }
     bytes(resources.sizes, 25);
     for (size_t i = 0; i < resources.buffer_count; ++i) {
@@ -2816,7 +2818,7 @@ struct IndexedStage {
     StageInput input;
     StageBindings<8> bindings{};
     IndexedStageResources resources;
-    // Flat descriptor order is binding 68 followed by 69. Reflection
+    // Flat descriptor order is 2D, 2D array, then volume. Reflection
     // assigns independent Metal texture and sampler slot namespaces.
     std::vector<Word> texture_slots;
     std::vector<uint64_t> sampler_masks;
@@ -2846,7 +2848,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         IndexedProgramStage::primitive : IndexedProgramStage::pixel);
     if (input.queue != capture.queue_id || input.sequence != capture.sequence ||
         program.entry != module.guest_entry || module.physical_addresses ||
-        module.push_constants.size() > result.bindings.push.size() || !module.specialization.empty())
+        module.push_constants.size() > result.bindings.push.size())
         fail("indexed_stage_identity");
     for (const auto& [address, data] : {std::pair{program.header_address, program.header},
                                        std::pair{program.code_address, program.code}})
@@ -2886,7 +2888,17 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         fail("indexed_pack_hash_mismatch");
     const auto abi = json_bytes(abi_data);
     NSString* entry = vertex ? @"vertex_main" : @"fragment_main";
-    if (module.bindings.empty() && module.push_constants.empty()) {
+    // The stage resolver proved the user payload and layer specialization.
+    // ShaderData replaces push slot zero, so storage begins at index zero.
+    auto& slots = result.bindings;
+    const auto data = std::ranges::find(module.bindings,CompiledBindingRole::shader_data,&CompiledBinding::role);
+    if (data != module.bindings.end()) {
+        if (vertex || abi[@"push_constant"] != NSNull.null || word(abi[@"buffer_size_table_index"]) != 25 ||
+            data->guest_descriptor.empty()) fail("indexed_shader_data_abi");
+        slots.shader_data = data->guest_descriptor;
+        slots.storage_base = 0;
+        slots.shader_data_index = Word(result.resources.buffers.size());
+    } else if (module.bindings.empty() && module.push_constants.empty()) {
         if (abi[@"push_constant"] != NSNull.null || abi[@"buffer_size_table_index"] != NSNull.null)
             fail("indexed_empty_stage_abi");
     } else {
@@ -2900,7 +2912,8 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         fail("indexed_translation_abi");
     std::set<Word> consumed;
     std::array<bool,128> used_textures{};
-    std::array<Word,2> image_base{};
+    std::array<Word,3> image_base{};
+    auto image_group = [](Word slot) { return slot == 72 ? 2 : slot == 69 ? 1 : 0; };
     for (id item in array(abi[@"resources"],16)) {
         auto b = object(item);
         const auto slot = word(b[@"binding"]);
@@ -2911,28 +2924,30 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         NSString* type = storage ? @"storage_buffer" :
             (it->kind == CompiledBindingKind::sampled_image ? @"sampled_image" : @"sampler");
         const auto index = word(b[@"metal_index"]);
-        if (![type isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) != storage)
+        const bool shader_data = it->role == CompiledBindingRole::shader_data;
+        if (![type isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) != (storage && !shader_data))
             fail("indexed_translation_slot");
         if (storage) {
-            if (index != 1) fail("indexed_translation_slot");
+            if (index != (shader_data ? slots.shader_data_index : slots.storage_base))
+                fail("indexed_translation_slot");
         } else if (it->kind == CompiledBindingKind::sampled_image) {
-            NSString* shape = slot == 69 ? @"2d_array" : @"2d";
+            NSString* shape = slot == 72 ? @"3d" : slot == 69 ? @"2d_array" : @"2d";
             if (![shape isEqual:b[@"shape"]] || ![@"float" isEqual:b[@"sample_scalar"]] ||
                 index >= used_textures.size() || it->count > used_textures.size()-index)
                 fail("indexed_texture_slot");
             for (Word i=0; i<it->count; ++i)
                 if (std::exchange(used_textures[index+i],true)) fail("indexed_texture_overlap");
-            image_base[slot == 69] = index;
+            image_base[image_group(slot)] = index;
         } else {
             if (index >= 16 || it->count > 16-index) fail("indexed_sampler_slot");
             result.sampler_base = index;
         }
     }
-    for (Word slot : {68u,69u}) {
+    for (Word slot : {68u,69u,72u}) {
         auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
         if (it == module.bindings.end()) continue;
         for (Word i=0; i<it->count; ++i) {
-            result.texture_slots.push_back(image_base[slot == 69]+i);
+            result.texture_slots.push_back(image_base[image_group(slot)]+i);
             result.sampler_masks.push_back(it->image_samplers[i]);
         }
     }
@@ -2941,8 +2956,8 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
     for (const auto& b : result.resources.buffers) {
         if (bindings.buffer_count == bindings.buffers.size() || b.bytes.size() > max_submission_bytes)
             fail("indexed_storage_budget");
+        bindings.sizes[bindings.storage_base+bindings.buffer_count] = Word(b.bytes.size());
         bindings.buffers[bindings.buffer_count++] = b.bytes;
-        bindings.sizes[bindings.buffer_count] = Word(b.bytes.size());
     }
     NSString* text = [[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding];
     if (!text) fail("invalid_indexed_translation");
@@ -2985,6 +3000,24 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
 id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8>& d,
                                    std::span<const Snapshot> memory, bool& mipmapped) {
     mipmapped = false;
+    if ((d[3] >> 28) == 10) {
+        const auto volume = indexed_sampled_volume(d,memory);
+        auto desc = [MTLTextureDescriptor new];
+        desc.textureType = MTLTextureType3D;
+        desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        desc.width = volume.width;
+        desc.height = volume.height;
+        desc.depth = volume.depth;
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture) fail("indexed_volume_allocation");
+        const size_t row = size_t(volume.width)*8;
+        [texture replaceRegion:MTLRegionMake3D(0,0,0,volume.width,volume.height,volume.depth)
+                   mipmapLevel:0 slice:0 withBytes:volume.linear.data()
+                   bytesPerRow:row bytesPerImage:row*volume.height];
+        return texture;
+    }
     auto sampled = [&](MTLPixelFormat format, Word width, Word height, Word layers,
                        size_t row, size_t slice, std::span<const uint8_t> bytes) {
         const bool array = d[3] >> 28 == 13;
