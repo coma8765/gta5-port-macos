@@ -26,6 +26,43 @@ static_assert([] {
            reversed.used == 384*mib;
 }());
 
+void compute_to_post_depth() {
+    using Output = ScopedOffscreenOutput;
+    using Plane = ScopedGeometryPlane;
+    for (const bool stencil : {true,false}) {
+        const Output::Descriptor d = stencil
+            ? Output::Descriptor{0x21000,0xc0500000,0x21bc3bf,0xd1800204,0,0x700000,0,0}
+            : Output::Descriptor{0x22000,0xc0700000,0x21803b,0xd1800204,0,0x700000,0,0};
+        const auto plane = stencil ? Plane::stencil : Plane::depth;
+        const auto address = gpu::Address(d[0])<<8;
+        const size_t bytes = (stencil ? 135 : 2) * 65536;
+        gpu::IndexedDepthLayout db{};
+        db.width = stencil ? 3840 : 240;
+        db.height = stencil ? 2160 : 135;
+        db.element = stencil ? 4 : 2;
+        (stencil ? db.stencil : db.depth) = {address,bytes};
+        (stencil ? db.write_stencil : db.write_depth) = true;
+        Output seed{bytes,false,Plane::none,&d};
+        check(!seed.merge(address,bytes,false,plane,nullptr));
+        check(!seed.merge(address,bytes-1,false,plane,&db));
+        check(!seed.merge(address+65536,bytes,false,plane,&db));
+        check(!seed.merge(address,bytes,false,Plane::color,&db));
+        auto bad = db;
+        --bad.width; // Identical padded size is insufficient.
+        check(!seed.merge(address,bytes,false,plane,&bad));
+        bad = db;
+        bad.write_stencil = bad.write_depth = false;
+        check(!seed.merge(address,bytes,false,plane,&bad));
+        auto prior = seed;
+        check(prior.merge(address,bytes,false,Plane::none,nullptr));
+        check(!prior.merge(address,bytes,false,plane,&db));
+        check(seed.merge(address,bytes,false,plane,&db));
+        check(seed.geometry == plane && !seed.direct_image && !seed.compute_buffer_only);
+        check(seed.merge(address,bytes,false,plane,&db));
+        check(!seed.merge(address,bytes,false,Plane::none,nullptr));
+    }
+}
+
 void replay_clock() {
     using namespace std::chrono_literals;
     using services::Counter;
@@ -65,6 +102,7 @@ void replay_clock() {
 }
 
 int main() try {
+    compute_to_post_depth();
     replay_clock();
     for (int mode=0; mode<5; ++mode) {
         namespace fs = std::filesystem;

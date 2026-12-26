@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/indexed_limits.hpp"
+#include "gpu/indexed_z16.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_visibility.hpp"
 #include "gpu/indexed_compat.hpp"
@@ -20,6 +21,45 @@
 #include <tuple>
 
 namespace ps5::runtime::live_profile {
+// A direct storage grid can seed the same SW_64KB_Z_X backing that a
+// later acquired pass uses as writable DB. Never infer the DB layout
+// from a byte count alone. The proof array lives through this commit.
+struct ScopedOffscreenOutput {
+    using Plane = ScopedGeometryPlane;
+    using Descriptor = std::array<gpu::Word,8>;
+    size_t bytes;
+    bool compute_buffer_only;
+    Plane geometry;
+    const Descriptor* direct_image{};
+    bool compare_original{};
+
+    bool matches_db(gpu::Address address, Plane plane, const gpu::IndexedDepthLayout& db) const {
+        if (!direct_image || geometry != Plane::none || compute_buffer_only) return false;
+        auto matches = [&](auto image, gpu::BufferRange range) {
+            return image.address == address && image.bytes == bytes &&
+                   range.address == address && range.bytes == bytes &&
+                   image.width == db.width && image.height == db.height;
+        };
+        const auto format = ((*direct_image)[1] >> 20) & 511;
+        if (plane == Plane::stencil && db.write_stencil && db.element == 4 && format == 5)
+            return matches(gpu::scoped_storage_array(*direct_image),db.stencil);
+        if (plane == Plane::depth && db.write_depth && db.element == 2 && format == 7)
+            return matches(gpu::indexed_z16(*direct_image),db.depth);
+        return false;
+    }
+
+    bool merge(gpu::Address address, size_t size, bool buffer, Plane plane,
+               const gpu::IndexedDepthLayout* acquired_db) {
+        if (size != bytes || (geometry != plane &&
+            (buffer || !acquired_db || !matches_db(address,plane,*acquired_db)))) return false;
+        // An intervening output of any kind forfeits a direct-image proof.
+        direct_image = nullptr;
+        geometry = plane;
+        compute_buffer_only &= buffer;
+        return true;
+    }
+};
+
 // The submitter keeps the engine paused, verifies live shader registration
 // and passes only the final outputs from execute_indexed_passes on this
 // capture. No display ownership or presentation is granted here.
@@ -167,17 +207,13 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     using Plane = ScopedGeometryPlane;
     std::set<Address> readonly_db;
     bool has_geometry = false;
-    struct Output {
-        size_t bytes;
-        bool compute_buffer_only;
-        Plane geometry;
-        bool compare_original{};
-    };
+    using Output = ScopedOffscreenOutput;
     std::map<Address,Output> outputs;
-    auto output = [&](Address address, size_t bytes, bool compute_buffer = false, Plane geometry = Plane::none) {
-        auto [it, inserted] = outputs.emplace(address, Output{bytes,compute_buffer,geometry});
-        require(inserted || (it->second.bytes == bytes && it->second.geometry == geometry));
-        it->second.compute_buffer_only &= compute_buffer;
+    auto output = [&](Address address, size_t bytes, bool compute_buffer = false, Plane geometry = Plane::none,
+                      const gpu::IndexedDepthLayout* acquired_db = nullptr,
+                      const Output::Descriptor* direct_image = nullptr) {
+        auto [it, inserted] = outputs.emplace(address, Output{bytes,compute_buffer,geometry,direct_image});
+        require(inserted || it->second.merge(address,bytes,compute_buffer,geometry,acquired_db));
     };
     auto sync_fields = [](const SyncStep& s) {
         return std::tie(s.kind,s.offset,s.length,s.address,s.value,s.mask,s.timestamp,s.interrupt);
@@ -354,9 +390,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 const auto db = gpu::indexed_post_depth_layout(*draw);
                 (void)gpu::indexed_post_depth_snapshot(*draw,bindings);
                 const auto raster = gpu::indexed_post_depth_raster(*draw,shape.width,shape.height);
-                if (db.write_depth) output(db.depth.address,db.depth.bytes,false,Plane::depth);
+                const auto* acquired = postprocess && !pending_compute ? &db : nullptr;
+                if (db.write_depth) output(db.depth.address,db.depth.bytes,false,Plane::depth,acquired);
                 else readonly_db.insert(db.depth.address);
-                if (db.write_stencil) output(db.stencil.address,db.stencil.bytes,false,Plane::stencil);
+                if (db.write_stencil) output(db.stencil.address,db.stencil.bytes,false,Plane::stencil,acquired);
                 if (db.htile.bytes) readonly_db.insert(db.htile.address);
                 if (!raster.write_mask) {
                     drawn = true;
@@ -453,7 +490,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                     compute_buffers.insert(r.address);
                 }
                 if (image) {
-                    output(image->range.address,image->range.bytes);
+                    output(image->range.address,image->range.bytes,false,Plane::none,nullptr,
+                           postprocess ? &*proof.image : nullptr);
                     // Linear grids and subsequent draws can share one RG16 plane.
                     if (image->dense())
                         single_mapping.insert(image->range.address);
