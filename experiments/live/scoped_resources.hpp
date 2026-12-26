@@ -340,9 +340,9 @@ class Snapshotter {
     // AnyPS5 TextureTiling.cpp, DescribeSurface and ComputeThickLayout.
     // Only the byte extent is inferred. Selectors do not change allocation
     // size, and capturing a view does not imply renderer format support.
-    void half_float_planes(std::span<const Word,8> image) {
+    void float_planes(std::span<const Word,8> image) {
         gpu::DccCaptureRanges ranges;
-        try { ranges = gpu::rgba16_dcc_sample_ranges(image); }
+        try { ranges = ((image[1] >> 20) & 511) == 77 ? gpu::rgba32_dcc_sample_ranges(image) : gpu::rgba16_dcc_sample_ranges(image); }
         catch (const gpu::Error&) { return missing((pointer(image)<<8) & 0xffffffffffffull,4); }
         fetch(ranges.key_address,ranges.key_bytes);
         fetch(ranges.address,ranges.bytes,Source::color_plane);
@@ -350,7 +350,7 @@ class Snapshotter {
 
     void storage_image(Words image) {
         if (image[3] == 0xa1b00fac && (image[6] || image[7]))
-            return half_float_planes(image.first<8>());
+            return float_planes(image.first<8>());
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
         const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
         const Word height = 1 + ((image[2] >> 14) & 0x3fff);
@@ -448,8 +448,9 @@ class Snapshotter {
     }
 
     void sampled_tiles(std::span<const Word,8> image) {
-        if (((image[1] >> 20) & 511) == 71 && (image[6] || image[7]))
-            return half_float_planes(image);
+        const auto format = (image[1] >> 20) & 511;
+        if ((format == 71 || format == 77) && (image[6] || image[7]))
+            return float_planes(image);
         std::optional<gpu::DccLayout> packed;
         std::optional<gpu::TiledSurface> plain;
         try {
