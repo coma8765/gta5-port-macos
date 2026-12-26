@@ -139,6 +139,51 @@ void loop_constants() {
     check(decode(late).empty());
 }
 
+void block_constants() {
+    // SMEM on one incoming edge, plus a conditional second exit after
+    // the sample. All four definitions belong to the same basic block.
+    auto p = block(12);
+    const auto expected = decode(p);
+    p.insert(p.begin(),{control(5,2),smem(12),offset,control(12)});
+    p.insert(p.begin()+9,{0xe0302000,0x80000000, // BUFFER_LOAD_DWORD
+                          0xd54b0001,0x040e0100}); // V_FMA_F32
+    p.insert(p.end()-1,control(7,1));
+    p.insert(p.end(),{0xf8000941,0,end});
+    check(decode(p)==expected);
+    auto reject = [&](size_t index,Word x) {
+        auto changed=p;
+        changed[index]=x;
+        check(decode(changed).empty());
+    };
+    reject(0,control(5,4)); // Enters MOV_B32 literal
+    reject(0,control(5,5)); // Skips first MOV
+    reject(0,control(5,9)); // MUBUF operand
+    reject(3,control(12,1u<<8)); // Pending on only one path
+    reject(15,control(7,uint16_t(-10))); // Loop enters after a definition
+    reject(15,control(7,2)); // Targets the second EXP word
+    reject(11,0xd560000c); // Invalid readlane
+    reject(11,0xffffffff);
+    reject(19,control(0));
+    auto loop=p;
+    loop.resize(15);
+    loop.insert(loop.end(),{smem(12),offset,control(5,uint16_t(-14)),end});
+    check(decode(loop).empty()); // A pending load on the back edge
+    loop[17]=control(5,uint16_t(-15)); // Enter at waitcnt instead
+    check(decode(loop)==expected);
+    auto array=p;
+    array[13]=(image & ~Word(56)) | (5u<<3) | 2u;
+    array.insert(array.begin()+15,0x070d);
+    check(decode(array)==expected);
+    array[15]|=1u<<16;
+    check(decode(array).empty());
+    auto lane=p;
+    lane[11]=0xd760000c;
+    lane[12]=258|(130u<<9);
+    check(decode(lane).empty()); // V_READLANE overwrites s12
+    lane[11]=0xd7600010;
+    check(decode(lane)==expected);
+}
+
 void sampler_states() {
     auto expect = [](Word mode, Word filters, IndexedSamplerState expected) {
         const auto s = indexed_sampler_state({mode,0xfff000,filters,0});
@@ -221,6 +266,7 @@ void boundaries() {
 
 int main() {
     sampler_states();
+    block_constants();
     definitions();
     loop_constants();
     {
