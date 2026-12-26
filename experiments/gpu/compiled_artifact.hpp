@@ -84,6 +84,7 @@ struct OrderedReplayAttachment {
 };
 
 using FragmentObserver = std::function<void(Word, size_t, size_t, std::span<const uint8_t>)>;
+struct HostTiming;
 struct OrderedReplayInput {
     metal::ReplayRegistration registration;
     size_t flip_offset, writer_offset;
@@ -94,6 +95,7 @@ struct OrderedReplayInput {
     const metal::AdmittedFrame* admitted{};
     bool display{};
     const FragmentObserver* observe_fragment{}; // borrowed during synchronous encoding
+    HostTiming* host_timing{}; // borrowed for the same call
 };
 
 struct OrderedReplayResource {

@@ -707,7 +707,8 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
                        completed.wait_us, completed.readback_us, completed.gpu_commit_ns,
                        completed.gpu_complete_ns, slot_ticket, wait_ticket, completed.prefix_encode_us, completed.gpu_overlap_us,
                        completed.split, ns(join), completed.terminal_draws,
-                       completed.inline_draws, completed.zero_draws, completed.display, work.prepare_us, completed.shader_wait_us}, completed.rgba, submission.result);
+                       completed.inline_draws, completed.zero_draws, completed.display, work.prepare_us, completed.shader_wait_us,
+                       completed.host_timing}, completed.rgba, submission.result);
         }
     };
     s.enqueue(request);

@@ -14,6 +14,8 @@
 #include "../gpu/realtime_shader_cache.hpp"
 #include "../gpu/realtime_shader_request.hpp"
 #include "../gpu/save.hpp"
+#include "../gpu/host_timing.hpp"
+#include <string_view>
 
 #include <CommonCrypto/CommonDigest.h>
 #include <chrono>
@@ -40,6 +42,7 @@ class Renderer {
     gpu::RealtimeShaderCache shaders;
     gpu::PersistentOrderedReplay replay;
     bool async_gpu;
+    bool host_timing{};
     gpu::FragmentObserver observer;
     Window* window;
     std::filesystem::path shader_requests;
@@ -277,6 +280,8 @@ public:
           replay(options.worker_optimizations), async_gpu(options.async_gpu), window(options.window), shader_requests(requests),
           exporter(options.shader_exporter, options.prepare_shaders, options.shader_store),
           store(options.shader_store), preparing(options.prepare_shaders) {
+        if (const auto* flag = std::getenv("PS5_EXPERIMENT_ARM_HOST_TIMING"))
+            host_timing = !window && std::string_view(flag) == "1";
         if (trace) observer = [trace](auto seq, auto ordinal, auto offset, auto bytes) {
             trace->fragment(seq, ordinal, offset, bytes);
         };
@@ -316,10 +321,11 @@ public:
         if (!preparing) shader_frame.emplace(shaders, input.capture);
         std::vector<gpu::OrderedReplayArtifact> fresh;
         const auto prior_wait = wait_ns;
+        auto spans = host_timing ? std::make_shared<gpu::HostTiming>() : nullptr;
         auto frame = replay.run(input.capture,
             {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings,
              initial, async_gpu, input.admitted, window != nullptr,
-             observer && MenuTrace::detail(input.capture.sequence) ? &observer : nullptr},
+             observer && MenuTrace::detail(input.capture.sequence) ? &observer : nullptr, spans.get()},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 if (preparing) {
                     if (!pending.empty() && pending.at(ordinal).valid())
@@ -373,6 +379,7 @@ public:
         result.gpu_overlap_us = frame.gpu_overlap_us;
         result.gpu_commit_ns = frame.gpu_commit_ns;
         result.gpu_complete_ns = frame.gpu_complete_ns;
+        result.host_timing = std::move(spans);
         return result;
     }
 };
@@ -484,6 +491,20 @@ struct RunTiming {
             out << R"(,"display_ticket":)" << t.display_ticket << R"(,"render_wait_ticket":)" << t.render_wait_ticket
                 << R"(,"nonblack_pixels":)" << gameplay->nonblack_pixels;
         out << "}\n";
+        if (t.host_timing) {
+            const auto& s = *t.host_timing;
+            out << R"(ARM_GPU_SPANS {"sequence":)" << sequence
+                << R"(,"valid":)" << (s.valid ? "true" : "false")
+                << R"(,"join_ns":)" << t.join_ns
+                << R"(,"last_commit_start_ns":)" << s.commit_start
+                << R"(,"last_commit_end_ns":)" << s.wait_begin
+                << R"(,"wait_begin_ns":)" << s.wait_begin
+                << R"(,"gpu_complete_ns":)" << t.gpu_complete_ns
+                << R"(,"uncertainty_ns":)" << s.uncertainty
+                << R"(,"head_start_ns":)" << s.head.start << R"(,"head_end_ns":)" << s.head.end
+                << R"(,"tail_start_ns":)" << s.tail.start << R"(,"tail_end_ns":)" << s.tail.end
+                << R"(,"excluded_ns":)" << s.excluded_ns(t.join_ns, t.gpu_complete_ns) << "}\n";
+        }
         std::clog << out.str();
         std::clog.flush();
         frame.reset();
