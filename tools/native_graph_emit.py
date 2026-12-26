@@ -3,7 +3,11 @@ from fex_regions_aot import literal
 from native_region import local
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
+def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, calls=False):
+    if calls:
+        import graph_calls
+        if offsets is None:
+            raise ValueError('graph calls require graph offsets')
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -109,6 +113,9 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):
             fault = f'return save({literal(i.address)}, true);'
+            if calls and i.mnemonic == 'call':
+                for line in graph_calls.specialize(graph, blocks, k, carry, ingress):
+                    yield '  '+line
             if j in removed:
                 yield '  '+event('groups')
             if j in guards:

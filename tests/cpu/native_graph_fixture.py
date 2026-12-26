@@ -80,6 +80,24 @@ PROGRAMS = [
 ]
 
 
+# Direct nested calls. Keep the popped return words and spills observable.
+# An overlapping RDI may overwrite the whole or half of the outer return
+# address. The last leaf partially overwrites a saved 64-bit value.
+for disp, wrapper, leaf in [
+    ('f0', '488945f8 488b55f8', '488955f8 488b45f8 488907'),
+    ('f0', 'c5fa1155fc c57a1045fc', 'c57a1145fc c5fa104dfc c5fa110f'),
+    ('d8', '488945f8 488b55f8', '488955f8 488b45f8 488907'),
+    ('dc', '488945f8 488b55f8', '488955f8 488b45f8 488907'),
+    ('f0', '488945f8 488b55f8', '488955f8 895dfc 488b45f8 488907'),
+]:
+    delta = 128 - (64 + 8 + len(bytes.fromhex(wrapper)) + 5)
+    PROGRAMS.append([
+        (0, f'55 4889e5 4883ec20 488d7d{disp} e82f000000 4883c420 5d ffc9 75e6'),
+        (64, f'55 4889e5 4883ec20 {wrapper} e8{delta:02x}000000 4883c420 5d c3'),
+        (128, f'55 4889e5 {leaf} 5d c3'),
+    ])
+
+
 def program():
     image = bytearray([0xcc] * 4096)
     rows = []
@@ -93,6 +111,7 @@ def program():
     blocks, spans, observed = arm.inventory(rows, len(rows))
     if sum(len(data) for _, data in spans) != sum(len(bytes.fromhex(raw)) for p in PROGRAMS for _, raw in p):
         raise ValueError('unlowered graph test instruction')
+    shortcuts = arm.continuations(blocks)
     graphs = []
     for j in range(len(PROGRAMS)):
         start = BASE + 256*j
@@ -102,7 +121,7 @@ def program():
             seq = blocks[pc]
             last, _, edges, cc = seq[-1]
             if last.mnemonic == 'ret':
-                kind, possible = 'ret', [start+11]
+                kind, possible = 'ret', shortcuts[last.address]
             elif not edges:
                 kind, possible = 'indirect', []
             elif cc is not None:
@@ -136,7 +155,7 @@ def generate(folder):
     for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs), ('offset', graphs)]:
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
-                                    offsets={} if name == 'offset' else None))
+                                    offsets={} if name == 'offset' else None, calls=name == 'offset'))
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
         (folder / header).write_text(output + '\n')

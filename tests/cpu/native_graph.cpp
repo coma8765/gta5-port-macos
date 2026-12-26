@@ -259,6 +259,83 @@ void exercise(Runner run) {
     require(s == seed(0), "stale text");
 }
 
+void direct_calls() {
+    for (unsigned k = 11; k <= 15; ++k) {
+        const auto initial = seed(k);
+        const auto start = initial.pc;
+        auto s = initial;
+        const auto stats = offset(s,{});
+        compare(offset,initial,{});
+        require(stats.regions == 1 && stats.blocks == s.blocks && stats.steps == s.retired,
+                "nested calls escaped graph");
+        if (k == 13 || k == 14) {
+            const auto target = k == 13 ? 3 : (3ull<<32) | (start+17);
+            require(!stats.frames && word(s,sp-48) == target && s.pc == start+90 &&
+                    s.retired == 20 && s.r[4] == sp-48 && s.r[5] == sp-8,
+                    "aliased return slot accepted or invalid RET consumed");
+        } else {
+            require(stats.frames == 5 && s.pc == start+26 && s.blocks == 25 &&
+                    s.retired == (k == 15 ? 130 : 125) && s.flags == 0x46 &&
+                    !s.r[1] && s.r[4] == sp && s.r[5] == initial.r[5] && s.r[7] == sp-24,
+                    "direct call path inactive or wrong exit state");
+            require(word(s,sp-8) == initial.r[5] && word(s,sp-48) == start+17 &&
+                    word(s,sp-56) == sp-8 && word(s,sp-96) == start+(k == 12 ? 87 : 85) &&
+                    word(s,sp-104) == sp-56, "popped bytes lost");
+            if (k == 12) {
+                const auto lane = initial.lo[2][0];
+                require(s.modified == 0x102 && s.lo[1][0] == lane && s.lo[8][0] == lane &&
+                        !s.lo[1][1] && !s.lo[8][1] && !std::memcmp(s.hi,initial.hi,sizeof s.hi) &&
+                        word(s,sp-60,4) == lane && word(s,sp-108,4) == lane &&
+                        word(s,sp-24,4) == lane, "direct scalar vector spill");
+            } else {
+                const auto value = k == 15 ? (initial.r[3]<<32) | 3 : 3;
+                require(s.r[0] == value && s.r[2] == value && word(s,sp-112) == value &&
+                        word(s,sp-24) == value, "partially overwritten spill forwarded");
+            }
+        }
+        for (unsigned cut = 0; cut <= s.retired; ++cut) {
+            compare(offset,initial,{.budget=cut});
+            if (cut && cut < s.retired) {
+                auto partial = initial;
+                ordinary(partial,{.budget=cut});
+                require(partial.retired == cut, "missing call budget split");
+                compare(offset,partial,{});
+                compare(offset,partial,{.budget=1});
+            }
+        }
+        for (unsigned off = 0; off < 150; ++off) {
+            compare(offset,initial,{.stop=start+off});
+            compare(offset,initial,{.service=start+off});
+        }
+        compare(offset,seed(k,1),{});
+        for (unsigned n = 1; n <= 25; ++n) compare(offset,initial,{.cancel_at=n});
+        compare(offset,initial,{.mutate=true});
+        for (uint64_t stack : {sp,sp+1,data+4,data+111,data+4099,data+4176,data+8192,
+                               uint64_t{0},UINT64_MAX}) {
+            auto trial = initial;
+            trial.r[4] = stack;
+            compare(offset,trial,{.protect=true});
+            compare(offset,trial,{.fence=data+8});
+            compare(offset,trial,{.fence=data+4100});
+            for (unsigned b = 0; b <= 26; ++b) compare(offset,trial,{.budget=b});
+        }
+    }
+    auto s = seed(13);
+    s.r[0] = code+244; // Valid executable memory outside the generated graph.
+    compare(offset,s,{});
+    offset(s,{});
+    require(s.pc == code+244 && s.r[4] == sp-40 && s.retired == 21, "changed return ignored");
+    s = seed(11);
+    s.r[4] = data+111;
+    offset(s,{});
+    require(s.pc == code+11*256+132 && s.retired == 13 && s.r[4] == data+7 &&
+            s.r[5] == data+7, "failed leaf store lost its committed prefix");
+    s = seed(11);
+    const auto stats = offset(s,{.cancel_at=3});
+    require(stats.frames == 1 && s.cancel && s.pc == code+11*256+85 && s.retired == 18 &&
+            s.r[4] == sp-88 && word(s,sp-96) == s.pc, "cancel after direct leaf RET");
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -308,6 +385,7 @@ int main() try {
     exercise(granted);
     exercise(offset);
     offset_paths();
+    direct_calls();
     std::printf("%u ordinary/graph comparisons\n",checks);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_graph %s\n",e.what());

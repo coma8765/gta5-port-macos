@@ -23,7 +23,7 @@ struct Run {
 };
 struct Stats {
     uint64_t regions, blocks, steps;
-    uint64_t probes, misses, reuses, groups, refreshes;
+    uint64_t probes, misses, reuses, groups, refreshes, frames;
 };
 Stats ordinary(State&, Run);
 Stats selected(State&, Run);
@@ -63,7 +63,7 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     if (std::memcmp(text,image,sizeof(image))) throw std::runtime_error("text modified");
     return {dispatch.links.regions,dispatch.links.region_blocks,dispatch.links.region_charges,
             dispatch.links.offset_probes,dispatch.links.offset_misses,dispatch.links.offset_reuses,
-            dispatch.links.offset_groups,dispatch.links.offset_refreshes};
+            dispatch.links.offset_groups,dispatch.links.offset_refreshes,dispatch.links.frames};
 }
 #endif
 }

@@ -300,6 +300,7 @@ if(PS5_FEXCORE)
                         "${CMAKE_CURRENT_BINARY_DIR}"
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
+                        tools/graph_calls.py
                         tools/native_region.py tools/native_frame.py tools/native_packed.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})
@@ -313,6 +314,8 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_grants.py")
             add_test(NAME cpu.native_graph_offsets COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_offsets.py")
+            add_test(NAME cpu.native_graph_calls COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_calls.py")
             set(group_header "${CMAKE_CURRENT_BINARY_DIR}/native_grouped.hpp")
             set(group_image "${CMAKE_CURRENT_BINARY_DIR}/native_grouped_image.hpp")
             add_custom_command(OUTPUT "${group_header}" "${group_image}"
