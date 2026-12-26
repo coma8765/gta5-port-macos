@@ -45,7 +45,8 @@ void mesh_scalar_reads(std::span<const Word> code, std::span<const Word> users, 
     // outstanding loads and discard all derived constants. Original
     // user provenance only decreases, including across alternative paths.
     std::map<size_t,std::bitset<108>> joins;
-    size_t end = std::min<size_t>(code.size(), indexed ? 1536 : 128);
+    code = code.first(std::min<size_t>(code.size(), indexed ? 1536 : 128));
+    size_t end = code.size();
     for (size_t pc = 0; pc < end;) {
         if (!joins.empty()) {
             auto it = joins.begin();
