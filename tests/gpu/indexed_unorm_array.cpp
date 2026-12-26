@@ -69,6 +69,70 @@ void exercise_r8(bool large) {
     reject("invalid_indexed_unorm_array_base",bad);
 }
 
+Descriptor bgra(Word width, Word height, Word layers, bool large) {
+    auto d = descriptor(width,height,layers,large,false);
+    d[1] ^= (7u^56u)<<20;
+    d[3] ^= 0x204u^0xf2eu;
+    return d;
+}
+
+void exercise_bgra(bool large) {
+    const Word side = large ? 128 : 32, block = side*side*4;
+    const Word width = side+7, height = side+3, layers = 3;
+    const auto d = bgra(width,height,layers,large);
+    const auto layout = indexed_unorm_array_layout(d);
+    check(indexed_unorm_array_control(d[3]) && layout.address == address && !layout.rg &&
+          layout.texel_bytes == 4 && layout.block_width == side &&
+          layout.slice_bytes == 4*block && layout.bytes == layers*4*block);
+
+    // Invert the four-byte standardOffset/standard64Extra equations.
+    // Cover the full first block and all partial edge blocks in each slice.
+    constexpr std::array<unsigned,7> xb{2,3,7,9,11,13,15};
+    constexpr std::array<unsigned,7> yb{4,5,6,8,10,12,14};
+    std::vector<uint8_t> tiled(layout.bytes,0xcd);
+    for (Word t=0; t<layers*4; ++t) {
+        for (Word p=0; p<block; p+=4) {
+            Word x = (t%2)*side, y = ((t/2)%2)*side;
+            for (Word i=0; i<7; ++i) {
+                x |= ((p>>xb[i])&1)<<i;
+                y |= ((p>>yb[i])&1)<<i;
+            }
+            if (x >= width || y >= height) continue;
+            tiled[t*block+p] = uint8_t(x);
+            tiled[t*block+p+1] = uint8_t(y);
+            tiled[t*block+p+2] = uint8_t(170+t/4);
+            tiled[t*block+p+3] = uint8_t(255-x);
+        }
+    }
+    const std::array memory{Snapshot{address,tiled}};
+    const auto image = indexed_unorm_array(d,memory);
+    check(image.width == width && image.height == height && image.layers == layers &&
+          image.texel_bytes == 4 && !image.rg && image.linear.size() == width*height*layers*4);
+    size_t pos = 0;
+    for (Word layer=0; layer<layers; ++layer)
+        for (Word y=0; y<height; ++y)
+            for (Word x=0; x<width; ++x) {
+                check(image.linear[pos++] == x);
+                check(image.linear[pos++] == y);
+                check(image.linear[pos++] == 170+layer);
+                check(image.linear[pos++] == 255-x);
+            }
+    reject("missing_range",d,std::array{Snapshot{address,std::span(tiled).first(tiled.size()-1)}});
+    reject("overlapping_snapshot",d,std::array{memory[0],Snapshot{address+block,std::span(tiled).first(4)}});
+    for (Word format : {1u,7u,14u,130u}) {
+        auto bad = d;
+        bad[1] ^= (56u^format)<<20;
+        reject("unsupported_indexed_unorm_array",bad);
+    }
+    auto bad = d;
+    bad[3] ^= 0xf2e^0xfac;
+    reject("unsupported_indexed_unorm_array",bad);
+    bad = d;
+    bad[0] |= large ? 16u : 1u;
+    reject("invalid_indexed_unorm_array_base",bad);
+    check(indexed_unorm_array_layout(bgra(side,side,1,large)).bytes == block);
+}
+
 void exercise(bool large, bool rg) {
     const Word bw = large ? 256 : 64, bh = bw/2, width = bw+3, height = bh+1;
     const Word block = large ? 65536 : 4096;
@@ -127,6 +191,9 @@ void exercise(bool large, bool rg) {
 }
 
 int main() {
+    exercise_bgra(false);
+    exercise_bgra(true);
+    reject("indexed_unorm_array_budget",bgra(8192,8192,1,true));
     exercise_r8(false);
     exercise_r8(true);
     check(indexed_unorm_array_layout(r8(64,64,225,false)).bytes == 921600);
