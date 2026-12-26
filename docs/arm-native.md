@@ -24,6 +24,22 @@ cmake --build "$BUILD" --target ps5_live
 
 The compiler ranks profile shapes by retired instructions. It also accepts `--raw PATH --base ADDRESS` for one executable range. It rejects contradictory bytes and overlapping supported instructions. The profile helps select code and cannot grant permission to execute it. After each code generation change the dispatcher compares all compiled spans with immutable guest text. A mismatch disables the entire program until revalidation. Unsupported operations, missing blocks, declined guards and short budgets without an interior entry resume checked execution.
 
+### Include code published before the gameplay window
+
+Add `--include-startup` alongside `--profile` and `--warm-sites` to compile additional shapes recorded by N0. For example, generate the private header with
+
+```sh
+python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 16000 \
+  --warm-sites "$PRIVATE/n0-sites.tsv" --include-startup \
+  --graph-trace "$PRIVATE/path.bin" --graph-offsets --output "$PRIVATE/expanded.hpp"
+```
+
+The existing `PS5_EXPERIMENT_ARM_NATIVE` switch controls execution. Omitting the new offline option keeps the original program. The full table records publications throughout the application, including startup. It has no per-site execution counts before the measured window. The compiler first selects the same gameplay inputs with `--blocks`, then appends distinct supplemental shapes with no assigned retirement weight. This does not change the fallback precompile hints.
+
+Every reduced record must agree with its full-table ID, start, instruction count and bytes. Conflicting bytes or overlapping decoded instructions reject the extension. Empty shapes, entries beginning with a service trap, incomplete decodes and incorrect counts cannot supply supplemental code. Existing instruction lowering determines the supported portions. Checked side exits still handle gaps. The compiler retains the original lookup entries when additional code changes block boundaries. Graph selection and executable validation can still change. Compare the full replay as well as the steady window.
+
+The extension rejects inventories above 262,144 distinct shapes, 16 MiB of distinct shape data or 1,048,576 distinct decoded instruction addresses. It accepts at most 65,536 extra shapes and 262,144 declared extra instructions. Larger programs increase offline build time and binary size. No part of the offline build is included in runtime compilation timers.
+
 ## What runs where
 
 * Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. When the profile contains an interior entry, a separate cold path handles every instruction boundary of that block. A short budget enters that path with individual access checks and exits exactly at the cut. A guard failure publishes only the completed prefix.

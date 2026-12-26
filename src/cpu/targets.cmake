@@ -352,6 +352,8 @@ if(PS5_FEXCORE)
                 "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
             add_test(NAME cpu.native_warm_sites COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_warm.py")
+            add_test(NAME cpu.native_startup COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_startup.py")
             add_test(NAME cpu.native_integer COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_integer.py")
             add_executable(arm_native_test tests/cpu/fex_regions_aot.cpp)
