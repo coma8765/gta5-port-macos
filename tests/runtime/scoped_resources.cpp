@@ -97,6 +97,40 @@ void scalar_mesh_inputs() {
     check(!gpu::mesh_vertex_range(wide));
     const auto range = gpu::mesh_vertex_range(wide,indexed);
     check(range && range->address==0x500004000ull && range->bytes==13*64);
+    auto narrow = wide;
+    narrow[1]=0x80005;
+    check(!gpu::mesh_vertex_range(narrow));
+    const auto short_range = gpu::mesh_vertex_range(narrow,indexed);
+    check(short_range && short_range->bytes==13*8);
+    const std::array<Word,4> buffer{0x4004,0x100005,17,0x4dfac};
+    const auto merged = gpu::indexed_mesh_merged_buffer(buffer);
+    check(merged && merged->address==0x500004004ull && merged->bytes==17*16);
+    check(!gpu::indexed_mesh_merged_buffer(wide));
+    check(!gpu::indexed_mesh_merged_buffer(std::span(buffer).first(3)));
+    const std::vector<Word> joined{0xbfa00001,0x92fe8002,0xbf0d8602,0xbefe06c1,
+        0xbf880002,0xbf810000,0xbf810000,0xbf8c007f,0xbf800000,0xbfa00001,
+        0xbefe04c1,0x9384ff02,0x50018,0xd7650005,0x100c1,0x7e060280,0xb06800a0,
+        0xf40c0200,0xfa000000,0xf4080400,0xfa000020};
+    auto prove = [&](auto code,uint64_t p) {
+        std::array<uint8_t,48> storage{};
+        int calls=0;
+        bool valid = gpu::indexed_mesh_merged_reads(code,p,[&](uint64_t a,size_t bytes) {
+            check(a==table && bytes==48);
+            ++calls;
+            return std::span(storage);
+        });
+        check(calls==int(valid));
+        return valid;
+    };
+    check(prove(joined,table));
+    check(!prove(joined,table+1));
+    check(!prove(joined,(uint64_t{1}<<48)-44));
+    for (size_t i=0; i<joined.size(); ++i) check(!prove(std::span(joined).first(i),table));
+    for (size_t i : {1,4,11,17,18,19,20}) {
+        auto broken = joined;
+        broken[i] ^= (i==1 || i==11 ? 0x40000 : i==4 ? 2 : 1);
+        check(!prove(broken,table));
+    }
     auto oversized = wide;
     oversized[2]=gpu::max_submission_bytes/64+1;
     check(!gpu::mesh_vertex_range(oversized,indexed));

@@ -13,11 +13,66 @@ inline std::optional<BufferRange> mesh_vertex_range(
     const std::array<Word,4>& v, MeshReadPolicy policy = MeshReadPolicy::automatic) {
     const Address base = v[0] | (Address(v[1] & 65535) << 32);
     const Word stride = v[1]>>16;
-    if (stride!=16 && !(policy==MeshReadPolicy::indexed && stride==64)) return {};
+    if (stride!=16 && !(policy==MeshReadPolicy::indexed && (stride==8 || stride==64))) return {};
     const uint64_t bytes = uint64_t(v[2])*stride;
     if (v[3]!=0x5204 || !base || base%4 || !bytes ||
         bytes>max_submission_bytes || base>(Address{1}<<48)-bytes) return {};
     return BufferRange{base,size_t(bytes)};
+}
+
+inline std::optional<BufferRange> indexed_mesh_merged_buffer(std::span<const Word> d) {
+    if (d.size()!=4 || d[3]!=0x4dfac || d[1]>>16!=16 || !d[2]) return {};
+    const Address base = d[0] | (Address(d[1]&65535)<<32);
+    const uint64_t bytes = uint64_t(d[2])*16;
+    if (!base || base%4 || bytes>max_submission_bytes || base>(Address{1}<<48)-bytes) return {};
+    return BufferRange{base,size_t(bytes)};
+}
+
+// DrawDecode.cpp InitializeMerged places the optional merged pointer in
+// s[0:1]. Follow only the taken EXECZ edge from the front prologue, not
+// a linear search for load words in the skipped export code. Both SMEM
+// loads must address adjacent complete V# records from this original pair.
+template<class Read>
+bool indexed_mesh_merged_reads(std::span<const Word> code, Address pointer, Read read) {
+    if (!pointer || pointer%4 || pointer>(Address{1}<<48)-48) return false;
+    code = code.first(std::min<size_t>(code.size(),1536));
+    size_t pc = 0;
+    bool joined = false;
+    while (pc<code.size()) {
+        const Word x = code[pc++];
+        const auto hi = x>>16;
+        if (hi==0xbfa0 || x==0xbf800000 || hi==0xbf8c) continue;
+        if (!joined) {
+            // BFM_B64 EXEC, scalar compare and conditional EXEC setup.
+            if ((hi==0x92fe || hi==0xbf0d) && (x&255)!=255 && ((x>>8)&255)!=255) continue;
+            if (hi==0xbefe && ((x>>8)&255)==6 && (x&255)!=255) continue;
+            const auto distance = x&65535;
+            if (hi!=0xbf88 || !distance || distance>=code.size()-pc) return false;
+            pc+=distance;
+            joined=true;
+            continue;
+        }
+        // RdnaScalarOpDecoder and RdnaVectorOpDecoder: the second
+        // prologue can update EXEC, a scalar temporary or a VGPR only.
+        if (hi==0xbefe && ((x>>8)&255)==4 && (x&255)!=255) continue;
+        if ((x>>23)==0x127 && (hi&127)>=2 && (hi&127)<106) { // S_BFE_U32
+            if ((x&255)==255 || ((x>>8)&255)==255) ++pc;
+            continue;
+        }
+        if ((x>>23)==0x160 && (hi&127)>=2) continue; // S_MOVK_I32
+        if (hi==0xd765) { // V_MBCNT_LO_U32_B32
+            if (pc==code.size()) return false;
+            const auto y = code[pc++];
+            if ((y&511)==255 || ((y>>9)&511)==255 || y>>18) return false;
+            continue;
+        }
+        if ((x>>25)==63 && ((x>>9)&255)==1 && (x&511)<=208) continue; // V_MOV_B32
+        // S_LOAD_DWORDX8 s[8:15], s[0:1], 0 then X4 s[16:19], s[0:1], 32.
+        if (x!=0xf40c0200 || code.size()-pc<3 || code[pc]!=0xfa000000 ||
+            code[pc+1]!=0xf4080400 || code[pc+2]!=0xfa000020) return false;
+        return read(pointer,48).size()==48;
+    }
+    return false;
 }
 
 // Observe only loads rooted in the registered merged program's user SGPRs.
