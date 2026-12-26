@@ -19,11 +19,18 @@ inline constexpr std::array<std::string_view, 3> scoped_save_nids{
 };
 
 class ScopedOffline {
+    friend struct Batch6;
     uint32_t loads{};
 public:
     ExtraSave extra_save;
     template<class A> void checkpoint(A& ar) { ar(loads); extra_save.checkpoint(ar); }
 
+    bool share_loaded() const { return loads != 0; }
+    uint32_t unload_share() {
+        if (!loads) return 0x805a1001u;
+        --loads;
+        return 0;
+    }
     uint32_t load_share() {
         if (loads == UINT32_MAX) throw std::runtime_error("sysmodule_load_limit");
         ++loads;
@@ -74,6 +81,21 @@ public:
         }
         if (!(mode & 3)) throw std::runtime_error("unsupported_save_mount_mode");
         return not_found;
+    }
+
+    // AnyPS5 SaveData.hpp:29-31 and Export.cpp:2279,2335. Umount2
+    // checks mode and mount point even before initialization. The scoped
+    // zero-capacity store cannot have an active mount.
+    uint32_t unmount(cpu::GuestMemory& memory, const cpu::Registers& r) const {
+        constexpr uint32_t backup = 0x10000, force = 1, invalidate = 2;
+        const auto mode = uint32_t(r.rdi);
+        if (mode != invalidate && (mode & ~(backup | force)))
+            throw std::runtime_error("unsupported_save_unmount");
+        std::array<uint8_t, 16> point{};
+        if (!r.rsi || r.rsi > UINT64_MAX - (point.size() - 1) ||
+            memory.read(r.rsi, point) != cpu::CopyResult::ok ||
+            !std::memchr(point.data(), 0, point.size())) return 0x809f0000;
+        return 0x809f0004;
     }
 
     uint32_t save(std::string_view nid) {

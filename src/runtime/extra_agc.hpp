@@ -23,7 +23,7 @@ inline constexpr std::array<std::string_view, 29> extra_agc_nids{
 };
 
 class ExtraAgc {
-    uint32_t instrumentation_{};
+    uint32_t instrumentation_{}, last_debug_id_{};
     uint64_t semaphore_base_{}, semaphore_bytes_{};
 
     static void check(bool ok) {
@@ -122,7 +122,9 @@ class ExtraAgc {
     }
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(instrumentation_, semaphore_base_, semaphore_bytes_); }
+    template<class A> void checkpoint(A& ar) { ar(instrumentation_, semaphore_base_, semaphore_bytes_, last_debug_id_); }
+
+    uint32_t last_debug_id() const { return last_debug_id_; }
 
     uint64_t call(std::string_view nid, cpu::Engine& engine, const cpu::Registers& r,
                   bool workload_registered, bool video_registered) {
@@ -134,7 +136,11 @@ public:
             return 0;
         }
         if (nid == "SwI6QxqwAC0") return instrumentation_;
-        if (nid == "T6xuVw0KUJo") return 0; // Local debug notification only.
+        if (nid == "T6xuVw0KUJo") {
+            // Misc/src/Debug.cpp reports a diagnostic, not a CPU exception.
+            last_debug_id_ = uint32_t(p);
+            return 0;
+        }
         if (nid == "OQTgEXyihvA") {
             if (semaphore_bytes_) return 0x8a6c0048u;
             if ((p | addr) & 0x3fff) return 0x8a6c0002u;

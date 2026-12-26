@@ -54,7 +54,9 @@ int main() {
     check(!call(n[4],0x4000,512,1) && !call(n[3],0x4000) && call(n[3],0x4000)==0x80410109);
     check(call(n[13],128,2,2)==0x80410132 && word(32)==50);
     for (int i : {0,10,11,12}) check(call(n[i],99)==0x80410109);
-    for (int i : {0,1,3,4,5,6,8,9,11,16,19,20}) check(call(p[i],99)==UINT32_MAX && word(32)==9);
+    for (int i : {0,1,3,4,5,6,8,9,11,19,20}) check(call(p[i],99)==UINT32_MAX && word(32)==9);
+    m.data[64] = 8; // select on an unavailable descriptor
+    check(call(p[16], 99, 64) == UINT32_MAX && word(32) == 9 && word(64) == 8);
     for (int i : {14,15,17,18}) check(call(p[i],99)==UINT64_MAX && word(32)==9);
     check(call(p[21],2,1)==UINT32_MAX && word(32)==50);
     check(!call(p[2],4,1024) && word(1032)<1000000000 && call(p[7])==uint32_t(getpid()));

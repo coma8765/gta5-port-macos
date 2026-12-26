@@ -50,8 +50,14 @@ public:
                 if (mem.write(r.rdx, std::bit_cast<std::array<uint8_t, 16>>(pair)) != cpu::CopyResult::ok)
                     return invalid;
             } else {
-                if (r.rcx && !output(mem, r.rcx, token + 8)) return invalid;
-                if (!output(mem, r.rdx, token)) return invalid;
+                std::array<uint8_t, 8> previous{};
+                if (r.rcx && (mem.read(r.rcx, previous) != cpu::CopyResult::ok ||
+                              !output(mem, r.rcx, token + 8))) return invalid;
+                if (!output(mem, r.rdx, token)) {
+                    if (r.rcx && mem.write(r.rcx, previous) != cpu::CopyResult::ok)
+                        throw std::runtime_error("uds_output_restore_failed");
+                    return invalid;
+                }
             }
             event_ = token;
             return 0;

@@ -88,13 +88,13 @@ inline uint64_t scoped_wprintf(cpu::GuestMemory& memory, const cpu::Registers& r
 }
 
 // AnyPS5 libc/src/FileAndHeap.cpp::fflush. The scoped sink has no pending
-// bytes. Only the actual session _Stdout object qualifies, never NULL (all
-// streams), an interior address, a descriptor, or an arbitrary FILE*.
+// bytes. A null stream flushes all writable streams, which in this
+// read-only profile means the unbuffered console sink. No host fflush.
 inline uint64_t scoped_console(std::string_view nid, cpu::GuestMemory& memory,
                                const cpu::Registers& r, uint64_t stdout_address) {
     if (nid == scoped_wprintf_nid) return scoped_wprintf(memory, r);
     if (nid != scoped_fflush_nid) throw std::runtime_error("unsupported_scoped_console");
-    if (!stdout_address || r.rdi != stdout_address) throw std::runtime_error("unsupported_fflush_stream");
+    if (r.rdi && r.rdi != stdout_address) throw std::runtime_error("unsupported_fflush_stream");
     return 0;
 }
 }

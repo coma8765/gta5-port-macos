@@ -1,5 +1,9 @@
 #pragma once
+#include "services/batch3_auth.hpp"
 #include "ps5/cpu.hpp"
+#include "services/scoped_web.hpp"
+#include "services/batch9_ajm.hpp"
+#include "services/batch7_acm.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -76,11 +80,13 @@ inline constexpr std::array<std::string_view, 1> media_intent_nids{
 // Muted, offline endpoints. No codec, host IO, guest callbacks or memory
 // outside the checked guest interface. State and tokens belong to one session.
 class ScopedMedia {
+    friend struct Batch3;
     using Memory = cpu::GuestMemory;
     using Regs = cpu::Registers;
     std::array<uint32_t, 32> contexts{};
+    std::array<uint32_t, 32> completed{};
     uint32_t next_context = 1;
-    // Auth requests have no delete import in this subset.
+    // Retain retired IDs so stale handles cannot alias new requests.
     std::array<uint8_t, 256> requests{};
     uint32_t next_request = 1;
 
@@ -92,18 +98,19 @@ class ScopedMedia {
         return a && a <= UINT64_MAX - (sizeof(v)-1) &&
                m.write(a, {reinterpret_cast<const uint8_t*>(&v), sizeof(v)}) == cpu::CopyResult::ok;
     }
-    static bool string(Memory& m, uint64_t p) {
+    static bool string(Memory& m, uint64_t p, std::string* out = nullptr) {
         for (size_t i=0; i<4096 && p<=UINT64_MAX-i; ++i) {
             uint8_t b{};
             if (!read(m,p+i,b)) return false;
             if (!b) return true;
+            if (out) out->push_back(char(b));
         }
         return false;
     }
 
-    // libSceAcm/Export.cpp:996-1068. No batch storage or signal processing.
+    // libSceAcm/Export.cpp:996-1068. Synchronous batches, scoped to the owning context.
     uint32_t acm(size_t i, Memory& m, const Regs& r) {
-        constexpr uint32_t pointer = 0x81940006, context = 0x81940002, full = 0x81940009;
+        constexpr uint32_t pointer = 0x81940006, context = 0x81940002;
         if (i == 2) {
             auto slot = std::ranges::find(contexts, 0u);
             if (slot == contexts.end() || !next_context) throw std::runtime_error("acm_context_limit");
@@ -111,14 +118,18 @@ class ScopedMedia {
             *slot = next_context++;
             return 0;
         }
-        if (i == 4) return r.rdi && uint32_t(r.rsi)==1 && r.rdx && r.r8 ? full : pointer;
-        if (i == 5) return r.rdi && r.r8 && uint32_t(r.rdx) ? full : pointer;
+        if (i == 4) return acm7::reverb(m,r);
+        if (i == 5) return acm7::encode(m,r);
         if (i == 0 && (!r.rdx || r.rcx || !r.r8)) return pointer;
         auto slot = std::ranges::find(contexts, uint32_t(r.rdi));
         if (!uint32_t(r.rdi) || slot == contexts.end()) return context;
-        if (i == 3) { *slot = 0; return 0; }
-        if (i == 1) throw std::runtime_error("acm_wait_without_batch");
-        return full;
+        auto& last = completed[slot - contexts.begin()];
+        if (i == 3) { *slot = last = 0; return 0; }
+        if (i == 1) {
+            if (!uint32_t(r.rsi) || uint32_t(r.rsi) > last) throw std::runtime_error("acm_wait_without_batch");
+            return 0;
+        }
+        return acm7::start(m,r,last);
     }
 
     // libSceAjm.native/src/Ajm.cpp:2399-2708. Never claim a decoder
@@ -130,7 +141,11 @@ class ScopedMedia {
         if (i >= 2 && i <= 8) {
             std::array<uint64_t,3> info{};
             if (!read(m,r.rdi,info) || !info[0] || info[1]>info[2]) return invalid;
-            return 0x80930012; // job creation failed
+            if (i==2) return ajm9::append(ajm9::Job::clear,m,r,info);
+            if (i==3) return ajm9::append(ajm9::Job::decode,m,r,info);
+            if (i==4) return ajm9::append(ajm9::Job::split,m,r,info);
+            if (i==6) return ajm9::append(ajm9::Job::initialize,m,r,info);
+            return 0x80930012; // unsupported job kind
         }
         if (i == 11) {
             if (!r.rcx) return invalid;
@@ -143,6 +158,9 @@ class ScopedMedia {
         if (i == 9) {
             std::array<uint64_t,3> info{};
             if (!r.r8 || !read(m,r.rsi,info) || !info[0] || !info[1] || info[1]>info[2]) return invalid;
+            // Ajm.native/include/Api.hpp priority bounds.
+            if (int32_t(r.rdx)<20 || int32_t(r.rdx)>100) return 0x8093000e;
+            if (info[0]>UINT64_MAX-info[1]) return invalid;
             return 0x80930007;
         }
         return 0x80930004;
@@ -202,6 +220,7 @@ class ScopedMedia {
         if (!id || id >= next_request || id > requests.size()) return 0x80550306;
         auto& state = requests[id-1];
         if (state == 3) return 0x80550306; // retired by final module unload
+        if (state >= 4) return batch3_auth_state(state, i, m, r);
         if (i == 1) {
             if (state) return invalid;
             state = 1;
@@ -209,13 +228,18 @@ class ScopedMedia {
         }
         if (!state) return 0x80550307;
         if (state == 1) { state=2; return 1; }
-        return write(m,r.rsi,0x80550006u) ? 0 : invalid;
+        if (!write(m,r.rsi,0x80550006u)) return invalid;
+        state = 6;
+        return 0;
     }
 
-    // No user context exists for the scoped offline WebApi2 request API.
-    static uint32_t web(size_t i, Memory& m, const Regs& r) {
+    // AnyPS5 7251c7a8 libSceNpWebApi2/Export.cpp:193-290,320-379.
+    // Only local request metadata is retained. No transport or push delivery.
+    static uint32_t web(size_t i, Memory& m, const Regs& r, ScopedWeb* session) {
         constexpr uint32_t invalid = 0x80553402;
-        if (!i && (!string(m,r.rsi) || !string(m,r.rdx))) return invalid;
+        if (i == 3) return 0; // Reference push deletion is idempotent.
+        ScopedWeb::Header header;
+        if (!i && (!string(m, r.rsi, &header.name) || !string(m, r.rdx, &header.value))) return invalid;
         if (i == 1) {
             if (!r.rsi || !r.rdx || !r.rcx) return invalid;
             if (r.r8) {
@@ -228,7 +252,38 @@ class ScopedMedia {
             }
             if (!r.r9) return invalid;
         }
-        return i == 3 ? 0 : 0x80553404;
+        const uint32_t user = i == 1 ? uint32_t(r.rdi) : uint32_t(r.rdi >> 32);
+        if (!session) return 0x80553404;
+        auto lib = session->libraries.find(user >> 16);
+        if (lib == session->libraries.end()) return 0x80553404;
+        auto owner = lib->second.users.find(user);
+        if (owner == lib->second.users.end()) return 0x80553405;
+        auto& state = owner->second;
+        if (i == 1) {
+            if (state.requests.size() >= 32) throw std::runtime_error("webapi_request_limit");
+            uint64_t id;
+            do {
+                id = (uint64_t(user) << 32) | state.next_request;
+                state.next_request = state.next_request == INT32_MAX ? 1 : state.next_request + 1;
+            } while (state.requests.contains(id));
+            // Failed copy-out consumes a slot but never creates a live request.
+            auto inserted = state.requests.try_emplace(id).first;
+            if (write(m, r.r9, id)) return 0;
+            state.requests.erase(inserted);
+            return invalid;
+        }
+        auto request = state.requests.find(r.rdi);
+        if (request == state.requests.end()) return 0x80553406;
+        if (i == 2) state.requests.erase(request);
+        else if (i == 4) request->second.timeout = uint32_t(r.rsi);
+        else {
+            auto& headers = request->second.headers;
+            size_t bytes = header.name.size() + header.value.size();
+            for (const auto& h : headers) bytes += h.name.size() + h.value.size();
+            if (headers.size() >= 32 || bytes > 8192) throw std::runtime_error("webapi_header_limit");
+            headers.push_back(std::move(header));
+        }
+        return 0;
     }
 
     // libSceSaveData.native/Export.cpp. The store has no mounts and no
@@ -297,23 +352,23 @@ class ScopedMedia {
         return 0;
     }
 public:
-    template<class A> void checkpoint(A& ar) { ar(contexts,next_context,requests,next_request); }
+    template<class A> void checkpoint(A& ar) { ar(contexts,next_context,requests,next_request,completed); }
     void reset(uint32_t module) {
-        if (module == 0x10b) contexts.fill(0);
+        if (module == 0x10b) { contexts.fill(0); completed.fill(0); }
         if (module == 0x9d) {
             // Retire issued IDs only. Never let stale requests alias a later load.
             for (size_t i=0; i<requests.size() && i+1<next_request; ++i) requests[i]=3;
         }
     }
     uint64_t dispatch(std::string_view nid, Memory& m, const Regs& r,
-                      bool intent_ready=false, bool ajm_ready=false, bool save_ready=false) {
+                      bool intent_ready=false, bool ajm_ready=false, bool save_ready=false, ScopedWeb* session=nullptr) {
         static_assert(std::endian::native == std::endian::little);
         const auto index = [&](const auto& ids) { return size_t(std::ranges::find(ids,nid)-ids.begin()); };
         if (auto i=index(media_acm_nids); i<media_acm_nids.size()) return acm(i,m,r);
         if (auto i=index(media_ajm_nids); i<media_ajm_nids.size()) return ajm(i,m,r,ajm_ready);
         if (auto i=index(media_ngs_nids); i<media_ngs_nids.size()) return ngs(i,m,r);
         if (auto i=index(media_auth_nids); i<media_auth_nids.size()) return auth(i,m,r);
-        if (auto i=index(media_web_nids); i<media_web_nids.size()) return web(i,m,r);
+        if (auto i=index(media_web_nids); i<media_web_nids.size()) return web(i,m,r,session);
         if (auto i=index(media_save_nids); i<media_save_nids.size()) return save(i,m,r,save_ready);
         if (auto i=index(media_trophy_nids); i<media_trophy_nids.size()) return trophy(i!=0,m,r);
         // ExtraSave::call never opens the dialog in scoped sessions.

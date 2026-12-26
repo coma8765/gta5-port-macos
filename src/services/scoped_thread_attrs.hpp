@@ -33,6 +33,7 @@ inline constexpr std::array<std::string_view, 14> scoped_posix_attr_nids{
 // Serialized session state. These are requests only. Creation must independently
 // qualify stack allocation, scheduling, inheritance and affinity support.
 class ScopedThreadAttrs {
+    friend struct Batch1;
 public:
     template<class A> void checkpoint(A& ar) { ar(entries, next); }
 
@@ -41,6 +42,7 @@ public:
         uint32_t inherit = 4, policy = 1, detach = 0, solo = 0;
         int32_t priority = 700;
         bool affinity_explicit = false;
+        uint64_t stack_address{}, guard_size = 16384;
         bool operator==(const Attributes&) const = default;
     };
 

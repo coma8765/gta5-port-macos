@@ -41,9 +41,16 @@ inline uint32_t fallback_rtc(std::string_view nid, cpu::GuestMemory& memory, con
         return store(uint64_t(elapsed + epoch));
     } else if (nid == fallback_rtc_nids[0]) {
         const std::time_t sec = floor<seconds>(us).time_since_epoch().count();
-        std::tm local{};
-        if (!localtime_r(&sec, &local)) return bad_value;
-        us += seconds{local.tm_gmtoff};
+        // macOS can recheck timezone files on every localtime_r. Cache only
+        // this UTC second so DST boundaries and backwards jumps refresh it.
+        struct ZoneOffset { std::time_t at; seconds offset; bool valid; };
+        static thread_local ZoneOffset zone{};
+        if (!zone.valid || zone.at != sec) {
+            std::tm local{};
+            if (!localtime_r(&sec, &local)) return bad_value;
+            zone = {sec, seconds{local.tm_gmtoff}, true};
+        }
+        us += zone.offset;
     } else throw std::runtime_error("unsupported_fallback_rtc");
     const auto date = floor<days>(us);
     if (date.time_since_epoch().count() < -719162 || date.time_since_epoch().count() >= 3652059 - 719162)

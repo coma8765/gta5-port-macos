@@ -19,10 +19,11 @@ inline constexpr std::array<std::string_view, 11> scoped_np_manager_nids{
 // AnyPS5 7251c7a8 libSceNpManager/Export.cpp, signed-out synchronous
 // requests only. No network operations, account IDs or entitlement grants.
 class ScopedNpManager {
+    friend struct Batch6;
     static constexpr uint32_t invalid = 0x80550003, signed_out = 0x80550006,
                               invalid_size = 0x80550011, limit = 0x80550013,
                               not_found = 0x80550014, first_id = 0x20000001;
-    uint32_t live{};
+    uint32_t live{}, async_live{};
 
     static uint32_t premium(cpu::GuestMemory& memory, uint64_t address, bool notification) {
         static_assert(std::endian::native == std::endian::little);
@@ -45,7 +46,7 @@ class ScopedNpManager {
     }
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(live); }
+    template<class A> void checkpoint(A& ar) { ar(live, async_live); }
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [check_callback, create, reachable, check_premium, signed_up, notify,
@@ -79,6 +80,7 @@ public:
         if (slot >= 32 || !(live & (1u << slot))) return not_found;
         if (nid != remove) return signed_out;
         live &= ~(1u << slot);
+        async_live &= ~(1u << slot);
         return 0;
     }
 };

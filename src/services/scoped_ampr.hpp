@@ -102,7 +102,7 @@ inline uint64_t scoped_ampr(std::string_view nid, cpu::GuestMemory& memory, cons
     uint64_t at{};
     uint32_t n{};
     if (nid == read) {
-        if (r.rsp > UINT64_MAX - 15 || memory.read(r.rsp + 8, bytes(at)) != cpu::CopyResult::ok)
+        if (!r.rsp || r.rsp > UINT64_MAX - 15 || memory.read(r.rsp + 8, bytes(at)) != cpu::CopyResult::ok)
             return fault;
         n = read_size(r.r8, r.r9, at);
         if (!n) return invalid;

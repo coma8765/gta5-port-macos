@@ -75,8 +75,9 @@ int main() {
     call(batch, {.rdi=info[0], .rsi=info[2], .rdx=33});
 
     uint32_t saved{};
-    auto save = [&](uint32_t id) { saved = id; };
-    auto load = [&](uint32_t& id) { id = saved; };
+    std::map<uint32_t, std::set<uint32_t>> contexts;
+    auto save = [&](uint32_t id, const auto& live) { saved = id; contexts = live; };
+    auto load = [&](uint32_t& id, auto& live) { id = saved; live = contexts; };
     ajm.checkpoint(save);
     initialize(32, 3);
     ajm.checkpoint(load);

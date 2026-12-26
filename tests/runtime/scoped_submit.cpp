@@ -13,6 +13,37 @@ namespace {
 void check(bool value) {
     if (!value) throw std::runtime_error("scoped_submit_test_failed");
 }
+
+void test_suspend_point(cpu::GuestMemory& memory) {
+    using namespace runtime::live_profile;
+    struct Capture {
+        std::vector<uint32_t> observed;
+        void suspend(uint32_t serial) { observed.push_back(serial); }
+    };
+    services::ScopedAgc agc;
+    std::array<uint32_t, compute_end> serials{};
+    serials[0] = 7;
+    serials[compute_begin] = 42;
+    auto expected = serials;
+    uint64_t points = 3;
+    std::optional<Capture> capture{std::in_place};
+    auto suspend = [&] { return scoped_suspend_point(agc, serials, points, capture); };
+    try {
+        suspend();
+        check(false);
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == "invalid_agc_setup");
+    }
+    check(serials == expected && points == 3 && capture->observed.empty());
+    check(!agc.initialize(memory, 0, 7));
+    check(!suspend() && !suspend());
+    expected[0] = 9;
+    check(serials == expected && points == 5 && capture->observed == std::vector<uint32_t>{8, 9});
+    capture.reset();
+    check(!suspend());
+    expected[0] = 10;
+    check(serials == expected && points == 6);
+}
 }
 
 int main() try {
@@ -21,6 +52,7 @@ int main() try {
     constexpr uint64_t base = 0x9000000000, commands = base + page - 8;
     constexpr uint64_t pc = 0x60000000, caller = 0x401000;
     auto engine = cpu::unicorn();
+    test_suspend_point(engine->memory());
     engine->map(slot, page, 6);
     auto store = [&](uint64_t address, auto value) {
         engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));

@@ -84,6 +84,15 @@ inline uint64_t append_agc_packet(cpu::Engine& engine, uint64_t buffer,
     if (words.empty() || words.size() > 0x4001 || preserved > 0x4001 - words.size())
         throw std::runtime_error("unsupported_agc_packet_size");
     const auto size = (words.size() + preserved) * sizeof(uint32_t);
+    // Short variable-length packets, including a WriteData header and
+    // up to 64 payload words, need no heap allocation. append fills both
+    // spans completely before use, including any reserved tail bytes.
+    constexpr size_t local_bytes = 68 * sizeof(uint32_t);
+    if (size <= local_bytes) {
+        std::array<uint8_t, local_bytes> prior, packet;
+        return agc_queue_detail::append(engine, buffer, words,
+            std::span(prior).first(size), std::span(packet).first(size));
+    }
     std::vector<uint8_t> prior(size), packet(size);
     return agc_queue_detail::append(engine, buffer, words, prior, packet);
 }

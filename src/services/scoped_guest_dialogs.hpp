@@ -17,6 +17,10 @@ inline constexpr std::array<std::string_view, 4> guest_invitation_nids{
 class ScopedGuestDialogs {
     uint32_t ime{}, end_status{}, commerce{}, invitation{};
     uint64_t user_data{};
+    // Headless store overlay request. Preserve the signed guest position
+    // verbatim. No purchase, store connection or host UI is implied.
+    int32_t icon_position{};
+    bool icon_visible{};
     static constexpr uint32_t uninitialized = 0x80b80003, already = 0x80b80004,
         unfinished = 0x80b80005, invalid = 0x80b8000a, missing = 0x80b8000d;
     static constexpr uint32_t bad_address = 0x80bc0031, not_open = 0x80bc0002, unused = 0x80bc0107;
@@ -88,11 +92,20 @@ class ScopedGuestDialogs {
     }
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(ime, end_status, commerce, invitation, user_data); }
+    bool store_icon_visible() const { return icon_visible; }
+    int32_t store_icon_position() const { return icon_position; }
+    template<class A> void checkpoint(A& ar) {
+        ar(ime, end_status, commerce, invitation, user_data, icon_position, icon_visible);
+    }
     void reset(uint32_t id) {
         if (id == 0x96) ime = end_status = 0;
         if (id == 0x10d) invitation = 0;
-        if (id == 0xa8) { commerce = 0; user_data = 0; }
+        if (id == 0xa8) {
+            commerce = 0;
+            user_data = 0;
+            icon_position = 0;
+            icon_visible = false;
+        }
     }
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
@@ -122,7 +135,11 @@ public:
             reset(0x96);
             return 0;
         }
-        if (nid == hide || nid == show) return 0;
+        if (nid == hide || nid == show) {
+            icon_visible = nid == show;
+            icon_position = icon_visible ? int32_t(r.rdi) : 0;
+            return 0;
+        }
         if (nid == ci || nid == ii) {
             auto& state = nid == ci ? commerce : invitation;
             if (state) return already;

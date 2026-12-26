@@ -39,6 +39,7 @@ inline constexpr std::array<std::string_view, 11> fallback_stdio_nids{
 // File/src/Open.cpp,File/src/Stdio.cpp}. Read-only files and directories under the borrowed
 // session tree are supported. Descriptors never refer to host handles.
 class FallbackFiles {
+    friend struct Batch2;
     struct File {
         std::string path;
         uint64_t size, position{};
@@ -66,9 +67,10 @@ class FallbackFiles {
         if (flags & ~directory_only) return error(22);
         if (!address) return error(14);
 
+        // Same CopyGuestPath limit as sceKernelStat (including NUL).
         std::string path;
         for (uint64_t i = 0; ; ++i) {
-            if (i == 4096) return error(63);
+            if (i == 1024) return error(63);
             uint8_t byte{};
             if (address > UINT64_MAX - i ||
                 memory.read(address + i, {&byte, 1}) != cpu::CopyResult::ok)
@@ -76,6 +78,7 @@ class FallbackFiles {
             if (!byte) break;
             path.push_back(static_cast<char>(byte));
         }
+        if (path.empty()) return error(2);
         if (path == "/app0") path += "/";
         if (!path.starts_with("/app0/")) return error(13);
         path.erase(0, 6);
@@ -84,6 +87,12 @@ class FallbackFiles {
         try { content::detail::validate(path); }
         catch (const std::runtime_error&) { return error(22); }
 
+        for (std::string_view tail(path); !tail.empty();) {
+            const auto slash = tail.find('/');
+            if (tail.substr(0, slash).size() > 255) return error(63);
+            if (slash == tail.npos) break;
+            tail.remove_prefix(slash + 1);
+        }
         if (files.size() + streams.size() >= 64 || next_fd > INT32_MAX) return error(24);
         try {
             const auto entry = tree.stat(path);
@@ -104,7 +113,9 @@ class FallbackFiles {
             if (entry->size > INT64_MAX) return error(84);
             files.emplace(next_fd, File{std::move(path), entry->size});
             return next_fd++;
-        } catch (const std::runtime_error&) { return error(5); }
+        } catch (const std::runtime_error& e) {
+            return error(std::string_view(e.what()) == "not_directory" ? 20 : 5);
+        }
     }
 
     // AnyPS5 7251c7a8 File/src/DirectoryDescriptor.cpp. Guest cursors

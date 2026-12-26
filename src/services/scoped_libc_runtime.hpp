@@ -3,6 +3,7 @@
 #include "services/scoped_system_extra.hpp"
 #include "services/scoped_vsnprintf.hpp"
 #include "services/scoped_scan.hpp"
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <set>
@@ -79,16 +80,29 @@ class ScopedLibcRuntime {
             if (it == cursor.end()) return 0;
             at = it->second;
         }
-        const auto s = string(m,at);
-        const auto begin = s.find_first_not_of(delim);
-        if (begin == s.npos) { cursor.erase(r.fs); return 0; }
-        const auto end = s.find_first_of(delim,begin);
-        if (end == s.npos) cursor.erase(r.fs);
-        else {
-            require(scoped_io::put(m, at+end, uint8_t{}));
-            cursor[r.fs] = at+end+1;
+        // Stop at the first token boundary. Copying the suffix on every
+        // call both probes unrelated guest pages and takes quadratic time.
+        std::array<bool,256> separator{};
+        for (unsigned char c : delim) separator[c] = true;
+        uint64_t start{};
+        for (unsigned i=0; i<65536; ++i) {
+            uint8_t c{};
+            require(at <= UINT64_MAX-i && scoped_io::get(m,at+i,c));
+            if (!c) { cursor.erase(r.fs); return start; }
+            if (!separator[c]) {
+                if (!start) start = at+i;
+            } else if (start) {
+                require(at+i != UINT64_MAX);
+                auto [it, inserted] = cursor.try_emplace(r.fs);
+                if (!scoped_io::put(m,at+i,uint8_t{})) {
+                    if (inserted) cursor.erase(it);
+                    throw std::runtime_error("invalid_libc_runtime_memory");
+                }
+                it->second = at+i+1;
+                return start;
+            }
         }
-        return at+begin;
+        throw std::runtime_error("libc_string_limit");
     }
     static uint64_t convert(Memory& m, const Regs& r) {
         uint64_t p{};
@@ -127,7 +141,10 @@ public:
     static double number(Memory& m, const Regs& r, bool endptr) {
         auto s = string(m,r.rdi);
         char* end{};
+        // A guest overflow must not leak ERANGE into the host caller.
+        const int saved = errno;
         const auto d = std::strtod(s.c_str(),&end);
+        errno = saved;
         if (endptr && r.rsi) require(scoped_io::put(m,r.rsi,r.rdi+uint64_t(end-s.c_str())));
         return d;
     }

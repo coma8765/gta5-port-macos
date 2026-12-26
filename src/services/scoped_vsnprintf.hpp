@@ -19,7 +19,7 @@ inline constexpr std::string_view scoped_vsnprintf_nid = "Q2V+iqvjgC0";
 // include/WindowsFormatting.hpp::FormatPointer. As in fallback_format.hpp,
 // consume a private SysV cursor. Guest addresses and format strings never
 // enter a host printf call. Stage the complete bounded result before copying.
-enum class FormatSource { va_list, secure_va_list, direct, discard };
+enum class FormatSource { va_list, secure_va_list, direct, discard, bounded_direct, secure_direct };
 struct GuestFormatConstraint {};
 inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
                               FormatSource source) {
@@ -45,9 +45,12 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
     static_assert(sizeof(Cursor) == 24);
     bool ready = false;
     size_t spilled = 0;
-    size_t direct_index = 0;
+    const bool bounded = source == FormatSource::bounded_direct || source == FormatSource::secure_direct;
+    const bool secure = source == FormatSource::secure_va_list || source == FormatSource::secure_direct;
+    // snprintf and sprintf_s consume RDX as the third fixed parameter.
+    size_t direct_index = bounded ? 1 : 0;
     auto next = [&](bool fp = false) {
-        if (source == FormatSource::direct || source == FormatSource::discard) {
+        if (bounded || source == FormatSource::direct || source == FormatSource::discard) {
             // sprintf takes two fixed arguments. XMM lanes aren't in Registers.
             require(!fp);
             const std::array gp{r.rdx, r.rcx, r.r8, r.r9};
@@ -127,7 +130,7 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
             }
         }
         std::string prefix, text;
-        if (source == FormatSource::secure_va_list && c == 'n') throw GuestFormatConstraint{};
+        if (secure && c == 'n') throw GuestFormatConstraint{};
         if (c == 's' || c == 'c') {
             require(!alternate && !sign && (modifier.empty() || (c == 's' && modifier == "l")));
             zero = false;
@@ -136,7 +139,7 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
             if (c == 'c') {
                 require(precision < 0);
                 text.push_back(char(uint8_t(p)));
-            } else if (!p && source == FormatSource::secure_va_list) throw GuestFormatConstraint{};
+            } else if (!p && secure) throw GuestFormatConstraint{};
             else if (!p) text.assign("(null)", std::min<size_t>(6, bytes));
             else if (modifier.empty()) {
                 for (size_t i = 0; precision < 0 || i < bytes; ++i) {
@@ -219,6 +222,7 @@ inline uint64_t scoped_format(cpu::GuestMemory& memory, const cpu::Registers& r,
     }
     const auto length = out.size();
     const auto capacity = source == FormatSource::direct ? limit + 1 : source == FormatSource::discard ? 0 : r.rsi;
+    if (source == FormatSource::secure_direct && length >= capacity) throw GuestFormatConstraint{};
     if (capacity) {
         out.resize(std::min<uint64_t>(length, capacity - 1));
         if (out.size() >= overlap) throw std::runtime_error("snprintf_overlap");
