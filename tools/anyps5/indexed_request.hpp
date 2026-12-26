@@ -37,6 +37,22 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
         if (mesh)
             throw std::runtime_error("unsupported_mesh_fetch_table");
     }
+    if (!mesh && !draw.step.indices.automatic && draw.segment_address) {
+        // DecodeVertexStageInfo returns no fixed attributes when the
+        // attribute pointer is absent. For direct indexed streams prove
+        // that all direct slots are unbound and no semantics are declared.
+        const auto& p = programs.vertex;
+        const auto shader = read_header<Shader>(p,reinterpret_cast<const void*>(p.header));
+        if (shader.type==2 && !shader.num_input_semantics) {
+            const auto u = read_header<ShaderUserData>(p,shader.user_data);
+            if (!u.eud_size_dw && !u.srt_size_dw &&
+                u.direct_resource_count==ShaderRegs::AGC_DIRECT_RESOURCE_TYPE_COUNT) {
+                const auto direct = read_header_array<uint16_t>(p,u.direct_resource_offset,u.direct_resource_count);
+                if (std::ranges::all_of(direct,[](auto v) { return v==ShaderRegs::AGC_ILLEGAL_DIRECT_OFFSET; }))
+                    return info;
+            }
+        }
+    }
     const auto tables = vertex_tables(programs.vertex, programs.vertex_users, memory);
     auto address = [](Address base, Address bytes) {
         if (!base || base % 4) throw std::runtime_error("invalid_vertex_table");
@@ -495,9 +511,10 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             }
         };
         const auto vertex_result = compile({pair.linked[0].binary, vc, Target(bool(mesh)), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 124u}, vg, false});
-        if (mesh && !packet.automatic &&
+        if (!packet.automatic && !vertex.resourcesNum &&
             (!vertex_result.vertexAttributes.empty() || !vertex_result.vertexInputs.empty()))
-            throw std::runtime_error("unsupported_indexed_mesh_vertex_inputs");
+            throw std::runtime_error(mesh ? "unsupported_indexed_mesh_vertex_inputs" :
+                                            "unexpected_indexed_vertex_inputs");
         if (packet.automatic && vertex_result.vertexAttributes.size() != vertex.resourcesNum)
             throw std::runtime_error("automatic_vertex_attribute_mismatch");
         // AnyPS5 Driver::FoldDrawOffsets can change the selected records
