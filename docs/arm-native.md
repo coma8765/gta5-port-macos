@@ -220,6 +220,34 @@ Every external entry starts without a pending value. A block can inherit one onl
 
 For VAESDEC and VAESDECLAST the checked frontend delegates to a two-operand implementation that reads the old destination and preserves the upper half. The native compiler accepts only register-only VEX.128 forms where the first source equals the destination. The helper also requires a zero upper destination at execution time. Both conditions make the checked and architectural results agree. It reads both operands before publishing the result. If the destination upper half is nonzero or the host feature is unavailable, the helper declines before modifying guest state. Memory forms and other widths remain on the existing path. Each accepted instruction still costs one guest charge.
 
+### Per-frame runtime checks
+
+Check an experimental ARM run with Python 3.10 or later. Supply the expected
+last frame from the launch and the inclusive first frame of the gameplay
+window. The tool reads the complete private stderr log from frame one.
+
+```sh
+python3 -IB tools/arm_runtime_criteria.py "$PRIVATE/stderr.log" --first "$FIRST" --last "$LAST"
+```
+
+The checker reports the share of FEX entries among ARM entries plus FEX
+calls, by differencing cumulative counts. Every frame including startup
+must be strictly below 1%. A zero denominator leaves that claim unverified.
+The window summary also reports the worst individual frame. An aggregate
+ratio alone cannot establish the per-frame limit.
+
+The initial compilation check adds preparation wall time to first-frame
+compile time and subtracts the overlapping warm compilation once. The
+threshold is strictly below 70 ms. Later per-frame compile totals must be
+at most 16 ms. These checks exclude offline generation and application
+startup unrelated to runtime compilation. Detailed deadline counters and
+the shutdown report are required for a clean pass. A counters-only log
+leaves internal deadline coverage unknown.
+
+Exit codes are 0 for a pass, 1 for a measured failure and 2 for unverified
+evidence. Validate the signed build, inputs, frame identities, terminal
+state and rendered outputs separately. The tool does not qualify timings.
+
 ## Synthetic verification
 
 Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.
