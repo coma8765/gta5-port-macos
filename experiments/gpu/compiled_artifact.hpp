@@ -8,6 +8,7 @@
 #include <memory>
 #include <map>
 #include <string>
+#include <utility>
 
 namespace ps5::gpu {
 CompiledDraw read_compiled_draw(std::span<const uint8_t> capture, const char* const paths[4]);
@@ -163,6 +164,9 @@ struct IndexedBatchItem {
 struct IndexedPassResult {
     std::vector<Resource> writes;
     size_t changed_pixels{}, distinct_rgb{};
+    // Per-draw sample counts, in issue order. Query memory and the
+    // cumulative guest counter belong to the queue owner.
+    std::vector<std::pair<Address,uint64_t>> occlusion{};
 };
 IndexedPassResult replay_indexed_batch(const SubmissionCapture&, std::span<const uint8_t> identity,
                                        std::span<const IndexedBatchItem>, std::span<const Snapshot>,

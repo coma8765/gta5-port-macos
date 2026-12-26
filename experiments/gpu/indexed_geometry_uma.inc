@@ -42,6 +42,25 @@ struct GeometryAttachments {
         return encoder;
     }
 
+    // A query-only pass has no color attachments. Load the same captured
+    // D32(/S8) image as the geometry path, including nonuniform depth.
+    id<MTLRenderCommandEncoder> begin_query(id<MTLDevice> device, id<MTLCommandBuffer> commands,
+            id<MTLBuffer> counts, const IndexedDrawStep& draw, std::span<const Snapshot> current) {
+        const auto& d = plan.depth;
+        if (d.element != 4 || !d.tests.depth || d.write_depth || d.write_stencil ||
+            !plan.colors.targets.empty() || !counts)
+            fail("invalid_indexed_query_depth");
+        const auto decoded = indexed_depth_decode(d,indexed_query_depth(draw,current));
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        depth.prepare(device,pass,d.width,d.height,decoded.depth,decoded.stencil,commands);
+        pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+        if (d.stencil.bytes) pass.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        pass.visibilityResultBuffer = counts;
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) fail("indexed_query_encoder");
+        return encoder;
+    }
+
     void bind(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
               MTLRenderPipelineDescriptor* pipeline, const IndexedDrawStep& draw) {
         const auto d = indexed_depth_layout(draw);
