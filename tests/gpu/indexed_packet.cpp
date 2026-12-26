@@ -145,6 +145,112 @@ void graphics_user_banks() {
     reject({0xc0017600, 0x8b, 2, 0xc0017600, 0x0c, 9}, true, "missing_stage_user_word", 0x2c8c);
 }
 
+void indexed_uma_tail() {
+    using Words = std::vector<Word>;
+    constexpr Address base = 0x100000, src = 0x100400000ull, dst = 0x200800000ull;
+    constexpr Address next = 0x800000;
+    const auto draw = packet(0x200000, 0x400, 9, 3, 6);
+    const Words stamp{0xc0064900, 0x528, 0x60000000, 0x500008, 0, 0, 0, 0};
+    const auto batch = [&](Word n) {
+        Words words(draw.begin(),draw.end());
+        for (Address delta : {Address{0},next}) {
+            words.insert(words.end(),{0xc0055000,0x80000000,
+                Word(src+delta),Word((src+delta)>>32),Word(dst+delta),Word((dst+delta)>>32),
+                0x40000000u|n});
+        }
+        words.insert(words.end(),{0xc0021018,1,0,0,0xc004105c,1,0,1,13,0,
+            0xc0064900,0x528,0x42000000,0x500000,0,9,0,0});
+        return words;
+    };
+    constexpr size_t first = 15, second = first+7, wait = second+7;
+    const std::vector<uint8_t> backing(max_submission_bytes/2+4);
+    const auto snapshots = [&](size_t n) {
+        auto bytes = std::span(backing).first(n);
+        return std::array{Snapshot{src,bytes},Snapshot{dst,bytes},
+                          Snapshot{src+next,bytes},Snapshot{dst+next,bytes}};
+    };
+    const auto memory = snapshots(16);
+    const auto words = batch(16);
+    auto reject = [&](const Words& stream, std::span<const Snapshot> resources,
+                      bool use_default = false) {
+        try {
+            if (use_default) (void)plan_indexed_segments({stream,resources},base);
+            else (void)plan_indexed_segments({stream,resources},base,IndexedTailPolicy::uma);
+        } catch (const Error&) { return; }
+        throw std::runtime_error("accepted invalid indexed UMA tail");
+    };
+    reject(words,memory,true);
+    for (bool timestamp : {false,true}) {
+        auto stream = words;
+        if (timestamp) stream.insert(stream.begin()+wait,stamp.begin(),stamp.end());
+        const auto plan = plan_indexed_segments({stream,memory},base,IndexedTailPolicy::uma);
+        check(plan.existing_display && plan.draws == 1 && plan.copies.size() == 2 &&
+              plan.wait && plan.wait->offset == wait+(timestamp ? stamp.size() : 0) &&
+              plan.flip && plan.flip->offset == plan.wait->offset+4);
+        for (size_t i=0; i<2; ++i) {
+            const auto& copy = plan.copies[i];
+            check(copy.offset == first+i*7 && copy.source == src+i*next &&
+                  copy.destination == dst+i*next && copy.bytes == 16);
+        }
+        if (timestamp) {
+            const auto& step = std::get<SyncStep>(plan.segments.at(0).queue.steps.at(1));
+            check(step.timestamp && step.offset == wait && step.address == 0x500008);
+        }
+    }
+    for (size_t i=0; i<memory.size(); ++i) {
+        auto altered = memory;
+        altered[i].data = std::span(backing).first(20);
+        reject(words,altered);
+        altered[i].data = std::span(backing).first(12);
+        reject(words,altered);
+        auto unaligned = words;
+        unaligned[first+7*(i/2)+2+2*(i%2)] += 2;
+        altered = memory;
+        altered[i].address += 2;
+        reject(unaligned,altered);
+    }
+    reject(batch(14),snapshots(14));
+    reject(batch(0),snapshots(0));
+    constexpr Word half = max_submission_bytes/2;
+    check(plan_indexed_segments({batch(half),snapshots(half)},base,
+                                IndexedTailPolicy::uma).copies.size() == 2);
+    reject(batch(half+4),snapshots(half+4));
+    auto bad = words;
+    bad[first+1] ^= 1;
+    reject(bad,memory);
+    bad = words;
+    bad[second+6] ^= 0x40000000;
+    reject(bad,memory);
+    bad = words;
+    bad[first+4] = bad[first+2];
+    bad[first+5] = bad[first+3];
+    reject(bad,memory);
+    bad = words;
+    bad[second+2] = bad[first+4];
+    bad[second+3] = bad[first+5];
+    reject(bad,memory);
+    bad = words;
+    bad[second+4] = Word(base+4);
+    bad[second+5] = 0;
+    auto alias = memory;
+    alias.back().address = base+4;
+    reject(bad,alias);
+    bad = words;
+    bad.insert(bad.begin()+wait,stamp.begin(),stamp.end());
+    bad[wait+2] = 0x40000000; // Ordinary releases cannot separate copies from the wait.
+    reject(bad,memory);
+    bad = words;
+    bad.insert(bad.begin()+second,0x80000000);
+    reject(bad,memory);
+    bad = words;
+    bad.insert(bad.begin()+wait,draw.begin(),draw.end());
+    reject(bad,memory);
+    bad = words;
+    bad.insert(bad.begin()+wait+4,draw.begin(),draw.end());
+    reject(bad,memory);
+    reject(Words(words.begin(),words.begin()+wait),memory);
+}
+
 void indexed_segments() {
     constexpr Address base = 0x100000, child = 0x100400000ull;
     using Words = std::vector<Word>;
@@ -498,6 +604,7 @@ int main() {
     automatic_draws();
     indexed_queue();
     indexed_segments();
+    indexed_uma_tail();
     constexpr Address limit = Address{1} << 48;
     std::array<Word,33> stream{};
     const auto small = packet(0x1234fffffffe, 0x400, 9, 3, 6);

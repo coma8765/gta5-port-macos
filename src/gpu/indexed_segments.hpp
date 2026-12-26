@@ -18,7 +18,17 @@ struct IndexedSegment {
     size_t words, consumed;
 };
 
+// Only the live journal can retire these guest memory operations. Other
+// execution consumers must reject them until they have an equivalent owner.
+enum class IndexedTailPolicy { reject, uma };
+struct IndexedTailCopy {
+    size_t offset;
+    Address source, destination;
+    size_t bytes;
+};
+
 struct IndexedSegments {
+    std::vector<IndexedTailCopy> copies;
     std::vector<IndexedSegment> segments;
     std::optional<RenderingWaitRequest> wait;
     std::optional<FlipRequest> flip;
@@ -42,7 +52,8 @@ struct IndexedSegments {
     }
 };
 
-inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
+inline IndexedSegments plan_indexed_segments(Submission input, Address base,
+                                             IndexedTailPolicy tail = IndexedTailPolicy::reject) {
     IndexedSegments plan;
     CommandReducer reducer;
     size_t total = 0, expansion = max_submission_words, vertices = generic_vertex_budget;
@@ -132,6 +143,47 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
                 if (observed != reference) throw Error{"unsatisfied_indexed_wait",i,label,8};
                 segment.queue.steps.emplace_back(SyncStep{SyncStep::wait,i,16,label,reference,UINT64_MAX});
                 start = i += 16;
+                continue;
+            }
+            // Command/src/Memory.cpp WriteDma, blocking memory-to-memory
+            // only. Keep these separate from the immediate scratch operation.
+            // A disjoint batch can retire atomically with the final writes.
+            if (h == 0xc0055000 && tail == IndexedTailPolicy::uma) {
+                flush(i);
+                if (total || plan.wait || !plan.draws || !plan.copies.empty())
+                    throw Error{"unsupported_indexed_copy_order",i};
+                size_t budget = max_submission_bytes;
+                std::vector<BufferRange> seen;
+                while (i < words.size() && words[i] == h) {
+                    if (words.size()-i < 7) throw Error{"truncated_packet",i};
+                    const auto w = words.subspan(i,7);
+                    const size_t bytes = w[6] & 0x3ffffff;
+                    if (w[1] != 0x80000000 || (w[6] >> 26) != 16 || !bytes || bytes%4 ||
+                        bytes > budget || plan.copies.size() >= 128)
+                        throw Error{"invalid_indexed_copy",i};
+                    auto endpoint = [&](size_t at) {
+                        const auto a = Address(w[at]) | (Address(w[at+1]) << 32);
+                        check_resource_range(a,bytes);
+                        if (!a || a%4 || overlaps(a,bytes,base,words.size_bytes()) ||
+                            std::ranges::any_of(seen,[&](auto r){ return overlaps(a,bytes,r.address,r.bytes); }))
+                            throw Error{"indexed_copy_alias",i,a,bytes};
+                        const auto data = resource_range(a,bytes,input.snapshots);
+                        if (!std::ranges::any_of(input.snapshots,[&](const Snapshot& r) {
+                                return r.address == a && r.data.size() == data.size();
+                            })) throw Error{"indexed_copy_extent",i,a,bytes};
+                        seen.push_back({a,bytes});
+                        return a;
+                    };
+                    plan.copies.push_back({i,endpoint(2),endpoint(4),bytes});
+                    budget -= bytes;
+                    i += 7;
+                }
+                size_t wait = i;
+                if (words.size()-i >= 8 && words[i] == 0xc0064900 && words[i+2] == 0x60000000)
+                    wait += 8;
+                if (wait == words.size() || words[wait] != 0xc0021018)
+                    throw Error{"unsupported_indexed_copy_order",i};
+                start = i;
                 continue;
             }
             if (h == 0xc00c3f00) {
@@ -227,6 +279,8 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
         std::memcpy(child.data(),bytes.data(),bytes.size());
         words = child;
     }
+    if (!plan.copies.empty() && (!plan.existing_display || plan.segments.size() != 1))
+        throw Error{"unsupported_indexed_copy_order",plan.copies.front().offset};
     if (plan.wait && !plan.flip) throw Error{"missing_indexed_flip",plan.wait->offset};
     if (plan.flip) {
         const auto& steps = plan.segments.back().queue.steps;

@@ -383,7 +383,7 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
     const auto address = capture.commands.address;
     ps5::gpu::IndexedSegments plan;
     if (ranges_path) {
-        plan = ps5::gpu::plan_indexed_segments(input, address);
+        plan = ps5::gpu::plan_indexed_segments(input, address, ps5::gpu::IndexedTailPolicy::uma);
     } else {
         auto queue = ps5::gpu::CommandReducer{}.reduce_indexed(input, address);
         plan.segments.push_back({address, 0, std::move(queue), input.words.size(), input.words.size()});

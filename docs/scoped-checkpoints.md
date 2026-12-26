@@ -209,6 +209,16 @@ color. This compares active BGRA8 pixels within each flip, ignoring alpha
 and allocation padding. It starts watching after restore. A hit is a
 candidate for visual review and does not imply a recognizable scene.
 
+The scoped indexed path can retire a contiguous batch of blocking guest
+memory copies after rendering and before the wait for an existing display
+surface. Each endpoint needs an exact, disjoint snapshot in one GPU-visible
+mapping. The live CPU stages the bytes in the shared-memory journal and
+checks the snapshots again before committing. The parser caps a batch at
+128 copies and 4 MiB. The journal also charges releases and ordinary image
+writes against its 4 MiB allowance, so the total can still exceed that
+limit and fail atomically. Offline execution without this journal rejects
+the batch.
+
 The scoped CPU dispatch allowance applies from startup to the first
 committed indexed flip and between consecutive committed indexed flips.
 Restores retain the unused allowance. Labels and failed draws never renew

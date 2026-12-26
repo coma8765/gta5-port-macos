@@ -279,6 +279,72 @@ int main() try {
     auto readback = surface.bytes;
     engine->read(screen,readback);
     check(readback == surface.bytes);
+
+    // Two disjoint, exact shared-memory moves retire with the draw and
+    // release. The existing scanout stays immutable throughout the batch.
+    constexpr uint32_t src = screen + 2*size, dst = src + 2*size;
+    engine->write(slot,std::bit_cast<std::array<uint8_t,8>>(uint64_t(src)));
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=4*size,.rdx=0x32,.rcx=0x10,.r8=3*size},all,all));
+    auto moved = batch;
+    moved.resources[2].bytes = writes.front().bytes;
+    writes.front().bytes.front() = 0x84;
+    auto& prior_label = moved.resources[moved.resources.size()-2];
+    check(prior_label.address == label);
+    engine->read(label,prior_label.bytes);
+    for (uint32_t i=0; i<4; ++i) {
+        std::vector<uint8_t> data(size,uint8_t(0x31+i));
+        data.back() = uint8_t(0xca+i);
+        engine->write(src+i*size,data);
+        moved.resources.push_back({src+i*size,std::move(data)});
+    }
+    auto& words = moved.commands.words;
+    const auto tail = words.size()-18;
+    check(words[tail] == 0xc0021018);
+    words[words.size()-3] = 10; // next interrupt release
+    words.insert(words.begin()+tail,{
+        0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0,
+        0xc0055000,0x80000000,src,0,dst,0,0x40000000|size,
+        0xc0055000,0x80000000,src+size,0,dst+size,0,0x40000000|size});
+    memory.clear();
+    for (const auto& r : moved.resources) memory.push_back({r.address,r.bytes});
+    auto upload = [&] {
+        engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        return gpu::plan_indexed_segments({words,memory},base,gpu::IndexedTailPolicy::uma);
+    };
+    auto publish = [&](const auto& checked) {
+        check(checked.existing_display && checked.segments.size()==1 && checked.copies.size()==2);
+        return commit_scoped_offscreen(*engine,mappings,vm,regs,moved,checked.segments.front().queue,
+            writes,programs,descriptor,[]{return uint64_t{0};},nullptr,{},&display);
+    };
+    auto planes = [&] {
+        std::vector<uint8_t> data(4*size);
+        engine->read(src,data);
+        return data;
+    };
+    auto unchanged = [&](const auto& checked, std::string_view reason) {
+        const auto old = snapshot(), old_planes = planes();
+        try { (void)publish(checked); check(false); }
+        catch (const std::runtime_error& e) {
+            check(reason == e.what() && snapshot() == old && planes() == old_planes);
+        }
+    };
+    words[tail+8+7+4] = image;
+    unchanged(upload(),invalid);
+    words[tail+8+7+4] = dst+size;
+    const auto checked = upload();
+    check(checked.copies[1].source==src+size && checked.copies[1].destination==dst+size &&
+          checked.copies[1].bytes==size);
+    auto copied = planes();
+    engine->write(src+2*size-1,std::array<uint8_t,1>{0});
+    unchanged(checked,"stale_scoped_offscreen_snapshot");
+    engine->write(src+2*size-1,std::span(copied).subspan(2*size-1,1));
+    const auto applied = publish(checked);
+    std::copy_n(copied.begin(),2*size,copied.begin()+2*size);
+    check(applied.interrupt && applied.acquires==1 && applied.releases==1 && planes()==copied);
+    const auto final = snapshot();
+    check(final[size]==0x84 && final[label-base]==10);
+    engine->read(screen,readback);
+    check(readback == surface.bytes);
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

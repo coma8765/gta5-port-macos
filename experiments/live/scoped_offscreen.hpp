@@ -138,7 +138,7 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     for (auto& r : ranges.overflow) capture.resources.push_back(std::move(r));
     std::vector<gpu::Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
-    const auto plan = gpu::plan_indexed_segments({capture.commands.words,memory},capture.commands.address);
+    const auto plan = gpu::plan_indexed_segments({capture.commands.words,memory}, capture.commands.address, gpu::IndexedTailPolicy::uma);
     if (direct && (!plan.flip || plan.segments.size() != 1))
         throw std::runtime_error("invalid_scoped_indexed_chain");
     auto require_pack = [&](bool stream) {

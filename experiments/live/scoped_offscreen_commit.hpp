@@ -58,7 +58,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         memory.push_back({r.address, r.bytes});
     }
     const gpu::Submission input{capture.commands.words, memory};
-    const auto reduced = gpu::plan_indexed_segments(input, capture.commands.address);
+    const auto reduced = gpu::plan_indexed_segments(input, capture.commands.address, gpu::IndexedTailPolicy::uma);
     require(reduced.segments.size() == 1 && (scanout ? reduced.existing_display : !reduced.flip));
     if (!reduced.depth_entries.empty()) {
         require(history);
@@ -271,21 +271,35 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     }
     require(proof_index == proofs.size() && (drawn || gpu::standalone_indexed_grid(checked)) &&
             writes.size() == outputs.size());
+    // The guest's blocking copies are a disjoint suffix. The paused CPU
+    // journal is their sole executor. Neither endpoint may depend on a
+    // shader output or label staged in this submission.
+    std::set<Address> destinations;
+    for (const auto& copy : reduced.copies) {
+        for (const auto a : {copy.source,copy.destination}) {
+            require(!outputs.contains(a) && !labels.contains(a) &&
+                    mappings.owns_virtual(a,copy.bytes) && engine.gpu_readable(a,copy.bytes));
+        }
+        require(destinations.insert(copy.destination).second);
+    }
     // Registration is proven against whole, disjoint resources. Keep
     // each allocation immutable even after its shader's last dispatch.
     for (const auto address : programs)
-        require(extents.contains(address) && !labels.contains(address) && !outputs.contains(address));
+        require(extents.contains(address) && !labels.contains(address) && !outputs.contains(address) &&
+                !destinations.contains(address));
     // Never turn a bound table or an index interval into a mutable label.
     auto immutable = [&](Address a, size_t n) {
         const auto end = extents.upper_bound(a);
         require(end != extents.begin());
         const auto range = std::prev(end);
         require(a-range->first < range->second && n <= range->second-(a-range->first) &&
-                !labels.contains(range->first) && !outputs.contains(range->first));
+                !labels.contains(range->first) && !outputs.contains(range->first) &&
+                !destinations.contains(range->first));
     };
     if (scanout) {
         const auto address = gpu::indexed_display_address(capture,reduced,*scanout);
         immutable(address,scanout->allocation_size());
+        for (const auto& copy : reduced.copies) require(copy.source != address);
     }
     for (const auto& r : reduced.guard_inputs) immutable(r.address,r.bytes);
     // Even across acquires, EUD and specialized constants used to compile
@@ -304,6 +318,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     size_t captured_outputs = 0;
     for (const auto& r : capture.resources) {
         const auto n = r.bytes.size();
+        if (destinations.contains(r.address)) continue;
         if (labels.erase(r.address)) require(n == 8 && !outputs.contains(r.address));
         else if (auto it = outputs.find(r.address); it != outputs.end()) {
             require(it->second == n);
@@ -375,6 +390,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         else if (single_mapping.contains(write.address)) journal.stage(write.address,write.bytes);
         else journal.stage_offscreen(write.address,write.bytes);
     }
+    for (const auto& copy : reduced.copies)
+        journal.stage(copy.destination,gpu::resource_range(copy.source,copy.bytes,memory));
     stage_scoped_indexed_sync(plan, journal, clock_ticks);
     std::array<uint8_t,65536> block;
     for (const auto& [address,data] : memory)
