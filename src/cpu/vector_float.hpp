@@ -182,7 +182,7 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
             continue;
         }
         const auto prior = status;
-        prepare_scoped_ss(modes, status, a, b);
+        prepare_scoped_fp(modes, status, a, b);
         if (opcode == 0x5b || opcode == 0x5f || opcode == 0xc2) {
             result[i] = opcode == 0x5b ? truncate_binary32(b, status)
                                       : compare_binary32(a, b, opcode == 0x5f, status, predicate);
@@ -199,7 +199,7 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
         if (!fma213_nonfinite(factor, a, addend, status, 0u, flip) &&
             !fused_scalar(factor, a, addend ^ flip, status, accelerated))
             return "packed_float_host_environment_failed";
-        if (modes) finish_scoped_ss(factor, status, prior);
+        if (modes) finish_scoped_fp(factor, status, prior);
         result[i] = factor;
     }
     dst = result;

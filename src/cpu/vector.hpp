@@ -67,14 +67,16 @@ inline uint32_t reciprocal_estimate_bits(uint32_t bits) {
     return result | (uint32_t(significand) & (hidden - 1));
 }
 
-// Scoped SS arithmetic uses the existing nearest-even gradual-underflow
+// Scoped binary32/binary64 arithmetic uses the existing nearest-even gradual-underflow
 // operation between DAZ input conversion and FTZ output conversion. Track
 // fresh flags separately so a sticky underflow cannot flush a later result.
-inline bool prepare_scoped_ss(bool scoped, uint32_t& status, auto&... inputs) {
+inline bool prepare_scoped_fp(bool scoped, uint32_t& status, auto&... inputs) {
     if (!scoped || !(status & 0x8040u)) return false;
     if (status & 0x40u) {
-        auto daz = [](auto& value) {
-            if ((value & 0x7fffffffu) < 0x00800000u) value &= 0x80000000u;
+        auto daz = []<class Word>(Word& value) {
+            constexpr Word sign = Word{1} << (8 * sizeof(Word) - 1);
+            constexpr Word normal = Word{1} << (sizeof(Word) == 8 ? 52 : 23);
+            if ((value & ~sign) < normal) value &= sign;
         };
         (daz(inputs), ...);
     }
@@ -82,12 +84,15 @@ inline bool prepare_scoped_ss(bool scoped, uint32_t& status, auto&... inputs) {
     return true;
 }
 
-inline void finish_scoped_ss(auto& value, uint32_t& status, uint32_t original) {
-    const auto magnitude = value & 0x7fffffffu;
+template<class Word>
+inline void finish_scoped_fp(Word& value, uint32_t& status, uint32_t original) {
+    constexpr Word sign = Word{1} << (8 * sizeof(Word) - 1);
+    constexpr Word normal = Word{1} << (sizeof(Word) == 8 ? 52 : 23);
+    const auto magnitude = value & ~sign;
     // FTZ also flushes exact subnormals and tiny inexact results that
     // rounded up to minimum normal during gradual underflow.
-    if ((original & 0x8000u) && ((status & 0x10u) || (magnitude && magnitude < 0x00800000u))) {
-        value &= 0x80000000u;
+    if ((original & 0x8000u) && ((status & 0x10u) || (magnitude && magnitude < normal))) {
+        value &= sign;
         status |= 0x30u;
     }
     status |= original;
@@ -351,6 +356,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool horizontal = map == 1 && (pp == 1 || pp == 3) && opcode == 0x7c;
     const bool lane_permute = map == 2 && (opcode == 0x0c || opcode == 0x0d);
     if (lane_permute && (pp != 1 || w)) return {};
+    const bool truncate_sd = scoped_vdivss && map == 1 && pp == 3 && opcode == 0x2c;
+    if (truncate_sd && (wide || lhs)) return {};
     const bool scoped_convert = scoped_vdivss && map == 1 && pp == 2 && !w && !wide && opcode == 0x2a;
     if ((extend_q || test_bits) && lhs) return {};
     const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
@@ -415,7 +422,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x2c || opcode == 0x2e || (!w && (opcode == 0x8c || opcode == 0x8e)));
     if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
     if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
-        !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !lane_permute && !scoped_convert &&
+        !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !lane_permute && !truncate_sd && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
@@ -448,11 +455,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             if (!try_read_scalar_regs(accelerated, uc, mxcsr, lhs, dst.data(), rm, rhs.data()) &&
                 uc_reg_read_batch(uc, inputs, sources, 3) != UC_ERR_OK) return {};
             const auto original = mxcsr;
-            const bool modes = prepare_scoped_ss(scoped_vdivss && sizeof(Word) == 4, mxcsr, dst[0], rhs[0]);
-            if (modes && (mxcsr & ~63u) != 0x1f80) return {0, {}, "unsupported_scoped_ss_mxcsr"};
+            const bool modes = prepare_scoped_fp(scoped_vdivss, mxcsr, dst[0], rhs[0]);
+            if (modes && (mxcsr & ~63u) != 0x1f80) return {0, {}, sizeof(Word) == 8 ? "unsupported_vmulsd" : "unsupported_scoped_ss_mxcsr"};
             if (!multiply_scalar(dst[0], rhs[0], mxcsr, accelerated))
                 return {0, {}, sizeof(Word) == 8 ? "unsupported_vmulsd" : "unsupported_vmulss"};
-            if (modes) finish_scoped_ss(dst[0], mxcsr, original);
+            if (modes) finish_scoped_fp(dst[0], mxcsr, original);
             if (!commit_scalar(dst.data(), mxcsr, original)) return {};
             return {pc + 4};
         };
@@ -471,6 +478,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (extend_q) {
         kind = Kind::load;
         length /= opcode == 0x22 ? 8 : 4;
+    } else if (truncate_sd) {
+        kind = Kind::load;
+        length = 8;
     } else if (scoped_convert) {
         kind = Kind::insert;
         length = 4;
@@ -830,6 +840,16 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!commit_scalar(value.data(), half_status | half_flags, half_status)) return {};
         return {next};
     }
+    if (truncate_sd) {
+        uint32_t status{};
+        if (!read(UC_X86_REG_MXCSR, status)) return {};
+        if ((status & ~0xe07fu) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
+        const auto original = status;
+        const auto bits = std::bit_cast<std::array<uint64_t, 4>>(rhs)[0];
+        const auto result = truncate_binary64(bits, w, status);
+        if (!write(bases[reg], result) || (status != original && !write(UC_X86_REG_MXCSR, status))) return {};
+        return {next};
+    }
     if (scoped_convert) {
         uint32_t status{};
         if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, status)) return {};
@@ -876,13 +896,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         Lanes left{}, result{};
         uint32_t status{};
         if (!read(UC_X86_REG_YMM0 + lhs, left) || !read(UC_X86_REG_MXCSR, status)) return {};
-        if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
+        if ((status & ~(scoped_vdivss ? 0x807fu : 63u)) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
         const auto original = status;
         const auto right = std::bit_cast<Lanes>(rhs);
         for (unsigned i = 0; i < length / 8; ++i) {
             const auto& src = (i & 1) ? right : left;
             result[i] = src[i & ~1u];
-            if (auto reason = scalar_binary64(0x58, result[i], src[i | 1u], status, accelerated))
+            if (auto reason = scalar_binary64(0x58, result[i], src[i | 1u], status, accelerated, scoped_vdivss))
                 return {0, {}, reason};
         }
         if (!commit_scalar(result.data(), status, original)) return {};
@@ -929,9 +949,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         uint32_t status{};
         if (!read(UC_X86_REG_XMM0 + lhs, lanes) || !read(UC_X86_REG_MXCSR, status)) return {};
         const auto original = status;
-        if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
+        if ((status & ~(scoped_vdivss ? 0x807fu : 63u)) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
         const auto right = std::bit_cast<decltype(lanes)>(rhs)[0];
-        if (auto reason = scalar_binary64(opcode, lanes[0], right, status, accelerated))
+        if (auto reason = scalar_binary64(opcode, lanes[0], right, status, accelerated, scoped_vdivss))
             return {0, {}, reason};
         if (!commit_scalar(lanes.data(), status, original)) return {};
         return {next};
@@ -942,7 +962,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         uint32_t mxcsr{};
         if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, mxcsr)) return {};
         const auto original = mxcsr;
-        const bool modes = prepare_scoped_ss(scoped_vdivss, mxcsr, value[0], rhs[0]);
+        const bool modes = prepare_scoped_fp(scoped_vdivss, mxcsr, value[0], rhs[0]);
         if (modes && (mxcsr & ~63u) != 0x1f80) return {0, {}, "unsupported_scoped_ss_mxcsr"};
         if (opcode == 0x59) {
             if (!multiply_scalar(value[0], rhs[0], mxcsr, accelerated))
@@ -957,7 +977,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 return {0, {}, subtract ? "unsupported_vsubss" : "unsupported_vaddss"};
             value[0] = sum;
         }
-        if (modes) finish_scoped_ss(value[0], mxcsr, original);
+        if (modes) finish_scoped_fp(value[0], mxcsr, original);
         if (!commit_scalar(value.data(), mxcsr, original)) return {};
         return {next};
     }
@@ -992,13 +1012,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 if ((opcode >> 4) == 9) { y = dst[i]; x = b[i]; z = a[i]; }
                 if ((opcode >> 4) == 11) { x = b[i]; z = dst[i]; }
                 const auto prior = mxcsr;
-                prepare_scoped_ss(modes, mxcsr, x, y, z);
+                prepare_scoped_fp(modes, mxcsr, x, y, z);
                 if (!fma213_nonfinite(x, y, z, mxcsr, product_sign_flip, addend_sign_flip)) {
                     x ^= product_sign_flip;
                     if (!fused_scalar(x, y, z ^ addend_sign_flip, mxcsr, accelerated))
                         return "fma_host_environment_failed";
                 }
-                if (modes) finish_scoped_ss(x, mxcsr, prior);
+                if (modes) finish_scoped_fp(x, mxcsr, prior);
                 dst[i] = x;
             }
             if (!commit_scalar(dst.data(), mxcsr, original))
@@ -1018,15 +1038,19 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             for (int i = 0; i < (wide ? 4 : 2); ++i) result[i] = std::bit_cast<int32_t>(rhs[i]);
             value = std::bit_cast<Vector>(result);
         } else {
-            if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
+            if ((status & ~(scoped_vdivss ? 0x807fu : 63u)) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
             if (opcode == 0x5a) {
-                const auto source = std::bit_cast<std::array<uint64_t, 4>>(rhs);
-                for (int i = 0; i < (wide ? 4 : 2); ++i)
+                auto source = std::bit_cast<std::array<uint64_t, 4>>(rhs);
+                for (int i = 0; i < (wide ? 4 : 2); ++i) {
+                    const auto prior = status;
+                    const bool modes = prepare_scoped_fp(scoped_vdivss, status, source[i]);
                     value[i] = detail::narrow_binary64(source[i], status);
+                    if (modes) finish_scoped_fp(value[i], status, prior);
+                }
             } else {
                 Vector left{};
                 if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
-                if (auto reason = packed_double(opcode, left, rhs, value, status, accelerated, wide))
+                if (auto reason = packed_double(opcode, left, rhs, value, status, accelerated, wide, scoped_vdivss))
                     return {0, {}, reason};
             }
         }

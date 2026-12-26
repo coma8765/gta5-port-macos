@@ -3,13 +3,13 @@
 // Included inside ps5::cpu after fused_scalar and fma213_nonfinite.
 inline const char* packed_double(uint8_t opcode, const std::array<uint32_t, 8>& left,
                                  const std::array<uint32_t, 8>& rhs, std::array<uint32_t, 8>& value,
-                                 uint32_t& mxcsr, bool accelerated, bool wide) {
+                                 uint32_t& mxcsr, bool accelerated, bool wide, bool scoped = false) {
     if (opcode != 0x58 && opcode != 0x59 && opcode != 0x5c) return "unsupported_packed_double";
-    if ((mxcsr & ~63u) != 0x1f80) return "unsupported_packed_double_mxcsr";
+    if ((mxcsr & ~(scoped ? 0x807fu : 63u)) != 0x1f80) return "unsupported_packed_double_mxcsr";
 
     using Lanes = std::array<uint64_t, 4>;
-    const auto a = std::bit_cast<Lanes>(left);
-    const auto b = std::bit_cast<Lanes>(rhs);
+    auto a = std::bit_cast<Lanes>(left);
+    auto b = std::bit_cast<Lanes>(rhs);
     Lanes result{};
     auto status = mxcsr;
     constexpr uint64_t sign = uint64_t{1} << 63;
@@ -17,6 +17,8 @@ inline const char* packed_double(uint8_t opcode, const std::array<uint32_t, 8>& 
     const bool multiply = opcode == 0x59;
     const uint64_t flip = opcode == 0x5c ? sign : 0;
     for (unsigned i = 0; i < (wide ? 4u : 2u); ++i) {
+        const auto prior = status;
+        const bool modes = prepare_scoped_fp(scoped, status, a[i], b[i]);
         // Keep source order for NaN selection before applying subtraction.
         // A zero matching the product's sign preserves signed zero in MULPD.
         uint64_t factor = multiply ? b[i] : one;
@@ -24,6 +26,7 @@ inline const char* packed_double(uint8_t opcode, const std::array<uint32_t, 8>& 
         if (!fma213_nonfinite(factor, a[i], addend, status, uint64_t{}, flip) &&
             !fused_scalar(factor, a[i], addend ^ flip, status, accelerated))
             return "packed_double_host_environment_failed";
+        if (modes) finish_scoped_fp(factor, status, prior);
         result[i] = factor;
     }
     // Commit only active-lane exceptions and clear the unused VEX.128 upper half.
@@ -70,7 +73,9 @@ inline bool divide_binary64(uint64_t& x, uint64_t y, uint32_t& status) {
 }
 
 inline const char* scalar_binary64(uint8_t opcode, uint64_t& left, uint64_t right,
-                                   uint32_t& status, bool accelerated) {
+                                   uint32_t& status, bool accelerated, bool scoped = false) {
+    const auto prior = status;
+    const bool modes = prepare_scoped_fp(scoped, status, left, right);
     if (opcode == 0x5e) {
         if (!divide_binary64(left, right, status)) return "double_host_environment_failed";
     } else if (opcode == 0x59) {
@@ -83,5 +88,33 @@ inline const char* scalar_binary64(uint8_t opcode, uint64_t& left, uint64_t righ
             return "double_host_environment_failed";
         left = sum;
     } else return "unsupported_scalar_double";
+    if (modes) finish_scoped_fp(left, status, prior);
     return nullptr;
+}
+
+// VCVTTSD2SI always truncates, regardless of RC. Work on bits to avoid
+// out-of-range host casts. Invalid inputs return the signed integer indefinite.
+inline uint64_t truncate_binary64(uint64_t bits, bool quad, uint32_t& status) {
+    const bool negative = bits >> 63;
+    const unsigned width = quad ? 64 : 32;
+    const uint64_t limit = uint64_t{1} << (width - 1);
+    const auto exponent = int((bits >> 52) & 2047) - 1023;
+    const auto fraction = bits & ((uint64_t{1} << 52) - 1);
+    if (exponent < 0) {
+        if (exponent != -1023 || (fraction && !(status & 0x40))) status |= 32;
+        return 0;
+    }
+    if (exponent >= int(width)) {
+        status |= 1;
+        return limit;
+    }
+    const auto significand = fraction | (uint64_t{1} << 52);
+    const auto magnitude = exponent >= 52 ? significand << (exponent - 52) : significand >> (52 - exponent);
+    if (magnitude > limit || (magnitude == limit && !negative)) {
+        status |= 1;
+        return limit;
+    }
+    if (exponent < 52 && (magnitude << (52 - exponent)) != significand) status |= 32;
+    const uint64_t result = negative ? 0 - magnitude : magnitude;
+    return quad ? result : uint32_t(result);
 }

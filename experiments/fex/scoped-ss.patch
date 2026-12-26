@@ -18,11 +18,13 @@
 +    const bool VexFloat = PackedMath || LegacySD || (ScopedSS && LegacyScalar && Divide && !Memory) ||
                            (LegacyScalar && Map == 1 && (Opcode == 0x5c || (Memory && (Opcode == 0x58 || Opcode == 0x59))));
      const unsigned LegacyWidth = PackedMath ? 16 : LegacySD ? 8 : 4;
-@@ -891,4 +893,7 @@
+@@ -891,4 +893,9 @@
      const bool Convert = Map == 1 && !Wide && PP >= 2 && (ToFloat || Opcode == 0x2c || Opcode == 0x2d);
      const bool Int64 = C4 && (Ctrl & 128);
 +    // Scoped conversions need VEX merge lanes, a cleared YMMH and a
 +    // precision flag update. The legacy conversion below models pinned SSE.
 +    if (ScopedSS && Convert && ToFloat && !Int64 && PP == 2) return Stop();
++    // VCVTTSD2SI must publish invalid and precision flags for both integer widths.
++    if (ScopedSS && Convert && Opcode == 0x2c && PP == 3) return Stop();
      const auto& Operand = Op->Src[ToFloat ? 1 : 0];
      const bool Sqrt = Map == 1 && Opcode == 0x51;

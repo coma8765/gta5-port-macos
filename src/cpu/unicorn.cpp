@@ -550,6 +550,7 @@ private:
         switch (map) {
         case 1:
             switch (opcode) {
+            case 0x2c: return (op[prefix - 1] & 3) == 3; // VCVTTSD2SI
             case 0x14: return (op[prefix - 1] & 3) == 0; // VUNPCKLPS
             case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
             case 0xf8: case 0xf9: case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBB/W/Q
@@ -628,7 +629,7 @@ private:
                 return !(op[1] & 4) && (pp == 1 || (op[1] & 0x78) == 0x78);
             }
             if (op[2] == 0x28 || op[2] == 0x29) return (op[1] & 7) != 4;
-            if (op[2] == 0x2a || op[2] == 0x2c) return true;
+            if (op[2] == 0x2a || (op[2] == 0x2c && (op[1] & 3) != 3)) return true;
         }
         if ((op[0] & 0xfe) == 0xc4) return !vex_may_need_hook(op, size);
         if (size == 3)
