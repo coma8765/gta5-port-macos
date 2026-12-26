@@ -739,7 +739,8 @@ void indexed_buffer_acquire() {
     constexpr Address base = 0x100000;
     constexpr Word table = 0x200000, child = 0x300000;
     const std::array<uint8_t,8> pair{0x13,2,0,0, 0x90,0,0,0};
-    const std::array<Snapshot,1> memory{{{table,pair}}};
+    const std::array<uint8_t,8> color{0x18,3,0,0, 0x55,0,0,0};
+    const std::array<Snapshot,3> memory{{{table,pair},{table+8,color},{table+16,pair}}};
     const Words stream{0xc0036300,table,0,0x80000000,1,
                        0xc0087600,0x240,1,2,3,4,5,6,7,8,
                        0xc0031500,4,1,1,0x41, 0xc0004600,0x407,
@@ -826,6 +827,33 @@ void indexed_buffer_acquire() {
     auto gap = stream;
     gap.insert(gap.begin()+22, context.begin(), context.end());
     reject(gap);
+    // Disjoint CX restores can split across two tables before the
+    // partial flush. Both updates remain visible after the acquire.
+    auto split = stream;
+    split.insert(split.begin()+20,context.begin(),context.end());
+    split.insert(split.begin()+25,{0xc0039f00,table+8,0,0x80000000,1});
+    CommandReducer restored;
+    const auto result = restored.reduce_indexed({split,memory},base);
+    check(result.steps.size() == 3 && std::get<SyncStep>(result.steps[1]).offset == 30 &&
+          std::get<SyncStep>(result.steps[2]).offset == 32 &&
+          std::get<SyncStep>(result.steps[2]).value == 0x103e0 &&
+          register_value(restored.register_state(),0xa213) == 0x90 &&
+          register_value(restored.register_state(),0xa318) == 0x55 &&
+          !register_value(std::get<GridStep>(result.steps[0]).registers,0xa318));
+    auto altered = split;
+    altered[26] = table+16; // Different addresses still restore the same register.
+    reject(altered);
+    for (size_t count : {24,29}) {
+        altered = split;
+        altered[count] = 0;
+        reject(altered);
+    }
+    altered = split;
+    altered[25] = 0xc0036400; // A UC table cannot stand in for the second CX restore.
+    reject(altered);
+    altered = split;
+    altered.insert(altered.begin()+30,context.begin(),context.end());
+    reject(altered);
     auto duplicate = stream;
     duplicate.insert(duplicate.begin()+20, context.begin(), context.end());
     duplicate.insert(duplicate.begin()+20, context.begin(), context.end());

@@ -148,6 +148,23 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables) try {
 namespace {
 constexpr Word sh = 0x2c00, cx = 0xa000, uc = 0xc000;
 constexpr Word bank_size = 0x400;
+
+// A split CX restore may bind depth and color in consecutive lists.
+// Require two independent, nonempty tables. Neither repeated restore
+// packets nor skipped invalid register pairs can extend the flush proof.
+bool split_context_restore(const Packet& a, const Packet& b) {
+    if (a.pairs.empty() || b.pairs.empty()) return false;
+    if (a.address < b.address ? b.address-a.address < a.pairs.size()*sizeof(Word)
+                              : a.address-b.address < b.pairs.size()*sizeof(Word)) return false;
+    std::bitset<bank_size> first;
+    for (size_t i=0; i<a.pairs.size(); i+=2) {
+        if (a.pairs[i] >= bank_size) return false;
+        first.set(a.pairs[i]);
+    }
+    for (size_t i=0; i<b.pairs.size(); i+=2)
+        if (b.pairs[i] >= bank_size || first.test(b.pairs[i])) return false;
+    return true;
+}
 }
 
 struct RegisterFile {
@@ -370,7 +387,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     // The indexed buffer store permits a stronger global acquire only
     // immediately after its partial flush. Keep this proof local to one
     // reduction, even when a queue inherits registers from a prior DCB.
-    enum class BufferLaunch { none, shader, users, image_users, grid, context, flushed };
+    enum class BufferLaunch { none, shader, users, image_users, grid, context, split_context, flushed };
+    const Packet* first_context = nullptr;
     auto launch = BufferLaunch::none;
     // An indexed draw or scratch sequence validates several complete
     // packets together. Skip only the interiors of those checked spans.
@@ -414,7 +432,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                     for (auto step : decode_graphics_sync(remaining.first(length), base, after_flush)) {
                         step.offset += p.offset;
                         if (header == 0xc0004600 && step.kind == SyncStep::event && step.value == 0x407 &&
-                            (previous == BufferLaunch::grid || previous == BufferLaunch::context))
+                            (previous == BufferLaunch::grid || previous == BufferLaunch::context ||
+                             previous == BufferLaunch::split_context))
                             launch = BufferLaunch::flushed;
                         if (step.interrupt && length != remaining.size())
                             throw Error{"unsupported_sync", step.offset};
@@ -456,7 +475,10 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 p.pairs.empty()) {
                 // Only CX consumes a context-restore slot. Empty SH/UC lists
                 // cannot bridge a grid/flush gap or arm a shader launch.
-                if (header == 0xc0039f00 && previous == BufferLaunch::grid) launch = BufferLaunch::context;
+                if (header == 0xc0039f00 && previous == BufferLaunch::grid) {
+                    first_context = nullptr;
+                    launch = BufferLaunch::context;
+                }
                 continue;
             }
             if (p.opcode != 0x76 && p.pairs.empty()) throw Error{"unsupported_operation", p.offset};
@@ -471,10 +493,17 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             // words. Image binding and write extents are execution checks.
             else if (previous == BufferLaunch::shader && header == 0xc00c7600 && w[0] == 0x240)
                 launch = BufferLaunch::image_users;
-            // One validated CX table can restore graphics context without
-            // changing SH bindings or issuing work between grid and flush.
-            else if (previous == BufferLaunch::grid && header == 0xc0039f00 && p.address)
-                launch = BufferLaunch::context;
+            // A second independent CX table still cannot change SH or issue
+            // work. Both lists are applied by the normal reducer below.
+            else if (header == 0xc0039f00 && p.address) {
+                if (previous == BufferLaunch::grid) {
+                    first_context = &p;
+                    launch = BufferLaunch::context;
+                } else if (previous == BufferLaunch::context && first_context &&
+                           split_context_restore(*first_context,p)) {
+                    launch = BufferLaunch::split_context;
+                }
+            }
         }
         switch (p.opcode) {
         case 0x76:
