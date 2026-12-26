@@ -87,6 +87,37 @@ class Startup(unittest.TestCase):
         self.assertEqual(extended.split('// Generated')[0], warm.split('// Generated')[0])
         self.assertEqual(self.cli(*self.extended), extended)
 
+    def test_warm_fallback_only_uses_final_dispatch_table(self):
+        self.evidence([(4096, 3, '9090c3'), (8192, 1, '0f0b'), (4097, 1, '90'),
+                       (12288, 1, '90'), (4098, 1, 'c3'), (5120, 1, '0f0b')])
+        flag = '--warm-fallback-only'
+        self.cli(*self.profile, flag, error=True)
+        # Inside a compiled span does not imply a public resume entry.
+        ordinary = self.cli(*self.profile, *self.warm)
+        self.assertEqual(entries(ordinary), {4096})
+        self.assertEqual(self.cli(*self.profile, *self.warm, flag), ordinary)
+        # The startup shapes add a primary entry and two interior resumes.
+        original = self.cli(*self.extended)
+        self.assertEqual(entries(original), {4096, 4097, 4098, 12288})
+        self.assertIn('{0x1001ULL, r4096}', original)
+        self.assertIn('{0x1002ULL, r4096}', original)
+        self.assertIn('{0x3000ULL, b12288}', original)
+        self.assertEqual(original.split('// Generated')[0].splitlines()[2:-1],
+                         ['  0x2000ULL,', '  0x1001ULL,', '  0x3000ULL,', '  0x1002ULL,', '  0x1400ULL,'])
+        reduced = self.cli(*self.extended, flag)
+        self.assertEqual(reduced, '#define PS5_ARM_WARM_SITES 1\n'
+                                 'static constexpr uint64_t warm_sites[] = {\n'
+                                 '  0x2000ULL,\n  0x1400ULL,\n};\n' + original[original.index('// Generated'):])
+
+    def test_warm_fallback_only_empty(self):
+        self.evidence([(4096, 1, '90'), (8192, 1, '90')])
+        original = self.cli(*self.extended)
+        self.assertIn('PS5_ARM_WARM_SITES', original)
+        self.assertEqual(self.cli(*self.extended, '--warm-fallback-only'),
+                         original[original.index('// Generated'):])
+        self.path.write_text(self.path.read_text().replace('4096', '4097'))
+        self.cli(*self.extended, '--warm-fallback-only', error=True)
+
     def test_decode_count_and_publication(self):
         # Accept complete exact shapes only. A trailing prefix after a
         # valid instruction is still incomplete even if the count agrees.

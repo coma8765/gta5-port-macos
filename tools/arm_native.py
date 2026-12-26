@@ -222,7 +222,27 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None):
+def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None,
+         warm=None, warm_fallback_only=False):
+    # Plan the exact public entries once. A single observed interior PC
+    # enables every interior boundary for cold resumes after budget cuts.
+    entrypoints, split_blocks = {}, set()
+    for pc, seq in blocks.items():
+        entrypoints[pc] = f'b{pc}'
+        if any(i.address in observed for i, *_ in seq[1:]):
+            split_blocks.add(pc)
+            for i, *_ in seq[1:]:
+                entrypoints[i.address] = f'r{pc}'
+    if warm is not None:
+        if warm_fallback_only:
+            warm = [pc for pc in warm if pc not in entrypoints]
+        print('embedded fallback hints', len(warm))
+        if warm:
+            yield '#define PS5_ARM_WARM_SITES 1'
+            yield 'static constexpr uint64_t warm_sites[] = {'
+            for pc in warm:
+                yield f'  {literal(pc)},'
+            yield '};'
     yield '// Generated private code. Do not commit.'
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
@@ -269,16 +289,12 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets)
-    entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]
         end = last.address + last.size
-        # Only profiled split blocks have a cold copy. A budget cut may
-        # publish any instruction boundary, even one absent from the trace.
-        split = any(i.address in observed for i, *_ in seq[1:])
+        split = pc in split_blocks
         resume = 'Resume' if split else 'false'
         guards, operands = bind(seq, resume)
-        entrypoints[pc] = f'b{pc}'
         ordinary = f'ordinary{pc}' if pc in regions or pc in graph_roots else f'b{pc}'
         # Machine::r is fixed for the dispatch. Snapshot only the host
         # pointer, never the guest registers. A guest store or helper call
@@ -296,8 +312,6 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             yield '    switch (m.pc) {'
             for j, (i, *_) in enumerate(seq):
                 address = i.address
-                if j:
-                    entrypoints[address] = f'r{pc}'
                 yield f'    case {literal(address)}:'
                 yield f'      if (!m.enter({literal(address)}, {end-address}, 1)) return;'
                 yield f'      budget += {j};'
@@ -381,6 +395,8 @@ def main():
     cli.add_argument('--blocks', type=int, default=1000)
     cli.add_argument('--warm-sites', type=Path,
                      help='optional full n0-sites.tsv for private fallback precompilation')
+    cli.add_argument('--warm-fallback-only', action='store_true',
+                     help='omit exact generated entries from the final --warm-sites list')
     cli.add_argument('--include-startup', action='store_true',
                      help='append verified N0 shapes after the selected gameplay rows')
     cli.add_argument('--startup-text', nargs=2, metavar=('BASE', 'FILE'),
@@ -400,6 +416,8 @@ def main():
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if args.warm_fallback_only and not args.warm_sites:
+        cli.error('--warm-fallback-only requires --warm-sites')
     if args.include_startup and not (args.profile and args.warm_sites):
         cli.error('--include-startup requires --profile and --warm-sites')
     if args.startup_text and not args.include_startup:
@@ -420,7 +438,7 @@ def main():
     else:
         with (args.profile/'blocks.jsonl').open() as f:
             rows = [json.loads(line) for line in f]
-    warm = []
+    warm = None
     text = None
     startup = [] if args.include_startup else None
     if args.warm_sites:
@@ -430,7 +448,6 @@ def main():
         if args.startup_text:
             text = native_warm.StartupText(*args.startup_text)
         warm = native_warm.hints(args.warm_sites, rows, startup=startup, text=text)
-        print('embedded fallback hints', len(warm))
     # A sparse gameplay cut can be entirely unsupported while valid
     # startup code still exists. Only the preliminary pass may be empty.
     blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup))
@@ -489,13 +506,8 @@ def main():
               sum(len(blocks[pc]) for path in regions.values() for pc in path))
     os.umask(0o077)
     with args.output.open('x') as f:
-        if warm:
-            print('#define PS5_ARM_WARM_SITES 1', file=f)
-            print('static constexpr uint64_t warm_sites[] = {', file=f)
-            for pc in warm:
-                print(f'  {literal(pc)},', file=f)
-            print('};', file=f)
-        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges, offsets=weights):
+        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
+                         offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
