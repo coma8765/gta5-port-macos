@@ -13,7 +13,11 @@ class ScopedPrt {
     static constexpr uint32_t invalid = 0x80020016, busy = 0x80020010, exhausted = 0x8002000c;
     static constexpr size_t range_limit = 65536;
     ScopedMap staged;
+    // Surviving live runs precede this submission's new allocations.
     size_t original;
+    struct Removal { uint64_t address, size; std::vector<uint8_t> prior; };
+    std::vector<Removal> removed;
+    uint64_t undo_bytes{};
     std::map<uint64_t, uint64_t> free; // Physical start -> exclusive end.
 
     void consume(uint64_t start, uint64_t size) {
@@ -25,6 +29,75 @@ class ScopedPrt {
         if (start == it->first) free.erase(it);
         else it->second = start;
         if (start + size < end) free.emplace(start + size, end);
+    }
+
+    void recycle(uint64_t start, uint64_t size) {
+        auto stop = start + size;
+        auto it = free.lower_bound(start);
+        if (it != free.begin() && std::prev(it)->second == start) {
+            start = std::prev(it)->first;
+            free.erase(std::prev(it));
+        }
+        if (it != free.end() && it->first == stop) {
+            stop = it->second;
+            it = free.erase(it);
+        }
+        free.emplace_hint(it, start, stop);
+    }
+
+    // Apr.cpp _ammUnmapToPrt: require PRT membership throughout, return
+    // committed pages to the pool, and preserve a GPU-only zero view.
+    uint32_t unmap(uint64_t address, uint64_t end) {
+        constexpr uint64_t undo_limit = 256ull << 20;
+        uint64_t covered = 0;
+        auto& ranges = staged.sparse;
+        for (const auto& r : ranges) {
+            const auto lo = std::max(address, r.address), hi = std::min(end, r.address + r.size);
+            if (lo < hi) covered += hi - lo;
+        }
+        std::vector<ScopedMap::Mapping> keep;
+        keep.reserve(staged.mappings.size() + 1);
+        size_t remaining = 0;
+        for (size_t i = 0; i < staged.mappings.size(); ++i) {
+            const auto& m = staged.mappings[i];
+            const auto lo = std::max(address, m.address), hi = std::min(end, m.address + m.size);
+            if (lo >= hi) {
+                keep.push_back(m);
+            } else {
+                if (m.flags != ScopedMap::prt_flag) return busy;
+                const auto bytes = hi - lo;
+                if (i < original) {
+                    if (bytes > undo_limit - undo_bytes) return exhausted;
+                    removed.push_back({lo, bytes, {}});
+                    undo_bytes += bytes;
+                }
+                if (lo > m.address)
+                    keep.push_back({m.address, m.physical, lo-m.address, m.protection, m.flags, m.type_override});
+                if (hi < m.address + m.size)
+                    keep.push_back({hi, m.physical + (hi-m.address), m.address + m.size-hi,
+                                    m.protection, m.flags, m.type_override});
+                recycle(m.physical + (lo-m.address), bytes);
+                staged.used -= bytes;
+                covered += bytes;
+            }
+            if (i < original) remaining = keep.size();
+        }
+        if (covered != end-address) return busy;
+        staged.mappings.swap(keep);
+        original = remaining;
+        // Coalesce adjacent sparse views so a later allocation can span the cut.
+        auto first = std::ranges::lower_bound(ranges, address, {}, &cpu::PrtRange::address);
+        if (first != ranges.begin() && std::prev(first)->address + std::prev(first)->size >= address)
+            address = (--first)->address;
+        auto last = first;
+        while (last != ranges.end() && last->address <= end) {
+            end = std::max(end, last->address + last->size);
+            ++last;
+        }
+        const auto pos = ranges.erase(first, last);
+        if (ranges.size() >= range_limit) return exhausted;
+        ranges.insert(pos, cpu::PrtRange{address, end-address});
+        return 0;
     }
 
 public:
@@ -45,6 +118,7 @@ public:
             size > window || address - base > window - size) return invalid;
         const auto end = address + size;
         auto& ranges = staged.sparse;
+        if (uint32_t(packet[0]) == 28) return unmap(address, end);
         if (uint32_t(packet[0]) == 25) {
             // A replacement would discard committed data. Only create fresh views.
             if (staged.overlaps_virtual(address, size)) return busy;
@@ -83,9 +157,27 @@ public:
         return 0;
     }
 
+    bool removes(uint64_t address, uint64_t size) const {
+        return std::ranges::any_of(removed, [&](const auto& r) {
+            return ScopedMap::overlaps(address, size, r.address, r.size);
+        });
+    }
+
     void commit(cpu::Engine& engine, ScopedMap& live) {
-        size_t installed = original;
+        // Snapshot only committed cuts, never the sparse virtual window.
+        // Finish every fallible read before removing any backing.
+        for (auto& cut : removed) {
+            cut.prior.resize(cut.size);
+            if (!engine.gpu_writable(cut.address, cut.size) ||
+                engine.memory().read(cut.address, cut.prior) != cpu::CopyResult::ok)
+                throw std::runtime_error("invalid_amm_pool_mapping");
+        }
+        size_t installed = original, detached = 0;
         try {
+            for (const auto& cut : removed) {
+                engine.unmap_data(cut.address, cut.size);
+                ++detached;
+            }
             while (installed < staged.mappings.size()) {
                 const auto& m = staged.mappings[installed];
                 engine.map(m.address, m.size, 6);
@@ -97,6 +189,19 @@ public:
             while (installed > original) {
                 const auto& m = staged.mappings[--installed];
                 engine.unmap_data(m.address, m.size);
+            }
+            if (detached) {
+                while (detached) {
+                    const auto& cut = removed[--detached];
+                    engine.map(cut.address, cut.size, 6);
+                    if (engine.memory().write(cut.address, cut.prior) != cpu::CopyResult::ok)
+                        throw std::runtime_error("amm_mapping_rollback_failed");
+                }
+                // Restore each original permission interval, including both
+                // survivors of a partial unmap, for subsequent whole-run frees.
+                for (const auto& m : live.mappings)
+                    if (m.flags == ScopedMap::prt_flag && removes(m.address, m.size))
+                        engine.protect_data(m.address, m.size, 6);
             }
             throw;
         }

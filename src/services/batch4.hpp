@@ -484,10 +484,10 @@ struct Batch4 {
             if (length - pos < 8) return invalid;
             if (!read(m, r.rdi + pos, p[0])) return fault;
             const auto code = uint32_t(p[0]), size = uint32_t(p[0] >> 32);
-            const bool mapping = code == 25 || code == 26;
+            const bool mapping = code == 25 || code == 26 || code == 28;
             if (mapping ? (!engine || !mappings || !direct || !vm) : (code != 2 && code != 3 && code != 5))
                 throw std::runtime_error("unsupported_amm_mapping_or_opcode");
-            if (size > length - pos || size != (code == 2 ? 32u : code == 3 || code == 25 ? 24u : 40u)) return invalid;
+            if (size > length - pos || size != (code == 2 ? 32u : code == 3 || code == 25 || code == 28 ? 24u : 40u)) return invalid;
             if (m.read(r.rdi + pos, ampr_detail::bytes(p).first(size)) != cpu::CopyResult::ok) return fault;
             pos += size;
             if (mapping) {
@@ -505,6 +505,11 @@ struct Batch4 {
                 continue;
             }
             if (!ampr_counter(next, p, "amm_counter_would_block")) return invalid;
+        }
+        if (prt) {
+            if (prt->removes(r.rdi, length)) return invalid;
+            for (const auto& s : stores)
+                if (prt->removes(s.address, 8)) return invalid;
         }
         auto rollback = [&](size_t i) {
             while (i) {

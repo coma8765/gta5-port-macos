@@ -39,22 +39,22 @@ void sparse_memory(cpu::Engine& engine) {
         return batch.dispatch(Batch4::imports[op].nid, memory, r, video, engine, maps,
                               clock, audio, queues, direct, vm);
     };
-    check(!call(Batch4::GiveMemory, {.rsi=ScopedDirect::capacity, .rdx=2*page, .r8=1, .r9=slot}));
+    check(!call(Batch4::GiveMemory, {.rsi=ScopedDirect::capacity, .rdx=14*page, .r8=1, .r9=slot}));
     const auto base = batch.amm_base, backed = base + 2*page;
     // Use the recorders to generate an 88-byte MapPrt, AllocatePrt, WriteCounter submission.
     check(Batch4::write(memory, buffer, ampr_detail::Buffer{1, 5, 0, 0, 512, commands}));
-    check(!call(Batch4::MapPrt, {.rdi=buffer, .rsi=base, .rdx=8*page}));
-    check(!call(Batch4::AllocatePrt, {.rdi=buffer, .rsi=backed, .rdx=2*page, .rcx=12, .r8=0xf2}));
+    check(!call(Batch4::MapPrt, {.rdi=buffer, .rsi=base, .rdx=18*page}));
+    check(!call(Batch4::AllocatePrt, {.rdi=buffer, .rsi=backed, .rdx=14*page, .rcx=12, .r8=0xf2}));
     check(!call(Batch4::WriteCounter, {.rdi=buffer, .rdx=1, .rcx=1}));
     auto submit = [&] { return call(Batch4::Submit, {.rdi=commands, .rsi=88}); };
     auto untouched = [&] {
         check(!maps.mapped_bytes() && !batch.counters[0] && !engine.gpu_readable(base, 1) &&
-              !engine.gpu_readable(backed, 1) && direct.amm_bytes() == 2*page);
+              !engine.gpu_readable(backed, 1) && direct.amm_bytes() == 14*page);
     };
-    check(Batch4::write(memory, commands + 40, 3*page));
+    check(Batch4::write(memory, commands + 40, 15*page));
     check(submit() == 0x8002000c);
     untouched();
-    check(Batch4::write(memory, commands + 40, 2*page));
+    check(Batch4::write(memory, commands + 40, 14*page));
     check(Batch4::write(memory, commands + 56, uint64_t{1020}));
     check(submit() == Batch4::invalid);
     untouched();
@@ -63,10 +63,10 @@ void sparse_memory(cpu::Engine& engine) {
     check(submit() == Batch4::invalid);
     untouched();
     check(Batch4::write(memory, commands + 72, uint64_t{1} << 32));
-    check(!submit() && maps.mapped_bytes() == 2*page && batch.counters[0] == 1);
-    check(submit() == Batch4::busy && maps.mapped_bytes() == 2*page);
-    check(engine.gpu_readable(base, 8*page) && !engine.gpu_writable(base, 1) &&
-          engine.gpu_writable(backed, 2*page) && !engine.gpu_writable(backed - 1, 2));
+    check(!submit() && maps.mapped_bytes() == 14*page && batch.counters[0] == 1);
+    check(submit() == Batch4::busy && maps.mapped_bytes() == 14*page);
+    check(engine.gpu_readable(base, 18*page) && !engine.gpu_writable(base, 1) &&
+          engine.gpu_writable(backed, 14*page) && !engine.gpu_writable(backed - 1, 2));
     std::array<uint8_t, 2> bytes{42, 23};
     check(memory.read(base, bytes) == cpu::CopyResult::unmapped &&
           memory.write(base, bytes) == cpu::CopyResult::unmapped);
@@ -74,26 +74,102 @@ void sparse_memory(cpu::Engine& engine) {
     check(memory.write(backed, bytes) == cpu::CopyResult::ok);
     engine.read(backed - 1, bytes);
     check(bytes[0] == 0 && bytes[1] == 42);
-    auto query = [&](uint64_t start, uint64_t stop, uint64_t permissions, uint64_t flags) {
+    auto query = [&](uint64_t start, uint64_t stop, uint64_t permissions, uint64_t flags, uint64_t offset = 0) {
         using Info = std::array<uint64_t, 9>;
         Info info{};
         check(!scoped_virtual_query(memory, {.rdi=stop-1, .rdx=slot, .rcx=sizeof(info)}, vm, maps, direct));
-        check(Batch4::read(memory, slot, info) && info == Info{start, stop, 0, permissions, flags});
+        check(Batch4::read(memory, slot, info) && info == Info{start, stop, offset, permissions, flags});
     };
     query(base, backed, 0x10, 1);
-    query(backed, backed + 2*page, (12ull << 32) | 0xf3, 0x12);
-    query(backed + 2*page, base + 8*page, 0x10, 1);
+    query(backed, backed + 14*page, (12ull << 32) | 0xf3, 0x12);
+    query(backed + 14*page, base + 18*page, 0x10, 1);
 
     // A bad replacement cannot discard the active sparse table.
     auto reject = [&](auto ranges) {
         bool rejected = false;
         try { engine.set_prt_ranges(ranges); }
         catch (const std::invalid_argument& e) { rejected = std::string_view(e.what()) == "invalid_prt_range"; }
-        check(rejected && engine.gpu_readable(base, 8*page) && engine.gpu_writable(backed, page));
+        check(rejected && engine.gpu_readable(base, 18*page) && engine.gpu_writable(backed, page));
     };
     reject(std::array{cpu::PrtRange{base + 1, page}});
     reject(std::array{cpu::PrtRange{backed, page}});
-    reject(std::array{cpu::PrtRange{base, 2*page}, cpu::PrtRange{base + page, page}});
+    reject(std::array{cpu::PrtRange{base, 14*page}, cpu::PrtRange{base + page, page}});
+    // Release the middle 192 KiB with an immediately following counter publication.
+    const auto first = backed + page, last = first + 12*page;
+    const auto restart = [&] {
+        check(Batch4::write(memory, buffer, ampr_detail::Buffer{1, 5, 0, 0, 512, commands}));
+    };
+    const auto unmap = [&](uint64_t at, uint64_t length) {
+        restart();
+        check(!call(Batch4::UnmapPrt, {.rdi=buffer, .rsi=at, .rdx=length}));
+        check(!call(Batch4::WriteCounter, {.rdi=buffer, .rsi=18, .rdx=1, .rcx=1}));
+    };
+    auto release = [&] { return call(Batch4::Submit, {.rdi=commands, .rsi=48, .r8=1}); };
+    for (const auto at : {first-1, first, last-1, last})
+        check(Batch4::write(memory, at, uint8_t{0xa5}));
+    auto unchanged = [&] {
+        check(!batch.counters[18] && maps.mapped_bytes() == 14*page && engine.gpu_writable(backed, 14*page));
+        for (const auto at : {first-1, first, last-1, last}) {
+            uint8_t value{};
+            check(Batch4::read(memory, at, value) && value == 0xa5);
+        }
+    };
+    unmap(base+18*page, page);
+    check(release() == Batch4::busy);
+    unchanged();
+    unmap(first, last-first);
+    check(Batch4::write(memory, commands + 8, first+1));
+    check(release() == Batch4::invalid);
+    unchanged();
+    unmap(first, last-first);
+    check(Batch4::write(memory, commands + 32, uint64_t{256}));
+    check(release() == Batch4::invalid);
+    unchanged();
+    unmap(first, last-first);
+    check(!call(Batch4::WriteAddress, {.rdi=buffer, .rsi=first, .rdx=7}));
+    check(call(Batch4::Submit, {.rdi=commands, .rsi=80}) == Batch4::invalid);
+    unchanged();
+
+    // Force backend rejection after releasing pages. The replacement sparse
+    // table conflicts with a CPU mapping outside the AMM-owned sparse view.
+    const auto conflict = base + 20*page;
+    engine.map(conflict,page,6);
+    unmap(first, last-first);
+    check(!call(Batch4::MapPrt, {.rdi=buffer, .rsi=conflict, .rdx=page}));
+    bool failed = false;
+    try { call(Batch4::Submit, {.rdi=commands, .rsi=72}); }
+    catch (const std::invalid_argument& e) { failed = std::string_view(e.what()) == "invalid_prt_range"; }
+    check(failed);
+    unchanged();
+    engine.unmap_data(conflict,page);
+    unmap(first, last-first);
+    check(!release() && batch.counters[18] == 1 && maps.mapped_bytes() == 2*page);
+    check(engine.gpu_readable(base,18*page) && !engine.gpu_writable(first,1) &&
+          engine.gpu_writable(backed,page) && engine.gpu_writable(last,page));
+    check(memory.read(first,bytes) == cpu::CopyResult::unmapped &&
+          memory.write(last-1,{bytes.data(),1}) == cpu::CopyResult::unmapped);
+    engine.read(first-1,bytes);
+    check(bytes[0] == 0xa5 && bytes[1] == 0);
+    engine.read(last-1,bytes);
+    check(bytes[0] == 0 && bytes[1] == 0xa5);
+    const auto permissions = (12ull << 32) | 0xf3;
+    query(backed, first, permissions, 0x12);
+    query(first, last, 0x10, 1);
+    query(last, last+page, permissions, 0x12, 13*page);
+
+    // All physical pages were occupied before release. This must reuse that hole.
+    restart();
+    check(!call(Batch4::AllocatePrt, {.rdi=buffer, .rsi=first, .rdx=last-first, .rcx=12, .r8=0xf2}));
+    check(!call(Batch4::Submit, {.rdi=commands, .rsi=40}));
+    check(maps.mapped_bytes() == 14*page && direct.amm_bytes() == 14*page &&
+          engine.gpu_writable(backed,14*page));
+    query(first, last, permissions, 0x12, page);
+    check(memory.read(first,bytes) == cpu::CopyResult::ok && !bytes[0] && !bytes[1]);
+    // An unmap may span existing zero views and several separate physical runs.
+    unmap(base,18*page);
+    check(!release() && !maps.mapped_bytes() && direct.amm_bytes() == 14*page);
+    check(!release() && engine.gpu_readable(base,18*page) && !engine.gpu_writable(backed,1));
+    query(base,base+18*page,0x10,1);
     const auto thread = engine.create({.rip=base});
     auto result = engine.run(thread, 4, std::chrono::steady_clock::now() + std::chrono::seconds(2));
     check(result.reason == cpu::Reason::fault && result.detail == "execute_unmapped");
