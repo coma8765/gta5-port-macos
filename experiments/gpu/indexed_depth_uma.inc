@@ -1,4 +1,4 @@
-// One D32 pass. The caller ends rendering before resolve and owns submission.
+// One D32 or packed D32/S8 pass. The caller ends rendering before resolve and owns submission.
 // A depth read returns a scalar float. Store its bits directly in shared memory.
 struct IndexedDepthUma {
     id<MTLTexture> texture = nil;
@@ -17,18 +17,38 @@ struct IndexedDepthUma {
     }
 
     void prepare(id<MTLDevice> device, MTLRenderPassDescriptor* pass, Word width, Word height,
-                 std::span<const uint8_t> linear_depth) {
+                 std::span<const uint8_t> linear_depth,
+                 std::span<const uint8_t> linear_stencil = {}) {
         if (!device.hasUnifiedMemory) fail("indexed_uma_required");
         if (texture || !pass.depthAttachment || pass.depthAttachment.texture ||
             pass.depthAttachment.resolveTexture) fail("invalid_indexed_depth_pass");
         const float clear = uniform_depth(width,height,linear_depth);
         if (linear_depth.size() > device.maxBufferLength) fail("invalid_indexed_depth_extent");
-        auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+        const bool packed = !linear_stencil.empty();
+        if (packed) {
+            if (!pass.stencilAttachment || pass.stencilAttachment.texture || pass.stencilAttachment.resolveTexture)
+                fail("invalid_indexed_stencil_pass");
+            if (linear_stencil.size() != size_t(width)*height)
+                fail("invalid_indexed_stencil_extent");
+            if (std::memcmp(linear_stencil.data(),linear_stencil.data()+1,linear_stencil.size()-1))
+                fail("nonuniform_indexed_stencil");
+        }
+        const auto format = packed ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+        auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
             width:width height:height mipmapped:NO];
         descriptor.storageMode = MTLStorageModePrivate;
         descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        if (packed) descriptor.usage |= MTLTextureUsagePixelFormatView;
         texture = [device newTextureWithDescriptor:descriptor];
         if (!texture) fail("indexed_depth_texture");
+        if (packed) {
+            stencil = [texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+            if (!stencil) fail("indexed_stencil_view");
+            pass.stencilAttachment.texture = texture;
+            pass.stencilAttachment.loadAction = MTLLoadActionClear;
+            pass.stencilAttachment.clearStencil = linear_stencil.front();
+            pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        }
         pass.depthAttachment.texture = texture;
         pass.depthAttachment.loadAction = MTLLoadActionClear;
         pass.depthAttachment.clearDepth = clear;
@@ -37,8 +57,9 @@ struct IndexedDepthUma {
     }
 
     void resolve(id<MTLDevice> device, id<MTLCommandBuffer> commands) {
+        const auto format = stencil ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
         if (!texture || !commands || submitted || texture.device != device || commands.device != device ||
-            texture.pixelFormat != MTLPixelFormatDepth32Float || texture.textureType != MTLTextureType2D ||
+            texture.pixelFormat != format || texture.textureType != MTLTextureType2D ||
             texture.width*texture.height*sizeof(float) != length || commands.status > MTLCommandBufferStatusEnqueued)
             fail("invalid_indexed_depth_resolve");
         constexpr auto source = R"msl(
@@ -49,23 +70,40 @@ kernel void indexed_depth_bits(depth2d<float, access::read> depth [[texture(0)]]
                                uint2 xy [[thread_position_in_grid]]) {
     bits[size_t(xy.y) * depth.get_width() + xy.x] = as_type<uint>(depth.read(xy));
 }
+kernel void indexed_depth_stencil_bits(depth2d<float, access::read> depth [[texture(0)]],
+                                       texture2d<uint, access::read> stencil [[texture(1)]],
+                                       device uint* bits [[buffer(0)]],
+                                       device uchar* values [[buffer(1)]],
+                                       uint2 xy [[thread_position_in_grid]]) {
+    const size_t i = size_t(xy.y) * depth.get_width() + xy.x;
+    bits[i] = as_type<uint>(depth.read(xy));
+    values[i] = uchar(stencil.read(xy).r);
+}
 )msl";
         auto options = [MTLCompileOptions new];
         if (@available(macOS 15, *)) options.mathMode = MTLMathModeSafe;
         else fail("indexed_math_mode_unavailable");
         auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
                                             options:options error:nil];
-        auto function = [library newFunctionWithName:@"indexed_depth_bits"];
+        auto function = [library newFunctionWithName:(stencil ? @"indexed_depth_stencil_bits" : @"indexed_depth_bits")];
         if (!function) fail("indexed_depth_compile");
         pipeline = [device newComputePipelineStateWithFunction:function error:nil];
         if (!pipeline) fail("indexed_depth_pipeline");
         shared = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
         if (!shared) fail("indexed_depth_buffer");
+        if (stencil) {
+            shared_stencil = [device newBufferWithLength:length/sizeof(float) options:MTLResourceStorageModeShared];
+            if (!shared_stencil) fail("indexed_stencil_buffer");
+        }
         auto encoder = [commands computeCommandEncoder];
         if (!encoder) fail("indexed_depth_encoder");
         [encoder setComputePipelineState:pipeline];
         [encoder setTexture:texture atIndex:0];
         [encoder setBuffer:shared offset:0 atIndex:0];
+        if (stencil) {
+            [encoder setTexture:stencil atIndex:1];
+            [encoder setBuffer:shared_stencil offset:0 atIndex:1];
+        }
         [encoder dispatchThreads:MTLSizeMake(texture.width,texture.height,1)
            threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
         [encoder endEncoding];
@@ -79,7 +117,17 @@ kernel void indexed_depth_bits(depth2d<float, access::read> depth [[texture(0)]]
         return {bytes,bytes+length};
     }
 
+    std::vector<uint8_t> stencil_pixels() {
+        if (submitted.status != MTLCommandBufferStatusCompleted) fail("indexed_depth_incomplete");
+        if (!stencil) return {};
+        if (!shared_stencil.contents) fail("indexed_stencil_incomplete");
+        const auto* bytes = static_cast<const uint8_t*>(shared_stencil.contents);
+        return {bytes,bytes+length/sizeof(float)};
+    }
+
 private:
+    id<MTLTexture> stencil = nil;
+    id<MTLBuffer> shared_stencil = nil;
     size_t length{};
     id<MTLBuffer> shared = nil;
     id<MTLComputePipelineState> pipeline = nil;
