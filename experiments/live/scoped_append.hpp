@@ -20,7 +20,7 @@ inline void check_scoped_stack(uint64_t rsp, uint64_t extent, ScopedStackBounds 
 // allocator. The temporary buffer never grows or invokes its callback.
 inline uint64_t scoped_append(cpu::Engine& engine, const cpu::Registers& args,
                               std::span<const uint32_t> words, ScopedStackBounds stack = {}) {
-    constexpr uint64_t storage = 0x400;
+    constexpr uint64_t max_storage = 0x400;
     using Descriptor = std::array<uint64_t, 7>;
     const auto dcb = args.rdi;
     auto& memory = engine.memory();
@@ -32,21 +32,26 @@ inline uint64_t scoped_append(cpu::Engine& engine, const cpu::Registers& args,
     if (bottom < stack.bottom || bottom >= stack.top)
         return append_agc_packet(engine, dcb, words, 0);
 
-    // Allow the nested release wrapper but keep the descriptor within one
-    // guest page of the active call, strictly above its saved return address.
-    if (!stack.bottom || args.rsp < stack.bottom || args.rsp % 8 || dcb <= args.rsp ||
-        dcb - args.rsp > 0x4000 || bottom != dcb + bytes.size() ||
-        stack.top - bottom < storage || top != bottom + storage || down != top ||
-        !callback || user || uint32_t(reserved) || engine.gpu_readable(dcb, 1) ||
-        engine.gpu_readable(top - 1, 1))
+    // The descriptor and packet storage must both belong to the active
+    // worker frame. Keep the existing inline array contract. An ACB may
+    // instead point into a separate dword array before its descriptor.
+    const bool in_frame = stack.bottom && args.rsp >= stack.bottom && !(args.rsp % 8) &&
+        dcb > args.rsp && dcb - args.rsp <= 0x4000 && dcb + bytes.size() <= stack.top;
+    const bool inline_array = bottom == dcb + bytes.size() && top - bottom == max_storage;
+    const bool preceding_array = bottom > args.rsp && bottom - args.rsp >= 8 && top <= dcb;
+    if (!in_frame || top <= bottom || top > stack.top || top - bottom > max_storage ||
+        ((bottom | top) & 3) || (!inline_array && !preceding_array) || down != top ||
+        !callback || user || uint32_t(reserved) ||
+        engine.gpu_readable(dcb, 1) || engine.gpu_readable(dcb + bytes.size() - 1, 1) ||
+        engine.gpu_readable(bottom, 1) || engine.gpu_readable(top - 1, 1))
         throw std::runtime_error("invalid_agc_scratch_descriptor");
     if (up < bottom || up > top || up % 4 || words.empty() || words.size() > (top - up) / 4)
         throw std::runtime_error("invalid_agc_scratch_cursor");
 
-    // The descriptor and storage span at most two 16 KiB protection pages.
-    // Validate the complete frame and keep the overwritten bytes for rollback.
-    std::array<uint8_t, storage> prior{};
-    if (memory.read(bottom, prior) != cpu::CopyResult::ok)
+    // Validate the declared array, without reading adjacent stack slots.
+    // Each of the two ranges spans at most two 16 KiB protection pages.
+    std::array<uint8_t, max_storage> prior;
+    if (memory.read(bottom, std::span(prior).first(top - bottom)) != cpu::CopyResult::ok)
         throw std::runtime_error("unreadable_agc_scratch");
     const auto next = up + words.size_bytes();
     const auto* packet = reinterpret_cast<const uint8_t*>(words.data());
