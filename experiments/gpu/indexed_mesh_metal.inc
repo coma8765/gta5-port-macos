@@ -1,6 +1,7 @@
 // Included in compiled_artifact.mm's indexed stage loader. All metadata
 // and code come from the same hash-checked, operator-provided pack.
-std::array<Word,3> indexed_mesh_abi(NSDictionary* abi, const IndexedDrawStep& draw) {
+std::array<Word,3> indexed_mesh_abi(NSDictionary* abi, const IndexedDrawStep& draw,
+                                    const IndexedStage& vs) {
     auto plan = indexed_mesh_plan(draw);
     auto push = object(abi[@"push_constant"]);
     const auto local = words(abi[@"local"]);
@@ -13,14 +14,18 @@ std::array<Word,3> indexed_mesh_abi(NSDictionary* abi, const IndexedDrawStep& dr
         local.size()!=3 || local[1]!=1 || local[2]!=1 ||
         local[0] != plan.threadsPerGroup/(wave32 ? 1 : 2))
         fail("invalid_mesh_stage_abi");
+    // Metal slots 1..count mirror the CPU-validated guest buffer array.
+    // Reserve three more for BDA pages, faults and the SRT before slot 30.
+    const auto count = vs.mesh.buffers.size();
+    if (!count || count > 26) fail("invalid_mesh_resource_count");
     std::set<Word> seen;
     for (id item in array(abi[@"resources"],4)) {
         auto r = object(item);
         const Word slot = word(r[@"binding"]);
         if ((slot && (slot<59 || slot>61)) || !seen.insert(slot).second ||
             word(r[@"set"]) || ![@"storage_buffer" isEqual:r[@"type"]] ||
-            word(r[@"metal_index"]) != (slot ? slot-54 : 1) ||
-            word(r[@"count"]) != (slot ? 1 : 4) ||
+            word(r[@"metal_index"]) != (slot ? count+1+(slot-59) : 1) ||
+            word(r[@"count"]) != (slot ? 1 : count) ||
             boolean(r[@"needs_byte_size"]) != (slot==0 || slot==59))
             fail("invalid_mesh_resource_abi");
     }
@@ -37,8 +42,21 @@ struct MeshAddressTable {
     id<MTLBuffer> fault = nil;
 
     void bind(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
-              const IndexedStage& vs, const IndexedMeshDispatch& grid) {
-        std::array<Word,6> sizes{};
+              const IndexedStage& vs, const IndexedMeshDispatch& grid,
+              const IndexedPacket& packet, std::span<const Snapshot> current) {
+        // Draw.cpp MeshIndexBufferDescriptor and InstructionTranslator.cpp:
+        // the mesh entry extracts each index from a dword, then adds the
+        // pushed base vertex itself. Never upload CPU-rebased indices.
+        const auto width = grid.push[3] & 0xffffu;
+        if (width != packet.width || grid.push[0] != packet.count ||
+            packet.automatic != (width == 0)) fail("invalid_mesh_index_push");
+        if (!packet.automatic) {
+            const auto descriptor = indexed_mesh_index_descriptor(packet);
+            const auto raw = resource_range(packet.address,descriptor[2],current);
+            if (!std::ranges::equal(raw,vs.mesh.buffers[0])) fail("mesh_index_mismatch");
+        }
+        const auto table_index = vs.mesh.buffers.size()+1;
+        std::array<Word,28> sizes{};
         auto push = vs.bindings.push;
         std::memcpy(push.data()+grid.push_offset,grid.push.data(),sizeof(grid.push));
         [encoder setMeshBytes:push.data() length:push.size() atIndex:0];
@@ -52,10 +70,10 @@ struct MeshAddressTable {
             const auto bytes = vs.mesh.buffers[i];
             // Automatic draws have no index stream. Bind an inert slot with
             // a zero logical size for the compiler's disabled index branch.
-            if (bytes.empty() != (i==0) || bytes.size()>max_submission_bytes)
+            if (bytes.empty() != (i==0 && packet.automatic) || bytes.size()>max_submission_bytes)
                 fail("mesh_buffer_extent");
             const Word unused = 0;
-            auto b = i ? buffer(bytes.data(),bytes.size()) : buffer(&unused,sizeof(unused));
+            auto b = !bytes.empty() ? buffer(bytes.data(),bytes.size()) : buffer(&unused,sizeof(unused));
             sizes[i+1] = Word(bytes.size());
             [encoder setMeshBuffer:b offset:0 atIndex:i+1];
         }
@@ -73,8 +91,8 @@ struct MeshAddressTable {
         for (size_t i=1;i<ranges.size();++i)
             if (ranges[i-1].end>ranges[i].begin) fail("mesh_address_overlap");
         const std::array<Word,4> header{1,Word(ranges.size()),sizeof(Range),0};
-        sizes[5] = sizeof(header)+ranges.size()*sizeof(Range);
-        std::vector<uint8_t> table(sizes[5]);
+        sizes[table_index] = sizeof(header)+ranges.size()*sizeof(Range);
+        std::vector<uint8_t> table(sizes[table_index]);
         std::memcpy(table.data(),header.data(),sizeof(header));
         std::memcpy(table.data()+sizeof(header),ranges.data(),ranges.size()*sizeof(Range));
         auto pages = buffer(table.data(),table.size());
@@ -84,10 +102,10 @@ struct MeshAddressTable {
         const auto flat = std::ranges::find(bindings,CompiledBindingRole::flattened_srt,&CompiledBinding::role);
         if (flat==bindings.end() || flat->guest_descriptor.size()!=2) fail("mesh_missing_srt");
         auto srt = buffer(flat->guest_descriptor.data(),2*sizeof(Word));
-        [encoder setMeshBuffer:pages offset:0 atIndex:5];
-        [encoder setMeshBuffer:fault offset:0 atIndex:6];
-        [encoder setMeshBuffer:srt offset:0 atIndex:7];
-        [encoder setMeshBytes:sizes.data() length:sizeof(sizes) atIndex:30];
+        [encoder setMeshBuffer:pages offset:0 atIndex:table_index];
+        [encoder setMeshBuffer:fault offset:0 atIndex:table_index+1];
+        [encoder setMeshBuffer:srt offset:0 atIndex:table_index+2];
+        [encoder setMeshBytes:sizes.data() length:(table_index+1)*sizeof(Word) atIndex:30];
     }
     void verify() const {
         const auto* words = static_cast<const Word*>(fault.contents);
@@ -160,7 +178,7 @@ struct MeshAttachments {
         const auto grid = indexed_mesh_dispatch(draw,vs.local,
             {65535,65535,65535,UINT32_MAX,Word(pipeline.maxTotalThreadsPerMeshThreadgroup)});
         [encoder setRenderPipelineState:pipeline];
-        addresses.emplace_back().bind(device,encoder,vs,grid);
+        addresses.emplace_back().bind(device,encoder,vs,grid,draw.indices,current);
         return grid;
     }
 };
