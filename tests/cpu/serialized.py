@@ -27,7 +27,20 @@ def measure(build, *, correctness_only=False):
                   last_stage="none")
 
     def run(target, *args, timeout=10):
-        return subprocess.check_output([build / target, *args], timeout=timeout)
+        command = [build / target, *args]
+        if target != "cpu_test" or os.environ.get("PS5_EXPERIMENT_ARM_NATIVE") != "1":
+            return subprocess.check_output(command, timeout=timeout)
+        # Each cancellation control also creates its own FEX engine. Keep its
+        # teardown reports distinct from the live parent's telemetry. Relay
+        # diagnostics on every exit, including timeouts, in bounded chunks.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="backslashreplace") as log:
+            try:
+                return subprocess.check_output(command, timeout=timeout, stderr=log)
+            finally:
+                log.seek(0)
+                for chunk in iter(lambda: log.readline(4096), ""):
+                    for line in chunk.splitlines():
+                        print("[cpu_test]", line, file=sys.stderr)
 
     def benchmark(command, mode, contexts):
         result = json.loads(run("ps5_serialized", command, timeout=180))

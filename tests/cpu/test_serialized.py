@@ -1,4 +1,6 @@
 """Check the experiment report independently of CPU availability."""
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 import tempfile
@@ -25,6 +27,11 @@ def worker(command, timeout):
 
 
 class SerializedReport(unittest.TestCase):
+    def setUp(self):
+        mode = patch.dict(os.environ, PS5_EXPERIMENT_ARM_NATIVE="0")
+        mode.start()
+        self.addCleanup(mode.stop)
+
     def result(self, side_effect, status, reason, stage):
         with patch("subprocess.check_output", side_effect=side_effect):
             report = serialized.measure(Path("build"))
@@ -47,6 +54,38 @@ class SerializedReport(unittest.TestCase):
         self.assertEqual(report["baseline"]["timing"], "within_target")
         self.assertEqual(report["benchmark"]["timing"], "profile")
         self.assertEqual(report["worst_p95_ms"], 12)
+
+    def test_native_cancellation_diagnostics(self):
+        def control(command, timeout, **kwargs):
+            if command[0].name != "cpu_test":
+                self.assertEqual(kwargs, {})
+                return worker(command, timeout)
+            self.assertEqual(timeout, 10)
+            self.assertEqual(kwargs.keys(), {"stderr"})
+            self.assertEqual(os.environ["PS5_EXPERIMENT_ARM_NATIVE"], "1")
+            os.write(kwargs["stderr"].fileno(),
+                     b"ARM_NATIVE_THREADS workers=1 handoffs=0 gpu_owner_runs=0\r\nARM_WARM test\n")
+            if failure:
+                os.write(kwargs["stderr"].fileno(), b"x" * 4096 + b"FEX_STATS test\rdiagnostic")
+                raise failure
+            return worker(command, timeout) if status == "pass" else b"{}"
+
+        for failure, status, reason in (
+                (None, "pass", "ok"), (None, "fail", "invalid_worker_result"),
+                (subprocess.CalledProcessError(77, "cpu_test"), "blocked", "host_unavailable"),
+                (subprocess.CalledProcessError(1, "cpu_test"), "fail", "worker_failed"),
+                (subprocess.TimeoutExpired("cpu_test", 10), "fail", "worker_timeout")):
+            with self.subTest(reason=reason), patch.dict(os.environ, PS5_EXPERIMENT_ARM_NATIVE="1"), \
+                    redirect_stderr(StringIO()) as log:
+                report = self.result(control, status, reason, "benchmark_complete" if status == "pass"
+                                     else "cold_launches_complete")
+                diagnostics = log.getvalue().splitlines()
+                self.assertTrue(all(line.startswith("[cpu_test] ") for line in diagnostics))
+                self.assertEqual(diagnostics.count("[cpu_test] ARM_WARM test"), 100 if status == "pass" else 1)
+                if failure:
+                    self.assertEqual(diagnostics[-1], "[cpu_test] diagnostic")
+                if status == "pass":
+                    self.assertEqual(report["cancellations"], 100)
 
     def reject_sample(self, mode, field, value):
         def invalid(command, timeout):
