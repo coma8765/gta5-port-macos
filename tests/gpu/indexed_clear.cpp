@@ -1,4 +1,6 @@
 #include "../../experiments/gpu/indexed_execution.hpp"
+#include "../../experiments/gpu/indexed_chain.hpp"
+#include "gpu/indexed_surface.hpp"
 #include <bit>
 
 using namespace ps5::gpu;
@@ -102,9 +104,120 @@ void ordered_passes(bool before, bool after, bool wrong_size) {
     }
     check(c == original);
 }
+
+enum class ChainCase { valid, grid_barrier, draw_barrier, predicate_true, predicate_alias,
+                       index_alias, label_alias, wrong_slot, short_output, stale_mask };
+
+void chained_passes(ChainCase test, std::string_view failure = {}) {
+    constexpr Word child = 0x60000, indices = 0x70000, predicate = 0x80000, label = 0x90000;
+    constexpr Word display = 0x4000000, cmask = 0x5000000;
+    auto c = fixture();
+    c.commands.words[21] = 0xd1b00f2e; // Same 128x256 extent in tiled BGRA.
+    auto save = [&](Word address, const std::vector<Word>& words) {
+        Resource r{address, std::vector<uint8_t>(words.size() * 4)};
+        std::memcpy(r.bytes.data(), words.data(), r.bytes.size());
+        c.resources.push_back(std::move(r));
+    };
+    auto bind = [&](std::vector<Word>& stream, Word table, Word address) {
+        const std::vector<Word> cx{
+            0x318,address >> 8, 0x390,0, 0x31b,0, 0x31c,address == display ? 0xa828u : 0x8828u,
+            0x31d,0, 0x31e,0x48, 0x3b0,(127u << 14) | 255, 0x3b8,0x4dc6c000,
+            0x31f,cmask >> 8, 0x398,0, 0x323,0, 0x324,0};
+        save(table, cx);
+        stream.insert(stream.end(), {0xc0039f00,table,0,0x80000000,Word(cx.size()/2)});
+    };
+    auto draw = [](std::vector<Word>& stream, Word index) {
+        stream.insert(stream.end(), {0xc0002f00,1, 0xc0012600,index,0, 0xc0001300,6,
+                                     0xc0017a00,0x20000243,0x400, 0xc0033500,6,0,6,0});
+    };
+    auto acquire = [](std::vector<Word>& stream) {
+        stream.insert(stream.end(), {0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+    };
+    auto& root = c.commands.words;
+    if (test != ChainCase::grid_barrier) acquire(root);
+    bind(root, 0xa0000, target);
+    draw(root, test == ChainCase::index_alias ? target : indices);
+    std::vector<Word> tail;
+    draw(tail, indices); // Keep the attachment and inherited register state across the jump.
+    if (test != ChainCase::draw_barrier) acquire(tail);
+    tail.insert(tail.end(), {0xc0021018,1,0,0});
+    bind(tail, 0xb0000, display);
+    draw(tail, indices);
+    // A predicate over CMASK starts at zero but becomes nonzero upon writeback.
+    tail.insert(tail.end(), {0xc0022000,0x31100,test == ChainCase::predicate_alias ? cmask : predicate,0,
+                             0xc0023f01,0xc0000,0,0x0f200001, 0xc0022000,0x1100,0,0,
+                             0xc004105c,1,0,1,17,0, 0xc0064900,0x528,0x42000000,
+                             test == ChainCase::label_alias ? child : label,0,9,0,0});
+    root.insert(root.end(), {0xc00c3f00,1,0,0,0,0,0,0,child,0,Word(tail.size()),0,0,0});
+    save(child, tail);
+    save(0xc0000, {0x80000000}); // Unexecuted predicated child.
+    save(indices, {0x10000,0x20002,0x30001});
+    save(predicate, {0, Word(test == ChainCase::predicate_true)}); // Test the high dword.
+    save(label, {0,0});
+    save(constants, {0x3f800000,0,0,0x3f800000});
+    c.resources.push_back({target, std::vector<uint8_t>(bytes, 0xad)});
+    c.resources.push_back({display, std::vector<uint8_t>(bytes, 0x3d)});
+    c.resources.push_back({cmask, std::vector<uint8_t>(4096)});
+
+    const auto original = c;
+    std::vector<Snapshot> initial;
+    for (const auto& r : c.resources) initial.push_back({r.address, r.bytes});
+    const auto plan = plan_indexed_segments({root, initial}, c.commands.address);
+    check(plan.segments.size() == 2 && plan.draws == 3 && plan.before_flip && plan.flip);
+    size_t calls = 0;
+    auto render = [&](std::span<const IndexedBatchItem> draws,
+                      std::span<const Snapshot> memory) -> IndexedPassResult {
+        check(!draws.empty());
+        for (Word address : {child, predicate, label, 0xc0000u})
+            check(find_resource_range(address, 4, memory).empty());
+        auto surface = indexed_target(*draws.front().draw, memory);
+        if (calls++ == 0) {
+            check(find_resource_range(display, 4, memory).empty());
+            check(find_resource_range(cmask, 4, memory).empty());
+            check(draws.size() == 2 && draws[0].ordinal == 0 && draws[1].ordinal == 1);
+            check(draws[0].segment == c.commands.address && draws[1].segment == child);
+            check(surface.address == target && surface.linear[0] == 0 && surface.linear[2] == 255);
+            surface.linear[0] = 91;
+        } else {
+            check(draws.size() == 1 && draws.front().ordinal == 2 && draws.front().segment == child);
+            check(surface.address == display && surface.key_address == cmask && !surface.linear[0]);
+            surface.linear[0] = resource_range(target, bytes, memory)[0];
+            check(surface.linear[0] == 91);
+        }
+        auto writes = indexed_writeback(surface, surface.linear);
+        if (calls == 2 && test == ChainCase::short_output) writes.back().bytes.pop_back();
+        if (calls == 2 && test == ChainCase::stale_mask) writes.back().bytes.back() = 0;
+        return {std::move(writes),1,2};
+    };
+    try {
+        const auto selected = test == ChainCase::wrong_slot ? 0x6000000u : display;
+        const auto result = execute_indexed_chain(c, plan, selected, render);
+        check(failure.empty() && calls == 2 && result.grids == 1 && result.writes.size() == 3);
+        std::vector<Snapshot> staged;
+        for (const auto& r : result.writes) staged.push_back({r.address, r.bytes});
+        check(resource_range(target, bytes, staged)[0] == 91);
+        check(resource_range(display, bytes, staged)[0] == 91);
+        check(resource_range(cmask, 4096, staged)[0] == 0xff);
+    } catch (const Error& e) {
+        check(!failure.empty() && failure == e.reason);
+        const bool late = test == ChainCase::short_output || test == ChainCase::stale_mask;
+        check(calls == (late ? 2u : 0u));
+    }
+    check(c == original);
+}
 }
 
 int main() {
+    chained_passes(ChainCase::valid);
+    chained_passes(ChainCase::grid_barrier, "missing_indexed_acquire");
+    chained_passes(ChainCase::draw_barrier, "missing_indexed_acquire");
+    chained_passes(ChainCase::predicate_true, "unsupported_indexed_predicate");
+    chained_passes(ChainCase::predicate_alias, "indexed_predicate_alias");
+    chained_passes(ChainCase::index_alias, "indexed_index_alias");
+    chained_passes(ChainCase::label_alias, "indexed_label_alias");
+    chained_passes(ChainCase::wrong_slot, "indexed_display_mismatch");
+    chained_passes(ChainCase::short_output, "indexed_write_extent_mismatch");
+    chained_passes(ChainCase::stale_mask, "indexed_write_extent_mismatch");
     for (bool label : {false, true}) {
         SubmissionCapture input{};
         input.commands.address = 0x40000;
@@ -157,7 +270,7 @@ int main() {
     change(5, 16, "unsupported_indexed_clear_layout");
     change(10, 0, "invalid_indexed_program");
     change(15, 0, "unsupported_indexed_clear_layout");
-    change(21, 0xd1b00f2e, "unsupported_linear_bgra_image");
+    change(21, 0xd1b00fac, "unsupported_linear_bgra_image");
     change(26, target, "indexed_clear_alias");
     change(28, 2, "buffer_bounds");
     change(31, 15, "invalid_indexed_clear_extent");
@@ -175,4 +288,31 @@ int main() {
     reject("missing_range");
     check(c.resources == original.resources && c.commands == original.commands &&
           storage == std::vector<uint8_t>(bytes, 0xad));
+
+    // Full R_X blocks, with a high address byte and nontrivial BGRA conversion.
+    constexpr Address tiled = (Address{0xa5} << 40) | target;
+    constexpr Word side = 768;
+    constexpr size_t tiled_bytes = side * side * 4;
+    auto& w = c.commands.words;
+    w[19] |= Word(tiled >> 40);
+    w[20] = ((side - 1) << 14) | ((side - 1) >> 2);
+    w[21] = 0xd1b00f2e;
+    w[31] = w[32] = side / 8;
+    storage.assign(tiled_bytes, 0xad);
+    memory[2] = {tiled, storage};
+    const auto tiled_original = c;
+    const auto cleared = evaluate();
+    check(cleared.address == tiled && cleared.bytes.size() == tiled_bytes);
+    for (size_t i = 0; i < tiled_bytes; ++i) check(cleared.bytes[i] == bgra[i % 4]);
+    change(18, (target >> 8) + 1, "tiled_alignment");
+    change(19, w[19] ^ (1u << 20), "unsupported_indexed_clear_image");
+    change(20, w[20] - 1, "invalid_indexed_clear_extent"); // partial tile
+    change(20, (1151u << 14) | (1151u >> 2), "invalid_indexed_clear_extent"); // over budget
+    for (unsigned i : {22u, 23u, 24u, 25u}) change(i, 1, "unsupported_indexed_clear_image");
+    change(31, side / 8 - 1, "invalid_indexed_clear_extent");
+    change(32, side / 8 + 1, "invalid_indexed_clear_extent");
+    change(33, 2, "invalid_indexed_clear_extent");
+    memory[2].data = std::span(storage).first(tiled_bytes - 1);
+    reject("missing_range");
+    check(c == tiled_original && std::ranges::all_of(storage, [](auto b) { return b == 0xad; }));
 }

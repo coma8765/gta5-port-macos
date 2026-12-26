@@ -215,12 +215,13 @@ Restores retain the unused allowance. Labels and failed draws never renew
 it. The six-minute per-run deadline remains independent, and the service
 and event counters remain cumulative.
 
-### Indexed offscreen register history
+### Indexed submission register history
 
 For a scoped session with a trusted local compiler store, pass
 `--shader-store /absolute/path` at every step, starting before the first
 submission. The store contains one directory per lowercase SHA-256 of the
-encoded PS5S submission. Each directory contains the pair manifests described
+encoded PS5S submission or, for extended inputs, the
+[complete frame and range identity](../tools/anyps5/README.md#indexed-queue-export). Each directory contains the pair manifests described
 in [offline replay](offline-gpu-replay.md). Treat these files as executable
 host input. The guest cannot choose the store directory.
 
@@ -244,3 +245,10 @@ of the new path. For a missing pack, restore immediately before the affected
 submission and start a **new single-submission** capture directory there.
 Earlier stateful captures may contain additional ranges and have a different
 identity. A successful offscreen write does not advance display flips.
+
+
+For indexed chains that request presentation in a child buffer, the shared
+Metal path renders batches in issue order. The runtime verifies the physical
+command buffers and live snapshots before committing the final color planes,
+compression metadata, scratch and release labels in one journal. Only then
+can it advance the video slot. A committed flip can still be uniform.

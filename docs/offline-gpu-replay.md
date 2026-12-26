@@ -370,11 +370,12 @@ replay results. Only the next-frame tile comparisons have independent live
 byte references. The tests use existing shader packs and require no CPU
 runtime or presentation.
 
-### Isolated indexed offscreen replay
+### Isolated indexed replay
 
 Use a private, single-submission graphics journal with all required resource
 ranges. Generate shader pairs with trusted local tools and a new output directory.
-Supply the expected SHA-256 from the capture record and the number of draws.
+Supply the expected pack SHA-256 and the number of draws. For a frame with
+no extra resources use the frame SHA-256 and the following commands.
 
 ```sh
 python3 -B tools/anyps5/indexed_pack.py "$journal/1/frame.ps5s" "$pack" \
@@ -385,12 +386,20 @@ build/experiments/gpu/gpu_replay "$journal" --probe-indexed-initial "$pack"
 
 The tool paths must be absolute. The pack contains executable Metal source.
 Only supply host-generated packs you trust. Each pair's manifest detects mixed
-or stale files. The capture digest covers the PS5S bytes. Overflow surfaces
-are checked separately against the journal checksum and range layout.
+or stale files. For additional resources add `--ranges "$journal/1/ranges.bin"`
+to the pack command and use the [framed digest](../tools/anyps5/README.md#indexed-queue-export).
+The journal checksum and allocation layout are checked independently.
+
+The indexed probe follows bounded physical command segments. A tiled clear
+and repeated draws on one attachment may span segments. A global acquire
+separates passes. For a display chain, the registered slot, dimensions,
+CMASK and guarded call must all be supported. An inactive guarded call requires
+a captured zero predicate with no conflicting writes. A planning-only report
+has `executed=false` and returns a nonzero exit status.
 
 This diagnostic uses initial queue defaults for missing optional registers.
 A late capture can inherit different values. Replay returns changed pixel
-counts, RGB diversity capped at 256 per draw and checksums of staged guest
+counts, RGB diversity capped at 256 per rendered pass and checksums of staged guest
 writes. It never commits guest memory, retires queue labels or presents a
 frame. A uniform clear may change every pixel. Confirm queue history and
 presentation independently before interpreting these results as display output.

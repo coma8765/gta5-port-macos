@@ -1,9 +1,27 @@
 #pragma once
 #include "gpu/shader/indexed_program.hpp"
+#include "gpu/tiled.hpp"
 #include "../live/scoped_image_store.hpp"
 #include "../live/scoped_texel.hpp"
 
 namespace ps5::gpu {
+inline BufferRange indexed_clear_extent(std::span<const Word,8> d) {
+    if (d[3] != 0xd1b00f2e) {
+        const auto image = linear_bgra_image(d);
+        return {image.address, image.bytes};
+    }
+    // Single-slice BGRA8 array, SW_64KB_R_X. A uniform store covers
+    // the native allocation only when there are no inactive edge texels.
+    if ((d[1] & ~0xc00000ffu) != (56u << 20) || (d[2] & ~0x0fffcfffu) ||
+        d[4] || (d[5] & ~0x00700000u) || d[6] || d[7])
+        throw Error{"unsupported_indexed_clear_image", 0};
+    const auto tiles = rgba_tiles((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
+                                  1 + (d[1] >> 30) + ((d[2] & 4095) << 2), 1 + (d[2] >> 14));
+    if (tiles.size != std::size_t(tiles.row_bytes()) * tiles.height || tiles.size > max_submission_bytes)
+        throw Error{"invalid_indexed_clear_extent", 0};
+    return {tiles.address, tiles.size};
+}
+
 // Resolve from the same immutable program snapshots used by the compiler
 // and the current ordered data snapshots. Return a staged write only.
 inline Resource indexed_clear(const SubmissionCapture& capture, const GridStep& grid,
@@ -42,7 +60,7 @@ inline Resource indexed_clear(const SubmissionCapture& capture, const GridStep& 
     for (Word i = 0; i < user.size(); ++i) user[i] = sh(0x240 + i);
     const auto input = live::scoped_image_store_input(code, user);
     if (!input) throw Error{"unsupported_indexed_clear_kernel", at};
-    const auto image = linear_bgra_image(std::span(user).first<8>());
+    const auto image = indexed_clear_extent(std::span(user).first<8>());
     auto disjoint = [&](Address addr, std::size_t n) {
         if (n && addr < image.address + image.bytes && image.address < addr + n)
             throw Error{"indexed_clear_alias", at, addr, n};
@@ -58,6 +76,8 @@ inline Resource indexed_clear(const SubmissionCapture& capture, const GridStep& 
     if (constants.size() != sizeof(raw)) throw Error{"invalid_indexed_clear_input", at};
     std::memcpy(raw.data(), constants.data(), sizeof(raw));
     auto [address, bytes] = live::encode_dense_image(std::span(user).first<8>(), raw, grid.x, grid.y, grid.z);
+    if (address != image.address || bytes.size() != image.bytes)
+        throw Error{"invalid_indexed_clear_extent", at};
     return {address, std::move(bytes)};
 } catch (Error& e) {
     e.offset = grid.offset;

@@ -9,6 +9,41 @@
 namespace ps5::gpu {
 enum class IndexedSurfaceFormat { bgra8_unorm, rgb10a2_unorm };
 
+struct IndexedTiledBgraTarget {
+    TiledSurface color;
+    Address cmask{};
+    std::size_t cmask_bytes{};
+};
+
+// AnyPS5 7251c7a8 State.cpp DecodeColorBuffer and ColorTargetLayout.cpp
+// CmaskLayout. Both INFO values select UNORM with alternate channel swap.
+// Bit 13 enables CMASK fast clear, one 4 KiB block per 1024x512 pixels.
+inline IndexedTiledBgraTarget indexed_tiled_bgra_target_from_cx(auto&& get, Word slot = 0) {
+    if (slot >= 8) throw Error{"invalid_indexed_target_slot", 0};
+    const Word stride = 15 * slot;
+    auto read = [&](Word reg) -> Word {
+        const auto value = get(reg);
+        if (!value) throw Error{"missing_tiled_bgra_register", 0, 0xa000 + reg, 4};
+        return *value;
+    };
+    const Word high = read(0x390 + slot), dims = read(0x3b0 + slot), info = read(0x31c + stride);
+    if (high > 255 || dims >> 28 || read(0x31b + stride) || (info != 0x8828 && info != 0xa828) ||
+        read(0x31d + stride) || read(0x31e + stride) != 0x48 || read(0x3b8 + slot) != 0x4dc6c000)
+        throw Error{"unsupported_tiled_bgra_target", 0};
+    const auto color = rgba_tiles((Address(read(0x318 + stride)) << 8) | (Address(high) << 40),
+                                  1 + (dims >> 14), 1 + (dims & 16383));
+    if (info == 0x8828) return {color};
+    const Word mask_high = read(0x398 + slot);
+    const Address mask = (Address(read(0x31f + stride)) << 8) | (Address(mask_high) << 40);
+    const std::size_t bytes = 4096ull * ((color.width+1023)/1024) * ((color.height+511)/512);
+    if (mask_high > 255 || !mask || mask % 4096 || read(0x323 + stride) || read(0x324 + stride))
+        throw Error{"unsupported_indexed_cmask", 0};
+    check_resource_range(mask, bytes);
+    if (mask < color.address + color.size && color.address < mask + bytes)
+        throw Error{"indexed_cmask_alias", 0, mask, bytes};
+    return {color, mask, bytes};
+}
+
 namespace indexed_surface_detail {
 // AnyPS5 7251c7a8 Graphics/shaders/TextureDetile.comp, standardOffset
 // and standard64Extra. Thin SW_64KB_S, four bytes per element. In a
@@ -37,7 +72,8 @@ public:
     std::vector<uint8_t> linear;
 
 private:
-    // Preserve the materialized inactive texels for DCC target writeback.
+    // Preserve inactive texels for tiled target writeback.
+    std::optional<TiledSurface> tiles;
     std::optional<DccLayout> dcc;
     std::vector<uint8_t> native;
 
@@ -59,16 +95,35 @@ private:
         });
     }
 
+    IndexedSurface(IndexedTiledBgraTarget layout, std::span<const Snapshot> memory)
+        : address(layout.color.address), width(layout.color.width), height(layout.color.height),
+          format(IndexedSurfaceFormat::bgra8_unorm), bytes(layout.color.size),
+          key_address(layout.cmask), key_bytes(layout.cmask_bytes), target(true), tiles(layout.color) {
+        const auto data = resource_range(address, bytes, memory);
+        native.assign(data.begin(), data.end());
+        // Draw.cpp readCmask/materializeCmaskClearOf. For uniform zero
+        // codes the checked zero clear words apply only to active pixels.
+        if (key_bytes) {
+            const auto mask = resource_range(key_address, key_bytes, memory);
+            if (std::ranges::all_of(mask, [](uint8_t v) { return v == 0; })) {
+                linear.resize(std::size_t(width) * height * 4);
+                return;
+            }
+            if (!std::ranges::all_of(mask, [](uint8_t v) { return v == 0xff; }))
+                throw Error{"unsupported_indexed_cmask_codes", 0, key_address, key_bytes};
+        }
+        detile(data, [&](Word x, Word y) { return guest_surface_offset(layout.color, x, y); });
+    }
+
     IndexedSurface(DccLayout layout, std::span<const Snapshot> memory)
         : address(layout.address), width(layout.width), height(layout.height),
           format(IndexedSurfaceFormat::rgb10a2_unorm), bytes(layout.bytes),
           key_address(layout.key_address), key_bytes(layout.key_bytes), target(layout.render_target),
-          dcc(layout) {
+          tiles(color_tiles(address, width, height, TiledPixelFormat::rgb10a2_unorm)), dcc(layout) {
         const auto keys = resource_range(key_address, key_bytes, memory);
         const auto color = resource_range(address, bytes, memory);
         auto data = dcc_materialize_color(layout, {key_address, keys}, {address, color});
-        const auto tiles = color_tiles(address, width, height, TiledPixelFormat::rgb10a2_unorm);
-        detile(data, [&](Word x, Word y) { return guest_surface_offset(tiles, x, y); });
+        detile(data, [&](Word x, Word y) { return guest_surface_offset(*tiles, x, y); });
         if (target) native = std::move(data);
     }
 
@@ -90,7 +145,9 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
     if (slot >= 8) throw Error{"invalid_indexed_target_slot", 0};
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c + 15 * slot);
-    if (info == 0x8828) return {linear_bgra_target_from_cx(get, slot), memory};
+    if (info == 0x8828 && get(0x3b8 + slot) == 0x4dc00000)
+        return {linear_bgra_target_from_cx(get, slot), memory};
+    if (info == 0x8828 || info == 0xa828) return {indexed_tiled_bgra_target_from_cx(get, slot), memory};
     if (info == 0x10008024) return {dcc_target_layout_from_cx(get, slot), memory};
     throw Error{"unsupported_indexed_target", 0};
 } catch (Error& e) {
@@ -134,14 +191,19 @@ inline std::vector<Resource> indexed_writeback(const IndexedSurface& target, std
     if (!target.target || linear.size() != std::size_t(target.width) * target.height * 4)
         throw Error{"invalid_indexed_writeback", 0, target.address, linear.size(), "resource"};
     std::vector<Resource> out;
-    if (!target.dcc) {
+    if (!target.tiles) {
         out.push_back({target.address, {linear.begin(), linear.end()}});
         return out;
     }
-    const auto& layout = *target.dcc;
-    const auto tiles = color_tiles(layout.address, layout.width, layout.height, TiledPixelFormat::rgb10a2_unorm);
     auto data = target.native;
-    write_guest_surface(tiles, linear, data);
+    write_guest_surface(*target.tiles, linear, data);
+    if (!target.dcc) {
+        out.push_back({target.address, std::move(data)});
+        if (target.key_bytes)
+            out.push_back({target.key_address, std::vector<uint8_t>(target.key_bytes, 0xff)});
+        return out;
+    }
+    const auto& layout = *target.dcc;
     auto keys = dcc_output_keys(layout, {layout.address, data});
     out.push_back({layout.address, std::move(data)});
     out.push_back({layout.key_address, std::move(keys)});

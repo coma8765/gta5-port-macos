@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "compiled_artifact.hpp"
+#include "scoped_mip.hpp"
 #include "gpu/indexed_raster.hpp"
 #include "gpu/indexed_streams.hpp"
 #include "gpu/indexed_surface.hpp"
@@ -2840,9 +2841,16 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         fail("indexed_pack_hash_mismatch");
     const auto abi = json_bytes(abi_data);
     NSString* entry = vertex ? @"vertex_main" : @"fragment_main";
-    const auto push = object(abi[@"push_constant"]);
-    if (![entry isEqual:abi[@"entry_point"]] || word(abi[@"buffer_size_table_index"]) != 25 ||
-        word(push[@"metal_index"]) || word(push[@"declared_bytes"]) != 128 ||
+    if (!vertex && module.bindings.empty() && module.push_constants.empty()) {
+        if (abi[@"push_constant"] != NSNull.null || abi[@"buffer_size_table_index"] != NSNull.null)
+            fail("indexed_empty_stage_abi");
+    } else {
+        const auto push = object(abi[@"push_constant"]);
+        if (word(abi[@"buffer_size_table_index"]) != 25 ||
+            word(push[@"metal_index"]) || word(push[@"declared_bytes"]) != 128)
+            fail("indexed_translation_abi");
+    }
+    if (![entry isEqual:abi[@"entry_point"]] ||
         array(abi[@"resources"],16).count != module.bindings.size())
         fail("indexed_translation_abi");
     std::set<Word> consumed;
@@ -2890,15 +2898,41 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     return t;
 }
 
-// AnyPS5 GuestSamplerResource.cpp, normalized coordinates, one mip,
-// weighted averaging and clamp-to-edge on both axes.
-id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,4>& s) {
+// Registered Standard64KB BGRA sRGB views use the same verified tail
+// layout as the scoped capture path. All levels are supplied by the guest.
+id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8>& d,
+                                   std::span<const Snapshot> memory, bool& mipmapped) {
+    const bool small = scoped_small_mip_descriptor(d);
+    const bool rect = scoped_rect_mip_descriptor(d);
+    mipmapped = small || rect || scoped_mip_descriptor(d);
+    if (!mipmapped) return indexed_texture_uma(device,indexed_texture(d,memory));
+    const auto bytes = resource_range(Address(d[0]) << 8,
+        small ? scoped_small_mip_bytes : rect ? scoped_rect_mip_bytes : scoped_mip_bytes, memory);
+    const Word width = small ? 128 : 512, height = rect ? 256 : width;
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+                                    width:width height:height mipmapped:YES];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    auto texture = [device newTextureWithDescriptor:desc];
+    if (!texture) fail("indexed_mip_allocation");
+    for (Word i = 0; i < texture.mipmapLevelCount; ++i) {
+        const auto data = scoped_mip_level(bytes,i);
+        [texture replaceRegion:MTLRegionMake2D(0,0,width >> i,std::max(1u,height >> i))
+                  mipmapLevel:i withBytes:data.data() bytesPerRow:4*(width >> i)];
+    }
+    return texture;
+}
+
+// AnyPS5 GuestSamplerResource.cpp, normalized coordinates and weighted averaging.
+id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,4>& s, bool mipmapped) {
     const Word ratio = s[0] >> 9, filter = (s[2] >> 20) & 3;
-    if (((s[0]&511) != 0x92 && (s[0]&511) != 0x12) || ratio > 4 || s[1] != 0xfff000 || s[3] ||
+    const bool wrap = (s[0]&511) == 0;
+    if ((mipmapped ? !wrap : ((s[0]&511) != 0x92 && (s[0]&511) != 0x12)) || ratio > 4 || s[1] != 0xfff000 || s[3] ||
         (s[2] & ~0xf00000u) != 0x06000000 || filter != ((s[2] >> 22) & 3) || !(filter & 1))
         fail("unsupported_indexed_sampler");
     auto d = [MTLSamplerDescriptor new];
-    d.sAddressMode = d.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    d.sAddressMode = d.tAddressMode = wrap ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+    d.lodMaxClamp = 4095.f / 256.f;
     d.rAddressMode = (s[0]&0x1c0) ? MTLSamplerAddressModeClampToEdge : MTLSamplerAddressModeRepeat;
     d.minFilter = d.magFilter = MTLSamplerMinMagFilterLinear;
     d.mipFilter = MTLSamplerMipFilterNearest;
@@ -2907,91 +2941,132 @@ id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,
 }
 }
 
-IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::span<const uint8_t> original,
-                                     const IndexedDrawStep& draw, std::span<const Snapshot> memory,
-                                     const char* pair, std::optional<IndexedStreamPosition> position) {
+namespace {
+IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::span<const uint8_t> original,
+        std::span<const IndexedBatchItem> items, std::span<const Snapshot> current, const char* path,
+        bool single_pair) {
     @autoreleasepool {
-        const auto& p = draw.indices;
+        if (items.empty() || !items.front().draw) fail("empty_indexed_pass");
         auto device = MTLCreateSystemDefaultDevice();
         if (!device || !device.hasUnifiedMemory) fail("indexed_uma_required");
         auto hash = digest(original);
-        // The operator supplies a trusted local compiler output directory.
-        // Its manifest detects stale or mixed products, not authenticity.
-        const auto manifest = json_file((std::filesystem::path(pair) / "manifest.json").c_str());
-        if (manifest.count != 8) fail("invalid_indexed_manifest");
-        auto vs = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::vertex,position);
-        auto ps = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::fragment,position);
-        const auto fetch = indexed_streams(capture,draw,vs.input.module,memory);
-        for (const auto* input : {&vs.input,&ps.input})
-            if (input->first_vertex != fetch.minimum || input->vertex_count != fetch.maximum)
-                fail("indexed_vertex_bounds_mismatch");
-        if (fetch.streams.size() > 16 || ps.resources.images.size() != 1 || ps.resources.samplers.size() != 1)
-            fail("indexed_resource_count");
-        auto target = indexed_target(draw,memory);
-        const auto sampled = indexed_texture(ps.resources.images.front(),memory);
-        if (indexed_surfaces_overlap(target,sampled)) fail("indexed_target_feedback");
-        auto state = indexed_raster(draw,target.width,target.height);
-        auto texture = indexed_texture_uma(device,sampled);
+        const auto& firstDraw = *items.front().draw;
+        auto target = indexed_target(firstDraw,current);
+        // Hide the active attachment from all buffer, shader and texture reads.
+        std::vector<Snapshot> memory(current.begin(),current.end());
+        std::erase_if(memory,[&](const Snapshot& r) {
+            auto overlaps = [&](Address base,size_t bytes) {
+                return bytes && (base < r.address ? r.address-base < bytes : base-r.address < r.data.size());
+            };
+            return overlaps(target.address,target.bytes) || overlaps(target.key_address,target.key_bytes);
+        });
         auto output = indexed_texture_uma(device,target);
-        auto sampler = indexed_sampler(device,ps.resources.samplers.front());
-        auto desc = [MTLRenderPipelineDescriptor new];
-        desc.vertexFunction = vs.function;
-        desc.fragmentFunction = ps.function;
-        desc.colorAttachments[0].pixelFormat = output.pixelFormat;
-        auto layout = [MTLVertexDescriptor vertexDescriptor];
-        DrawUploads uploads;
-        std::vector<DrawUpload> streams;
-        // 0 is push data, 1..8 storage and 25 the byte-size table.
-        constexpr size_t first = 9;
-        for (const auto& stream : fetch.streams) {
-            const size_t slot = first + streams.size();
-            auto attr = layout.attributes[stream.location];
-            attr.bufferIndex = slot;
-            switch (stream.format) {
-            case 20: attr.format = MTLVertexFormatUInt; break;
-            case 56: attr.format = MTLVertexFormatUChar4Normalized; break;
-            case 64: attr.format = MTLVertexFormatFloat2; break;
-            case 74: attr.format = MTLVertexFormatFloat3; break;
-            case 77: attr.format = MTLVertexFormatFloat4; break;
-            default: fail("indexed_stream_format");
-            }
-            layout.layouts[slot].stride = stream.stride;
-            layout.layouts[slot].stepRate = 1;
-            layout.layouts[slot].stepFunction = stream.instance ?
-                MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
-            if (stream.tail) {
-                const auto size = stream.bytes.size() + stream.tail;
-                auto padded = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
-                if (!padded) fail("indexed_vertex_allocation");
-                stream.write_padded({static_cast<uint8_t*>(padded.contents),size});
-                streams.push_back({padded,0});
-            } else streams.push_back(uploads.copy(device,stream.bytes,stream.prefix));
-            if (!streams.back().buffer) fail("indexed_vertex_allocation");
-        }
-        desc.vertexDescriptor = layout;
-        NSError* error = nil;
-        auto pipeline = native_metal::pipeline(device,desc,nullptr,&error);
-        const auto index = uploads.copy(device,fetch.indices,0);
         auto queue = [device newCommandQueue];
         auto commands = [queue commandBuffer];
-        if (!pipeline || !commands || !sampler || !index.buffer) fail("indexed_pipeline_setup");
-        auto encoder = begin_compiled_render(commands,output,nil,p.draw_offset);
-        [encoder setRenderPipelineState:pipeline];
-        bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
-        bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
-        for (size_t i=0; i<streams.size(); ++i)
-            [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
-        [encoder setFragmentTexture:texture atIndex:0];
-        [encoder setFragmentSamplerState:sampler atIndex:0];
-        const auto& r = state.raster;
-        [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
-        [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
-        [encoder setFrontFacingWinding:state.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
-        [encoder setCullMode:state.cull_back ? MTLCullModeBack : MTLCullModeNone];
-        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:p.count
-            indexType:(p.width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
-            indexBuffer:index.buffer indexBufferOffset:index.offset instanceCount:p.instances baseVertex:fetch.base baseInstance:0];
+        if (!commands) fail("indexed_pipeline_setup");
+        auto encoder = begin_compiled_render(commands,output,nil,firstDraw.indices.draw_offset);
+        struct EndPass {
+            id<MTLRenderCommandEncoder> encoder;
+            ~EndPass() { [encoder endEncoding]; }
+        } pass{encoder};
+        DrawUploads uploads;
+        for (const auto& item : items) @autoreleasepool {
+            if (!item.draw || (!single_pair && !item.segment)) fail("invalid_indexed_item");
+            const auto& draw = *item.draw;
+            const auto& p = draw.indices;
+            if (items.size() > 1) {
+                const auto layout = indexed_tiled_bgra_target_from_cx([&](Word reg) {
+                    return register_value(draw.registers,0xa000+reg);
+                });
+                if (layout.color.address != target.address || layout.color.width != target.width ||
+                    layout.color.height != target.height || layout.cmask != target.key_address)
+                    fail("indexed_attachment_change");
+            }
+            const auto dir = single_pair ? std::filesystem::path(path) :
+                std::filesystem::path(path) / ("pair"+std::to_string(item.ordinal));
+            const auto pair = dir.c_str();
+            std::optional<IndexedStreamPosition> position;
+            if (item.segment) position = IndexedStreamPosition{item.segment,item.ordinal};
+            // The operator supplies a trusted local compiler output directory.
+            // Its manifest detects stale or mixed products, not authenticity.
+            const auto manifest = json_file((std::filesystem::path(pair) / "manifest.json").c_str());
+            if (manifest.count != 8) fail("invalid_indexed_manifest");
+            auto vs = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::vertex,position);
+            auto ps = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::fragment,position);
+            const auto fetch = indexed_streams(capture,draw,vs.input.module,memory);
+            for (const auto* input : {&vs.input,&ps.input})
+                if (input->first_vertex != fetch.minimum || input->vertex_count != fetch.maximum)
+                    fail("indexed_vertex_bounds_mismatch");
+            if (fetch.streams.size() > 16 || ps.resources.images.size() > 1 ||
+                ps.resources.images.size() != ps.resources.samplers.size())
+                fail("indexed_resource_count");
+            auto state = indexed_raster(draw,target.width,target.height);
+            id<MTLTexture> texture = nil;
+            id<MTLSamplerState> sampler = nil;
+            if (!ps.resources.images.empty()) {
+                bool mipmapped = false;
+                texture = indexed_sampled_uma(device,ps.resources.images.front(),memory,mipmapped);
+                sampler = indexed_sampler(device,ps.resources.samplers.front(),mipmapped);
+                if (!sampler) fail("indexed_sampler_allocation");
+            }
+            auto desc = [MTLRenderPipelineDescriptor new];
+            desc.vertexFunction = vs.function;
+            desc.fragmentFunction = ps.function;
+            desc.colorAttachments[0].pixelFormat = output.pixelFormat;
+            configure_blend(desc.colorAttachments[0], *state.raster.blend_equations);
+            auto layout = [MTLVertexDescriptor vertexDescriptor];
+            std::vector<DrawUpload> streams;
+            // 0 is push data, 1..8 storage and 25 the byte-size table.
+            constexpr size_t first = 9;
+            for (const auto& stream : fetch.streams) {
+                const size_t slot = first + streams.size();
+                auto attr = layout.attributes[stream.location];
+                attr.bufferIndex = slot;
+                switch (stream.format) {
+                case 20: attr.format = MTLVertexFormatUInt; break;
+                case 56: attr.format = MTLVertexFormatUChar4Normalized; break;
+                case 64: attr.format = MTLVertexFormatFloat2; break;
+                case 74: attr.format = MTLVertexFormatFloat3; break;
+                case 77: attr.format = MTLVertexFormatFloat4; break;
+                default: fail("indexed_stream_format");
+                }
+                layout.layouts[slot].stride = stream.stride;
+                layout.layouts[slot].stepRate = 1;
+                layout.layouts[slot].stepFunction = stream.instance ?
+                    MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+                if (stream.tail) {
+                    const auto size = stream.bytes.size() + stream.tail;
+                    auto padded = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+                    if (!padded) fail("indexed_vertex_allocation");
+                    stream.write_padded({static_cast<uint8_t*>(padded.contents),size});
+                    streams.push_back({padded,0});
+                } else streams.push_back(uploads.copy(device,stream.bytes,stream.prefix));
+                if (!streams.back().buffer) fail("indexed_vertex_allocation");
+            }
+            desc.vertexDescriptor = layout;
+            NSError* error = nil;
+            auto pipeline = native_metal::pipeline(device,desc,nullptr,&error);
+            const auto index = uploads.copy(device,fetch.indices,0);
+            if (!pipeline || !index.buffer) fail("indexed_pipeline_setup");
+            [encoder setRenderPipelineState:pipeline];
+            bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
+            if (!ps.input.module.push_constants.empty() || !ps.input.module.bindings.empty())
+                bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
+            for (size_t i=0; i<streams.size(); ++i)
+                [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
+            [encoder setFragmentTexture:texture atIndex:0];
+            [encoder setFragmentSamplerState:sampler atIndex:0];
+            const auto& r = state.raster;
+            [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
+            [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
+            [encoder setFrontFacingWinding:state.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
+            [encoder setCullMode:state.cull_back ? MTLCullModeBack : MTLCullModeNone];
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:p.count
+                indexType:(p.width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
+                indexBuffer:index.buffer indexBufferOffset:index.offset instanceCount:p.instances baseVertex:fetch.base baseInstance:0];
+        }
         [encoder endEncoding];
+        pass.encoder = nil;
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) fail("indexed_draw_failed");
@@ -3011,5 +3086,18 @@ IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::spa
         }
         return {indexed_writeback(target,pixels),changed,colors.size()};
     }
+}
+}
+
+IndexedPassResult replay_indexed_batch(const SubmissionCapture& capture, std::span<const uint8_t> identity,
+        std::span<const IndexedBatchItem> items, std::span<const Snapshot> memory, const char* pack) {
+    return render_indexed_batch(capture,identity,items,memory,pack,false);
+}
+
+IndexedPassResult replay_indexed_draw(const SubmissionCapture& capture, std::span<const uint8_t> original,
+                                     const IndexedDrawStep& draw, std::span<const Snapshot> memory,
+                                     const char* pair, std::optional<IndexedStreamPosition> position) {
+    const IndexedBatchItem item{&draw,position ? position->segment : 0,position ? position->ordinal : 0};
+    return render_indexed_batch(capture,original,{&item,1},memory,pair,true);
 }
 }

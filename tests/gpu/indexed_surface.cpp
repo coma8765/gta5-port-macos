@@ -21,15 +21,18 @@ Image image(Address base, Word w, Word h, Address meta = 0) {
             ((w-1) >> 2) | ((h-1) << 14), meta ? 0x91b00facu : 0x90900f2eu, 0, 0x700000,
             meta ? 0x6b0000u | (Word(meta >> 8) << 24) : 0u, Word(meta >> 16)};
 }
-IndexedDrawStep draw(Image texture, Word width, Word height, bool packed) {
-    const std::array<Word,20> cx{
+IndexedDrawStep draw(Image texture, Word width, Word height, bool packed,
+                     Word tiled_info = 0, Address mask = keys, Word clear = 0) {
+    const std::array<Word,28> cx{
         0x318, Word(dest >> 8), 0x390, Word(dest >> 40), 0x31b, 0,
-        0x31c, packed ? 0x10008024u : 0x8828u, 0x31d, 0, 0x31e, packed ? 0x180028u : 0x48u,
-        0x3b0, ((width-1) << 14) | (height-1), 0x3b8, packed ? 0x4dc6c000u : 0x4dc00000u,
-        0x325, Word(keys >> 8), 0x3a8, Word(keys >> 40)
+        0x31c, tiled_info ? tiled_info : (packed ? 0x10008024u : 0x8828u),
+        0x31d, 0, 0x31e, packed ? 0x180028u : 0x48u,
+        0x3b0, ((width-1) << 14) | (height-1), 0x3b8, packed || tiled_info ? 0x4dc6c000u : 0x4dc00000u,
+        0x325, Word(keys >> 8), 0x3a8, Word(keys >> 40),
+        0x31f, Word(mask >> 8), 0x398, Word(mask >> 40), 0x323, clear, 0x324, 0
     };
     const std::array snapshots{Snapshot{0x20000, {reinterpret_cast<const uint8_t*>(cx.data()), sizeof(cx)}}};
-    std::vector<Word> commands{0xc0039f00, 0x20000, 0, 0x80000000, 10, 0xc0097600, 0xb, 16};
+    std::vector<Word> commands{0xc0039f00, 0x20000, 0, 0x80000000, cx.size()/2, 0xc0097600, 0xb, 16};
     commands.insert(commands.end(), texture.begin(), texture.end());
     commands.insert(commands.end(), {0xc0002f00, 1, 0xc0012600, 0x30000, 0, 0xc0001300, 6,
         0xc0017a00, 0x20000243, 0x400, 0xc0033500, 6, 0, 6, 0});
@@ -75,6 +78,51 @@ void standard_to_linear() {
     }
 }
 
+void tiled_bgra_roundtrip() {
+    constexpr Word width = 129, height = 128;
+    const auto plain = draw({}, width, height, false, 0x8828);
+    const auto fast = draw({}, width, height, false, 0xa828);
+    std::vector<uint8_t> src(2 * 65536, 0x7a), mask(4096, 0xff);
+    src[0] = 1;
+    src[256] = 2;
+    src[65536] = 3;
+    const std::array memory{Snapshot{dest, src}, Snapshot{keys, mask}};
+    const auto target = indexed_target(plain, std::span(memory).first(1));
+    const auto expanded = indexed_target(fast, memory);
+    check(target.target && !target.key_bytes && expanded.key_bytes == mask.size() &&
+          expanded.key_address == keys && expanded.format == IndexedSurfaceFormat::bgra8_unorm);
+    check(target.linear == expanded.linear && target.linear[0] == 1 &&
+          target.linear[8*4] == 2 && target.linear[128*4] == 3);
+    const auto roundtrip = indexed_writeback(target, target.linear);
+    check(roundtrip.size() == 1 && roundtrip[0].address == dest && roundtrip[0].bytes == src);
+
+    std::ranges::fill(mask, 0);
+    const auto cleared = indexed_target(fast, memory);
+    check(cleared.linear == std::vector<uint8_t>(width * height * 4));
+    auto rendered = cleared.linear;
+    rendered[8*4] = 12;
+    const auto writes = indexed_writeback(cleared, rendered);
+    check(writes.size() == 2 && writes[0].address == dest && writes[0].bytes[256] == 12 &&
+          writes[0].bytes[65536] == 0 && writes[0].bytes[65536+4] == 0x7a);
+    check(writes[1].address == keys && writes[1].bytes == std::vector<uint8_t>(mask.size(), 0xff));
+    check(src[256] == 2 && src[65536] == 3 && mask.front() == 0);
+    const std::array updated{Snapshot{dest, writes[0].bytes}, Snapshot{keys, writes[1].bytes}};
+    check(indexed_target(fast, updated).linear == rendered);
+    reject("missing_range", [&] { indexed_target(fast, std::span(memory).first(1)); });
+    reject("missing_range", [&] { indexed_target(fast, std::span(memory).last(1)); });
+    reject("indexed_cmask_alias", [&] { indexed_target(draw({}, width, height, false, 0xa828, dest+4096), memory); });
+    reject("unsupported_indexed_cmask", [&] { indexed_target(draw({}, width, height, false, 0xa828, keys+256), memory); });
+    reject("unsupported_indexed_cmask", [&] { indexed_target(draw({}, width, height, false, 0xa828, keys, 1), memory); });
+    mask[0] = 0xff;
+    reject("unsupported_indexed_cmask_codes", [&] { indexed_target(fast, memory); });
+
+    const auto display = draw({}, 3840, 2160, false, 0xa828);
+    const auto layout = indexed_tiled_bgra_target_from_cx([&](Word i) {
+        return register_value(display.registers, 0xa000+i);
+    });
+    check(layout.color.size == 33423360 && layout.cmask_bytes == 81920);
+}
+
 void packed_roundtrip() {
     constexpr Word width = 129, height = 128;
     const auto step = draw(image(dest, width, height, keys), width, height, true);
@@ -108,5 +156,6 @@ void packed_roundtrip() {
 }
 int main() {
     standard_to_linear();
+    tiled_bgra_roundtrip();
     packed_roundtrip();
 }

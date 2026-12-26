@@ -1,5 +1,5 @@
 #include "offline_stream.hpp"
-#include "indexed_execution.hpp"
+#include "indexed_display.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_stream.hpp"
 #include "capture_stream.hpp"
@@ -338,7 +338,13 @@ int probe_indexed_initial(const char* input, const char* pack) try {
     std::vector<Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
     const auto plan = plan_indexed_segments({capture.commands.words,memory},capture.commands.address);
-    if (plan.flip || plan.segments.size() != 1) {
+    IndexedExecution result;
+    if (plan.flip && item.display && capture.resources.size() != initial && fs::is_directory(pack)) {
+        const auto selected = indexed_display_address(capture,plan,*item.display);
+        result = execute_indexed_chain(capture,plan,selected,[&](auto draws,auto current) {
+            return replay_indexed_batch(capture,bytes,draws,current,pack);
+        });
+    } else if (plan.flip || plan.segments.size() != 1) {
         size_t grids = 0;
         for (const auto& segment : plan.segments)
             for (const auto& step : segment.queue.steps)
@@ -351,15 +357,16 @@ int probe_indexed_initial(const char* input, const char* pack) try {
                       << R"(,"requested_buffer":)" << plan.flip->buffer;
         std::cout << "}\n";
         return 1; // No shader pack was executed.
+    } else {
+        const auto& queue = plan.segments.front().queue;
+        result = execute_indexed_passes(capture,queue,[&](const IndexedDrawStep& draw,
+                std::span<const Snapshot> current, size_t ordinal) {
+            const auto path = fs::path(pack) / ("pair"+std::to_string(ordinal));
+            std::optional<IndexedStreamPosition> position;
+            if (capture.resources.size() != initial) position = IndexedStreamPosition{capture.commands.address,ordinal};
+            return replay_indexed_draw(capture,bytes,draw,current,path.c_str(),position);
+        });
     }
-    const auto& queue = plan.segments.front().queue;
-    auto result = execute_indexed_passes(capture,queue,[&](const IndexedDrawStep& draw,
-            std::span<const Snapshot> current, size_t ordinal) {
-        const auto path = fs::path(pack) / ("pair"+std::to_string(ordinal));
-        std::optional<IndexedStreamPosition> position;
-        if (capture.resources.size() != initial) position = IndexedStreamPosition{capture.commands.address,ordinal};
-        return replay_indexed_draw(capture,bytes,draw,current,path.c_str(),position);
-    });
     std::cout << R"({"mode":"indexed_initial","retired":false,"grids":)" << result.grids
               << R"(,"changed_pixels":[)";
     for (size_t i=0; i<result.changed_pixels.size(); ++i)

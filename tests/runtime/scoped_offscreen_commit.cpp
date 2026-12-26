@@ -19,6 +19,11 @@ int main() try {
     check(!offscreen_indexed(sequence));
     sequence.insert(sequence.begin(),{0xc004105c,1,0,1,0,0});
     check(!offscreen_indexed(std::span(sequence).first(11)));
+    std::vector<uint32_t> chain(draw.begin(),draw.end());
+    chain.insert(chain.end(),{0xc00c3f00,1,0,0,0,0,0,0,0x2000,0,12,0,0,0,0xc0021018,1,0,0});
+    check(offscreen_indexed(chain));
+    chain[15] = 0;
+    check(!offscreen_indexed(chain));
     auto store = [](const char* path) {
         Checkpoints options;
         const char* args[]{"runner","game","--execute-scoped","--shader-store",path};

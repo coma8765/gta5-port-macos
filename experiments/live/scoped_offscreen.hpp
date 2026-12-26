@@ -7,12 +7,14 @@
 #include "scoped_offscreen_commit.hpp"
 #include "scoped_shader_key.hpp"
 #include "scoped_video.hpp"
-#include "../gpu/indexed_execution.hpp"
+#include "../gpu/indexed_display.hpp"
+#include "scoped_chain_commit.hpp"
 
 #include <filesystem>
 
 namespace ps5::runtime::live_profile {
-// Select at packet boundaries, leaving display work with its existing owner.
+// A root with no explicit flip can still transfer control to a display
+// segment. Only the complete plan can authorize presentation.
 inline bool offscreen_indexed(std::span<const uint32_t> words) {
     bool draw = false;
     while (!words.empty()) {
@@ -21,15 +23,20 @@ inline bool offscreen_indexed(std::span<const uint32_t> words) {
         if (header == 0xc0033500) draw = true;
         const size_t size = header == 0x80000000 ? 1 : 2 + ((header >> 16) & 0x3fff);
         if (size > words.size()) return false;
+        if (header == 0xc00c3f00) {
+            auto target = gpu::decode_conditional_indirect(words.first(size));
+            if (target && target->words) return draw;
+        }
         words = words.subspan(size);
     }
     return draw;
 }
 
-inline ScopedSyncResult execute_scoped_offscreen(cpu::Engine& engine, const services::ScopedMap& mappings,
+inline ScopedSyncResult execute_scoped_indexed_stream(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned,
-        const services::ScopedVm& vm, const ScopedRegisterHistory& history, const char* store) try {
+        const services::ScopedVm& vm, const ScopedRegisterHistory& history, const char* store,
+        auto&& counter, bool& presented, bool* varied) try {
     const auto* registration = video.registration(1);
     if (!registration) throw std::runtime_error("missing_offscreen_display_bounds");
     const auto attr = std::bit_cast<std::array<uint32_t,20>>(registration->attribute);
@@ -58,9 +65,20 @@ inline ScopedSyncResult execute_scoped_offscreen(cpu::Engine& engine, const serv
             history.check_defaults(segment.queue);
             verify_scoped_offscreen_programs(engine,shaders,capture,segment.queue,owned);
         }
-        // The existing journal and shader packs cover only one physical DCB.
-        // Never retire the root separately from its presentation tail.
-        throw std::runtime_error("unsupported_indexed_display_chain");
+        const auto address = gpu::indexed_display_address(capture,plan,display);
+        const auto path = std::filesystem::path(store) / scoped_shader_key(original);
+        if (!extended || !std::filesystem::is_directory(path))
+            throw std::runtime_error("missing_indexed_stream_pack");
+        const auto rendered = gpu::execute_indexed_chain(capture,plan,address,[&](auto draws,auto current) {
+            return gpu::replay_indexed_batch(capture,original,draws,current,path.c_str());
+        });
+        const auto ticks = counter();
+        const auto result = commit_scoped_chain(engine,mappings,vm,registers,capture,plan,
+                                                rendered.writes,descriptor,clock_ticks,address);
+        video.retire_validated_flip(plan.flip->buffer,plan.flip->argument,ticks);
+        presented = true;
+        if (varied) *varied = !rendered.distinct_rgb.empty() && rendered.distinct_rgb.back() > 1;
+        return result;
     }
     for (const auto& r : capture.resources) exclude_display(r.address,r.bytes.size());
     if (plan.segments.size() != 1) throw std::runtime_error("unsupported_indexed_offscreen_chain");

@@ -147,10 +147,18 @@ struct IndexedStreamPosition {
     Address segment;
     size_t ordinal;
 };
+struct IndexedBatchItem {
+    const IndexedDrawStep* draw;
+    Address segment;
+    size_t ordinal;
+};
 struct IndexedPassResult {
     std::vector<Resource> writes;
     size_t changed_pixels{}, distinct_rgb{};
 };
+IndexedPassResult replay_indexed_batch(const SubmissionCapture&, std::span<const uint8_t> identity,
+                                       std::span<const IndexedBatchItem>, std::span<const Snapshot>,
+                                       const char* pack);
 IndexedPassResult replay_indexed_draw(const SubmissionCapture&, std::span<const uint8_t> original,
                                      const IndexedDrawStep&, std::span<const Snapshot>, const char* pair,
                                      std::optional<IndexedStreamPosition> position = {});

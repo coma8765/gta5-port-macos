@@ -62,6 +62,15 @@ int main() {
         check(!state.front_clockwise && state.cull_back == cull);
     }
     auto cx = context(256,true);
+    auto coverage = cx;
+    coverage[0x1e0] = 0x61070504;
+    const auto blended = indexed_raster(draw(coverage), 256, 256);
+    const auto& equations = blended.raster.blend_equations;
+    check(equations && equations->enabled && blended.write_mask == 15);
+    check(equations->color == BlendEquation{BlendFactor::source_alpha,
+                                            BlendFactor::one_minus_source_alpha, BlendOperation::add});
+    check(equations->alpha == BlendEquation{BlendFactor::one_minus_destination_alpha,
+                                            BlendFactor::one, BlendOperation::add});
     cx[0x205] |= 4;
     cx[0xc] = 0x00040001;
     cx[0x81] = 0x80010006;
@@ -85,6 +94,10 @@ int main() {
     bad(0x2f8,1,"unsupported_multisampling");
     bad(0x30e,0,"unsupported_sample_mask");
     bad(0x1e0,0x65010504,"unsupported_blend");
+    bad(0x1e0,0x61070501,"unsupported_blend"); // Premultiplied source RGB.
+    bad(0x1e0,0x61270504,"unsupported_blend"); // Subtract alpha.
+    bad(0x1e0,0x41070504,"unsupported_blend"); // Shared RGB/alpha factors.
+    bad(0x1e0,0x6107051f,"unsupported_blend"); // Reserved factor.
     bad(0x202,0,"unsupported_color_control");
     bad(0x8e,0xff,"unsupported_color_mask");
     bad(0x8f,0xfffffe,"unsupported_color_mask");

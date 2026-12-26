@@ -527,10 +527,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 });
                         } else if (!video.fresh_graphics() && options.shader_store && offscreen_indexed(words)) {
                             graphics = true;
-                            result = execute_scoped_offscreen(engine, mappings, shaders, video, queue_registers,
+                            bool presented = false;
+                            result = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
                                 capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
                                     return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, vm, history, options.shader_store);
+                                }, vm, history, options.shader_store, [&] { return counter.read(); },
+                                   presented, options.varied ? &varied_flip : nullptr);
+                            if (presented) {
+                                ++progress.indexed_flips;
+                                session.begin_scoped_flip_interval();
+                            }
                         } else if (!video.fresh_graphics()) {
                             graphics = true;
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,

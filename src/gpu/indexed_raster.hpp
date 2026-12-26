@@ -43,7 +43,14 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     if (mask != 15 || (require(0xa08f) & 15) != 15)
         throw Error{"unsupported_color_mask", at};
     const auto blend = decode_blend_equations(require(0xa1e0), at);
-    if (blend.enabled) throw Error{"unsupported_blend", at};
+    // Straight-alpha RGB with separate coverage accumulation. Keep both
+    // equations for Metal, including the destination-dependent alpha factor.
+    constexpr BlendEquation rgb{BlendFactor::source_alpha, BlendFactor::one_minus_source_alpha,
+                                BlendOperation::add};
+    constexpr BlendEquation alpha{BlendFactor::one_minus_destination_alpha, BlendFactor::one,
+                                  BlendOperation::add};
+    if (blend.enabled && (blend.color != rgb || blend.alpha != alpha))
+        throw Error{"unsupported_blend", at};
 
     // State.cpp DecodeState: filled faces, first provoking vertex, no
     // polygon offset. FACE is clockwise when bit 2 is set.
