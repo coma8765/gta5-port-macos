@@ -2,6 +2,7 @@
 
 #include "gpu/buffer_view.hpp"
 #include "gpu/compiled_draw.hpp"
+#include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_mesh.hpp"
 #include "gpu/indexed_user_data.hpp"
 #include "gpu/shader/graphics_users.hpp"
@@ -54,7 +55,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     const auto users = graphics_users(draw, vertex);
     require(!vertex || (!layout && derived_samplers.empty()), "unsupported_indexed_stage_abi");
     const CompiledBinding *storage = nullptr, *images = nullptr, *array_image = nullptr, *samplers = nullptr;
-    const CompiledBinding *volume_images = nullptr, *shader_data = nullptr;
+    const CompiledBinding *volume_images = nullptr, *uint_images = nullptr, *shader_data = nullptr;
     for (const auto& b : module.bindings) {
         const size_t limit = b.role == CompiledBindingRole::guest_samplers && layout
             ? indexed_sampler_limit : layout ? 8 : users.words.size() / 4;
@@ -78,10 +79,13 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             } else if (b.role == CompiledBindingRole::guest_images) {
                 const bool array = b.binding == 69;
                 const bool volume = b.binding == 72;
-                auto& binding = volume ? volume_images : array ? array_image : images;
+                // AnyPS5 7251c7a8 RuntimeAbi::BindingNumber + DescriptorBindingForImage:
+                // fragment stage 65 + sampled uint 8 + 2D dimension 2.
+                const bool unsigned_2d = b.binding == 75;
+                auto& binding = unsigned_2d ? uint_images : volume ? volume_images : array ? array_image : images;
                 require(!binding && b.kind == CompiledBindingKind::sampled_image &&
                         (volume ? b.image_shape == 4 : array ? b.count == 1 && b.image_shape == 2 :
-                         b.binding == 68 && b.image_shape == 1) &&
+                         (b.binding == 68 || unsigned_2d) && b.image_shape == 1) &&
                         b.guest_descriptor.size() == b.count * 8 &&
                         b.image_samplers.size() == b.count, "invalid_indexed_image_layout");
                 binding = &b;
@@ -96,12 +100,13 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     }
     require(!samplers || images || array_image || volume_images, "missing_indexed_sampling_pair");
     // The caller authenticates both fragment activity arrays. Absent proof
-    // keeps every slot active. Image indices follow binding order 68,69,72.
+    // keeps every slot active. Image indices follow binding order 68,69,72,75.
+    const std::array image_bindings{images, array_image, volume_images, uint_images};
     const bool activity = !image_active.empty() || !sampler_active.empty();
     uint64_t inactive_samplers = 0;
     if (activity) {
         size_t image_count = 0;
-        for (const auto* binding : {images, array_image, volume_images})
+        for (const auto* binding : image_bindings)
             if (binding) image_count += binding->count;
         require(!vertex && image_active.size() == image_count &&
                 sampler_active.size() == (samplers ? samplers->count : 0),
@@ -221,12 +226,13 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     IndexedStageResources result;
     // AnyPS5 DescriptorBindingBuilder::Prepare emits one sampler mask for
     // each image. A declared fetch-only 2D image consumes no sampler.
-    for (const auto* binding : {images, array_image, volume_images}) {
+    for (const auto* binding : image_bindings) {
         if (!binding) continue;
         for (Word i = 0; i < binding->count; ++i) {
             const auto mask = binding->image_samplers[i];
             require(samplers || !mask, "missing_indexed_sampling_pair");
-            require(mask ? !(mask >> samplers->count) : layout && binding == images,
+            require(mask ? binding != uint_images && !(mask >> samplers->count) :
+                    (layout && binding == images) || binding == uint_images,
                     "invalid_indexed_image_sampler");
             if (activity && !image_active[result.images.size()]) {
                 const auto first = binding->guest_descriptor.begin() + 8*i;
@@ -239,6 +245,17 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             const auto image = descriptor.template operator()<8>(*binding, i);
             const Word dimension = binding == volume_images ? 10u : binding == array_image ? 13u : 9u;
             require((image[3] >> 28) == dimension, "invalid_indexed_image_layout");
+            require((((image[1] >> 20) & 0x1ffu) == 5) == (binding == uint_images),
+                    "invalid_indexed_image_layout");
+            if (binding == uint_images) {
+                try {
+                    require(indexed_data_image(image).format == IndexedDataFormat::r8_uint,
+                            "invalid_indexed_image_layout");
+                } catch (Error& error) {
+                    error.offset = at;
+                    throw;
+                }
+            }
             result.images.push_back(image);
         }
     }

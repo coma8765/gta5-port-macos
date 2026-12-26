@@ -165,6 +165,67 @@ void sampling() {
     reject(m, draw, memory, "missing_indexed_sampling_pair");
 }
 
+void unsigned_fetch() {
+    // Direct R32_FLOAT and R8_UINT Z_X views. Reflection order differs
+    // from the compact Metal texture order. Both are fetch-only.
+    const Words users{0x51000,22u<<20,0,0x91800204,0,0x700000,0,0,
+                      0x52000, 5u<<20,0,0x91800204,0,0x700000,0,0,
+                      Word(base),Word(base>>32)};
+    const auto draw = draw_for(users,false);
+    const IndexedPixelLayout layout{16,4,{},{},{},{},{0,8},{}};
+    const std::array<uint8_t,16> table{};
+    const std::array memory{Snapshot{base,table}};
+    auto m = module_for(users,0,false);
+    m.bindings.clear();
+    for (Word slot : {75u,68u}) {
+        auto& b = m.bindings.emplace_back();
+        b.binding = slot;
+        b.kind = CompiledBindingKind::sampled_image;
+        b.role = CompiledBindingRole::guest_images;
+        b.count = 1;
+        b.image_shape = 1;
+        b.image_samplers = {0};
+        const auto first = users.begin() + (slot == 75 ? 8 : 0);
+        b.guest_descriptor.assign(first,first+8);
+    }
+    const auto r = resolve_indexed_stage_resources(m,draw,memory,&layout,{},{true,true},{});
+    check(r.images.size() == 2 && r.samplers.empty());
+    check(std::ranges::equal(r.images[0],m.bindings[1].guest_descriptor));
+    check(std::ranges::equal(r.images[1],m.bindings[0].guest_descriptor));
+    reject(m,draw,memory,"invalid_indexed_stage_activity",&layout,{},{true},{});
+    reject(m,draw,memory,"invalid_indexed_stage_activity",&layout,{},{true,false},{});
+    reject(m,draw,memory,"invalid_indexed_image_sampler"); // Float fetch still needs layout.
+    auto bad = m;
+    bad.bindings.front().binding = 76;
+    reject(bad,draw,memory,"invalid_indexed_image_layout",&layout);
+    bad = m;
+    bad.bindings.front().image_shape = 2;
+    reject(bad,draw,memory,"invalid_indexed_image_layout",&layout);
+    bad = m;
+    bad.bindings.push_back(m.bindings.front());
+    reject(bad,draw,memory,"invalid_indexed_image_layout",&layout);
+    bad = m;
+    bad.bindings.front().image_samplers = {1};
+    reject(bad,draw,memory,"missing_indexed_sampling_pair",&layout);
+    bad = m;
+    bad.bindings.front().guest_descriptor[0] += 256;
+    reject(bad,draw,memory,"indexed_descriptor_mismatch",&layout);
+    for (size_t i : {0u,1u}) {
+        bad = m;
+        bad.bindings = {m.bindings[i]};
+        bad.bindings.front().binding = m.bindings[1-i].binding;
+        reject(bad,draw,memory,"invalid_indexed_image_layout",&layout);
+    }
+    m.bindings.pop_back();
+    check(resolve_indexed_stage_resources(m,draw,{}).images.size() == 1);
+    auto malformed = users;
+    malformed[11] = 0x90000204;
+    bad = module_for(malformed,0,false);
+    bad.bindings = m.bindings;
+    bad.bindings.front().guest_descriptor[3] = malformed[11];
+    reject(bad,draw_for(malformed,false),{},"unsupported_indexed_data_image");
+}
+
 void volume_binding() {
     // The descriptor table and shader-data binding have independent order.
     const Words users{0,high,1,0x4dfac,
@@ -623,6 +684,7 @@ void extended_sampling() {
 int main() {
     storage();
     sampling();
+    unsigned_fetch();
     volume_binding();
     volume_bytes();
     sampled_unit_volume();
