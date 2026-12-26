@@ -1,6 +1,7 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include "services/scoped_ampr.hpp"
+#include "services/ampr_counter.hpp"
 #include "services/scoped_audio.hpp"
 #include "services/scoped_direct.hpp"
 #include "services/scoped_equeue.hpp"
@@ -458,7 +459,7 @@ struct Batch4 {
 
     // libkernel/Apr/src/Apr.cpp. Synchronous AMM synchronization commands.
     // Stage all effects, including counters, until every packet validates.
-    std::array<uint32_t, 256> counters{};
+    AmprCounters counters{};
     uint64_t submit(Memory& m, const Regs& r, cpu::Engine* engine = nullptr, ScopedMap* mappings = nullptr,
                     const ScopedDirect* direct = nullptr, const ScopedVm* vm = nullptr) {
         if (uint32_t(r.rdx) > 2) return invalid;
@@ -498,27 +499,7 @@ struct Batch4 {
                 stores.push_back(s);
                 continue;
             }
-            const bool wait = code == 5;
-            const auto fields = wait ? p[4] : p[1];
-            const auto i = uint32_t(fields);
-            const auto access = uint8_t(fields >> (wait ? 40 : 32)), op = uint8_t(fields >> (wait ? 32 : 40));
-            if (i > 255 || fields >> 48 || access >= 8 || (wait ? op > 6 : (i >= 128 || op > 4))) return invalid;
-            constexpr unsigned widths[]{64, 32, 16, 16, 8, 8, 8, 8}, shifts[]{0, 0, 0, 16, 0, 8, 16, 24};
-            const auto shift = shifts[access], high = 64 - widths[access];
-            const uint64_t mask = UINT64_MAX >> high;
-            const auto pair = next[i] | (uint64_t(next[(i + 1) % 256]) << 32);
-            const auto val = (pair >> shift) & mask;
-            if (wait) {
-                const auto a = (val & p[3]) << high, b = (p[2] & p[3]) << high;
-                const bool ok[]{a == b, a > b, a<b, a != b, (a - b) < (1ull << 63), int64_t(a)> int64_t(b),
-                                int64_t(a) < int64_t(b)};
-                if (!ok[op]) throw std::runtime_error("amm_counter_would_block");
-            } else {
-                const uint64_t v = p[2], result[]{v, val | v, val & ~v, val ^ v, val + v};
-                const auto updated = (pair & ~(mask << shift)) | ((result[op] & mask) << shift);
-                next[i] = uint32_t(updated);
-                if (!access) next[i + 1] = uint32_t(updated >> 32);
-            }
+            if (!ampr_counter(next, p, "amm_counter_would_block")) return invalid;
         }
         auto rollback = [&](size_t i) {
             while (i) {

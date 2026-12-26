@@ -175,7 +175,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     using scoped_detail::check;
     services::ScopedVm vm;
     ScopedBatches batches;
-    const auto& mapper = std::get<services::Batch4>(batches.handlers);
+    auto& mapper = std::get<services::Batch4>(batches.handlers);
     auto direct = options.large_mappings ? services::ScopedDirect::large() : services::ScopedDirect{};
     auto mappings = options.large_mappings ? services::ScopedMap::large()
                                            : services::ScopedMap(options.extended_mappings);
@@ -234,7 +234,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::FallbackFiles files(tree);
     services::ScopedStat file_stat(tree, files.metadata);
     services::ScopedEqueue queues;
-    services::ScopedApr apr(tree, files.metadata, &queues);
+    services::ScopedApr apr(tree, files.metadata, &queues, &mapper.counters);
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
     services::Heap heap;
@@ -1264,7 +1264,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services38-amm-prt/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services39-apr-counters/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

@@ -1,4 +1,5 @@
 #include "services/scoped_apr.hpp"
+#include "services/batch4.hpp"
 
 #include <algorithm>
 
@@ -42,13 +43,14 @@ struct Tree final : content::Tree {
 struct Memory final : cpu::GuestMemory {
     content::Bytes data = content::Bytes(131072, 0xab);
     bool writable = true;
+    uint64_t denied = UINT64_MAX;
     cpu::CopyResult read(uint64_t at, std::span<uint8_t> out) override {
         if (at > data.size() || out.size() > data.size() - at) return cpu::CopyResult::unmapped;
         std::memcpy(out.data(), data.data() + at, out.size());
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t at, std::span<const uint8_t> in) override {
-        if (!writable) return cpu::CopyResult::protected_access;
+        if (!writable || at == denied) return cpu::CopyResult::protected_access;
         if (at > data.size() || in.size() > data.size() - at) return cpu::CopyResult::unmapped;
         std::memcpy(data.data() + at, in.data(), in.size());
         return cpu::CopyResult::ok;
@@ -61,9 +63,68 @@ struct Memory final : cpu::GuestMemory {
         return v;
     }
 };
+
+void counter_commands() {
+    using namespace services;
+    Memory m;
+    Tree tree;
+    ScopedFileMeta metadata;
+    Batch4 amm, other;
+    ScopedApr apr(tree, metadata, nullptr, &amm.counters);
+    ScopedApr isolated(tree, metadata, nullptr, &other.counters);
+    ScopedApr detached(tree, metadata);
+    constexpr uint64_t producer = 64, consumer = 128, stack = 256;
+    constexpr uint64_t src = 512, dst = 1024, output = 2048, ticket = 2080;
+    auto descriptor = [&](uint64_t slot, uint64_t base) {
+        check(Batch4::write(m, slot, ampr_detail::Buffer{1, 5, 0, 0, 512, base}));
+    };
+    auto record = [&](std::string_view nid, cpu::Registers r) { check(!amm.dispatch(nid, m, r)); };
+    auto submit = [&](ScopedApr& session) {
+        return session.dispatch("eE4Szl8sil8", m, {.rdi=consumer, .rsi=1, .r8=1});
+    };
+    descriptor(producer, src);
+    descriptor(consumer, dst);
+    m.put(stack + 8, 0);
+    m.put(stack + 16, 0);
+    record("jK+yuYCI7MA", {.rdi=producer, .rdx=1, .rcx=1});
+    record("cQb8Zr8Q0Y0", {.rsp=stack, .rdi=consumer, .rdx=1, .r8=1});
+    record("j0+3uJMxYJY", {.rdi=consumer, .rsi=output, .rdx=2, .r8=1});
+    check(m.get(consumer + 4) == 72 && m.get(dst) == 5 && m.get(dst + 40) == 2);
+    auto before = m.data;
+    rejects([&] { submit(detached); }, "missing_apr_counters");
+    rejects([&] { submit(apr); }, "apr_counter_would_block");
+    record("lwS-7y3jcBI", {.rdi=src, .rsi=24, .r8=1});
+    rejects([&] { submit(isolated); }, "apr_counter_would_block");
+    check(m.data == before && !other.counters[0] && amm.counters[0] == 1);
+    check(!submit(apr) && m.get<uint64_t>(output) == 2);
+    m.put(dst + 8, 1);
+    rejects([&] { submit(apr); }, "invalid_apr_counter");
+    m.put(dst + 8, 0);
+    m.put(consumer, uint64_t{39} << 32);
+    rejects([&] { submit(apr); }, "truncated_apr_command");
+
+    // APR updates a byte within the AMM counter. A failed later store
+    // must not publish the new value, the earlier store, or a ticket.
+    descriptor(consumer, dst);
+    record("jK+yuYCI7MA", {.rdi=consumer, .rdx=5, .rcx=0x5a});
+    record("j0+3uJMxYJY", {.rdi=consumer, .rsi=output, .rdx=3});
+    record("j0+3uJMxYJY", {.rdi=consumer, .rsi=output + 8, .rdx=4});
+    auto issue = [&] { return apr.dispatch("qvMUCyyaCSI", m, {.rdi=consumer, .rdx=ticket}); };
+    m.denied = output + 8;
+    before = m.data;
+    rejects(issue, "apr_write_address_denied");
+    check(m.data == before && amm.counters[0] == 1);
+    m.denied = UINT64_MAX;
+    check(!issue() && m.get(ticket) == 2 && amm.counters[0] == 0x5a01 && !other.counters[0]);
+    check(m.get<uint64_t>(output) == 3 && m.get<uint64_t>(output + 8) == 4);
+    descriptor(producer, src);
+    record("cQb8Zr8Q0Y0", {.rsp=stack, .rdi=producer, .rdx=1, .rcx=0x5a01});
+    record("lwS-7y3jcBI", {.rdi=src, .rsi=40});
+}
 }
 
 int main() {
+    counter_commands();
     Memory m;
     Tree tree;
     services::ScopedFileMeta metadata;

@@ -7,6 +7,9 @@
 
 #include "services/scoped_equeue.hpp"
 #include "services/ampr_markers.hpp"
+#include "services/ampr_counter.hpp"
+#include <cstring>
+#include <optional>
 #include <variant>
 #include <algorithm>
 
@@ -26,6 +29,7 @@ inline constexpr std::array<std::string_view, 4> scoped_apr_submit_nids{
 class ScopedApr {
     const content::Tree& tree;
     ScopedEqueue* queues;
+    AmprCounters* counters;
     ScopedFileMeta& metadata;
     struct File { std::string name; uint64_t size; };
     std::vector<File> files;
@@ -105,7 +109,8 @@ class ScopedApr {
 
     // Apr.cpp _execute, native reads, writes and events. Validate the entire immutable
     // snapshot before publishing outputs or running any command.
-    std::vector<Operation> decode(std::span<const uint8_t> commands) const {
+    std::vector<Operation> decode(std::span<const uint8_t> commands,
+                                  std::optional<AmprCounters>& next) const {
         std::vector<Operation> ops;
         uint64_t budget = 64u << 20; // session work cap per submit
         while (!commands.empty()) {
@@ -116,6 +121,18 @@ class ScopedApr {
             if (commands.size() < 4) throw std::runtime_error("truncated_apr_command");
             const content::detail::View view{commands};
             const auto first = view.get<uint32_t>(0);
+            if (first == 3 || first == 5) {
+                const size_t size = first == 3 ? 24 : 40;
+                if (commands.size() < size) throw std::runtime_error("truncated_apr_command");
+                if (!counters) throw std::runtime_error("missing_apr_counters");
+                if (!next) next.emplace(*counters);
+                std::array<uint64_t, 5> packet{};
+                std::memcpy(packet.data(), commands.data(), size);
+                if (!ampr_counter(*next, packet, "apr_counter_would_block"))
+                    throw std::runtime_error("invalid_apr_counter");
+                commands = commands.subspan(size);
+                continue;
+            }
             if (first == 2) {
                 // AprCommandBuffer.hpp WriteAddressCommand, shared by the
                 // unversioned and 04_00 AMPR recorders. Only plain stores.
@@ -177,6 +194,58 @@ class ScopedApr {
         return 0;
     }
 
+    // A counter submission must not expose a partial synchronization point.
+    // The immutable command and read budgets also bound the undo journal.
+    struct Journal final : cpu::GuestMemory {
+        cpu::GuestMemory& memory;
+        struct Undo { uint64_t address; content::Bytes prior; };
+        std::vector<Undo> undo;
+        explicit Journal(cpu::GuestMemory& source) : memory(source) {}
+        cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
+            return memory.read(address, bytes);
+        }
+        cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
+            content::Bytes prior(bytes.size());
+            if (auto status = memory.read(address, prior); status != cpu::CopyResult::ok) return status;
+            undo.push_back({address, std::move(prior)});
+            const auto result = memory.write(address, bytes);
+            if (result != cpu::CopyResult::ok) undo.pop_back();
+            return result;
+        }
+        void rollback() {
+            for (auto it = undo.rbegin(); it != undo.rend(); ++it)
+                if (memory.write(it->address, it->prior) != cpu::CopyResult::ok)
+                    throw std::runtime_error("apr_rollback_failed");
+        }
+    };
+
+    uint32_t publish(cpu::GuestMemory& memory, ScopedEqueue* events, const std::vector<Operation>& ops,
+                     uint64_t id_out, uint64_t result_out) {
+        const auto id = issued + 1;
+        if ((id_out && !store(memory, id_out, 0, id)) ||
+            (result_out && !store(memory, result_out, 0, uint32_t{}))) return fail(14);
+        uint32_t status = 0;
+        for (const auto& op : ops) {
+            if (const auto* event = std::get_if<Event>(&op)) {
+                // Like Apr.cpp, signal in order even after a read failure.
+                (void)events->trigger_ampr(event->queue, event->ident, event->data);
+            } else if (const auto* write = std::get_if<WriteAddress>(&op)) {
+                // Guest threads are paused throughout synchronous submission.
+                // Publish one aligned qword after all preceding guest copies.
+                if (!store(memory, write->destination, 0, write->value))
+                    throw std::runtime_error("apr_write_address_denied");
+            } else if (const auto code = execute(memory, std::get<Read>(op)); code && !status) {
+                status = 0x80020000u | code;
+            }
+        }
+        if (status) {
+            failures.emplace(id, status);
+            if (failures.size() > 4096) failures.erase(failures.begin());
+        }
+        issued = id;
+        return 0;
+    }
+
     // _submitGuest / _submit. Serialized synchronous completion, so priority
     // needs no queue and Wait only looks up the first recorded command error.
     uint32_t submit(cpu::GuestMemory& memory, uint64_t object, uint64_t id_out, uint64_t result_out) {
@@ -192,29 +261,28 @@ class ScopedApr {
         if (bytes > (1u << 20)) throw std::runtime_error("apr_command_budget");
         content::Bytes commands(bytes);
         if (bytes && memory.read(base, commands) != cpu::CopyResult::ok) return fail(14);
-        const auto ops = decode(commands);
+        std::optional<AmprCounters> next;
+        const auto ops = decode(commands, next);
         if (issued == UINT32_MAX) throw std::runtime_error("apr_id_limit");
-        const auto id = ++issued;
-        if ((id_out && !store(memory, id_out, 0, id)) ||
-            (result_out && !store(memory, result_out, 0, uint32_t{}))) return fail(14);
-        uint32_t status = 0;
-        for (const auto& op : ops) {
-            if (const auto* event = std::get_if<Event>(&op)) {
-                // Like Apr.cpp, signal in order even after a read failure.
-                (void)queues->trigger_ampr(event->queue, event->ident, event->data);
-            } else if (const auto* write = std::get_if<WriteAddress>(&op)) {
-                // Guest threads are paused throughout synchronous submission.
-                // Publish one aligned qword after all preceding guest copies.
-                if (!store(memory, write->destination, 0, write->value))
-                    throw std::runtime_error("apr_write_address_denied");
-            } else if (const auto code = execute(memory, std::get<Read>(op)); code && !status) {
-                status = 0x80020000u | code;
-            }
+        if (!next) return publish(memory, queues, ops, id_out, result_out);
+
+        std::optional<ScopedEqueue> events;
+        if (std::any_of(ops.begin(), ops.end(), [](const auto& op) { return std::holds_alternative<Event>(op); }))
+            events.emplace(*queues);
+        Journal journal(memory);
+        uint32_t result;
+        try {
+            result = publish(journal, events ? &*events : nullptr, ops, id_out, result_out);
+        } catch (...) {
+            journal.rollback();
+            throw;
         }
-        if (status) {
-            failures.emplace(id, status);
-            if (failures.size() > 4096) failures.erase(failures.begin());
+        if (result) {
+            journal.rollback();
+            return result;
         }
+        if (events) *queues = std::move(*events);
+        *counters = *next;
         return 0;
     }
 
@@ -236,8 +304,9 @@ public:
         }
     }
 
-    ScopedApr(const content::Tree& source, ScopedFileMeta& meta, ScopedEqueue* events = nullptr)
-        : tree(source), queues(events), metadata(meta) {}
+    ScopedApr(const content::Tree& source, ScopedFileMeta& meta, ScopedEqueue* events = nullptr,
+              AmprCounters* bank = nullptr)
+        : tree(source), queues(events), counters(bank), metadata(meta) {}
 
     // On EAX == -1 the dispatcher must copy this positive errno to guest
     // thread state. Successful calls leave errno unchanged.
