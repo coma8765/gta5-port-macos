@@ -77,6 +77,9 @@ constexpr auto blank_stream() {
 }
 }
 
+#include "scoped_chain_test.hpp"
+namespace { void test_scoped_triangle(); }
+
 int main() try {
     auto engine = cpu::unicorn();
     auto store = [&](uint64_t address, auto value) {
@@ -329,9 +332,13 @@ int main() try {
         }
         check(rejected && calls == 6 && snapshot() == before);
     }
+    test_scoped_triangle();
+    test_scoped_chain(*engine,mappings,store,snapshot,recapture);
     check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     throw;
 }
+
+#include "scoped_triangle_test.hpp"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/agc_submit.hpp"
+#include "scoped_chain.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_agc.hpp"
 

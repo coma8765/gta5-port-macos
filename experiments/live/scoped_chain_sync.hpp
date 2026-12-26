@@ -1,0 +1,135 @@
+#pragma once
+
+#include "scoped_chain.hpp"
+#include "scoped_graphics.hpp"
+
+#include <map>
+
+namespace ps5::runtime::live_profile {
+
+// The resolver retains each parent and verifies the terminal jump. Never
+// flatten discontiguous guest addresses or let labels alias a command page.
+// The caller gathers draw inputs before creating the journal, then validates
+// the flip before publishing any of the staged work.
+inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& capture,
+        const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw) {
+    auto require = [](bool valid) {
+        if (!valid) throw std::runtime_error("unsupported_scoped_submission");
+    };
+    auto join = [](uint32_t lo, uint32_t hi) { return lo | (uint64_t(hi) << 32); };
+    require(capture.origin == gpu::Origin::live && capture.queue_id == 1 && capture.sequence &&
+            !chain.parents.empty());
+    ScopedGraphicsResult result;
+    std::vector<SyncStep> effects;
+    std::map<uint64_t, uint32_t> labels;
+
+    // AnyPS5 7251c7a8 Execution/src/Pm4.cpp Validate, DecodeLabelWrite
+    // and DecodeWait. Only synchronous graphics barriers are handled.
+    // No pending GPU work can survive across the synchronous draw callback.
+    auto synchronization = [&](std::span<const uint32_t> p, bool parent) -> size_t {
+        if (p[0] == 0xc0004600) {
+            require(p.size() >= 2 && (p[1] == 0x407 || p[1] == 0x40f || p[1] == 0x410 ||
+                                      p[1] == 0x2c || p[1] == 0x2e));
+            return 2;
+        }
+        if (p[0] == 0xc0004200) {
+            require(p.size() >= 2 && !p[1]); // PFP_SYNC_ME
+            return 2;
+        }
+        if (p[0] == 0xc0065800) {
+            // ACQUIRE_MEM addresses and lengths are in 256-byte blocks.
+            // A cache barrier does not authorize a memory read or write.
+            require(p.size() >= 8 && !(p[1] & ~0x80000000u) && p[3] <= 0xff && p[5] <= 0xff &&
+                    p[6] <= 0xffff && !(p[7] & ~0x3dfffu));
+            require(join(p[2], p[3]) <= (1ull << 40) - join(p[4], p[5]));
+            ++result.sync.acquires;
+            return 8;
+        }
+        if (parent) return 0;
+        if (p[0] == 0xc0064900) {
+            require(p.size() >= 8);
+            const auto action = p[1] & ~0x06000000u;
+            const auto select = p[2] >> 29;
+            const auto address = join(p[3], p[4]);
+            require((action == 0x528 || action == 0x52d || action == 0x514 || action == 0x30e528) &&
+                    !(p[2] & ~0xe0010000u) && select >= 1 && select <= 3 && !p[7] &&
+                    address && address < (1ull << 48) && address % (select == 1 ? 4 : 8) == 0);
+            const auto mask = select == 1 ? uint64_t(UINT32_MAX) : UINT64_MAX;
+            if (select == 1) labels[address] = p[5];
+            effects.push_back({SyncStep::release, 0, 8, address, join(p[5], p[6]), mask, select == 3});
+            ++result.sync.releases;
+            return 8;
+        }
+        if (p[0] == 0xc0027904) {
+            // Only a tagged equality wait on a preceding dword release can
+            // be proven satisfied without polling other guest threads.
+            require(p.size() >= 14 && p[1] == 0x342 && p[2] == (0xc8010000u | p[7]) &&
+                    p[3] == p[6] && p[4] == 0xc0053c00 && (p[5] & ~0x06000000u) == 0x13 &&
+                    p[7] <= 0xffff && !(p[6] & 3) && p[9] && p[10] == 0x19 &&
+                    p[11] == 0xc0017904 && p[12] == 0x342 && p[13] == 0xc8000000);
+            const auto label = labels.find(join(p[6], p[7]));
+            if (label == labels.end() || (label->second & p[9]) != p[8])
+                throw std::runtime_error("unsatisfied_scoped_wait");
+            ++result.sync.waits;
+            return 14;
+        }
+        return 0;
+    };
+
+    for (const auto& parent : chain.parents) {
+        const std::span<const uint32_t> words(parent.words);
+        require(words.size() >= 4 && words[words.size() - 4] == 0xc0023f00);
+        journal.protect_parent(parent);
+        auto prefix = words.first(words.size() - 4);
+        while (!prefix.empty()) {
+            const auto n = synchronization(prefix, true);
+            require(n != 0);
+            prefix = prefix.subspan(n);
+        }
+    }
+    auto words = std::span<const uint32_t>(capture.commands.words);
+    auto barriers = [&] {
+        while (!words.empty()) {
+            const auto n = synchronization(words, false);
+            if (!n) break;
+            words = words.subspan(n);
+        }
+    };
+    barriers();
+    const auto before_draw = effects.size();
+    // The callback validates each register, shader and resource. It only
+    // receives complete register packets and one unpredicated DRAW_INDEX_AUTO.
+    const auto start = words;
+    while (!words.empty() && words.front() != 0xc0012d00) {
+        const auto h = words.front();
+        const size_t n = 2 + ((h >> 16) & 0x3fff);
+        require(n <= words.size() && (h == 0xc0036300 || h == 0xc0036400 || h == 0xc0039f00 ||
+                h == 0xc0002f00 || ((h >> 30) == 3 && n >= 3 &&
+                ((h & 0xffff) == 0x7600 || (h & 0xffff) == 0x7900))));
+        words = words.subspan(n);
+    }
+    require(words.size() >= 3 && words[1] && words[2] == 2);
+    words = words.subspan(3);
+    const auto draw_words = start.first(start.size() - words.size());
+    barriers();
+    require(words.size() >= 6 && words[0] == 0xc004105c && words[1] && words[3] == 1);
+    result.handle = words[1];
+    result.index = words[2];
+    result.argument = join(words[4], words[5]);
+    words = words.subspan(6);
+    const auto before_flip = effects.size();
+    barriers();
+    require(words.empty() && effects.size() > before_flip);
+
+    auto stage = [&](const SyncStep& step) {
+        const auto value = step.timestamp ? uint64_t(clock_ticks()) : step.value;
+        const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(value);
+        journal.stage(step.address, std::span(bytes).first(step.mask == UINT32_MAX ? 4 : 8));
+    };
+    for (size_t i = 0; i < before_draw; ++i) stage(effects[i]);
+    draw(draw_words, journal, result.handle, result.index);
+    for (size_t i = before_draw; i < effects.size(); ++i) stage(effects[i]);
+    return result;
+}
+
+} // namespace ps5::runtime::live_profile

@@ -1,0 +1,154 @@
+#pragma once
+#include "gpu/guest_surface_write.hpp"
+#include "scoped_chain_shader.hpp"
+#include "scoped_release.hpp"
+#include "scoped_video.hpp"
+#include "scoped_write_set.hpp"
+#include "services/scoped_shader.hpp"
+#include <cmath>
+#include <map>
+
+namespace ps5::runtime::live_profile {
+// One triangle, one sample, flat color, no blending or depth. Use the
+// viewport's pixel centers and the top-left fill rule in fixed point.
+// The original tiled padding and uncovered texels must survive the draw.
+inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::TiledSurface surface,
+                                   std::span<uint8_t> pixels) {
+    if (surface != gpu::rgba_tiles(surface.address, surface.width, surface.height) ||
+        pixels.size() != surface.size) throw std::runtime_error("invalid_scoped_triangle_surface");
+    struct Point { int64_t x, y; };
+    Point v[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto& p = triangle.position[i];
+        if (!(p[3] == 1 && p[2] >= 0 && p[2] <= 1 && std::abs(p[0]) <= 16 && std::abs(p[1]) <= 16))
+            throw std::runtime_error("unsupported_scoped_triangle_clip");
+        v[i] = {std::llround((1.0 + p[0]) * surface.width * 128),
+                std::llround((1.0 - p[1]) * surface.height * 128)};
+    }
+    auto edge = [](Point a, Point b, Point p) {
+        return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    };
+    const auto area = edge(v[0], v[1], v[2]);
+    if (!area) return;
+    if (area < 0) std::swap(v[1], v[2]);
+    auto covered = [&](uint32_t x, uint32_t y) {
+        const Point p{256ll * x + 128, 256ll * y + 128};
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto a = v[i], b = v[(i + 1) % 3];
+            const auto e = edge(a, b, p);
+            if (e < 0 || (!e && !(b.y < a.y || (b.y == a.y && b.x > a.x)))) return false;
+        }
+        return true;
+    };
+    // All four corners inside a convex primitive proves full tile coverage.
+    // Only whole tiles can use the constant-color store without touching padding.
+    const auto color = triangle.rgba;
+    for (uint32_t y = 0; y < surface.height; y += 128)
+        for (uint32_t x = 0; x < surface.width; x += 128) {
+            if (x + 128 <= surface.width && y + 128 <= surface.height &&
+                covered(x,y) && covered(x+127,y) && covered(x,y+127) && covered(x+127,y+127)) {
+                auto* dst = pixels.data() + gpu::guest_surface_offset(surface, x, y);
+                for (size_t i = 0; i < 65536; i += 4) std::memcpy(dst + i, &color, 4);
+            } else {
+                for (auto row = y; row < std::min(y + 128, surface.height); ++row)
+                    for (auto col = x; col < std::min(x + 128, surface.width); ++col)
+                        if (covered(col, row))
+                            std::memcpy(pixels.data() + gpu::guest_surface_offset(surface, col, row), &color, 4);
+            }
+        }
+}
+
+// Packet and raster state are checked independently of the shader lowering.
+// The guest remains paused. All dependencies are protected through commit.
+inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
+        const services::ScopedShader& shaders, const ScopedVideo& video, ScopedQueueRegisters& registers,
+        std::span<const uint32_t> words, ScopedWriteSet& journal, uint32_t handle, uint32_t index,
+        auto&& owned) {
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("unsupported_scoped_chain_draw");
+    };
+    video.validate_first_flip(engine, mappings, handle, index);
+    const auto& group = *video.registration(handle);
+    const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
+    const auto width = attr[3], height = attr[4];
+    require(!attr[1] && !attr[5] && attr[8] == 0x22000000);
+    const auto surface = gpu::rgba_tiles(group.addresses[index], width, height);
+    require(surface.size <= (64u << 20) && engine.gpu_writable(surface.address, surface.size));
+    size_t remaining = gpu::max_submission_bytes;
+    auto input = [&](uint64_t at, size_t bytes) {
+        require(at && !(at & 3) && bytes && bytes <= remaining);
+        remaining -= bytes;
+        journal.protect_draw_input(at, bytes);
+        std::vector<uint8_t> data(bytes);
+        engine.read(at, data);
+        return data;
+    };
+    using W = uint32_t;
+    using Bank = std::map<W,W>;
+    Bank cx, sh, uc;
+    auto get = [](const Bank& bank, W key) {
+        if (!bank.contains(key)) throw std::runtime_error("missing_scoped_chain_register");
+        return bank.at(key);
+    };
+    W instances = 0;
+    size_t tables = 0;
+    while (words.size() > 3) {
+        const auto h = words.front();
+        const size_t n = 2 + ((h >> 16) & 0x3fff);
+        require(n <= words.size());
+        const auto p = words.first(n);
+        if (h == 0xc0039f00 || h == 0xc0036300 || h == 0xc0036400) {
+            require(++tables <= gpu::max_submission_resources && p[3] == 0x80000000 && p[4] && p[4] <= 0x3fff);
+            const auto data = input(p[1] | (uint64_t(p[2]) << 32), 8ull * p[4]);
+            auto& bank = h == 0xc0039f00 ? cx : h == 0xc0036300 ? sh : uc;
+            for (size_t i = 0; i < data.size(); i += 8) {
+                std::array<W,2> pair;
+                std::memcpy(pair.data(), data.data()+i, 8);
+                require(pair[0] < 0x400);
+                bank[pair[0]] = pair[1];
+            }
+        } else if (h == 0xc0027600) {
+            require((p[1] == 0x8c || p[1] == 0xc) && registers.update(p[1], p.subspan(2)));
+            sh[p[1]] = p[2];
+            sh[p[1]+1] = p[3];
+        } else if (h == 0xc0017900 && p[1] == 0x24a) uc[p[1]] = p[2];
+        else if (h == 0xc0002f00) instances = p[1];
+        else require(false);
+        words = words.subspan(n);
+    }
+    require(words.size() == 3 && words[0] == 0xc0012d00 && words[1] == 3 && words[2] == 2 &&
+            instances == 1 && get(uc,0x242) == 4 && !get(uc,0x24a));
+    auto c = [&](W key) { return get(cx,key); };
+    // GFX10 CB_COLOR0, SW_64KB_R_X, uncompressed RGBA8, full target.
+    require(((uint64_t(c(0x390)) << 40) | (uint64_t(c(0x318)) << 8)) == surface.address &&
+            !c(0x390) && !c(0x31b) && c(0x31c) == 0x8028 && !c(0x31d) && c(0x31e) == 0x48 &&
+            !c(0x31f) && !c(0x321) && !c(0x398) && !c(0x3a0) && !c(0x323) && !c(0x324) && !c(0x325) &&
+            c(0x3b8) == 0x4dc6c000 && c(0x3b0) == (((width-1)<<14) | (height-1)));
+    require(c(0x8e) == 15 && c(0x8f) == 15 && !(c(0x1e0) & (1u<<30)) && !(c(0x200) & 7) &&
+            c(0x205) == 0x1000248 && c(0x204) == 0xc080000 && c(0x206) == 0x43f &&
+            c(0x191) == 0x400 && c(0x1b6) == 1 && c(0x1c5) == 4 && c(0x203) == 0x10);
+    const W extent = (height << 16) | width;
+    require(!c(0xc) && c(0xd) == extent && c(0x94) == 0x80000000 && c(0x95) == extent &&
+            c(0x90) == 0x80000000 && (c(0x91) & 0x7fff) >= width && (c(0x91)>>16) >= height);
+    const std::array viewport{width*0.5f, width*0.5f, height*-0.5f, height*0.5f, 1.f, 0.f};
+    for (W j = 0; j < viewport.size(); ++j) require(std::bit_cast<float>(c(0x10f+j)) == viewport[j]);
+    auto program = [&](W slot) {
+        const W lo = get(sh, slot), hi = get(sh, slot+1);
+        const auto record = shaders.verified_program(engine.memory(), {slot, lo, slot+1, hi}, owned);
+        if (!record || record->record.code != ((uint64_t(hi & 255)<<40) | (uint64_t(lo)<<8)))
+            throw std::runtime_error("unverified_scoped_chain_shader");
+        journal.protect_draw_input(record->record.header, record->sizes.header);
+        return input(record->record.code, record->sizes.code);
+    };
+    const auto vs = program(0xc8), ps = program(8);
+    require(get(sh,0x8b) == 0x30004 && get(sh,0xb) == 4 && get(sh,0x8c) == get(sh,0xc) &&
+            get(sh,0x8d) == get(sh,0xd));
+    const auto address = (uint64_t(get(sh,0x8c)) << 4) | (uint64_t(get(sh,0x8d) & 0xfff) << 36);
+    const auto data = input(address, uint64_t(get(sh,0x8d) >> 12) << 4);
+    const auto triangle = run_scoped_chain_shader(vs, ps, data, address);
+    std::vector<uint8_t> pixels(surface.size);
+    engine.read(surface.address, pixels);
+    raster_scoped_triangle(triangle, surface, pixels);
+    journal.stage_attachment(surface.address, pixels);
+}
+}

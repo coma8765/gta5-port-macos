@@ -26,6 +26,7 @@ class ScopedWriteSet {
     const services::ScopedMap& mappings;
     const services::ScopedVm* reservations;
     gpu::WordBuffer commands;
+    std::vector<gpu::WordBuffer> parents;
     std::vector<gpu::BufferRange> immutable;
     std::vector<Write> writes;
     std::vector<uint8_t> original, pending;
@@ -139,6 +140,28 @@ public:
         immutable.push_back({address, bytes});
     }
 
+    // A resolved chain retains the actual address of each command buffer.
+    // Revalidate each parent at commit just like the terminal command span.
+    void protect_parent(const gpu::WordBuffer& parent) {
+        if (parent.words.size() > gpu::max_submission_words)
+            throw std::runtime_error("invalid_scoped_chain");
+        protect_image(parent.address, parent.words.size() * sizeof(uint32_t));
+        parents.push_back(parent);
+    }
+
+    // A draw may discover inputs after earlier release labels were staged.
+    // Reject dependencies on those writes rather than sampling stale bytes.
+    void protect_draw_input(uint64_t address, size_t bytes) {
+        if (closed || !bytes || address > UINT64_MAX - bytes ||
+            !mappings.owns_virtual(address, bytes) || !engine.gpu_readable(address, bytes) ||
+            overlaps(address, bytes, commands.address, command_bytes()))
+            throw std::runtime_error("invalid_scoped_draw_input");
+        for (const auto& write : writes)
+            if (overlaps(address, bytes, write.address, write.size))
+                throw std::runtime_error("scoped_draw_read_after_write");
+        immutable.push_back({address, bytes});
+    }
+
     size_t size() const { return writes.size(); }
     size_t bytes() const { return pending.size(); }
 
@@ -206,12 +229,17 @@ public:
     void commit() {
         begin();
         auto& memory = engine.memory();
-        std::vector<uint8_t> live(command_bytes());
-        if (!mappings.owns_virtual(commands.address, live.size()) ||
-            !engine.gpu_readable(commands.address, live.size()) ||
-            memory.read(commands.address, live) != cpu::CopyResult::ok ||
-            std::memcmp(live.data(), commands.words.data(), live.size()))
-            throw std::runtime_error("stale_scoped_commands");
+        std::vector<uint8_t> live;
+        auto verify = [&](const gpu::WordBuffer& buffer) {
+            live.resize(buffer.words.size() * sizeof(uint32_t));
+            if (!mappings.owns_virtual(buffer.address, live.size()) ||
+                !engine.gpu_readable(buffer.address, live.size()) ||
+                memory.read(buffer.address, live) != cpu::CopyResult::ok ||
+                std::memcmp(live.data(), buffer.words.data(), live.size()))
+                throw std::runtime_error("stale_scoped_commands");
+        };
+        for (const auto& parent : parents) verify(parent);
+        verify(commands);
         for (const auto& w : writes) {
             check_target(w.address, w.size);
             live.resize(w.size);
