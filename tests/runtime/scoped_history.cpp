@@ -266,17 +266,16 @@ void malformed() {
 }
 
 int main() try {
-    {
+    for (uint8_t tag : {3, 4}) { // Truncated async banks and unknown version.
         File bad;
         ScopedQueueRegisters regs;
-        uint8_t tag = 3;
         checkpoint::Archive{}.save(bad.path, {}, [&](auto& ar) {
             ar(regs.words, tag, regs.present, regs.pixel, regs.pixel_present, regs.vertex, regs.vertex_present);
         });
         rejected([&] { checkpoint::Archive{}.load(bad.path, {}, [&](auto& ar) { ar(regs); }); });
     }
     for (bool first : {false, true}) {
-        File old, current;
+        File old, v2, current;
         ScopedQueueRegisters regs;
         regs.present[0] = first;
         regs.present[15] = true;
@@ -305,9 +304,22 @@ int main() try {
         check(!regs.pixel_present[20] && !regs.vertex_present[8] && !regs.vertex[31]);
         regs.vertex_present[31] = regs.pixel_present[31] = true;
         regs.vertex[31] = 88;
+        uint8_t version = 2;
+        checkpoint::Archive{}.save(v2.path, {}, [&](auto& ar) {
+            ar(regs.words,version,regs.present,regs.pixel,regs.pixel_present,regs.vertex,regs.vertex_present,tail);
+        });
+        regs.async.front().present[0] = true;
+        regs.async.back().words[15] = 99;
+        restore(v2);
+        check(!regs.async.front().present[0] && !regs.async.back().words[15]);
+        regs.async.front().present[0] = regs.async.back().present[15] = true;
+        regs.async.front().words[0] = 31;
+        regs.async.back().words[15] = 97;
         checkpoint::Archive{}.save(current.path, {}, [&](auto& ar) { ar(regs, tail); });
         regs = {};
         restore(current);
+        check(regs.async.front().present[0] && regs.async.front().words[0] == 31 &&
+              regs.async.back().present[15] && regs.async.back().words[15] == 97);
         check(regs.vertex_present[31] && regs.vertex[31] == 88 &&
               regs.pixel_present[31] && !regs.pixel[31]);
     }

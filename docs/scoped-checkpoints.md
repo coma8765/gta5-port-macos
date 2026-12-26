@@ -227,10 +227,14 @@ host input. The guest cannot choose the store directory.
 
 Only a shader-store save appends the versioned graphics register history.
 The archive checksum includes the trailer, queue serial and submission count.
-Ordinary saves omit the history trailer. Both save modes now write version 2
-of the queue register fields, with 32 pixel and 32 vertex user words and
-their presence bits. Older binaries cannot read these saves. Current builds
-can read the prior 20/8 layout and mark the extra slots unwritten.
+Ordinary saves omit the history trailer. Both modes write version 3 of
+the queue register fields. Each asynchronous compute queue now has 16
+independent user words and presence bits. A compute register prefix followed
+by non-interrupting releases updates that bank after all label writes succeed.
+Older binaries cannot read these saves. Restoring version 2 preserves the
+32 pixel and 32 vertex user words. The original 20/8 layout leaves the
+extra graphics slots unwritten. Both older formats start with empty
+asynchronous banks.
 
 A legacy checkpoint from before
 the first submission can start a chain. A later legacy checkpoint lacks the

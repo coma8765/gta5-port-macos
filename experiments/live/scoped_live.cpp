@@ -582,7 +582,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 } else if (release_only) {
                     progress.retired_releases += execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "release_only";
-                } else if (!compute && !video.fresh_graphics() && ScopedQueueRegisters::matches(capture)) {
+                } else if ((compute || !video.fresh_graphics()) && ScopedQueueRegisters::matches(capture)) {
                     progress.retired_releases += queue_registers.execute(
                         engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "registers_and_releases";

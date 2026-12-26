@@ -127,14 +127,25 @@ struct ScopedQueueRegisters {
     std::array<uint32_t, 32> vertex{};
     std::array<bool, 32> vertex_present{};
 
+    // ACB queue IDs are guest queue + 1. Keep their compute user data
+    // independent of the graphics queue's SH bank and of one another.
+    struct ComputeUsers {
+        std::array<uint32_t,16> words{};
+        std::array<bool,16> present{};
+        template<class A> void checkpoint(A& ar) { ar(words,present); }
+    };
+    std::array<ComputeUsers,compute_end-compute_begin> async{};
+
     template<class A> void checkpoint(A& ar) {
         // Original archives serialized the compute presence bits immediately
         // after words. A version tag outside the boolean domain distinguishes
         // complete graphics user banks from the old 20/8-slot projections.
-        uint8_t version = 2;
+        uint8_t version = 3;
         ar(words, version);
-        if (version == 2) {
+        if (version < 3) async = {};
+        if (version == 2 || version == 3) {
             ar(present, pixel, pixel_present, vertex, vertex_present);
+            if (version == 3) ar(async);
             return;
         }
         if (version > 1) throw std::runtime_error("checkpoint_invalid_queue_registers");
@@ -167,7 +178,7 @@ struct ScopedQueueRegisters {
     static bool matches(const gpu::SubmissionCapture& capture) {
         const auto& commands = capture.commands.words;
         ScopedQueueRegisters scratch;
-        const size_t first = register_prefix(capture, scratch);
+        const size_t first = release_prefix(capture, scratch);
         if (!first || first == commands.size() || (commands.size() - first) % 8) return false;
         for (size_t i = first; i < commands.size(); i += 8)
             if (!scoped_detail::inline_release(commands.data() + i)) return false;
@@ -178,7 +189,7 @@ struct ScopedQueueRegisters {
                    const gpu::SubmissionCapture& capture, auto&& clock_ticks,
                    uint64_t descriptor = 0) {
         auto pending = *this;
-        const auto first = register_prefix(capture, pending);
+        const auto first = release_prefix(capture, pending);
         if (!first) throw std::runtime_error("unsupported_scoped_submission");
         const auto releases = scoped_detail::execute_release_tail(engine, mappings, capture, clock_ticks, descriptor, first);
         *this = pending;
@@ -186,14 +197,33 @@ struct ScopedQueueRegisters {
     }
 
     static size_t register_prefix(const gpu::SubmissionCapture& capture, ScopedQueueRegisters& pending) {
+        if (capture.queue_id != 1) return 0;
+        return parse_prefix(capture, gpu::empty_context_prefix(capture.commands.words),
+            [&](uint32_t reg, auto values) { return pending.update(reg,values); });
+    }
+
+private:
+    static size_t release_prefix(const gpu::SubmissionCapture& capture, ScopedQueueRegisters& pending) {
+        if (capture.queue_id == 1) return register_prefix(capture,pending);
+        if (capture.queue_id <= compute_begin || capture.queue_id > compute_end) return 0;
+        auto& bank = pending.async[capture.queue_id - 1 - compute_begin];
+        return parse_prefix(capture,0,[&](uint32_t reg, auto values) {
+            const auto slot = reg - 0x240u;
+            if (slot >= bank.words.size() || values.size() > bank.words.size() - slot) return false;
+            std::copy(values.begin(), values.end(), bank.words.begin()+slot);
+            std::fill_n(bank.present.begin()+slot, values.size(), true);
+            return true;
+        });
+    }
+
+    static size_t parse_prefix(const gpu::SubmissionCapture& capture, size_t start, auto update_bank) {
         const auto& commands = capture.commands.words;
-        if (capture.queue_id != 1 || commands.size() > gpu::max_submission_words) return 0;
-        const size_t start = gpu::empty_context_prefix(commands);
+        if (commands.size() > gpu::max_submission_words) return 0;
         size_t i = start;
         while (i < commands.size() && (commands[i] & 0xc000ffffu) == 0xc0007600u) {
             const size_t count = (commands[i] >> 16) & 0x3fffu;
             if (!count || count + 2 > commands.size() - i) return 0;
-            if (!pending.update(commands[i + 1], std::span(commands).subspan(i + 2, count))) return 0;
+            if (!update_bank(commands[i + 1], std::span(commands).subspan(i + 2, count))) return 0;
             i += count + 2;
         }
         return i == start ? 0 : i;

@@ -385,6 +385,78 @@ int main() try {
         engine->read(labels - 8, result);
         check(std::bit_cast<Labels>(result) == Labels{sentinel, tick, payload, tick + 1, sentinel});
     }
+    // ACB user registers belong to the guest queue, even when another
+    // queue uses the same descriptor and command allocation.
+    {
+        using namespace runtime::live_profile;
+        ScopedQueueRegisters registers{};
+        std::array<uint32_t,36> stream{0xc00a7600,0x240,0,1,2,3,4,5,6,7,8,9};
+        std::ranges::copy(release(timestamp,labels,0),stream.begin()+12);
+        std::ranges::copy(release(timestamp,labels+8,0),stream.begin()+20);
+        std::ranges::copy(release(immediate,labels+16,payload),stream.begin()+28);
+        auto capture = [&](uint32_t queue, const auto& words) {
+            store(labels-8,initial);
+            samples = 0;
+            store(dcb,words);
+            store(desc,Packet{dcb,uint32_t(words.size()),0});
+            return submit_acb(acb,queue,desc);
+        };
+        auto run = [&](const gpu::SubmissionCapture& submission) {
+            return registers.execute(*engine,mappings,submission,[&] { return tick + samples++; },desc);
+        };
+        auto publish = [&](uint32_t queue) {
+            const auto submission = capture(queue,stream);
+            check(registers.matches(submission) && run(submission) == 3 && samples == 2);
+            engine->read(labels-8,result);
+            check(std::bit_cast<Labels>(result) == Labels{sentinel,tick,tick+1,payload,sentinel});
+            const auto& bank = registers.async[queue-compute_begin];
+            for (size_t i = 0; i < bank.words.size(); ++i)
+                check(bank.present[i] == (i < 10) && bank.words[i] == (i < 10 ? stream[i+2] : 0));
+        };
+        publish(compute_begin);
+        const auto first = registers.async.front();
+        stream[2] = 42;
+        publish(compute_end-1);
+        check(registers.async.front().words == first.words && registers.async.front().present == first.present);
+        check(registers.words == std::array<uint32_t,16>{} && registers.present == std::array<bool,16>{});
+        const auto saved = registers;
+        stream[2] = 99;
+        check(run(capture_releases(stream,stream.size())) == 3 && registers.words[0] == 99);
+        const auto graphics = registers;
+        auto unchanged = [&] {
+            for (size_t i = 0; i < registers.async.size(); ++i)
+                check(registers.async[i].words == saved.async[i].words &&
+                      registers.async[i].present == saved.async[i].present);
+            check(registers.words == graphics.words && registers.present == graphics.present &&
+                  registers.pixel == graphics.pixel && registers.pixel_present == graphics.pixel_present &&
+                  registers.vertex == graphics.vertex && registers.vertex_present == graphics.vertex_present);
+        };
+        unchanged();
+        auto reject_tail = [&](const auto& words, bool valid_prefix) {
+            const auto submission = capture(compute_begin,words);
+            check(registers.matches(submission) == valid_prefix);
+            bool failed = false;
+            try { (void)run(submission); }
+            catch (const std::runtime_error& e) {
+                failed = std::string_view(e.what()) == (valid_prefix ? "invalid_scoped_release_target"
+                                                                    : "unsupported_scoped_submission");
+            }
+            engine->read(labels-8,result);
+            check(failed && !samples && std::bit_cast<Labels>(result) == initial);
+            unchanged();
+        };
+        for (uint32_t reg : {0xcu,0x8cu,0x247u}) {
+            auto invalid = stream;
+            invalid[1] = reg; // Graphics banks or a write beyond compute user 15.
+            reject_tail(invalid,false);
+        }
+        auto mixed = stream;
+        std::ranges::copy(std::array<uint32_t,8>{0xc0031500,1,1,1,0x41,0xc0017600,0x240,7},
+                          mixed.begin()+20);
+        reject_tail(mixed,false);
+        std::ranges::copy(release(immediate,desc,payload),stream.begin()+28);
+        reject_tail(stream,true); // Late alias must prevent even the first timestamp sample.
+    }
     bool wrong_nid = false;
     try { submit_acb(b, 0x20, desc); }
     catch (const std::invalid_argument& e) {
