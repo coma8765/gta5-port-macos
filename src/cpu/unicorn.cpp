@@ -1691,6 +1691,12 @@ protected:
         return !gpu_failure && !pending_access(address, size);
     }
     bool worker_gpu_pending() const { return bool(retire); }
+#ifdef PS5_ARM_SERVICE_PROBE
+    bool resident_owner(unsigned thread) const {
+        return !gpu_failure && !fence_host && lazy && resident && thread < threads.size() &&
+               resident == threads[thread].saved.get();
+    }
+#endif
     // Loader writes before the first context skip executor invalidation.
     // A checked read under this predicate cannot retire a GPU callback.
     bool service_text_ready() const { return !threads.empty() && !retire && !gpu_failure; }
@@ -1825,6 +1831,12 @@ public:
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
     NativeServiceText* service_text() { return use_hosts ? this : nullptr; }
+#ifdef PS5_ARM_SERVICE_PROBE
+    Snapshot service_snapshot(unsigned thread) const override {
+        if (!use_hosts || !paused_at_service || !resident_owner(thread)) return {};
+        return {true, native.resident_arm_service(), worker_gpu_pending()};
+    }
+#endif
     uint64_t service_text_epoch() const override {
         return use_hosts && service_text_ready() ? pages.text_epoch() : 0;
     }
