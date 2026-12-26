@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_comparator.hpp"
 #include "services/scoped_sort.hpp"
+#include "services/compare.hpp"
 #include <unordered_map>
 
 namespace ps5::runtime::live_profile {
@@ -32,8 +33,9 @@ class ScopedQsort : private ScopedComparator {
         const auto& s = it->second;
         return r.fs == s.fs && r.rsp == s.sp - 32 && caller == link(s.stub);
     }
-    void begin(cpu::Engine& engine, unsigned thread, const cpu::Registers& r, uint64_t caller, uint64_t bottom,
-               uint64_t top, uint64_t stub) {
+    // Returns true for synchronous completion, false for guest callbacks.
+    bool begin(cpu::Engine& engine, unsigned thread, const cpu::Registers& r, uint64_t caller, uint64_t bottom,
+               uint64_t top, uint64_t stub, const loader::Mapping* image = nullptr) {
         if (active(thread)) throw std::runtime_error("unsupported_nested_qsort");
         if (!valid_stack(r.rsp, bottom, top) || !caller || !stub || stub > UINT64_MAX - code.size() ||
             read(engine.memory(), r.rsp, "invalid_qsort_stack") != caller)
@@ -43,6 +45,18 @@ class ScopedQsort : private ScopedComparator {
         // The guest array may be on the caller's stack, above our return address.
         if (r.rdi < r.rsp + 8 && r.rdi + (r.rsi * r.rdx - 1) >= r.rsp - 32)
             throw std::runtime_error("invalid_qsort_entry");
+        if (limit == services::ScopedSort::Limit::live && image && r.rdx >= 4 && r.rcx >= image->bias) {
+            const auto offset = r.rcx - image->bias;
+            constexpr auto length = services::ascending_u32_key.size();
+            const bool executable = std::ranges::any_of(image->module.segments, [&](const auto& segment) {
+                return (segment.flags & 3) == 1 && segment.filesz >= length && offset >= segment.vaddr &&
+                       offset - segment.vaddr <= segment.filesz - length;
+            });
+            if (executable && services::verified_u32_key(engine.memory(), r.rcx, r.rdi, r.rsi * r.rdx)) {
+                s.state.finish_u32_key(engine.memory());
+                return true;
+            }
+        }
         auto it = pending.emplace(thread, std::move(s)).first;
         try {
             compare(engine, thread, it->second);
@@ -50,6 +64,7 @@ class ScopedQsort : private ScopedComparator {
             pending.erase(it);
             throw;
         }
+        return false;
     }
     bool resume(cpu::Engine& engine, unsigned thread, const cpu::Registers& r, uint64_t bottom, uint64_t top) {
         auto it = pending.find(thread);

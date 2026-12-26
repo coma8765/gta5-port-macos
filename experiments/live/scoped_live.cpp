@@ -1240,14 +1240,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid)) {
                 if (nid == services::qsort_nid && regs.rsi >= 2) {
                     check(ScopedThreadExit::executable(image, regs.rcx), "invalid_qsort_target");
-                    if (!services::verified_sort_u32(engine.memory(), regs)) {
-                        sorts.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                    context.worker.top, sort_stub);
-                        continue;
-                    }
-                    check(regs.rdi > regs.rsp + 7 || regs.rdi + (regs.rsi * 4 - 1) < regs.rsp,
-                          "invalid_qsort_entry");
-                    services::sort_u32(engine.memory(), regs.rdi, regs.rsi);
+                    if (services::verified_sort_u32(engine.memory(), regs)) {
+                        check(regs.rdi > regs.rsp + 7 || regs.rdi + (regs.rsi * 4 - 1) < regs.rsp,
+                              "invalid_qsort_entry");
+                        services::sort_u32(engine.memory(), regs.rdi, regs.rsi);
+                    } else if (!sorts.begin(engine, thread, regs, progress.caller, context.worker.bottom,
+                                            context.worker.top, sort_stub, &image)) continue;
                     value = regs.rax;
                 } else value = services::batch11_dispatch(nid, engine.memory(), regs);
             } else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
