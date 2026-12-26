@@ -26,6 +26,7 @@ void indexed_ranges() {
     IndexedSnapshotBudget budget;
     check(!budget.charge((128u << 20) + 1));
     check(budget.charge(4u << 20) && budget.charge(128u << 20));
+    check(budget.charge(128u << 20));
     check(!budget.charge((124u << 20) + 1));
     check(budget.charge(124u << 20) && !budget.charge(1));
     using Bytes = std::vector<uint8_t>;
