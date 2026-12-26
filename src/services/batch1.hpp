@@ -29,6 +29,7 @@ struct Batch1 {
     // This profile emulates base PS5 hardware, as in agc.hpp and batch4.hpp.
     static constexpr Id pro_hardware_nid = "yu17wG8L5FI";
     static constexpr bool pro_hardware = false;
+    static constexpr Id wait_sema_nid = "Zxa0VhQVTsk";
     static constexpr Id mtypeprotect_nid = "9bfdLIyuwCY";
     static uint32_t mtypeprotect(cpu::Engine& engine, ScopedMap& mappings, const ScopedDirect& direct,
                                  const Regs& r) {
@@ -156,7 +157,9 @@ struct Batch1 {
         if (it == waits.end()) throw std::runtime_error("missing_semaphore_wait");
         return it->until;
     }
-    uint32_t semaphore(Id id, Memory& m, const Regs& r, int32_t priority) {
+    // A parked call has no guest return value yet. Keep its queue position
+    // and original deadline across retries, including checkpoint recovery.
+    std::optional<uint32_t> try_semaphore(Id id, Memory& m, const Regs& r, int32_t priority) {
         const auto handle = r.rdi;
         if (id == "188x57JYp0g") {
             const auto attr = uint32_t(r.rdx);
@@ -176,14 +179,14 @@ struct Batch1 {
             return 0;
         }
         const auto need = int32_t(r.rsi);
-        const bool waiting = id == "Zxa0VhQVTsk";
+        const bool waiting = id == wait_sema_nid;
         if (waiting && !waits.empty()) {
             const auto it = std::ranges::find(waits, r.fs, &Wait::fs);
             if (it != waits.end()) {
                 if (handle != it->handle || need != it->need || r.rdx != it->timeout)
                     throw std::runtime_error("changed_semaphore_wait");
                 const auto now = Clock::now();
-                if (!it->status && (!it->until || now < *it->until)) throw std::runtime_error("semaphore_wait");
+                if (!it->status && (!it->until || now < *it->until)) return std::nullopt;
                 const auto w = *it;
                 waits.erase(it);
                 const auto left = w.until && now < *w.until ?
@@ -230,7 +233,18 @@ struct Batch1 {
             return other.handle == handle && other.priority > priority;
         }) : waits.end();
         waits.insert(pos, w);
-        throw std::runtime_error("semaphore_wait");
+        return std::nullopt;
+    }
+
+    std::optional<uint32_t> wait_sema(Memory& m, const Regs& r, const auto& kernel) {
+        return try_semaphore(wait_sema_nid, m, r, kernel.threads.at(r.fs).priority);
+    }
+
+    // Standalone dispatchers use the existing checked-stop convention.
+    uint32_t semaphore(Id id, Memory& m, const Regs& r, int32_t priority) {
+        const auto result = try_semaphore(id, m, r, priority);
+        if (!result) throw std::runtime_error("semaphore_wait");
+        return *result;
     }
 
     struct Date { uint16_t y, m, d, hour, minute, second; uint32_t us; };
@@ -275,7 +289,7 @@ struct Batch1 {
         if (id == "-2IRUCO--PM") return standalone.read();
         if (id == "1j3S3n-tTW4") return Counter::frequency();
         if (id == pro_hardware_nid) return uint32_t(pro_hardware);
-        if (id == "188x57JYp0g" || id == "12wOHk8ywb0" || id == "Zxa0VhQVTsk" ||
+        if (id == "188x57JYp0g" || id == "12wOHk8ywb0" || id == wait_sema_nid ||
             id == "4czppHBiriw" || id == "R1Jvn8bSCW8") return semaphore(id,m,r,priority);
         if (id == "T72hz6ffq08") return r.rax; // service exits already rotate runnable threads
         if (id == "Ou3iL1abvng") throw std::runtime_error("guest_stack_check_failed");
@@ -407,7 +421,7 @@ struct Batch1 {
             a.guard_size = 16384;
             return 0;
         }
-        return dispatch(id,m,r,id == "Zxa0VhQVTsk" ? kernel.threads.at(r.fs).priority : 700);
+        return dispatch(id,m,r,id == wait_sema_nid ? kernel.threads.at(r.fs).priority : 700);
     }
 };
 }

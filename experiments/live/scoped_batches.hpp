@@ -290,13 +290,13 @@ struct ScopedBatches {
             }
         }
     }
-    template<class Context> uint64_t dispatch(uint64_t pc, std::string_view module, std::string_view nid,
+    template<class Result = uint64_t, class Context> Result dispatch(uint64_t pc, std::string_view module, std::string_view nid,
                       cpu::Registers r, Context&& context) {
         if (pc < batch_first || pc >= batch_end || (pc & 1))
             throw std::runtime_error("invalid_batch_slot");
         const auto& item = batch_imports[(pc - batch_first) / 2];
         if (module != item.module || nid != item.nid) throw std::runtime_error("invalid_batch_binding");
-        return visit(item.group, [&](auto i) -> uint64_t {
+        return visit(item.group, [&](auto i) -> Result {
             return context(std::get<i>(handlers), r);
         });
     }

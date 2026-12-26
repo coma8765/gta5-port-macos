@@ -785,11 +785,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (module == "libSceNpTrophy2.prx") check(modules.loaded(0x110), "trophy_module_not_loaded");
                 if (module == "libSceJson2.prx") check(np.json_loaded(), "json_module_not_loaded");
                 if (module == services::uds_module) check(uds.loaded(), "uds_not_loaded");
-                value = batches.dispatch(pc, module, nid, regs,
-                    [&](auto& h, cpu::Registers& r) -> uint64_t {
+                const auto dispatched = batches.dispatch<std::optional<uint64_t>>(pc, module, nid, regs,
+                    [&](auto& h, cpu::Registers& r) -> std::optional<uint64_t> {
                         auto& memory = engine.memory();
                         using Provider = std::remove_cvref_t<decltype(h)>;
                         if constexpr (std::is_same_v<Provider, services::Batch1>) {
+                            if (nid == services::Batch1::wait_sema_nid)
+                                return h.wait_sema(memory, r, kernel);
                             if (nid == services::Batch1::mtypeprotect_nid)
                                 return h.mtypeprotect(engine, mappings, direct, r);
                             auto result = h.session(nid, memory, r, startup.entry.rdi, counter, flags, attrs, kernel,
@@ -812,6 +814,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         else
                             return h.session6(nid, memory, r, manager, offline);
                     });
+                if (!dispatched) {
+                    schedule.sleep_until_ready(event, progress.caller,
+                        std::get<services::Batch1>(batches.handlers).deadline(regs.fs));
+                    continue;
+                }
+                value = *dispatched;
                 if (b.required.module == "libSceVideoOut.prx") schedule.notify_queues(queues);
             } else if (pc >= web_model_end && pc < extended_end) {
                 const auto& ext = extended_import(pc, b.required.module.value_or(""), nid);
@@ -1285,11 +1293,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else throw std::runtime_error("unsupported_scoped_service");
         } catch (const std::runtime_error& error) {
             const std::string_view reason(error.what());
-            if (reason == "semaphore_wait" && nid == "Zxa0VhQVTsk") {
-                schedule.sleep_until_ready(event, progress.caller,
-                    std::get<services::Batch1>(batches.handlers).deadline(regs.fs));
-                continue;
-            }
             if (reason == "scoped_cond_release") schedule.wake();
             else if (reason == "event_flag_wait" && nid == services::scoped_event_flag_nids[3]) {
                 schedule.sleep_until_ready(event, progress.caller, flags.deadline(regs.fs));

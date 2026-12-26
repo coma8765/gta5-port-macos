@@ -1,4 +1,5 @@
 #include "services/batch1.hpp"
+#include "checkpoint/archive.hpp"
 #include "services/fallback_kernel.hpp"
 #include "services/scoped_apr.hpp"
 #include "services/scoped_event_flag.hpp"
@@ -44,12 +45,53 @@ struct Tree final : content::Tree {
     }
     content::Bytes read(std::string_view,uint64_t,size_t) const override { throw std::logic_error("unexpected read"); }
 };
+void parked_semaphores() {
+    Memory m;
+    FallbackKernel kernel(nullptr,80);
+    kernel.register_thread(81,1,600);
+    kernel.register_thread(82,1,600);
+    Batch1 b;
+    cpu::Registers create{.rdi=384,.rsi=200,.rdx=2,.r8=3};
+    check(!b.dispatch("188x57JYp0g",m,create));
+    const auto handle = m.get(384);
+    auto wait = [&](uint64_t fs, uint64_t timeout=0, uint64_t count=1) {
+        return b.wait_sema(m,{.fs=fs,.rdi=handle,.rsi=count,.rdx=timeout},kernel);
+    };
+    cpu::Registers signal{.rdi=handle,.rsi=1};
+    check(wait(80,400)==Batch1::expired && wait(80,4095)==Batch1::fault);
+    check(Batch1::store(m,400,uint32_t{60000000}));
+    check(!wait(80,400) && !wait(81) && !wait(82));
+    const auto deadline = b.deadline(80);
+    check(deadline && !wait(80,400) && b.deadline(80)==deadline && b.waits.size()==3);
+    stops("changed_semaphore_wait",[&]{wait(80,400,2);});
+    // Higher priority first, preserving FIFO within one priority.
+    check(!b.dispatch("4czppHBiriw",m,signal) && b.ready(81) && !b.ready(80) && !b.ready(82));
+    char path[] = "scoped-semaphore-XXXXXX";
+    int fd = mkstemp(path);
+    check(fd >= 0);
+    close(fd);
+    check(unlink(path)==0);
+    struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
+    checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(b); });
+    b.waits.clear();
+    b.semas.clear();
+    checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(b); });
+    check(b.ready(81) && wait(81)==0 && b.deadline(80) && !wait(82));
+    check(!b.dispatch("4czppHBiriw",m,signal) && b.ready(82) && wait(82)==0 && !b.ready(80));
+    check(!b.dispatch("4czppHBiriw",m,signal) && wait(80,400)==0 && m.get<uint32_t>(400)>0);
+    check(!wait(80,400));
+    b.waits.front().until=Batch1::Clock::now();
+    check(wait(80,400)==Batch1::expired && !m.get<uint32_t>(400));
+    check(!wait(81) && !b.dispatch("R1Jvn8bSCW8",m,signal));
+    check(wait(81)==Batch1::base+13 && b.waits.empty() && wait(81)==Batch1::missing);
+}
 struct Schedule {
     struct Worker { uint64_t bottom = 5000, top = 9500; bool detached{}; int policy{}; } worker;
     Worker* live_worker(uint64_t id) { return id == 80 ? &worker : nullptr; }
 };
 }
 int main(int argc, char**) {
+    parked_semaphores();
     Memory m;
     Batch1 b;
     Tree tree;
