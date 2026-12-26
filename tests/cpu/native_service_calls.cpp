@@ -137,6 +137,12 @@ void shared_writes(bool native, const char* option, bool enabled) {
 #endif
     engine->protect_data(split,16384,6);
     put(split-4,7,1);
+    // Crossing the allocation boundary forces the backend read path.
+    put(next-8,0x8877665544332211ULL,1);
+    std::array<uint8_t,9> crossing{};
+    check(memory.read(next-8,crossing) == CopyResult::ok,"crossing read");
+    for (unsigned i = 0; i < 8; ++i)
+        check(crossing[i] == (i+1)*0x11,"backend saw stale host write");
     check(memory.write(tail+4,Word{}) == CopyResult::unmapped,"partial tail");
     check(memory.write(UINT64_MAX-3,Word{}) == CopyResult::overflow,"wrapped write");
     check(memory.write(UINT64_MAX,{}) == CopyResult::ok,"empty write");
