@@ -234,6 +234,22 @@ inline std::optional<Word> dcc_clear_texel(const DccLayout& layout, Snapshot key
     return dcc_detail::clear_texel(dcc_detail::uniform_key(layout, keys), keys);
 }
 
+// Packed 11:11:10 mip chains use one key per physical block, without
+// key padding. Resolve the complete chain before retiring its clear keys.
+inline std::vector<uint8_t> materialize_packed_mips(std::span<const uint8_t> color,
+                                                     std::span<const uint8_t> keys) {
+    if (color.empty() || color.size()%256 || keys.size()!=color.size()/256 ||
+        !std::ranges::all_of(keys,[&](auto v){return v==keys.front();}))
+        throw Error{"unmaterialized_packed_dcc",0};
+    if (keys.front()==0xff) return {color.begin(),color.end()};
+    if (keys.front()!=0x10 && keys.front()!=0) throw Error{"unmaterialized_packed_dcc",0};
+    std::vector<uint8_t> out(color.size());
+    if (keys.front()==0x10)
+        for (size_t off=0;off<out.size();off+=4)
+            std::memcpy(out.data()+off,color.data()+(off & ~size_t{255}),4);
+    return out;
+}
+
 // AnyPS5 DccMetadata.cpp ExpandSingleBlocks. A uniform ClearSingle
 // key plane does not imply a uniform color. Each physical 256-byte
 // block has its own first texel. Materialize before detiling, including

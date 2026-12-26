@@ -2846,6 +2846,7 @@ struct IndexedStage {
     std::vector<Word> texture_slots;
     std::vector<uint64_t> sampler_masks;
     Word sampler_base{};
+    bool sampled_only{};
     id<MTLFunction> function;
 };
 
@@ -2939,6 +2940,15 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             slots.shader_data = data->guest_descriptor;
             slots.storage_base = 0;
             slots.shader_data_index = Word(result.resources.buffers.size());
+        } else if (!vertex && !module.bindings.empty() && abi[@"push_constant"] == NSNull.null &&
+                   abi[@"buffer_size_table_index"] == NSNull.null &&
+                   std::ranges::all_of(module.bindings, [](const auto& binding) {
+                       return binding.kind == CompiledBindingKind::sampled_image ||
+                              binding.kind == CompiledBindingKind::sampler;
+                   })) {
+            // The compiler consumed all user words to resolve descriptors.
+            // The authenticated Metal entry has only texture/sampler slots.
+            result.sampled_only = true;
         } else if (module.bindings.empty() && module.push_constants.empty()) {
             if (abi[@"push_constant"] != NSNull.null || abi[@"buffer_size_table_index"] != NSNull.null)
                 fail("indexed_empty_stage_abi");
@@ -3108,6 +3118,7 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         const auto image = indexed_data_image(d);
         const auto data = image.detile(resource_range(image.address,image.bytes,memory));
         const auto format = image.format == IndexedDataFormat::r16_unorm ? MTLPixelFormatR16Unorm :
+            image.format == IndexedDataFormat::rg16_unorm ? MTLPixelFormatRG16Unorm :
             image.format == IndexedDataFormat::r32_float ? MTLPixelFormatR32Float : MTLPixelFormatBGRA8Unorm;
         return sampled(format,image.width,image.height,1,image.width*image.texel_bytes,data.size(),data);
     }
@@ -3338,7 +3349,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 for (size_t i=0; i<streams.size(); ++i)
                     [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
             }
-            if (!ps.input.module.push_constants.empty() || !ps.input.module.bindings.empty())
+            if (!ps.sampled_only && (!ps.input.module.push_constants.empty() || !ps.input.module.bindings.empty()))
                 bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
             for (size_t i=0; i<textures.size(); ++i)
                 [encoder setFragmentTexture:textures[i] atIndex:ps.texture_slots[i]];

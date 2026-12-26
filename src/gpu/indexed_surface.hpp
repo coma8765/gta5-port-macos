@@ -47,20 +47,6 @@ inline IndexedTiledBgraTarget indexed_tiled_bgra_target_from_cx(auto&& get, Word
     return {color, mask, bytes};
 }
 
-namespace indexed_surface_detail {
-// AnyPS5 7251c7a8 Graphics/shaders/TextureDetile.comp, standardOffset
-// and standard64Extra. Thin SW_64KB_S, four bytes per element. In a
-// 128x128 block, byte address bits 2..15 select x0 x1 y0 y1 y2 x2
-// y3 x3 y4 x4 y5 x5 y6 x6. Single-level images have no mip tail.
-inline std::size_t standard_offset(Word width, Word x, Word y) {
-    const auto block = std::size_t(y / 128) * ((width + 127) / 128) + x / 128;
-    Word offset = ((x & 3u) << 2) | ((y & 7u) << 4);
-    for (unsigned i = 0; i < 5; ++i) offset |= ((x >> (2 + i)) & 1u) << (7 + 2*i);
-    for (unsigned i = 0; i < 4; ++i) offset |= ((y >> (3 + i)) & 1u) << (8 + 2*i);
-    return block * 65536 + offset;
-}
-}
-
 // Input snapshots must describe the current ordered contents, including
 // any earlier writes. The returned image owns tightly packed Metal rows.
 class IndexedSurface {
@@ -116,7 +102,7 @@ private:
         const auto data = resource_range(address, bytes, memory);
         detile(data, [&](Word x, Word y) {
             if (format == IndexedSurfaceFormat::rg16_float) return guest_surface_offset(layout, x, y);
-            return indexed_surface_detail::standard_offset(width, x, y);
+            return standard_texel_offset<128>(width, x, y);
         });
     }
 
@@ -140,11 +126,12 @@ private:
         detile(data, [&](Word x, Word y) { return guest_surface_offset(layout.color, x, y); });
     }
 
-    IndexedSurface(Rgba16DccTarget layout, std::span<const Snapshot> memory)
+    IndexedSurface(Rgba16DccTarget layout, std::span<const Snapshot> memory, bool render_target)
         : address(layout.color.address), width(layout.color.width), height(layout.color.height),
           format(IndexedSurfaceFormat::rgba16_float), bytes(layout.color.size),
-          key_address(layout.key_address), key_bytes(rgba16_dcc_key_extent(layout, memory)),
-          target(true), tiles(layout.color) {
+          key_address(layout.key_address),
+          key_bytes(render_target ? rgba16_dcc_key_extent(layout, memory) : layout.key_bytes),
+          target(render_target), tiles(layout.color) {
         const auto keys = resource_range(key_address, key_bytes, memory);
         const auto active = keys.first(layout.key_bytes);
         const auto key = active.front();
@@ -177,11 +164,8 @@ private:
           key_address(packed.key_address), key_bytes(packed.key_bytes), target(true),
           tiles(rgba_tiles(address + 2*65536, width, height)) {
         const auto keys = resource_range(key_address, key_bytes, memory);
-        if (!std::ranges::all_of(keys, [](uint8_t key) { return key == 0xff; }))
-            throw Error{"unmaterialized_packed_dcc", 0, key_address, key_bytes, "resource"};
-        const auto color = resource_range(address, bytes, memory);
-        native.assign(color.begin(), color.end());
-        detile(color.subspan(tiles->address - address),
+        native = materialize_packed_mips(resource_range(address,bytes,memory),keys);
+        detile(std::span(native).subspan(tiles->address - address),
                [&](Word x, Word y) { return guest_surface_offset(*tiles, x, y); });
     }
 
@@ -223,7 +207,7 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
     if (info == 0x8828 || info == 0xa828) return {indexed_tiled_bgra_target_from_cx(get, slot), memory};
     if (info == 0x10008024) return {dcc_target_layout_from_cx(get, slot), memory};
     if (info == 0x10040718) return {dcc_capture_ranges(get, slot), memory};
-    if (info == 0x10040730) return {rgba16_dcc_target_from_cx(get, slot), memory};
+    if (info == 0x10040730) return {rgba16_dcc_target_from_cx(get, slot), memory, true};
     throw Error{"unsupported_indexed_target", 0};
 } catch (Error& e) {
     e.offset = draw.indices.draw_offset;
@@ -231,6 +215,12 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
 }
 
 inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const Snapshot> memory) {
+    if (d[3] == 0x91b00fac && ((d[1] >> 20) & 0x1ff) == 71) {
+        const auto ranges = rgba16_dcc_sample_ranges(d);
+        const auto color = color_tiles(ranges.address, 1 + (d[1] >> 30) + ((d[2] & 4095) << 2),
+                                       1 + (d[2] >> 14), TiledPixelFormat::rgba16_float);
+        return {Rgba16DccTarget{color, ranges.key_address, ranges.key_bytes}, memory, false};
+    }
     if (d[3] == 0x91b00fac) return {dcc_sampled_layout(d), memory};
     if (const auto view = standard_256_view(d)) return {*view, memory};
     if (d[3] == 0x91b0022c) return {tiled_image_geometry(d, TiledFormatPolicy::compiled), memory};

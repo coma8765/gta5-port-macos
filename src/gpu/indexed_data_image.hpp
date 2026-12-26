@@ -1,13 +1,14 @@
 #pragma once
 
 #include "gpu/scoped_storage_array.hpp"
+#include "gpu/indexed_sampled.hpp"
 #include <cstring>
 
 namespace ps5::gpu {
-enum class IndexedDataFormat { r16_unorm, bgra8_unorm, r32_float };
+enum class IndexedDataFormat { r16_unorm, bgra8_unorm, r32_float, rg16_unorm };
 
 inline bool indexed_data_control(Word control) {
-    return control == 0x90900204 || control == 0x90000f2e || control == 0x91800204;
+    return control == 0x90900204 || control == 0x90000f2e || control == 0x91800204 || control == 0x9050022c;
 }
 
 struct IndexedDataImage {
@@ -22,6 +23,8 @@ struct IndexedDataImage {
             throw Error{"indexed_data_coordinates",0,address,bytes,"resource"};
         if (format == IndexedDataFormat::bgra8_unorm)
             return (size_t(y)*((width+63)&~63u) + x)*4;
+        if (format == IndexedDataFormat::rg16_unorm)
+            return standard_texel_offset<32>(width,x,y);
         if (format == IndexedDataFormat::r32_float)
             return ScopedStorageArray{address,bytes,width,height,1,4}.offset(x,y,0);
 
@@ -70,6 +73,9 @@ inline IndexedDataImage indexed_data_image(std::span<const Word,8> d) {
     } else if (d[3] == 0x90900204 && raw == (7u << 20) && !(base%65536)) {
         format = IndexedDataFormat::r16_unorm;
         bytes = size_t((width+255)/256)*((height+127)/128)*65536;
+    } else if (d[3] == 0x9050022c && raw == (23u << 20) && !(base%4096)) {
+        format = IndexedDataFormat::rg16_unorm;
+        bytes = size_t((width+31)/32)*((height+31)/32)*4096;
     } else if (d[3] == 0x91800204 && raw == (22u << 20) && !(base%65536)) {
         format = IndexedDataFormat::r32_float;
         bytes = size_t((width+127)/128)*((height+127)/128)*65536;

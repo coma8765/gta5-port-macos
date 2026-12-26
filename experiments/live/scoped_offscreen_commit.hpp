@@ -351,10 +351,12 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 // Mip-zero rendering cannot publish changes to the tail or
                 // level one, nor reinterpret unresolved compression keys.
                 constexpr size_t prefix = 2*65536;
-                require(write.bytes.size() == 6*65536 &&
+                const auto initial = gpu::materialize_packed_mips(
+                    gpu::resource_range(write.address,6*65536,memory),
+                    gpu::resource_range(keys->address,1536,memory));
+                require(write.bytes.size() == initial.size() &&
                         std::ranges::equal(std::span(write.bytes).first(prefix),
-                                           gpu::resource_range(write.address,prefix,memory)) &&
-                        std::ranges::equal(keys->bytes,gpu::resource_range(keys->address,1536,memory)));
+                                           std::span(initial).first(prefix)));
             }
             journal.stage_mip_array(write.address,write.bytes,keys->address,keys->bytes,single);
             continue;

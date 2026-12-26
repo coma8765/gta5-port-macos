@@ -67,6 +67,12 @@ int main() {
     const auto linear = image(65,3,56,0x90000f2e);
     exercise(linear,IndexedDataFormat::bgra8_unorm,4,3*512);
     check(indexed_data_image(linear).offset(1,2) == 1028);
+    const auto pair = image(128,32,23,0x9050022c);
+    exercise(pair,IndexedDataFormat::rg16_unorm,4,16384);
+    exercise(image(33,33,23,0x9050022c),IndexedDataFormat::rg16_unorm,4,16384);
+    const auto rg = indexed_data_image(pair);
+    check(rg.offset(4,0)==128 && rg.offset(0,8)==256 && rg.offset(31,31)==4092);
+    check(rg.offset(32,0)==4096 && rg.offset(127,31)==16380);
     const auto single = image(129,129,22,0x91800204);
     exercise(single,IndexedDataFormat::r32_float,4,4*65536);
     check(indexed_data_image(single).offset(128,0) == 65536);

@@ -178,13 +178,10 @@ inline std::vector<Resource> indexed_storage_results(const IndexedComputeImage& 
     // Preserve all lower mips and untouched slices when retiring the DCC
     // keys. For ClearSingle, expand the first packed word of each block.
     std::vector<Resource> writes;
-    writes.push_back({image.range.address,std::vector<uint8_t>(image.range.bytes)});
+    writes.push_back({image.range.address,image.keys.bytes ?
+        materialize_packed_mips(image.bytes,image.metadata) :
+        std::vector<uint8_t>(image.bytes.begin(),image.bytes.end())});
     auto& color = writes.front().bytes;
-    if (!image.keys.bytes || image.metadata.front() == 0xff)
-        std::memcpy(color.data(),image.bytes.data(),color.size());
-    else if (image.metadata.front() == 0x10)
-        for (size_t i=0; i<color.size(); i+=4)
-            std::memcpy(color.data()+i,image.bytes.data()+(i & ~size_t{255}),4);
     active_texels(image,[&](size_t src, size_t dst, size_t n) {
         std::memcpy(color.data()+dst,linear.data()+src,n);
     });

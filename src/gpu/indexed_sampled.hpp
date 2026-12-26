@@ -4,6 +4,19 @@
 #include <optional>
 
 namespace ps5::gpu {
+// AnyPS5 TextureDetile.comp standardOffset and standard64Extra.
+// Thin four-byte texels in 4 KiB and 64 KiB blocks share the low
+// address bits x0 x1 y0 y1 y2 x2 y3 x3 y4 x4 above the byte selector.
+template<Word Side>
+inline std::size_t standard_texel_offset(Word width,Word x,Word y) {
+    static_assert(Side==32 || Side==128);
+    const auto block = std::size_t(y/Side)*((width+Side-1)/Side) + x/Side;
+    Word offset = ((x & 3u) << 2) | ((y & 7u) << 4);
+    for (unsigned i=0; i<(Side==32 ? 3u : 5u); ++i) offset |= ((x >> (2+i)) & 1u) << (7+2*i);
+    for (unsigned i=0; i<(Side==32 ? 2u : 4u); ++i) offset |= ((y >> (3+i)) & 1u) << (8+2*i);
+    return block*Side*Side*4 + offset;
+}
+
 enum class Standard256Format { rgba8, bgra8_srgb, rgb10a2_array };
 struct Standard256View {
     Address address;

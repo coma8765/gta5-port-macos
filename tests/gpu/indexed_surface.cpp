@@ -236,6 +236,20 @@ void rgba16_dcc_roundtrip() {
     check(color[8448] == 0x71 && page.front() == 0);
     const std::array updated{Snapshot{dest, writes[0].bytes}, Snapshot{keys, writes[1].bytes}};
     check(indexed_target(step, updated).linear == rendered);
+    auto d = image(dest,256,256,keys);
+    d[1] = (d[1] & 0xc00000ffu) | (71u << 20);
+    const auto sampled = indexed_texture(d,updated);
+    check(!sampled.target && !sampled.arrayed && sampled.format == IndexedSurfaceFormat::rgba16_float);
+    check(sampled.linear == rendered && sampled.pixel_bytes() == 8 && sampled.key_bytes == 2048 &&
+          sampled.key_address == keys && indexed_surfaces_overlap(sampled,target));
+    reject("invalid_indexed_writeback", [&] { indexed_writeback(sampled,rendered); });
+    reject("missing_range", [&] { indexed_texture(d,std::span(memory).first(1)); });
+    reject("missing_range", [&] { indexed_texture(d,std::span(memory).last(1)); });
+    for (unsigned i : {4u,5u,6u}) {
+        auto bad = d;
+        bad[i] ^= 1;
+        reject("unsupported_rgba16_sample", [&] { indexed_texture(bad,memory); });
+    }
     reject("invalid_indexed_writeback", [&] { indexed_writeback(target, std::span(rendered).first(256*256*4)); });
     reject("unsupported_rgba16_dcc_target", [&] { indexed_target(draw({},256,256,true,info,keys,1),memory); });
     reject("missing_range", [&] { indexed_target(step, std::span(memory).last(1)); });
@@ -246,9 +260,11 @@ void rgba16_dcc_roundtrip() {
     reject("overlapping_snapshot", [&] { indexed_target(step, ambiguous); });
     page[2047] = 0xff;
     reject("mixed_dcc_keys", [&] { indexed_target(step, memory); });
+    reject("mixed_dcc_keys", [&] { indexed_texture(d,memory); });
     for (uint8_t key : {0x40,0x80,0xc0}) {
         std::fill_n(page.begin(),2048,key);
         const auto clear = indexed_target(step,memory);
+        check(indexed_texture(d,memory).linear == clear.linear);
         for (size_t i=0; i<clear.linear.size(); i+=2) {
             const bool one = key & ((i%8 == 6) ? 0x40 : 0x80);
             check(!clear.linear[i] && clear.linear[i+1] == (one ? 0x3c : 0));
@@ -258,6 +274,7 @@ void rgba16_dcc_roundtrip() {
     }
     std::fill_n(page.begin(), 2048, 0x10);
     reject("unsupported_dcc_key", [&] { indexed_target(step, memory); });
+    reject("unsupported_dcc_key", [&] { indexed_texture(d,memory); });
 
     // An uncompressed partial tile carries both untouched pixels and
     // inactive storage. Only the final active texel changes.
@@ -311,6 +328,15 @@ void packed_mip_zero() {
     meta.back() = 0;
     reject("unmaterialized_packed_dcc", [&] { indexed_target(step,memory); });
     std::ranges::fill(meta,0x10);
+    const auto clear = indexed_target(step,memory);
+    check(clear.linear[(8*256+8)*4]==1 && clear.linear[(8*256+9)*4]==1);
+    auto materialized = indexed_writeback(clear,clear.linear);
+    for (size_t i=0;i<src.size();++i)
+        check(materialized[0].bytes[i]==src[(i & ~size_t{255}) + i%4]);
+    check(materialized[1].bytes==std::vector<uint8_t>(1536,0xff));
+    std::ranges::fill(meta,0);
+    check(indexed_target(step,memory).linear==std::vector<uint8_t>(4*tile));
+    std::ranges::fill(meta,0x20);
     reject("unmaterialized_packed_dcc", [&] { indexed_target(step,memory); });
 }
 
