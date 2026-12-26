@@ -1,5 +1,5 @@
 #pragma once
-#include "gpu/guest_surface_write.hpp"
+#include "../gpu/realtime_surface_write.hpp"
 #include "scoped_chain_shader.hpp"
 #include "scoped_release.hpp"
 #include "scoped_video.hpp"
@@ -31,31 +31,70 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
     const auto area = edge(v[0], v[1], v[2]);
     if (!area) return;
     if (area < 0) std::swap(v[1], v[2]);
-    auto covered = [&](uint32_t x, uint32_t y) {
-        const Point p{256ll * x + 128, 256ll * y + 128};
+    // Each edge is affine in x. Solve its inclusive integer half-plane
+    // once per scanline. Subtract one on excluded edges for exact top-left
+    // coverage, including shared diagonals and horizontal boundaries.
+    struct Span { uint32_t left, right; };
+    auto scan = [&](uint32_t y) {
+        Span row{0, surface.width};
         for (unsigned i = 0; i < 3; ++i) {
             const auto a = v[i], b = v[(i + 1) % 3];
-            const auto e = edge(a, b, p);
-            if (e < 0 || (!e && !(b.y < a.y || (b.y == a.y && b.x > a.x)))) return false;
-        }
-        return true;
-    };
-    // All four corners inside a convex primitive proves full tile coverage.
-    // Only whole tiles can use the constant-color store without touching padding.
-    const auto color = triangle.rgba;
-    for (uint32_t y = 0; y < surface.height; y += 128)
-        for (uint32_t x = 0; x < surface.width; x += 128) {
-            if (x + 128 <= surface.width && y + 128 <= surface.height &&
-                covered(x,y) && covered(x+127,y) && covered(x,y+127) && covered(x+127,y+127)) {
-                auto* dst = pixels.data() + gpu::guest_surface_offset(surface, x, y);
-                for (size_t i = 0; i < 65536; i += 4) std::memcpy(dst + i, &color, 4);
-            } else {
-                for (auto row = y; row < std::min(y + 128, surface.height); ++row)
-                    for (auto col = x; col < std::min(x + 128, surface.width); ++col)
-                        if (covered(col, row))
-                            std::memcpy(pixels.data() + gpu::guest_surface_offset(surface, col, row), &color, 4);
+            const bool inclusive = b.y < a.y || (b.y == a.y && b.x > a.x);
+            const int64_t start = edge(a, b, {128, 256ll * y + 128}) - !inclusive;
+            const int64_t step = 256 * (a.y - b.y);
+            if (start < 0) {
+                if (step <= 0) return Span{};
+                const auto left = 1 + (-start - 1) / step;
+                if (left >= row.right) return Span{};
+                row.left = std::max(row.left, uint32_t(left));
+            } else if (step < 0) {
+                const auto right = 1 + start / -step;
+                if (right <= row.left) return Span{};
+                if (right < row.right) row.right = uint32_t(right);
             }
         }
+        return row;
+    };
+    const auto& offsets = gpu::realtime_detail::tile_offsets<4,128>();
+    const auto color = triangle.rgba;
+    const std::array<uint32_t,4> block{color,color,color,color};
+    auto* dst = pixels.data();
+    for (uint32_t y = 0; y < surface.height; y += 128) {
+        const auto count = std::min(128u, surface.height - y);
+        std::array<Span,128> rows;
+        Span full{0, surface.width}, any{surface.width, 0};
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto row = rows[i] = scan(y+i);
+            full.left = std::max(full.left, row.left);
+            full.right = std::min(full.right, row.right);
+            if (row.left < row.right) {
+                any.left = std::min(any.left, row.left);
+                any.right = std::max(any.right, row.right);
+            }
+        }
+        for (uint32_t x = 0; x < surface.width; x += 128, dst += 65536) {
+            if (x >= any.right || x + 128 <= any.left) continue;
+            if (count == 128 && x >= full.left && x + 128 <= full.right) {
+                for (size_t i = 0; i < 65536; i += 4) std::memcpy(dst + i, &color, 4);
+                continue;
+            }
+            // A 16-byte swizzle block contains four consecutive texels.
+            // Preserve both ends of every partial block and all tile padding.
+            for (uint32_t i = 0; i < count; ++i) {
+                auto col = std::max(x, rows[i].left);
+                const auto end = std::min(x + 128, rows[i].right);
+                if (col >= end) continue;
+                if (col % 4) {
+                    const auto n = std::min(4 - col % 4, end - col);
+                    std::memcpy(dst + offsets[i][(col-x)/4] + 4*(col%4), block.data(), 4*n);
+                    col += n;
+                }
+                for (; col + 4 <= end; col += 4)
+                    std::memcpy(dst + offsets[i][(col-x)/4], block.data(), 16);
+                if (col < end) std::memcpy(dst + offsets[i][(col-x)/4], block.data(), 4*(end-col));
+            }
+        }
+    }
 }
 
 // Packet and raster state are checked independently of the shader lowering.
