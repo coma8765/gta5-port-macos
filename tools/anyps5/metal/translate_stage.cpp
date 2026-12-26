@@ -191,9 +191,15 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
             }
             if (type == "sampled_image") {
                 const auto& image = shader_type.image;
-                if (image.dim != spv::Dim2D || image.ms)
-                    throw std::runtime_error("unsupported_metal_image_shape");
                 const auto& component = compiler.get_type(image.type);
+                const bool volume = stage == "fragment" && image.dim == spv::Dim3D &&
+                    !image.arrayed && !image.depth && image.sampled == 1 &&
+                    compiler.get_decoration(b.id, spv::DecorationDescriptorSet) == 0 &&
+                    compiler.get_decoration(b.id, spv::DecorationBinding) == 72 &&
+                    component.basetype == SPIRType::Float && component.width == 32 &&
+                    component.vecsize == 1 && component.columns == 1;
+                if ((image.dim != spv::Dim2D && !volume) || image.ms)
+                    throw std::runtime_error("unsupported_metal_image_shape");
                 if (image.arrayed) {
                     // The indexed producer declares one texture with array layers,
                     // independently of the number of plain 2D descriptors.
@@ -205,7 +211,7 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
                         throw std::runtime_error("unsupported_metal_image_shape");
                     found_array = true;
                 }
-                abi << R"(,"shape":")" << (image.arrayed ? "2d_array" : "2d")
+                abi << R"(,"shape":")" << (volume ? "3d" : image.arrayed ? "2d_array" : "2d")
                     << R"(","sample_scalar":")" << scalar_type(component) << '"';
             }
             abi << '}';

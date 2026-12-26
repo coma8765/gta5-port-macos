@@ -269,6 +269,21 @@ class IndexedPack(unittest.TestCase):
                                                 shape="2d_array", sample_scalar="float",
                                                 metal_index=4, needs_byte_size=False))
 
+    def test_volume_with_optional_plain_images(self):
+        self.image_pair(True)
+        self.fragment_bindings[2].update(binding=72, image_shape=4)
+        self.fragment_resources[2].update(binding=72, shape="3d")
+        for offset in (0, 1):
+            counts = indexed_pack.array_image("fragment", self.fragment_bindings[offset:])
+            self.assertEqual(counts, indexed_pack.array_image("fragment", self.fragment_resources[offset:], abi=True))
+            self.assertEqual(counts[72], 1)
+        self.fragment_resources[2]["metal_index"] = 1
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            indexed_pack.array_image("fragment", self.fragment_resources, abi=True)
+        self.fragment_bindings[2]["image_shape"] = 2
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            indexed_pack.array_image("fragment", self.fragment_bindings)
+
     def test_plain_images_keep_default_translation(self):
         self.image_pair(False)
         self.check_success()

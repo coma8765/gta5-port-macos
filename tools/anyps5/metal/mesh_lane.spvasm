@@ -1,0 +1,42 @@
+; Compile-only control. One SIMD group writes one point per lane.
+OpCapability Shader
+OpCapability MeshShadingEXT
+OpCapability GroupNonUniform
+OpExtension "SPV_EXT_mesh_shader"
+OpMemoryModel Logical GLSL450
+OpEntryPoint MeshEXT %main "main" %lane %positions %indices
+OpExecutionMode %main LocalSize 32 1 1
+OpExecutionMode %main OutputPoints
+OpExecutionMode %main OutputVertices 32
+OpExecutionMode %main OutputPrimitivesEXT 32
+OpDecorate %lane BuiltIn SubgroupLocalInvocationId
+OpDecorate %positions BuiltIn Position
+OpDecorate %indices BuiltIn PrimitivePointIndicesEXT
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%length = OpConstant %uint 32
+%one = OpConstant %float 1
+%pos = OpConstantComposite %vec %one %one %one %one
+%vertices = OpTypeArray %vec %length
+%points = OpTypeArray %uint %length
+%input = OpTypePointer Input %uint
+%outvec = OpTypePointer Output %vec
+%outindex = OpTypePointer Output %uint
+%outvertices = OpTypePointer Output %vertices
+%outpoints = OpTypePointer Output %points
+%lane = OpVariable %input Input
+%positions = OpVariable %outvertices Output
+%indices = OpVariable %outpoints Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpSetMeshOutputsEXT %length %length
+%i = OpLoad %uint %lane
+%v = OpAccessChain %outvec %positions %i
+OpStore %v %pos
+%p = OpAccessChain %outindex %indices %i
+OpStore %p %i
+OpReturn
+OpFunctionEnd

@@ -305,9 +305,12 @@ std::array<std::uint8_t, 8> export_mappings(const auto& draw, bool indexed = fal
         const auto number = (info >> 8u) & 7u;
         const auto swap = (info >> 11u) & 3u;
         // These are the supported observed render-target formats from the
-        // pinned DecodeColorFormat contract. All three use the default e4
+        // pinned DecodeColorFormat contract. These use the default e4
         // component mapping when CB_COLOR_INFO.SWAP is zero.
-        const bool known = (format == 10u && number == 0u) ||
+        // State.cpp DecodeColorFormatRaw case 6: native packed
+        // B10G11R11 float, with red in the low eleven bits.
+        const bool known = (indexed && format == 6u && number == 7u) ||
+                           (format == 10u && number == 0u) ||
                            (format == 5u && number == 7u) ||
                            (format == 12u && number == 7u);
         // DecodeColorFormatRaw: the UNORM 10:10:10:2 and alternate
