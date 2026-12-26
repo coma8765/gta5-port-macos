@@ -6,12 +6,13 @@ using namespace spv;
 using Words = std::vector<uint32_t>;
 enum class Case { valid, lane, other_bit, branch, leaked_mask, store, wrong_value,
                   debug_before_phi, debug_between_phis, loop, wrong_scope,
-                  split, high_escape, split_varying, uniform, varying_index, varying_branch, writable,
+                  retest, unrelated, split, high_escape, split_varying, uniform, varying_index, varying_branch, writable,
                   combined, combined_escape, helper_store, stalled_counter, reversed_loop,
                   wrong_bound, nested_call, second_wrong_value, leaked_any, imported_helper };
 
 Words fixture(Case c) {
     const bool combined=c>=Case::combined;
+    const bool retest=c==Case::retest || c==Case::unrelated;
     const bool split=c>=Case::split && c<=Case::split_varying;
     const bool uniform=c>=Case::uniform && !combined;
     Words w{0x07230203,0x00010300,0,200,0};
@@ -129,9 +130,15 @@ Words fixture(Case c) {
     emit(OpBranchConditional,{118,uniform?75u:24u,23});
     emit(OpLabel,{23});
     if (c==Case::store) emit(OpStore,{8,9});
+    if (retest) {
+        emit(OpGroupNonUniformBallot,{4,150,13,14});
+        emit(OpCompositeExtract,{2,151,150,0});
+        emit(OpBitwiseAnd,{2,152,c==Case::unrelated?103u:101u,151});
+        test(153,152);
+    }
     const bool debug=c==Case::debug_before_phi || c==Case::debug_between_phis;
     if (combined) emit(OpFunctionCall,{2,91,40});
-    emit(OpSelect,{2,25,c==Case::branch?14u:110u,combined?91u:10u,(c==Case::wrong_value || debug)?10u:9u});
+    emit(OpSelect,{2,25,c==Case::branch?14u:retest?159u:110u,combined?91u:10u,(c==Case::wrong_value || debug)?10u:9u});
     emit(OpBranch,{c==Case::loop?23u:24u});
     if (uniform) {
         emit(OpLabel,{75});
@@ -202,7 +209,7 @@ Words fixture(Case c) {
 int main() {
     for (auto c : {Case::lane,Case::other_bit,Case::branch,Case::leaked_mask,Case::store,
                    Case::wrong_value,Case::debug_before_phi,Case::debug_between_phis,
-                   Case::high_escape,Case::split_varying,Case::varying_index,Case::varying_branch,Case::writable,
+                   Case::unrelated,Case::high_escape,Case::split_varying,Case::varying_index,Case::varying_branch,Case::writable,
                    Case::loop,Case::wrong_scope,Case::combined_escape,Case::helper_store,
                    Case::stalled_counter,Case::reversed_loop,Case::wrong_bound,Case::nested_call,
                    Case::second_wrong_value,Case::leaked_any,Case::imported_helper}) {
@@ -211,7 +218,9 @@ int main() {
         if (bridge::simplify_vertex_vote(words) || words!=original)
             throw std::runtime_error("unsafe or partial vote rewrite");
     }
-    auto words=fixture(Case::uniform);
+    auto words=fixture(Case::retest);
+    if (!bridge::simplify_vertex_vote(words)) throw std::runtime_error("nested mask retest rejected");
+    words=fixture(Case::uniform);
     if (!bridge::simplify_vertex_vote(words)) throw std::runtime_error("uniform branch rejected");
     words=fixture(Case::split);
     if (!bridge::simplify_vertex_vote(words)) throw std::runtime_error("split mask rejected");

@@ -88,7 +88,7 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
         case OpLogicalNot: case OpVectorExtractDynamic: case OpVectorInsertDynamic:
         case OpFOrdGreaterThan: case OpFOrdGreaterThanEqual: case OpFOrdLessThan: case OpFOrdLessThanEqual:
         case OpFOrdNotEqual: case OpFUnordNotEqual: case OpConvertFToS:
-        case OpULessThanEqual:
+        case OpULessThanEqual: case OpFDiv: case OpConvertFToU:
         case OpSLessThan: case OpSNegate: case OpConvertUToF: return true;
         default: return false;
         }
@@ -164,7 +164,7 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
             break;
         case OpSwitch: if (a.size()==3) edge(a[2]); else immutable=false; break;
         case OpFunction: case OpFunctionCall: case OpFunctionParameter: case OpReturn: case OpReturnValue:
-        case OpNot: case OpFDiv: case OpConvertFToU:
+        case OpNot:
         case OpLoopMerge: case OpGroupNonUniformBallot: break;
         default: immutable=false; break;
         }
@@ -204,6 +204,7 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
         default: return false;
         }
     };
+    std::unordered_map<Id,Id> lane_masks;
     auto guard=[&](size_t start, Id predecessor) {
         if (!predecessor || start<2 || start+8>=code.size()) return false;
         const auto* p=code.data()+start;
@@ -229,13 +230,23 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
             } else if (is(a,OpLabel,2)) targets.insert(a[1]);
             else if ((a[0]&65535)==OpFunctionCall) {
                 if (a.size()<4 || !helper(a[3])) return false;
-            } else if (!pure(a)) return false;
+            } else if ((a[0]&65535)!=OpGroupNonUniformBallot && !pure(a)) return false;
         }
         std::unordered_map<Id,Id> inactive;
         auto fallback=[&](Id x){return inactive.contains(x)?inactive.at(x):x;};
+        // Nested exec-mask updates can retest a subset of the original
+        // mask. For this lane M=false implies (M & X)=false. Require the
+        // full self-bit pattern; all nested ballots, mask expressions and
+        // their uses must pass the same transactional rewrite below.
+        std::unordered_set<Id> subsets, disabled{active};
+        if (lane_masks.contains(active)) subsets.insert(lane_masks.at(active));
         for (size_t i=start+8; i<stop; ++i) {
             auto a=code[i];
-            if (is(a,OpSelect,6) && a[3]==active) inactive[a[2]]=fallback(a[5]);
+            if (is(a,OpBitwiseAnd,5) && (subsets.contains(a[3]) || subsets.contains(a[4])))
+                subsets.insert(a[2]);
+            if (i+6<stop && self(code.data()+i) && subsets.contains(code[i+2][4]))
+                disabled.insert(code[i+6][2]);
+            if (is(a,OpSelect,6) && disabled.contains(a[3])) inactive[a[2]]=fallback(a[5]);
             if ((a[0]&65535)==OpPhi && a.size()>=5) {
                 const auto x=fallback(a[3]);
                 bool same=true;
@@ -320,6 +331,7 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
         } else if (op==OpLoad && a.size()>=4 && a[3]==lane) {
             if (!main || i+6>=code.size() || !self(p) || !masks.contains(p[2][4])) return false;
             tested=true;
+            lane_masks.emplace(p[6][2],p[2][4]);
             copy(p[6][2],masks.at(p[2][4]));
             if (uniform.contains(masks.at(p[2][4]))) uniform.insert(p[6][2]);
             for (size_t j=0; j<6; ++j) hidden.insert(p[j][2]);
