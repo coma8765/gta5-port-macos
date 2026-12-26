@@ -657,7 +657,9 @@ int main() try {
         check(std::isfinite(services::fallback_math(nid, 1.f)), "scalar offer");
     check(services::fallback_math("RQXLbdT2lc4", 1.f) == 0.f &&
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
-    stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
+    stops("unsupported_float_math_arguments", [] { services::fallback_math("Q+xU11-h0xQ", -1.f); });
+    stops("unsupported_float_math_arguments", [] { services::fallback_math("ZE6RNL+eLbk", INFINITY); });
+    stops("unsupported_float_math_result", [] { services::fallback_math("8zsu04XNsZ4", 1000.f); });
     const auto actual = scoped_profile(nullptr);
     {
         const auto dep = std::ranges::find_if(actual.native_dependencies, [](const auto& item) {
@@ -1064,6 +1066,47 @@ int main() try {
     check(fallback_dispatch(kernel, engine->memory(), seed.value, seed,
                             {.rax = 42, .rdi = 0x100000000ull}, nullptr, nullptr, 0, &random) == 42 &&
           random.next() == 0 && independent.next() == 0x1851f42d, "srand width and session isolation");
+    for (std::string_view nid : {"RQXLbdT2lc4", "lhpd6Wk6ccs"}) {
+        auto b = seed;
+        const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offered != libc_dep->exports.end(), "missing scalar logarithm");
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offered->address;
+        constexpr uint64_t slot = slots + 3024;
+        constexpr uint32_t old_error = 17;
+        auto invoke = [&](uint64_t address) {
+            return fallback_dispatch(kernel, engine->memory(), b.value, b, {.rax=19}, nullptr,
+                                     engine.get(), math_thread, nullptr, 0, nullptr, nullptr, nullptr, address);
+        };
+        auto logarithm = [&](uint32_t input, uint32_t expected, uint32_t error = 17) {
+            engine->write(slot, std::bit_cast<std::array<uint8_t,8>>(0x1234567800000000ull | old_error));
+            engine->set_scalar_result(math_thread, std::bit_cast<float>(input));
+            check(invoke(slot) == 19 &&
+                  std::bit_cast<uint32_t>(engine->scalar_args(math_thread)[0]) == expected &&
+                  load<uint64_t>(*engine, slot) == (0x1234567800000000ull | error),
+                  "scalar logarithm ABI, result bits or guest errno");
+        };
+        const auto zero_error = nid == "RQXLbdT2lc4" ? 34u : old_error;
+        logarithm(0, 0xff800000, zero_error);
+        logarithm(0x80000000, 0xff800000, zero_error);
+        logarithm(0xbf800000, 0xffc00000, 33);
+        logarithm(0x80000001, 0xffc00000, 33);
+        logarithm(0xff800000, 0xffc00000, 33);
+        logarithm(0x7f800000, 0x7f800000);
+        logarithm(0x7fc12345, 0x7fc12345);
+        logarithm(0x7f812345, 0x7fc12345);
+        logarithm(0xffc12345, 0xffc12345, 33);
+        logarithm(0xff812345, 0xffc12345, 33);
+        logarithm(0x3f800000, 0);
+        engine->set_scalar_result(math_thread, -1.f);
+        stops("scoped_errno_write_denied", [&] { invoke(text); });
+        check(engine->scalar_args(math_thread)[0] == -1.f, "logarithm published after errno fault");
+        for (uint32_t bits : {1u, 0x3f000000u, 0x42c80000u, 0x7f7fffffu}) {
+            const auto x = std::bit_cast<float>(bits);
+            logarithm(bits, std::bit_cast<uint32_t>(nid == "RQXLbdT2lc4" ? std::log(x) : std::log10(x)));
+        }
+    }
     for (auto nid : {services::wcstod_nid, services::wcstof_nid}) {
         auto b = seed;
         const auto offered = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
