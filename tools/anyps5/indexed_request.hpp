@@ -433,7 +433,7 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         // State.cpp routes GS_EN through a mesh program even when the
         // primitive header has type 2. Never emit a plain vertex pair for it.
         std::optional<MeshConfiguration> mesh;
-        if (require_context(selected, 0x2d5u) & 0x20u) {
+        if (ps5::gpu::indexed_mesh_route(*draw)) {
             if (!packet.automatic && !ranges_path)
                 throw std::runtime_error("indexed_mesh_requires_stream");
             const auto m = ps5::gpu::indexed_mesh_plan(*draw);
@@ -450,12 +450,8 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             // The raw descriptor reads whole dwords, unlike the min/max
             // proof above. Its entire rounded view must also be captured.
             static_assert(MeshIndexBufferUserWord == 4);
-            const auto& words = vs_users.words;
-            const auto at = MeshIndexBufferUserWord;
-            if (words.size() < at + 4 || (words[at] | (Address(words[at+1]) << 32)) != packet.address ||
-                words[at+2] != ((packet.bytes + 3) & ~Address{3}) || words[at+3] != 0x31016facu)
-                throw std::runtime_error("invalid_mesh_index_descriptor");
-            ps5::gpu::resource_range(packet.address, words[at+2], snapshots);
+            const auto descriptor = ps5::gpu::indexed_mesh_index_descriptor(packet);
+            ps5::gpu::resource_range(packet.address, descriptor[2], snapshots);
         }
         const auto ps_users = ps5::gpu::graphics_users(*draw, false);
         const PairPrograms pair(vs, ps, vs_users.words, ps_users.words,
