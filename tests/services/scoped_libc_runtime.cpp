@@ -10,7 +10,12 @@ void check(bool ok, int line = __builtin_LINE()) {
 
 struct Memory final : cpu::GuestMemory {
     std::array<uint8_t, 8192> data{};
+    bool repeating_digit{};
     cpu::CopyResult read(uint64_t p, std::span<uint8_t> out) override {
+        if (repeating_digit && p >= data.size() && out.size() == 1) {
+            out[0] = '1';
+            return cpu::CopyResult::ok;
+        }
         if (p > data.size() || out.size() > data.size() - p) return cpu::CopyResult::unmapped;
         std::memcpy(out.data(), data.data() + p, out.size());
         return cpu::CopyResult::ok;
@@ -94,6 +99,41 @@ int main() {
     r.rdi=400; r.rsi=480;
     check(libc.number(m,r,false)==-12.75 && !word(480));
     check(libc.number(m,r,true)==-12.75 && word(480)==407);
+    // Only the necessary token lookahead is mapped. No terminating NUL.
+    auto parse = [&](const char* literal) {
+        const std::string_view text(literal);
+        r.rdi = m.data.size() - text.size();
+        std::memcpy(str(r.rdi), text.data(), text.size());
+        char* end{};
+        const auto expected = std::strtod(literal, &end);
+        errno = EDOM;
+        const auto actual = libc.number(m,r,true);
+        check(errno == EDOM && word(r.rsi) == r.rdi + uint64_t(end - text.data()));
+        check(std::bit_cast<uint64_t>(actual) == std::bit_cast<uint64_t>(expected));
+        check(std::bit_cast<uint64_t>(libc.number(m,r,false)) == std::bit_cast<uint64_t>(expected));
+    };
+    for (auto text : {" -1.5e2,", "0.0;", " +.5!", " -0e+/", "1.e-4:", "0x1.2p+3Z",
+                      "0X.EP-;", "0x;", "0x1p+,", "1e99999!", "1e-99999!", "x", " +.!",
+                      "-INFINITY", "inf!", "infinX", "nan!", "NaN(1 2)", "nan(payload)",
+                      "nan(a!)"}) {
+        parse(text);
+    }
+    set(480, uint64_t{123});
+    r.rdi=m.data.size()-1;
+    m.data.back()='1';
+    reject("invalid_libc_runtime_memory",[&]{libc.number(m,r,true);});
+    m.repeating_digit = true;
+    reject("libc_string_limit",[&]{libc.number(m,r,true);});
+    r.rdi=UINT64_MAX;
+    reject("invalid_libc_runtime_memory",[&]{libc.number(m,r,true);});
+    m.repeating_digit = false;
+    check(word(480)==123);
+    std::strcpy(str(400),"22;");
+    r.rdi=400;
+    m.denied=480;
+    reject("invalid_libc_runtime_memory",[&]{libc.number(m,r,true);});
+    m.denied=0;
+    check(word(480)==123);
     r.rdi=512; r.rsi=520;
     libc.trig(m,r,0);
     check(!word(512) && std::bit_cast<double>(word(520))==1);
