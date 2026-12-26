@@ -256,6 +256,44 @@ struct Cases {
         },left,right,scoped,packed,0);
     }
 
+    void divide_packed() {
+        constexpr uint32_t one=0x3f800000, two=0x40000000, half=0x3f000000;
+        constexpr uint32_t inf=0x7f800000, neg=0x80000000, nan=0x7fc12345;
+        auto pack=[](std::array<uint32_t,8> v) { return std::bit_cast<Lanes>(v); };
+        // Only the upper half raises exceptions: invalid, precision, overflow and divide by zero.
+        auto a=pack({one,neg|one,neg,one,0,one,0x7f7fffff,one});
+        auto b=pack({two,inf,one,nan,0,0x40400000,half,neg});
+        for (bool wide : {false,true}) {
+            const auto width=wide ? 32u : 16u;
+            const auto vex=uint8_t(wide ? 0xfc : 0xf8);
+            const auto flags=wide ? 0x2du : 0u;
+            const auto out=wide ? pack({half,neg,neg,nan,0xffc00000,0x3eaaaaab,inf,neg|inf})
+                                : pack({half,neg,neg,nan});
+            probe({0xc5,vex,0x5e,0xc1},a,b,scoped|2,out,flags);
+            const std::vector<uint8_t> mem{0xc5,vex,0x5e,0x44,0x0a,108};
+            probe(mem,a,b,scoped,out,flags,UINT64_MAX,3,{},width);
+            probe(mem,a,b,scoped,a,0,UINT64_MAX,3,"read_unmapped",width,true);
+            for (auto mode : {0x1d80,0x3f80})
+                probe({0xc5,vex,0x5e,0xc1},a,b,mode,a,0,UINT64_MAX,0,"unsupported_packed_float_mxcsr");
+        }
+        const std::vector<uint8_t> reg{0xc5,0xf8,0x5e,0xc1};
+        probe(reg,pack({0x80800000,3,one,nan}),pack({two,two,0xff812345,0xff812345}),0x1f80,
+              pack({0x80400000,2,0xffc12345,nan}),0x33);
+        probe(reg,pack({0x80800000,one,one,one}),pack({two,one,one,one}),0x9f80,
+              pack({neg,one,one,one}),0x30);
+        probe(reg,pack({one,neg|1,one,one}),pack({neg|1,one,one,one}),0x1fc0,
+              pack({neg|inf,neg,one,one}),4);
+        // Destination aliases the divisor in both operations.
+        probe({0xc5,0xfd,0x6f,0xd8,  // vmovdqa ymm3, ymm0
+               0xc5,0xfd,0x6f,0xd1,  // vmovdqa ymm2, ymm1
+               0xc5,0xe4,0x5e,0xd2,  // vdivps ymm2, ymm3, ymm2
+               0xc5,0xe0,0x5e,0xd2,  // vdivps xmm2, xmm3, xmm2
+               0xc5,0xfd,0x6f,0xc2}, // vmovdqa ymm0, ymm2
+              pack({one,two,neg|one,neg|two,one,one,one,one}),
+              pack({two,half,neg|two,neg|half,one,two,half,one}),
+              scoped,pack({two,half,neg|two,neg|half}),0);
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -304,6 +342,7 @@ int main(int argc, char** argv) try {
     cases.fused_double();
     cases.compare_packed();
     cases.blend_double();
+    cases.divide_packed();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());
