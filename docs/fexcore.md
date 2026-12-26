@@ -1062,3 +1062,5 @@ need not reduce clock reads by a factor of 500. Use
 `cpu.continuous_fex_deadline500` for boundary and fallback checks.
 
 See [the native loop bridge](fex-invert.md) for opt-in execution and replay verification and [N0](fex-n0.md) for private checked-block profiling.
+
+[Experimental static regions](fex-static-regions.md) describes the opt-in integer compiler, resident-state dispatch and live shadow checks.

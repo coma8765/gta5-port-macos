@@ -8,6 +8,9 @@
 #include "fex_edges.hpp"
 #include "fex_byte_add.hpp"
 #include "fex_invert_bridge.hpp"
+#ifdef PS5_FEX_STATIC_HEADER
+#include "fex_static_regions.hpp"
+#endif
 #include "fex_checked_plan.hpp"
 #include "fex_goal30.hpp"
 #include "fex_state.hpp"
@@ -686,6 +689,9 @@ struct FexExecutor::Impl {
     }();
     bool dirty_gprs{};
     std::unique_ptr<invert::Bridge> inversion;
+#ifdef PS5_FEX_STATIC_HEADER
+    std::unique_ptr<ps5::cpu::aot::Bridge> regions;
+#endif
     bool byte_sums{};
     uint64_t sum_chunks{};
     // Advisory YMM input masks only. Even a collision or changed code can
@@ -1265,6 +1271,26 @@ struct FexExecutor::Impl {
                 imported = true;
             }
             uint64_t limit = until_slice ? until_slice : std::min(dispatch_limit, r.remaining);
+#ifdef PS5_FEX_STATIC_HEADER
+            if (regions && !retries && !r.gpu_pending && !(flags & 0x40100)) {
+                const auto begin = detailed_timing ? mach_absolute_time() : 0;
+                bool executed = false;
+                if (const auto* region = regions->find(memory, r.pc)) {
+                    auto current = ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0);
+                    const auto n = regions->execute(*region, memory, cpu.gregs, current, r.pc,
+                                                    limit, r.stop, r.service, r.cancelled);
+                    if (n && regions->shadow) limit = n;
+                    else if (n) {
+                        ctx->SetFlagsFromCompactedEFLAGS(thread, current);
+                        native += n;
+                        r.remaining -= n;
+                        executed = true;
+                    }
+                }
+                if (detailed_timing) regions->ticks += mach_absolute_time() - begin;
+                if (executed) continue;
+            }
+#endif
             const bool in_loop = inversion && inversion->candidate(r.pc, code);
             if (in_loop && inversion->mode != invert::Bridge::profile && !retries &&
                 !r.gpu_pending && !(flags & 0x40100) && r.stop - inversion->head >= invert::width &&
@@ -1292,7 +1318,11 @@ struct FexExecutor::Impl {
                 }
                 if (detailed_timing) bridge.ticks += mach_absolute_time() - begin;
             }
-            if (byte_sums && !retries && limit >= byte_add::cost && !r.gpu_pending &&
+            if (byte_sums && !retries &&
+#ifdef PS5_FEX_STATIC_HEADER
+                !(regions && regions->verifying()) &&
+#endif
+                limit >= byte_add::cost && !r.gpu_pending &&
                 !(flags & 0x40100) && r.pc < (1ULL << 47)) {
                 // A poll can land anywhere in the loop. Let FEX execute
                 // the exact suffix before considering a complete chunk.
@@ -1363,6 +1393,12 @@ struct FexExecutor::Impl {
             if (retired) retries = 0;
 
             const auto trap = frame.SynchronousFaultData.TrapNo;
+#ifdef PS5_FEX_STATIC_HEADER
+            if (regions && regions->verifying())
+                regions->verify(memory, retired, cpu.rip, cpu.gregs,
+                                ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0),
+                                r.stop, r.service, trap == 14 || std::atomic_ref(r.cancelled).load());
+#endif
             if (in_loop) {
                 ++inversion->calls;
                 inversion->fex_ticks += ticks;
@@ -1532,6 +1568,15 @@ struct FexExecutor::Impl {
 #endif
     explicit Impl(FexMemory& m, bool ahead) : memory(m), aot(ahead) {
         static ConfigLifetime config;
+        const auto* region_mode = std::getenv("PS5_FEX_EXPERIMENT_REGIONS");
+        if (region_mode && *region_mode && std::string_view(region_mode) != "0") {
+#if defined(PS5_FEX_STATIC_HEADER) && defined(FEXCORE_CHECKED_FRONTEND_V1)
+            if (!continuous_requested() || ahead) throw std::invalid_argument("static_requires_checked_jit");
+            regions = std::make_unique<ps5::cpu::aot::Bridge>(region_mode);
+#else
+            throw std::invalid_argument("static_header_unavailable");
+#endif
+        }
         if (continuous_requested() && !ahead) {
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
 #ifdef FEXCORE_CHECKED_ENTRYPAIR30_V1
@@ -1622,6 +1667,14 @@ struct FexExecutor::Impl {
 #endif
                 inversion = std::make_unique<invert::Bridge>(mode);
             }
+#ifdef PS5_FEX_STATIC_HEADER
+            if (regions && (!primary_execution || inversion ||
+                (training && std::string_view(training) == "1")))
+                throw std::invalid_argument("conflicting_static_mode");
+#ifdef FEXCORE_N0_TRACE
+            if (regions && hooks.n0) throw std::invalid_argument("conflicting_n0_static_mode");
+#endif
+#endif
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
             banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
             const auto* dirty = std::getenv("PS5_FEX_DIRTY_GPRS");
@@ -1758,6 +1811,10 @@ struct FexExecutor::Impl {
             std::fprintf(stderr, "FEX_CHEAP_ENTRY %llu\n", hooks.run.CheapEntrySites);
 #endif
         if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING_SKIPPED_RUNS %llu\n", dispatches);
+#ifdef PS5_FEX_STATIC_HEADER
+        if (regions) std::fprintf(stderr, "FEX_STATIC_TOTAL %llu %llu %llu\n",
+                                  regions->chunks, regions->charges, regions->checks);
+#endif
         if (inversion) std::fprintf(stderr, "FEX_INVERT_TOTAL %llu %llu %llu\n",
                                     inversion->chunks, inversion->charges, inversion->checks);
         if (byte_sums) std::fprintf(stderr, "FEX_BYTE_ADD chunks=%llu\n", sum_chunks);
@@ -1947,6 +2004,9 @@ void FexExecutor::frame(uint64_t sequence) {
 #ifdef FEXCORE_N0_TRACE
     if (x.hooks.n0) x.hooks.n0->frame(sequence);
 #endif
+#ifdef PS5_FEX_STATIC_HEADER
+    if (x.regions) x.regions->report(sequence, ticks_to_ns(x.regions->ticks));
+#endif
     if (x.inversion) x.inversion->report(sequence, ticks_to_ns(x.inversion->ticks),
                                          ticks_to_ns(x.inversion->fex_ticks));
     x.report(std::to_string(sequence));
@@ -1996,6 +2056,9 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #endif
 #ifdef FEXCORE_CHECKED_POLL_SHARE_V1
         if (x.hooks.run.SharePollAddress()) settings |= uint64_t{1} << 40;
+#endif
+#ifdef PS5_FEX_STATIC_HEADER
+        if (x.regions) throw std::invalid_argument("static_plan_unsupported");
 #endif
         if (x.inversion) throw std::invalid_argument("invert_plan_unsupported");
         if (x.byte_sums) settings |= uint64_t{1} << 35;
