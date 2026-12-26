@@ -111,7 +111,7 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
             std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b), mxcsr));
     } else if (op[2] == 0x58) {
         auto left = std::bit_cast<uint32_t>(a), right = std::bit_cast<uint32_t>(b);
-        const bool modes = prepare_scoped_ss(scoped_add, mxcsr, left, right);
+        const bool modes = prepare_scoped_fp(scoped_add, mxcsr, left, right);
         auto ordinary = [](uint32_t x) {
             x &= 0x7fffffffu;
             return !x || (x >= 0x00800000u && x < 0x7f800000u);
@@ -122,7 +122,7 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
             uint32_t sum = 0x3f800000;
             if (!fma213_nonfinite(sum, left, right, mxcsr, 0u, 0u) &&
                 !fused_scalar(sum, left, right, mxcsr)) return false;
-            if (modes) finish_scoped_ss(sum, mxcsr, original);
+            if (modes) finish_scoped_fp(sum, mxcsr, original);
             result[0] = std::bit_cast<float>(sum);
         } else {
             result[0] = a + b;
