@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "scoped_thread_exit.hpp"
 #include "services/fallback_kernel.hpp"
 #include "services/scoped_posix.hpp"
 #include "services/scoped_thread_attrs.hpp"
@@ -18,7 +19,7 @@ namespace ps5::runtime::live_profile {
 class ScopedWorkers {
 public:
     static constexpr unsigned max_workers = services::scoped_worker_limit;
-    static constexpr uint64_t return_trap = callbacks + 2;
+    static constexpr uint64_t return_trap = ScopedThreadExit::return_trap;
     struct Worker {
         unsigned thread{};
         uint64_t fs{}, bottom{}, top{};
@@ -48,10 +49,7 @@ private:
     unsigned created{};
 
     bool executable(uint64_t entry) const {
-        return entry && entry >= image.bias && std::ranges::any_of(image.module.segments, [&](auto& s) {
-            return (s.flags & 3) == 1 && entry - image.bias >= s.vaddr &&
-                   entry - image.bias - s.vaddr < s.filesz;
-        });
+        return ScopedThreadExit::executable(image, entry);
     }
 
 public:
@@ -75,7 +73,7 @@ public:
                 throw std::runtime_error("invalid_worker_tls_template");
         }
         // prepare_scoped_entry owns the immutable RX callback page.
-        engine.write(return_trap, std::array<uint8_t, 1>{0xcc});
+        ScopedThreadExit::install(engine);
     }
 
     // AnyPS5 7251c7a8 Pthread/src/Thread.cpp:73,302-319,1424-1455.

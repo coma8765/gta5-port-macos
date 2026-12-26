@@ -23,6 +23,7 @@ struct Batch2 {
     using Regs = cpu::Registers;
     using Id = std::string_view;
     static constexpr size_t limit = 1 << 20;
+    static constexpr Id thread_exit_nid = "BKSCW2bCACA";
     template<class A> void checkpoint(A&) {}
 
     static bool accepts(Id module, Id library, Id nid) noexcept {
@@ -33,7 +34,7 @@ struct Batch2 {
             "3m2ro+Di+Ck", // nextafterf
             "Nmtr628eA3A", // _ZSt14_Random_devicev
             "HNnWdT43ues", // swscanf
-            "BKSCW2bCACA", // __cxa_thread_atexit
+            thread_exit_nid, // __cxa_thread_atexit
             "RePA3bDBJqo", // erff
             "q0F6yS-rCms", // strcspn
             "YNzNkJzYqEg", // strncpy_s
@@ -512,7 +513,7 @@ struct Batch2 {
         if (nid=="HNnWdT43ues" || nid=="24m4Z4bUaoY") return scan(m,r,nid=="HNnWdT43ues");
         if (nid=="5bBacGLyLOs" || nid=="fiiNDnNBKVY") return calendar(m,r,nid=="fiiNDnNBKVY");
         if (nid=="Av3zjWi64Kw") return format_time(m,r);
-        if (nid=="BKSCW2bCACA") throw std::runtime_error("unsupported_thread_exit_destructors");
+        if (nid==thread_exit_nid) throw std::runtime_error("thread_exit_requires_context");
         if (nid=="Uq5K8tl8I9U") throw std::runtime_error("unsupported_guest_classic_locale");
         if (nid=="NU-T4QowTNA") throw std::runtime_error("unsupported_libc_invalid_argument");
         if (nid=="3QIPIh-GDjw") throw std::runtime_error("unsupported_guest_rewind_stream");

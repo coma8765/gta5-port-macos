@@ -1,4 +1,5 @@
 #include "scoped_schedule.hpp"
+#include "scoped_thread_exit.hpp"
 #include "scoped_providers.hpp"
 #include "checkpoint/archive.hpp"
 
@@ -96,8 +97,9 @@ int main() try {
               exit.state.rip == ScopedWorkers::return_trap + 1 && exit.state.rsp == worker.top &&
               exit.state.fs == worker.fs && exit.state.rax == arg && read(arg) == seed &&
               read(worker.fs - 8) == arg, "worker failed to return");
+        return exit.state;
     };
-    run(first, r.rcx);
+    const auto first_return = run(first, r.rcx);
     check(!attrs.dispatch(ids[10], memory, {.rdi = slot, .rsi = 1}), "set detached");
     const auto old_arg = r.rcx;
     r.rdi += 8;
@@ -109,8 +111,73 @@ int main() try {
           second.detached && second.fs != first.fs &&
           second.thread != first.thread && second.bottom > first.top && read(r.rdi) == second.fs,
           "worker identities");
-    run(second, r.rcx);
+    const auto second_return = run(second, r.rcx);
     check(read(first.fs - 8) == old_arg && read(data) == 0, "shared TLS");
+    auto expect = [](auto call, std::string_view reason) {
+        try { call(); } catch (const std::runtime_error& e) {
+            if (e.what() == reason) return;
+            throw;
+        }
+        throw std::runtime_error("expected failure");
+    };
+    // Reuse the guest function as a destructor. Its stores reveal the order,
+    // argument and TLS identity, and its return value must not replace the join result.
+    ScopedThreadExit exits, second_exits;
+    constexpr auto a = data + 1024, b = a + 8, c = b + 8;
+    auto add = [&](ScopedThreadExit& queue, uint64_t arg) {
+        check(!queue.add(image, {.rdi = text, .rsi = arg, .rdx = data}), "exit registration");
+    };
+    add(exits, a);
+    add(second_exits, c);
+    for (const auto addr : std::array<uint64_t, 4>{0, text + code.size(), data, UINT64_MAX})
+        expect([&] { exits.add(image, {.rdi = addr}); }, "invalid_thread_exit_target");
+    add(exits, b);
+    check(exits.size() == 2 && second_exits.size() == 1 && !exits.active() &&
+          !read(a) && !read(b) && !read(c), "registration had side effects");
+    auto begin = [&](ScopedThreadExit& queue, const auto& worker, const auto& state) {
+        return queue.begin(*engine, worker.thread, state, worker.bottom, worker.top, state.rax);
+    };
+    auto step = [&](ScopedThreadExit& queue, const auto& worker, uint64_t arg) {
+        const auto event = engine->run(worker.thread, 64,
+            std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        check(event.reason == cpu::Reason::service && event.trap_pc == ScopedThreadExit::stop &&
+              event.state.fs == worker.fs && read(worker.fs - 8) == arg && read(arg) == seed,
+              "destructor did not return on its owning thread");
+        return queue.resume(*engine, worker.thread, event.state);
+    };
+    check(begin(exits, first, first_return) && exits.active(), "exit callbacks did not start");
+    checkpoint::Archive archive;
+    expect([&] { exits.checkpoint(archive); }, "checkpoint_pending_thread_exit");
+    expect([&] { begin(exits, first, first_return); }, "recursive_thread_exit");
+    expect([&] { exits.resume(*engine, second.thread, second_return); }, "invalid_thread_exit_return");
+    check(!step(exits, first, b) && !read(a) && !read(c), "exit order");
+    check(begin(second_exits, second, second_return) && step(second_exits, second, c) == second_return.rax &&
+          !second_exits.active() && read(first.fs - 8) == b, "exit queue leaked across threads");
+    check(step(exits, first, a) == first_return.rax && !exits.active() && !exits.size() &&
+          !begin(exits, first, first_return), "exit callbacks repeated or changed result");
+    ScopedThreadExit full;
+    for (unsigned i = 0; i < ScopedThreadExit::limit; ++i) add(full, a);
+    expect([&] { add(full, a); }, "thread_exit_limit");
+
+    // A pthread_exit import has a RET after the service trap. It must enter
+    // the same trampoline without returning to the abandoned caller.
+    constexpr auto exit_pc = text + 96, object = data + 1056;
+    engine->write(exit_pc, std::array<uint8_t, 2>{0xcc, 0xc3});
+    auto explicit_worker = second;
+    explicit_worker.thread = engine->create({.rip = exit_pc, .rsp = second.top - 8, .fs = second.fs});
+    const auto exit_request = engine->run(explicit_worker.thread, 4,
+        std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    check(exit_request.reason == cpu::Reason::service && exit_request.trap_pc == exit_pc, "pthread_exit entry");
+    add(second_exits, object);
+    auto enter = [&](const cpu::Registers& state) {
+        return second_exits.begin(*engine, explicit_worker.thread, state,
+                                  second.bottom, second.top, 42, true);
+    };
+    auto forged = exit_request.state;
+    forged.rip = exit_pc;
+    expect([&] { enter(forged); }, "invalid_thread_exit_entry");
+    check(enter(exit_request.state) && step(second_exits, explicit_worker, object) == 42,
+          "pthread_exit callback return");
     // Park a live parent on a join. The following INT3 is observable only
     // once its saved event completes, even though the child ran in between.
     constexpr auto parent_pc = text + 128, parent_fs = data + 256;
@@ -126,7 +193,7 @@ int main() try {
                            runtime::Trap{ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1}};
     const auto pending = schedule.next(traps);
     check(pending.thread == parent && pending.exit.trap_pc == parent_pc, "parent did not enter");
-    schedule.select(pending);
+    add(schedule.select(pending).exits, a);
     check(!schedule.delay(pending, 33, 0), "zero sleep parked");
     const auto before_sleep = std::chrono::steady_clock::now();
     check(schedule.delay(pending, 33, 1000) && !session.has_runnable(), "timer did not park");
@@ -141,10 +208,12 @@ int main() try {
         struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
         auto visit = [&](auto& ar) { ar(schedule, workers); };
         checkpoint::Archive{}.save(path, {}, visit);
+        add(schedule.select(pending).exits, b);
         const auto first_try = schedule.next(traps);
         check(first_try.thread == parent && first_try.exit.trap_pc == parent_pc, "wrong parked call");
         schedule.validate(caller);
         checkpoint::Archive{}.load(path, {}, visit);
+        check(schedule.select(pending).exits.size() == 1, "pending destructor checkpoint");
     };
     check_retry(33);
     std::atomic_bool stop{true};
@@ -177,13 +246,6 @@ int main() try {
           read(data + 464) == 0xfff, "published kernel affinity");
     r.rsi = 0;
     r.r8 = UINT64_MAX;
-    auto expect = [](auto call, std::string_view reason) {
-        try { call(); } catch (const std::runtime_error& e) {
-            if (e.what() == reason) return;
-            throw;
-        }
-        throw std::runtime_error("expected failure");
-    };
     constexpr auto result = data + 400;
     auto join = [&] { return schedule.join(memory, parent_fs, third.fs, result); };
     auto kernel_join = [&](uint64_t target) {
@@ -206,7 +268,13 @@ int main() try {
     check(child.thread == third.thread && child.exit.trap_pc == ScopedWorkers::return_trap &&
           schedule.select(child).error_slot == data + 324 && !read(result) && read(child_arg) == seed,
           "parked parent advanced");
-    schedule.finish(child.thread, child.exit.state.rax);
+    auto& pending_exits = schedule.select(child).exits;
+    add(pending_exits, a);
+    expect([&] { schedule.finish(child.thread, child.exit.state.rax); }, "worker_destructors_pending");
+    check(begin(pending_exits, third, child.exit.state), "joined worker exit callback");
+    const auto saved_result = step(pending_exits, third, a);
+    check(saved_result == child_arg && !read(result), "early worker result publication");
+    schedule.finish(child.thread, *saved_result);
     check(schedule.join(memory, fourth.fs, third.fs, result) == 45 && !read(result),
           "completed result stolen from parked joiner");
     check_retry(42);

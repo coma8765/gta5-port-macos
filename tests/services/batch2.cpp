@@ -167,7 +167,7 @@ int main() {
 #else
     reject("Nmtr628eA3A","unsupported_offline_random_device_entropy");
 #endif
-    reject("BKSCW2bCACA","unsupported_thread_exit_destructors");
+    reject("BKSCW2bCACA","thread_exit_requires_context");
     reject("Uq5K8tl8I9U","unsupported_guest_classic_locale");
     reject("NU-T4QowTNA","unsupported_libc_invalid_argument");
     reject("3QIPIh-GDjw","unsupported_guest_rewind_stream");
