@@ -1,4 +1,5 @@
 #include "../../experiments/gpu/indexed_execution.hpp"
+#include "../../experiments/gpu/indexed_htile_fill.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -109,7 +110,58 @@ void queue_pair(bool acquire) {
     check(c.resources[4].bytes.front()==0xaa && c.resources[5].bytes.front()==0xbb);
 }
 
+void htile_producer() {
+    auto c = fixture();
+    constexpr Word records = 8192, bytes = records*4;
+    c.commands.words.resize(31);
+    c.commands.words[20] = records;
+    c.commands.words[27] = records/64;
+    c.resources[4].bytes.resize(bytes,0xaa);
+    c.resources[6].bytes.assign(16,0);
+    std::vector<Snapshot> memory;
+    for (const auto& r : c.resources) memory.push_back({r.address,r.bytes});
+    const auto q = CommandReducer{}.reduce_indexed({c.commands.words,memory},c.commands.address);
+    const IndexedComputeAccess read{{cb0,16u<<16,1,0x4dfac},true,false,true};
+    const IndexedComputeAccess write{{dst0,4u<<16,records,0x14204},false,true};
+    const std::vector<IndexedGridProof> proofs{{26,{read,write},{},{},c.commands.address}};
+    const std::vector<Resource> committed{{dst0,std::vector<uint8_t>(bytes)}};
+    const auto result = indexed_htile_fill(c,q,committed,proofs);
+    check(result && result->address==dst0 && result->bytes==bytes);
+    auto reject = [&](auto mutate) {
+        auto capture=c;
+        auto queue=q;
+        auto writes=committed;
+        auto proof=proofs;
+        mutate(capture,queue,writes,proof);
+        check(!indexed_htile_fill(capture,queue,writes,proof));
+    };
+    reject([](auto& c,auto&,auto&,auto&){c.resources[6].bytes[0]=1;});
+    reject([](auto& c,auto&,auto&,auto&){c.resources[1].bytes[0]^=1;});
+    reject([](auto& c,auto&,auto&,auto&){--c.commands.words[27];});
+    reject([](auto&,auto&,auto& w,auto&){w.front().bytes.back()=1;});
+    reject([](auto&,auto&,auto& w,auto&){w.front().bytes.pop_back();});
+    reject([](auto&,auto&,auto& w,auto&){w.clear();});
+    for (auto address : {cb0,ac,ah,dst0+4})
+        reject([&](auto&,auto&,auto& w,auto&){w.push_back({address,{0,0,0,0}});});
+    reject([](auto&,auto&,auto&,auto& p){p.clear();});
+    reject([](auto&,auto&,auto&,auto& p){++p.front().segment;});
+    reject([](auto&,auto&,auto&,auto& p){++p.front().offset;});
+    reject([](auto&,auto&,auto&,auto& p){p.front().accesses[0].written=true;});
+    reject([](auto&,auto&,auto&,auto& p){p.front().accesses[1].descriptor[2]++;});
+    reject([](auto&,auto& q,auto&,auto&){q.steps.push_back(IndexedDrawStep{});});
+    reject([](auto&,auto& q,auto&,auto&){q.steps.push_back(SyncStep{SyncStep::release,31,8,dst0});});
+    reject([](auto&,auto& q,auto&,auto& p){
+        auto later = std::get<GridStep>(q.steps.front());
+        later.offset = 31;
+        q.steps.push_back(later);
+        auto duplicate = p.front();
+        duplicate.offset = 31;
+        p.push_back(duplicate);
+    });
+}
+
 int main() {
+    htile_producer();
     queue_pair(true);
     queue_pair(false);
     const auto c = fixture();
