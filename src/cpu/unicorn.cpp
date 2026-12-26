@@ -630,8 +630,8 @@ private:
         case 2:
             switch (opcode) {
             case 0x28: return (op[2] & 3) == 1; // VPMULDQ
-            case 0x2c: case 0x2e: return (op[2] & 3) == 1; // VMASKMOVPS
-            case 0x8c: case 0x8e: return (op[2] & 0x83) == 1; // VPMASKMOVD
+            case 0x2c: case 0x2d: case 0x2e: case 0x2f: // VMASKMOVPS/PD
+            case 0x8c: case 0x8e: return (op[2] & 3) == 1; // VPMASKMOVD/Q
             case 0x00: case 0x0c: case 0x0d: case 0x0e: case 0x0f: case 0x13: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x29: case 0x2b:
             case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
             case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
