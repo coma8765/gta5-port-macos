@@ -160,6 +160,7 @@ struct IndexedBatchItem {
     const IndexedDrawStep* draw;
     Address segment;
     size_t ordinal;
+    std::optional<BufferRange> current_fill{};
 };
 struct IndexedPassResult {
     std::vector<Resource> writes;

@@ -68,7 +68,8 @@ public:
     // and obtains indirect descriptors only after the producer has signaled.
     bool execute(cpu::Engine& engine, const services::ScopedMap& mappings,
                  const services::ScopedVm& vm, const services::ScopedShader& shaders,
-                 ScopedVideo& video, auto&& owned, auto&& clock, bool resume) const {
+                 ScopedVideo& video, auto&& owned, auto&& clock, bool resume,
+                 std::optional<Range>* depth_fill = nullptr) const {
         const bool signaled = ready(engine,mappings);
         if (resume && !signaled) throw std::runtime_error("stale_scoped_compute_wait");
         verify_scoped_offscreen_programs(engine,shaders,capture,gpu::IndexedQueue{{plan.grid}},owned);
@@ -126,6 +127,9 @@ public:
             for (size_t i=6; i<plan.effects.size(); ++i) release(plan.effects[i]);
         }
         journal.commit();
+        // A deferred grid resolves its indirect targets only after the wait.
+        // Include every committed row, metadata key and completion label.
+        if (depth_fill && *depth_fill && journal.touches(**depth_fill)) depth_fill->reset();
         return signaled;
     }
 };

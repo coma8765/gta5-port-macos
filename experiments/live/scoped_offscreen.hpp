@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_history.hpp"
+#include "../gpu/indexed_htile_fill.hpp"
 #include "services/counter.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_stream.hpp"
@@ -137,9 +138,10 @@ auto scoped_host_replay(ScopedShaderRequests* requests, Render&& render,
 inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned,
-        const services::ScopedVm& vm, const ScopedRegisterHistory& history, const char* store,
+        const services::ScopedVm& vm, ScopedRegisterHistory& history, const char* store,
         auto&& counter, bool& presented, bool* varied, gpu::IndexedPresentation* display_request,
-        const char* capture_dir = nullptr, ScopedShaderRequests* requests = nullptr) try {
+        const char* capture_dir = nullptr, ScopedShaderRequests* requests = nullptr,
+        std::optional<gpu::BufferRange> previous_fill = {}) try {
     const bool direct = direct_indexed_display(capture.commands.words);
     const auto* registration = video.registration(1);
     if (!registration) throw std::runtime_error("missing_offscreen_display_bounds");
@@ -306,10 +308,14 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         if (!gpu::standalone_indexed_grid(queue)) throw std::runtime_error("unsupported_offscreen_compute");
     } else require_pack(chained);
     auto result = scoped_host_replay(requests, [&] {
-        return gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
+        return gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan,0,previous_fill);
     });
-    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,
-                                   &history,result.proofs,nullptr,chained ? &plan : nullptr,result.occlusion);
+    const auto next_fill = !chained && extended ?
+        gpu::indexed_htile_fill(capture,queue,result.writes,result.proofs) : std::nullopt;
+    const auto retired = commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,
+                                   &history,result.proofs,nullptr,chained ? &plan : nullptr,result.occlusion,previous_fill);
+    history.depth_fill = next_fill;
+    return retired;
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);
 }

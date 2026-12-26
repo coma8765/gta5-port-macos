@@ -71,7 +71,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         std::span<const gpu::IndexedGridProof> proofs = {},
         const gpu::OfflineDisplay* scanout = nullptr,
         const gpu::IndexedSegments* submitted_plan = nullptr,
-        std::span<const gpu::IndexedVisibility> occlusion = {}) {
+        std::span<const gpu::IndexedVisibility> occlusion = {},
+        std::optional<gpu::BufferRange> previous_fill = {}) {
     using gpu::Address;
     using gpu::Word;
     auto require = [](bool ok) {
@@ -260,6 +261,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     gpu::IndexedGridHazards hazards;
     std::vector<gpu::BufferRange> eud_inputs, specialized_inputs;
     std::set<Address> compute_images, compute_buffers, tiled_colors, tiled_keys;
+    const auto current_fill = chained || scanout ? std::nullopt :
+        gpu::indexed_batch_fill(reduced.segments.front().queue,previous_fill);
     bool pending = false, pending_compute = false, drawn = false;
     const gpu::IndexedDrawStep* adjacent = nullptr;
     for (size_t part = 0; part < reduced.segments.size(); ++part)
@@ -343,7 +346,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             if (geometry) {
                 require(!scanout && !reduced.flip);
                 has_geometry = true;
-                const auto pass = gpu::indexed_geometry_pass(*draw,bindings);
+                const auto pass = gpu::indexed_geometry_pass(*draw,bindings,current_fill);
                 // The final journal can include unrelated dispatches. Check
                 // this pass's exact DCC and HTILE replacements against the
                 // paused originals before authorizing any plane for writing.

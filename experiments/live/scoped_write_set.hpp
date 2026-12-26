@@ -392,6 +392,12 @@ public:
         append(address, std::bit_cast<std::array<uint8_t, 4>>(value), true);
     }
 
+    bool touches(gpu::BufferRange range) const noexcept {
+        for (const auto& w : writes)
+            if (overlaps(w.address,w.size,range.address,range.bytes)) return true;
+        return false;
+    }
+
     void commit() {
         begin();
         for (const auto& plane : split_offscreen)

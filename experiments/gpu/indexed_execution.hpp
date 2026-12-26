@@ -128,12 +128,35 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
     return tail;
 }
 
+// One contiguous geometry batch may inherit an exact clear from the
+// preceding submission. The consuming queue cannot contain a grid or
+// a second encoder. The journal repeats this check on its own reduction.
+inline std::optional<BufferRange> indexed_batch_fill(const IndexedQueue& queue,
+        std::optional<BufferRange> previous) {
+    if (!previous) return {};
+    const IndexedDrawStep* first = nullptr;
+    bool closed = false;
+    for (const auto& step : queue.steps) {
+        if (std::holds_alternative<GridStep>(step)) return {};
+        if (const auto* draw = std::get_if<IndexedDrawStep>(&step)) {
+            if (closed || draw->occlusion_address || !indexed_geometry_route(*draw) ||
+                (first && !same_indexed_attachment(*first,*draw))) return {};
+            if (!first) first = draw;
+        } else if (first) closed = true;
+    }
+    if (!first) return {};
+    const auto db = indexed_geometry_layout(*first).depth;
+    if (db.htile.address != previous->address || db.htile.bytes != previous->bytes) return {};
+    return previous;
+}
+
 // All shader snapshots borrow the initial
 // submission. A new version becomes visible only after a global acquire.
 // Queue-label effects and presentation are separate submitter obligations.
 inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
                                                auto&& render, const IndexedSegments* plan = nullptr,
-                                               const IndexedGridRenderer& dispatch = {}, Address display_address = 0) {
+                                               const IndexedGridRenderer& dispatch = {}, Address display_address = 0,
+        std::optional<BufferRange> previous_fill = {}) {
     IndexedExecution out;
     std::vector<Snapshot> memory;
     for (const auto& resource : input.resources) memory.push_back({resource.address,resource.bytes});
@@ -203,6 +226,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     auto locate = [&](size_t i) {
         return chained ? chain[i] : Located{input.commands.address,&queue.steps[i]};
     };
+    const auto current_fill = chained || display_address ? std::nullopt : indexed_batch_fill(queue,previous_fill);
     IndexedDisplayTail tail;
     if (display_address || (plan && plan->repeated_wait)) {
         if (!plan || !dispatch) throw Error{"invalid_indexed_display_tail",0};
@@ -353,7 +377,10 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             // single encoder. No synchronization or compute step is crossed.
             std::vector<IndexedBatchItem> batch{{&draw,location.segment,ordinal++}};
             std::optional<IndexedGeometryPass> geometry;
-            if (!query && indexed_geometry_route(draw)) geometry = indexed_geometry_pass(draw,memory);
+            if (!query && indexed_geometry_route(draw)) {
+                geometry = indexed_geometry_pass(draw,memory,current_fill);
+                batch.front().current_fill = current_fill;
+            }
             while (i+1 < count) {
                 const auto following = locate(i+1);
                 auto next = std::get_if<IndexedDrawStep>(following.step);
@@ -538,7 +565,8 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
 // paused live execution. Legacy single pairs use no stream position.
 inline IndexedExecution replay_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
         std::span<const uint8_t> identity, const std::filesystem::path& pack, bool extended,
-        const IndexedSegments* plan = nullptr, Address display_address = 0) {
+        const IndexedSegments* plan = nullptr, Address display_address = 0,
+        std::optional<BufferRange> previous_fill = {}) {
     IndexedGridRenderer dispatch;
     if (!extended && plan && (plan->segments.size() > 1 || plan->repeated_wait))
         throw Error{"missing_indexed_stream_position",0};
@@ -558,6 +586,6 @@ inline IndexedExecution replay_indexed_passes(const SubmissionCapture& input, co
         if (batch.size() != 1) throw Error{"missing_indexed_stream_position",batch.front().draw->indices.draw_offset};
         const auto pair = pack / ("pair"+std::to_string(batch.front().ordinal));
         return replay_indexed_draw(input,identity,*batch.front().draw,current,pair.c_str());
-    },plan,dispatch,display_address);
+    },plan,dispatch,display_address,previous_fill);
 }
 }

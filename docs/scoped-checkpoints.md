@@ -357,7 +357,13 @@ descriptor address, command words and exact registered shader snapshots.
 Save and restore verify the queue serial, trap, live commands and program
 bindings. Restore resumes at the wait. The engine image already contains
 the first two timestamps. Indirect targets are read only after the signal.
-Checkpoints without a pending job retain the version 1 history format.
+A verified zero fill of depth metadata can feed the next graphics submission.
+The history trailer stores its exact address and byte count in version 3,
+or version 4 when the pending compute job must also be restored. The resumed
+job invalidates the fill if its journal touches that range, including keys
+and release labels. A new submission consumes the record. The depth load
+still checks the live metadata and clear value. Checkpoints with neither
+a pending job nor a depth fill retain the version 1 history format.
 
 Use a checkpoint before the job for GPU stream capture. A pending job
 requires a shader store and cannot cross a stream boundary. A second

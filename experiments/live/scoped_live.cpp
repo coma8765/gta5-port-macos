@@ -336,6 +336,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             rebuilt.verify_checkpoint(engine,mappings,saved);
             if (ar.loading()) waiting.emplace(std::move(rebuilt));
         });
+        if (history.depth_fill && !mappings.covers_virtual(history.depth_fill->address,history.depth_fill->bytes))
+            throw std::runtime_error("checkpoint_depth_fill_mapping");
         if (!scoped_queue_totals(progress.serials, progress.retired_submissions,
                                  progress.suspend_points, waiting.has_value()))
             throw std::runtime_error("checkpoint_invalid_queue_totals");
@@ -391,7 +393,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     auto advance_volume = [&](const ScopedVolumeJob& job, bool resume) {
         const bool done = job.execute(engine,mappings,vm,shaders,video,
-            owned_shader,clock_ticks,resume);
+            owned_shader,clock_ticks,resume,&history.depth_fill);
         progress.retired_releases += (resume ? 0 : 2) + (done ? 4 : 0);
         if (done) {
             ++progress.retired_waits;
@@ -581,6 +583,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (agr) checked_fallback_offer(pc, b);
             if (b.required.module == "libSceAgcDriver.prx" && (nid == submit_dcb_nid || compute || agr)) {
                 progress.submission = "rejected";
+                // Every queue submission consumes the pending handoff, even
+                // when it takes another path or schedules asynchronous work.
+                const auto previous_fill = std::exchange(history.depth_fill,std::nullopt);
                 progress.guest_queue = compute ? uint32_t(regs.rdi) : 0;
                 if (waiting && waiting->queue() == progress.guest_queue)
                     throw std::runtime_error("pending_compute_fifo");
@@ -681,7 +686,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     capture, descriptor, clock_ticks, owned_shader, vm, history, options.shader_store,
                                     [&] { return counter.read(); }, presented, options.varied ? &varied_flip : nullptr,
                                     window ? &display_request : nullptr, options.gpu_directory,
-                                    requests ? &*requests : nullptr);
+                                    requests ? &*requests : nullptr,
+                                    waiting ? std::nullopt : previous_fill);
                             if (shared) result = *shared;
                             else {
                                 result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
@@ -797,6 +803,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 // boundary consumes a queue serial. All prior scoped work has
                 // retired synchronously, so no worker wait or interrupt is due.
                 check(agc.initialized(), "invalid_agc_setup");
+                history.depth_fill.reset();
                 ++progress.serials[0];
                 if (progress.stream) progress.stream->suspend(progress.serials[0]);
                 ++progress.suspend_points;
@@ -1096,6 +1103,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
                 if (nid == services::scoped_direct_nids[2]) {
                     value = mappings.release_direct(engine, direct, regs.rdi, regs.rsi);
+                    if (!value && history.depth_fill &&
+                        !mappings.covers_virtual(history.depth_fill->address,history.depth_fill->bytes))
+                        history.depth_fill.reset();
                     progress.mapped_bytes = mappings.mapped_bytes();
                 } else value = direct.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module == "libkernel.prx" &&

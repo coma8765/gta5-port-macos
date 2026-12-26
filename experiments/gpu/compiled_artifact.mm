@@ -3481,7 +3481,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         const bool post = !query && !mesh && !geometry && indexed_post_depth_route(firstDraw);
         GeometryAttachments gbuffer;
         if (post) gbuffer.plan.depth = indexed_post_depth_layout(firstDraw);
-        if (geometry) gbuffer.plan = indexed_geometry_pass(firstDraw,current);
+        if (geometry) gbuffer.plan = indexed_geometry_pass(firstDraw,current,items.front().current_fill);
         const bool dual = !query && !mesh && !geometry && indexed_dual_route(firstDraw);
         id<MTLBuffer> counts = nil;
         if (query) {
