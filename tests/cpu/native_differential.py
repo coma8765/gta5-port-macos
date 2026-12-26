@@ -53,9 +53,32 @@ def forms():
     # Non-atomic RMW with register and sign-extended immediate sources.
     yield from """010f 66010f 48010f 290f 48290f 2007 0807 3007 800f80
         8307ff 486307 f7d0 f7d8 48f7d0 48f7d8 66f7d0 66f7d8 f6d0 f6d8""".split()
+    # VEX GPR shifts and logic, including source and count aliases.
+    for mode in (0, 1, 2, 3, 0x81, 0x82, 0x83):
+        for rm in ('c0', 'c1', 'd1', '4701'):
+            yield f'c4e2{0x68 | mode:02x}f7{rm}'
+        yield f'c442{0x30 | mode:02x}f7d8'
+        if mode:
+            yield f'c4a2{0x68 | mode:02x}f70447'
+    for width in (0, 128):
+        for rm in ('c0', 'c1', 'd1', '07', '4701'):
+            yield f'c4e2{0x68 | width:02x}f2{rm}'
+        for rm in ('c0', 'c1', '4701'):
+            for imm in ('00', '1f', '20', 'ff'):
+                yield f'c4e3{0x7b | width:02x}f0{rm}{imm}'
+    yield from ('c4e269f705', 'c4e2eaf705', 'c4e26bf705', 'c4e268f205')
+    for prefix in ('66', '', '48'):
+        yield from (prefix+'0fa3d0', prefix+'0fbae0ff')
     for cc in range(16):
         yield from (f'0f{144+cc:02x}c0', f'0f{144+cc:02x}07', f'410f{64+cc:02x}c1',
                     f'480f{64+cc:02x}07', f'660f{64+cc:02x}07')
+    for group in (4, 5, 7):
+        for prefix in ('c0', '66c1'):
+            rm = f'{0xc0 + group*8:02x}'
+            for n in (0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 255):
+                yield f'{prefix}{rm}{n:02x}'
+        for prefix in ('d0', '66d1', 'd2', '66d3'):
+            yield f'{prefix}{0xc0 + group*8:02x}'
     for group in (4, 5, 7):
         for rex in ('41', '49'):
             rm = f'{0xc1 + group*8:02x}'
@@ -69,8 +92,8 @@ def generate():
     for j, encoded in enumerate(forms()):
         raw = bytes.fromhex(encoded)
         pc = 0x100000 + j*32
-        if encoded in ('ff25', 'ff15', 'ff35'):
-            raw += (0x200000 + 36 - (pc + 6)).to_bytes(4, 'little')
+        if encoded in ('ff25', 'ff15', 'ff35', 'c4e269f705', 'c4e2eaf705', 'c4e26bf705', 'c4e268f205'):
+            raw += (0x200000 + 36 - (pc + len(raw) + 4)).to_bytes(4, 'little')
         insn = next(decoder.disasm(raw, pc))
         body, edges, cc = lower(insn)
         indirect = insn.mnemonic in ('ret', 'jmp', 'call')

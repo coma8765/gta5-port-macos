@@ -33,6 +33,13 @@ class NativeInteger(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
+    def test_refuse_bit_operations(self):
+        # Uncorrected BEXTR, bit strings, LOCK, segment/addr-size override.
+        for code in ('c4e2e8f7c7', 'c4e268f707', 'c4e268f7442701', '0fa307',
+                     'c4e37bf00504000000ff', '0fba2701', 'f00fab07', '64c4e269f707', '67c4e269f707'):
+            with self.subTest(code=code), self.assertRaises(aot.Unsupported):
+                native_integer.lower(decode(code))
+
     def test_indirect_targets(self):
         for code in ('ffd0', 'ff10', 'ff20', 'ff25f0ffffff'):
             with self.subTest(code=code):

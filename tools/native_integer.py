@@ -98,6 +98,60 @@ def lower(i, operand=None):
             emit(f'value = m.logic(value {sym} {rhs}, {bits});')
         emit(f'std::memcpy(p, &value, {a.size});')
         return out, [end], None
+    if op in ('shlx', 'shrx', 'sarx', 'andn', 'bextr', 'rorx'):
+        # VEX.L=0. BMI data and shift counts are GPRs, not XMM registers.
+        require(len(args) == 3 and a.type == X86_OP_REG and bits in (32, 64))
+        require(i.bytes[0] == 0xc4 and not any(i.prefix))
+        ctrl = i.bytes[2]
+        require((i.bytes[1] & 31) == (3 if op == 'rorx' else 2))
+        require((ctrl & 7) == {'shlx': 1, 'sarx': 2, 'shrx': 3, 'rorx': 3}.get(op, 0))
+        require(bool(ctrl & 128) == (bits == 64))
+        src, sel = args[1:]
+        if op == 'andn':
+            require(src.type == X86_OP_REG and sel.type in (X86_OP_REG, X86_OP_MEM))
+            require(src.size == sel.size == a.size)
+            x, y = read(src), read(sel)
+            write(a, f'm.logic(~{x} & {y}, {bits})')
+        elif op == 'rorx':
+            require((ctrl & 0x78) == 0x78 and sel.type == X86_OP_IMM)
+            require(src.type in (X86_OP_REG, X86_OP_MEM) and src.size == a.size)
+            # The pinned RORX decoder uses a different RIP base when the
+            # memory operand is followed by the trailing immediate.
+            require(src.type != X86_OP_MEM or i.reg_name(src.mem.base) != 'rip')
+            write(a, f'std::rotr(uint{bits}_t({read(src)}), {sel.imm & (bits-1)})')
+        else:
+            require(src.type in (X86_OP_REG, X86_OP_MEM) and sel.type == X86_OP_REG)
+            require(src.size == sel.size == a.size)
+            if op == 'bextr':
+                # Mirror bmi_step's corrected encodings. The delegated forms
+                # can differ in their extraction mask and undefined flags.
+                require(bits == 32 and ((src.type == X86_OP_REG and i.size == 5) or
+                        (i.size == 6 and i.modrm >> 6 == 1 and (i.modrm & 7) != 4)))
+                x = read(src)
+                emit(f'const unsigned control = uint16_t({read(sel)});')
+                emit('const unsigned start = control & 255;')
+                emit('const unsigned length = (control >> 8) < 32 ? control >> 8 : 32;')
+                emit(f'const uint64_t extracted = start < 32 ? (uint32_t({x}) >> start) & '
+                     '((1ULL << length) - 1) : 0;')
+                write(a, 'extracted')
+                emit('m.flags = (m.flags & ~0x841u) | (extracted ? 0u : 64u);')
+            else:
+                x = read(src)
+                emit(f'const unsigned count = {read(sel)} & {bits-1};')
+                if op == 'sarx':
+                    write(a, f'uint64_t(int{bits}_t({x}) >> count)')
+                else:
+                    shift = '<<' if op == 'shlx' else '>>'
+                    write(a, f'{x} {shift} count')
+        return out, [end], None
+    if op == 'bt':
+        # A register index applied to memory can reach another word. Keep
+        # that addressing mode outside the ordinary one-word RAM proof.
+        require(len(args) == 2 and bits in (16, 32, 64) and a.type == X86_OP_REG)
+        require(args[1].type in (X86_OP_REG, X86_OP_IMM))
+        emit(f'const unsigned bit = {read(args[1])} & {bits-1};')
+        emit(f'm.flags = (m.flags & ~1u) | (({read(a)} >> bit) & 1);')
+        return out, [end], None
     if op in ('not', 'neg'):
         require(len(args) == 1 and a.type == X86_OP_REG)
         value = read(a)
@@ -162,16 +216,18 @@ def lower(i, operand=None):
         emit(f'm.r[0] = uint{bits}_t(quotient);')
         emit(f'm.r[2] = uint{bits}_t(dividend % divisor);')
     elif op in ('shl', 'shr', 'sar'):
-        require(len(args) == 2 and a.type == X86_OP_REG and bits in (32, 64))
+        require(len(args) == 2 and a.type == X86_OP_REG)
         b = args[1]
         require(b.type == X86_OP_IMM or (b.type == X86_OP_REG and i.reg_name(b.reg) == 'cl'))
-        emit(f'const unsigned count = {read(b)} & {bits-1};')
+        # The count masks to 5 bits even for byte and word operands.
+        emit(f'const unsigned count = {read(b)} & {63 if bits == 64 else 31};')
         emit(f'const uint64_t old = {read(a)};')
         if op == 'shl':
-            result, carry = 'old << count', f'(old >> (({bits} - count) & {bits-1})) & 1'
+            result, carry = 'old << count', f'(old >> (({bits} - count) & 63)) & 1'
         else:
             result = 'old >> count' if op == 'shr' else f'uint64_t(int{bits}_t(old) >> count)'
-            carry = f'(old >> ((count - 1) & {bits-1})) & 1'
+            source = f'uint64_t(int{bits}_t(old))' if op == 'sar' else 'old'
+            carry = f'({source} >> ((count - 1) & 63)) & 1'
         emit(f'const uint64_t result = {result};')
         emit('if (count) {')
         emit(f'    m.logic(result, {bits});')
