@@ -477,7 +477,8 @@ def score(args, rss, *, exit_sample=None):
     if counters_only:
         require(args.backend == "fexcore" and args.reference and not args.coverage_only,
                 "counters-only requires a referenced JIT run")
-    require(not any(x.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")) for x in lines), "diagnostic execution is unscored")
+    require(not any(x.startswith(("FEX_REPLAY ", "FEX_COVERAGE ", "ARM_PC_SAMPLE ")) for x in lines),
+            "diagnostic execution is unscored")
     records = frames(log)
     require(len(records) == args.frames, "incomplete frames")
     with (run / "load.jsonl").open() as monitor:

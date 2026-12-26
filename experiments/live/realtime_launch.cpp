@@ -1,4 +1,7 @@
 #include "realtime_launch.hpp"
+#ifdef PS5_ARM_PC_SAMPLE
+#include "arm_pc_sample.hpp"
+#endif
 
 #include "realtime.hpp"
 #include "menu_trace.hpp"
@@ -378,6 +381,9 @@ bool sample_frame(gpu::Word sequence) {
 }
 
 struct RunTiming {
+#ifdef PS5_ARM_PC_SAMPLE
+    std::optional<ArmPcSample> pc_sample;
+#endif
     Window* window{};
     std::filesystem::path sample_directory;
     std::shared_ptr<MenuTrace> trace;
@@ -413,7 +419,13 @@ struct RunTiming {
 
     bool returned(gpu::Word sequence, unsigned limit) {
         checked_return = monotonic_ns();
+#ifdef PS5_ARM_PC_SAMPLE
+        const auto boundary = checked_return;
+#endif
         if (frame) emit(sequence);
+#ifdef PS5_ARM_PC_SAMPLE
+        pc_sample->returned(sequence, boundary);
+#endif
         return sequence == limit || (gameplay && gameplay->finish);
     }
 
@@ -497,6 +509,9 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         throw std::runtime_error("realtime_sample_directory_create_failed");
 
     auto timing = std::make_shared<RunTiming>();
+#ifdef PS5_ARM_PC_SAMPLE
+    timing->pc_sample.emplace(options.frames);
+#endif
     timing->trace = trace;
     timing->window = options.window;
     timing->frame_lag = options.frame_lag;

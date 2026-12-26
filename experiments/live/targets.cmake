@@ -1,3 +1,8 @@
+option(PS5_ARM_PC_SAMPLE "Enable unscored host PC sampling in ps5_live (native macOS arm64 only)" OFF)
+if(PS5_ARM_PC_SAMPLE AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_TESTING))
+    message(FATAL_ERROR "PS5_ARM_PC_SAMPLE requires a native macOS arm64 ps5_live build")
+endif()
+
 if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     foreach(service IN ITEMS native_libc native_web pad user_service memory sysmodule ngs2 heap threads strings dialogs mount format save_stat uds registration protection agc agc_sizes extra_driver extra_libc extra_save extra_intent gs_queries direct_memory label driver_state video_attribute video_buffers compare shader counter system_status thread_pad)
         add_executable(${service}_test tests/services/${service}.cpp)
@@ -162,6 +167,15 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
 
     add_executable(ps5_live experiments/live/main.cpp experiments/live/progression.mm)
     target_link_libraries(ps5_live PRIVATE live_session ZLIB::ZLIB "-framework Foundation")
+    if(PS5_ARM_PC_SAMPLE)
+        target_compile_definitions(ps5_live PRIVATE PS5_ARM_PC_SAMPLE)
+        add_executable(arm_pc_sample_test tests/cpu/arm_pc_sample.cpp)
+        target_compile_definitions(arm_pc_sample_test PRIVATE PS5_ARM_PC_SAMPLE)
+        target_include_directories(arm_pc_sample_test PRIVATE experiments/live)
+        ps5_sign_cpu(arm_pc_sample_test)
+        add_test(NAME cpu.arm_pc_sample COMMAND arm_pc_sample_test)
+        set_tests_properties(cpu.arm_pc_sample PROPERTIES TIMEOUT 15 LABELS diagnostic)
+    endif()
     # A partial rebuild of the runner must also relink the worker and controls.
     set(controls ps5_serialized cpu_test startup_test indirect_test session_test
         ps5run bounded_test traps_test loader_plan_test native_startup_test

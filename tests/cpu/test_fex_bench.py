@@ -43,6 +43,16 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(r['fex_call_fraction'], 3/5)
         self.assertIsNone(bench.arm_report([], 1, 2, None))
 
+    def test_arm_pc_profile_is_unscored(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "stderr.log").write_text("ARM_PC_SAMPLE enabled\n")
+            for counters in (False, True):
+                args = SimpleNamespace(output=root, counters_only=counters, backend="fexcore",
+                                       reference=root, coverage_only=False)
+                with self.assertRaisesRegex(ValueError, "diagnostic execution is unscored"):
+                    bench.score(args, 0)
+
     def test_arm_corruption(self):
         for line in ('ARM_NATIVE 2 9 3 8 5 1 0 5 0', 'ARM_NATIVE 2 9 3 7 5 1 0 5 1',
                      'ARM_NATIVE 1 9 3 7 5 1 0 5 0', 'ARM_NATIVE 2 9 1 4 5 1 0 8 0'):
