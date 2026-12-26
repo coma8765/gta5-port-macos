@@ -9,6 +9,18 @@ void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_offscreen_commit_mismatch");
 }
 
+static_assert([] {
+    constexpr size_t mib = 1u << 20;
+    ScopedComputeBudget budget;
+    if (!budget.charge(128*mib) || !budget.charge(128*mib) || budget.charge(1)) return false;
+    if (budget.charge(128*mib+1,true) || !budget.charge(128*mib,true) || budget.charge(1,true))
+        return false;
+    ScopedComputeBudget reversed;
+    return reversed.charge(96*mib,true) && reversed.charge(64*mib,true) &&
+           reversed.charge(128*mib) && reversed.charge(96*mib) && !reversed.charge(1) &&
+           reversed.used == 384*mib;
+}());
+
 void replay_clock() {
     using namespace std::chrono_literals;
     using services::Counter;
@@ -740,6 +752,103 @@ int main() try {
         outputs[2].bytes.front() ^= 1;
         check(grids(payload,8,eud).acquires == 2);
         unchanged();
+
+        // Reuse the registered programs for a 3-slot BGRA8 pass with
+        // writable D32, S8 and HTILE. All nine outputs must retire together.
+        words.resize(draw_words);
+        pass.resources.resize(4); // just the two program allocations
+        save(indices,12);
+        save(uc,8);
+        outputs.clear();
+        context[0x8e] = context[0x8f] = 0xfff;
+        context[0x1c5] = 0x444;
+        auto plane = [&](uint32_t address, size_t bytes, uint8_t value) {
+            save(address,bytes);
+            outputs.push_back({address,std::vector<uint8_t>(bytes,value)});
+        };
+        for (uint32_t i=0; i<3; ++i) {
+            const auto address = src+i*size, page = keys+i*4096, stride = i*15;
+            context[0x1e0+i] = 0;
+            context[0x318+stride] = address>>8;
+            context[0x31b+stride] = context[0x31d+stride] = 0;
+            context[0x31c+stride] = 0x10008828;
+            context[0x31e + stride] = 0x180028;
+            context[0x323+stride] = context[0x324+stride] = 0;
+            context[0x325+stride] = page>>8;
+            context[0x390+i] = context[0x3a8+i] = 0;
+            context[0x3b0+i] = (63<<14)|63;
+            context[0x3b8+i] = 0x4dc6c000;
+            engine->write(page,std::vector<uint8_t>(4096,0x40));
+            plane(address,size,0x90+i);
+            plane(page,4096,0xff);
+        }
+        constexpr auto z = src+3*size, stencil = z+size, ht = stencil+size;
+        context[0] = context[2] = context[0xa] = context[0xb] = 0;
+        context[5] = ht>>8;
+        context[7] = (63<<16)|63;
+        context[0x10] = (1u<<29)|(24u<<4)|3;
+        context[0x11] = (24u<<4)|1;
+        context[0x12] = context[0x14] = z>>8;
+        context[0x13] = context[0x15] = stencil>>8;
+        for (uint32_t r=0x1a; r<=0x1e; ++r) context[r] = 0;
+        context[0x200] = 7;
+        context[0x10b] = 0x30; context[0x10c] = 0xff0000;
+        plane(z,size,0x51);
+        plane(stencil,size,0x15);
+        std::vector<uint8_t> metadata(32768);
+        auto fill = [&](auto& bytes,uint32_t value) {
+            for (size_t i=0; i<bytes.size(); i+=4) std::memcpy(bytes.data()+i,&value,4);
+        };
+        fill(metadata,0xfffff30f);
+        engine->write(ht,metadata);
+        plane(ht,metadata.size(),0);
+        fill(outputs.back().bytes,0xfffff3ff);
+        // A read-only interval straddles two adjacent direct mappings.
+        constexpr auto split = screen-32;
+        check(mappings.covers_virtual(split,64) && !mappings.owns_virtual(split,64));
+        const auto split_index = pass.resources.size();
+        save(split,64);
+        pass.resources.push_back({cx,{}});
+        words[12] = uint32_t(context.size());
+        engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        auto reject_geometry = [&](std::string_view why) {
+            try { (void)publish(); check(false); }
+            catch (const gpu::Error& e) { check(why == e.reason); }
+            catch (const std::runtime_error& e) { check(why == e.what()); }
+            unchanged();
+        };
+        outputs[5].bytes.back() ^= 1;
+        reject_geometry("invalid_geometry_keys");
+        outputs[5].bytes.back() ^= 1;
+        outputs.back().bytes.back() ^= 1;
+        reject_geometry("invalid_geometry_htile");
+        outputs.back().bytes.back() ^= 1;
+        outputs.back().address = z;
+        reject_geometry("invalid_geometry_outputs");
+        outputs.back().address = ht;
+        context[0x12] = context[0x14] = src>>8;
+        reject_geometry("indexed_geometry_alias");
+        context[0x12] = context[0x14] = z>>8;
+        context[0x200] = 2; // Read-only DB does not authorize the three extra outputs.
+        reject_geometry(invalid);
+        context[0x200] = 7;
+        // A late permission failure cannot leak any earlier CB or DB writes.
+        engine->protect_data(ht,metadata.size(),4);
+        reject_geometry("invalid_scoped_write_target");
+        engine->protect_data(ht,metadata.size(),6);
+        auto stale = pass.resources[split_index].bytes;
+        stale.back() ^= 1;
+        engine->write(split,stale);
+        try { (void)publish(); check(false); }
+        catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "stale_scoped_offscreen_snapshot"); }
+        engine->write(split,pass.resources[split_index].bytes);
+        unchanged();
+        check(!publish().blank_flip);
+        for (const auto& r : outputs) {
+            std::vector<uint8_t> bytes(r.bytes.size());
+            engine->read(r.address,bytes);
+            check(bytes == r.bytes);
+        }
     }
     return 0;
 } catch (const std::runtime_error& e) {

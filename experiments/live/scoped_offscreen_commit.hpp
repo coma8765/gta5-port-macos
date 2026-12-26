@@ -3,6 +3,7 @@
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_compat.hpp"
 #include "gpu/indexed_grid_proof.hpp"
+#include "gpu/indexed_geometry_pass.hpp"
 #include "gpu/indexed_raster.hpp"
 #include "gpu/shader/indexed_program.hpp"
 #include "gpu/shader/depth_export.hpp"
@@ -139,15 +140,19 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     std::map<Address,Address> mip_arrays;
     std::set<Address> mip_keys, mip_targets;
     std::map<Address,size_t> rgba16_keys;
+    using Plane = ScopedGeometryPlane;
+    std::set<Address> readonly_db;
+    bool has_geometry = false;
     struct Output {
         size_t bytes;
         bool compute_buffer_only;
+        Plane geometry;
         bool compare_original{};
     };
     std::map<Address,Output> outputs;
-    auto output = [&](Address address, size_t bytes, bool compute_buffer = false) {
-        auto [it, inserted] = outputs.emplace(address, Output{bytes,compute_buffer});
-        require(inserted || it->second.bytes == bytes);
+    auto output = [&](Address address, size_t bytes, bool compute_buffer = false, Plane geometry = Plane::none) {
+        auto [it, inserted] = outputs.emplace(address, Output{bytes,compute_buffer,geometry});
+        require(inserted || (it->second.bytes == bytes && it->second.geometry == geometry));
         it->second.compute_buffer_only &= compute_buffer;
     };
     auto sync_fields = [](const SyncStep& s) {
@@ -239,12 +244,37 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             require(packet_fields(other.indices) == packet_fields(draw->indices));
             same_state(other.registers, draw->registers);
             const bool mesh = gpu::indexed_mesh_route(*draw);
-            const bool dual = gpu::indexed_dual_route(*draw);
-            if (mesh || dual || !proofs.empty()) {
+            const bool geometry = gpu::indexed_geometry_route(*draw);
+            const bool dual = !geometry && gpu::indexed_dual_route(*draw);
+            if (mesh || dual || geometry || !proofs.empty()) {
                 for (auto stage : {gpu::IndexedProgramStage::primitive,gpu::IndexedProgramStage::pixel}) {
                     const auto p = gpu::bind_indexed_program(capture.resources,*draw,stage);
                     require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 }
+            }
+            if (geometry) {
+                require(!scanout && !reduced.flip);
+                has_geometry = true;
+                const auto pass = gpu::indexed_geometry_pass(*draw,bindings);
+                // The final journal can include unrelated dispatches. Check
+                // this pass's exact DCC and HTILE replacements against the
+                // paused originals before authorizing any plane for writing.
+                gpu::validate_indexed_geometry_planes(pass,bindings,writes,draw->indices.draw_offset);
+                const auto& db = pass.depth;
+                for (const auto& t : pass.colors.targets) {
+                    output(t.color.address,t.color.bytes,false,Plane::color);
+                    output(t.keys.address,t.keys.bytes,false,Plane::keys);
+                }
+                auto db_plane = [&](gpu::BufferRange range, Plane kind, bool writable) {
+                    if (!range.bytes) return;
+                    if (writable) output(range.address,range.bytes,false,kind);
+                    else readonly_db.insert(range.address);
+                };
+                db_plane(db.depth,Plane::depth,db.write_depth);
+                db_plane(db.stencil,Plane::stencil,db.write_stencil);
+                db_plane(db.htile,Plane::htile,db.write_depth || (db.write_stencil && db.stencil_keys));
+                drawn = true;
+                continue;
             }
             if (mesh || dual) {
                 auto add_target = [&](const auto& target, size_t active) {
@@ -400,6 +430,11 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         for (const auto& copy : reduced.copies) require(copy.source != display_address);
     }
     for (const auto& r : reduced.guard_inputs) immutable(r.address,r.bytes);
+    for (const auto address : readonly_db) {
+        const auto bytes = extents.at(address);
+        immutable(address,bytes);
+        require(mappings.owns_virtual(address,bytes) && engine.gpu_readable(address,bytes));
+    }
     // EUD always stays immutable. Replay already compared each specialized
     // read against its original snapshot at the point of use. Only a complete
     // compute V# output can also prove that equivalence at publication.
@@ -421,7 +456,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             immutable(draw->indices.address, draw->indices.bytes);
         }
 
-    std::vector<gpu::BufferRange> large, mapped;
+    std::vector<gpu::BufferRange> large, mapped, split_inputs;
     size_t captured_outputs = 0;
     for (const auto& r : capture.resources) {
         const auto n = r.bytes.size();
@@ -436,12 +471,15 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             ++captured_outputs;
         }
         else if (mappings.owns_virtual(r.address,n)) mapped.push_back({r.address,n});
+        else if (has_geometry && mappings.overlaps_virtual(r.address,n))
+            split_inputs.push_back({r.address,n});
         else if (n >= 65536 && !(n % 65536) && !(r.address % 65536)) large.push_back({r.address,n});
         else base.resources.push_back(r);
     }
     require(labels.empty() && captured_outputs == outputs.size());
     ScopedWriteSet journal(engine, mappings, base, descriptor, &vm);
     for (auto r : mapped) journal.protect_image(r.address,r.bytes);
+    for (auto r : split_inputs) journal.protect_geometry_input(r.address,r.bytes);
     for (auto r : large) journal.protect_offscreen(r.address,r.bytes);
     for (const auto& write : writes) {
         auto it = outputs.find(write.address);
@@ -449,7 +487,12 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         const auto original = gpu::resource_range(write.address,write.bytes.size(),memory);
         if (it->second.compare_original)
             require(std::ranges::equal(original,write.bytes));
+        const auto plane = it->second.geometry;
         outputs.erase(it);
+        if (plane != Plane::none) {
+            journal.stage_geometry(write.address,write.bytes,plane);
+            continue;
+        }
         if (tiled_colors.contains(write.address)) {
             // Complete tiled planes and volumes use the same 64 KiB ownership checks
             // and aggregate image budget as the shared compute path.

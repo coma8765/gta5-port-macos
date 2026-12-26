@@ -21,14 +21,21 @@ namespace ps5::runtime::live_profile {
 // GPU versions. A single range retains the existing 128 MiB ceiling.
 struct ScopedComputeBudget {
     static constexpr size_t limit = 256u << 20;
-    size_t used{};
+    static constexpr size_t geometry_extra = 128u << 20;
+    size_t used{}, extra_used{};
 
-    constexpr bool charge(size_t bytes) {
-        if (!bytes || bytes > gpu::indexed_range_payload_limit || bytes > limit - used) return false;
+    constexpr bool charge(size_t bytes, bool geometry = false) {
+        // Only verified geometry destinations may draw on the extra allowance.
+        const auto extra = geometry ? std::min(bytes,geometry_extra-extra_used) : 0;
+        if (!bytes || bytes > gpu::indexed_range_payload_limit || bytes-extra > limit-(used-extra_used))
+            return false;
+        extra_used += extra;
         used += bytes;
         return true;
     }
 };
+
+enum class ScopedGeometryPlane { none, color, keys, depth, stencil, htile };
 
 // One paused submission, one publication attempt. CPU copies only. No guest
 // code may run between decoding, snapshot collection and publication.
@@ -179,6 +186,16 @@ public:
         immutable.push_back({address, bytes});
     }
 
+    // Immutable geometry reads can straddle adjacent mappings at an
+    // arbitrary vertex boundary. This never grants split write authority.
+    void protect_geometry_input(uint64_t address, size_t bytes) {
+        if (closed || !writes.empty() || bytes > gpu::indexed_range_payload_limit ||
+            !mappings.covers_virtual(address,bytes) || !engine.gpu_readable(address,bytes) ||
+            overlaps(address,bytes,commands.address,command_bytes()))
+            throw std::runtime_error("invalid_scoped_image_input");
+        immutable.push_back({address,bytes});
+    }
+
     void protect_offscreen(uint64_t address, size_t bytes) {
         begin();
         if (!writes.empty() || overlaps(address, bytes, commands.address, command_bytes()))
@@ -274,17 +291,35 @@ public:
         if (!compute.charge(data.size())) throw std::runtime_error("invalid_scoped_compute_extent");
         append(address, data, false, true);
     }
-    // The grid resolver proves a full storage image, including its padding.
-    // Keep the compute working set separate from display and attachment limits.
-    void stage_compute(uint64_t address, std::span<const uint8_t> data) {
+private:
+    void stage_tiled(uint64_t address, std::span<const uint8_t> data, bool geometry) {
         begin();
-        if (address % 65536 || data.size() % 65536 || !compute.charge(data.size()))
+        if (address % 65536 || data.size() % 65536 || !compute.charge(data.size(),geometry))
             throw std::runtime_error("invalid_scoped_compute_extent");
         const auto chunk = offscreen_chunk(address, data.size(), gpu::indexed_range_payload_limit);
         for (size_t off = 0; off < data.size(); off += chunk) {
             if (off) begin();
             append(address + off, data.subspan(off, chunk), false, true);
         }
+    }
+public:
+    // The grid resolver proves a full storage image, including its padding.
+    void stage_compute(uint64_t address, std::span<const uint8_t> data) {
+        stage_tiled(address,data,false);
+    }
+    // The geometry plan proves exact DCC and HTILE replacements. Keep
+    // metadata inside one mapping, even when the texel planes span tiles.
+    void stage_geometry(uint64_t address, std::span<const uint8_t> data, ScopedGeometryPlane kind) {
+        if (kind == ScopedGeometryPlane::color || kind == ScopedGeometryPlane::depth ||
+            kind == ScopedGeometryPlane::stencil)
+            return stage_tiled(address,data,true);
+        begin();
+        const bool keys = kind == ScopedGeometryPlane::keys;
+        if ((!keys && kind != ScopedGeometryPlane::htile) ||
+            address % (keys ? 4096 : 32768) || data.size() % (keys ? 256 : 32768) ||
+            !compute.charge(data.size(),true))
+            throw std::runtime_error("invalid_scoped_geometry_metadata");
+        append(address,data,false,true);
     }
     // The indexed attachment or array validator proves a complete R64KBX
     // chain. Stage its resolved color and uncompressed keys together.
