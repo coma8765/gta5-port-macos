@@ -1574,8 +1574,13 @@ struct FexExecutor::Impl {
                     uint32_t mxcsr{};
                     uint64_t fpcr{};
                     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
-                    if (fp.changed) mxcsr = fp.mxcsr;
-                    else if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
+#ifdef PS5_ARM_NATIVE_HEADER
+                    // Generated FP may have set sticky precision since the
+                    // last export. Keep the ordinary adapter's import policy.
+                    if (arm && fp.changed) mxcsr = fp.mxcsr;
+                    else
+#endif
+                    if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
                         throw std::runtime_error("fex_guest_mxcsr");
                     if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
                         return decline(Decline::fp_mode);
