@@ -1,4 +1,5 @@
 #include "gpu/indexed_depth.hpp"
+#include "gpu/indexed_z16.hpp"
 #include <bit>
 #include <stdexcept>
 #ifdef CHECK_ANYPS5
@@ -35,6 +36,42 @@ void offsets(Word b) {
         check(pos == reference);
 #endif
         check(indexed_depth_offset(w + 1, b, x + w, y + h) == pos + 3 * 65536);
+    }
+}
+
+void sampled_z16() {
+    constexpr Address base = 0x123456780000;
+    auto image = [](Address a, Word w, Word h) {
+        return std::array<Word,8>{Word(a>>8),Word(a>>40) | (7u<<20) | ((w-1)<<30),
+            ((w-1)>>2) | ((h-1)<<14),0xd1800204,0,0x700000,0,0};
+    };
+    const auto d = image(base,240,135);
+    const auto view = indexed_z16(d);
+    check(view.address == base && view.width == 240 && view.height == 135 && view.bytes == 131072);
+    std::vector<uint8_t> raw(view.bytes,0xa5);
+    for (Word y=0; y<view.height; ++y)
+        for (Word x=0; x<view.width; ++x) {
+            auto pos = indexed_depth_offset(view.width,2,x,y);
+            raw[pos] = uint8_t(x);
+            raw[pos+1] = uint8_t(y);
+        }
+    const auto tight = view.linear(raw);
+    check(tight.size() == 240*135*2);
+    for (size_t i=0; i<tight.size()/2; ++i)
+        check(tight[2*i] == i%240 && tight[2*i+1] == i/240);
+    reject([&] { view.linear(std::span(raw).subspan(1)); });
+    raw.push_back(0);
+    reject([&] { view.linear(raw); });
+    check(indexed_z16(image(base,257,129)).bytes == 4*65536);
+    check(indexed_z16(image(base,256,128)).bytes == 65536);
+    reject([&] { indexed_z16(image(0,1,1)); });
+    reject([&] { indexed_z16(image(base+256,1,1)); });
+    reject([&] { indexed_z16(image((Address{1}<<48)-65536,257,1)); });
+    for (auto [i,bit] : std::array<std::pair<int,Word>,9>{{
+             {1,1u<<20},{2,1u<<12},{3,1u<<28},{3,1u<<12},{3,1},{4,1},{5,16},{6,1},{7,1}}}) {
+        auto bad = d;
+        bad[i] ^= bit;
+        reject([&] { indexed_z16(bad); });
     }
 }
 
@@ -181,6 +218,7 @@ void planes(Word format) {
 
 int main() {
     for (auto b : {1u, 2u, 4u}) offsets(b);
+    sampled_z16();
     planes(1);
     planes(3);
 }
