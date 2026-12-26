@@ -84,6 +84,11 @@ that requests them. Compilation alone cannot authorize execution or writeback.
 
 To package a mixed stream, pass `--grid-count N` alongside the draw
 `--count` and `--ranges`. Grid and draw ordinals are independent.
+The dispatch metadata records `buffer_active` from the compiler resource
+walk and `original_descriptors` before scalar-only normalization. Each
+flag corresponds to one four-word guest buffer descriptor. Inactive
+entries have no guest address and grant no write permission. These
+decisions apply only to the captured state used during compilation.
 Each `gridN` directory has a separate hash manifest. A failed grid
 prevents publication of the whole pack. Preserve queue order from the
 capture when consuming the files.

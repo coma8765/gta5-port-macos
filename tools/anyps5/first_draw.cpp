@@ -1,4 +1,5 @@
 #include "capture_request.hpp"
+#include "Optimization/ResourceProgram.hpp"
 
 #include "CacheKey.hpp"
 #include "SceShaders.hpp"
@@ -230,6 +231,7 @@ struct GridSelection {
     Address segment;
     size_t ordinal;
     std::array<Word,3> local;
+    std::vector<Word> buffer_active, original_descriptors;
 };
 
 void write_draw(std::ostream& out, const GridSelection& selection) {
@@ -238,6 +240,10 @@ void write_draw(std::ostream& out, const GridSelection& selection) {
         << R"(,"ordinal":)" << selection.ordinal << R"(,"control":)" << g.control
         << R"(,"groups":[)" << g.x << ',' << g.y << ',' << g.z << R"(],"local":[)"
         << selection.local[0] << ',' << selection.local[1] << ',' << selection.local[2] << ']';
+    out << R"(,"buffer_active":)";
+    json_array(out, selection.buffer_active, [&](Word value) { out << (value ? "true" : "false"); });
+    out << R"(,"original_descriptors":)";
+    json_array(out, selection.original_descriptors, [&](Word value) { out << value; });
 }
 
 void write_draw(std::ostream& out, const IndexedSelection& draw) {

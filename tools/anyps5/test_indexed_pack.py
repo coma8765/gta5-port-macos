@@ -97,8 +97,9 @@ class IndexedPack(unittest.TestCase):
             (grid / "compute.spv").write_bytes(data)
             dispatch = dict(segment_address=0x100000004, packet_word_offset=5,
                             ordinal=int(ordinal), groups=[4, 4, 4], local=[8, 8, 1])
+            dispatch.update(buffer_active=[], original_descriptors=[])
             dispatch.update(getattr(self, "bad_grid", {}))
-            module = dict(stage="compute", dispatch=dispatch, capture_sha256=self.sha,
+            module = dict(stage="compute", dispatch=dispatch, bindings=[], capture_sha256=self.sha,
                           spirv_sha256=hashlib.sha256(data).hexdigest())
             if self.fault in ("capture_sha256", "spirv_sha256"):
                 module[self.fault] = "0" * 64
@@ -149,6 +150,25 @@ class IndexedPack(unittest.TestCase):
             self.assertEqual(set(manifest), {"compute.json", "compute.spv", "compute.metal", "compute.abi.json"})
             for name, sha in manifest.items():
                 self.assertEqual(indexed_pack.digest(grid / name), sha)
+
+    def test_grid_activity(self):
+        raw = [256, 16 << 16, 3, 0x4dfac] + [0]*4
+        dispatch = dict(original_descriptors=raw, buffer_active=[True, False])
+        binding = dict(role=0, count=2, guest_descriptor=raw[:3] + [0]*5,
+                       buffer_written=[False, True], buffer_atomic=[False, False],
+                       buffer_read=[True, False])
+        indexed_pack.check_grid_activity(dispatch, [binding])
+        with self.assertRaises(ValueError):
+            indexed_pack.check_grid_activity(dispatch | dict(original_descriptors=[0] + raw[1:]),
+                                             [binding | dict(guest_descriptor=[0] + raw[1:])])
+        for change in (dict(buffer_active=[True, True]), dict(buffer_active=[1, 0]),
+                       dict(original_descriptors=raw[:-1]), dict(buffer_active=[False, False])):
+            with self.assertRaises(ValueError):
+                indexed_pack.check_grid_activity(dispatch | change, [binding])
+        for change in (dict(guest_descriptor=[0]*8), dict(buffer_written=[True, True]),
+                       dict(guest_descriptor=[257]+raw[1:]), dict(buffer_atomic=[])):
+            with self.assertRaises(ValueError):
+                indexed_pack.check_grid_activity(dispatch, [binding | change])
 
     def test_grid_rollback(self):
         self.failed(self.argv + ["--grid-count", "1"])

@@ -157,6 +157,44 @@ def grid_size(values):
             all(type(v) is int and 0 < v <= 0xffffffff for v in values))
 
 
+def check_grid_activity(dispatch, bindings):
+    # The compiler strips format bits from scalar-only V#s. Preserve the
+    # pre-normalization descriptor and an explicit control-flow decision.
+    if not isinstance(bindings, list) or not all(isinstance(b, dict) for b in bindings):
+        raise ValueError("invalid grid bindings")
+    buffers = [b for b in bindings if b.get("role") == 0]
+    active = dispatch.get("buffer_active")
+    raw = dispatch.get("original_descriptors")
+    if (len(buffers) > 1 or not isinstance(active, list) or
+            any(type(x) is not bool for x in active) or not isinstance(raw, list) or
+            len(raw) != len(active)*4 or any(type(x) is not int or not 0 <= x < 2**32 for x in raw)):
+        raise ValueError("invalid grid activity")
+    if not buffers:
+        if active:
+            raise ValueError("unexpected grid buffers")
+        return
+    b = buffers[0]
+    normalized = b.get("guest_descriptor")
+    if (not active or type(b.get("count")) is not int or b["count"] != len(active) or
+            not isinstance(normalized, list) or len(normalized) != len(raw) or
+            any(type(x) is not int or not 0 <= x < 2**32 for x in normalized)):
+        raise ValueError("invalid grid buffer count")
+    for flag in ("buffer_written", "buffer_read", "buffer_atomic"):
+        if (not isinstance(b.get(flag), list) or len(b[flag]) != len(active) or
+                any(type(x) is not bool for x in b[flag])):
+            raise ValueError("invalid grid access flags")
+    for i, enabled in enumerate(active):
+        source = raw[i*4:i*4+4]
+        target = normalized[i*4:i*4+4]
+        if (any(source) != enabled or any(target) != enabled or
+                (enabled and not (target[0] or target[1] & 0xffff))):
+            raise ValueError("grid activity mismatch")
+        if source != target and (not b["buffer_read"][i] or b["buffer_written"][i] or
+                                 b["buffer_atomic"][i] or
+                                 target != [source[0], source[1] & ~0x40000000, source[2], 0]):
+            raise ValueError("grid normalization mismatch")
+
+
 def build_grid(run, args, snapshot, grid, ordinal, ranges):
     run(args.first_draw, "--indexed-stream-grid", snapshot, ranges, str(ordinal), grid)
     if grid.is_symlink() or not grid.is_dir():
@@ -176,6 +214,7 @@ def build_grid(run, args, snapshot, grid, ordinal, ranges):
             not grid_size(dispatch.get("groups")) or not grid_size(dispatch.get("local"))):
         raise ValueError("grid dispatch mismatch")
     run(args.spirv_val, "--target-env", "vulkan1.1", spv)
+    check_grid_activity(dispatch, module.get("bindings"))
     abi = grid / "compute.abi.json"
     run(args.translate_stage, spv, "compute", grid / "compute.metal", abi)
     reflection = json.loads(artifact(abi).read_bytes())

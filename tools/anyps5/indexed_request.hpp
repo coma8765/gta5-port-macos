@@ -128,9 +128,53 @@ int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion
     RequestMemoryView bounded(memory);
     const auto runtime = bounded.MakeRuntime(users,bound.entry);
     if (!runtime.readMemory || !runtime.accessible) throw std::runtime_error("bounded_runtime_callbacks_missing");
-    const auto result = [&] {
+    std::vector<Word> active, original;
+    const auto compiled = [&] {
         try {
-            return Recompile(RecompileRequest{shader,context,target,{0,0,0,128},std::nullopt,false});
+            const RecompileRequest request{shader,context,target,{0,0,0,128},std::nullopt,false};
+            const auto resources = CaptureResources(request,runtime);
+            const auto result = Recompile(request,*resources);
+            // The pinned resource walker skips sources on proven inactive
+            // branches. Recover its activity bits over the same immutable
+            // inputs. Never classify a null descriptor from its bytes alone.
+            const auto& plan = *resources->plan;
+            std::vector<DescriptorValue> values;
+            std::vector<Word> flat;
+            std::vector<uint8_t> sources;
+            SrtWalker{}.EvaluateRuntimeSources(plan,plan.materializationSources,runtime,
+                values,flat,plan.cleanFlatSlots,sources);
+            for (const auto& b : result->bindings) {
+                if (b.role != DescriptorRole::GuestBuffers) continue;
+                if (!active.empty() || b.count != plan.info.buffers.size() ||
+                    b.guestDescriptor.size() != size_t(b.count)*4)
+                    throw std::runtime_error("unexpected_compute_buffer_plan");
+                for (size_t i=0; i<b.count; ++i) {
+                    const auto& value = values.at(i);
+                    const auto source = plan.materializationSources.at(i);
+                    const bool enabled = sources.at(source) != 0;
+                    const auto words = std::span(b.guestDescriptor).subspan(i*4,4);
+                    const auto& materialized = resources->snapshot.buffers.at(i);
+                    const auto& info = plan.info.buffers[i];
+                    if (value.dwordCount != 4 || materialized.dwordCount != 4 ||
+                        source != info.source ||
+                        !std::equal(words.begin(),words.end(),materialized.dwords.begin()) ||
+                        (enabled && !words[0] && !(words[1] & 0xffffu)) ||
+                        (!enabled && std::ranges::any_of(words, [](Word w) { return w != 0; })))
+                        throw std::runtime_error("unverified_compute_buffer_activity");
+                    // ResourceMaterializer::materializeTables can normalize a
+                    // scalar-only load. Retain its original V# for live matching.
+                    const auto raw = std::span(value.dwords).first<4>();
+                    if (!std::ranges::equal(raw,words) &&
+                        (!enabled || !info.scalar || info.written || info.atomic || info.formatted ||
+                         info.imageAlias != BufferResource::NoImageAlias ||
+                         raw[0] != words[0] || (raw[1] & ~0x40000000u) != words[1] ||
+                         raw[2] != words[2] || words[3]))
+                        throw std::runtime_error("unexpected_compute_buffer_normalization");
+                    original.insert(original.end(),raw.begin(),raw.end());
+                    active.push_back(enabled);
+                }
+            }
+            return result;
         } catch (const std::exception& e) {
             // Upstream diagnostics may append the full serialized request.
             const std::string_view what(e.what());
@@ -138,12 +182,13 @@ int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion
                 ? "unresolved_compute_descriptor" : "compute_compile_failed");
         }
     }();
+    const auto& result = *compiled;
     if (result.poisonedSrtReads || result.imageTableFaults)
         throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
     write_module(nullptr,result);
     if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_grid_directory");
     write_module((dir/"compute.spv").c_str(),result);
-    write_metadata((dir/"compute.json").c_str(),result,GridSelection{grid,segment,ordinal,local},
+    write_metadata((dir/"compute.json").c_str(),result,GridSelection{grid,segment,ordinal,local,std::move(active),std::move(original)},
                    capture,hash,shader);
     std::printf("mode=indexed_stream_grid ordinal=%zu compile_success=1\n",ordinal);
     return 0;
