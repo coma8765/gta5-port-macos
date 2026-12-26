@@ -331,6 +331,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 mip_targets.insert(shape.color.address);
             }
             if (shape.rgba16_keys) {
+                // A single float attachment can cover the same full-size tiled
+                // plane as an MRT slot. Keep its DCC keys separately validated.
+                if (shape.color.bytes > gpu::max_submission_bytes)
+                    tiled_colors.insert(shape.color.address);
                 const auto [it, inserted] = rgba16_keys.emplace(shape.keys.address,shape.rgba16_keys);
                 require(inserted || it->second == shape.rgba16_keys);
             }
