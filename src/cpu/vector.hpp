@@ -325,7 +325,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool double_binary = map == 1 && pp == 1 && (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c);
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && !pp &&
-        (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || (wide && (opcode == 0x5f || opcode == 0xc2)));
+        (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c ||
+         (wide && (opcode == 0x5d || opcode == 0x5f || opcode == 0xc2)));
     const bool float_and_not = map == 1 && wide && !pp && opcode == 0x55;
     const bool float_xor = map == 1 && wide && !pp && opcode == 0x57;
     const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;

@@ -1957,6 +1957,32 @@ void packed_float_xmm(bool guarded) {
           std::bit_cast<Words>(read(*cpu, data + 64))[0] == 0x1fa5, "packed XMM sticky flags");
 }
 
+void packed_minps(bool guarded) {
+    constexpr uint32_t sign = 0x80000000u, one = 0x3f800000u, two = 0x40000000u;
+    constexpr uint32_t qnan = 0x7fc12345u, snan = 0xff800123u;
+    const Words left {one, sign|one, sign, 0, qnan, one, sign|two, two};
+    const Words right{two, sign|two, 0, sign, sign|one, snan, one, one};
+    const Words want {one, sign|two, 0, sign, sign|one, snan, sign|two, one};
+    auto cpu = program({
+        0xc5,0xfe,0x6f,0x3f,       // vmovdqu ymm7, [rdi]
+        0xc5,0x7e,0x6f,0x67,32,    // vmovdqu ymm12, [rdi+32]
+        0x0f,0xae,0x57,64,         // ldmxcsr [rdi+64]
+        0xc4,0xc1,0x44,0x5d,0xfc, // vminps ymm7, ymm7, ymm12
+        0xc5,0xfe,0x7f,0x3f,
+        0xc5,0x7e,0x7f,0x67,32,0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    enable_scoped_vdivss(*cpu);
+    cpu->write(data,std::bit_cast<Ymm>(left));
+    cpu->write(data+32,std::bit_cast<Ymm>(right));
+    cpu->write(data+64,std::bit_cast<Ymm>(Words{0x1f84}));
+    const auto id = cpu->create({.rip=code,.rdi=data});
+    check(run(*cpu,id).reason == Reason::service && cpu->jump_state(id).mxcsr == 0x1f85 &&
+          read(*cpu,data) == std::bit_cast<Ymm>(want) &&
+          read(*cpu,data+32) == std::bit_cast<Ymm>(right),
+          "VMINPS YMM signed zero ties, NaN source bits, high lanes and sticky MXCSR");
+}
+
 void packed_float_lanes(bool guarded) {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x0f,       // vmovdqu (%rdi), ymm1
@@ -3953,6 +3979,7 @@ int main(int argc, char** argv) try {
         packed_double_lanes(guarded);
         packed_float_xmm(guarded);
         packed_float_lanes(guarded);
+        packed_minps(guarded);
         scalar_add_divide(guarded);
         scalar_double_distinct(guarded);
         scalar_double_divisor_alias(guarded);

@@ -79,26 +79,28 @@ inline uint32_t truncate_binary32(uint32_t bits, uint32_t& status) {
     return bits >> 31 ? 0u - integer : integer;
 }
 
-// MAXPS and CMPPS LT_OS/LE_OS signal invalid for either kind of NaN. MAXPS
-// forwards the second operand unchanged on unordered or equal inputs.
-inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t& status, unsigned predicate) {
+// MINPS, MAXPS and CMPPS LT_OS/LE_OS signal invalid for either kind of NaN.
+// Both extrema forward the second operand unchanged on unordered or equal inputs.
+inline uint32_t compare_binary32(uint32_t a, uint32_t b, unsigned opcode, uint32_t& status, unsigned predicate) {
+    const bool extremum = opcode == 0x5d || opcode == 0x5f;
     constexpr uint32_t sign = 0x80000000u;
     const auto x = a & ~sign, y = b & ~sign;
-    const bool equality = !maximum && (predicate == 0 || predicate == 4);
+    const bool equality = !extremum && (predicate == 0 || predicate == 4);
     if (x > 0x7f800000u || y > 0x7f800000u) {
         // EQ_OQ and NEQ_UQ only signal invalid for signaling NaNs.
         const auto signaling = [](uint32_t v) { return v > 0x7f800000u && v < 0x7fc00000u; };
         if (!equality || signaling(x) || signaling(y)) status |= 1;
         if (equality) return predicate == 4 ? UINT32_MAX : 0;
-        return maximum ? b : 0;
+        return extremum ? b : 0;
     }
     if ((x && x < 0x800000u) || (y && y < 0x800000u)) status |= 2;
     const bool equal = (!x && !y) || a == b;
     if (equality) return equal == (predicate == 0) ? UINT32_MAX : 0;
-    if (equal) return maximum ? b : (predicate == 2 ? UINT32_MAX : 0);
+    if (equal) return extremum ? b : (predicate == 2 ? UINT32_MAX : 0);
     const bool negative = (a & sign) != 0;
     const bool less = ((a ^ b) & sign) ? negative : (negative ? x > y : x < y);
-    if (maximum) return less ? b : a;
+    if (opcode == 0x5d) return less ? a : b;
+    if (opcode == 0x5f) return less ? b : a;
     return less ? UINT32_MAX : 0;
 }
 
@@ -121,16 +123,16 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
     for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) {
         auto a = lhs[i], b = rhs[i];
         // Integer inputs and comparison masks must never be processed as
-        // floats. MAXPS forwards its selected operand without FTZ rounding.
+        // floats. MINPS/MAXPS forward the selected operand without FTZ rounding.
         if (opcode == 0x5b && pp == 0) {
             result[i] = dword_to_binary32(b, status);
             continue;
         }
         const auto prior = status;
         prepare_scoped_ss(modes, status, a, b);
-        if (opcode == 0x5b || opcode == 0x5f || opcode == 0xc2) {
+        if (opcode == 0x5b || opcode == 0x5d || opcode == 0x5f || opcode == 0xc2) {
             result[i] = opcode == 0x5b ? truncate_binary32(b, status)
-                                      : compare_binary32(a, b, opcode == 0x5f, status, predicate);
+                                      : compare_binary32(a, b, opcode, status, predicate);
             status |= prior;
             continue;
         }
