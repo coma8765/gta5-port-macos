@@ -14,6 +14,12 @@ if(APPLE)
     target_link_libraries(ps5_bounded PRIVATE ps5_runtime)
 endif()
 
+option(PS5_EXPERIMENT_COMPACT_DISPATCH "Experiment with compact session rotation and checked returns" OFF)
+if(PS5_EXPERIMENT_COMPACT_DISPATCH AND TARGET ps5_cpu)
+    set_property(SOURCE src/runtime/session.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                 PS5_EXPERIMENT_COMPACT_DISPATCH)
+endif()
+
 option(PS5_SOURCE_SMEM_COLLECTOR "Build the live SMEM descriptor collector from source" OFF)
 if(PS5_SOURCE_SMEM_COLLECTOR AND NOT TARGET ps5_cpu)
     message(FATAL_ERROR "The source SMEM collector requires ps5_cpu")

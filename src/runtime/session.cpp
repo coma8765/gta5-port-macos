@@ -224,12 +224,30 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
         ++elapsed;
         if (previous && *previous != thread) ++changes;
         previous = thread;
+#ifdef PS5_EXPERIMENT_COMPACT_DISPATCH
+        if (++next == runnable.size()) next = 0;
+#else
         next = (next + 1) % runnable.size();
+#endif
         const auto started = measured_engine_time ? Clock::now() : Clock::time_point{};
         std::optional<cpu::Exit> fast;
         if (checked_return && fast_service_ret && runnable.size() == 1 &&
             checked_return->thread == thread)
             fast = engine.try_checked_service_ret(thread, quantum, deadline, stop, checked_return->exit);
+#ifdef PS5_EXPERIMENT_COMPACT_DISPATCH
+        // A committed stop needs no trap lookup or intermediate Exit.
+        if (fast && fast->reason == Reason::stopped) {
+            if (measured_engine_time) *measured_engine_time += Clock::now() - started;
+            last_state = fast->state;
+            ++fast_service_returns;
+            if (deadline_expired()) {
+                fast->reason = Reason::cancelled;
+                fast->detail = "deadline";
+                engine.cancel();
+            }
+            return {thread, std::move(*fast)};
+        }
+#endif
         checked_return = nullptr;
         auto exit = fast ? std::move(*fast) : engine.run(thread, quantum, deadline, stop);
         if (measured_engine_time) *measured_engine_time += Clock::now() - started;

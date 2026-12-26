@@ -113,6 +113,8 @@ With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXP
 
 ### Entering services and fallback code
 
+Configure with `-DPS5_EXPERIMENT_COMPACT_DISPATCH=ON` to test session rotation without a division and a shorter return path for a committed checked stop. It defaults to OFF. This build option applies to all CPU backends in the same build. It leaves each engine’s eligibility checks, dispatch budget and cancellation policy in place. Compare separate otherwise identical builds with `runtime.session` in both.
+
 With the ARM experiment enabled, a continuous dispatch starts with the compact guest flags. Generated blocks pass this word to one another. If only generated blocks retire, the adapter exports CF, PF, AF, ZF, SF and OF from the word and preserves the other guest flags. Before the first handoff to checked code it materializes the FEX state. FEX then owns the arithmetic flags for the remainder of that dispatch, including retries. A failed attempt that retires nothing does not publish its speculative changes.
 
 The engine can already inspect executable text while validating a service call. After synchronizing pending writes, a privileged read wholly inside one nonwritable executable page can use the shared backing directly if the existing cache and readable mapping paths miss. A crossing or unavailable page uses the existing backend. Guest data access still requires read permission. No pointer survives the read.

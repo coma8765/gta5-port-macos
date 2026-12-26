@@ -23,16 +23,8 @@ static_assert(!std::is_copy_constructible_v<Session> && !std::is_copy_assignable
 using Clock = std::chrono::steady_clock;
 namespace cpu = ps5::cpu;
 
-struct LateEngine final : cpu::Engine {
-    explicit LateEngine(cpu::Reason result) : result(result) {}
-    cpu::Reason result;
+struct DispatchEngine : cpu::Engine {
     bool cancelled{};
-
-    cpu::Exit run(unsigned, uint64_t, Clock::time_point deadline, uint64_t) override {
-        std::this_thread::sleep_until(deadline);
-        return {result, {.rip = 0x401234, .rax = 42}, result == cpu::Reason::service ? "int3" : "",
-                0x401233};
-    }
     bool began_execution() const override { return false; }
     void cancel() override { cancelled = true; }
 
@@ -44,6 +36,17 @@ struct LateEngine final : cpu::Engine {
     void set_r11(unsigned, uint64_t) override { throw std::logic_error("unexpected set_r11"); }
 };
 
+struct LateEngine final : DispatchEngine {
+    explicit LateEngine(cpu::Reason result) : result(result) {}
+    cpu::Reason result;
+
+    cpu::Exit run(unsigned, uint64_t, Clock::time_point deadline, uint64_t) override {
+        std::this_thread::sleep_until(deadline);
+        return {result, {.rip = 0x401234, .rax = 42}, result == cpu::Reason::service ? "int3" : "",
+                0x401233};
+    }
+};
+
 void late_exits() {
     constexpr Trap allowed[]{{0x401233, 0x401234}};
     for (auto reason : {cpu::Reason::service, cpu::Reason::stopped}) {
@@ -53,6 +56,105 @@ void late_exits() {
         auto [thread, exit] = session.dispatch(allowed, reason == cpu::Reason::stopped ? 0x401234 : 0);
         check(engine.cancelled && exit.reason == cpu::Reason::cancelled && exit.detail == "deadline" &&
               thread == 7 && exit.state.rip == 0x401234 && exit.state.rax == 42, "late exit");
+    }
+}
+
+struct ReturnEngine final : DispatchEngine {
+    Clock::time_point limit = Clock::time_point::max();
+    unsigned attempts{}, runs{};
+    bool decline{}, yield_once{};
+    cpu::Reason result = cpu::Reason::stopped;
+
+    std::optional<cpu::Exit> try_checked_service_ret(unsigned id, uint64_t quantum,
+            Clock::time_point deadline, uint64_t stop, const cpu::Exit& trap) override {
+        ++attempts;
+        check(id == 7 && quantum == 1 && deadline == limit && stop == 42 &&
+              trap.reason == cpu::Reason::service && trap.state.rsp == 16, "return arguments");
+        if (decline) return std::nullopt;
+        if (deadline != Clock::time_point::max()) std::this_thread::sleep_until(deadline);
+        return cpu::Exit{result, {.rip = stop, .rsp = 24, .fs = 9, .rax = 77}, std::string(60, 'a')};
+    }
+
+    cpu::Exit run(unsigned id, uint64_t quantum, Clock::time_point deadline, uint64_t stop) override {
+        check(quantum == 1 && deadline == limit && stop == 42, "ordinary dispatch arguments");
+        ++runs;
+        return {yield_once && runs == 1 ? cpu::Reason::budget : cpu::Reason::stopped,
+                {.rip = stop, .rax = id}, {}};
+    }
+};
+
+void checked_return_controls() {
+    using cpu::Reason;
+    const Event trap{7, {Reason::service, {.rsp = 16}, "int3"}};
+    for (bool measure : {false, true}) {
+        ReturnEngine engine;
+        Session s(engine, std::array{7u}, 1, 1, engine.limit);
+        s.enable_fast_service_ret();
+        Clock::duration elapsed{};
+        if (measure) s.measure_engine_time(elapsed);
+        auto event = trap;
+        event = s.dispatch({}, 42, &event);
+        check(event.thread == 7 && event.exit.reason == Reason::stopped &&
+              event.exit.detail == std::string(60, 'a') && event.exit.state.rip == 42 &&
+              event.exit.state.rsp == 24 && event.exit.state.fs == 9 && event.exit.state.rax == 77 &&
+              s.ticks() == 1 && s.fast_service_ret_count() == 1 && !engine.runs && !engine.cancelled,
+              "committed return");
+        const auto exhausted = s.dispatch({}, 42, &trap);
+        check(exhausted.thread == 7 && exhausted.exit.reason == Reason::cancelled &&
+              exhausted.exit.detail == "dispatch_limit" && exhausted.exit.state.rax == 77 &&
+              exhausted.exit.state.rsp == 24 && engine.attempts == 1 && engine.cancelled,
+              "return at dispatch limit");
+    }
+    for (bool late : {false, true}) {
+        ReturnEngine engine;
+        engine.limit = late ? Clock::now() + std::chrono::milliseconds(30) : Clock::time_point{};
+        Session s(engine, std::array{7u}, 1, 1, engine.limit);
+        Clock::duration elapsed{};
+        s.measure_engine_time(elapsed);
+        s.enable_fast_service_ret();
+        auto out = s.dispatch({}, 42, &trap);
+        check(engine.cancelled && out.exit.reason == Reason::cancelled && out.exit.detail == "deadline" &&
+              out.exit.state.rax == (late ? 77 : 0) && engine.attempts == late && !engine.runs &&
+              s.ticks() == late && s.fast_service_ret_count() == late &&
+              (elapsed > Clock::duration::zero()) == late, "return deadline");
+    }
+
+    enum class Case { disabled, missing, wrong_thread, multiple, decline };
+    for (auto mode : {Case::disabled, Case::missing, Case::wrong_thread, Case::multiple, Case::decline}) {
+        ReturnEngine engine;
+        engine.decline = engine.yield_once = mode == Case::decline;
+        Session s(engine, std::array{7u}, 1, 6, engine.limit);
+        if (mode != Case::disabled) s.enable_fast_service_ret();
+        if (mode == Case::multiple) { s.enqueue(8); s.enqueue(9); }
+        auto in = trap;
+        if (mode == Case::wrong_thread) in.thread = 8;
+        const unsigned calls = mode == Case::multiple ? 6 : 1;
+        for (unsigned i = 0; i < calls; ++i) {
+            auto out = s.dispatch({}, 42, mode == Case::missing ? nullptr : &in);
+            check(out.exit.reason == Reason::stopped && out.thread == 7 + i % 3 &&
+                  out.exit.state.rax == out.thread, "ordinary rotation");
+        }
+        check(engine.attempts == engine.decline && !s.fast_service_ret_count() && !engine.cancelled &&
+              engine.runs == calls + engine.decline && s.ticks() == engine.runs &&
+              s.switches() == calls - 1, "return eligibility or retry");
+    }
+    for (auto reason : {Reason::budget, Reason::service, Reason::fault, Reason::cancelled}) {
+        ReturnEngine engine;
+        engine.result = reason;
+        Session s(engine, std::array{7u}, 1, 2, engine.limit);
+        s.enable_fast_service_ret();
+        auto out = s.dispatch({}, 42, &trap);
+        check(engine.attempts == 1 && s.fast_service_ret_count() == 1, "repeated return");
+        if (reason == Reason::budget) {
+            check(s.ticks() == 2 && engine.runs == 1 && !engine.cancelled &&
+                  out.exit.reason == Reason::stopped, "return budget continuation");
+        } else {
+            check(s.ticks() == 1 && !engine.runs && engine.cancelled, "return cancellation");
+            if (reason == Reason::service)
+                check(out.exit.reason == Reason::fault && out.exit.detail == "unknown_service",
+                      "return bypassed trap validation");
+            else check(out.exit.reason == reason, "return reason changed");
+        }
     }
 }
 
@@ -262,6 +364,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     late_exits();
+    checked_return_controls();
     scheduling_controls();
     dispatch_controls();
     indexed_dispatch_controls();
