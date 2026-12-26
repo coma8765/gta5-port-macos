@@ -103,6 +103,13 @@ def forms():
         for rm in ('c0', 'c2'):
             yield prefix + '5b' + rm
 
+    # Truncation into 64-bit GPRs and scalar double multiplication.
+    # Include aliased sources, extended registers and unaligned loads.
+    for opcode in ('c4e1fa2c', 'c5f359'):
+        for rm in ('c0', 'c1', 'c2', '07', '4701'):
+            yield opcode + rm
+    yield from ('c441fa2cd3', 'c4412b59d3', 'c4a17359444701')
+
     # 64-bit integer sources, destructive scalar conversions, min/max and
     # corrected double-precision FMA with aliases and unaligned memory.
     for opcode in ('c4e1f22a', 'c4e1f32a', 'c5f32a', 'c5fb2c', 'c4e1fb2c',
@@ -132,6 +139,16 @@ def forms():
     # DIV refunds zero divisors and overflows before writing either output.
     yield from """f6f1 f6f3 f637 f7f1 f7f3 f737 0fb6c4 0fb6d5 0fb6d6 0fb6c7
         660fb6cc 83d000 83d0ff 11d0 11c0 1307 98 660f1f440000 0f1f00""".split()
+    # No-op encodings do not access the nominal RAM operand. LZCNT
+    # covers zero, overlapping registers, high GPRs and unaligned loads.
+    yield from ('6690', '666690', '0f1fc0', '2e660f1f4701')
+    for n in range(1, 7):
+        yield '66'*n + '2e0f1f843701000000'
+    for prefix in ('66f3', 'f366', 'f3', 'f348'):
+        for rm in ('c0', 'c1', '4701'):
+            yield prefix + '0fbd' + rm
+    yield from ('f3450fbdd2', 'f34d0fbdd2', 'f3410fbdc1', 'f34a0fbd444701')
+    yield from ('c4a268f7444701', 'c4a268f7544701', 'c4e268f7442401')
     # Non-atomic RMW with register and sign-extended immediate sources.
     yield from """010f 66010f 48010f 290f 48290f 2007 0807 3007 800f80
         8307ff 486307 f7d0 f7d8 48f7d0 48f7d8 66f7d0 66f7d8 f6d0 f6d8""".split()

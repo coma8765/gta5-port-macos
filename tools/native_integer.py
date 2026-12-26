@@ -15,6 +15,12 @@ def lower(i, operand=None):
     end = i.address + i.size
     op = i.mnemonic
     args = i.operands
+    if op == 'nop':
+        # Only padding prefixes and 90 or 0F 1F /0. An encoded address
+        # (including a CS override) never requires a memory grant.
+        raw = bytes(i.bytes).lstrip(b'\x66\x2e')
+        require(raw == b'\x90' or (raw.startswith(b'\x0f\x1f') and not (i.modrm & 0x38)))
+        return [], [end], None
     require(i.addr_size == 8 and not any(i.prefix[:2]) and not i.prefix[3])
     require(i.prefix[2] in (0, 0x66) and all(a.size in (1, 2, 4, 8) for a in args))
 
@@ -66,10 +72,19 @@ def lower(i, operand=None):
     require(args)
     a = args[0]
     bits = 8*a.size
-    if op == 'nop':
-        # An encoded address in a multi-byte NOP is never dereferenced.
-        require(len(args) == 1 and bytes(i.bytes).removeprefix(bytes([0x66]))[:2] == b'\x0f\x1f')
-        return [], [end], None
+    if op == 'lzcnt':
+        require(len(args) == 2 and bits in (16, 32, 64) and a.type == X86_OP_REG)
+        src = args[1]
+        require(src.size == a.size and src.type in (X86_OP_REG, X86_OP_MEM))
+        # Capstone treats mandatory F3 as part of the opcode. Exclude BSR
+        # and ambiguous combinations of legacy prefixes before the REX.
+        prefix = bytes(i.bytes[:i.modrm_offset-2-int(bool(i.rex))])
+        require(prefix in (b'\xf3', b'\x66\xf3', b'\xf3\x66'))
+        emit(f'const auto zeros = std::countl_zero(uint{bits}_t({read(src)}));')
+        write(a, 'zeros')
+        # The checked backend clears the undefined arithmetic flags.
+        emit(f'm.flags = (m.flags & ~0x8d5u) | (zeros == {bits}) | (zeros ? 0u : 64u);')
+        return out, [end], None
     high = ('ah', 'ch', 'dh', 'bh')
     if (op == 'movzx' and len(args) == 2 and args[1].type == X86_OP_REG and
             (name := i.reg_name(args[1].reg)) in high):
@@ -157,18 +172,25 @@ def lower(i, operand=None):
             require(src.type in (X86_OP_REG, X86_OP_MEM) and sel.type == X86_OP_REG)
             require(src.size == sel.size == a.size)
             if op == 'bextr':
-                # Mirror bmi_step's corrected encodings. The delegated forms
-                # can differ in their extraction mask and undefined flags.
+                # bmi_step corrects register and simple base+disp8 forms.
+                # SIB+disp8 instead executes through pinned Unicorn.
+                sib = (i.modrm & 7) == 4 and i.modrm >> 6 == 1
                 require(bits == 32 and ((src.type == X86_OP_REG and i.size == 5) or
-                        (i.size == 6 and i.modrm >> 6 == 1 and (i.modrm & 7) != 4)))
+                        (i.modrm >> 6 == 1 and i.size == 6 + int(sib))))
                 x = read(src)
                 emit(f'const unsigned control = uint16_t({read(sel)});')
                 emit('const unsigned start = control & 255;')
                 emit('const unsigned length = (control >> 8) < 32 ? control >> 8 : 32;')
                 emit(f'const uint64_t extracted = start < 32 ? (uint32_t({x}) >> start) & '
                      '((1ULL << length) - 1) : 0;')
-                write(a, 'extracted')
-                emit('m.flags = (m.flags & ~0x841u) | (extracted ? 0u : 64u);')
+                if sib:
+                    # The delegated decoder drops bit 31 on wide masks. Fall
+                    # back on a differing result. Its undefined flags match AND.
+                    emit('if (extracted >> 31) return;')
+                    write(a, 'm.logic(extracted, 32)')
+                else:
+                    write(a, 'extracted')
+                    emit('m.flags = (m.flags & ~0x841u) | (extracted ? 0u : 64u);')
             else:
                 x = read(src)
                 emit(f'const unsigned count = {read(sel)} & {bits-1};')
