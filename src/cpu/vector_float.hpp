@@ -79,29 +79,33 @@ inline uint32_t truncate_binary32(uint32_t bits, uint32_t& status) {
     return bits >> 31 ? 0u - integer : integer;
 }
 
-// MINPS, MAXPS and CMPPS LT_OS/LE_OS signal invalid for either kind of NaN.
+// Scalar/packed extrema and CMPPS LT_OS/LE_OS signal invalid for either kind of NaN.
 // Both extrema forward the second operand unchanged on unordered or equal inputs.
-inline uint32_t compare_binary32(uint32_t a, uint32_t b, unsigned opcode, uint32_t& status, unsigned predicate) {
+template<class Word>
+inline Word compare_binary(Word a, Word b, unsigned opcode, uint32_t& status, unsigned predicate) {
+    static_assert(sizeof(Word) == 4 || sizeof(Word) == 8);
     const bool extremum = opcode == 0x5d || opcode == 0x5f;
-    constexpr uint32_t sign = 0x80000000u;
+    constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
+    constexpr Word infinity = sizeof(Word) == 4 ? 0x7f800000u : 0x7ff0000000000000ull;
+    constexpr Word normal = sizeof(Word) == 4 ? 0x00800000u : 0x0010000000000000ull;
     const auto x = a & ~sign, y = b & ~sign;
     const bool equality = !extremum && (predicate == 0 || predicate == 4);
-    if (x > 0x7f800000u || y > 0x7f800000u) {
+    if (x > infinity || y > infinity) {
         // EQ_OQ and NEQ_UQ only signal invalid for signaling NaNs.
-        const auto signaling = [](uint32_t v) { return v > 0x7f800000u && v < 0x7fc00000u; };
+        const auto signaling = [](Word v) { return v > infinity && v < infinity + normal / 2; };
         if (!equality || signaling(x) || signaling(y)) status |= 1;
-        if (equality) return predicate == 4 ? UINT32_MAX : 0;
+        if (equality) return predicate == 4 ? ~Word{} : 0;
         return extremum ? b : 0;
     }
-    if ((x && x < 0x800000u) || (y && y < 0x800000u)) status |= 2;
+    if ((x && x < normal) || (y && y < normal)) status |= 2;
     const bool equal = (!x && !y) || a == b;
-    if (equality) return equal == (predicate == 0) ? UINT32_MAX : 0;
-    if (equal) return extremum ? b : (predicate == 2 ? UINT32_MAX : 0);
+    if (equality) return equal == (predicate == 0) ? ~Word{} : 0;
+    if (equal) return extremum ? b : (predicate == 2 ? ~Word{} : 0);
     const bool negative = (a & sign) != 0;
     const bool less = ((a ^ b) & sign) ? negative : (negative ? x > y : x < y);
     if (opcode == 0x5d) return less ? a : b;
     if (opcode == 0x5f) return less ? b : a;
-    return less ? UINT32_MAX : 0;
+    return less ? ~Word{} : 0;
 }
 
 // Included after the scalar FMA helpers in vector.hpp. Commit the complete
@@ -132,7 +136,7 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
         prepare_scoped_ss(modes, status, a, b);
         if (opcode == 0x5b || opcode == 0x5d || opcode == 0x5f || opcode == 0xc2) {
             result[i] = opcode == 0x5b ? truncate_binary32(b, status)
-                                      : compare_binary32(a, b, opcode, status, predicate);
+                                      : compare_binary(a, b, opcode, status, predicate);
             status |= prior;
             continue;
         }

@@ -313,11 +313,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_YMM0 + destination, merged)) return {};
         return {pc + prefix + 2};
     }
-    const bool scalar_double = map == 1 && pp == 3 && !wide &&
-        (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e);
     // The ordinary FEX differential still models the pinned backend's
     // destructive SSE min/max. Use the existing scoped scalar mode here.
     const bool scalar_extrema = scoped_vdivss && (opcode == 0x5d || opcode == 0x5f);
+    const bool scalar_double = map == 1 && pp == 3 && !wide &&
+        (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e || scalar_extrema);
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
         (opcode == 0x5c || scalar_extrema ||
          ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
@@ -776,12 +776,24 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
         return {next};
     }
+    // Both scalar widths select bits without rounding or FTZ. Apply DAZ
+    // to both inputs and check only newly raised exceptions.
+    auto extremum = [&](auto& lanes, auto right, uint32_t status, const char* error) -> VectorStep {
+        const auto original = status;
+        prepare_scoped_ss(true, status, lanes[0], right);
+        uint32_t raised{};
+        lanes[0] = detail::compare_binary(lanes[0], right, opcode, raised, 0);
+        if (raised & ~(original >> 7)) return {0, {}, error};
+        if (!commit_scalar(lanes.data(), original | raised, original)) return {};
+        return {next};
+    };
     if (scalar_double) {
         std::array<uint64_t, 4> lanes{};
         uint32_t status{};
         if (!read(UC_X86_REG_XMM0 + lhs, lanes) || !read(UC_X86_REG_MXCSR, status)) return {};
         const auto original = status;
         auto right = std::bit_cast<decltype(lanes)>(rhs)[0];
+        if (scalar_extrema) return extremum(lanes, right, status, "unsupported_double_mxcsr");
         const bool modes = prepare_scoped_ss(scoped_vdivss, status, lanes[0], right);
         if ((status & ~63u) != 0x1f80) return {0, {}, "unsupported_double_mxcsr"};
         if (auto reason = scalar_binary64(opcode, lanes[0], right, status, accelerated))
@@ -796,16 +808,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         uint32_t mxcsr{};
         if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, mxcsr)) return {};
         const auto original = mxcsr;
-        if (scalar_extrema) {
-            // MINSS/MAXSS select bits without rounding or FTZ. Apply DAZ to
-            // both inputs and check only exceptions raised by this operation.
-            prepare_scoped_ss(true, mxcsr, value[0], rhs[0]);
-            uint32_t raised{};
-            value[0] = detail::compare_binary32(value[0], rhs[0], opcode, raised, 0);
-            if (raised & ~(original >> 7)) return {0, {}, "unsupported_scoped_ss_mxcsr"};
-            if (!commit_scalar(value.data(), original | raised, original)) return {};
-            return {next};
-        }
+        if (scalar_extrema) return extremum(value, rhs[0], mxcsr, "unsupported_scoped_ss_mxcsr");
         const bool modes = prepare_scoped_ss(scoped_vdivss, mxcsr, value[0], rhs[0]);
         if (modes && (mxcsr & ~63u) != 0x1f80) return {0, {}, "unsupported_scoped_ss_mxcsr"};
         if (opcode == 0x59) {

@@ -119,6 +119,12 @@ void packed_differential() {
     uc_engine* raw{};
     check(uc_open(UC_ARCH_X86, UC_MODE_64, &raw) == UC_ERR_OK, "packed engine");
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine(raw, uc_close);
+    // Ordinary execution still delegates scalar extrema to its existing backend.
+    for (uint8_t op : {0x5d, 0x5f}) for (uint8_t prefix : {0xfa, 0xfb}) {
+        memory.bytes = {0xc5, prefix, op, 0xc9};
+        const auto step = vector_step(raw, memory, code, 4);
+        check(!step.next && !step.detail && !step.fault && !memory.reads, "ordinary scalar extrema delegate");
+    }
     std::mt19937 random(42);
     for (unsigned trial = 0; trial < 64; ++trial) {
         std::array<Words, 3> initial;
@@ -2058,6 +2064,62 @@ void scalar_minmax_memory(bool guarded, bool maximum) {
     trial(maximum ? 1 : sign|1, 0, 0x1fc4, 0, 0);
     const auto subnormal = maximum ? 1u : sign|1;
     trial(0, subnormal, 0x9f84, subnormal, 2); // FTZ does not flush a selected operand.
+    trial(0, snan, 0x1f04, 0, 0, true);
+}
+
+void scalar_double_extrema(bool guarded, bool maximum, bool memory) {
+    using Lanes = std::array<uint64_t, 4>;
+    constexpr uint64_t edge = data + page - 8;
+    constexpr uint64_t sign = 1ull << 63, one = std::bit_cast<uint64_t>(1.0);
+    constexpr uint64_t qnan = 0x7ff8123456789abcull, snan = 0xfff0123456789abcull;
+    auto cpu = program({
+        0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0, [rdi]
+        0xc5,0xfe,0x6f,0x4f,32,    // vmovdqu ymm1, [rdi+32]
+        0x0f,0xae,0x57,64,         // ldmxcsr [rdi+64]
+    });
+    const auto opcode = uint8_t(maximum ? 0x5f : 0x5d);
+    // VEX2 destination aliases RHS, or VEX3 m64 at the last aligned address.
+    const uint8_t reg[]{0xc5,0xfb,opcode,0xc9};
+    const uint8_t mem[]{0xc4,0xe1,0x7b,opcode,0x0e};
+    const std::span<const uint8_t> instruction = memory ? std::span<const uint8_t>(mem)
+                                                       : std::span<const uint8_t>(reg);
+    constexpr uint8_t tail[]{0xc5,0xfe,0x7f,0x07, 0xc5,0xfe,0x7f,0x4f,32,0xcc};
+    cpu->write(code+13, instruction);
+    cpu->write(code+13+instruction.size(), tail);
+    if (guarded) enable_native_instruction_guard(*cpu);
+    enable_scoped_vdivss(*cpu);
+    auto trial = [&](uint64_t lhs, uint64_t rhs, uint32_t mode, uint64_t expected,
+                     uint32_t raised, bool reject = false) {
+        const Lanes left{lhs, snan, 12, 13}, old{memory ? one : rhs, 21, 22, 23};
+        cpu->write(data, std::bit_cast<Ymm>(left));
+        cpu->write(data+32, std::bit_cast<Ymm>(old));
+        cpu->write(data+64, std::bit_cast<Ymm>(Words{mode}));
+        cpu->write(edge, std::bit_cast<std::array<uint8_t,8>>(rhs));
+        const auto id = cpu->create({.rip=code, .rdi=data, .rsi=edge});
+        const auto step = run(*cpu,id);
+        if (reject) {
+            check(step.reason == Reason::fault && step.state.rip == code+13 &&
+                  step.detail == "unsupported_double_mxcsr" && cpu->jump_state(id).mxcsr == mode &&
+                  std::bit_cast<uint64_t>(cpu->double_arg(id)) == lhs &&
+                  std::bit_cast<uint64_t>(cpu->double_arg(id,1)) == old[0] &&
+                  read(*cpu,data+32) == std::bit_cast<Ymm>(old), "unmasked scalar double min/max");
+            return;
+        }
+        check(step.reason == Reason::service && cpu->jump_state(id).mxcsr == (mode | raised) &&
+              read(*cpu,data) == std::bit_cast<Ymm>(left) &&
+              read(*cpu,data+32) == std::bit_cast<Ymm>(Lanes{expected, snan, 0, 0}),
+              "scalar double min/max, lane merge, source and MXCSR");
+    };
+    trial(one, one+1, 0x1f84, maximum ? one+1 : one, 0);
+    trial(sign|one, sign|(one+1), 0x1f84, maximum ? sign|one : sign|(one+1), 0);
+    trial(0, sign, 0x1f84, sign, 0);
+    trial(sign, 0, 0x1f84, 0, 0);
+    trial(qnan, one, 0x1f84, one, 1);
+    trial(one, snan, 0x1f84, snan, 1);
+    trial(0, sign|1, 0x1fc4, sign, 0);
+    const auto subnormal = maximum ? 1ull : sign|1;
+    trial(subnormal, 0, 0x1fc4, 0, 0);
+    trial(0, subnormal, 0x9f84, subnormal, 2);
     trial(0, snan, 0x1f04, 0, 0, true);
 }
 
@@ -4200,6 +4262,9 @@ int main(int argc, char** argv) try {
         scalar_minmax_rhs_alias(guarded, true);
         scalar_minmax_memory(guarded, false);
         scalar_minmax_memory(guarded, true);
+        for (bool maximum : {false, true})
+            for (bool memory : {false, true})
+                scalar_double_extrema(guarded, maximum, memory);
         scalar_add_divide(guarded);
         scalar_double_distinct(guarded);
         scalar_double_divisor_alias(guarded);
