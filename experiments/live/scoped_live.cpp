@@ -256,7 +256,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     std::optional<ScopedShaderRequests> requests;
     if (options.shader_requests) {
         gpu::create_shader_requests(options.shader_requests);
-        requests.emplace(ScopedShaderRequests{options.shader_requests,shader_stop.get_token(),deadline});
+        requests.emplace(ScopedShaderRequests{options.shader_requests,shader_stop.get_token(),deadline,counter});
     }
     // Session::dispatch can execute many budget slices between services.
     std::atomic_bool closed{};

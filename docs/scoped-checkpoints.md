@@ -342,6 +342,12 @@ Use `--shader-store ABS_DIR --shader-requests NEW_ABS_DIR` with
 must already exist. The runtime creates the private request directory.
 Start one worker in a second shell with the same two absolute paths.
 
+The scoped guest performance counter excludes the interval from publishing
+a new compiler input through successful export while all guest threads are
+paused. Checkpoints preserve the adjusted counter origin. Existing packs
+and ordinary guest sleep keep their usual timing. Host deadlines, scheduler
+timers and GPU timestamps continue to use their own clocks.
+
 ```sh
 python3 tools/anyps5/indexed_export_worker.py \
   --requests "$REQUESTS" --store "$STORE" \

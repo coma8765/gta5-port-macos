@@ -57,6 +57,16 @@ int main() {
     Counter extreme(Counter::Time::min());
     check(extreme.read(Counter::Time::max()) == UINT64_MAX &&
           extreme.read(Counter::Time{}) == UINT64_MAX, "counter wrapped");
+    Counter paused(start);
+    check(paused.read(start + 1s) == hz, "counter pre-pause");
+    paused.exclude_host_pause(start + 1s, start + 86s);
+    check(paused.read(start + 86s) == hz, "host pause charged");
+    paused.exclude_host_pause(start + 87s, start + 97s);
+    paused.exclude_host_pause(start + 98s, start + 97s);
+    check(paused.read(start + 98s) == 3 * hz, "counter did not resume");
+    Counter spanning(Counter::Time::min());
+    spanning.exclude_host_pause(Counter::Time::min(), Counter::Time::max() - 1s);
+    check(spanning.read(Counter::Time::max()) == hz, "pause extent overflow");
     Counter live;
     const auto now = live.read();
     check(live.read() >= now, "steady clock regressed");

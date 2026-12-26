@@ -37,6 +37,15 @@ public:
 
     static constexpr uint64_t frequency() { return 1'596'300'209; }
 
+    // Only for intervals in which every guest thread is suspended for
+    // host tooling. Advance the saved origin, retaining the monotonic floor.
+    void exclude_host_pause(Time begin, Time end) {
+        if (begin < origin || end <= begin) return;
+        const auto ns = uint64_t(origin.time_since_epoch().count()) +
+                        (uint64_t(end.time_since_epoch().count()) - begin.time_since_epoch().count());
+        origin = Time(std::chrono::nanoseconds(static_cast<int64_t>(ns)));
+    }
+
     uint64_t read(Time now = Clock::now()) {
         if (now <= origin) return last;
         // Unsigned subtraction also covers synthetic samples spanning the

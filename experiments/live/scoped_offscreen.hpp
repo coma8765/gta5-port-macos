@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_history.hpp"
+#include "services/counter.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_stream.hpp"
 #include "../gpu/capture_stream.hpp"
@@ -78,6 +79,7 @@ struct ScopedShaderRequests {
     std::filesystem::path root;
     std::stop_token stop;
     std::chrono::steady_clock::time_point deadline;
+    services::Counter& guest_counter;
     uint64_t completed{};
 
     void prepare(const std::filesystem::path& pack, std::span<const uint8_t> identity,
@@ -90,6 +92,9 @@ struct ScopedShaderRequests {
         check_active();
         if (!draws || draws > 4096 || grids > 4096 || (grids && !extended))
             throw std::runtime_error("invalid_indexed_export_count");
+        // No guest can run during a host shader export. Keep the worker
+        // deadline on the host clock, and exclude only a completed pause.
+        const auto begin = services::Counter::Clock::now();
         const auto dir = root / pack.filename();
         save_pack_input(dir,identity,extended);
         const auto counts = std::to_string(draws) + " " + std::to_string(grids) + "\n";
@@ -100,6 +105,7 @@ struct ScopedShaderRequests {
         gpu::wait_for_shader_export(dir,stop,deadline);
         if (!std::filesystem::is_directory(std::filesystem::symlink_status(pack)))
             throw std::runtime_error("missing_indexed_export");
+        guest_counter.exclude_host_pause(begin, services::Counter::Clock::now());
         ++completed;
     }
 };

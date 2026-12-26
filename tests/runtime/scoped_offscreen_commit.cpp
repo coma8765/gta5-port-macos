@@ -21,7 +21,9 @@ int main() try {
         gpu::create_shader_requests(dir);
         std::stop_source cancel;
         const auto deadline = steady_clock::now()+seconds(mode==4 ? 0 : 3);
-        ScopedShaderRequests requests{dir,cancel.get_token(),deadline};
+        const auto start = steady_clock::now();
+        services::Counter guest(start), control(start);
+        ScopedShaderRequests requests{dir,cancel.get_token(),deadline,guest};
         const auto identity = gpu::indexed_identity(std::array<uint8_t,2>{1,2},std::array<uint8_t,2>{3,4});
         const auto pack = root/scoped_shader_key(identity);
         const auto request = dir/pack.filename();
@@ -44,6 +46,8 @@ int main() try {
         catch (const std::runtime_error& e) { error=e.what(); }
         worker.join();
         check(error==std::array{"","realtime_export_failed","missing_indexed_export","cancelled","realtime_export_timeout"}[mode]);
+        const auto sample = steady_clock::now();
+        check(mode == 0 ? guest.read(sample) < control.read(sample) : guest.read(sample) == control.read(sample));
         check(requests.completed == (mode==0 ? 1u : 0u));
         check(mode<3 || !fs::exists(request));
         fs::remove_all(root);
