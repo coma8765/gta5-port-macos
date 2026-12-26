@@ -1,5 +1,6 @@
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_float_planes.hpp"
+#include "gpu/indexed_r8_dcc.hpp"
 #include "gpu/indexed_copy_views.hpp"
 #include "gpu/linear_color.hpp"
 
@@ -287,6 +288,73 @@ void materialization() {
         check(constant[i] == (i % 4 == 3 ? 0xc0 : 0));
 }
 
+void r8_pixels() {
+    constexpr Word w=259, h=257;
+    const std::array<Word,8> image{Word(color>>8), Word(color>>40) | (1u<<20) | ((w-1)<<30),
+        ((w-1)>>2) | ((h-1)<<14),0x91b00204,0,0x700000,
+        0x2b0000 | (Word(metadata>>8)<<24),Word(metadata>>16)};
+    std::map<Word,Word> cx{
+        {0x318,Word(color>>8)}, {0x390,Word(color>>40)}, {0x31b,0}, {0x31c,0x10008004},
+        {0x31d,0}, {0x31e,0x180028}, {0x3b0,((w-1)<<14)|(h-1)}, {0x3b8,0x4dc6c000},
+        {0x325,Word(metadata>>8)}, {0x3a8,Word(metadata>>40)}
+    };
+    const auto get = [&](Word reg) -> std::optional<Word> {
+        if (auto it = cx.find(reg); it != cx.end()) return it->second;
+        return {};
+    };
+    const auto dst = indexed_r8_dcc_target(get);
+    const auto src = indexed_r8_dcc_sampled(image);
+    check(dst.bytes == 4*65536 && dst.key_bytes == 1024 && dst.target && !src.target);
+    check(src.width == w && src.height == h && src.bytes == dst.bytes && src.key_bytes == dst.key_bytes);
+    std::vector<uint8_t> raw(dst.bytes), keys(dst.key_bytes,0xff);
+    for (size_t i=0; i<raw.size(); ++i) raw[i]=uint8_t(i+(i>>8));
+    const std::array<Snapshot,2> memory{{{color,raw},{metadata,keys}}};
+    const auto initial = src.read(memory);
+    std::vector<bool> seen(raw.size());
+    for (Word y=0; y<h; ++y) for (Word x=0; x<w; ++x) {
+        const auto pos = dst.offset(x,y);
+        check(pos < raw.size() && !seen[pos] && initial.linear[y*w+x] == raw[pos]);
+        seen[pos] = true;
+    }
+    reject("invalid_r8_dcc_coordinates",[&]{ dst.offset(w,0); });
+    for (auto key : {0,0x40,0x80,0xc0}) {
+        std::ranges::fill(keys,key);
+        for (const auto& pixels : {src.read(memory),dst.read(memory)}) {
+            const uint8_t value = key & 0x80 ? 255 : 0;
+            check(pixels.linear == std::vector<uint8_t>(w*h,value));
+            check(pixels.native == std::vector<uint8_t>(raw.size(),value));
+        }
+    }
+    std::ranges::fill(keys,0x20);
+    reject("missing_dcc_clear_word",[&]{ src.read(memory); });
+    reject("missing_dcc_clear_word",[&]{ dst.read(memory); });
+    cx[0x323] = 0x87654321;
+    check(indexed_r8_dcc_target(get).read(memory).native == std::vector<uint8_t>(raw.size(),0x21));
+    std::ranges::fill(keys,0x42);
+    reject("unsupported_dcc_key",[&]{ dst.read(memory); });
+    keys.back() = 0xff;
+    reject("mixed_dcc_keys",[&]{ src.read(memory); });
+    std::ranges::fill(keys,0x10);
+    auto pixels = dst.read(memory);
+    check(pixels.native == raw && pixels.linear == src.read(memory).linear);
+    for (Word y=0; y<h; ++y) for (Word x=0; x<w; ++x)
+        check(pixels.linear[y*w+x] == raw[dst.offset(x,y)&~size_t{255}]);
+    pixels.linear.back() ^= 0x7f;
+    const auto writes = dst.writeback(pixels.native,pixels.linear);
+    check(writes.size()==2 && writes[0].address == color && writes[1].address == metadata);
+    check(writes[1].bytes == std::vector<uint8_t>(keys.size(),0xff));
+    for (size_t i=0; i<raw.size(); ++i)
+        if (!seen[i]) check(writes[0].bytes[i] == raw[i]);
+    const std::array<Snapshot,2> after{{{color,writes[0].bytes},{metadata,writes[1].bytes}}};
+    check(src.read(after).linear == pixels.linear);
+    reject("missing_range",[&]{ dst.read(std::span(memory).first(1)); });
+    reject("invalid_r8_dcc_output",[&]{ src.writeback(pixels.native,pixels.linear); });
+    reject("invalid_r8_dcc_output",[&]{ dst.writeback(pixels.native,std::span(pixels.linear).subspan(1)); });
+    reject("invalid_r8_dcc_output",[&]{ dst.writeback(std::span(pixels.native).subspan(1),pixels.linear); });
+    cx[0x31c] = 0x10008014;
+    reject("unsupported_r8_dcc_target",[&]{ indexed_r8_dcc_target(get); });
+}
+
 void target() {
     constexpr Word slot = 2, stride = 15 * slot;
     std::map<Word,Word> cx{
@@ -438,5 +506,6 @@ int main() {
     sampling();
     rgba16_capture();
     materialization();
+    r8_pixels();
     target();
 }
