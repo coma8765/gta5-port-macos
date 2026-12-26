@@ -125,6 +125,7 @@ class Session {
     unsigned returned_dcbs{}, suspended_dcbs{}, frame_dispatches{}, frame_budget_renewals{};
     std::optional<std::array<uint32_t, 2>> last_continuing_save_mount;
     std::chrono::milliseconds frame_timeout{};
+    bool clockless_frames{};
     std::chrono::steady_clock::duration* measured_engine_time{};
     std::optional<gpu::Word> extended_cpu_after_submission;
     uint64_t submitted_counter{}, next_frame_counter_delta{}, submission_backend_us{};
@@ -268,13 +269,16 @@ public:
     std::function<bool(const Event&, gpu::Word)> on_dcb;
     std::function<bool(gpu::Word)> stop_after_dcb_return;
     void set_frame_budget(unsigned dispatches, std::chrono::milliseconds timeout,
-                          std::optional<gpu::Word> extended_after = {}) {
+                          std::optional<gpu::Word> extended_after = {}, bool clockless = false) {
         if (elapsed || !dispatches || timeout <= std::chrono::milliseconds::zero() || extended_after == 0u)
             throw std::invalid_argument("invalid_live_frame_budget");
         frame_dispatches = dispatches;
         frame_timeout = timeout;
         extended_cpu_after_submission = extended_after;
+        clockless_frames = clockless;
     }
+    // Called only after a verified live submission agrees to continue.
+    void renew_frame_budget(std::chrono::steady_clock::time_point completed, gpu::Word sequence);
     void enable_headless_audio() { headless_audio = true; }
     void bind_audio(const std::function<void(std::span<const int16_t>)>& sink) {
         // Keep the checked NGS2 service ABI and guest output buffer contract.
@@ -394,6 +398,10 @@ public:
     PostJoinTiming post_join_timing() const { return post_join; }
     unsigned execution_slices() const { return slices.count; }
     auto current_deadline() const { return deadline; }
+    bool deadline_expired() const {
+        using Clock = std::chrono::steady_clock;
+        return deadline != Clock::time_point::max() && Clock::now() >= deadline;
+    }
 
 };
 }

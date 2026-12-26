@@ -485,7 +485,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit.trap_pc != site->trap_pc || result.return_pc != site->return_pc ||
             startup.targets.at(site->trap_pc) != site->binding || !site->ranges) return;
         result.stage = "graphics_submission";
-        if (limits.cancel.stop_requested() || Clock::now() >= session.current_deadline()) {
+        if (limits.cancel.stop_requested() || session.deadline_expired()) {
             result.reason = limits.cancel.stop_requested() ? "cancelled" : "deadline";
             return;
         }
@@ -570,7 +570,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             // retain their original budgets.
             const auto slice = limits.interactive_loading ? loading_slice :
                 FrameCpuSlice{limits.max_dispatches, limits.timeout};
-            session.set_frame_budget(slice.dispatches, slice.timeout, limits.extended_cpu_after_submission);
+            const auto* option = std::getenv("PS5_EXPERIMENT_ARM_CLOCKLESS");
+            const bool clockless = option && std::string_view(option) == "1" && cpu::arm_native_active(engine);
+            session.set_frame_budget(slice.dispatches, slice.timeout, limits.extended_cpu_after_submission, clockless);
             if (limits.headless_audio) session.enable_headless_audio();
             else if (limits.audio_sink) session.bind_audio(limits.audio_sink);
             session.stop_after_dcb_return = limits.stop_after_submission_return;

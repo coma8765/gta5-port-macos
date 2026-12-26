@@ -30,6 +30,23 @@ for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,
         assert (writes == 3 and not missing) if banks else (writes == 2 and missing > 0)
     else:
         assert not stats
+    # Same state, references and budget stops with a deadline-free request.
+    # Only the detailed native run emits the per-frame clock accounting.
+    p = subprocess.run([sys.argv[1], '--clockless'], env=env, input=IMAGE, capture_output=True)
+    if p.returncode:
+        sys.stderr.buffer.write(p.stderr)
+        p.check_returncode()
+    def clocks(tag):
+        return [list(map(int, l.split()[1:])) for l in p.stderr.splitlines() if l.startswith(tag)]
+    checked, due = clocks(b'ARM_DEADLINE '), clocks(b'ARM_DUE ')
+    if arm and timing:
+        assert len(checked) == len(due) == 2
+        assert checked[0][:2] == due[0][:2] == [1, 0], (checked, due)
+        assert checked[0][2] > 0 and due[0][2] > 0
+        assert checked[1] == [2, 1, 0] and due[1] == [2, 0, 0]
+        assert re.search(rb'^FEX_DEADLINE_500X interval=512000 polls=0 skipped=\d+$', p.stderr, re.M)
+    else:
+        assert not checked and not due
     if arm:
         p = subprocess.run([sys.argv[1], '--flags'], env=env, input=IMAGE, capture_output=True)
         if p.returncode:

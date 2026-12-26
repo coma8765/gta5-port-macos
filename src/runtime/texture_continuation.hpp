@@ -89,7 +89,8 @@ class TextureUpload {
     bool uploaded(cpu::Engine& engine, std::stop_token cancel, Clock::time_point deadline) const {
         std::vector<uint8_t> expected(pitch), actual(pitch);
         for (uint64_t y = 0; y < row; ++y) {
-            if (cancel.stop_requested() || Clock::now() >= deadline) return false;
+            if (cancel.stop_requested() || (deadline != Clock::time_point::max() && Clock::now() >= deadline))
+                return false;
             if (engine.memory().read(source + y * width, std::span(expected).first(width)) != cpu::CopyResult::ok ||
                 engine.memory().read(destination + y * pitch, actual) != cpu::CopyResult::ok ||
                 expected != actual) return false;
@@ -225,7 +226,7 @@ public:
                std::stop_token cancel, Clock::time_point deadline) const {
         const bool mismatch = verify && !uploaded(engine, cancel, deadline);
         // Verification polls both limits. An interrupted comparison is not a mismatch.
-        if (cancel.stop_requested() || Clock::now() >= deadline) {
+        if (cancel.stop_requested() || (deadline != Clock::time_point::max() && Clock::now() >= deadline)) {
             exit.reason = cpu::Reason::cancelled;
             exit.detail = cancel.stop_requested() ? "cancelled" : "deadline";
         } else if (mismatch) {

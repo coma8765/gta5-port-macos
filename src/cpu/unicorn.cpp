@@ -280,6 +280,7 @@ protected:
     bool checked_gpu_pages{};
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{};
+    uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
 #endif
@@ -437,11 +438,26 @@ private:
         uc_emu_stop(engine.get());
     }
 
-    bool deadline_expired() const {
+    // The caller can explicitly omit the wall limit for native execution.
+    // Re-evaluate it for each request, including a checked service return.
+    bool deadline_expired(Clock::time_point limit) {
+#if defined(PS5_FEXCORE) && defined(PS5_ARM_NATIVE_HEADER)
+        if (use_hosts) {
+            if (limit == Clock::time_point::max()) {
+                checked_deadline_bypasses += time_fallback;
+                return false;
+            }
+            checked_deadline_reads += time_fallback;
+        }
+#endif
+        return Clock::now() >= limit;
+    }
+
+    bool deadline_expired() {
 #ifdef PS5_TEST_DEADLINE_POLLS
         ++deadline_polls;
 #endif
-        return Clock::now() >= deadline;
+        return deadline_expired(deadline);
     }
 
     // A new stop can lie inside a block cached on an earlier dispatch.
@@ -1278,7 +1294,7 @@ public:
         if (!read) return decline_ret("stack_read");
         if (word != stop) return decline_ret("target");
         if (std::atomic_ref(cancelled).load(std::memory_order_relaxed)) return decline_ret("cancelled");
-        if (Clock::now() >= limit) return decline_ret("deadline");
+        if (deadline_expired(limit)) return decline_ret("deadline");
 
         // Match the one-instruction guard and its polling/accounting cadence.
         deadline = limit;
@@ -1337,7 +1353,7 @@ public:
         load_context(context);
         remaining = budget;
         if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
-        if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
+        if (deadline_expired(limit)) return {Reason::cancelled, state(), "deadline"};
         if (!budget) return {Reason::budget, state(), {}};
 #ifdef PS5_FEXCORE
         if constexpr (PrimaryFex) {
@@ -1346,7 +1362,7 @@ public:
         }
         if (PrimaryFex && executor->prepare(cancelled, limit)) {
             if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
-            if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
+            if (deadline_expired(limit)) return {Reason::cancelled, state(), "deadline"};
         }
 #endif
         deadline = limit;
@@ -1460,7 +1476,7 @@ public:
                 instruction_pc = pc;
                 mark_started();
             }
-            if (std::atomic_ref(cancelled).load() || Clock::now() >= deadline) {
+            if (std::atomic_ref(cancelled).load() || deadline_expired(deadline)) {
                 reason = Reason::cancelled;
                 detail = std::atomic_ref(cancelled).load() ? "cancelled" : "deadline";
                 result = UC_ERR_OK;
@@ -1739,6 +1755,13 @@ public:
 #endif
     void profile_frame(uint64_t sequence) override {
         CheckedEngine::profile_frame(sequence);
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (use_hosts && time_fallback) {
+            std::fprintf(stderr, "ARM_DEADLINE %llu %llu %llu\n",
+                         sequence, checked_deadline_reads, checked_deadline_bypasses);
+            checked_deadline_reads = checked_deadline_bypasses = 0;
+        }
+#endif
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_ARM_NATIVE_READ_STATS)
         if (use_hosts) {
             std::fprintf(stderr, "ARM_TEXT_READS frame=%llu hits=%llu deferred=%llu backend=%llu\n",

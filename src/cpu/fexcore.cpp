@@ -705,8 +705,24 @@ struct FexExecutor::Impl {
 #ifdef PS5_ARM_NATIVE_HEADER
     std::unique_ptr<arm_native::Dispatcher> arm;
     uint64_t fex_retired{};
+    uint64_t frame_deadline_reads{}, frame_deadline_bypasses{};
     unsigned long long xmm_reads{}, xmm_writes{}, xmm_misses{};
 #endif
+    // Only the active native dispatcher accepts a clock-free request.
+    // Keep the 500x summary restricted to real wide-cadence clock reads.
+    bool deadline_expired(std::chrono::steady_clock::time_point limit, bool wide_poll = false) {
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (arm) {
+            if (limit == std::chrono::steady_clock::time_point::max()) {
+                frame_deadline_bypasses += detailed_timing;
+                return false;
+            }
+            frame_deadline_reads += detailed_timing;
+        }
+#endif
+        if (wide_poll) ++deadline_reads;
+        return std::chrono::steady_clock::now() >= limit;
+    }
     bool byte_sums{};
     uint64_t sum_chunks{};
     // Advisory YMM input masks only. Even a collision or changed code can
@@ -1240,12 +1256,11 @@ struct FexExecutor::Impl {
                     // Refills, helper charges and Unicorn fallback cannot
                     // reset the phase. run_quantum checks expiry on entry.
                     due = (r.remaining - 1) % deadline_interval == 0;
-                    if (due) ++deadline_reads;
-                    else ++deadline_skips;
+                    if (!due) ++deadline_skips;
                 }
                 // Every due point is also a Unicorn poll. Hand off at the
                 // unchanged RIP so Unicorn owns its pre-retirement charge.
-                if (due && std::chrono::steady_clock::now() >= r.deadline)
+                if (due && deadline_expired(r.deadline, WideDeadline))
                     return decline(Decline::poll);
             }
             // The engine owner invalidates the affected TLB tags before
@@ -2195,7 +2210,12 @@ void FexExecutor::frame(uint64_t sequence) {
         }
 #endif
         auto& a = *x.arm;
-        if (x.detailed_timing) a.report_fallbacks(sequence);
+        if (x.detailed_timing) {
+            a.report_fallbacks(sequence);
+            std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
+                         sequence, x.frame_deadline_reads, x.frame_deadline_bypasses);
+            x.frame_deadline_reads = x.frame_deadline_bypasses = 0;
+        }
         std::fprintf(stderr, "ARM_NATIVE %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
             sequence, a.probes, a.entries, a.charges, a.blocks, a.validations, a.rejected,
             x.fex_retired, ticks_to_ns(a.ticks));
@@ -2230,7 +2250,7 @@ void FexExecutor::frame(uint64_t sequence) {
 }
 bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
     auto stop = [&] {
-        return std::atomic_ref(cancelled).load() || std::chrono::steady_clock::now() >= limit;
+        return std::atomic_ref(cancelled).load() || impl->deadline_expired(limit);
     };
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
     auto& x = *impl;
@@ -2572,7 +2592,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             return finish(Boundary::cancelled);
         const uint64_t until_poll = (r.remaining - 1) & 1023;
         // As in continuous(), let the reference charge the expired poll.
-        if (!until_poll && std::chrono::steady_clock::now() >= r.deadline)
+        if (!until_poll && x.deadline_expired(r.deadline))
             return decline(Decline::poll);
         if (*code == 0xcc) {
             ++x.services;

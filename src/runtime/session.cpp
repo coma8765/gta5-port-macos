@@ -4,6 +4,7 @@
 #include "services/init_env.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <bit>
 #include <stdexcept>
@@ -21,6 +22,19 @@ Session::Session(cpu::Engine& engine, std::span<const unsigned> threads, uint64_
     if (threads.empty() || !quantum) throw std::invalid_argument("invalid_schedule");
     if (std::unordered_set<unsigned>(threads.begin(), threads.end()).size() != threads.size())
         throw std::invalid_argument("duplicate_thread");
+}
+
+void Session::renew_frame_budget(Clock::time_point completed, gpu::Word sequence) {
+    const auto next = frame_cpu_slice({frame_dispatches, frame_timeout}, extended_cpu_after_submission, sequence);
+    if (!frame_dispatches || elapsed > UINT_MAX - next.dispatches)
+        throw std::runtime_error("live_frame_dispatch_overflow");
+    max_ticks = elapsed + next.dispatches;
+    // Consecutive clockless frames share a sentinel. Keep the join
+    // credit scoped to the frame that issued the upload slice.
+    if (clockless_frames && slices.preserve_join_time && slices.issued_deadline == Clock::time_point::max())
+        slices.issued_deadline = {};
+    deadline = clockless_frames ? Clock::time_point::max() : completed + next.timeout;
+    ++frame_budget_renewals;
 }
 
 void Session::register_read(Trap trap) {
@@ -140,7 +154,7 @@ Event Session::finish_exit(Event event, const AtexitSite& site, std::stop_token 
             event.exit.detail = "cancelled";
             return event;
         }
-        if (elapsed == max_ticks || Clock::now() >= deadline)
+        if (elapsed == max_ticks || deadline_expired())
             return dispatch({}, site.landing);
         const auto callback = handlers.take_last();
         if (callback == site.guard) {
@@ -200,7 +214,7 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
     if (runnable.empty()) throw std::logic_error("no_runnable_threads");
     for (;;) {
         auto thread = runnable[next];
-        if (elapsed == max_ticks || Clock::now() >= deadline) {
+        if (elapsed == max_ticks || deadline_expired()) {
             engine.cancel();
             // Before the first run only the proposed thread is known. After a
             // yield, attribute exhaustion to the context that actually ran.
@@ -242,7 +256,7 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
         }
         // The adapter polls periodically and can reach a boundary between polls.
         if ((exit.reason == Reason::service || exit.reason == Reason::stopped) &&
-            Clock::now() >= deadline) {
+            deadline_expired()) {
             exit.reason = Reason::cancelled;
             exit.detail = "deadline";
         }

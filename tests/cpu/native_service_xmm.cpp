@@ -21,7 +21,6 @@ auto state(const Exit& e) {
     return std::tie(e.reason, e.trap_pc, e.detail, e.fault_address, s.rip, s.rsp, s.fs, s.rax,
                     s.rdi, s.r11, s.rsi, s.rdx, s.rcx, s.r8, s.r9, s.rbp);
 }
-auto deadline() { return std::chrono::steady_clock::now() + 3s; }
 }
 
 int main(int argc, char** argv) try {
@@ -35,6 +34,13 @@ int main(int argc, char** argv) try {
         flag_fixture::run(image);
         return 0;
     }
+    using Clock = std::chrono::steady_clock;
+    const bool clockless = argc == 2 && std::string_view(argv[1]) == "--clockless";
+    // Start on a wide due point, including the checked RET and LAHF fallback.
+    const uint64_t quantum = clockless ? 512001 : 64;
+    const auto deadline = [clockless] {
+        return clockless ? Clock::time_point::max() : Clock::now() + 3s;
+    };
     constexpr uint8_t load[]{
         0xc5,0xfe,0x6f,0x07,      // vmovdqu ymm0,[rdi]
         0xc5,0xfe,0x6f,0x4f,32,   // vmovdqu ymm1,[rdi+32]
@@ -73,7 +79,8 @@ int main(int argc, char** argv) try {
             else check(ids[i] == id,"context order");
         }
     }
-    auto compare = [&](unsigned id, Reason reason, uint64_t budget = 64) {
+    auto compare = [&](unsigned id, Reason reason, uint64_t budget = 0) {
+        if (!budget) budget = quantum;
         auto a = ref->run(id,budget,deadline());
         auto b = trial->run(id,budget,deadline());
         check(a.reason == reason && state(a) == state(b),"dispatch state");
@@ -97,11 +104,11 @@ int main(int argc, char** argv) try {
             cpu->set_rax(id,42+i);
         }
         args(id);
-        check(!trial->try_checked_service_ret(id,64,deadline(),target+1,trap), "wrong target");
-        auto fast = trial->try_checked_service_ret(id,64,deadline(),target,trap);
+        check(!trial->try_checked_service_ret(id,quantum,deadline(),target+1,trap), "wrong target");
+        auto fast = trial->try_checked_service_ret(id,quantum,deadline(),target,trap);
         if (arm && i) check(!fast,"worker shortcut");
-        auto a = ref->run(id,64,deadline(),target);
-        auto b = fast ? *fast : trial->run(id,64,deadline(),target);
+        auto a = ref->run(id,quantum,deadline(),target);
+        auto b = fast ? *fast : trial->run(id,quantum,deadline(),target);
         check(a.reason == Reason::stopped && state(a) == state(b),"RET state");
 #if __has_include(<unicorn/x86-checked-ret.h>)
         if (!i) check(fast.has_value(),"primary checked RET");
@@ -127,6 +134,12 @@ int main(int argc, char** argv) try {
         check(a == b && !std::memcmp(b.data(),expected[i].data(),64),"lanes or MXCSR");
     }
     trial->profile_frame(1);
+    if (clockless) {
+        // The next call must still honor a newly supplied finite deadline.
+        auto e = trial->run(ids[0], quantum, Clock::time_point{});
+        check(e.reason == Reason::cancelled && e.detail == "deadline", "deadline after unlimited run");
+        trial->profile_frame(2);
+    }
     const auto stats = arm_native::thread_stats(*trial);
     check(arm ? stats.workers == 1 && stats.handoffs >= 4 : !stats.handoffs,"owner handoff");
 
@@ -140,6 +153,11 @@ int main(int argc, char** argv) try {
     for (auto cpu : {ref.get(),trial.get()}) cpu->set_double_result(id,-32.25);
     trial->jump_state(id); // forces spill
     check(trial->double_arg(id) == ref->double_arg(id),"dirty bit");
+    if (clockless) {
+        trial->cancel();
+        auto e = trial->run(id, quantum, deadline());
+        check(e.reason == Reason::cancelled && e.detail == "cancelled", "unlimited cancellation");
+    }
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_service_xmm %s\n",e.what());
     return 1;

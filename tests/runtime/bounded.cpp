@@ -4,11 +4,13 @@
 #include "services/video_out.hpp"
 #include "services/user_service.hpp"
 #include "runtime/generated_startup.hpp"
+#include "runtime/session.hpp"
 
 #include <bit>
 
 #include <CommonCrypto/CommonDigest.h>
 #include <array>
+#include <climits>
 #include <fstream>
 #include <stdexcept>
 #include <thread>
@@ -63,6 +65,7 @@ public:
     bool fail_restore{};
     unsigned contexts{};
     uint64_t cancel_at{};
+    std::chrono::steady_clock::time_point observed_deadline{};
     std::stop_source stop_source;
     cpu::GuestMemory& memory() override { return cpu_->memory(); }
     void map(uint64_t a, uint64_t n, unsigned flags) override { cpu_->map(a, n, flags); }
@@ -75,12 +78,84 @@ public:
     cpu::Exit run(unsigned thread, uint64_t budget, std::chrono::steady_clock::time_point deadline,
                   uint64_t stop) override {
         if (fail_restore && ++runs == 3) throw std::runtime_error("restore_failed");
+        observed_deadline = deadline;
         auto exit = cpu_->run(thread, budget, deadline, stop);
         if (cancel_at && exit.reason == cpu::Reason::stopped && exit.state.rip == cancel_at)
             stop_source.request_stop();
         return exit;
     }
 };
+
+// Enter at generated INT3/RET stubs, supplying the checked submission
+// sequence at the renewal boundary. Exercise real RETs with exact stops.
+static void submission_budget_checks() {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    constexpr uint64_t pc = 0x100000, stack = 0x200000;
+    constexpr std::array<Trap, 3> traps{{{pc, pc + 1}, {pc + 2, pc + 3}, {pc + 4, pc + 5}}};
+    enum class Mode { normal, clockless, cancel, expired, overflow };
+    for (auto mode : {Mode::normal, Mode::clockless, Mode::cancel, Mode::expired, Mode::overflow}) {
+        ObservedEngine engine;
+        engine.map(pc, 4096, 5);
+        engine.map(stack, 4096, 6);
+        engine.write(pc, Bytes{0xcc, 0xc3, 0xcc, 0xc3, 0xcc});
+        engine.write(stack, std::bit_cast<std::array<uint8_t, 16>>(std::array{pc + 2, pc + 4}));
+        const auto thread = engine.create({.rip = pc, .rsp = stack});
+        const auto startup = mode == Mode::expired ? Clock::time_point{} : Clock::now() + 5s;
+        Session session(engine, std::array{thread}, 8, 2, startup, false, true);
+        if (mode == Mode::normal) session.set_frame_budget(2, 8s, 1);
+        else if (mode == Mode::overflow) session.set_frame_budget(UINT_MAX, 8s, {}, true);
+        else session.set_frame_budget(2, 8s, 1, true);
+        auto event = session.dispatch(traps);
+        if (mode == Mode::expired) {
+            require(event.exit.reason == cpu::Reason::cancelled && event.exit.detail == "deadline" &&
+                    !session.ticks(), "clockless launch bypassed startup deadline");
+            continue;
+        }
+        require(engine.observed_deadline == startup && !session.submission_budget_renewals(),
+                "armed clockless execution before first submission");
+        if (mode == Mode::overflow) {
+            require(event.exit.reason == cpu::Reason::service && session.ticks() == 1, "missing initial trap");
+            try {
+                session.renew_frame_budget(Clock::now(), 1);
+            } catch (const std::runtime_error& error) {
+                require(std::string_view(error.what()) == "live_frame_dispatch_overflow" &&
+                        session.current_deadline() == startup && !session.submission_budget_renewals(),
+                        "overflow altered frame budget");
+                continue;
+            }
+            throw std::runtime_error("clockless dispatch overflow accepted");
+        }
+        for (unsigned sequence : {1u, 2u}) {
+            require(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == traps[sequence - 1].pc &&
+                    session.ticks() == 2 * sequence - 1, "wrong generated submission or cumulative ticks");
+            const auto completed = Clock::now();
+            session.renew_frame_budget(completed, sequence);
+            const auto expected = mode == Mode::normal ? completed + (sequence == 1 ? 120s : 8s)
+                                                       : Clock::time_point::max();
+            require(session.current_deadline() == expected && session.submission_budget_renewals() == sequence,
+                    "wrong frame deadline or renewal count");
+            if (mode == Mode::cancel) engine.cancel();
+            const auto ret = session.dispatch({}, traps[sequence].pc);
+            if (mode == Mode::cancel) {
+                require(ret.exit.reason == cpu::Reason::cancelled && ret.exit.detail == "cancelled" &&
+                        ret.exit.state.rip == pc + 1, "clockless RET bypassed cancellation");
+                break;
+            }
+            require(ret.exit.reason == cpu::Reason::stopped && ret.exit.state.rip == traps[sequence].pc &&
+                    ret.exit.state.rsp == stack + 8 * sequence && engine.observed_deadline == expected,
+                    "renewed RET missed exact stop or deadline");
+            event = session.dispatch(traps);
+            require(engine.observed_deadline == expected, "renewed deadline lost after RET");
+        }
+        if (mode == Mode::cancel) continue;
+        require(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == pc + 4,
+                "renewed dispatch allowance cut short");
+        const auto end = session.dispatch();
+        require(end.exit.reason == cpu::Reason::cancelled && end.exit.detail == "dispatch_limit" &&
+                end.exit.state.rip == pc + 5 && session.ticks() == 5, "exceeded renewed dispatch allowance");
+    }
+}
 
 // A generated CALL through a typed slot, followed by a second, unresolved
 // CALL. Only a real RET can restore the stack and reach the second boundary.
@@ -381,6 +456,7 @@ int main(int argc, char** argv) {
 
     auto first = run();
     if (first.reason == "unicorn_host_cache_unavailable") return 77;
+    submission_budget_checks();
     init_env_checks();
     atexit_checks();
     constructor_service_checks();
