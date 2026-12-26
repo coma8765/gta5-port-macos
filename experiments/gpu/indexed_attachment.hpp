@@ -2,6 +2,7 @@
 
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_geometry_pass.hpp"
+#include "gpu/indexed_query.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/submission.hpp"
@@ -114,6 +115,8 @@ inline IndexedDualTargets indexed_dual_targets(const IndexedDrawStep& draw,
 // neither their complete volume geometry nor any plane may change.
 inline bool same_indexed_attachment(const IndexedDrawStep& a, const IndexedDrawStep& b) {
     try {
+        if (a.occlusion_address || b.occlusion_address)
+            return a.occlusion_address && b.occlusion_address && same_indexed_query_attachment(a,b);
         if (indexed_geometry_route(a) || indexed_geometry_route(b))
             return indexed_geometry_route(a) && indexed_geometry_route(b) &&
                    indexed_geometry_layout(a) == indexed_geometry_layout(b);

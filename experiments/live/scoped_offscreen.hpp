@@ -279,7 +279,7 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         return gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
     });
     return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,
-                                   &history,result.proofs,nullptr,chained ? &plan : nullptr);
+                                   &history,result.proofs,nullptr,chained ? &plan : nullptr,result.occlusion);
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/indexed_limits.hpp"
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_visibility.hpp"
 #include "gpu/indexed_compat.hpp"
 #include "gpu/indexed_grid_proof.hpp"
 #include "gpu/indexed_geometry_pass.hpp"
@@ -28,13 +29,14 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         uint64_t descriptor, auto&& clock_ticks, const ScopedRegisterHistory* history = nullptr,
         std::span<const gpu::IndexedGridProof> proofs = {},
         const gpu::OfflineDisplay* scanout = nullptr,
-        const gpu::IndexedSegments* submitted_plan = nullptr) {
+        const gpu::IndexedSegments* submitted_plan = nullptr,
+        std::span<const gpu::IndexedVisibility> occlusion = {}) {
     using gpu::Address;
     using gpu::Word;
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("invalid_scoped_offscreen_submission");
     };
-    require(capture.origin == gpu::Origin::live && capture.queue_id == 1 && !writes.empty() &&
+    require(capture.origin == gpu::Origin::live && capture.queue_id == 1 && (!writes.empty() || !occlusion.empty()) &&
             capture.resources.size() <= 4096 && capture.commands.words.size() <= gpu::max_submission_words &&
             capture.vertex.words.empty() && capture.fragment.words.empty());
     // The extended capture can exceed PS5S's file budget. Keep unmapped
@@ -76,7 +78,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(submitted.existing_display == reduced.existing_display &&
                 bool(submitted.wait) == bool(reduced.wait) && bool(submitted.flip) == bool(reduced.flip) &&
                 bool(submitted.before_flip) == bool(reduced.before_flip) &&
-                submitted.copies == reduced.copies &&
+                submitted.copies == reduced.copies && submitted.queries == reduced.queries &&
                 submitted.guard_inputs.size() == reduced.guard_inputs.size() &&
                 submitted.depth_entries.size() == reduced.depth_entries.size() &&
                 !submitted.skipped_context_pairs && !reduced.skipped_context_pairs &&
@@ -118,6 +120,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     // Only command parsing may access child buffers. Keep the full memory
     // inventory for the final stale check, including discarded suffixes.
     auto bindings = memory;
+    const auto query_destinations = gpu::reserve_indexed_queries(reduced,bindings);
+    require(reduced.queries.size() == occlusion.size());
+    size_t query_index = 0;
     const auto display_address = scanout ? gpu::indexed_display_address(capture,reduced,*scanout) : Address{};
     std::erase_if(bindings,[&](const auto& r) {
         return children.contains(r.address) || r.address == display_address;
@@ -236,21 +241,39 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             continue;
         }
         if (pending && !(pending_compute && std::holds_alternative<gpu::GridStep>(step))) {
-            require(previous && adjacent && gpu::same_indexed_attachment(*previous,*adjacent));
+            require(previous && adjacent &&
+                    (gpu::same_indexed_attachment(*previous,*adjacent) ||
+                     (adjacent->occlusion_address && !pending_compute)));
         }
         pending = true;
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
             const auto& other = std::get<gpu::IndexedDrawStep>(supplied);
-            require(packet_fields(other.indices) == packet_fields(draw->indices));
+            require(packet_fields(other.indices) == packet_fields(draw->indices) &&
+                    other.occlusion_address == draw->occlusion_address);
             same_state(other.registers, draw->registers);
             const bool mesh = gpu::indexed_mesh_route(*draw);
             const bool geometry = gpu::indexed_geometry_route(*draw);
             const bool dual = !geometry && gpu::indexed_dual_route(*draw);
-            if (mesh || dual || geometry || !proofs.empty()) {
+            if (draw->occlusion_address || mesh || dual || geometry || !proofs.empty()) {
                 for (auto stage : {gpu::IndexedProgramStage::primitive,gpu::IndexedProgramStage::pixel}) {
                     const auto p = gpu::bind_indexed_program(capture.resources,*draw,stage);
                     require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 }
+            }
+            if (draw->occlusion_address) {
+                require(query_index < occlusion.size() && !scanout);
+                const auto& q = reduced.queries[query_index];
+                const auto& sample = occlusion[query_index++];
+                require(q.address == draw->occlusion_address && sample.first == q.address &&
+                        q.draw_offset == segment.offset + draw->indices.draw_offset && !(sample.second >> 63));
+                (void)gpu::indexed_query_raster(*draw);
+                (void)gpu::indexed_query_depth(*draw,bindings);
+                const auto db = gpu::indexed_depth_layout(*draw);
+                for (auto r : {db.depth,db.stencil,db.htile})
+                    if (r.bytes) readonly_db.insert(r.address);
+                drawn = true;
+                ++plan.sync.releases;
+                continue;
             }
             if (geometry) {
                 require(!scanout && !reduced.flip);
@@ -396,16 +419,21 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 single_mapping.insert(shape.address);
         }
     }
-    require(proof_index == proofs.size() &&
+    require(query_index == occlusion.size() && proof_index == proofs.size() &&
             (drawn || (!chained && gpu::standalone_indexed_grid(reduced.segments.front().queue))) &&
             writes.size() == outputs.size());
     // The guest's blocking copies are a disjoint suffix. The paused CPU
     // journal is their sole executor. Neither endpoint may depend on a
     // shader output or label staged in this submission.
-    std::set<Address> destinations;
+    std::set<Address> destinations = query_destinations;
+    for (auto a : query_destinations) {
+        const auto bytes = extents.at(a);
+        require(!outputs.contains(a) && !labels.contains(a) && !children.contains(a) &&
+                mappings.owns_virtual(a,bytes) && engine.gpu_readable(a,bytes) && engine.gpu_writable(a,bytes));
+    }
     for (const auto& copy : reduced.copies) {
         for (const auto a : {copy.source,copy.destination}) {
-            require(!outputs.contains(a) && !labels.contains(a) &&
+            require(!query_destinations.contains(a) && !outputs.contains(a) && !labels.contains(a) &&
                     mappings.owns_virtual(a,copy.bytes) && engine.gpu_readable(a,copy.bytes));
         }
         require(destinations.insert(copy.destination).second);
@@ -548,6 +576,14 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     }
     for (const auto& copy : reduced.copies)
         journal.stage_compute_buffer(copy.destination,gpu::resource_range(copy.source,copy.bytes,memory));
+    // Consume only authenticated pairs. Both counter arrays and completion
+    // labels join the same rollback journal as color and compute writes.
+    for (size_t i = 0; i < occlusion.size(); ++i) {
+        const auto& q = reduced.queries[i];
+        const auto words = gpu::indexed_visibility_words(occlusion[i].second);
+        journal.stage_compute_buffer(q.address,{reinterpret_cast<const uint8_t*>(words.data()),sizeof(words)});
+        journal.stage_compute_buffer(q.address+256,{reinterpret_cast<const uint8_t*>(&q.release_value),8});
+    }
     if (!chained) stage_scoped_indexed_sync(plan, journal, clock_ticks);
     else for (const auto& segment : reduced.segments) {
         // The reducer proves packet boundaries in this physical segment.

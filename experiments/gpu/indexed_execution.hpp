@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_visibility.hpp"
 #include "gpu/indexed_grid_proof.hpp"
 #include "gpu/indexed_limits.hpp"
 
@@ -14,6 +15,7 @@ struct IndexedExecution {
     std::vector<std::size_t> changed_pixels, distinct_rgb;
     std::size_t grids{};
     std::vector<IndexedGridProof> proofs;
+    std::vector<IndexedVisibility> occlusion;
 };
 
 using IndexedGridRenderer = std::function<std::vector<Resource>(
@@ -111,6 +113,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     auto locate = [&](size_t i) {
         return chained ? chain[i] : Located{input.commands.address,&queue.steps[i]};
     };
+    if (plan) reserve_indexed_queries(*plan,memory);
     // Release labels belong to the submitter. Hide them from all passes,
     // including indirect table resolution, until label execution is modeled.
     for (size_t i=0; i<count; ++i) {
@@ -153,10 +156,12 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             inspect_commands(words);
         }
     }
+    std::set<Address> pending_outputs;
     IndexedVersionBudget budget;
     auto stage = [&](Resource result, size_t offset, bool geometry = false) {
         const auto size = result.bytes.size();
         budget.charge(size,offset,geometry);
+        pending_outputs.insert(result.address);
         if (plan) plan->check_guard_write(result.address,size,offset);
         // The reducer already read all tables from the initial snapshots.
         for (const auto& table : tables) {
@@ -186,6 +191,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             if (sync->kind == SyncStep::acquire && graphics_scratch_acquire(sync->value))
             {
                 pending = pending_compute = false;
+                pending_outputs.clear();
                 hazards.acquire();
             }
             continue;
@@ -222,12 +228,13 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         } else {
             const auto& draw = std::get<IndexedDrawStep>(step);
             const auto offset = draw.indices.draw_offset;
-            if (pending) throw Error{"missing_indexed_acquire",offset};
+            const bool query = draw.occlusion_address != 0;
+            if (pending && (!query || pending_compute)) throw Error{"missing_indexed_acquire",offset};
             // Consecutive draws sharing compatible attachments run inside a
             // single encoder. No synchronization or compute step is crossed.
             std::vector<IndexedBatchItem> batch{{&draw,location.segment,ordinal++}};
             std::optional<IndexedGeometryPass> geometry;
-            if (indexed_geometry_route(draw)) geometry = indexed_geometry_pass(draw,memory);
+            if (!query && indexed_geometry_route(draw)) geometry = indexed_geometry_pass(draw,memory);
             while (i+1 < count) {
                 const auto following = locate(i+1);
                 auto next = std::get_if<IndexedDrawStep>(following.step);
@@ -235,6 +242,30 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 if (geometry) (void)indexed_mrt_raster(*next,geometry->colors);
                 batch.push_back({next,following.segment,ordinal++});
                 ++i;
+            }
+            if (query) {
+                if (!plan) throw Error{"missing_indexed_query_plan",offset};
+                // A depth-only batch may follow a color pass without an acquire
+                // only when it cannot read any of that pass's pending outputs.
+                auto inputs = memory;
+                std::erase_if(inputs,[&](const auto& r) { return pending_outputs.contains(r.address); });
+                for (const auto& item : batch) {
+                    (void)indexed_query_raster(*item.draw);
+                    (void)indexed_query_depth(*item.draw,inputs);
+                }
+                const auto pass = render(std::span<const IndexedBatchItem>(batch),std::span<const Snapshot>(inputs));
+                if (!pass.writes.empty() || pass.occlusion.size() != batch.size())
+                    throw Error{"invalid_indexed_query_outputs",offset};
+                for (size_t j=0; j<batch.size(); ++j) {
+                    const auto address = batch[j].draw->occlusion_address;
+                    if (out.occlusion.size() >= plan->queries.size() ||
+                        plan->queries[out.occlusion.size()].address != address ||
+                        pass.occlusion[j].first != address || (pass.occlusion[j].second >> 63))
+                        throw Error{"invalid_indexed_query_result",offset};
+                    out.occlusion.push_back(pass.occlusion[j]);
+                }
+                pending = true;
+                continue;
             }
             std::optional<IndexedMeshTargets> mesh;
             std::optional<IndexedDualTargets> dual;
@@ -268,6 +299,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                     (void)indexed_dual_layout(*item.draw,memory);
             }
             auto pass = render(std::span<const IndexedBatchItem>(batch),std::span<const Snapshot>(memory));
+            if (!pass.occlusion.empty()) throw Error{"unexpected_indexed_query",offset};
             if (pass.writes.empty()) throw Error{"empty_indexed_draw_result",offset};
             if (mesh) {
                 if (pass.writes.size() != 2*mesh->targets.size()) throw Error{"invalid_mesh_outputs",offset};
@@ -304,8 +336,10 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
         pending = true;
     }
+    if (plan && plan->queries.size() != out.occlusion.size())
+        throw Error{"missing_indexed_query_result",0};
     if ((chained && ordinal != plan->draws) ||
-        (out.changed_pixels.empty() && !standalone_indexed_grid(queue))) throw Error{"missing_indexed_draw",0};
+        (out.changed_pixels.empty() && out.occlusion.empty() && !standalone_indexed_grid(queue))) throw Error{"missing_indexed_draw",0};
     return out;
 }
 
