@@ -37,7 +37,7 @@ def literal(x):
     return f'0x{x & ((1 << 64) - 1):x}ULL'
 
 
-def lower(i):
+def lower(i, operand=None):
     """Return a C++ body, successor PCs and optional x86 condition code."""
     out = []
     emit = out.append
@@ -60,7 +60,7 @@ def lower(i):
             terms.append(literal(end) if i.reg_name(x.base) == 'rip' else reg(x.base))
         if x.index:
             terms.append(f'{reg(x.index)} * {x.scale}')
-        return ' + '.join(terms)
+        return operand or ' + '.join(terms)
 
     def source(a):
         if a.type == X86_OP_IMM:
@@ -77,8 +77,11 @@ def lower(i):
         high = f'({dst} & ~mask(8)) | ' if a.size == 1 else ''
         emit(f'{dst} = {high}(({value}) & mask({8*a.size}));')
 
+    push_slot = operand or 'm.r[4] - 8'
+    pop_slot = operand or 'm.r[4]'
+
     def push(value):
-        emit(f'if (!m.write(m.r[4] - 8, 8, {value})) return;')
+        emit(f'if (!m.write({push_slot}, 8, {value})) return;')
         emit('m.r[4] -= 8;')
 
     if op in ('jmp', 'call') or op in COND:
@@ -89,7 +92,7 @@ def lower(i):
         return out, [target] + ([end] if op != 'jmp' else []), COND.index(op) if op in COND else None
     if op == 'ret':
         require(not args and i.size == 1)
-        emit('uint64_t target; if (!m.read(m.r[4], 8, target) || !target || target >= (1ULL << 47) || !m.memory.text(target)) return;')
+        emit(f'uint64_t target; if (!m.read({pop_slot}, 8, target) || !target || target >= (1ULL << 47) || !m.memory.text(target)) return;')
         emit('m.r[4] += 8;')
         return out, [], None
     if op in ('push', 'pop'):
@@ -98,7 +101,7 @@ def lower(i):
             push(source(args[0]))
         else:
             require(i.reg_name(args[0].reg) != 'rsp')
-            emit('uint64_t value; if (!m.read(m.r[4], 8, value)) return;')
+            emit(f'uint64_t value; if (!m.read({pop_slot}, 8, value)) return;')
             emit('m.r[4] += 8;')
             assign(args[0], 'value')
     elif op == 'nop':

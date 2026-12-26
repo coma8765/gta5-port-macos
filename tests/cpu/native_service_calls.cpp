@@ -1,0 +1,94 @@
+#include "runtime/direct_service_calls.hpp"
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+using namespace ps5;
+namespace {
+void check(bool ok, const char* what) {
+    if (!ok) throw std::runtime_error(what);
+}
+
+void test(bool enabled) {
+    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
+    auto engine = cpu::fexcore();
+    cpu::enable_native_instruction_guard(*engine);
+    constexpr uint64_t base = 0x340000, plt = base+32, ret = base+4098, slot = base+16384;
+    engine->map(base,8192,5);
+    engine->map(base+8192,4096,7);  // writable executable
+    engine->map(base+12288,4096,1); // execute only
+    engine->map(slot,16384,6);
+    engine->protect_data(slot,16384,6);
+    auto install = [&](uint64_t r, uint64_t p, uint64_t s) {
+        std::array<uint8_t,5> call{0xe8};
+        std::array<uint8_t,6> jump{0xff,0x25};
+        const auto a = int32_t(p-r), b = int32_t(s-(p+6));
+        std::memcpy(call.data()+1,&a,4);
+        std::memcpy(jump.data()+2,&b,4);
+        engine->write(r-5,call);
+        engine->write(p,jump);
+    };
+    install(ret,plt,slot);
+    runtime::DirectServiceCalls calls(*engine,base,slot);
+    calls.remember(ret,slot);
+    check(!calls.known(ret,slot), "pre-context admission");
+    cpu::create_constructor(*engine,{.rip=base});
+    calls.remember(ret,slot);
+    check(calls.known(ret,slot) == enabled, "flag gate");
+    if (!enabled) return;
+    check(!calls.known(ret,slot+8) && !calls.known(ret+1,slot), "wrong key");
+    // Neither mutable slot contents nor stub bytes are part of the proof.
+    engine->write(slot,std::array<uint8_t,8>{1});
+    check(calls.known(ret,slot), "mutable data invalidated immutable code");
+    engine->write(ret-5,std::array<uint8_t,1>{0xe9});
+    check(!calls.known(ret,slot), "stale call");
+    calls.remember(ret,slot);
+    check(!calls.known(ret,slot), "invalid call");
+    install(ret,plt,slot);
+    calls.remember(ret,slot);
+    check(calls.known(ret,slot), "restored call");
+    engine->write(plt+1,std::array<uint8_t,1>{0x15});
+    check(!calls.known(ret,slot), "stale jump");
+    calls.remember(ret,slot);
+    check(!calls.known(ret,slot), "invalid jump");
+    install(ret,plt,slot+8);
+    calls.remember(ret,slot);
+    check(!calls.known(ret,slot), "wrong displacement");
+
+    for (const auto page : {base+8192,base+12288}) {
+        install(page+16,plt,slot);
+        calls.remember(page+16,slot);
+        check(!calls.known(page+16,slot), "mutable or unreadable call");
+        install(ret,page+32,slot);
+        calls.remember(ret,slot);
+        check(!calls.known(ret,slot), "mutable or unreadable jump");
+    }
+    install(ret,plt,slot);
+    runtime::DirectServiceCalls narrow(*engine,plt+1,slot);
+    narrow.remember(ret,slot);
+    check(!narrow.known(ret,slot), "jump outside image");
+    calls.remember(ret,slot);
+    check(calls.known(ret,slot), "restored jump");
+    bool joined = false;
+    const cpu::GpuWriteRange fence{slot,8};
+    check(engine->defer_gpu_writes({&fence,1}, [&] { joined = true; }), "fence rejected");
+    check(!calls.known(ret,slot), "hit during deferred writes");
+    runtime::DirectServiceCalls cold(*engine,base,slot);
+    cold.remember(ret,slot);
+    check(!joined, "proof retired GPU");
+    engine->finish_gpu_writes();
+    check(joined && calls.known(ret,slot) && !cold.known(ret,slot), "GPU lifecycle");
+    engine->protect_data(slot,16384,4);
+    check(!calls.known(ret,slot), "stale generation");
+}
+}
+
+int main() try {
+    test(false);
+    test(true);
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"native_service_calls %s\n",e.what());
+    return 1;
+}

@@ -11,6 +11,9 @@
 #ifdef PS5_FEX_STATIC_HEADER
 #include "fex_static_regions.hpp"
 #endif
+#ifdef PS5_ARM_NATIVE_HEADER
+#include "arm_native.hpp"
+#endif
 #include "fex_checked_plan.hpp"
 #include "fex_goal30.hpp"
 #include "fex_state.hpp"
@@ -108,6 +111,13 @@ struct Hooks final : HLE::SyscallHandler {
     }
 #endif
     HLE::CheckedRun run{};
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_METRICS_V1)
+    FexCheckedPlan* collecting{};
+    Core::CpuStateFrame* frame{};
+    void PreCompile() override {
+        if (collecting) collecting->observe_cold(run.CompiledBlocks, frame->DebugLastCompiledGuestRip);
+    }
+#endif
     HLE::CheckedRun* GetCheckedRun() override { return guest ? &run : nullptr; }
     uint64_t CheckedMemoryTable() const override { return guest ? guest->checked_table() : 0; }
     const uint8_t* CheckedCodePage(uint64_t page) override {
@@ -692,6 +702,10 @@ struct FexExecutor::Impl {
 #ifdef PS5_FEX_STATIC_HEADER
     std::unique_ptr<ps5::cpu::aot::Bridge> regions;
 #endif
+#ifdef PS5_ARM_NATIVE_HEADER
+    std::unique_ptr<arm_native::Dispatcher> arm;
+    uint64_t fex_retired{};
+#endif
     bool byte_sums{};
     uint64_t sum_chunks{};
     // Advisory YMM input masks only. Even a collision or changed code can
@@ -1140,6 +1154,11 @@ struct FexExecutor::Impl {
         // Keep full YMM values across linked blocks, deadline polls and
         // checked refills. A fresh Unicorn handoff invalidates that residency.
         FexFPHelper fp;
+#ifdef PS5_ARM_NATIVE_HEADER
+        bool resume_native = false;
+        bool fp_checked = false;
+        bool fp_enabled = false;
+#endif
         run.VectorLive = run.VectorDirty = run.VectorRequest = 0;
         auto* const vector_hint = vector_hints
             ? &(*vector_hints)[(entry ^ (entry >> 12)) % vector_hints->size()] : nullptr;
@@ -1271,6 +1290,62 @@ struct FexExecutor::Impl {
                 imported = true;
             }
             uint64_t limit = until_slice ? until_slice : std::min(dispatch_limit, r.remaining);
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
+            // Try linked host code before the JIT. Dynamic returns remain in
+            // native dispatch. Leave the original clock and budget contract
+            // intact for callers with a finite deadline.
+            if (arm && !retries && !(flags & 0x40100)) {
+                const auto start_ticks = detailed_timing ? mach_absolute_time() : 0;
+                ++arm->probes;
+                uint64_t n = 0;
+                if (auto b = arm->lookup(r.pc)) {
+                    const auto missing = static_cast<uint16_t>(~(run.VectorLive | run.VectorDirty));
+                    if (missing && !transfer(uc, *ctx, thread, {.vread = missing}, nullptr))
+                        throw std::runtime_error("arm_native_vector_import");
+                    run.VectorLive |= missing;
+                    uint16_t modified = 0;
+                    auto current = ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0);
+                    // Native code carries its own guest budget across direct
+                    // links. Only an external expiry request limits this run.
+                    constexpr auto poll_span = WideDeadline ? deadline_interval : dispatch_limit;
+                    const auto until_poll = (r.remaining - 1) % poll_span;
+                    const auto available = r.deadline == std::chrono::steady_clock::time_point::max()
+                        ? r.remaining : std::min(r.remaining, until_poll ? until_poll : poll_span);
+                    if (!fp_checked) {
+                        uint64_t fpcr{};
+                        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+                        if (!fp.mxcsr && uc_reg_read(uc, UC_X86_REG_MXCSR, &fp.mxcsr) != UC_ERR_OK)
+                            throw std::runtime_error("arm_native_mxcsr");
+                        fp_checked = true;
+                        fp_enabled = !fpcr && (fp.mxcsr & ~63u) == 0x1f80;
+                    }
+                    uint32_t status = fp_enabled ? fp.mxcsr : 0;
+                    n = arm->execute(b, memory, cpu.gregs, cpu.xmm.sse.data, cpu.avx_high,
+                                     status, modified, current,
+                                     r.pc, available, r.stop, r.service, r.cancelled);
+                    if (n) {
+                        ctx->SetFlagsFromCompactedEFLAGS(thread, current);
+                        if (fp_enabled && status != fp.mxcsr) {
+                            fp.mxcsr = status;
+                            fp.changed = true;
+                        }
+                        run.VectorDirty |= modified;
+                        native += n;
+                        r.remaining -= n;
+                    }
+                }
+                if (detailed_timing) arm->ticks += mach_absolute_time() - start_ticks;
+                if (n) {
+                    resume_native = true;
+                    continue;
+                }
+            }
+            // An unsupported operation can sit between two native blocks.
+            // Give FEX one instruction to bridge that gap, including any
+            // necessary refills. After progress, restore normal FEX slices
+            // if there is no compiled continuation.
+            if (resume_native) limit = 1;
+#endif
 #ifdef PS5_FEX_STATIC_HEADER
             if (regions && !retries && !r.gpu_pending && !(flags & 0x40100)) {
                 const auto begin = detailed_timing ? mach_absolute_time() : 0;
@@ -1387,6 +1462,15 @@ struct FexExecutor::Impl {
             if (hooks.n0) hooks.n0->record(run.Entered, retired, ticks_to_ns(ticks));
 #endif
             if (retired && checked_plan.recording) checked_plan.observe(r.pc);
+#ifdef PS5_ARM_NATIVE_HEADER
+            if (arm) {
+                fex_retired += retired;
+#ifdef FEXCORE_CHECKED_VEX_V1
+                if (retired) resume_native = false;
+#endif
+                if (detailed_timing) arm->fallback(r.pc, retired);
+            }
+#endif
             native += retired;
             r.remaining -= retired;
             r.pc = cpu.rip;
@@ -1490,6 +1574,12 @@ struct FexExecutor::Impl {
                     uint32_t mxcsr{};
                     uint64_t fpcr{};
                     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+#ifdef PS5_ARM_NATIVE_HEADER
+                    // Generated FP may have set sticky precision since the
+                    // last export. Keep the ordinary adapter's import policy.
+                    if (arm && fp.changed) mxcsr = fp.mxcsr;
+                    else
+#endif
                     if (uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
                         throw std::runtime_error("fex_guest_mxcsr");
                     if (fpcr || (mxcsr & ~63u) != 0x1f80 || ((missing & sticky) && !(mxcsr & 32)))
@@ -1568,6 +1658,16 @@ struct FexExecutor::Impl {
 #endif
     explicit Impl(FexMemory& m, bool ahead) : memory(m), aot(ahead) {
         static ConfigLifetime config;
+        const auto* arm_mode = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
+        if (arm_mode && *arm_mode && std::string_view(arm_mode) != "0") {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
+            if (std::string_view(arm_mode) != "1" || !continuous_requested() || ahead)
+                throw std::invalid_argument("arm_native_requires_checked_jit");
+            arm = std::make_unique<arm_native::Dispatcher>();
+#else
+            throw std::invalid_argument("arm_native_header_unavailable");
+#endif
+        }
         const auto* region_mode = std::getenv("PS5_FEX_EXPERIMENT_REGIONS");
         if (region_mode && *region_mode && std::string_view(region_mode) != "0") {
 #if defined(PS5_FEX_STATIC_HEADER) && defined(FEXCORE_CHECKED_FRONTEND_V1)
@@ -1675,6 +1775,14 @@ struct FexExecutor::Impl {
             if (regions && hooks.n0) throw std::invalid_argument("conflicting_n0_static_mode");
 #endif
 #endif
+#ifdef PS5_ARM_NATIVE_HEADER
+            if (arm && (!primary_execution || inversion ||
+                (training && std::string_view(training) == "1")))
+                throw std::invalid_argument("conflicting_arm_native_mode");
+#ifdef FEXCORE_N0_TRACE
+            if (arm && hooks.n0) throw std::invalid_argument("conflicting_n0_arm_native_mode");
+#endif
+#endif
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
             banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
             const auto* dirty = std::getenv("PS5_FEX_DIRTY_GPRS");
@@ -1688,6 +1796,11 @@ struct FexExecutor::Impl {
             if (primary_execution) {
                 const auto* wide = std::getenv("PS5_FEX_DEADLINE_500X");
                 deadline_500x = !aot && wide && std::string_view(wide) == "1";
+#ifdef PS5_ARM_NATIVE_HEADER
+                // Reuse the checked wide caller-timeout cadence. No internal
+                // timeslice or wall clock is embedded in native blocks.
+                if (arm) deadline_500x = true;
+#endif
 #if !defined(FEXCORE_CHECKED_RAM_LIVE_V1) || !defined(FEXCORE_CHECKED_RAM_INLINE_V1) || \
     !defined(FEXCORE_CHECKED_VECTOR_PROOFS_V1) || !defined(FEXCORE_CHECKED_DIVSS_V1)
                 const auto* preset = std::getenv("PS5_FEX_GOAL30");
@@ -1903,6 +2016,9 @@ void FexExecutor::invalidate_jump_pages() {
 }
 
 void FexExecutor::invalidate() {
+#ifdef PS5_ARM_NATIVE_HEADER
+    if (impl->arm) impl->memory.bump_text_epoch();
+#endif
 #ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
     impl->hooks.edges.invalidate();
 #endif
@@ -2007,6 +2123,21 @@ void FexExecutor::frame(uint64_t sequence) {
 #ifdef PS5_FEX_STATIC_HEADER
     if (x.regions) x.regions->report(sequence, ticks_to_ns(x.regions->ticks));
 #endif
+#ifdef PS5_ARM_NATIVE_HEADER
+    if (x.arm) {
+#ifdef FEXCORE_CHECKED_METRICS_V1
+        if (x.hooks.collecting) {
+            x.hooks.PreCompile(); // Include the last cold block before this frame.
+            x.checked_plan.finish_frame(sequence, x.hooks.run.CompileNS);
+        }
+#endif
+        auto& a = *x.arm;
+        if (x.detailed_timing) a.report_fallbacks(sequence);
+        std::fprintf(stderr, "ARM_NATIVE %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+            sequence, a.probes, a.entries, a.charges, a.blocks, a.validations, a.rejected,
+            x.fex_retired, ticks_to_ns(a.ticks));
+    }
+#endif
     if (x.inversion) x.inversion->report(sequence, ticks_to_ns(x.inversion->ticks),
                                          ticks_to_ns(x.inversion->fex_ticks));
     x.report(std::to_string(sequence));
@@ -2060,6 +2191,18 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef PS5_FEX_STATIC_HEADER
         if (x.regions) throw std::invalid_argument("static_plan_unsupported");
 #endif
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (x.arm) {
+#ifdef FEXCORE_CHECKED_METRICS_V1
+            settings |= uint64_t{1} << 50;
+            x.checked_plan.enable_cold();
+            x.hooks.collecting = &x.checked_plan;
+            x.hooks.frame = x.thread->CurrentFrame;
+#else
+            throw std::invalid_argument("arm_native_plan_requires_fex_metrics");
+#endif
+        }
+#endif
         if (x.inversion) throw std::invalid_argument("invert_plan_unsupported");
         if (x.byte_sums) settings |= uint64_t{1} << 35;
 #ifdef FEXCORE_CHECKED_ENTRYPAIR30_V1
@@ -2103,10 +2246,25 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
                                  "PS5_FEX_FUSE_TEST", "PS5_FEX_RETAIN_FLAGS", "PS5_FEX_DIRECT_PAGE"})
             add_option(name);
         for (const char* name : goal30_options) add_option(name);
-        return x.checked_plan.prepare(x.memory, settings, stop, [&](uint64_t pc) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_METRICS_V1)
+        const auto start = now();
+        const auto ns = x.hooks.run.CompileNS;
+        const auto count = x.hooks.run.CompiledBlocks;
+        const auto bytes = x.hooks.run.EmittedBytes;
+#endif
+        const bool prepared = x.checked_plan.prepare(x.memory, settings, stop, [&](uint64_t pc) {
             x.ctx->CompileRIP(x.thread, pc);
             x.used = x.hooks.run.CompiledBlocks; // Include warmed code in invalidation.
         });
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_METRICS_V1)
+        if (x.arm) {
+            if (!x.checked_plan.recording) x.hooks.collecting = nullptr;
+            std::fprintf(stderr, "ARM_WARM regions=%llu compile_ns=%llu bytes=%llu wall_ns=%llu\n",
+                         x.hooks.run.CompiledBlocks - count, x.hooks.run.CompileNS - ns,
+                         x.hooks.run.EmittedBytes - bytes, now() - start);
+        }
+#endif
+        return prepared;
     }
 #endif
     if (!impl->aot || impl->prepared) return false;

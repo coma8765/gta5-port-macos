@@ -16,6 +16,7 @@ class FexMemory final {
         uint64_t start;
         std::vector<uint8_t> permissions;
         uint8_t* bytes;
+        bool uniform{true};
         Region(uint64_t address, uint64_t size, unsigned elf);
         ~Region();
         Region(const Region&) = delete;
@@ -35,6 +36,10 @@ class FexMemory final {
     mutable std::array<Translation, 256> tlb{};
     // Sorted, disjoint byte ranges copied at a paused-engine boundary.
     std::vector<GpuWriteRange> gpu_ranges;
+    static constexpr uint64_t read_only = uint64_t{1} << 63;
+    static uint64_t next_epoch();
+    uint64_t data_epoch{next_epoch()};
+    uint64_t code_epoch{data_epoch};
     uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
     uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
         if (!size || !required || required > 7) return nullptr;
@@ -46,6 +51,28 @@ class FexMemory final {
         return fill(address, size, required, forbidden);
     }
 public:
+    // Windows cache a borrowed slice of one host allocation. The owner
+    // changes the epoch at paused-engine boundaries, so a retained window
+    // can survive a call to a service but cannot retain stale permissions.
+    class Window {
+        uint64_t start{}, size{};
+        uint8_t* host{};
+        uint64_t grant{}; // The high bit narrows this grant to reads.
+        uint8_t* refill(FexMemory&, uint64_t, unsigned, bool);
+    public:
+        // Borrow only for this operation. access<false> grants reads only.
+        template<bool Write>
+        [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width) {
+            const auto offset = address - start;
+            if ((Write ? grant : grant & ~read_only) == memory.data_epoch &&
+                width && width <= size && offset <= size - width)
+                return host + offset;
+            return refill(memory, address, width, Write);
+        }
+    };
+    uint64_t text_epoch() const { return code_epoch; }
+    void bump_text_epoch() { code_epoch = next_epoch(); }
+
     // Read-only for the lifetime of one ExecuteThread call. No guest
     // address or guest code can choose the table's backing address.
     uintptr_t checked_table() const {
@@ -66,7 +93,10 @@ public:
     void discard_unpublished(uint64_t address, uint64_t size);
     void protect(uint64_t address, uint64_t size, unsigned elf);
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
-    void release_gpu_pages() { gpu_ranges.clear(); }
+    void release_gpu_pages() {
+        if (!gpu_ranges.empty()) data_epoch = next_epoch();
+        gpu_ranges.clear();
+    }
     bool has_gpu_fences() const { return !gpu_ranges.empty(); }
     bool gpu_page(uint64_t address) const;
     [[nodiscard]] uint8_t* lookup(uint64_t address, uint64_t size, unsigned elf) const {

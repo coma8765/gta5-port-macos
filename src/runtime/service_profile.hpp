@@ -19,11 +19,29 @@ class ServiceProfile {
     using Clock = std::chrono::steady_clock;
     struct Row {
         unsigned long long calls{}, checked{}, reads{}, writes{};
-        Clock::duration total{}, transfer{}, returns{};
+        Clock::duration total{}, transfer{}, returns{}, guards{}, engine{};
+        void add(const Row& sample) {
+            calls += sample.calls;
+            checked += sample.checked;
+            reads += sample.reads;
+            writes += sample.writes;
+            total += sample.total;
+            transfer += sample.transfer;
+            returns += sample.returns;
+            guards += sample.guards;
+            engine += sample.engine;
+        }
     };
     std::map<uint64_t, Row> rows;
     Row* current{};
-    bool enabled = service_option("PS5_SERVICE_PROFILE");
+    // Only detailed native diagnostics group imports across trap sites. The
+    // existing per-PC report is independently opt-in and remains launch-wide.
+    std::map<std::pair<Service, uint64_t>, Row> frame_rows;
+    Clock::time_point start{};
+    Service resolved{};
+    const Clock::duration* engine_time{};
+    bool legacy = service_option("PS5_SERVICE_PROFILE");
+    bool enabled{};
     cpu::Engine& engine;
 
     struct Timer {
@@ -42,7 +60,32 @@ class ServiceProfile {
     }
 
 public:
-    explicit ServiceProfile(cpu::Engine& cpu) : engine(cpu) {}
+    // Only a live ARM backend with detailed timers supplies this clock.
+    explicit ServiceProfile(cpu::Engine& cpu, const Clock::duration* measured = nullptr)
+        : engine_time(measured), enabled(legacy || measured), engine(cpu) {}
+    void validated(Service service) {
+        if (!current || !engine_time) return;
+        resolved = service; // Payload imports can resolve to scratch patches.
+        current->guards = Clock::now() - start;
+    }
+    void frame(unsigned sequence) {
+        if (!engine_time) return;
+        unsigned count = 0;
+        for (auto& [key, row] : frame_rows) {
+            if (!row.calls) continue;
+            ++count;
+            // Engine time is already in the outer CPU measurement. Register
+            // and return times are subsets of total, not additive costs.
+            std::fprintf(stderr, "ARM_SERVICE frame=%u service=%u op=%llu calls=%llu "
+                         "checked=%llu total_ns=%lld guards_ns=%lld register_ns=%lld "
+                         "return_ns=%lld engine_ns=%lld\n",
+                         sequence, static_cast<unsigned>(key.first),
+                         static_cast<unsigned long long>(key.second), row.calls, row.checked,
+                         ns(row.total), ns(row.guards), ns(row.transfer), ns(row.returns), ns(row.engine));
+            row = {};
+        }
+        std::fprintf(stderr, "ARM_SERVICE_END frame=%u rows=%u\n", sequence, count);
+    }
     ~ServiceProfile() {
         for (const auto& [pc, row] : rows) {
             if (!row.calls) continue;
@@ -61,10 +104,18 @@ public:
         } reset{current};
         current = &sample;
         const auto initial = checked;
-        const auto start = Clock::now();
+        const auto prior = engine_time ? *engine_time : Clock::duration{};
+        start = Clock::now();
         auto handled = invoke();
-        const auto elapsed = Clock::now() - start;
+        sample.total = Clock::now() - start;
         if (handled && *handled) {
+            sample.calls = 1;
+            sample.checked = checked - initial;
+            if (engine_time) {
+                sample.engine = *engine_time - prior;
+                frame_rows[{resolved, import.operation}].add(sample);
+            }
+            if (!legacy) return handled;
             auto& row = rows[pc];
             if (!row.calls) {
                 auto symbol = import.binding->symbol;
@@ -74,13 +125,7 @@ public:
                              static_cast<unsigned long long>(pc), static_cast<unsigned>(*import.service),
                              static_cast<unsigned long long>(import.operation), symbol.c_str());
             }
-            ++row.calls;
-            row.total += elapsed;
-            row.checked += checked - initial;
-            row.reads += sample.reads;
-            row.writes += sample.writes;
-            row.transfer += sample.transfer;
-            row.returns += sample.returns;
+            row.add(sample);
         }
         return handled;
     }

@@ -1,0 +1,208 @@
+// Differentially execute generated instruction bodies against the project
+// Unicorn frontend, including its VEX corrections and SSE delegation.
+#include "arm_fp.hpp"
+#include "guest_integer.hpp"
+#include "vex.hpp"
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+
+using namespace ps5::cpu;
+using namespace ps5::cpu::arm_native;
+using integer::mask;
+using integer::sext;
+namespace {
+constexpr uint64_t code = 0x100000, data = 0x200000;
+constexpr int regs[] = {
+    UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+    UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+    UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+    UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15
+};
+void check(uc_err e) { if (e) throw std::runtime_error(uc_strerror(e)); }
+struct Memory {
+    uc_engine* u;
+    CopyResult read(uint64_t a, std::span<uint8_t> b) {
+        return uc_mem_read(u,a,b.data(),b.size()) == UC_ERR_OK ? CopyResult::ok : CopyResult::unmapped;
+    }
+    CopyResult fetch(uint64_t a, std::span<uint8_t> b) { return read(a,b); }
+    CopyResult probe_write(uint64_t a, size_t n) {
+        return n <= 4096 && a-data <= 4096-n ? CopyResult::ok : CopyResult::unmapped;
+    }
+    CopyResult write(uint64_t a, std::span<const uint8_t> b) {
+        return uc_mem_write(u,a,b.data(),b.size()) == UC_ERR_OK ? CopyResult::ok : CopyResult::unmapped;
+    }
+};
+struct State {
+    uint64_t lo[16][2]{}, hi[16][2]{}, r[16]{};
+    uint32_t flags{}, mxcsr{};
+    uint64_t next{};
+    uint16_t modified{};
+    std::array<uint8_t,128> bytes{};
+    bool operator==(const State&) const = default;
+};
+struct Model : State {
+    uint8_t* xmm = reinterpret_cast<uint8_t*>(lo);
+    uint8_t* high = reinterpret_cast<uint8_t*>(hi);
+    struct {
+        bool text(uint64_t pc) const { return pc-code < 16384; }
+    } memory;
+    bool ok{};
+    template<bool Write> uint8_t* ram(uint64_t a, unsigned n) {
+        return n <= bytes.size() && a-data <= bytes.size()-n ? bytes.data() + (a-data) : nullptr;
+    }
+    bool read(uint64_t a, unsigned n, uint64_t& v) {
+        auto* p = ram<false>(a,n);
+        if (!p || n > sizeof(v)) return false;
+        v = 0;
+        std::memcpy(&v,p,n);
+        return true;
+    }
+    bool write(uint64_t a, unsigned n, uint64_t v) {
+        auto* p = ram<true>(a,n);
+        if (!p || n > sizeof(v)) return false;
+        std::memcpy(p,&v,n);
+        return true;
+    }
+    uint64_t logic(uint64_t v, unsigned bits) { return integer::logic(flags,v,bits); }
+    uint64_t add(uint64_t a, uint64_t b, unsigned bits, bool sub=false, bool carry=false) {
+        return integer::add(flags,a,b,bits,sub,carry);
+    }
+    bool cond(unsigned cc) const { return integer::cond(flags,cc); }
+};
+struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect; };
+#include "native_differential.hpp"
+static_assert(std::size(ops)*32 <= 16384);
+
+void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirect) {
+    // Alternate clean and sticky precision states. Include signed zero, ties,
+    // min/max, subnormals, infinities, NaNs and the int32 conversion limits.
+    constexpr uint32_t cases[] = {0,0x80000000,0x3f800000,0xbf800000,0x40000000,0x3f800001,
+        0x00800000,0x7f7fffff,0x7f800000,0xff800000,1,0x7fc12345,0xff812345,0x7fff1234,
+        0x40000001,0x3eaaaaab,0x3f000000,0x3fc00000,0xc0200000,0x4effffff,0xcf000000,0x4f000000};
+    auto value = [&](unsigned pos) -> uint32_t {
+        if (k < 2*std::size(cases)) return cases[(k/2+pos) % std::size(cases)];
+        if (k < 56) return std::bit_cast<uint32_t>(float(int(rng()%50)-25)/3.0f);
+        return rng();
+    };
+    m.flags = (rng() & 0x8d5) | 2;
+    m.mxcsr = k == 63 ? 0x5f80 : (k & 1 ? 0x1fa0 : 0x1f80);
+    for (auto& v : m.r) v = rng();
+    if (k < 40) m.r[2] = uint64_t(int64_t(m.r[0]) >> 63);
+    if (!k) m.r[1] = m.r[10] = 0;
+    m.r[7] = m.r[5] = data + (k == 62 ? 4106 : 36);
+    m.r[8] = 2;
+    m.r[4] = k == 61 ? data+4 : data+104;
+    // Invalid targets must refuse before any stack publication.
+    if (indirect) m.r[0] = !k ? 0 : k == 1 ? 1ULL << 47 : k == 2 ? data : code+16000;
+    for (unsigned x = 0; x < 16; ++x) {
+        uint64_t buf[4] = {0,0,rng(),rng()};
+        uint32_t words[4] = {value(x),value(x+1),value(x+2),value(x+3)};
+        std::memcpy(buf,words,16);
+        std::memcpy(m.lo[x],buf,16);
+        std::memcpy(m.hi[x],buf+2,16);
+        check(uc_reg_write(u,UC_X86_REG_YMM0+x,buf));
+        check(uc_reg_write(u,regs[x],&m.r[x]));
+    }
+    for (auto& b : m.bytes) b = uint8_t(rng());
+    for (unsigned x = 32; x <= 56; x += 4) {
+        auto v = value(2);
+        std::memcpy(m.bytes.data()+x,&v,4);
+    }
+    if (indirect)
+        for (auto off : {4,36,96,104}) std::memcpy(m.bytes.data()+off,&m.r[0],8);
+    check(uc_mem_write(u,data,m.bytes.data(),m.bytes.size()));
+    check(uc_reg_write(u,UC_X86_REG_MXCSR,&m.mxcsr));
+    check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.flags));
+}
+
+bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsigned length) {
+    auto* u = mem.u;
+    check(uc_reg_write(u,UC_X86_REG_RIP,&pc));
+    auto step = correct_vex(u,mem,pc,length);
+    if (step.fault || (!step.next && step.detail)) return false;
+    auto next = step.next;
+    if (!next) {
+        check(uc_reg_read(u,UC_X86_REG_RIP,&next));
+        if (next == pc) {
+            check(uc_emu_start(u,pc,0,0,1));
+            check(uc_reg_read(u,UC_X86_REG_RIP,&next));
+        }
+    }
+    State ref;
+    check(uc_reg_read(u,UC_X86_REG_EFLAGS,&ref.flags));
+    check(uc_reg_read(u,UC_X86_REG_MXCSR,&ref.mxcsr));
+    check(uc_mem_read(u,data,ref.bytes.data(),ref.bytes.size()));
+    for (unsigned x = 0; x < 16; ++x) {
+        uint64_t buf[4];
+        check(uc_reg_read(u,UC_X86_REG_YMM0+x,buf));
+        check(uc_reg_read(u,regs[x],&ref.r[x]));
+        std::memcpy(ref.lo[x],buf,16);
+        std::memcpy(ref.hi[x],buf+2,16);
+        if ((std::memcmp(before.lo[x],buf,16) || std::memcmp(before.hi[x],buf+2,16)) &&
+            !(m.modified & (1u<<x))) return false;
+    }
+    ref.modified = m.modified; // Redundant dirty bits are permitted.
+    if (m.next) ref.next = next;
+    return (m.next || next == pc+length) && ref == m;
+}
+}
+
+int main() try {
+    uc_engine* u{};
+    check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
+    check(uc_mem_map(u,code,16384,5));
+    check(uc_mem_map(u,data,4096,3));
+    Memory mem{u};
+    unsigned accepted = 0, declined = 0;
+    // Cross product, including opposite NaN signs, unequal quiet/signaling
+    // payloads, 0/0, Inf/Inf, gradual underflow and overflow. Every valid
+    // masked memory divide must complete without falling back.
+    constexpr uint32_t lanes[] = {0,0x80000000,1,0x80000001,0x007fffff,0x00800000,
+        0x3f800000,0xbf800000,0x40400000,0x7f7fffff,0x7f800000,0xff800000,
+        0x7fc12345,0xffc12345,0x7f801234,0xff801234,0x7fc12346,0x7fffffff};
+    for (auto seed_value : {0x2024u,0xfef01u}) {
+        std::mt19937_64 rng(seed_value);
+        for (unsigned i = 0; i < std::size(ops); ++i) {
+            const auto pc = code+i*32;
+            const auto& op = ops[i];
+            check(uc_mem_write(u,pc,op.bytes,op.length));
+            const auto start = accepted;
+            for (unsigned k = 0; k < 64; ++k) {
+                Model m;
+                seed(m,u,rng,k,op.indirect);
+                const State before = m;
+                op.run(m);
+                if ((op.indirect && k < 3 && m.ok) ||
+                    !(m.ok ? verify(m,before,mem,pc,op.length) : before == m)) {
+                    std::fprintf(stderr,"Mismatch %s seed=%u case=%u accepted=%d\n",
+                                 op.name,seed_value,k,m.ok);
+                    return 1;
+                }
+                ++(m.ok ? accepted : declined);
+            }
+            if (std::memcmp(op.bytes,"\xc5\xfa\x5e\x85",4) == 0) {
+                for (auto left : lanes) for (auto right : lanes) {
+                    Model m;
+                    seed(m,u,rng,seed_value & 1,false);
+                    std::memcpy(m.lo[0],&left,4);
+                    check(uc_reg_write(u,UC_X86_REG_XMM0,m.lo[0]));
+                    std::memcpy(m.bytes.data()+40,&right,4);
+                    check(uc_mem_write(u,data+40,&right,4));
+                    const State before = m;
+                    op.run(m);
+                    if (!m.ok || !verify(m,before,mem,pc,op.length))
+                        throw std::runtime_error("destructive divide edge case");
+                    ++accepted;
+                }
+            }
+            if (start == accepted) throw std::runtime_error(op.name);
+        }
+    }
+    check(uc_close(u));
+    std::printf("forms=%zu accepted=%u unchanged_declines=%u\n",std::size(ops),accepted,declined);
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"%s\n",e.what());
+    return 1;
+}

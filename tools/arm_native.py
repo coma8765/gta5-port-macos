@@ -1,0 +1,312 @@
+"""Emit private ARM64 compilation input from a reduced N0 profile or raw executable range."""
+import argparse
+import json
+import os
+from pathlib import Path
+
+from fex_regions_aot import (decoder, REG, LIMIT, literal, Unsupported, require,
+                             X86_OP_MEM, X86_OP_REG)
+from native_integer import lower as integer
+from native_fp import lower as floating
+
+
+def vector_move(i, operand=None):
+    # Project's checked narrow VEX moves delegate to SSE and preserve YMMH.
+    # No broad AVX emulation. Exclude register merges, wide VEX and EVEX.
+    widths = {'vmovss': 4, 'vmovsd': 8, 'vmovlps': 8, 'vmovlpd': 8,
+              'vmovaps': 16, 'vmovups': 16}
+    require(i.mnemonic in widths and len(i.operands) == 2 and i.addr_size == 8)
+    require(i.bytes[0] in (0xc4, 0xc5) and not any(i.prefix))
+    ctrl = i.bytes[2 if i.bytes[0] == 0xc4 else 1]
+    require((ctrl & 0x7c) == 0x78)
+    width = widths[i.mnemonic]
+    dst, src = i.operands
+    if i.mnemonic in ('vmovlpd', 'vmovlps'):
+        require(dst.type == X86_OP_MEM and (i.bytes[0] != 0xc4 or not ctrl & 128))
+
+    def xmm(a):
+        require(a.type == X86_OP_REG and a.size == 16)
+        name = i.reg_name(a.reg)
+        require(name.startswith('xmm') and 0 <= int(name[3:]) < 16)
+        return int(name[3:])
+
+    def addr(a):
+        x = a.mem
+        require(a.size == width and not x.segment)
+        parts = [literal(x.disp)]
+        if x.base:
+            name = i.reg_name(x.base)
+            require(name == 'rip' or name in REG)
+            parts.append(literal(i.address+i.size) if name == 'rip' else f'm.r[{REG[name]}]')
+        if x.index:
+            name = i.reg_name(x.index)
+            require(name in REG)
+            parts.append(f'{x.scale} * m.r[{REG[name]}]')
+        return operand or ' + '.join(parts)
+
+    align = int(i.mnemonic == 'vmovaps')
+    if dst.type == X86_OP_MEM:
+        line = f'if (!m.store_vec<{width},{align}>({addr(dst)}, {xmm(src)})) return;'
+    elif src.type == X86_OP_MEM:
+        line = f'if (!m.load_vec<{width},{align}>({addr(src)}, {xmm(dst)})) return;'
+    else:
+        require(width == 16)
+        line = f'm.copy_vec({xmm(dst)}, {xmm(src)});'
+    return [line], [i.address+i.size], None
+
+
+def lower(i, operand=None):
+    if not i.mnemonic.startswith('v'):
+        return integer(i, operand)
+    try:
+        return vector_move(i, operand)
+    except Unsupported:
+        return floating(i, operand)
+
+
+def inventory(rows, count):
+    # Use the union of the hottest observed shapes. A missing instruction
+    # creates an exact side exit. Do not infer bytes across profile gaps.
+    code, starts, stream, observed = {}, set(), {}, set()
+    for row in sorted(rows, key=lambda r: -r['retired'])[:count]:
+        pc, data = row['pc'], bytes.fromhex(row['hex'])
+        if not 0 < pc < LIMIT or pc+len(data) > LIMIT or row['retired'] < 0:
+            raise ValueError('invalid executable range')
+        for off, b in enumerate(data):
+            if stream.setdefault(pc+off, b) != b:
+                raise ValueError('conflicting instruction bytes')
+        observed.add(pc)
+        for i in decoder.disasm(data, pc):
+            if i.address in code:
+                continue
+            try:
+                body, edges, cc = lower(i)
+            except Unsupported:
+                starts.add(i.address+i.size)
+                continue
+            code[i.address] = (i, body, edges, cc)
+            if edges != [i.address+i.size] or i.mnemonic == 'jmp':
+                starts.update(edges)
+                starts.add(i.address+i.size)
+    if not code:
+        raise ValueError('no compilable entries')
+    blocks = {}
+    spans = []
+    end = 0
+    for pc in sorted(code):
+        i = code[pc][0]
+        if pc < end:
+            raise ValueError('overlapping instructions')
+        if pc != end:
+            spans.append((pc, bytearray()))
+        if pc != end or pc in starts or len(block) == 64:
+            block = blocks[pc] = []
+        block.append(code[pc])
+        spans[-1][1].extend(i.bytes)
+        end = pc+i.size
+    return blocks, spans, observed
+
+
+def continuations(blocks):
+    # A guessed return continuation only selects a shortcut. RET still
+    # reads the actual slot and compares it before taking a direct edge.
+    targets = {}
+    for seq in blocks.values():
+        i, _, edges, _ = seq[-1]
+        if i.mnemonic != 'call' or len(edges) != 2 or edges[1] not in blocks:
+            continue
+        todo, seen = [edges[0]], set()
+        while todo and len(seen) < 64:
+            pc = todo.pop()
+            if pc not in blocks or pc in seen:
+                continue
+            seen.add(pc)
+            last, _, out, _ = blocks[pc][-1]
+            if last.mnemonic == 'ret':
+                targets.setdefault(last.address, set()).add(edges[1])
+            elif last.mnemonic == 'call':
+                todo.append(last.address + last.size)
+            else:
+                todo.extend(out)
+    return targets
+
+
+def fuse(seq):
+    """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
+    # Track ordinary PUSH/POP changes algebraically. Close a group on
+    # any explicit register use (even a read) or implicit clobber. REG
+    # canonicalizes partial registers, including ESP, BP and SPL.
+    active, groups = {}, []
+    delta = 0
+    for j, (i, *_) in enumerate(seq):
+        op, args = i.mnemonic, i.operands
+        mem = [(k, a) for k, a in enumerate(args) if a.type == X86_OP_MEM]
+        base = None
+        stack = op in ('push', 'call', 'pop', 'ret')
+        if stack and not mem:
+            write = op in ('push', 'call')
+            base, disp, width = 4, -8 if write else 0, 8
+        elif not stack and op != 'lea' and len(mem) == 1:
+            k, a = mem[0]
+            x = a.mem
+            if x.base and not x.index and not x.segment and i.addr_size == 8:
+                base = REG.get(i.reg_name(x.base))
+                disp, width = x.disp, a.size
+                write = k == 0 and op not in ('cmp', 'test', 'idiv', 'jmp')
+        if base is not None:
+            pos = disp + (delta if base == 4 else 0)
+            group = active.get(base)
+            if not group or max(group['end'], pos+width) - min(group['start'], pos) > 256:
+                group = active[base] = dict(base=base, start=pos, end=pos+width,
+                                            write=False, uses=[])
+                groups.append(group)
+            group['start'] = min(group['start'], pos)
+            group['end'] = max(group['end'], pos + width)
+            group['write'] |= write
+            group['uses'].append((j, disp, pos, width))
+        changed = {REG.get(i.reg_name(r)) for r in i.regs_access()[1]}
+        changed.update(REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG)
+        if stack:
+            # POP RSP is rejected by the lowerer. Exclude dual accesses
+            # (PUSH/CALL [mem]) above, but account for their stack shift.
+            delta += -8 if op in ('push', 'call') else 8
+            changed.discard(4)
+        for reg in changed:
+            active.pop(reg, None)
+    return [g for g in groups if len(g['uses']) >= 2]
+
+
+def bind(seq, resume):
+    guards, operands = {}, {}
+    for g in fuse(seq):
+        j, disp, pos, _ = g['uses'][0]
+        name = f'window{j}'
+        lo, reg, write = g['start'], g['base'], int(g['write'])
+        # Guest arithmetic is modulo 2^64. A successful full-width RAM
+        # check proves each nonnegative offset fits in that same object.
+        addr = f'm.r[{reg}] + {literal(disp + lo - pos)}'
+        guards[j] = name, f"m.ram<{write}>({addr}, {g['end'] - lo})"
+        for k, d, p, width in g['uses']:
+            addr = f'm.r[{reg}] + {literal(d)}'
+            operands[k] = f'm.operand<{resume}>({addr}, {name}, {p-lo}, {width}, {write})'
+    return guards, operands
+
+
+def emit(blocks, spans, observed):
+    yield '// Generated private code. Do not commit.'
+    for j, (_, data) in enumerate(spans):
+        yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
+    yield 'static constexpr Span spans[] = {'
+    for j, (pc, data) in enumerate(spans):
+        yield f'  {{{literal(pc)}, bytes_{j}}},'
+    yield '};'
+    for pc in blocks:
+        yield f'static void b{pc}(Machine&);'
+
+    def go(target):
+        if target in blocks:
+            return f'[[clang::musttail]] return b{target}(m);'
+        return 'return;'
+
+    shortcuts = continuations(blocks)
+    entrypoints = {}
+    for pc, seq in blocks.items():
+        last = seq[-1][0]
+        end = last.address + last.size
+        # Profiling also publishes mid-block PCs after a budget cut. Keep
+        # those cold entry points separate from hot straight-line execution.
+        interior = [(j, op.address) for j, (op, *_) in enumerate(seq) if j and op.address in observed]
+        resume = 'Resume' if interior else 'false'
+        guards, operands = bind(seq, resume)
+        entrypoints[pc] = f'b{pc}'
+        if interior:
+            yield 'template<bool Resume>'
+            yield f'static inline __attribute__((always_inline)) void code{pc}(Machine& m) {{'
+            yield '  auto budget = m.left;'
+            for name, _ in guards.values():
+                yield f'  uint8_t* {name} = nullptr;'
+            yield '  if constexpr (Resume) {'
+            yield '    switch (m.pc) {'
+            for j, address in interior:
+                entrypoints[address] = f'r{pc}'
+                yield f'    case {literal(address)}:'
+                yield f'      if (!m.enter({literal(address)}, {end-address}, {len(seq)-j})) return;'
+                yield f'      budget += {j};'
+                yield f'      goto at_{address};'
+            yield '    default: return;'
+            yield '    }'
+            yield '  }'
+        else:
+            yield f'static void b{pc}(Machine& m) {{'
+            yield '  const auto budget = m.left;'
+            for name, _ in guards.values():
+                yield f'  uint8_t* {name} = nullptr;'
+        yield f'  if (!m.enter({literal(pc)}, {last.address+last.size-pc}, {len(seq)})) return;'
+        for j, (i, body, edges, cc) in enumerate(seq):
+            if i.address != pc and i.address in observed:
+                yield f'at_{i.address}:'
+            yield '  {'
+            exit_at = f'return m.commit({literal(i.address)}, budget - {j});'
+            if j in guards:
+                name, probe = guards[j]
+                yield f'    if constexpr (!{resume}) {{'
+                yield f'      {name} = {probe};'
+                yield f'      if (!{name}) {exit_at}'
+                yield '    }'
+            if j in operands:
+                body, _, _ = lower(i, operands[j])
+            for line in body:
+                # Materialize PC and remaining budget only at an edge or a
+                # guard failure. A resume path includes only its own prefix.
+                yield '    '+line.replace('return;', exit_at)
+            if not edges:  # RET, indirect JMP or indirect CALL.
+                yield f'    m.commit(target, budget - {j+1});'
+                options = shortcuts.get(i.address, ())
+                if len(options) <= 4:
+                    for target in sorted(options):
+                        yield f'    if (target == {literal(target)}) {{ {go(target)} }}'
+                yield '    return;'
+            elif cc is not None:
+                yield f'    if (m.cond({cc})) {{ m.commit({literal(edges[0])}, budget - {j+1}); {go(edges[0])} }}'
+                yield f'    m.commit({literal(edges[1])}, budget - {j+1}); {go(edges[1])}'
+            elif i is last:
+                yield f'    m.commit({literal(edges[0])}, budget - {j+1});'
+                yield '    '+go(edges[0])
+            yield '  }'
+        yield '}'
+        if interior:
+            yield f'static void b{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
+            yield f'static void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
+    yield 'static constexpr Entry entries[] = {'
+    for pc, target in entrypoints.items():
+        yield f'  {{{literal(pc)}, {target}}},'
+    yield '};'
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    source = cli.add_mutually_exclusive_group(required=True)
+    source.add_argument('--profile', type=Path)
+    source.add_argument('--raw', type=Path)
+    cli.add_argument('--base', type=lambda x: int(x, 0))
+    cli.add_argument('--blocks', type=int, default=1000)
+    cli.add_argument('--output', type=Path, required=True)
+    args = cli.parse_args()
+    if args.blocks < 1 or bool(args.raw) != (args.base is not None):
+        cli.error('positive block count required, --base is for raw input only')
+    if args.raw:
+        rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]
+    else:
+        with (args.profile/'blocks.jsonl').open() as f:
+            rows = [json.loads(line) for line in f]
+    blocks, spans, observed = inventory(rows, args.blocks)
+    os.umask(0o077)
+    with args.output.open('x') as f:
+        for line in emit(blocks, spans, observed):
+            print(line, file=f)
+    print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
+          'immutable spans', len(spans))
+
+
+if __name__ == '__main__':
+    main()

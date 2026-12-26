@@ -1,0 +1,90 @@
+"""Generate synthetic integer and VEX instruction bodies for native_differential.cpp."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+from arm_native import decoder, lower
+
+
+def forms():
+    # VEX2/VEX3, destination alias, register and unaligned memory sources.
+    for op in ('58', '5c', '59', '5e', '51'):
+        for prefix in ('c5f2', 'c5fa', 'c4e172'):
+            for rm in ('c0', 'c2', '07'):
+                yield prefix + op + rm
+    # Same-destination divide with disp32 and aliasing FMA addends.
+    yield from ('c5fa5e8504000000', 'c4e271adc1', 'c4e271ad4701')
+    for op in ('c4e271a9', 'c4e271ad', 'c5f82e', 'c5f22a', 'c5fa2c', 'c5f96e', 'c5f97e'):
+        for rm in ('c0', 'c2', '07'):
+            yield op + rm
+    yield from '''c5f057c2 c5f057c1 c5f057c0 c5f857c0 c4e37121c252 c4e3712107f0
+        c4e37121c0df c4e371210700 c5f2594500 c4a172590447 c4e271a94701
+        c4411259d1 c5b22a47fc c5fa2c47fc c5f82e47fc'''.split()
+
+    # Packed arithmetic, conversions, both move directions, split YMM banks.
+    for op in ('58', '59', '5c'):
+        for prefix in ('c5f0', 'c5f8', 'c4e170', 'c4a170'):
+            for rm in (('0447', '444701') if prefix == 'c4a170' else ('c2', 'c0', '07')):
+                yield prefix + op + rm
+    for op in ('c5fa6f', 'c5fa7f', 'c5fe6f', 'c5fe7f', 'c5fc10', 'c5fc11'):
+        for rm in ('07', '4701', 'c0', 'c2'):
+            yield op + rm
+    for op in ('7a6f', '7a7f', '7e6f', '7e7f', '7c10', '7c11'):
+        yield 'c4a1' + op + '0447'
+        yield 'c4a1' + op + '444701'
+    for prefix in ('c5f8', 'c5f9', 'c4e178', 'c4e179'):
+        for rm in ('c0', 'c2'):
+            yield prefix + '5b' + rm
+
+    # IMUL, partial registers, INC/DEC, sign extension, IDIV, all SET/CMOV
+    # conditions, shifts with masked counts, count one and CL.
+    yield from '''486bd2ff 4869d201000080 486b0721 0faf07 4d0fafc8 660faf07
+        66b80a00 6689ce 6683f8ff 0fb7c1 480fbfc1 66410fbec6 0fb707 668b07
+        668907 66c707fffe 663907 663b07 66813f0180 664101c1 664129c1
+        664131c1 664121c1 664109c1 664185c1 41ffc1 41ffc9 48ffc0 48ffc9
+        66ffc1 66ffc8 fec0 fec9 40fec5 40feca 99 4899 4898 49f7fa 48f73f
+        f7f9 f73f f7f8 48f7f8'''.split()
+    # Signed immediates, stack-relative sources, aliased source/destination,
+    # indirect branches through a register or a checked memory slot.
+    yield from '''6a80 6a7f 68ffffff7f 6800000080 54 ff37 ff3424 ff7424f8
+        ffe0 ffd0 ff27 ff17 ff2424 ff1424 ff5424f8 c3'''.split()
+    # RIP-relative target slots use the synthetic data buffer's offset 36.
+    yield from ('ff25', 'ff15', 'ff35')
+    # Non-atomic RMW with register and sign-extended immediate sources.
+    yield from """010f 66010f 48010f 290f 48290f 2007 0807 3007 800f80
+        8307ff 486307 f7d0 f7d8 48f7d0 48f7d8 66f7d0 66f7d8 f6d0 f6d8""".split()
+    for cc in range(16):
+        yield from (f'0f{144+cc:02x}c0', f'0f{144+cc:02x}07', f'410f{64+cc:02x}c1',
+                    f'480f{64+cc:02x}07', f'660f{64+cc:02x}07')
+    for group in (4, 5, 7):
+        for rex in ('41', '49'):
+            rm = f'{0xc1 + group*8:02x}'
+            for n in (0, 1, 2, 31, 32, 63, 64, 255):
+                yield f'{rex}c1{rm}{n:02x}'
+            yield from (f'{rex}d1{rm}', f'{rex}d3{rm}')
+
+
+def generate():
+    yield 'static const Op ops[] = {'
+    for j, encoded in enumerate(forms()):
+        raw = bytes.fromhex(encoded)
+        pc = 0x100000 + j*32
+        if encoded in ('ff25', 'ff15', 'ff35'):
+            raw += (0x200000 + 36 - (pc + 6)).to_bytes(4, 'little')
+        insn = next(decoder.disasm(raw, pc))
+        body, edges, cc = lower(insn)
+        indirect = insn.mnemonic in ('ret', 'jmp', 'call')
+        expected = [] if indirect else [insn.address + len(raw)]
+        if insn.size != len(raw) or cc is not None or edges != expected:
+            raise ValueError(encoded)
+        yield f'    {{"{insn.mnemonic} {insn.op_str}", [](Model& m) {{'
+        yield from ('        ' + line for line in body)
+        if indirect:
+            yield '        m.next = target;'
+        yield '        m.ok = true;'
+        yield '    }, {' + ','.join(map(str, raw)) + '}, ' + str(len(raw)) + ', ' + str(indirect).lower() + '},'
+    yield '};'
+
+
+if __name__ == '__main__':
+    Path(sys.argv[1]).write_text('\n'.join(generate()) + '\n')

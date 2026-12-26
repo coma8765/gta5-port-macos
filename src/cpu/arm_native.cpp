@@ -1,0 +1,199 @@
+#include "arm_native.hpp"
+#include "guest_integer.hpp"
+#include "arm_fp.hpp"
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstring>
+#include <cstdio>
+#include <span>
+#include <stdexcept>
+
+namespace ps5::cpu::arm_native {
+struct Span { uint64_t pc; std::span<const uint8_t> bytes; };
+using integer::mask;
+using integer::sext;
+struct Machine {
+    FexMemory& memory;
+    FexMemory::Window* windows;
+    uint64_t* r;
+    uint8_t* xmm;
+    uint8_t* high;
+    uint32_t mxcsr;
+    uint64_t pc, left, stop, service;
+    uint32_t flags;
+    uint8_t& cancel;
+    uint16_t modified{};
+    uint64_t blocks{};
+
+    // On an interior stop or partial budget leave the whole block to the
+    // fallback. Every fault exit preserves the exact retired prefix.
+    bool enter(uint64_t start, unsigned bytes, unsigned count) {
+        if (left < count || stop - start < bytes || service - start < bytes ||
+            std::atomic_ref(cancel).load(std::memory_order_relaxed)) return false;
+        ++blocks;
+        return true;
+    }
+    void commit(uint64_t next, uint64_t remaining) { pc = next; left = remaining; }
+
+    template<bool Write>
+    uint8_t* ram(uint64_t addr, unsigned size) const {
+        return windows[(addr >> 16) & 7].access<Write>(memory, addr, size);
+    }
+    // A proof covers a single block and one host allocation. It cannot
+    // outlive a service or permission change. Keep the guest address for
+    // architectural alignment tests, including on the direct path.
+    struct Direct {
+        uint64_t address;
+        uint8_t* host;
+        unsigned width;
+        bool writable;
+        explicit operator uint64_t() const { return address; }
+    };
+    template<bool Resume>
+    static auto operand(uint64_t addr, uint8_t* base, unsigned offset, unsigned width, bool writable) {
+        if constexpr (Resume) return addr;
+        else return Direct{addr, base + offset, width, writable};
+    }
+    template<bool Write>
+    static uint8_t* ram(Direct access, unsigned size) {
+        // The emitter supplies constants here. Even a mismatched lowering
+        // cannot widen the grant or turn a read into a write.
+        return size == access.width && (!Write || access.writable) ? access.host : nullptr;
+    }
+    bool read(auto addr, unsigned size, uint64_t& value) const {
+        auto* p = ram<false>(addr, size);
+        if (!p) return false;
+        value = 0;
+        std::memcpy(&value, p, size);
+        return true;
+    }
+    bool write(auto addr, unsigned size, uint64_t value) const {
+        auto* p = ram<true>(addr, size);
+        if (!p) return false;
+        std::memcpy(p, &value, size);
+        return true;
+    }
+    // The engine has a single active owner. All YMM banks are resident.
+    // Narrow SSE-delegated moves preserve YMMH in the checked reference.
+    template<unsigned Width, bool Aligned>
+    bool load_vec(auto addr, unsigned dst) {
+        if (Aligned && (uint64_t(addr) & 15)) return false;
+        auto* p = ram<false>(addr, Width);
+        if (!p) return false;
+        auto* v = xmm + 16 * dst;
+        std::memcpy(v, p, Width);
+        if constexpr (Width < 16) std::memset(v + Width, 0, 16 - Width);
+        modified |= 1u << dst;
+        return true;
+    }
+    template<unsigned Width, bool Aligned>
+    bool store_vec(auto addr, unsigned src) const {
+        if (Aligned && (uint64_t(addr) & 15)) return false;
+        auto* p = ram<true>(addr, Width);
+        if (!p) return false;
+        std::memcpy(p, xmm + 16 * src, Width);
+        return true;
+    }
+    void copy_vec(unsigned dst, unsigned src) {
+        if (dst != src) std::memcpy(xmm + 16 * dst, xmm + 16 * src, 16);
+        modified |= 1u << dst;
+    }
+    uint64_t logic(uint64_t value, unsigned bits) {
+        return integer::logic(flags, value, bits);
+    }
+    uint64_t add(uint64_t a, uint64_t b, unsigned bits, bool sub = false, bool keepCarry = false) {
+        return integer::add(flags, a, b, bits, sub, keepCarry);
+    }
+    bool cond(unsigned cc) const { return integer::cond(flags, cc); }
+};
+#include PS5_ARM_NATIVE_HEADER
+
+static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
+
+Dispatcher::Dispatcher() : table(std::bit_ceil(std::size(arm_native::entries) * 2)) {
+    for (auto e : arm_native::entries) {
+        size_t slot = hash_pc(e.pc) & (table.size()-1);
+        while (table[slot].run) slot = (slot+1) & (table.size()-1);
+        table[slot] = e;
+    }
+}
+
+Block Dispatcher::lookup(uint64_t pc) const {
+    size_t slot = hash_pc(pc) & (table.size()-1);
+    while (table[slot].run) {
+        if (table[slot].pc == pc) return table[slot].run;
+        slot = (slot+1) & (table.size()-1);
+    }
+    return nullptr;
+}
+
+// Detailed diagnostics only. Bound per-frame storage even for cold code.
+// Weight by actual guest work that stayed inside the fallback dispatcher.
+void Dispatcher::fallback(uint64_t pc, uint64_t retired) {
+    if (residuals.size() >= 8192 && !residuals.contains(pc)) pc = 0;
+    auto& r = residuals[pc];
+    ++r.calls;
+    r.retired += retired;
+}
+
+void Dispatcher::report_fallbacks(uint64_t frame) {
+    std::vector<std::pair<uint64_t, Residual>> top(residuals.begin(), residuals.end());
+    const auto n = std::min<size_t>(12, top.size());
+    std::partial_sort(top.begin(), top.begin()+n, top.end(), [](auto a, auto b) {
+        if (a.second.retired != b.second.retired) return a.second.retired > b.second.retired;
+        if (a.second.calls != b.second.calls) return a.second.calls > b.second.calls;
+        return a.first < b.first;
+    });
+    for (size_t j = 0; j < n; ++j) {
+        const auto& [pc, cost] = top[j];
+        std::fprintf(stderr, "ARM_RESIDUAL %llu %llu %llu %llu %d\n",
+                     frame, pc, cost.calls, cost.retired, int(lookup(pc) != nullptr));
+    }
+    residuals.clear();
+}
+
+bool Dispatcher::validate(FexMemory& memory) {
+    ++validations;
+    for (auto [pc, code] : spans) {
+        while (!code.empty()) {
+            const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
+            auto* raw = memory.text(pc);
+            if (!raw || std::memcmp(raw, code.data(), n)) return false;
+            pc += n;
+            code = code.subspan(n);
+        }
+    }
+    return true;
+}
+
+uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
+                             uint32_t& mxcsr, uint16_t& modified,
+                             uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
+                             uint64_t service, uint8_t& cancel) {
+    if (generation != memory.text_epoch()) {
+        generation = memory.text_epoch();
+        valid = validate(memory);
+        if (!valid) ++rejected;
+    }
+    if (!valid) return 0;
+    Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
+              mxcsr, pc, limit, stop, service, flags, cancel};
+    do {
+        const auto before = m.left;
+        b(m);
+        if (before == m.left || !m.left) break;
+        // Dynamic returns are resolved inside native dispatch. Direct edges
+        // are compulsory tail calls, including backward branches.
+        b = lookup(m.pc);
+    } while (b);
+    blocks += m.blocks;
+    pc = m.pc;
+    flags = m.flags;
+    modified = m.modified;
+    mxcsr = m.mxcsr;
+    charges += limit - m.left;
+    entries += limit != m.left;
+    return limit - m.left;
+}
+}

@@ -364,6 +364,44 @@ def check_monitor(samples, load_ns, first_retire_ns, *, exit_sample=None):
     return (first_retire_ns - first) / 1e9
 
 
+def arm_report(lines, warmup, last, requested, counters_only=False):
+    """Count actual generated execution separately from residual FEX and the pooled native field."""
+    keys = ('probes', 'entries', 'charges', 'blocks', 'validations', 'rejected', 'fex_retired', 'ticks_ns')
+    samples = [line.split()[1:] for line in lines if line.startswith('ARM_NATIVE ')]
+    terminal = [line.split()[1:] for line in lines if line.startswith('ARM_NATIVE_THREADS ')]
+    if requested in (None, '', '0'):
+        require(not samples and not terminal, 'unexpected ARM execution')
+        return None
+    frames = [line.split()[1:5] for line in lines if line.startswith('FEX_FRAME ')]
+    require(requested == '1' and len(samples) == len(frames) == last and 0 < warmup < last,
+            'incomplete ARM trace')
+    require(len(terminal) == 1 and len(terminal[0]) == 3, 'missing ARM thread report')
+    threads = {k: int(v) for k, v in (s.split('=') for s in terminal[0])}
+    require(set(threads) == {'workers', 'handoffs', 'gpu_owner_runs'} and min(threads.values()) >= 0,
+            'invalid ARM thread counts')
+    previous = [0] * (len(keys) + 3)
+    for n, ((seq, *values), (idx, *fex)) in enumerate(zip(samples, frames), 1):
+        require(n == int(seq) == int(idx) and len(values) == len(keys), 'invalid ARM frame')
+        current = list(map(int, values + fex))
+        delta = [x - y for x, y in zip(current, previous)]
+        probes, entries, charges, blocks, checks, rejected, residual, ns, total, native, calls = delta
+        require(min(delta) >= 0 and entries <= probes and entries <= blocks and entries <= charges
+                and bool(entries) == bool(charges) and rejected <= checks
+                and charges + residual <= native <= total and (not residual or calls),
+                'inconsistent ARM frame accounting')
+        require(not counters_only or not ns, 'unexpected ARM timer')
+        if n == warmup:
+            before = current
+        previous = current
+    result = dict(zip((*keys, 'guest', 'pooled_native', 'fex_calls'),
+                      (x-y for x, y in zip(previous, before)), strict=True))
+    require(result['guest'] > 0 and result['charges'] > 0, 'ARM program never executed in scoring window')
+    return dict(result, mode='arm', launch_threads=threads,
+                arm_fraction=result['charges']/result['guest'],
+                fex_fraction=result['fex_retired']/result['guest'],
+                fex_call_fraction=result['fex_calls']/(result['entries']+result['fex_calls']))
+
+
 def static_report(lines, warmup, last, requested, counters_only=False):
     keys = ("chunks", "charges", "calls", "returns", "checks", "partials", "declines", "ticks_ns")
     rows = [line.split()[1:] for line in lines if line.startswith("FEX_STATIC ")]
@@ -503,6 +541,11 @@ def score(args, rss, *, exit_sample=None):
     n0 = any(line.startswith("FEX_N0 ") for line in lines)
     regions = static_report(lines, args.warmup, args.frames, os.environ.get("PS5_FEX_EXPERIMENT_REGIONS"),
                             counters_only)
+    arm = arm_report(lines, args.warmup, args.frames, os.environ.get("PS5_EXPERIMENT_ARM_NATIVE"), counters_only)
+    if arm:
+        require(args.backend == "fexcore" and args.reference and not (n0 or inversion or regions),
+                "need isolated ARM run")
+        report["arm_native"] = arm
     if regions:
         require(args.backend == "fexcore" and args.reference and not n0 and not inversion,
                 "need isolated static run")
@@ -696,6 +739,10 @@ def main():
                           PS5_FEX_COVERAGE_AFTER=str(args.warmup))
     invert = os.environ.get("PS5_FEX_EXPERIMENT_INVERT")
     static = os.environ.get("PS5_FEX_EXPERIMENT_REGIONS")
+    arm = os.environ.get("PS5_EXPERIMENT_ARM_NATIVE")
+    if arm not in (None, "", "0") and (arm != "1" or args.coverage_only or args.backend != "fexcore"
+            or os.environ.get("PS5_FEX_N0") == "1" or any(x not in (None, "", "0") for x in (invert, static))):
+        parser.error("require an isolated ARM native experiment")
     if static not in (None, "", "0"):
         if (static not in ("shadow", "native") or args.backend != "fexcore" or
                 args.coverage_only or os.environ.get("PS5_FEX_N0") == "1" or invert not in (None, "", "0")):

@@ -1,0 +1,187 @@
+"""Scalar x86-64 extensions for the experimental native dispatcher."""
+from capstone.x86_const import X86_OP_REG, X86_OP_MEM, X86_OP_IMM
+from fex_regions_aot import COND, REG, Unsupported, literal, lower as base_lower, require
+
+
+def lower(i, operand=None):
+    """Emit one instruction. Every dynamic refusal precedes any guest update."""
+    try:
+        return base_lower(i, operand)
+    except Unsupported:
+        pass
+
+    out = []
+    emit = out.append
+    end = i.address + i.size
+    op = i.mnemonic
+    args = i.operands
+    require(i.addr_size == 8 and not any(i.prefix[:2]) and not i.prefix[3])
+    require(i.prefix[2] in (0, 0x66) and all(a.size in (1, 2, 4, 8) for a in args))
+
+    def reg(r):
+        name = i.reg_name(r)
+        require(name in REG)
+        return f'm.r[{REG[name]}]'
+
+    def address(a):
+        x = a.mem
+        require(not x.segment)
+        terms = [literal(x.disp)]
+        if x.base:
+            terms.append(literal(end) if i.reg_name(x.base) == 'rip' else reg(x.base))
+        if x.index:
+            terms.append(f'{reg(x.index)} * {x.scale}')
+        return operand or ' + '.join(terms)
+
+    def read(a):
+        if a.type == X86_OP_IMM:
+            return literal(a.imm)
+        if a.type == X86_OP_REG:
+            return f'({reg(a.reg)} & mask({8*a.size}))'
+        require(a.type == X86_OP_MEM)
+        emit(f'uint64_t value; if (!m.read({address(a)}, {a.size}, value)) return;')
+        return 'value'
+
+    def write(a, expr):
+        if a.type == X86_OP_MEM:
+            emit(f'if (!m.write({address(a)}, {a.size}, {expr})) return;')
+            return
+        require(a.type == X86_OP_REG)
+        dst, bits = reg(a.reg), 8*a.size
+        high = f'({dst} & ~mask({bits})) | ' if bits < 32 else ''
+        emit(f'{dst} = {high}(({expr}) & mask({bits}));')
+
+    if op in ('cdq', 'cqo', 'cdqe'):
+        require(not args and not i.prefix[2])
+        if op == 'cdqe':
+            emit('m.r[0] = sext(m.r[0], 32);')
+        else:
+            bits = 32 if op == 'cdq' else 64
+            emit(f'm.r[2] = (m.r[0] >> {bits-1}) & 1 ? mask({bits}) : 0;')
+        return out, [end], None
+
+    require(args)
+    a = args[0]
+    bits = 8*a.size
+    if op in ('jmp', 'call', 'push'):
+        # Direct edges and PUSH r64 were handled by base_lower. Capture the
+        # input before accessing the stack, even for CALL [rsp-8].
+        require(len(args) == 1 and not any(i.prefix))
+        if op == 'push' and a.type == X86_OP_IMM:
+            require(i.imm_size in (1, 4))
+            value = f'sext({literal(a.imm)}, {8*i.imm_size})'
+        else:
+            require(bits == 64 and a.type in (X86_OP_REG, X86_OP_MEM))
+            value = read(a)
+        if op != 'push':
+            # As for RET, validate the guest target before committing any
+            # state. Only Dispatcher::lookup can select a host function.
+            emit(f'const uint64_t target = {value};')
+            emit('if (!target || target >= (1ULL << 47) || !m.memory.text(target)) return;')
+            value = literal(end)
+        if op != 'jmp':
+            slot = operand or 'm.r[4] - 8'
+            emit(f'if (!m.write({slot}, 8, {value})) return;')
+            emit('m.r[4] -= 8;')
+        return out, [end] if op == 'push' else [], None
+    if a.type == X86_OP_MEM and op in ('add', 'sub', 'and', 'or', 'xor'):
+        # Only unprefixed or operand-size-prefixed forms. LOCK, segments,
+        # and address-size overrides were declined before reaching here.
+        require(len(args) == 2 and args[1].type in (X86_OP_REG, X86_OP_IMM))
+        rhs = read(args[1])
+        emit(f'auto* p = m.ram<true>({address(a)}, {a.size}); if (!p) return;')
+        emit(f'uint64_t value = 0; std::memcpy(&value, p, {a.size});')
+        if op in ('add', 'sub'):
+            emit(f'value = m.add(value, {rhs}, {bits}, {int(op == "sub")});')
+        else:
+            sym = {'and': '&', 'or': '|', 'xor': '^'}[op]
+            emit(f'value = m.logic(value {sym} {rhs}, {bits});')
+        emit(f'std::memcpy(p, &value, {a.size});')
+        return out, [end], None
+    if op in ('not', 'neg'):
+        require(len(args) == 1 and a.type == X86_OP_REG)
+        value = read(a)
+        write(a, f'~{value}' if op == 'not' else f'm.add(0, {value}, {bits}, true)')
+        return out, [end], None
+    if op in ('mov', 'movzx', 'movsx', 'cmp', 'add', 'sub', 'test', 'and', 'or', 'xor'):
+        require(len(args) == 2 and any(x.size == 2 for x in args))
+        b = args[1]
+        require(a.type != X86_OP_MEM or b.type != X86_OP_MEM)
+        rhs = read(b)
+        if op in ('mov', 'movzx', 'movsx'):
+            require(op == 'mov' or a.type == X86_OP_REG)
+            write(a, f'sext({rhs}, {8*b.size})' if op == 'movsx' else rhs)
+        else:
+            require(bits == 16 and (a.type == X86_OP_REG or op in ('cmp', 'test')))
+            lhs = read(a)
+            if op in ('cmp', 'add', 'sub'):
+                expr = f'm.add({lhs}, {rhs}, 16, {int(op != "add")})'
+            else:
+                sym = {'test':'&', 'and':'&', 'or':'|', 'xor':'^'}[op]
+                expr = f'm.logic({lhs} {sym} {rhs}, 16)'
+            if op in ('cmp', 'test'):
+                emit(f'(void){expr};')
+            else:
+                write(a, expr)
+    elif op in ('inc', 'dec'):
+        require(len(args) == 1 and a.type == X86_OP_REG)
+        write(a, f'm.add({read(a)}, 1, {bits}, {int(op == "dec")}, true)')
+    elif op.startswith('set') and 'j' + op[3:] in COND:
+        require(len(args) == 1 and bits == 8)
+        write(a, f'm.cond({COND.index("j" + op[3:])})')
+    elif op.startswith('cmov') and 'j' + op[4:] in COND:
+        require(len(args) == 2 and a.type == X86_OP_REG and a.size == args[1].size)
+        # CMOV always reads memory. A false r32 move also clears the high half.
+        rhs = read(args[1])
+        write(a, f'm.cond({COND.index("j" + op[4:])}) ? {rhs} : {read(a)}')
+    elif op == 'imul':
+        require(a.type == X86_OP_REG and bits in (16, 32, 64) and len(args) in (2, 3))
+        require(len(args) == 2 or args[2].type == X86_OP_IMM)
+        # Pinned Unicorn uses a different RIP base for 0F AF [rip+disp].
+        require(len(args) != 2 or args[1].type != X86_OP_MEM or i.reg_name(args[1].mem.base) != 'rip')
+        x, y = map(read, args[-2:])
+        emit(f'int{bits}_t product;')
+        emit(f'const bool overflow = __builtin_mul_overflow(int{bits}_t({x}), int{bits}_t({y}), &product);')
+        # The checked FEX backend and Unicorn derive SF/ZF/PF from the low
+        # product and clear AF even though x86 leaves these flags undefined.
+        write(a, f'm.logic(uint64_t(product), {bits})')
+        emit('m.flags |= overflow ? 0x801u : 0u;')
+    elif op == 'idiv':
+        require(len(args) == 1 and bits in (32, 64))
+        emit(f'const int64_t divisor = int{bits}_t({read(a)});')
+        if bits == 32:
+            emit('const int64_t dividend = int64_t((m.r[2] << 32) | uint32_t(m.r[0]));')
+        else:
+            # Keep fast signed 64-bit division. A true 128-bit dividend exits.
+            emit('const int64_t dividend = int64_t(m.r[0]);')
+            emit('if (m.r[2] != uint64_t(dividend >> 63)) return;')
+        emit('if (!divisor || (dividend == INT64_MIN && divisor == -1)) return;')
+        emit('const int64_t quotient = dividend / divisor;')
+        if bits == 32:
+            emit('if (quotient != int32_t(quotient)) return;')
+        emit(f'm.r[0] = uint{bits}_t(quotient);')
+        emit(f'm.r[2] = uint{bits}_t(dividend % divisor);')
+    elif op in ('shl', 'shr', 'sar'):
+        require(len(args) == 2 and a.type == X86_OP_REG and bits in (32, 64))
+        b = args[1]
+        require(b.type == X86_OP_IMM or (b.type == X86_OP_REG and i.reg_name(b.reg) == 'cl'))
+        emit(f'const unsigned count = {read(b)} & {bits-1};')
+        emit(f'const uint64_t old = {read(a)};')
+        if op == 'shl':
+            result, carry = 'old << count', f'(old >> (({bits} - count) & {bits-1})) & 1'
+        else:
+            result = 'old >> count' if op == 'shr' else f'uint64_t(int{bits}_t(old) >> count)'
+            carry = f'(old >> ((count - 1) & {bits-1})) & 1'
+        emit(f'const uint64_t result = {result};')
+        emit('if (count) {')
+        emit(f'    m.logic(result, {bits});')
+        emit(f'    const unsigned carry = {carry};')
+        # As in the checked backend, OF compares the last two sign bits.
+        prior = 'carry' if op == 'shl' else f'((old >> {bits-1}) & (count == 1))' if op == 'shr' else '0'
+        overflow = '0' if op == 'sar' else f'({prior} ^ ((result >> {bits-1}) & 1))'
+        emit(f'    m.flags |= carry | ({overflow} << 11);')
+        emit('}')
+        write(a, 'result')
+    else:
+        raise Unsupported()
+    return out, [end], None

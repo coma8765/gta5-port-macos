@@ -4,6 +4,11 @@
 #ifdef PS5_FEXCORE
 #include "fex_memory.hpp"
 #include "fexcore.hpp"
+#ifdef PS5_ARM_NATIVE_HEADER
+#include "native_threads.hpp"
+#include "native_service_text.hpp"
+#include <climits>
+#endif
 #endif
 #include "vex.hpp"
 #include "aes_rounds.hpp"
@@ -102,7 +107,7 @@ public:
                (it->second.flags == 6 || (!writable && it->second.flags == 4));
     }
 
-#ifdef PS5_NATIVE_CHECKED_RET
+#if defined(PS5_NATIVE_CHECKED_RET) || defined(PS5_ARM_NATIVE_HEADER)
     bool immutable_exec_range(uint64_t pc, uint64_t bytes) const {
         const auto it = mappings.upper_bound(pc);
         return it != mappings.end() && it->second.start <= pc &&
@@ -1611,6 +1616,16 @@ public:
     void cancel() override { std::atomic_ref(cancelled).store(1); }
 
 protected:
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    bool worker_gpu_pending() const { return bool(retire); }
+    // Loader writes before the first context skip executor invalidation.
+    // A checked read under this predicate cannot retire a GPU callback.
+    bool service_text_ready() const { return !threads.empty() && !retire && !gpu_failure; }
+    bool checked_service_text(uint64_t pc, std::span<uint8_t> bytes) {
+        return service_text_ready() && checked.immutable_exec_range(pc, bytes.size()) &&
+               checked.read(pc, bytes) == CopyResult::ok;
+    }
+#endif
     void unmap_unicorn_data(uint64_t address, uint64_t size) {
         finish_gpu_writes();
         // Only ordinary data may be removed. GPU-visible fragments must
@@ -1659,8 +1674,18 @@ struct Backing { FexMemory pages; };
 #ifdef PS5_FEX_REPLAY
 #include "fex_replay.hpp"
 #endif
-class FexEngine final : private Backing, public CheckedEngine {
+class FexEngine final : private Backing, public CheckedEngine
+#ifdef PS5_ARM_NATIVE_HEADER
+                      , public NativeServiceText
+#endif
+{
     FexExecutor native;
+#ifdef PS5_ARM_NATIVE_HEADER
+    bool use_hosts{};
+    unsigned first_child{UINT_MAX};
+    std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
+    arm_native::Stats stats{};
+#endif
 public:
 #ifdef PS5_FEX_REPLAY
     FexReplay replay;
@@ -1675,6 +1700,10 @@ public:
     }
     explicit FexEngine(bool aot) : CheckedEngine(pages), native(pages, aot) {
         executor = &native;
+#ifdef PS5_ARM_NATIVE_HEADER
+        const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
+        use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
+#endif
         const auto* gpu_pages = std::getenv("PS5_FEX_GPU_PAGES");
         checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
         time_fallback = native.detailed_timing();
@@ -1683,7 +1712,73 @@ public:
         enable_native_blocks();
         std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");
     }
+#ifdef PS5_ARM_NATIVE_HEADER
+    unsigned create(Registers regs) override {
+        const auto id = CheckedEngine::create(regs);
+        // Contexts for callbacks bypass this override. Even a late callback
+        // after worker creation must stay on the session owner.
+        if (use_hosts) {
+            if (first_child == UINT_MAX) first_child = id + 1;
+            else hosts.try_emplace(id);
+        }
+        return id;
+    }
+    arm_native::Stats thread_stats() const { return stats; }
+    bool arm_active() const { return use_hosts; }
+    bool service_timing() const { return use_hosts && native.detailed_timing(); }
+    NativeServiceText* service_text() { return use_hosts ? this : nullptr; }
+    uint64_t service_text_epoch() const override {
+        return use_hosts && service_text_ready() ? pages.text_epoch() : 0;
+    }
+    bool read_service_text(uint64_t pc, std::span<uint8_t> bytes) override {
+        return use_hosts && checked_service_text(pc, bytes);
+    }
+    void release_host(unsigned thread) {
+        auto it = hosts.find(thread);
+        if (it == hosts.end() || !it->second) return;
+        // No quantum is in flight. Keep the role for a later explicit enqueue.
+        it->second.reset();
+        --stats.active_workers;
+    }
+    ~FexEngine() override {
+        if (use_hosts) std::fprintf(stderr, "ARM_NATIVE_THREADS workers=%u handoffs=%llu gpu_owner_runs=%llu\n",
+                                    stats.workers, stats.handoffs, stats.gpu_owner_runs);
+    }
+#ifdef PS5_NATIVE_CHECKED_RET
+    std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
+                                                uint64_t stop, const Exit& trap) override {
+        if (thread >= first_child && hosts.contains(thread)) return std::nullopt;
+        return CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
+    }
+#endif
+#endif
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (thread >= first_child) {
+            auto it = hosts.find(thread);
+            if (it == hosts.end()) return run_owned(thread, budget, limit, stop);
+            // GPU retirement may call back into the owner. Keep that whole
+            // quantum local, including virtual-ticket and failure handling.
+            if (!worker_gpu_pending()) {
+                auto& host = it->second;
+                if (!host) {
+                    host = std::make_unique<arm_native::Worker>();
+                    ++stats.workers;
+                    ++stats.active_workers;
+                }
+                ++stats.handoffs;
+                Exit result;
+                auto job = [&] { result = run_owned(thread, budget, limit, stop); };
+                host->invoke(job);
+                return result;
+            }
+            ++stats.gpu_owner_runs;
+        }
+#endif
+        return run_owned(thread, budget, limit, stop);
+    }
+private:
+    Exit run_owned(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) {
 #ifdef PS5_FEX_REPLAY
         const auto pc = replay.before(*this, thread, budget, stop);
 #endif
@@ -1698,6 +1793,53 @@ public:
 };
 #endif
 }
+
+void release_guest_host(Engine& engine, unsigned thread) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) fex->release_host(thread);
+#else
+    (void)engine;
+    (void)thread;
+#endif
+}
+
+bool arm_native_active(const Engine& engine) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (const auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->arm_active();
+#else
+    (void)engine;
+#endif
+    return false;
+}
+
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+NativeServiceText* native_service_text(Engine& engine) {
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->service_text();
+    return nullptr;
+}
+#endif
+
+bool arm_native_service_timing(const Engine& engine) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (const auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->service_timing();
+#else
+    (void)engine;
+#endif
+    return false;
+}
+
+unsigned create_constructor(Engine& engine, Registers regs) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->CheckedEngine::create(regs);
+#endif
+    return engine.create(regs);
+}
+
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+arm_native::Stats arm_native::thread_stats(Engine& engine) {
+    return dynamic_cast<FexEngine&>(engine).thread_stats();
+}
+#endif
 
 #ifdef PS5_FEXCORE
 bool fexcore_available() { return true; }

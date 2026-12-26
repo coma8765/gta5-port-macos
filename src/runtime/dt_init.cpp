@@ -26,6 +26,7 @@
 #include "runtime/agc_prim.hpp"
 #include "runtime/agc_pixel.hpp"
 #include "runtime/agc_prim_tail.hpp"
+#include "runtime/direct_service_calls.hpp"
 #include "runtime/agc_direct.hpp"
 #include "runtime/agc_register_range.hpp"
 #include "runtime/agc_update_guards.hpp"
@@ -248,13 +249,18 @@ bool service_target(cpu::Engine& engine, const DtInit& init, uint64_t plt, uint6
 
 // Qualify the direct CALL and RIP-relative PLT jump before dispatching
 // a constructor service. Only immutable executable bytes may supply them.
-bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0,
+bool service_call(cpu::Engine& engine, const DtInit& init, DirectServiceCalls& calls,
+                  uint64_t ret, uint64_t slot, uint64_t thunk = 0,
                   bool shader_guard = false, const PlatformCall* queue = nullptr) {
     if (ret < init.text_begin + 5 || ret >= init.text_end) return false;
+    const bool direct = !thunk && !shader_guard && !queue;
+    if (direct && calls.known(ret, slot)) return true;
     std::array<uint8_t, 5> call{};
     engine.read(ret - 5, call);
-    return call[0] == 0xe8 &&
-           service_target(engine, init, ret + displacement(call), slot, thunk, shader_guard, queue);
+    if (call[0] != 0xe8 ||
+        !service_target(engine, init, ret + displacement(call), slot, thunk, shader_guard, queue)) return false;
+    if (direct) calls.remember(ret, slot);
+    return true;
 }
 
 } // namespace
@@ -334,11 +340,12 @@ bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit,
            (!ranges.allocator || ret != ranges.allocator->return_pc);
 }
 
-bool dynamic_service_call(cpu::Engine& engine, const DtInit& init, Service service,
-                          uint64_t ret, uint64_t slot, uint64_t operation) {
+bool dynamic_service_call(cpu::Engine& engine, const DtInit& init, DirectServiceCalls& calls,
+                          Service service, uint64_t ret, uint64_t slot, uint64_t operation) {
     std::array<uint8_t, 5> call{};
     if (ret < call.size() || !agc_text_range(ret - call.size(), call.size(), init.text_begin, init.text_end) ||
         ret >= init.text_end) return false;
+    if (calls.known(ret, slot)) return true;
     engine.read(ret - call.size(), call);
     const auto call_target = agc_relative_target(ret - call.size(), call);
     if (call[0] != 0xe8 || !call_target || !agc_text_range(*call_target, 2, init.text_begin, init.text_end))
@@ -356,8 +363,11 @@ bool dynamic_service_call(cpu::Engine& engine, const DtInit& init, Service servi
         }
     }
     if (!full_plt) engine.read(target, std::span(prefix).first<2>());
-    if (prefix[0] == 0xff && prefix[1] == 0x25)
-        return full_plt && target + prefix.size() + displacement(prefix) == slot;
+    if (prefix[0] == 0xff && prefix[1] == 0x25) {
+        if (!full_plt || target + prefix.size() + displacement(prefix) != slot) return false;
+        calls.remember(ret, slot);
+        return true;
+    }
     if (prefix[0] == 0xe9) return service_target(engine, init, target, slot, target, false, nullptr);
 
     // Preserve the same checked wrapper forms as the profiled dispatch.
@@ -500,6 +510,7 @@ Event Session::resume_join(const Event& event) {
     const auto parent = *joining;
     if (stack_word(engine, parent.state.rsp) != parent.return_pc)
         throw std::runtime_error("invalid_join_parent");
+    cpu::release_guest_host(engine, joined_worker->thread);
     joined_worker->state.fs = 0;
     joining.reset();
     joined_worker = nullptr;
@@ -520,6 +531,7 @@ Event Session::resume_join(const Event& event) {
 Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            const PreparedStartup& startup, std::stop_token cancel) try {
     const auto& init = *startup.dt_init;
+    DirectServiceCalls direct_calls(engine, init.text_begin, init.text_end);
     const auto caller = event.exit.state;
     if (!init.address || init.return_pc != caller.rip + 5 || caller.rsp < 48 ||
         caller.rsp % 16 || !startup.constructors.empty() || !returned)
@@ -552,7 +564,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto regs = event.exit.state;
         auto ret = stack_word(engine, regs.rsp);
         if (regs.fs != active_fs || (regs.rsp & 15) != 8 || regs.rsp >= ceiling ||
-            !service_call(engine, init, ret, binding.target) ||
+            !service_call(engine, init, direct_calls, ret, binding.target) ||
             (binding.symbol.starts_with("tsvEmnenz48#") &&
              (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
             throw std::runtime_error("invalid_constructor_call");
@@ -609,7 +621,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         event = dispatch({}, ret);
         return false;
     };
-    ServiceProfile profile(engine);
+    ServiceProfile profile(engine, measured_engine_time && cpu::arm_native_service_timing(engine)
+                                       ? measured_engine_time : nullptr);
     auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
                                     const char* bad_return) {
         // Launch suspends the caller at its trap. Only _Release can
@@ -647,7 +660,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             before.fs != active_fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
             !(callback ? allocator_callback(engine, startup, *callback, before)
-                       : service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard, queue)) ||
+                       : service_call(engine, init, direct_calls, site.return_pc, binding.target, thunk, shader_guard, queue)) ||
             !service_slot_and_stub(engine, binding.target, site.trap_pc))
             throw std::runtime_error(bad_call);
         return platform_budget(site.return_pc) &&
@@ -773,10 +786,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!dynamic_scalar_frame(*main.continuation, event.exit, ret)) return std::nullopt;
             if (cancel.stop_requested()) engine.cancel();
             if (before.fs != active_fs || before.rsp >= regs.rsp ||
-                !service_call(engine, init, ret, binding.target) ||
+                !service_call(engine, init, direct_calls, ret, binding.target) ||
                 !service_slot_and_stub(engine, binding.target, pc))
                 throw std::runtime_error("invalid_live_scalar_call");
             if (!platform_budget(ret)) return false;
+            profile.validated(service);
             return run_scalar(service, import.operation, [&](auto, auto invoke) {
                 const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
                 if (ok) ++continued_calls;
@@ -793,9 +807,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (cancel.stop_requested()) engine.cancel();
         if (!import.matches || before.fs != active_fs ||
             (before.rsp & 15) != 8 || before.rsp >= regs.rsp ||
-            !dynamic_service_call(engine, init, service, ret, binding.target, import.operation) ||
+            !dynamic_service_call(engine, init, direct_calls, service, ret, binding.target, import.operation) ||
             !service_slot_and_stub(engine, binding.target, pc))
             throw std::runtime_error("invalid_dynamic_agc_call");
+        profile.validated(service);
         auto run = [&](auto invoke) {
             return platform_budget(ret) &&
                    finish_platform_call(ret, before, invoke(before), "invalid_dynamic_agc_return");
@@ -1555,6 +1570,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 const auto started = std::chrono::steady_clock::now();
                 submitted_counter = counter.read(started);
+                profile.frame(returned_dcbs + 1);
                 if (!on_dcb(event, returned_dcbs + 1)) return event;
                 const auto completed = std::chrono::steady_clock::now();
                 submission_backend_us += std::chrono::duration_cast<std::chrono::microseconds>(completed - started).count();
@@ -2747,7 +2763,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto thunk = next->service == Service::default_owner ||
                                    next->service == Service::max_name_length || shader_service(next->service)
                                    ? next->options : 0;
-                if (!service_call(engine, init, ret, binding.target, thunk, shader_service(next->service), &*next)) {
+                if (!service_call(engine, init, direct_calls, ret, binding.target, thunk, shader_service(next->service), &*next)) {
                     if (successor && successor->writing_pixel()) rejected_pixel_writer = "invalid_stream_pixel_service";
                     return event;
                 }

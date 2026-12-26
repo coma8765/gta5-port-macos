@@ -1064,3 +1064,5 @@ need not reduce clock reads by a factor of 500. Use
 See [the native loop bridge](fex-invert.md) for opt-in execution and replay verification and [N0](fex-n0.md) for private checked-block profiling.
 
 [Experimental static regions](fex-static-regions.md) describes the opt-in integer compiler, resident-state dispatch and live shadow checks.
+
+See [experimental native ARM64 dispatch](arm-native.md) for profile-guided compilation and checked fallback accounting.

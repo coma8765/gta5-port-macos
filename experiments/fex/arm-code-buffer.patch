@@ -1,0 +1,47 @@
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -11,6 +11,9 @@
+
+ #include <atomic>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string_view>
+
+ #if !defined(_WIN32) && !defined(__APPLE__)
+ #include <sys/prctl.h>
+@@ -395,6 +398,11 @@
+     FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+   }
+
++  static bool ArmNativeExperiment() {
++    const char* Mode = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
++    return Mode && std::string_view {Mode} == "1";
++  }
++
+   auto CodeBufferManager::AllocateNew(size_t Size) -> fextl::shared_ptr<CodeBuffer> {
+ #ifndef _WIN32
+ // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
+@@ -423,6 +431,10 @@
+
+     auto Buffer = fextl::make_shared<CodeBuffer>(Size);
+
++    if (ArmNativeExperiment()) {
++      std::fprintf(stderr, "ARM_CODE_BUFFER bytes=%zu previous_bytes=%zu previous_used=%zu\n",
++                   Size, Latest ? Latest->AllocatedSize : size_t {0}, LatestOffset);
++    }
+     Latest = Buffer;
+     LatestOffset = 0;
+
+@@ -433,7 +445,9 @@
+
+   fextl::shared_ptr<CodeBuffer> CodeBufferManager::GetLatest() {
+     if (!Latest) {
+-      if (FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
++      // Growing the JIT buffer replaces its lookup map. Keep precompiled
++      // checked blocks resident without enabling relocatable code caching.
++      if (FEXCore::Config::Get_ENABLECODECACHINGWIP() || ArmNativeExperiment()) {
+         // Start with a larger code buffer to avoid resizes that would discard
+         // code loaded from caches
+         AllocateNew(MAX_CODE_SIZE);

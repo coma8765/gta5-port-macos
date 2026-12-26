@@ -1,5 +1,6 @@
 #include "runtime/smem_plan.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
+#include <cstdio>
 
 namespace ps5::runtime::smem {
 
@@ -38,9 +39,11 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     gpu::SubmissionCapture registered{capture.origin, capture.queue_id, capture.sequence,
         capture.submit_pc, capture.commands, {}, {},
         {capture.resources.begin(), capture.resources.begin() + prefix}};
-    const auto direct_reads = roots(registered, frame);
+    const bool borrow = cpu::arm_native_active(engine);
+    ProgramCopies copies;
+    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies) : roots(registered, frame);
     const auto descriptors = materialize(engine, direct, capture, state, authority, prefix, frame, direct_reads);
-    const auto ranges = plan(descriptors, frame);
+    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies) : plan(descriptors, frame);
     if (ranges.size() > 4096) throw gpu::Error{"smem_range_budget", 0};
     std::size_t next = 0;
     for (const auto& r : ranges) {
@@ -74,6 +77,9 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     }
     for (const auto& r : ranges)
         (void)gpu::resource_range(r.address, r.bytes, memory);
+    if (borrow && cpu::arm_native_service_timing(engine))
+        std::fprintf(stderr, "ARM_CAPTURE frame=%u program_copies_avoided=%zu bytes_avoided=%zu\n",
+                     unsigned(capture.sequence), copies.avoided, copies.bytes);
     return {std::move(staged), ranges.size()};
 }
 }
