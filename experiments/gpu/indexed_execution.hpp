@@ -38,12 +38,88 @@ struct IndexedVersionBudget {
     }
 };
 
-// Synchronous, offscreen work only. All shader snapshots borrow the initial
+// The queue owner validates the registered slot. Replay withholds both
+// planes from all earlier passes, then grants a single direct CMASK write
+// and a single attachment load/store. Presentation remains external.
+struct IndexedDisplayTail {
+    const GridStep* grid{};
+    const IndexedDrawStep* draw{};
+    Snapshot color{}, mask{};
+    std::array<Word,4> descriptor{};
+};
+
+inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& input,
+        const IndexedQueue& queue, const IndexedSegments& plan, Address selected,
+        std::vector<Snapshot>& memory) {
+    const Error invalid{"invalid_indexed_display_tail",0};
+    if (!selected || !plan.wait || !plan.repeated_wait || !plan.flip || plan.existing_display ||
+        plan.segments.size()!=1 || &plan.segments.front().queue!=&queue || !plan.copies.empty() ||
+        plan.skipped_context_pairs || queue.skipped_context_pairs) throw invalid;
+    const auto& root = plan.segments.front();
+    const auto& first = *plan.wait;
+    const auto& last = *plan.repeated_wait;
+    if (root.address!=input.commands.address || root.words!=input.commands.words.size() ||
+        root.offset || root.consumed!=root.words || first.offset>=last.offset ||
+        last.offset>=plan.flip->offset || plan.flip->offset>=root.words ||
+        !first.handle || first.handle!=last.handle || first.index!=last.index ||
+        first.handle!=plan.flip->handle || first.index!=plan.flip->buffer || plan.flip->mode!=1)
+        throw invalid;
+    IndexedDisplayTail tail;
+    bool acquired = false;
+    size_t draws = 0;
+    for (const auto& step : queue.steps) {
+        if (const auto* sync = std::get_if<SyncStep>(&step)) {
+            if (sync->offset > first.offset && sync->offset < last.offset &&
+                sync->kind==SyncStep::acquire && graphics_scratch_acquire(sync->value)) acquired = true;
+            continue;
+        }
+        const auto* draw = std::get_if<IndexedDrawStep>(&step);
+        if (draw) ++draws;
+        const auto at = draw ? draw->indices.draw_offset : std::get<GridStep>(step).offset;
+        if (at < first.offset && !tail.grid) continue;
+        if (!acquired || at >= last.offset || tail.draw) throw invalid;
+        if (!draw) {
+            if (tail.grid) throw invalid;
+            tail.grid = &std::get<GridStep>(step);
+        } else {
+            if (!tail.grid || tail.grid->offset>=at) throw invalid;
+            tail.draw = draw;
+        }
+        acquired = false;
+    }
+    if (!tail.draw || !acquired || draws!=plan.draws) throw invalid;
+    const auto target = indexed_display_attachment(*tail.draw,selected);
+    tail.descriptor = indexed_cmask_descriptor(*tail.grid,target.keys);
+    auto reserve = [&](BufferRange plane) {
+        auto overlaps = [&](Address a,size_t n) {
+            return n && (a<plane.address ? plane.address-a<n : a-plane.address<plane.bytes);
+        };
+        if (overlaps(root.address,root.words*4)) throw invalid;
+        plan.check_guard_write(plane.address,plane.bytes,first.offset);
+        for (const auto& step : queue.steps) {
+            if (auto draw = std::get_if<IndexedDrawStep>(&step);
+                draw && overlaps(draw->indices.address,draw->indices.bytes)) throw invalid;
+            if (auto sync = std::get_if<SyncStep>(&step);
+                sync && sync->address && overlaps(sync->address,8)) throw invalid;
+        }
+        const auto it = std::ranges::find(memory,plane.address,&Snapshot::address);
+        if (it==memory.end() || it->data.size()!=plane.bytes) throw invalid;
+        const auto result = *it;
+        memory.erase(it);
+        for (const auto& r : memory) if (overlaps(r.address,r.data.size())) throw invalid;
+        return result;
+    };
+    tail.color = reserve(target.color);
+    tail.mask = reserve(target.keys);
+    return tail;
+}
+
+// All shader snapshots borrow the initial
 // submission. A new version becomes visible only after a global acquire.
 // Queue-label effects and presentation are separate submitter obligations.
 inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
                                                auto&& render, const IndexedSegments* plan = nullptr,
-                                               const IndexedGridRenderer& dispatch = {}) {
+                                               const IndexedGridRenderer& dispatch = {}, Address display_address = 0) {
     IndexedExecution out;
     std::vector<Snapshot> memory;
     for (const auto& resource : input.resources) memory.push_back({resource.address,resource.bytes});
@@ -113,6 +189,11 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     auto locate = [&](size_t i) {
         return chained ? chain[i] : Located{input.commands.address,&queue.steps[i]};
     };
+    IndexedDisplayTail tail;
+    if (display_address || (plan && plan->repeated_wait)) {
+        if (!plan || !dispatch) throw Error{"invalid_indexed_display_tail",0};
+        tail = reserve_indexed_display_tail(input,queue,*plan,display_address,memory);
+    }
     if (plan) reserve_indexed_queries(*plan,memory);
     // Release labels belong to the submitter. Hide them from all passes,
     // including indirect table resolution, until label execution is modeled.
@@ -199,8 +280,17 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         if (auto grid = std::get_if<GridStep>(&step)) {
             if (dispatch) {
                 if (pending && !pending_compute) throw Error{"missing_indexed_acquire",grid->offset};
+                if (grid == tail.grid) memory.push_back(tail.mask);
                 IndexedGridProof proof{};
                 auto results = dispatch(*grid,{location.segment,out.grids},memory,hazards,proof);
+                if (grid == tail.grid) {
+                    if (proof.offset!=grid->offset || proof.image || !proof.images.empty() ||
+                        proof.accesses.size()!=1 || proof.accesses[0].descriptor!=tail.descriptor ||
+                        proof.accesses[0].read || !proof.accesses[0].written || proof.accesses[0].specialized ||
+                        results.size()!=1 || results[0].address!=tail.mask.address ||
+                        results[0].bytes.size()!=tail.mask.data.size())
+                        throw Error{"invalid_indexed_cmask_write",grid->offset};
+                }
                 proof.segment = location.segment;
                 for (auto& r : results) stage(std::move(r),grid->offset);
                 out.proofs.push_back(std::move(proof));
@@ -298,7 +388,18 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 for (const auto& item : std::span(batch).subspan(1))
                     (void)indexed_dual_layout(*item.draw,memory);
             }
+            // render_indexed_batch removes active attachments from the
+            // shader views after loading their current contents.
+            if (&draw == tail.draw) {
+                if (batch.size()!=1) throw Error{"invalid_indexed_display_draw",offset};
+                memory.push_back(tail.color);
+            }
             auto pass = render(std::span<const IndexedBatchItem>(batch),std::span<const Snapshot>(memory));
+            if (&draw == tail.draw && (pass.writes.size()!=2 ||
+                pass.writes[0].address!=tail.color.address || pass.writes[0].bytes.size()!=tail.color.data.size() ||
+                pass.writes[1].address!=tail.mask.address || pass.writes[1].bytes.size()!=tail.mask.data.size() ||
+                !std::ranges::all_of(pass.writes[1].bytes,[](uint8_t k) { return k==0xff; })))
+                throw Error{"invalid_indexed_display_outputs",offset};
             if (!pass.occlusion.empty()) throw Error{"unexpected_indexed_query",offset};
             if (pass.writes.empty()) throw Error{"empty_indexed_draw_result",offset};
             if (mesh) {
@@ -336,6 +437,8 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
         pending = true;
     }
+    if (tail.draw && plan->display_metadata)
+        validate_indexed_display_metadata(*plan->display_metadata,display_address,out.writes);
     if (plan && plan->queries.size() != out.occlusion.size())
         throw Error{"missing_indexed_query_result",0};
     if ((chained && ordinal != plan->draws) ||
@@ -347,9 +450,9 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
 // paused live execution. Legacy single pairs use no stream position.
 inline IndexedExecution replay_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
         std::span<const uint8_t> identity, const std::filesystem::path& pack, bool extended,
-        const IndexedSegments* plan = nullptr) {
+        const IndexedSegments* plan = nullptr, Address display_address = 0) {
     IndexedGridRenderer dispatch;
-    if (!extended && plan && plan->segments.size() > 1)
+    if (!extended && plan && (plan->segments.size() > 1 || plan->repeated_wait))
         throw Error{"missing_indexed_stream_position",0};
     // A mixed pack owns every grid ordinal, including paired operations.
     // Never fall back to a legacy validator on a broken or missing member.
@@ -367,6 +470,6 @@ inline IndexedExecution replay_indexed_passes(const SubmissionCapture& input, co
         if (batch.size() != 1) throw Error{"missing_indexed_stream_position",batch.front().draw->indices.draw_offset};
         const auto pair = pack / ("pair"+std::to_string(batch.front().ordinal));
         return replay_indexed_draw(input,identity,*batch.front().draw,current,pair.c_str());
-    },plan,dispatch);
+    },plan,dispatch,display_address);
 }
 }

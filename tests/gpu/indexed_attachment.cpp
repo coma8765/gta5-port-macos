@@ -110,6 +110,93 @@ void dense() {
     reject(draw(cx,color+1534),"indexed_index_alias");
 }
 
+void display_tail() {
+    constexpr Word screen = 0x50000, mask = 0x60000, earlier = 0x70000;
+    SubmissionCapture input{};
+    input.commands.address = 0x10000;
+    auto offscreen = target(0x8828,128,128);
+    offscreen[0x318] = earlier >> 8;
+    offscreen[0x390] = 0;
+    append(input,offscreen,0x40000);
+    auto& w = input.commands.words;
+    auto acquire = [&] { w.insert(w.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0}); };
+    w.insert(w.end(),{0xc0021018,1,0,0});
+    acquire();
+    w.insert(w.end(),{0xc0037600,0x207,64,1,1,0xc0017600,0x213,0x88,0xc0047600,0x240,mask,4u<<16,1024,0x14204,
+                      0xc0031500,16,1,1,0x41});
+    acquire();
+    auto cx = target(0xa828,128,128);
+    cx[0x318] = screen >> 8;
+    cx[0x31f] = mask >> 8;
+    cx[0x390] = cx[0x398] = cx[0x323] = cx[0x324] = 0;
+    cx[0x3b8] = 0x4dc6c000;
+    append(input,cx,0x40000);
+    acquire();
+    w.insert(w.end(),{0xc0021018,1,0,0,0xc004105c,1,0,1,17,0,
+                      0xc0064900,0x528,0x42000000,0x90000,0,9,0,0});
+    input.resources.push_back({earlier,std::vector<uint8_t>(65536)});
+    input.resources.push_back({screen,std::vector<uint8_t>(65536,3)});
+    input.resources.push_back({mask,std::vector<uint8_t>(4096,0xff)});
+    input.resources.push_back({0x40000,std::vector<uint8_t>(12)});
+    input.resources.push_back({0x90000,std::vector<uint8_t>(8)});
+    const auto original = input;
+    std::vector<Snapshot> snapshots;
+    for (auto& r : input.resources) snapshots.push_back({r.address,r.bytes});
+    auto plan = plan_indexed_segments({w,snapshots},input.commands.address,IndexedTailPolicy::uma);
+    auto& queue = plan.segments.front().queue;
+    check(plan.repeated_wait && plan.draws == 2);
+    enum class Fault { none, early, read, wrong_mask, other_slot };
+    auto run = [&](Fault fault) {
+        unsigned calls=0;
+        auto render = [&](auto batch,auto memory) -> IndexedPassResult {
+            check(batch.size()==1);
+            if (calls++==0) {
+                check(find_resource_range(screen,4,memory).empty() && find_resource_range(mask,4,memory).empty());
+                return {{{fault==Fault::early ? screen : earlier,std::vector<uint8_t>(65536,9)}},1,1};
+            }
+            check(calls==3 && resource_range(earlier,4,memory)[0]==9);
+            const auto surface = indexed_target(*batch.front().draw,memory);
+            check(surface.address==screen && !surface.linear.front());
+            auto writes = indexed_writeback(surface,surface.linear);
+            if (fault==Fault::wrong_mask) writes.back().bytes.back()=0;
+            return {std::move(writes),2,2};
+        };
+        IndexedGridRenderer dispatch = [&](const GridStep& grid,auto,auto memory,auto&,IndexedGridProof& proof) {
+            check(calls++==1 && find_resource_range(screen,4,memory).empty());
+            check(resource_range(mask,4096,memory)[0]==0xff);
+            proof.offset=grid.offset;
+            proof.accesses.push_back({{mask,4u<<16,1024,0x14204},fault==Fault::read,true});
+            return std::vector<Resource>{{mask,std::vector<uint8_t>(4096)}};
+        };
+        auto out = execute_indexed_passes(input,queue,render,&plan,dispatch,fault==Fault::other_slot ? earlier : screen);
+        check(calls==3 && out.grids==1 && out.writes.size()==3 && out.proofs.size()==1);
+        check(out.writes[1].address==mask && out.writes[1].bytes.front()==0xff &&
+              out.writes[2].address==screen && !out.writes[2].bytes.front());
+    };
+    run(Fault::none);
+    for (auto [fault,reason] : {std::pair{Fault::early,"indexed_write_extent_mismatch"},
+                               {Fault::read,"invalid_indexed_cmask_write"},
+                               {Fault::wrong_mask,"invalid_indexed_display_outputs"},
+                               {Fault::other_slot,"indexed_display_mismatch"}}) {
+        try { run(fault); check(false); }
+        catch (const Error& e) { check(std::string_view(e.reason)==reason); }
+    }
+    auto reject_tail = [&] {
+        try { run(Fault::none); check(false); }
+        catch (const Error& e) { check(std::string_view(e.reason)=="invalid_indexed_display_tail"); }
+    };
+    plan.repeated_wait->index = 1;
+    reject_tail();
+    plan.repeated_wait->index = 0;
+    input.resources.push_back({mask+4,std::vector<uint8_t>(4)});
+    reject_tail();
+    input.resources.pop_back();
+    auto& first = std::get<IndexedDrawStep>(queue.steps.front());
+    first.indices.address = screen+64;
+    reject_tail();
+    check(input==original);
+}
+
 void packed() {
     const auto single = target(0x10040718,513,129);
     const auto shape = indexed_attachment(draw(single));
@@ -736,6 +823,7 @@ void grouping(Boundary boundary, bool extra_exports = false) {
 }
 
 int main() {
+    display_tail();
     version_budget();
     geometry();
     dense();

@@ -4,6 +4,7 @@
 #include "gpu/indexed_float_planes.hpp"
 #include "gpu/indexed_geometry_pass.hpp"
 #include "gpu/indexed_query.hpp"
+#include "gpu/indexed_surface.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/submission.hpp"
@@ -85,6 +86,38 @@ inline bool indexed_dual_route(const IndexedDrawStep& draw) {
     // disabled slot. Route even partial slot-1 writes to strict pair validation.
     const auto mask = register_value(draw.registers,0xa08e);
     return !indexed_mesh_route(draw) && mask && (*mask & 0xf0);
+}
+
+// Only the queue owner can authorize a registered scanout. Do not
+// recognize its tiled BGRA+CMASK layout as an ordinary offscreen target.
+inline IndexedAttachment indexed_display_attachment(const IndexedDrawStep& draw, Address selected) {
+    const auto& idx = draw.indices;
+    auto get = [&](Word reg) { return register_value(draw.registers,0xa000+reg); };
+    if (!selected || idx.automatic || !idx.address || !idx.bytes || draw.occlusion_address ||
+        indexed_mesh_route(draw) || indexed_geometry_route(draw) || indexed_dual_route(draw) ||
+        get(0x31c)!=0xa828u)
+        throw Error{"invalid_indexed_display_draw",idx.draw_offset};
+    const auto layout = indexed_tiled_bgra_target_from_cx(get);
+    if (layout.color.address != selected || !layout.cmask_bytes)
+        throw Error{"indexed_display_mismatch",idx.draw_offset};
+    return {{selected,layout.color.size},{layout.cmask,layout.cmask_bytes},
+            layout.color.width,layout.color.height,false};
+}
+
+// The post-wait dispatch initializes one 32-bit word per invocation,
+// using the entire selected CMASK as a single direct V#.
+inline std::array<Word,4> indexed_cmask_descriptor(const GridStep& grid, BufferRange keys) {
+    auto get = [&](Word reg) { return register_value(grid.registers,0x2e00+reg); };
+    const auto users = get(0x13);
+    if (!users || (*users & 1) || ((*users>>1)&31)!=4 ||
+        !keys.bytes || grid.control!=0x41 || grid.y!=1 || grid.z!=1 ||
+        uint64_t(grid.x)*64*4 != keys.bytes || get(7)!=64 || get(8)!=1 || get(9)!=1)
+        throw Error{"invalid_indexed_cmask_grid",grid.offset};
+    const std::array<Word,4> expected{Word(keys.address),Word(keys.address>>32) | (4u<<16),
+                                      Word(keys.bytes/4),0x14204};
+    for (Word i=0; i<4; ++i)
+        if (get(0x40+i)!=expected[i]) throw Error{"invalid_indexed_cmask_grid",grid.offset};
+    return expected;
 }
 
 using IndexedDualTargets = std::array<IndexedAttachment,2>;
