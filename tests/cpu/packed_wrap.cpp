@@ -219,6 +219,77 @@ void masked_qwords(Engine& cpu, uint64_t& pc, bool wide, bool integer, bool stor
     pc += 32;
 }
 
+void streaming_stores(Engine& cpu, uint64_t pc) {
+    constexpr uint64_t readonly=end+4096;
+    cpu.map(readonly,4096,4);
+    Bytes source{}, sentinel{};
+    for (unsigned i=0;i<source.size();++i) source[i]=uint8_t(3*i+1);
+    sentinel.fill(0xcd);
+    cpu.write(data,source);
+    cpu.write(readonly,sentinel);
+    struct Form { uint8_t opcode, prefix; const char* unaligned; };
+    constexpr Form forms[]{{0x2b,0,"unaligned_vmovntps"},{0x2b,1,"unaligned_vmovntpd"},
+                           {0xe7,1,"unaligned_vmovntdq"}};
+    for (auto form : forms) for (unsigned width : {16,32}) {
+        auto trial=[&](uint64_t address,std::string_view fault={},bool direct=false,bool reserved=false) {
+            // A high source register, WIG set, then a full-width source
+            // spill to verify that an XMM store preserves the upper lanes.
+            const uint8_t vex=uint8_t((reserved ? 0xf0 : 0xf8) | (width==32 ? 4 : 0) | form.prefix);
+            const uint8_t bytes[]{
+                0xc5,0x7e,0x6f,0x0f,
+                0xc4,0x61,vex,form.opcode,uint8_t(direct ? 0xc8 : 0x0e),
+                0xc5,0x7e,0x7f,0x4f,32,0xcc
+            };
+            cpu.write(pc,bytes);
+            cpu.write(end-32,sentinel);
+            auto id=cpu.create({.rip=pc,.rdi=data,.rsi=address});
+            const auto result=cpu.run(id,8,std::chrono::steady_clock::now()+3s);
+            Bytes actual{}, prior{}, spill{};
+            cpu.read(end-32,actual);
+            cpu.read(readonly,prior);
+            cpu.read(data+32,spill);
+            auto expected=sentinel;
+            if (fault.empty()) std::copy_n(source.begin(),width,expected.end()-width);
+            const bool ok=fault.empty()
+                ? result.reason==Reason::service && result.trap_pc==pc+sizeof(bytes)-1 && spill==source
+                : result.reason==Reason::fault && result.detail==fault && result.state.rip==pc+4 &&
+                  (fault=="invalid_instruction" || result.fault_address==address);
+            if (!ok || expected!=actual || prior!=sentinel) {
+                std::fprintf(stderr,"streaming store op=%x pp=%u width=%u addr=%llx %s rip=%llx\n",
+                             form.opcode,form.prefix,width,address,result.detail.c_str(),result.state.rip);
+                throw std::runtime_error("streaming vector store state");
+            }
+            pc+=32;
+        };
+        trial(end-width);
+        trial(end-width+1,form.unaligned);
+        trial(end,"write_unmapped");
+        trial(readonly,"write_protected");
+        trial(end-width,"invalid_instruction",true);
+        trial(end-width,"invalid_instruction",false,true);
+    }
+
+    // Cover base+index, disp8 and disp32 encodings in one 1 KiB run.
+    std::vector<uint8_t> loop{0xc5,0xfe,0x6f,0x07}; // ymm0 = [rdi]
+    for (unsigned offset=0;offset<1024;offset+=32) {
+        loop.insert(loop.end(),{0xc5,0xfc,0x2b,uint8_t(!offset ? 4 : offset<128 ? 0x44 : 0x84),0x37});
+        if (offset) loop.push_back(uint8_t(offset));
+        if (offset>=128) loop.insert(loop.end(),{uint8_t(offset>>8),0,0});
+    }
+    loop.insert(loop.end(),{0x0f,0xae,0xf8,0xcc}); // sfence, int3
+    if (pc+loop.size()>data) throw std::runtime_error("streaming store code bounds");
+    cpu.write(pc,loop);
+    std::array<Bytes,34> expected{}, actual{};
+    expected.fill(source);
+    expected.back()=sentinel;
+    cpu.write(data+33*32,sentinel);
+    const auto id=cpu.create({.rip=pc,.rdi=data,.rsi=32});
+    const auto result=cpu.run(id,40,std::chrono::steady_clock::now()+3s);
+    cpu.read(data,{reinterpret_cast<uint8_t*>(actual.data()),sizeof(actual)});
+    if (result.reason!=Reason::service || result.trap_pc!=pc+loop.size()-1 || actual!=expected)
+        throw std::runtime_error("VMOVNTPS streaming loop and SFENCE");
+}
+
 void pack_mask(Engine& cpu) {
     using Dwords = std::array<int32_t, 8>;
     constexpr uint8_t program[]{
@@ -270,6 +341,7 @@ int main(int argc, char** argv) try {
             }
         }
     }
+    streaming_stores(*cpu,pc);
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());
