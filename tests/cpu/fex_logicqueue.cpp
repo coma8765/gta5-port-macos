@@ -101,9 +101,10 @@ int main() try {
             ref->read(data, left);
             trial->read(data, right);
             if (left != right) throw std::runtime_error(label + " Unicorn differential");
-            // Only YMM VAND uses vvvv. Narrow operations preserve YMMH.
+            // All VEX forms read vvvv. XMM results clear the high half.
+            if (!wide) seed[2] = seed[3] = 0;
             for (unsigned i = 0; i < (wide ? 4u : 2u); ++i) {
-                const auto lhs = seed[(wide ? 4 : 0) + i], rhs = seed[(alias ? 0 : 8) + i];
+                const auto lhs = seed[4 + i], rhs = seed[(alias ? 0 : 8) + i];
                 switch (op) {
                 case 0x54: seed[i] = lhs & rhs; break;
                 case 0x55: seed[i] = ~lhs & rhs; break;
