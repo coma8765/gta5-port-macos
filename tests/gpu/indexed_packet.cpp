@@ -2,10 +2,12 @@
 #include "gpu/indexed_queue.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_stream.hpp"
+#include "gpu/indexed_visibility.hpp"
 #include "gpu/shader/graphics_users.hpp"
 
 #include <algorithm>
 #include <array>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -20,6 +22,80 @@ constexpr auto packet(Address base, Word type, Word capacity, Word first, Word c
     return std::array<Word,15>{0xc0002f00, 1, 0xc0012600, Word(base), Word(base >> 32),
                                0xc0001300, capacity, 0xc0017a00, 0x20000243, type,
                                0xc0033500, count, first, count, 0};
+}
+
+void indexed_visibility() {
+    constexpr uint64_t ready = uint64_t{1} << 63;
+    for (const uint64_t samples : {uint64_t{0},uint64_t{0x100000003ull},ready-1}) {
+        const auto words = indexed_visibility_words(samples);
+        check(words.size() == 32);
+        for (size_t i=0; i<words.size(); i+=2) {
+            check(words[i] == ready);
+            check(words[i+1] == (ready | (i == 0 ? samples : 0)));
+        }
+    }
+    for (const uint64_t overflow : {ready,ready+1}) {
+        try { (void)indexed_visibility_words(overflow); }
+        catch (const Error& e) {
+            check(std::string_view(e.reason) == "invalid_indexed_sample_count");
+            continue;
+        }
+        throw std::runtime_error("accepted overflowing visibility count");
+    }
+
+    constexpr Address a = 0x110000000ull, b = a+264;
+    IndexedSegments plan;
+    plan.queries = {{a,0,85,97,1},{b,105,190,202,2}};
+    std::array<uint8_t,544> backing{};
+    const std::span<const uint8_t> bytes(backing);
+    const std::vector<Snapshot> memory{
+        {a-8,bytes.first(8)}, {a,bytes.subspan(8,256)}, {a+256,bytes.subspan(264,8)},
+        {b,bytes.subspan(272,256)}, {b+256,bytes.subspan(528,8)}, {b+264,bytes.last(8)}};
+    auto bindings = memory;
+    check(reserve_indexed_queries(plan,bindings) == std::set<Address>{a,a+256,b,b+256});
+    check(bindings.size() == 2 && bindings.front().address == a-8 &&
+          bindings.back().address == b+264 && bindings.front().data.data() == backing.data() &&
+          bindings.back().data.data() == backing.data()+536);
+    auto reject = [&](const IndexedSegments& candidate, std::vector<Snapshot> ranges) {
+        const auto prior = ranges;
+        try { (void)reserve_indexed_queries(candidate,ranges); }
+        catch (const Error&) {
+            check(ranges.size() == prior.size());
+            for (size_t i=0; i<prior.size(); ++i)
+                check(ranges[i].address == prior[i].address &&
+                      ranges[i].data.size() == prior[i].data.size() &&
+                      ranges[i].data.data() == prior[i].data.data());
+            return;
+        }
+        throw std::runtime_error("accepted ambiguous visibility storage");
+    };
+    for (size_t index : {3,4}) {
+        auto altered = memory;
+        altered.erase(altered.begin()+index);
+        reject(plan,altered);
+        altered = memory;
+        altered[index].data = bytes.first(memory[index].data.size()-1);
+        reject(plan,altered);
+        altered[index].data = bytes.first(memory[index].data.size()+1);
+        reject(plan,altered);
+        altered = memory;
+        altered.push_back(memory[index]);
+        reject(plan,altered);
+        altered.back() = {memory[index].address+4,bytes.first(4)};
+        reject(plan,altered);
+    }
+    auto merged = memory;
+    merged.erase(merged.begin()+4);
+    merged[3].data = bytes.subspan(272,264);
+    reject(plan,merged);
+    auto bad = plan;
+    bad.queries[1].address = a;
+    reject(bad,memory);
+    bad.queries[1].address = (Address{1}<<48)-256;
+    reject(bad,memory);
+    bad = plan;
+    bad.guard_inputs.push_back({b+260,4});
+    reject(bad,memory);
 }
 
 void indexed_occlusion() {
@@ -917,6 +993,7 @@ void indexed_queue() {
 }
 
 int main() {
+    indexed_visibility();
     indexed_occlusion();
     indexed_ranges();
     selected_indices();
