@@ -938,9 +938,11 @@ void scalar_double_rhs_alias(bool guarded) {
           Lanes{std::bit_cast<uint64_t>(61.0), 11, 0, 0}, "VMULSD RHS alias and upper lanes");
 }
 
-void scoped_scalar_modes(bool guarded) {
-    auto trial = [&](std::initializer_list<uint8_t> insn, uint32_t a, uint32_t b, uint32_t c,
-                     uint32_t mode, uint32_t result, uint32_t flags,
+template<class Word>
+auto scalar_mode_trial(bool guarded) {
+    using Lanes = std::array<Word, 32 / sizeof(Word)>;
+    return [guarded](std::initializer_list<uint8_t> insn, Word a, Word b, Word c,
+                     uint32_t mode, Word result, uint32_t flags,
                      const char* reject = nullptr, bool scoped = true) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,        // ymm0 = old dst (and first binary input)
@@ -953,21 +955,32 @@ void scoped_scalar_modes(bool guarded) {
         cpu->write(code + 18 + insn.size(), tail);
         if (guarded) enable_native_instruction_guard(*cpu);
         if (scoped) enable_scoped_vdivss(*cpu);
-        cpu->write(data, std::bit_cast<Ymm>(Words{a,11,12,13,14,15,16,17}));
-        cpu->write(data + 32, std::bit_cast<Ymm>(Words{b}));
-        cpu->write(data + 64, std::bit_cast<Ymm>(Words{c}));
+        Lanes initial{a};
+        for (size_t i = 1; i < initial.size(); ++i) initial[i] = 10 + i;
+        cpu->write(data, std::bit_cast<Ymm>(initial));
+        cpu->write(data + 32, std::bit_cast<Ymm>(Lanes{b}));
+        cpu->write(data + 64, std::bit_cast<Ymm>(Lanes{c}));
         cpu->write(data + 96, std::bit_cast<Ymm>(Words{mode}));
         const auto id = cpu->create({.rip=code, .rdi=data});
         const auto step = run(*cpu, id);
         if (reject) {
+            Word current;
+            if constexpr (sizeof(Word) == 8) current = std::bit_cast<Word>(cpu->double_arg(id));
+            else current = std::bit_cast<Word>(cpu->scalar_args(id)[0]);
             check(step.reason == Reason::fault && step.detail == reject && step.state.rip == code + 18 &&
-                  cpu->jump_state(id).mxcsr == mode && std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == a,
+                  cpu->jump_state(id).mxcsr == mode && current == a,
                   "scalar FP mode rejection");
             return;
         }
-        check(step.reason == Reason::service && read(*cpu,data) == std::bit_cast<Ymm>(Words{result,11,12,13}) &&
+        Lanes expected{result};
+        std::copy_n(initial.begin() + 1, 16 / sizeof(Word) - 1, expected.begin() + 1);
+        check(step.reason == Reason::service && read(*cpu,data) == std::bit_cast<Ymm>(expected) &&
               cpu->jump_state(id).mxcsr == (mode | flags), "scalar DAZ/FTZ result and flags");
     };
+}
+
+void scoped_scalar_modes(bool guarded) {
+    const auto trial = scalar_mode_trial<uint32_t>(guarded);
     constexpr uint32_t one=0x3f800000, half=0x3f000000, neg=0x80000000, tiny=0x00800000;
     trial({0xc5,0xfa,0x58,0xc1}, neg|1, neg, 0, 0x1fc0, neg, 0);
     trial({0xc5,0xfa,0x58,0xc1}, tiny, neg|(tiny+1), 0, 0x9f81, neg, 0x30);
@@ -986,7 +999,29 @@ void scoped_scalar_modes(bool guarded) {
     trial({0xc5,0xfa,0x58,0xc1}, one, 1, 0, 0x9f40, 0, 0, "unsupported_scoped_ss_mxcsr");
     trial({0xc5,0xfa,0x5c,0xc1}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_vsubss", false);
     trial({0xc4,0xe2,0x71,0xa8,0xc2}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_fma_mxcsr", false);
-    trial({0xc4,0xe2,0xf1,0xa9,0xc2}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_fma_mxcsr");
+}
+
+void scoped_double_modes(bool guarded) {
+    const auto trial = scalar_mode_trial<uint64_t>(guarded);
+    constexpr uint64_t one = std::bit_cast<uint64_t>(1.0), half = std::bit_cast<uint64_t>(0.5);
+    constexpr uint64_t neg = uint64_t{1} << 63, tiny = uint64_t{1} << 52;
+    trial({0xc5,0xfb,0x58,0xc1}, neg|1, neg, 0, 0x1fc0, neg, 0);
+    trial({0xc5,0xfb,0x5c,0xc1}, tiny, tiny+1, 0, 0x9f81, neg, 0x30);
+    trial({0xc5,0xfb,0x59,0xc1}, neg|1, one, 0, 0x1fc0, neg, 0);
+    trial({0xc5,0xfb,0x59,0x47,0x20}, tiny, half, 0, 0x9fc0, 0, 0x30);
+    trial({0xc5,0xfb,0x5e,0xc1}, neg|tiny, std::bit_cast<uint64_t>(2.0), 0, 0x9fc0, neg, 0x30);
+    trial({0xc5,0xfb,0x5e,0xc1}, one, neg|1, 0, 0x1fc0, 0xfff0000000000000ull, 4);
+    trial({0xc4,0xe2,0xf1,0xa9,0xc2}, tiny, half, 1, 0x1fc0, tiny/2, 0);
+    trial({0xc4,0xe2,0xf1,0xad,0xc2}, tiny, half, 0, 0x9fc0, neg, 0x30);
+    trial({0xc4,0xe2,0xf1,0xad,0xc2}, tiny, one, 1, 0x9fd0, neg|tiny, 0); // prior sticky underflow
+    trial({0xc4,0xe2,0xf1,0xa9,0xc2}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_fma_mxcsr", false);
+    trial({0xc5,0xfb,0x59,0xc1}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_vmulsd", false);
+    trial({0xc5,0xfb,0x58,0xc1}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_double_mxcsr", false);
+    for (uint32_t mode : {0xbfc0u, 0x9f40u}) {
+        trial({0xc4,0xe2,0xf1,0xad,0xc2}, one, 1, 0, mode, 0, 0, "unsupported_fma_mxcsr");
+        trial({0xc5,0xfb,0x59,0xc1}, one, 1, 0, mode, 0, 0, "unsupported_vmulsd");
+        trial({0xc5,0xfb,0x5e,0xc1}, one, 1, 0, mode, 0, 0, "unsupported_double_mxcsr");
+    }
 }
 
 void scoped_packed_modes(bool guarded) {
@@ -3903,6 +3938,7 @@ int main(int argc, char** argv) try {
         scalar_double_rhs_alias(guarded);
         scoped_divide(guarded);
         scoped_scalar_modes(guarded);
+        scoped_double_modes(guarded);
         scoped_packed_modes(guarded);
         reciprocal_estimates(guarded);
         masked_float_memory(guarded);
