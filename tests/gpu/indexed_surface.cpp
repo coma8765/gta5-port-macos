@@ -352,6 +352,41 @@ void tiled_bgra_roundtrip() {
     check(layout.color.size == 33423360 && layout.cmask_bytes == 81920);
 }
 
+void acquired_float_key_backing() {
+    // Two 512x256 metadata blocks. Only 10 color tiles have active keys.
+    constexpr Word w=513,h=128;
+    const auto step = draw({},w,h,true,0x10040730);
+    auto layout = float_dcc_target_from_cx([&](Word i){ return register_value(step.registers,0xa000+i); });
+    check(layout.key_bytes == 10*256);
+    std::vector<uint8_t> data(layout.color.size), page(8192,0x5b);
+    std::fill_n(page.begin(),layout.key_bytes,0);
+    const std::array memory{Snapshot{dest,data},Snapshot{keys,page}};
+    const BufferRange grid{keys,page.size()};
+    check(validate_float_dcc_key_backing(layout,memory,grid,4) == page.size());
+    const auto target = indexed_target(step,memory);
+    auto writes = indexed_writeback(target,target.linear);
+    check(writes.size()==2 && writes[1].bytes.back()==0x5b);
+    validate_float_dcc_key_suffix(layout,memory,writes[1],grid,4);
+    for (auto wrong : {BufferRange{},BufferRange{keys+4096,8192},BufferRange{keys,4096}}) {
+        reject("unproven_dcc_key_backing",[&]{ validate_float_dcc_key_backing(layout,memory,wrong,4); });
+    }
+    for (size_t changed : {layout.key_bytes-1,layout.key_bytes,page.size()-1}) {
+        auto bad = writes[1];
+        bad.bytes[changed] ^= 1;
+        reject("invalid_dcc_key_write",[&]{ validate_float_dcc_key_suffix(layout,memory,bad,grid,4); });
+    }
+    const std::array alias{memory[1],Snapshot{keys+4096,std::span(page).last(4096)}};
+    reject("overlapping_snapshot",[&]{ validate_float_dcc_key_backing(layout,alias,grid,4); });
+    page.resize(12288);
+    const std::array oversized{Snapshot{keys,page}};
+    reject("invalid_dcc_snapshot",[&]{ validate_float_dcc_key_backing(layout,oversized,{keys,12288},4); });
+    const auto tile = color_tiles(dest,3840,2160,TiledPixelFormat::rgba16_float);
+    check(tile.size/256==261120);
+    page.resize(294912);
+    const std::array full{Snapshot{keys,page}};
+    check(validate_float_dcc_key_backing({tile,keys,tile.size/256},full,{keys,page.size()},4)==page.size());
+}
+
 void plain_float_roundtrip() {
     for (Word info : {0x40730u,0x40738u}) {
         const bool wide = info == 0x40738;
@@ -685,6 +720,7 @@ int main() {
     rg16_sampled_and_target();
     tiled_bgra_roundtrip();
     plain_float_roundtrip();
+    acquired_float_key_backing();
     rgba16_dcc_roundtrip();
     rgba32_dcc_roundtrip();
     packed_roundtrip();

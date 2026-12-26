@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/indexed_queue.hpp"
+#include "gpu/submission.hpp"
 #include "gpu/tiled.hpp"
 #include <cstring>
 
@@ -246,18 +247,55 @@ inline FloatDccTarget rgba16_dcc_target_from_cx(auto&& get, Word slot = 0) {
 }
 
 // DccMetadata.cpp DccKeyCount and MarkDccUncompressed: only size/256
-// bytes are keys for 64- and 128-bit pixels. If the current snapshot is a whole
-// aligned page, preserve the inactive suffix in that same allocation.
+// bytes are keys for 64- and 128-bit pixels. DccMipKeySlice rounds an
+// RGBA16F backing up to 4 KiB per 512x256 texels. This proves a possible
+// layout only. Larger allocations additionally require a preceding grid
+// owning the entire backing (Texture.cpp keysFillMatches overlap rule).
 inline std::size_t float_dcc_key_extent(const FloatDccTarget& layout,
                                         std::span<const Snapshot> memory) {
     const auto base = layout.key_address;
     const auto it = std::ranges::find(memory, base, &Snapshot::address);
     if (it == memory.end()) throw Error{"missing_range", 0, base, layout.key_bytes, "resource"};
     const auto bytes = it->data.size();
-    if (bytes != layout.key_bytes && !(layout.key_bytes < 4096 && base % 4096 == 0 && bytes == 4096))
-        throw Error{"invalid_dcc_snapshot", 0, base, bytes, "resource"};
+    const auto& c = layout.color;
+    if (bytes != layout.key_bytes) {
+        const auto blocks = ((size_t(c.width)+511)/512)*((size_t(c.height)+255)/256);
+        const bool block_extent = c.format == TiledPixelFormat::rgba16_float &&
+            bytes > 4096 && bytes == blocks*4096 && layout.key_bytes == c.size/256;
+        if (base%4096 || bytes < layout.key_bytes || (bytes != 4096 && !block_extent))
+            throw Error{"invalid_dcc_snapshot", 0, base, bytes, "resource"};
+    }
     resource_range(base, bytes, memory);
+    if (base < c.address+c.size && c.address < base+bytes)
+        throw Error{"invalid_dcc_range",0,base,bytes,"resource"};
     return bytes;
+}
+
+// prior_grid is the validated, ordered V# write covering this address,
+// or {}. A containing snapshot alone cannot authorize a larger output.
+inline size_t validate_float_dcc_key_backing(const FloatDccTarget& target,
+        std::span<const Snapshot> current, BufferRange prior_grid, size_t at) try {
+    const auto bytes = float_dcc_key_extent(target,current);
+    if (bytes != target.key_bytes && bytes > 4096 &&
+        (prior_grid.address != target.key_address || prior_grid.bytes != bytes))
+        throw Error{"unproven_dcc_key_backing",at,target.key_address,bytes,"resource"};
+    return bytes;
+} catch (Error& e) {
+    e.offset = at;
+    throw;
+}
+
+// Compare with the version acquired after the grid, not the submission's
+// original data. Only the active prefix may change during rasterization.
+inline void validate_float_dcc_key_suffix(const FloatDccTarget& target,
+        std::span<const Snapshot> current, const Resource& write, BufferRange prior_grid, size_t at) {
+    const auto bytes = validate_float_dcc_key_backing(target,current,prior_grid,at);
+    const auto prior = resource_range(target.key_address,bytes,current);
+    const auto keys = std::span(write.bytes);
+    if (write.address != target.key_address || keys.size() != bytes ||
+        !std::ranges::all_of(keys.first(target.key_bytes),[](uint8_t k){ return k == 0xff; }) ||
+        !std::ranges::equal(keys.subspan(target.key_bytes),prior.subspan(target.key_bytes)))
+        throw Error{"invalid_dcc_key_write",at,target.key_address,bytes,"resource"};
 }
 
 template<class Get>
