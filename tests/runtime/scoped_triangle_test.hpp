@@ -67,9 +67,27 @@ void test_scoped_triangle() {
         raster_scoped_triangle(triangle,surface,guest);
         check(guest==expected); // includes tile padding and uncovered texels
     };
+    // Complementary triangles sharing a diagonal through pixel centers.
+    // Draw in both orders to detect double hits, cracks and padding writes.
+    auto shared_edge = [&](bool reverse) {
+        ScopedChainTriangle a{{{{-1,1,0,1},{1,1,0,1},{-1,-1,0,1}}},0x10203040};
+        ScopedChainTriangle b{{{{1,-1,0,1},{-1,-1,0,1},{1,1,0,1}}},0x50607080};
+        std::vector<uint8_t> guest(surface.size,0xa5);
+        auto expected=guest;
+        for (uint32_t y=0;y<size;++y)
+            for (uint32_t x=0;x<size;++x) {
+                const auto color = x+y+1<size ? a.rgba : b.rgba;
+                std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&color,4);
+            }
+        if (reverse) std::swap(a,b);
+        raster_scoped_triangle(a,surface,guest);
+        raster_scoped_triangle(b,surface,guest);
+        check(guest==expected);
+    };
     for (bool reverse : {false,true}) {
         raster(3,reverse);
         raster(1,reverse);
+        shared_edge(reverse);
     }
 }
 }
