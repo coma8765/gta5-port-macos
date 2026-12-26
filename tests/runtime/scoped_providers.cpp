@@ -473,9 +473,10 @@ void diagnostic_format(cpu::Engine& engine) {
 
 void scoped_module_counts() {
     using Modules = services::ScopedModules;
-    constexpr std::array<uint64_t, 17> ids{
-        0x06, 0x0b, 0x1b, 0x81, 0x88, 0x96, 0xa0, 0xa5,
-        0xa8, 0xa9, 0xab, 0xac, 0xcf, 0x10b, 0x10d, 0x110, 0x112};
+    constexpr std::array<uint64_t, 29> ids{
+        0x06, 0x0b, 0x1a, 0x1b, 0x81, 0x84, 0x88, 0x95, 0x96, 0xa0, 0xa5,
+        0xa6, 0xa8, 0xa9, 0xab, 0xac, 0xba, 0xc7, 0xcf, 0xd3, 0xe4, 0xee,
+        0x10b, 0x10d, 0x110, 0x112, 0x113, 0x125, 0x137};
     static_assert(Modules::supports(0x112) && !Modules::supports(0x100000112ULL));
     constexpr uint32_t unloaded = 0x805a1001;
     Modules modules, independent;
@@ -494,8 +495,8 @@ void scoped_module_counts() {
         reject(id | 0x80000000);
         reject(id | 0x100000000ULL);
     }
-    // Dedicated providers own AppContent, PlayGo, GameUpdate, UDS and NP loads.
-    for (auto id : {0xb4u, 0x83u, 0xccu, 0x105u}) reject(id);
+    // Dedicated providers own AppContent, PlayGo, GameUpdate, UDS, Share and NP loads.
+    for (auto id : {0xb4u, 0x83u, 0xccu, 0x105u, 0x10fu}) reject(id);
     for (auto id : services::scoped_np_modules) reject(id);
     reject(0);
     reject(UINT64_MAX);
@@ -503,6 +504,23 @@ void scoped_module_counts() {
         check(!modules.unload(id) && modules.loaded(id) && !modules.unload(id) &&
               !modules.loaded(id) && modules.unload(id) == unloaded,
               "scoped module unbalanced reference count");
+
+    // Distinct counts make an accidental alias with another module observable.
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        for (std::size_t n = 0; n <= i; ++n)
+            check(!modules.load(ids[i]), "scoped module checkpoint setup");
+    Modules restored;
+    auto save = [&](const auto&... fields) {
+        auto load = [&](auto&... outputs) { ((outputs = fields), ...); };
+        restored.checkpoint(load);
+    };
+    modules.checkpoint(save);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        for (std::size_t n = 0; n <= i; ++n)
+            check(restored.loaded(ids[i]) && !restored.unload(ids[i]), "missing module reference");
+        check(!restored.loaded(ids[i]) && restored.unload(ids[i]) == unloaded &&
+              modules.loaded(ids[i]), "scoped module checkpoint counts");
+    }
 }
 
 void optional_lifecycle() {
