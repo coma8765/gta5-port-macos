@@ -3,7 +3,7 @@
 #include <cmath>
 
 namespace ps5::gpu {
-enum class TiledPixelFormat { rgba8_unorm, rg16_float, rgba16_float, rgb10a2_unorm };
+enum class TiledPixelFormat { rgba8_unorm, rg16_float, rgba16_float, rgb10a2_unorm, rgba32_float };
 enum class TiledFormatPolicy { rgba8_only, compiled };
 
 // Uncompressed, single-level GFX10 SW_64KB_R_X. The guest tile extent
@@ -16,7 +16,12 @@ struct TiledSurface {
 
     bool operator==(const TiledSurface&) const = default;
 
-    Word pixel_bytes() const { return format == TiledPixelFormat::rgba16_float ? 8 : 4; }
+    Word pixel_bytes() const {
+        if (format == TiledPixelFormat::rgba32_float) return 16;
+        return format == TiledPixelFormat::rgba16_float ? 8 : 4;
+    }
+    Word tile_width() const { return pixel_bytes() == 16 ? 64 : 128; }
+    Word tile_height() const { return pixel_bytes() == 4 ? 128 : 64; }
     Word row_bytes() const { return width * pixel_bytes(); }
 
     void check_clear(BufferExtent fill, std::array<Word,4> rgba) const {
@@ -37,11 +42,12 @@ inline TiledSurface color_tiles(Address base, Word width, Word height, TiledPixe
     if (!width || !height || width > 16384 || height > 16384)
         throw Error{"tiled_dimensions", 0, base, 0, "resource"};
     // AnyPS5 7251c7a8 TextureTiling.cpp: its thin 64 KiB block table
-    // gives 128x128 for 4-byte elements and 128x64 for 8-byte elements.
-    const Word tile_height = format == TiledPixelFormat::rgba16_float ? 64 : 128;
-    const std::size_t bytes = ((width+127)/128) * ((height+tile_height-1)/tile_height) * 65536;
-    check_resource_range(base, bytes);
-    return {base, width, height, bytes, format};
+    // gives 128x128, 128x64 and 64x64 for 4-, 8- and 16-byte elements.
+    TiledSurface surface{base,width,height,0,format};
+    const auto w = surface.tile_width(), h = surface.tile_height();
+    surface.size = std::size_t((width+w-1)/w) * ((height+h-1)/h) * 65536;
+    check_resource_range(base, surface.size);
+    return surface;
 }
 
 inline TiledSurface rgba_tiles(Address base, Word width, Word height) {

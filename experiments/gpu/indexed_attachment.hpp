@@ -11,37 +11,38 @@ struct IndexedAttachment {
     Word width, height;
     bool linear_rg16;
     bool packed_mip{};
-    size_t rgba16_keys{}; // Active keys, excluding any captured page padding.
+    size_t rgba16_keys{}; // Active RGBA16/32 float keys, excluding captured page padding.
     bool linear_r8{};
 };
 
-// Slot zero only. Derive the output footprint without reading guest pixels.
+// Derive one color slot's output footprint without reading guest pixels.
 // The caller still checks ownership and aliases with the entire submission.
 inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
-                                            std::span<const Snapshot> memory = {}) try {
+                                            std::span<const Snapshot> memory = {}, Word slot = 0) try {
     const auto& indices = draw.indices;
+    if (slot >= 8) throw Error{"invalid_indexed_target_slot",indices.draw_offset};
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
-    const auto info = get(0x31c);
+    const auto info = get(0x31c + slot*15);
     IndexedAttachment out{};
     if (info == 0x8004) {
-        const auto layout = linear_r8_target_from_cx(get);
+        const auto layout = linear_r8_target_from_cx(get,slot);
         out = {{layout.address, layout.bytes}, {}, layout.width, layout.height, false};
         out.linear_r8 = true;
     } else if (info == 0x40714 || info == 0x8828) {
         const bool rg16 = info == 0x40714;
-        const auto layout = rg16 ? linear_rg16_target_from_cx(get) : linear_bgra_target_from_cx(get);
+        const auto layout = rg16 ? linear_rg16_target_from_cx(get,slot) : linear_bgra_target_from_cx(get,slot);
         out = {{layout.address, layout.bytes}, {}, layout.width, layout.height, rg16};
     } else if (info == 0x10040718) {
-        const auto planes = dcc_capture_ranges(get,0);
+        const auto planes = dcc_capture_ranges(get,slot);
         out = {{planes.address,planes.bytes},{planes.key_address,planes.key_bytes},256,256,false,true};
-    } else if (info == 0x10040730) {
-        const auto layout = rgba16_dcc_target_from_cx(get);
-        const auto extent = memory.empty() ? layout.key_bytes : rgba16_dcc_key_extent(layout,memory);
+    } else if (info == 0x10040730 || info == 0x10040738) {
+        const auto layout = float_dcc_target_from_cx(get,slot);
+        const auto extent = memory.empty() ? layout.key_bytes : float_dcc_key_extent(layout,memory);
         out = {{layout.color.address,layout.color.size},{layout.key_address,extent},
                layout.color.width,layout.color.height,false,false,layout.key_bytes};
     } else {
         // DccLayout checks the color and metadata extents, including overlap.
-        const auto layout = dcc_target_layout_from_cx(get);
+        const auto layout = dcc_target_layout_from_cx(get,slot);
         out = {{layout.address, layout.bytes}, {layout.key_address, layout.key_bytes},
                layout.width, layout.height, false};
     }

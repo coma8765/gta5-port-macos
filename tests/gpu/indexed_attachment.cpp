@@ -19,7 +19,7 @@ void check(bool ok) {
 }
 
 Context target(Word info, Word width, Word height) {
-    const bool dcc = info == 0x10008024 || info == 0x10040730 || info == 0x10040718;
+    const bool dcc = info == 0x10008024 || info == 0x10040730 || info == 0x10040738 || info == 0x10040718;
     return {{0x318,Word(color >> 8)}, {0x390,Word(color >> 40)},
             {0x31b,0}, {0x31c,info}, {0x31d,0}, {0x31e,dcc ? 0x180028u : 0x48u},
             {0x3b0,((width-1) << 14) | (height-1)}, {0x3b8,dcc ? 0x4dc6c000u : 0x4dc00000u},
@@ -140,6 +140,15 @@ void packed() {
 }
 
 void wide() {
+    auto full = target(0x10040738,1024,1024);
+    full[0x323] = full[0x324] = 0;
+    const auto single = indexed_attachment(draw(full));
+    check(single.color.address == color && single.color.bytes == 16*1024*1024 &&
+          single.keys.address == keys && single.keys.bytes == 65536 && single.rgba16_keys == 65536);
+    reject(draw(full,keys+65536-2),"indexed_index_alias");
+    full[0x324] = 1;
+    reject(draw(full),"unsupported_rgba32_dcc_target");
+
     auto cx = target(0x10040730,256,256);
     cx[0x323] = cx[0x324] = 0;
     const auto step = draw(cx);

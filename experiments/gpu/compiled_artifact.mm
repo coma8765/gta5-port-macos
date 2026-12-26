@@ -1782,6 +1782,7 @@ void export_completion(const char* directory_name, const OrderedFrameReplay& pla
             case TiledPixelFormat::rgb10a2_unorm: entry[@"format"] = @"rgb10a2_unorm"; break;
             case TiledPixelFormat::rg16_float: entry[@"format"] = @"rg16_float"; break;
             case TiledPixelFormat::rgba16_float: entry[@"format"] = @"rgba16_float"; break;
+            case TiledPixelFormat::rgba32_float: entry[@"format"] = @"rgba32_float"; break;
             }
         }
         const auto name = "resource-" + std::to_string(resources.count) + ".bin";
@@ -3043,6 +3044,7 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     case IndexedSurfaceFormat::bgra8_srgb: format = MTLPixelFormatBGRA8Unorm_sRGB; break;
     case IndexedSurfaceFormat::rg11b10_float: format = MTLPixelFormatRG11B10Float; break;
     case IndexedSurfaceFormat::rgba16_float: format = MTLPixelFormatRGBA16Float; break;
+    case IndexedSurfaceFormat::rgba32_float: format = MTLPixelFormatRGBA32Float; break;
     case IndexedSurfaceFormat::r8_unorm: format = MTLPixelFormatR8Unorm; break;
     case IndexedSurfaceFormat::r32_float: format = MTLPixelFormatR32Float; break;
     case IndexedSurfaceFormat::rg16_float: format = MTLPixelFormatRG16Float; break;
@@ -3398,16 +3400,17 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         for (size_t i=0; i<pixels.size(); i+=stride)
             changed += std::memcmp(pixels.data()+i,target.linear.data()+i,stride) != 0;
         // Distinguish an alpha-only change or clear from varied RGB.
-        std::set<uint64_t> colors;
+        std::set<std::array<uint64_t,2>> colors;
         const uint64_t mask = target.format == IndexedSurfaceFormat::r8_unorm ? UINT8_MAX :
+            target.format == IndexedSurfaceFormat::rgba32_float ? UINT64_MAX :
             target.format == IndexedSurfaceFormat::rgba16_float ? 0xffffffffffffull :
             (target.format == IndexedSurfaceFormat::rg16_float ||
              target.format == IndexedSurfaceFormat::rg11b10_float) ? UINT32_MAX :
             target.format == IndexedSurfaceFormat::bgra8_unorm ? 0xffffff : 0x3fffffff;
         for (size_t i=0; i<pixels.size() && colors.size()<256; i+=stride) {
-            uint64_t value = 0;
-            std::memcpy(&value,pixels.data()+i,stride);
-            colors.insert(value & mask);
+            std::array<uint64_t,2> value{};
+            std::memcpy(value.data(),pixels.data()+i,stride);
+            colors.insert({value[0] & mask,value[1] & UINT32_MAX});
         }
         auto writes = indexed_writeback(target,pixels);
         if (present) retain_indexed_texture(*display,target.address,output);

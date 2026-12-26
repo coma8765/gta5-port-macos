@@ -284,6 +284,57 @@ void tiled_bgra_roundtrip() {
     check(layout.color.size == 33423360 && layout.cmask_bytes == 81920);
 }
 
+void rgba32_dcc_roundtrip() {
+    constexpr Word w = 65, h = 65;
+    const auto step = draw({}, w, h, true, 0x10040738);
+    auto d = image(dest,w,h,keys);
+    d[1] = (d[1] & 0xc00000ffu) | (77u << 20);
+    const auto layout = rgba32_dcc_sample_ranges(d);
+    check(layout.bytes == 4*65536 && layout.key_bytes == 1024 && layout.key_address == keys);
+    const auto tile = color_tiles(dest,w,h,TiledPixelFormat::rgba32_float);
+    // Equation 27 uses x6 and y6 in the XOR even at the next tile origin.
+    check(guest_surface_offset(tile,1,0) == 16 && guest_surface_offset(tile,0,1) == 32 &&
+          guest_surface_offset(tile,64,0) == 65536+1024 &&
+          guest_surface_offset(tile,0,64) == 2*65536+2048 &&
+          guest_surface_offset(tile,64,64) == 3*65536+3072);
+    std::vector<uint8_t> color(layout.bytes,0x71), page(4096,0x39);
+    std::fill_n(page.begin(),layout.key_bytes,0xff);
+    const std::array memory{Snapshot{dest,color},Snapshot{keys,page}};
+    const auto target = indexed_target(step,memory);
+    check(target.target && target.pixel_bytes() == 16 && target.format == IndexedSurfaceFormat::rgba32_float &&
+          target.linear.size() == w*h*16 && target.key_bytes == page.size());
+    auto rendered = target.linear;
+    for (size_t i=0; i<rendered.size(); ++i) rendered[i] = uint8_t(i ^ (i >> 8));
+    const auto writes = indexed_writeback(target,rendered);
+    check(writes.size() == 2 && writes[1].bytes == page && writes[0].bytes.back() == 0x71);
+    const std::array updated{Snapshot{dest,writes[0].bytes},Snapshot{keys,writes[1].bytes}};
+    const auto sample = indexed_texture(d,updated);
+    check(!sample.target && sample.pixel_bytes() == 16 && sample.key_bytes == 1024 &&
+          sample.linear == rendered && indexed_surfaces_overlap(sample,target));
+    for (uint8_t key : {0,0x40,0x80,0xc0}) {
+        std::fill_n(page.begin(),1024,key);
+        const auto clear = indexed_texture(d,memory);
+        const Word rgb = (key & 0x80) ? 0x3f800000u : 0;
+        const std::array<Word,4> pixel{rgb,rgb,rgb,(key & 0x40) ? 0x3f800000u : 0};
+        check(!std::memcmp(clear.linear.data(),pixel.data(),16));
+    }
+    std::fill_n(page.begin(),1024,0x10);
+    color[0] = 1;
+    color[256] = 2;
+    const auto expanded = indexed_target(step,memory);
+    check(expanded.linear[16] == 1 && expanded.linear[8*16] == 2);
+    page[1023] = 0xff;
+    reject("mixed_dcc_keys",[&]{ indexed_texture(d,memory); });
+    const std::array short_keys{memory[0],Snapshot{keys,std::span(page).first(1023)}};
+    reject("invalid_dcc_snapshot",[&]{ indexed_target(step,short_keys); });
+    auto bad = d;
+    bad[6] ^= 1;
+    reject("unsupported_rgba32_sample",[&]{ indexed_texture(bad,memory); });
+    bad = d;
+    bad[7] = Word(dest >> 16);
+    reject("invalid_dcc_range",[&]{ indexed_texture(bad,memory); });
+}
+
 void rgba16_dcc_roundtrip() {
     constexpr Word info = 0x10040730;
     const auto step = draw({}, 256, 256, true, info);
@@ -454,6 +505,7 @@ int main() {
     rg16_sampled_and_target();
     tiled_bgra_roundtrip();
     rgba16_dcc_roundtrip();
+    rgba32_dcc_roundtrip();
     packed_roundtrip();
     packed_mip_zero();
 }

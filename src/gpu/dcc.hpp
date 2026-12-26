@@ -92,6 +92,20 @@ inline DccCaptureRanges rgba16_dcc_sample_ranges(std::span<const Word,8> d) {
         1 + (d[1] >> 30) + ((d[2] & 4095) << 2),1 + (d[2] >> 14),1 + d[4]);
 }
 
+inline DccCaptureRanges rgba32_dcc_sample_ranges(std::span<const Word,8> d) {
+    if ((d[1] & ~0xc00000ffu) != (77u<<20) || (d[2] & ~0x0fffcfffu) ||
+        d[3] != 0x91b00fac || d[4] || d[5] != 0x700000 || (d[6] & 0xffffff) != 0x6b0000)
+        throw Error{"unsupported_rgba32_sample",0};
+    const auto surface = color_tiles((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
+        1 + (d[1] >> 30) + ((d[2] & 4095) << 2),1 + (d[2] >> 14),TiledPixelFormat::rgba32_float);
+    const Address keys = (Address(d[7]) << 16) | (Address(d[6] >> 24) << 8);
+    const auto bytes = dcc_key_count(surface);
+    check_resource_range(keys,bytes);
+    if (!keys || (keys < surface.address + surface.size && surface.address < keys + bytes))
+        throw Error{"invalid_dcc_range",0,keys,bytes};
+    return {surface.address,surface.size,keys,bytes};
+}
+
 inline DccCaptureRanges rgba16_dcc_volume_ranges(auto&& get, Word slot) {
     if (slot >= 8) throw Error{"invalid_dcc_slot",0};
     auto read = [&](Word reg) {
@@ -146,13 +160,14 @@ inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
         read(0x31b + stride) ||
         read(0x31d + stride) || read(0x31e + stride) != 0x180028 || read(0x3b8 + slot) != 0x4dc6c000)
         throw Error{"unsupported_dcc_capture", 0};
-    // Use the four- or eight-byte tile geometry only.
-    if (!packed && info != 0x10040730 && info != 0x10008828 && info != 0x10008e28 && info != 0x10008014)
+    if (!packed && info != 0x10040730 && info != 0x10040738 &&
+        info != 0x10008828 && info != 0x10008e28 && info != 0x10008014)
         throw Error{"unsupported_dcc_capture", 0};
     const auto address = (Address(hi) << 40) | (Address(read(0x318 + stride)) << 8);
     const auto keys = (Address(key_hi) << 40) | (Address(read(0x325 + stride)) << 8);
     if (packed) return packed_mip_planes(address,keys,1);
     const auto surface = color_tiles(address, 1 + (dims >> 14), 1 + (dims & 16383),
+        info == 0x10040738 ? TiledPixelFormat::rgba32_float :
         info == 0x10040730 ? TiledPixelFormat::rgba16_float : TiledPixelFormat::rgba8_unorm);
     const auto bytes = dcc_key_count(surface);
     check_resource_range(keys, bytes);
@@ -161,29 +176,36 @@ inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
     return {address, surface.size, keys, bytes};
 }
 
-struct Rgba16DccTarget {
+struct FloatDccTarget {
     TiledSurface color;
     Address key_address;
     std::size_t key_bytes;
 };
 
-inline Rgba16DccTarget rgba16_dcc_target_from_cx(auto&& get, Word slot = 0) {
+inline FloatDccTarget float_dcc_target_from_cx(auto&& get, Word slot = 0) {
     if (slot >= 8) throw Error{"invalid_dcc_slot", 0};
     const Word stride = 15 * slot;
     const auto dims = get(0x3b0 + slot);
-    if (!dims || get(0x31c + stride) != 0x10040730u ||
+    const bool wide = get(0x31c + stride) == 0x10040738u;
+    if (!dims || (!wide && get(0x31c + stride) != 0x10040730u) ||
         get(0x323 + stride) != 0u || get(0x324 + stride) != 0u)
-        throw Error{"unsupported_rgba16_dcc_target", 0};
+        throw Error{wide ? "unsupported_rgba32_dcc_target" : "unsupported_rgba16_dcc_target", 0};
     const auto ranges = dcc_capture_ranges(get, slot);
     const auto color = color_tiles(ranges.address, 1 + (*dims >> 14), 1 + (*dims & 16383),
-                                   TiledPixelFormat::rgba16_float);
+                                   wide ? TiledPixelFormat::rgba32_float : TiledPixelFormat::rgba16_float);
     return {color, ranges.key_address, ranges.key_bytes};
 }
 
+inline FloatDccTarget rgba16_dcc_target_from_cx(auto&& get, Word slot = 0) {
+    if (slot >= 8) throw Error{"invalid_dcc_slot",0};
+    if (get(0x31c + slot*15) != 0x10040730u) throw Error{"unsupported_rgba16_dcc_target",0};
+    return float_dcc_target_from_cx(get, slot);
+}
+
 // DccMetadata.cpp DccKeyCount and MarkDccUncompressed: only size/256
-// bytes are keys for 64-bit pixels. If the current snapshot is a whole
+// bytes are keys for 64- and 128-bit pixels. If the current snapshot is a whole
 // aligned page, preserve the inactive suffix in that same allocation.
-inline std::size_t rgba16_dcc_key_extent(const Rgba16DccTarget& layout,
+inline std::size_t float_dcc_key_extent(const FloatDccTarget& layout,
                                         std::span<const Snapshot> memory) {
     const auto base = layout.key_address;
     const auto it = std::ranges::find(memory, base, &Snapshot::address);

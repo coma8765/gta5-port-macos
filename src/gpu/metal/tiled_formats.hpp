@@ -11,6 +11,7 @@ inline MTLPixelFormat metal_tiled_format(TiledPixelFormat format) {
     case TiledPixelFormat::rgb10a2_unorm: return MTLPixelFormatRGB10A2Unorm;
     case TiledPixelFormat::rg16_float: return MTLPixelFormatRG16Float;
     case TiledPixelFormat::rgba16_float: return MTLPixelFormatRGBA16Float;
+    case TiledPixelFormat::rgba32_float: return MTLPixelFormatRGBA32Float;
     }
     return MTLPixelFormatInvalid;
 }

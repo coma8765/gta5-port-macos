@@ -10,7 +10,7 @@
 namespace ps5::gpu {
 enum class IndexedSurfaceFormat {
     bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float, rg11b10_float, r8_unorm,
-    r32_float
+    r32_float, rgba32_float
 };
 
 struct IndexedTiledBgraTarget {
@@ -63,6 +63,7 @@ public:
     std::vector<uint8_t> linear;
 
     Word pixel_bytes() const {
+        if (format == IndexedSurfaceFormat::rgba32_float) return 16;
         if (format == IndexedSurfaceFormat::r8_unorm) return 1;
         return format == IndexedSurfaceFormat::rgba16_float ? 8 : 4;
     }
@@ -130,11 +131,12 @@ private:
         detile(data, [&](Word x, Word y) { return guest_surface_offset(layout.color, x, y); });
     }
 
-    IndexedSurface(Rgba16DccTarget layout, std::span<const Snapshot> memory, bool render_target)
+    IndexedSurface(FloatDccTarget layout, std::span<const Snapshot> memory, bool render_target)
         : address(layout.color.address), width(layout.color.width), height(layout.color.height),
-          format(IndexedSurfaceFormat::rgba16_float), bytes(layout.color.size),
+          format(layout.color.format == TiledPixelFormat::rgba32_float ?
+                 IndexedSurfaceFormat::rgba32_float : IndexedSurfaceFormat::rgba16_float), bytes(layout.color.size),
           key_address(layout.key_address),
-          key_bytes(render_target ? rgba16_dcc_key_extent(layout, memory) : layout.key_bytes),
+          key_bytes(render_target ? float_dcc_key_extent(layout, memory) : layout.key_bytes),
           target(render_target), tiles(layout.color) {
         const auto keys = resource_range(key_address, key_bytes, memory);
         const auto active = keys.first(layout.key_bytes);
@@ -143,10 +145,20 @@ private:
             throw Error{"mixed_dcc_keys", 0, key_address, layout.key_bytes, "resource"};
         // AnyPS5 Draw.cpp writeTexels and DccMetadata.cpp FillDccClear.
         // Uniform clear keys select RGB and alpha independently. Each
-        // channel stores IEEE half 1.0 (0x3c00) or 0.0 in guest byte order.
+        // channel stores IEEE half or single 1.0 or 0.0 in guest byte order.
         const auto color = resource_range(address, bytes, memory);
         if (key == 0xff) native.assign(color.begin(), color.end());
-        else {
+        else if (format == IndexedSurfaceFormat::rgba32_float) {
+            // ExpandSingleBlocks repeats the first texel of each 256-byte block.
+            if (key != 0x10 && (key & 0x3f))
+                throw Error{"unsupported_dcc_key", 0, key_address, layout.key_bytes, "resource"};
+            native.resize(bytes);
+            const Word rgb = (key & 0x80) ? 0x3f800000u : 0;
+            const std::array<Word,4> clear{rgb,rgb,rgb,(key & 0x40) ? 0x3f800000u : 0};
+            const auto pixel = std::bit_cast<std::array<uint8_t,16>>(clear);
+            for (size_t i=0; i<bytes; i+=16)
+                std::memcpy(native.data()+i,key == 0x10 ? color.data()+(i/256)*256 : pixel.data(),16);
+        } else {
             if (key & 0x3f) throw Error{"unsupported_dcc_key", 0, key_address, layout.key_bytes, "resource"};
             native.resize(bytes);
             const uint8_t rgb = (key & 0x80) ? 0x3c : 0;
@@ -213,7 +225,7 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
     if (info == 0x8828 || info == 0xa828) return {indexed_tiled_bgra_target_from_cx(get, slot), memory};
     if (info == 0x10008024) return {dcc_target_layout_from_cx(get, slot), memory};
     if (info == 0x10040718) return {dcc_capture_ranges(get, slot), memory};
-    if (info == 0x10040730) return {rgba16_dcc_target_from_cx(get, slot), memory, true};
+    if (info == 0x10040730 || info == 0x10040738) return {float_dcc_target_from_cx(get, slot), memory, true};
     throw Error{"unsupported_indexed_target", 0};
 } catch (Error& e) {
     e.offset = draw.indices.draw_offset;
@@ -225,11 +237,13 @@ inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const
         return {linear_r32_image(d), memory, IndexedSurfaceFormat::r32_float, false};
     if (d[3] == 0x90000204)
         return {linear_r8_image(d), memory, IndexedSurfaceFormat::r8_unorm, false};
-    if (d[3] == 0x91b00fac && ((d[1] >> 20) & 0x1ff) == 71) {
-        const auto ranges = rgba16_dcc_sample_ranges(d);
+    const auto format = (d[1] >> 20) & 0x1ff;
+    if (d[3] == 0x91b00fac && (format == 71 || format == 77)) {
+        const auto ranges = format == 77 ? rgba32_dcc_sample_ranges(d) : rgba16_dcc_sample_ranges(d);
         const auto color = color_tiles(ranges.address, 1 + (d[1] >> 30) + ((d[2] & 4095) << 2),
-                                       1 + (d[2] >> 14), TiledPixelFormat::rgba16_float);
-        return {Rgba16DccTarget{color, ranges.key_address, ranges.key_bytes}, memory, false};
+                                       1 + (d[2] >> 14), format == 77 ?
+                                       TiledPixelFormat::rgba32_float : TiledPixelFormat::rgba16_float);
+        return {FloatDccTarget{color, ranges.key_address, ranges.key_bytes}, memory, false};
     }
     if (d[3] == 0x91b00fac) return {dcc_sampled_layout(d), memory};
     if (const auto view = standard_256_view(d)) return {*view, memory};
