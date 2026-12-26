@@ -25,6 +25,9 @@ struct IndexedStageResources {
     std::vector<BufferView> buffers;
     std::vector<std::array<Word, 8>> images;
     std::vector<std::array<Word, 4>> samplers;
+    // Borrowed from the authenticated module, in shader read order.
+    // Empty unless the stage has an explicit FlattenedSrt binding.
+    std::span<const uint8_t> eud{};
 };
 
 // The caller verifies the compiled module against its captured program and
@@ -65,6 +68,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         require(users.first_sgpr == 8 && !(layout->pointer % 2) &&
                 layout->rw_buffers.empty() && layout->direct_rw_buffers.empty() &&
                 layout->rw_images.empty() && layout->direct_rw_images.empty(), "invalid_indexed_vertex_layout");
+    const CompiledBinding* flat = nullptr;
     const CompiledBinding *storage = nullptr, *images = nullptr, *array_image = nullptr, *samplers = nullptr;
     const CompiledBinding *volume_images = nullptr, *uint_images = nullptr, *shader_data = nullptr;
     for (const auto& b : module.bindings) {
@@ -86,8 +90,15 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         } else {
             require((!vertex || vertex_eud) && b.buffer_extent.empty() && b.buffer_read_bound.empty() &&
                     b.buffer_written.empty() && b.buffer_atomic.empty(), "unsupported_indexed_binding");
-            if (b.role == CompiledBindingRole::shader_data) {
-                require(mesh_pixel && !shader_data && b.binding == 127 && b.count == 1 &&
+            if (b.role == CompiledBindingRole::flattened_srt) {
+                require(layout && !mesh_pixel && !flat && b.binding == group + 61 && b.count == 1 &&
+                        b.kind == CompiledBindingKind::storage_buffer && !b.image_shape &&
+                        b.image_samplers.empty() && b.guest_descriptor.size() == layout->words,
+                        "invalid_indexed_flattened_srt");
+                flat = &b;
+            } else if (b.role == CompiledBindingRole::shader_data) {
+                require(!vertex && (mesh_pixel || module.shader_data_dwords > 32) && !shader_data &&
+                        b.binding == 127 && b.count == 1 &&
                         b.kind == CompiledBindingKind::storage_buffer && !b.image_shape &&
                         b.image_samplers.empty(), "invalid_indexed_shader_data");
                 shader_data = &b;
@@ -113,6 +124,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             }
         }
     }
+    require(!flat || !vertex || !storage || storage->count < 24, "invalid_indexed_binding_count");
     require(!samplers || images || array_image || volume_images, "missing_indexed_sampling_pair");
     // The caller authenticates both fragment activity arrays. Absent proof
     // keeps every slot active. Image indices follow stage-relative binding order 3,4,7,10.
@@ -243,15 +255,39 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     };
 
     IndexedStageResources result;
+    if (flat) {
+        // AnyPS5 SrtWalker::EvaluateRuntimeSources and DescriptorBindingBuilder
+        // emit the table in program read order. The authenticated module fixes
+        // that order. Prove every byte comes from a whole declared EUD Sharp,
+        // consumed exactly once. No direct SGPRs, holes or split T#s.
+        auto pending = declared;
+        const auto data = std::span(flat->guest_descriptor);
+        for (size_t pos = 0; pos < data.size();) {
+            size_t match = 0, width = 0;
+            for (size_t i = 32; i < 32 + data.size(); ++i) {
+                if (!pending[i]) continue;
+                const size_t n = *pending[i] == Role::guest_images ? 8 : 4;
+                if (n > data.size() - pos || !std::equal(data.begin()+pos, data.begin()+pos+n, words.begin()+i))
+                    continue;
+                require(!match || width == n, "ambiguous_indexed_flattened_srt");
+                match = i;
+                width = n;
+            }
+            require(match, "indexed_flattened_srt_mismatch");
+            pending[match].reset();
+            pos += width;
+        }
+        result.eud = {reinterpret_cast<const uint8_t*>(data.data()), data.size_bytes()};
+    }
     // AnyPS5 DescriptorBindingBuilder::Prepare emits one sampler mask for
-    // each image. Fetch-only vertex array loads consume no sampler.
+    // each image. Fetch-only array loads consume no sampler.
     for (const auto* binding : image_bindings) {
         if (!binding) continue;
         for (Word i = 0; i < binding->count; ++i) {
             const auto mask = binding->image_samplers[i];
             require(samplers || !mask, "missing_indexed_sampling_pair");
             require(mask ? binding != uint_images && !(mask >> samplers->count) :
-                    (layout && binding == images) || (vertex_eud && binding == array_image) || binding == uint_images,
+                    (layout && (binding == images || binding == array_image)) || binding == uint_images,
                     "invalid_indexed_image_sampler");
             if (activity && !image_active[result.images.size()]) {
                 const auto first = binding->guest_descriptor.begin() + 8*i;
@@ -300,7 +336,12 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         const Word stride = v[1] >> 16, records = v[2];
         const Address bytes = Address(stride) * records;
         const auto extent = storage->buffer_extent[i], bound = storage->buffer_read_bound[i];
-        require(base && !(base % 4) && stride && stride < 0x4000 && !(stride % 4) && records &&
+        // Typed halfword vertex reads use a uint array (SpirvRuntimeBuffer
+        // directAccess). Preserve the exact byte count for the Metal size
+        // table. OpArrayLength counts only complete words.
+        const bool half = vertex_eud && stride == 2 && (v[3] == 0xb204 || v[3] == 0xd204) &&
+                          bytes % 4 == 2 && extent == 4 && !bound;
+        require(base && !(base % 4) && stride && stride < 0x4000 && (half || !(stride % 4)) && records &&
                 extent && !(extent % 4) && extent <= bytes && (!bound || bound == extent) &&
                 bytes <= remaining, "invalid_indexed_storage_extent");
         // An extent without a read bound is only a minimum. Require the

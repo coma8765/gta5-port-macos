@@ -19,7 +19,7 @@ void check(bool condition) {
 IndexedDrawStep draw_for(const Words& users, bool vertex, bool mesh = false) {
     Words words{0xc0027600, vertex ? 0xc8u : 8u, 0x4455, 0x64000000,
                 0xc0007600 | (Word(users.size()+1) << 16), vertex ? 0x8bu : 0x0bu,
-                Word(users.size() * 2)};
+                users.size() == 32 ? 1u<<27 : Word(users.size() * 2)};
     words.insert(words.end(), users.begin(), users.end());
     if (mesh) {
         const Word cx[]{0x1ff,96,0x29b,2,0x2ab,4,0x2ce,3,0x2d5,0x2030};
@@ -122,7 +122,7 @@ void vertex_table() {
     // Generated stage with array fetches, an extended V# group and two
     // trailing fetch pointers. Header indices are relative to the user bank.
     constexpr Address table = base + 4096;
-    constexpr Word count = 9;
+    constexpr Word count = 11;
     Words users;
     for (Word i = 0; i < 3; ++i)
         users.insert(users.end(), {0x61000 + i*256, 7u<<20, 0, 0xd0900204, 0, 0x700000, 0, 0});
@@ -164,6 +164,28 @@ void vertex_table() {
         check(resolved.buffers[i].bytes.data() == bytes.data()+32*i && resolved.buffers[i].bytes.size() == 32);
     for (Word i = 0; i < 4; ++i)
         check(resolved.images[i][0] == (i ? users[(i-1)*8] : eud[0]));
+
+    check(resolved.eud.empty());
+    auto raw = m;
+    auto& flat = raw.bindings.emplace_back();
+    flat.kind = CompiledBindingKind::storage_buffer;
+    flat.role = CompiledBindingRole::flattened_srt;
+    flat.count = 1;
+    flat.binding = 61;
+    flat.guest_descriptor.assign(eud.begin()+8,eud.end());
+    flat.guest_descriptor.insert(flat.guest_descriptor.end(),eud.begin(),eud.begin()+8);
+    const auto view = resolve_indexed_stage_resources(raw,draw,memory,&layout).eud;
+    check(view.size() == eud.size()*4 && !std::memcmp(view.data(),flat.guest_descriptor.data(),view.size()));
+    flat.binding = 126;
+    reject(raw,draw,memory,"invalid_indexed_flattened_srt",&layout);
+    flat.binding = 61;
+    flat.guest_descriptor[4] = flat.guest_descriptor[0];
+    reject(raw,draw,memory,"indexed_flattened_srt_mismatch",&layout);
+    flat.guest_descriptor = eud;
+    std::rotate(flat.guest_descriptor.begin(),flat.guest_descriptor.begin()+4,flat.guest_descriptor.end());
+    reject(raw,draw,memory,"indexed_flattened_srt_mismatch",&layout);
+    flat.guest_descriptor.pop_back();
+    reject(raw,draw,memory,"invalid_indexed_flattened_srt",&layout);
 
     // Reflection may list array bindings before 2D. Preserve the stage ABI
     // order regardless of reflection order and consume each Sharp only once.
@@ -230,6 +252,92 @@ void vertex_table() {
     reject(broken,draw,memory,"indexed_descriptor_mismatch",&layout);
     const auto sampled = resolve_indexed_stage_resources(broken,draw,memory,&layout,{&constant,1});
     check(sampled.samplers.size() == 1 && sampled.samplers.front() == constant);
+}
+
+void halfword_records() {
+    const Words users{Word(base + 512),Word(base >> 32)};
+    const auto draw = draw_for(users,true);
+    const IndexedDescriptorLayout layout{0,4,{0},{},{}};
+    const std::array<uint8_t,8> bytes{0,1,2,3,4,5,6,7};
+    for (Word control : {0xb204u, 0xd204u}) {
+        auto m = module_for(users,0,true);
+        m.push_constants.resize(12);
+        m.shader_data_dwords = 3;
+        auto& b = m.bindings.front();
+        b.count = 1;
+        b.guest_descriptor = {0,(2u<<16) | Word(base>>32),3,control};
+        b.buffer_extent = {4};
+        b.buffer_read_bound = {0};
+        b.buffer_atomic = b.buffer_written = {false};
+        const std::array memory{Snapshot{base+512,{reinterpret_cast<const uint8_t*>(b.guest_descriptor.data()),16}},
+                                Snapshot{base,bytes}};
+        auto result = resolve_indexed_stage_resources(m,draw,memory,&layout);
+        const auto& v = result.buffers.at(0);
+        check(v.records == 3 && v.stride == 2 && v.bytes.size() == 6 && v.bytes.back() == 5);
+        auto short_view = memory;
+        short_view[1].data = std::span(bytes).first(5);
+        reject(m,draw,short_view,"missing_range",&layout);
+        b.buffer_read_bound[0] = 4;
+        reject(m,draw,memory,"invalid_indexed_storage_extent",&layout);
+        b.buffer_read_bound[0] = 0;
+        b.guest_descriptor[0] = 2;
+        reject(m,draw,memory,"invalid_indexed_storage_extent",&layout);
+        b.guest_descriptor[0] = 0;
+        b.guest_descriptor[2] = 4;
+        b.buffer_extent[0] = 8;
+        reject(m,draw,memory,"invalid_indexed_storage_extent",&layout);
+        b.buffer_extent[0] = 4;
+        reject(m,draw,memory,"invalid_indexed_storage_extent",&layout);
+        b.guest_descriptor[2] = 3;
+        m.stage = CompiledStage::fragment;
+        b.binding = 65;
+        reject(m,draw_for(users,false),memory,"invalid_indexed_storage_extent",&layout);
+        m.stage = CompiledStage::vertex;
+        b.binding = 0;
+        b.guest_descriptor[3] ^= 1;
+        reject(m,draw,memory,"invalid_indexed_storage_extent",&layout);
+    }
+}
+
+void fragment_payloads() {
+    // A complete 32-word user bank leaves no room for the offset dword.
+    Words users(32);
+    users[1] = high;
+    users[2] = 1;
+    users[3] = 0x4dfac;
+    const auto draw = draw_for(users,false);
+    auto m = module_for(users,1,false);
+    m.push_constants.clear();
+    auto& data = m.bindings.emplace_back();
+    data.kind = CompiledBindingKind::storage_buffer;
+    data.role = CompiledBindingRole::shader_data;
+    data.count = 1;
+    data.binding = 127;
+    data.guest_descriptor = users;
+    data.guest_descriptor.push_back(0);
+    std::array<uint8_t,16> bytes{};
+    const std::array memory{Snapshot{base,bytes}};
+    check(resolve_indexed_stage_resources(m,draw,memory).buffers.size() == 1);
+    data.guest_descriptor.back() = 1;
+    reject(m,draw,memory,"unsupported_indexed_memory_offset");
+    data.guest_descriptor.back() = 0;
+    data.guest_descriptor[31] = 1;
+    reject(m,draw,memory,"indexed_push_user_mismatch");
+
+    const Words ptr{Word(base),Word(base>>32)};
+    const auto ps = draw_for(ptr,false);
+    auto raw = module_for(ptr,0,false);
+    auto& flat = raw.bindings.front();
+    flat.binding = 126;
+    flat.count = 1;
+    flat.role = CompiledBindingRole::flattened_srt;
+    flat.guest_descriptor.assign(4,0);
+    const IndexedDescriptorLayout layout{0,4,{0},{},{}};
+    check(resolve_indexed_stage_resources(raw,ps,memory,&layout).eud.size() == bytes.size());
+    bytes.back() = 1;
+    reject(raw,ps,memory,"indexed_flattened_srt_mismatch",&layout);
+    flat.binding = 61;
+    reject(raw,ps,memory,"invalid_indexed_flattened_srt",&layout);
 }
 
 void sampling() {
@@ -676,6 +784,8 @@ void extended_arrays() {
         auto broken = module;
         auto& array = broken.bindings.front();
         array.image_samplers.back() = 0;
+        check(resolve_indexed_stage_resources(broken,draw,memory,&layout).images == resolved.images);
+        array.image_samplers.back() = 2;
         reject(broken,draw,memory,"invalid_indexed_image_sampler",&layout);
         array.image_samplers.back() = 1;
         array.guest_descriptor[(count-1)*8] = eud[0];
@@ -842,7 +952,7 @@ void extended_sampling() {
     invalid([](auto& m, auto&){ m.push_constants[80] ^= 1; }, "indexed_push_user_mismatch");
     invalid([](auto& m, auto&){ m.bindings[1].count = 2; }, "invalid_indexed_image_layout");
     invalid([](auto& m, auto&){ m.bindings[1].image_shape = 1; }, "invalid_indexed_image_layout");
-    invalid([](auto& m, auto&){ m.bindings[1].image_samplers[0] = 0; }, "invalid_indexed_image_sampler");
+    invalid([](auto& m, auto&){ m.bindings[1].image_samplers[0] = 8; }, "invalid_indexed_image_sampler");
     invalid([](auto& m, auto&){ m.bindings[2].image_samplers[0] = 8; }, "invalid_indexed_image_sampler");
     invalid([](auto& m, auto&){
         auto& d = m.bindings[3].guest_descriptor;
@@ -860,6 +970,8 @@ void extended_sampling() {
 int main() {
     storage();
     vertex_table();
+    fragment_payloads();
+    halfword_records();
     sampling();
     unsigned_fetch();
     volume_binding();
