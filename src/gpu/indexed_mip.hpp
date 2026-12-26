@@ -7,7 +7,7 @@
 #include <bit>
 
 namespace ps5::gpu {
-// Single-layer square standard tiled views. Preserve compressed blocks;
+// Single-layer standard tiled views. Preserve compressed blocks;
 // host texture formats supply channel and sRGB interpretation.
 enum class IndexedMipFormat {
     bgra8_unorm, bc5_unorm, bc7_srgb, bc1_srgb, bc3_srgb,
@@ -39,14 +39,16 @@ namespace indexed_mip_detail {
 struct View {
     IndexedMipFormat format;
     Word guest, selectors, stride;
-    bool matches(Word width, Word levels, Word mode) const {
-        if (!std::has_single_bit(width) || width > 4096) return false;
+    bool matches(Word width, Word height, Word levels, Word mode) const {
+        if (!std::has_single_bit(width) || !std::has_single_bit(height) ||
+            std::max(width,height) > 4096) return false;
+        if (width != height && (mode != 9 || format != IndexedMipFormat::bgra8_srgb)) return false;
         if (levels == 1)
             return (mode == 5 && (format == IndexedMipFormat::bc1_srgb ||
                                   format == IndexedMipFormat::bgra8_srgb)) ||
                    (mode == 9 && (format == IndexedMipFormat::bc3_srgb ||
                                   format == IndexedMipFormat::bc6h_ufloat));
-        if (levels != Word(std::bit_width(width))) return false;
+        if (levels != Word(std::bit_width(std::max(width,height)))) return false;
         if (mode == 1) return format == IndexedMipFormat::bc1_srgb && levels == 6;
         if (mode == 5) return format == IndexedMipFormat::bgra8_srgb && levels == 7;
         return mode == 9 && levels >= 9 && format != IndexedMipFormat::bc6h_ufloat &&
@@ -69,20 +71,22 @@ inline constexpr View views[] = {
 // levels follow smallest first, with each dimension padded independently.
 struct Level {
     size_t start;
-    Word side, x0, y0;
+    Word columns, rows, x0, y0;
 };
 struct Geometry {
     Word width, height, stride;
     size_t bytes = 0;
     std::array<Level,13> mip{};
 
-    Geometry(const View& view, Word pixels, Word levels, Word mode) : stride(view.stride) {
+    Geometry(const View& view, Word w, Word h, Word levels, Word mode) : stride(view.stride) {
         const Word block = mode == 1 ? 8 : mode == 5 ? 32 : 128;
         width = stride == 16 ? block/2 : block;
         height = stride == 4 ? block : block/2;
-        const Word full = stride == 4 ? pixels : std::max(1u,pixels/4);
+        const Word columns = stride == 4 ? w : std::max(1u,w/4);
+        const Word rows = stride == 4 ? h : std::max(1u,h/4);
         Word tail = 0;
-        while (tail < levels && (mode == 1 || levels == 1 || (full>>tail) > width/2))
+        while (tail < levels && (mode == 1 || levels == 1 ||
+               (columns>>tail) > width/2 || (rows>>tail) > height))
             ++tail;
         // kMipTailThin4KB (4-byte texels) and kMipTailThin64KB.
         // Sub-4x4 BC levels still occupy distinct compressed blocks.
@@ -91,14 +95,17 @@ struct Geometry {
                                      {8,16},{0,24},{0,16},{8,8}};
         for (Word i=tail; i<levels; ++i) {
             const Word j = i-tail;
-            if (mode == 5) mip[i] = {0,std::max(1u,full>>i),small[j][0],small[j][1]};
-            else mip[i] = {0,std::max(1u,full>>i),large[j][0]*width/128,large[j][1]*height/128};
+            const Word x = mode == 5 ? small[j][0] : large[j][0]*width/128;
+            const Word y = mode == 5 ? small[j][1] : large[j][1]*height/128;
+            mip[i] = {0,std::max(1u,columns>>i),std::max(1u,rows>>i),x,y};
             bytes = width*height*stride;
         }
         for (Word i=tail; i-- > 0;) {
-            const Word side = std::max(1u,full>>i);
-            mip[i] = {bytes,side,0,0};
-            bytes += size_t(std::max(side,width))*std::max(side,height)*stride;
+            const Word x = std::max(1u,columns>>i), y = std::max(1u,rows>>i);
+            mip[i] = {bytes,x,y,0,0};
+            // All admitted dimensions are powers of two, so max is the
+            // independently tile-aligned pitch and height for each level.
+            bytes += size_t(std::max(x,width))*std::max(y,height)*stride;
         }
     }
 };
@@ -121,14 +128,14 @@ inline IndexedMipLayout indexed_mip_layout(std::span<const Word> d) {
     const Word levels = ((d[3]>>16)&15) + 1, mode = (d[3]>>20)&31;
     for (const auto& view : indexed_mip_detail::views) {
         if ((d[3]&4095) != view.selectors || (d[1] & ~0xc00000ffu) != (view.guest << 20) ||
-            width != height || d[5] != (0x700000u | ((levels-1)<<4)) ||
-            !view.matches(width,levels,mode)) continue;
+            d[5] != (0x700000u | ((levels-1)<<4)) ||
+            !view.matches(width,height,levels,mode)) continue;
         const Address base = (Address(d[0]) << 8) | (Address(d[1]&255) << 40);
         // Standard4KB uses unmodified block addresses, including bits 12..15.
         const size_t alignment = mode == 5 ? 4096 : 65536;
         if (!base || base % alignment)
             throw Error{"invalid_indexed_mip_base",0,base,0,"resource"};
-        const size_t bytes = indexed_mip_detail::Geometry(view,width,levels,mode).bytes;
+        const size_t bytes = indexed_mip_detail::Geometry(view,width,height,levels,mode).bytes;
         check_resource_range(base,bytes);
         return {base,bytes,width,height,levels,view.format,mode};
     }
@@ -138,21 +145,21 @@ inline IndexedMipLayout indexed_mip_layout(std::span<const Word> d) {
 inline std::vector<uint8_t> indexed_mip_level(const IndexedMipLayout& layout,
                                               std::span<const uint8_t> raw, Word level) {
     for (const auto& view : indexed_mip_detail::views) {
-        if (layout.format != view.format || layout.height != layout.width ||
-            level >= layout.levels || !view.matches(layout.width,layout.levels,layout.tile_mode)) continue;
-        const indexed_mip_detail::Geometry g(view,layout.width,layout.levels,layout.tile_mode);
+        if (layout.format != view.format || level >= layout.levels ||
+            !view.matches(layout.width,layout.height,layout.levels,layout.tile_mode)) continue;
+        const indexed_mip_detail::Geometry g(view,layout.width,layout.height,layout.levels,layout.tile_mode);
         if (layout.bytes != g.bytes || raw.size() != g.bytes) break;
-        const auto [start,side,x0,y0] = g.mip[level];
-        std::vector<uint8_t> linear(size_t(side)*side*g.stride);
-        const Word pitch = std::max(1u,side/g.width);
-        for (Word y=0; y<side; ++y) for (Word x=0; x<side; ++x) {
+        const auto [start,columns,rows,x0,y0] = g.mip[level];
+        std::vector<uint8_t> linear(size_t(columns)*rows*g.stride);
+        const Word pitch = std::max(1u,columns/g.width);
+        for (Word y=0; y<rows; ++y) for (Word x=0; x<columns; ++x) {
             const auto tile = (y/g.height)*pitch + x/g.width;
             const Word tx = x0 + x%g.width, ty = y0 + y%g.height;
             const auto offset = start + tile*g.width*g.height*g.stride +
                 (g.stride == 4 ? standard_texel_offset<128>(128,tx,ty) :
                  g.stride == 8 ? indexed_mip_detail::bc1_offset(tx,ty) : standard_bc16_offset(tx,ty));
             if (offset+g.stride > raw.size()) throw Error{"invalid_indexed_mip_level",level};
-            std::memcpy(linear.data()+(size_t(y)*side+x)*g.stride,raw.data()+offset,g.stride);
+            std::memcpy(linear.data()+(size_t(y)*columns+x)*g.stride,raw.data()+offset,g.stride);
         }
         return linear;
     }

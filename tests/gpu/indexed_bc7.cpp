@@ -132,6 +132,53 @@ void compressed_view(IndexedMipFormat format, Word control, Word format_id, Word
     throw std::runtime_error("truncated compressed view accepted");
 }
 
+void rectangular_bgra_srgb() {
+    auto make = [](Word width,Word height) {
+        auto d = descriptor(width,height,1);
+        d[1] ^= (181u^130u)<<20;
+        d[3] = 0x909b0f2e;
+        d[5] = 0x7000b0;
+        return d;
+    };
+    const auto d = make(2048,256);
+    const auto layout = indexed_mip_layout(d);
+    check(layout.format == IndexedMipFormat::bgra8_srgb && layout.address == address &&
+          layout.width == 2048 && layout.height == 256 && layout.tile_mode == 9 &&
+          layout.levels == 12 && layout.bytes == 48*tile);
+    // Reverse-padded 128x128 tiles followed logically by the seven tail
+    // origins of kMipTailThin64KB[2]. The last four levels are one row.
+    constexpr size_t starts[]{16*tile,8*tile,4*tile,2*tile,tile,32768,16384,8192,4096,2048,1536,1280};
+    std::vector<uint8_t> bytes(layout.bytes);
+    for (Word i=0; i<layout.levels; ++i) {
+        bytes[starts[i]] = uint8_t(i+1);
+        bytes[starts[i]+3] = uint8_t(90+i);
+    }
+    bytes[17*tile] = 211;
+    bytes[32*tile] = 212;
+    bytes[48*tile-1] = 213;
+    for (Word i=0; i<layout.levels; ++i) {
+        const auto linear = indexed_mip_level(layout,bytes,i);
+        check(linear.size() == 4*(2048u>>i)*std::max(1u,256u>>i) &&
+              linear.front() == i+1 && linear[3] == 90+i);
+        if (!i) check(linear[128*4] == 211 && linear[128*2048*4] == 212 && linear.back() == 213);
+    }
+    // Swapping the axes changes tail entry to level four (16 x 128).
+    const auto tall = indexed_mip_layout(make(256,2048));
+    check(tall.bytes == 47*tile);
+    bytes.resize(tall.bytes);
+    bytes[32768] = 81;
+    const auto first_tail = indexed_mip_level(tall,bytes,4);
+    check(first_tail.size() == 16*128*4 && first_tail.front() == 81);
+    for (auto bad : {make(2048,255),make(1024,256),make(256,2047)}) {
+        try { (void)indexed_mip_layout(bad); }
+        catch (const Error& e) { check(std::string_view(e.reason) == "unsupported_indexed_mip"); continue; }
+        throw std::runtime_error("accepted invalid rectangular mip shape");
+    }
+    try { (void)indexed_mip_level(layout,bytes,11); }
+    catch (const Error& e) { check(std::string_view(e.reason) == "invalid_indexed_mip_level"); return; }
+    throw std::runtime_error("accepted short rectangular backing");
+}
+
 void bgra_srgb() {
     auto d = descriptor(64,64,1);
     d[1] ^= (181u^130u)<<20;
@@ -203,6 +250,7 @@ void bgra_srgb() {
 }
 
 int main() {
+    rectangular_bgra_srgb();
     bgra_srgb();
     constexpr size_t single[]{0};
     constexpr size_t bc1[]{43*tile,11*tile,3*tile,tile,32768,16384,8192,4096,2048,1536,1280,1024,768};
