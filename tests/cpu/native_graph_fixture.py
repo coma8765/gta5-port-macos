@@ -71,6 +71,28 @@ PROGRAMS = [
      (32, 'c5fb104e08 eb19'),
      (64, 'c5ba58d3 eb1a'),
      (96, 'c5fa1117 c5f9134f08 ffc9 7593')],
+    # Nested stack adjustments. The last external store can replace
+    # the actual return slot after the leaf has restored RSP.
+    [(0, '4883ec10 48890424 e833000000 4883c410 eb6d'),
+     (64, '4883ec08 48891424 eb16'),
+     (96, '4883c408 4c8906 c3')],
+    # SUB drives JB, SETB and ADC. INC preserves the carry from ADD.
+    [(0, '4883ec01 eb1a'),
+     (32, '721e 0f92c3 eb39'),
+     (64, '0f92c3 eb1b'),
+     (96, '11d0 4883c401 ffc2 eb16')],
+    # A failing comparison, memory RMW or FP helper must expose the
+    # latest completed adjustment even with no successful flag reader.
+    [(0, '4881c4ffffff7f eb17'),
+     (32, '483b06 eb1b'),
+     (64, '4883ec10 480107 eb17'),
+     (96, '4883c408 c5f82ed3 eb16')],
+    # Negative and zero immediates, ESP/SP partial writes, then an RSP
+    # pivot that must not alter the operand saved for deferred flags.
+    [(0, '4883c401 eb1a'),
+     (32, '0f90c1 4883c4ff eb17'),
+     (64, '4883ec00 83c402 6683ec01 eb13'),
+     (96, '4883ec09 4889dc eb17')],
 ]
 
 
@@ -96,7 +118,7 @@ def program():
             seq = blocks[pc]
             last, _, edges, cc = seq[-1]
             if last.mnemonic == 'ret':
-                kind, possible = 'ret', [start+11]
+                kind, possible = 'ret', [start+(13 if j == 10 else 11)]
             elif not edges:
                 kind, possible = 'indirect', []
             elif cc is not None:
@@ -131,6 +153,8 @@ def generate(folder):
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
                                     offsets={} if name == 'offset' else None))
+        if plans and 'prior_sp = regs[4]; pending_delta = 2147483647;' not in output:
+            raise ValueError('fixture missing deferred stack arithmetic')
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
         (folder / header).write_text(output + '\n')

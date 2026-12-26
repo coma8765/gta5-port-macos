@@ -1,6 +1,26 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
-from fex_regions_aot import literal
+from fex_regions_aot import X86_OP_IMM, X86_OP_REG, literal
 from native_region import local
+
+
+# These transfers may exit before completion but do not consume or write
+# arithmetic flags. Materialize before all unlisted operations, including
+# conditional branches, read/modify/write flags and unknown helpers.
+FLAG_NEUTRAL = frozenset((
+    'mov', 'movabs', 'movsx', 'movsxd', 'movzx', 'lea', 'nop',
+    'push', 'pop', 'call', 'ret', 'jmp',
+    'vmovss', 'vmovsd', 'vmovaps', 'vmovups', 'vmovlpd', 'vmovlps',
+))
+
+
+def stack_delta(i):
+    if i.mnemonic not in ('add', 'sub') or len(i.operands) != 2:
+        return 0
+    dst, src = i.operands
+    if (dst.type != X86_OP_REG or dst.size != 8 or i.reg_name(dst.reg) != 'rsp' or
+            src.type != X86_OP_IMM or not 0 < src.imm < 1 << 31):
+        return 0
+    return src.imm if i.mnemonic == 'add' else -src.imm
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
@@ -45,9 +65,25 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     # different dirty registers on each predecessor, including back edges.
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
+    deferred = any(stack_delta(i) for v in nodes for i, *_ in blocks[v.pc])
+    if deferred:
+        # Save the old operand, not a pointer into the evolving stack.
+        # Zero means the local flags are current. Only positive immediates
+        # qualify, so the sign uniquely encodes ADD versus SUB.
+        yield '  uint64_t prior_sp = 0; int32_t pending_delta = 0;'
+        yield '  auto flush_sp = [&]() __attribute__((always_inline)) {'
+        yield '    if (pending_delta) {'
+        yield '      const bool sub = pending_delta < 0;'
+        yield '      const auto amount = sub ? -pending_delta : pending_delta;'
+        yield '      integer::add(flags, prior_sp, amount, 64, sub);'
+        yield '      pending_delta = 0;'
+        yield '    }'
+        yield '  };'
     yield '  uint16_t loaded = 0;'
     yield '  uint64_t left = m.left, count = 0;'
     yield '  auto save = [&](uint64_t pc, bool fault=false) __attribute__((always_inline)) {'
+    if deferred:
+        yield '    flush_sp();'
     yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
     yield '    m.modified |= loaded;'
     yield '    if (m.links && count) {'
@@ -117,6 +153,16 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             if j in operands:
                 body, _, _ = lower(i, operands[j])
             yield '  {'
+            # All dynamic faults call save(), including operand faults
+            # before a later ADD/SUB/CMP has produced replacement flags.
+            delta = stack_delta(i) if deferred else 0
+            overwrite = i.mnemonic in ('add', 'sub', 'cmp')
+            if delta:
+                yield f'    prior_sp = regs[4]; pending_delta = {delta};'
+                yield f'    regs[4] += {literal(delta)};'
+                body = ()
+            elif deferred and not overwrite and i.mnemonic not in FLAG_NEUTRAL:
+                yield '    flush_sp();'
             for line in body:
                 # Both predicted and unexpected returns read the real
                 # guest word. Only proven local destinations skip text().
@@ -134,6 +180,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                 yield '    ' + ('[[clang::always_inline]] ' if 'integer::' in line else '') + line
                 if compare:
                     yield '    flags = m.flags;'
+            if deferred and overwrite and not delta:
+                yield '    pending_delta = 0;'
             yield '    --left;'
             if j+1 == len(seq):
                 if not out:

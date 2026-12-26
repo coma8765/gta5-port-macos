@@ -111,9 +111,9 @@ void independent(Runner run, unsigned k) {
     auto s = seed(k);
     const auto start = s.pc;
     const auto stats = run(s,{});
-    constexpr unsigned steps[]{68,70,75,12,7,10,65,15,14,50};
-    constexpr unsigned blocks[]{25,25,20,4,4,4,20,4,4,20};
-    constexpr unsigned exits[]{15,100,100,128,3000,128,109,160,128,109};
+    constexpr unsigned steps[]{68,70,75,12,7,10,65,15,14,50,11,9,10,12};
+    constexpr unsigned blocks[]{25,25,20,4,4,4,20,4,4,20,4,4,4,4};
+    constexpr unsigned exits[]{15,100,100,128,3000,128,109,160,128,109,128,128,128,128};
     require(s.pc == (k == 4 ? code : start)+exits[k] && s.retired == steps[k] &&
             s.blocks == blocks[k],"incorrect normal exit");
     require(stats.regions && stats.blocks == s.blocks && stats.steps == s.retired,"graph inactive");
@@ -148,8 +148,57 @@ void independent(Runner run, unsigned k) {
     }
 }
 
+void stack_flags(Runner run) {
+    constexpr uint64_t sign = uint64_t{1} << 63;
+    constexpr uint64_t starts[]{0, 1, 2, 15, 16, 0x80, 0xff, 0x100, UINT64_MAX,
+                                sign, sign-1, sign+1, sign-0x7fffffff, UINT64_MAX-3};
+    for (uint64_t start : starts) {
+        for (unsigned fixture : {11,12,13}) {
+            auto s = seed(fixture);
+            s.r[4] = start;
+            s.flags |= 0x600;
+            for (unsigned b = 0; b <= 12; ++b) compare(run,s,{.budget=b});
+            for (unsigned n = 1; n <= 4; ++n) compare(run,s,{.cancel_at=n});
+        }
+        auto s = seed(11);
+        s.r[4] = start;
+        const auto stats = run(s,{.budget=2});
+        require(stats.regions && stats.steps == 2 && s.retired == 2, "SUB did not reach graph exit");
+        const auto value = start-1;
+        const unsigned flags = 2 | (start == 0) | ((std::popcount(uint8_t(value)) % 2 == 0) << 2) |
+                               ((start % 16 == 0) << 4) | ((value == 0) << 6) |
+                               ((value >> 63) << 7) | ((start == sign) << 11);
+        require(s.flags == flags && s.r[4] == value, "deferred SUB flags");
+        s = seed(11);
+        s.r[4] = start;
+        run(s,{});
+        require(s.r[4] == start && s.r[0] == 0x1234567bu + (start == 0) &&
+                uint8_t(s.r[3]) == (start == 0) && (s.flags & 1) == (start == 0),
+                "branch and carry consumers");
+    }
+    auto s = seed(10);
+    s.r[6] = sp-24;
+    s.r[8] = 0;
+    compare(run,s,{});
+    run(s,{});
+    require(s.r[4] == sp-24 && s.flags == 6 && s.retired == 8 &&
+            s.pc == code+10*256+103 && !word(s,sp-24), "invalid return after ADD");
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        s = seed(12);
+        if (mode == 0) s.r[6] = data+8190;
+        if (mode == 1) s.r[7] = code;
+        if (mode == 2) s.mxcsr = 0;
+        compare(run,s,{});
+        run(s,{});
+        constexpr unsigned cuts[]{2,5,8};
+        constexpr unsigned offs[]{32,68,100};
+        require(s.retired == cuts[mode] && s.pc == code+12*256+offs[mode], "flags fault boundary");
+    }
+}
+
 void exercise(Runner run) {
-    for (unsigned k = 0; k < 10; ++k) {
+    stack_flags(run);
+    for (unsigned k = 0; k < 14; ++k) {
         independent(run,k);
         auto normal = seed(k);
         ordinary(normal,{});

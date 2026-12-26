@@ -78,6 +78,12 @@ For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` define
 
 On ARM64 a checked scalar load reads only the requested four or eight bytes into a zeroed vector, then writes one XMM register. This keeps the upper half of YMM unchanged. The data is visible to the next guest operation immediately. Generated graphs collect the modified-register bits for loads in a local mask. All exits, including fault and short-budget paths, merge that mask with any changes made by arithmetic helpers before the dispatcher or an ordinary block resumes. Helpers in a graph may add bits, but cannot consume or clear the mask while it is incomplete. Ordinary blocks and previously generated headers continue to update the mask directly.
 
+### Deferring stack arithmetic flags
+
+In this experimental compiler a graph updates RSP immediately on full-width ADD or SUB with a positive signed 32-bit immediate. It keeps the old operand and signed change until an instruction needs the arithmetic flags. Only explicitly flag-neutral transfers can cross that boundary without materialization. A later ADD, SUB or CMP can supersede the pending flags once all its possible operand faults are past. All graph exits materialize any pending flags before publishing state, including exits for cancellation, memory faults, short budgets and invalid return targets.
+
+The generated code can incur register pressure on long paths or a cost on short exits. Measure with the same profile, input route, graph policy and runtime flags as the eager version.
+
 ## Synthetic verification
 
 Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.
