@@ -45,9 +45,11 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     # different dirty registers on each predecessor, including back edges.
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
+    yield '  uint16_t loaded = 0;'
     yield '  uint64_t left = m.left, count = 0;'
     yield '  auto save = [&](uint64_t pc, bool fault=false) __attribute__((always_inline)) {'
     yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
+    yield '    m.modified |= loaded;'
     yield '    if (m.links && count) {'
     yield '      ++m.links->regions; m.links->region_blocks += count;'
     yield '      m.links->region_charges += m.left - left;'
@@ -121,6 +123,10 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                 if i.mnemonic == 'ret' and edges:
                     other = ' && '.join(f'target != {literal(t)}' for t in edges)
                     line = line.replace('!m.memory.text(target)', f'({other} && !m.memory.text(target))')
+                # Narrow loads can accumulate dirty bits in a graph-local
+                # value. All faults and edge exits merge them in save().
+                if line.startswith('if (!m.load_vec<'):
+                    line = line.replace('>(', '>(loaded, ', 1)
                 compare = 'fp::compare(' in line
                 if compare:
                     yield '    m.flags = flags;'
