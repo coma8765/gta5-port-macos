@@ -69,8 +69,10 @@ void ordered_passes(bool before, bool after, bool wrong_size) {
     // The first synthetic pass produces the float4 consumed by the real
     // grid. Reading the original zero constants would clear to transparent.
     const auto rgba = std::bit_cast<std::array<uint8_t,16>>(std::array<float,4>{1, 0.5f, 0, 1});
-    auto render = [&](const IndexedDrawStep& step, std::span<const Snapshot> memory,
-                      std::size_t ordinal) -> IndexedPassResult {
+    auto render = [&](std::span<const IndexedBatchItem> batch, std::span<const Snapshot> memory) -> IndexedPassResult {
+        check(batch.size() == 1);
+        const auto& step = *batch.front().draw;
+        const auto ordinal = batch.front().ordinal;
         check(ordinal == calls++);
         const auto pixels = resource_range(target, bytes, memory);
         if (!ordinal) {
@@ -228,7 +230,7 @@ int main() {
         queue.steps.emplace_back(IndexedDrawStep{});
         bool rejected = false;
         try {
-            execute_indexed_passes(input,queue,[&](auto&, auto, auto) -> IndexedPassResult {
+            execute_indexed_passes(input,queue,[&](auto, auto) -> IndexedPassResult {
                 check(!label);
                 return {input.resources,0,0};
             });

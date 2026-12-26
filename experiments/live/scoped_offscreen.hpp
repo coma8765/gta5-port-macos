@@ -87,13 +87,7 @@ inline ScopedSyncResult execute_scoped_indexed_stream(cpu::Engine& engine, const
     verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned);
     const auto path = std::filesystem::path(store) / scoped_shader_key(original);
     if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");
-    auto result = gpu::execute_indexed_passes(capture,queue,[&](const gpu::IndexedDrawStep& draw,
-            std::span<const gpu::Snapshot> current, size_t ordinal) {
-        const auto pair = path / ("pair"+std::to_string(ordinal));
-        std::optional<gpu::IndexedStreamPosition> position;
-        if (extended) position = gpu::IndexedStreamPosition{capture.commands.address,ordinal};
-        return gpu::replay_indexed_draw(capture,original,draw,current,pair.c_str(),position);
-    });
+    auto result = gpu::replay_indexed_passes(capture,queue,original,path,extended);
     return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,descriptor,clock_ticks);
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);

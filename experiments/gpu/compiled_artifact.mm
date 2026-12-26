@@ -3114,7 +3114,10 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 attr.bufferIndex = slot;
                 switch (stream.format) {
                 case 20: attr.format = MTLVertexFormatUInt; break;
+                case 29: attr.format = MTLVertexFormatHalf2; break;
                 case 56: attr.format = MTLVertexFormatUChar4Normalized; break;
+                case 57: attr.format = MTLVertexFormatChar4Normalized; break;
+                case 60: attr.format = MTLVertexFormatUChar4; break;
                 case 64: attr.format = MTLVertexFormatFloat2; break;
                 case 74: attr.format = MTLVertexFormatFloat3; break;
                 case 77: attr.format = MTLVertexFormatFloat4; break;

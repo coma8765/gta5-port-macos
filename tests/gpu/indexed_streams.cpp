@@ -107,6 +107,20 @@ void reject(auto mutate, std::string_view reason = mismatch) {
 int main() {
     positive(2);
     positive(4);
+    for (Word format : {29u,57u,60u}) {
+        Fixture f;
+        const Word components = format == 29 ? 2 : 4;
+        const Word attr = 3 | (format<<7) | ((components-1)<<5) | (4u<<14);
+        std::memcpy(f.capture.resources[3].bytes.data(), &attr, sizeof(attr));
+        auto& binding = f.vertex.vertex_attributes[1];
+        binding.guest_descriptor[3] = (format<<12) | (components == 2 ? 0x22c : 0xfac);
+        binding.format_components = components;
+        f.capture.resources[7].bytes.resize(36);
+        auto streams = f.resolve();
+        check(streams.streams[0].format == format && streams.streams[0].bytes.size() == 36);
+        f.capture.resources[7].bytes.pop_back();
+        reject([&](Fixture& other){ other = f; }, "missing_range");
+    }
     auto multi = [](Fixture& f) {
         f.draw.indices.instances = 5;
         f.capture.resources[6].bytes[8] = 5;

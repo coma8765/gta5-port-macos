@@ -79,16 +79,18 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
         require(!instance || records);
         const Word first = instance ? 0 : *lo, last = instance ? records - 1 : *hi;
         const Address start = d[0] | (Address(d[1]&65535)<<32);
-        Word components{};
+        Word components{}, element_bytes = 4;
         switch (d[3]) {
         case 0x14204: components=1; break;
-        case 0x38fac: components=4; break; // four normalized bytes
-        case 0x4022c: components=2; break;
-        case 0x4a3ac: components=3; break;
-        case 0x4dfac: components=4; break;
+        case 0x1d22c: components=2; break; // half2
+        case 0x38fac: // RGBA8_UNORM
+        case 0x39fac: // RGBA8_SNORM
+        case 0x3cfac: components=4; break; // RGBA8_UINT
+        case 0x4022c: components=2; element_bytes=8; break;
+        case 0x4a3ac: components=3; element_bytes=12; break;
+        case 0x4dfac: components=4; element_bytes=16; break;
         default: throw Error{"unsupported_indexed_vertex_format",p.draw_offset};
         }
-        const Word element_bytes = d[3] == 0x38fac ? 4 : components * 4;
         require(start && !(start%4) && !(offset%4) && !(stride%4) && stride <= 2048 &&
                 offset+element_bytes <= stride && last < d[2]);
         check_resource_range(start, Address(stride)*d[2]);

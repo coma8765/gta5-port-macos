@@ -1,7 +1,9 @@
 #pragma once
 
 #include "compiled_artifact.hpp"
-#include "indexed_clear.hpp"
+#include "indexed_grid.hpp"
+#include "indexed_attachment.hpp"
+#include <filesystem>
 
 namespace ps5::gpu {
 struct IndexedExecution {
@@ -57,7 +59,9 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
     };
     bool pending = false;
-    for (const auto& step : queue.steps) {
+    size_t ordinal = 0;
+    for (size_t i=0; i<queue.steps.size(); ++i) {
+        const auto& step = queue.steps[i];
         if (auto sync = std::get_if<SyncStep>(&step)) {
             if (sync->kind == SyncStep::blank_flip) throw Error{"indexed_flip_in_offscreen",sync->offset};
             if (sync->kind == SyncStep::acquire && (sync->value == 0x103c0 || sync->value == 0x103e0))
@@ -66,13 +70,22 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
         if (auto grid = std::get_if<GridStep>(&step)) {
             if (pending) throw Error{"missing_indexed_acquire",grid->offset};
-            stage(indexed_clear(input,*grid,memory),grid->offset);
+            stage(indexed_grid(input,*grid,memory),grid->offset);
             ++out.grids;
         } else {
             const auto& draw = std::get<IndexedDrawStep>(step);
             const auto offset = draw.indices.draw_offset;
             if (pending) throw Error{"missing_indexed_acquire",offset};
-            auto pass = render(draw,std::span<const Snapshot>(memory),out.changed_pixels.size());
+            // Consecutive draws sharing a dense attachment run inside a
+            // single encoder. No synchronization or compute step is crossed.
+            std::vector<IndexedBatchItem> batch{{&draw,input.commands.address,ordinal++}};
+            while (i+1 < queue.steps.size()) {
+                auto next = std::get_if<IndexedDrawStep>(&queue.steps[i+1]);
+                if (!next || !same_indexed_attachment(draw,*next)) break;
+                batch.push_back({next,input.commands.address,ordinal++});
+                ++i;
+            }
+            auto pass = render(std::span<const IndexedBatchItem>(batch),std::span<const Snapshot>(memory));
             if (pass.writes.empty()) throw Error{"empty_indexed_draw_result",offset};
             for (auto& write : pass.writes) stage(std::move(write),offset);
             out.changed_pixels.push_back(pass.changed_pixels);
@@ -82,5 +95,17 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     }
     if (out.changed_pixels.empty()) throw Error{"missing_indexed_draw",0};
     return out;
+}
+
+// The same queue owner and artifact identity rules apply to offline and
+// paused live execution. Legacy single pairs use no stream position.
+inline IndexedExecution replay_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
+        std::span<const uint8_t> identity, const std::filesystem::path& pack, bool extended) {
+    return execute_indexed_passes(input, queue, [&](auto batch, auto current) {
+        if (extended) return replay_indexed_batch(input,identity,batch,current,pack.c_str());
+        if (batch.size() != 1) throw Error{"missing_indexed_stream_position",batch.front().draw->indices.draw_offset};
+        const auto pair = pack / ("pair"+std::to_string(batch.front().ordinal));
+        return replay_indexed_draw(input,identity,*batch.front().draw,current,pair.c_str());
+    });
 }
 }

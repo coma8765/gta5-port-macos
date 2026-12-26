@@ -359,13 +359,7 @@ int probe_indexed_initial(const char* input, const char* pack) try {
         return 1; // No shader pack was executed.
     } else {
         const auto& queue = plan.segments.front().queue;
-        result = execute_indexed_passes(capture,queue,[&](const IndexedDrawStep& draw,
-                std::span<const Snapshot> current, size_t ordinal) {
-            const auto path = fs::path(pack) / ("pair"+std::to_string(ordinal));
-            std::optional<IndexedStreamPosition> position;
-            if (capture.resources.size() != initial) position = IndexedStreamPosition{capture.commands.address,ordinal};
-            return replay_indexed_draw(capture,bytes,draw,current,path.c_str(),position);
-        });
+        result = replay_indexed_passes(capture,queue,bytes,pack,capture.resources.size() != initial);
     }
     std::cout << R"({"mode":"indexed_initial","retired":false,"grids":)" << result.grids
               << R"(,"changed_pixels":[)";

@@ -125,6 +125,37 @@ int main() try {
     const auto timestamp = std::bit_cast<std::array<uint8_t,8>>(uint64_t{0x1122334455667788});
     std::ranges::copy(timestamp, expected.begin()+(label-base));
     check(snapshot() == expected && !engine->began_execution());
+
+    // A pair of adjacent RG16 draws publishes one surface, after checking
+    // both draws against a fresh reduction. No extra fence is required.
+    auto batch = c;
+    auto& commands = batch.commands.words;
+    commands.resize((scratch-base)/4-1);
+    commands.insert(commands.end(), w.begin()+8, w.begin()+commands.size());
+    auto rg = context;
+    rg[7] = 0x40714;
+    std::memcpy(batch.resources[0].bytes.data(),rg.data(),sizeof(rg));
+    batch.resources.erase(batch.resources.begin()+1); // This batch has no release label.
+    batch.resources.back().bytes = writes.front().bytes;
+    // Sidecar inputs stay protected even beyond the serialized file limit.
+    for (size_t i=0; i<gpu::max_submission_resources; ++i)
+        batch.resources.push_back({base+0x4000+i*4,std::vector<uint8_t>(4)});
+    engine->write(base,{reinterpret_cast<const uint8_t*>(commands.data()),commands.size()*4});
+    engine->write(cx,batch.resources.front().bytes);
+    memory.clear();
+    for (const auto& r : batch.resources) memory.push_back({r.address,r.bytes});
+    auto draws = gpu::CommandReducer{}.reduce_indexed({commands,memory},base);
+    check(draws.steps.size() == 2);
+    writes.front().bytes.front() = 0x39;
+    auto forged = draws;
+    std::get<gpu::IndexedDrawStep>(forged.steps.back()).indices.count = 3;
+    regs = {};
+    reject(batch,forged,invalid);
+    engine->write(batch.resources.back().address,std::array<uint8_t,1>{1});
+    reject(batch,draws,"stale_scoped_offscreen_snapshot");
+    engine->write(batch.resources.back().address,std::array<uint8_t,1>{0});
+    const auto grouped = commit(batch,draws);
+    check(!grouped.acquires && !grouped.releases && snapshot()[size] == 0x39);
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "gpu/dcc.hpp"
-#include "gpu/linear_color.hpp"
+#include "../gpu/indexed_attachment.hpp"
+#include "../gpu/indexed_grid.hpp"
 #include "scoped_indexed_plan.hpp"
 #include <set>
 #include <tuple>
@@ -22,8 +22,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     require(capture.origin == gpu::Origin::live && capture.queue_id == 1 && !writes.empty() &&
             capture.resources.size() <= 4096 && capture.commands.words.size() <= gpu::max_submission_words &&
             capture.vertex.words.empty() && capture.fragment.words.empty());
-    // The extended capture can exceed PS5S's file budget. Keep only small,
-    // immutable inputs in the journal capture. Check ALL ranges, including
+    // The extended capture can exceed PS5S's file budget. Keep unmapped
+    // registrations in the journal capture and protect mapped inputs directly. Check ALL ranges, including
     // the sidecar, before selecting any mutable ones.
     gpu::SubmissionCapture base{capture.origin, capture.queue_id, capture.sequence, capture.submit_pc,
                                 capture.commands, {}, {}, {}};
@@ -52,6 +52,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     require(checked.steps.size() == queue.steps.size());
     ScopedIndexedPlan plan;
     std::set<Address> labels;
+    std::set<Address> single_mapping;
     std::map<Address,size_t> outputs;
     auto output = [&](Address address, size_t bytes) {
         auto [it, inserted] = outputs.emplace(address, bytes);
@@ -95,21 +96,20 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             }
             continue;
         }
-        require(!pending);
+        if (pending) {
+            const auto* previous = i ? std::get_if<gpu::IndexedDrawStep>(&checked.steps[i-1]) : nullptr;
+            const auto* next = std::get_if<gpu::IndexedDrawStep>(&step);
+            require(previous && next && gpu::same_indexed_attachment(*previous,*next));
+        }
         pending = true;
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
             const auto& other = std::get<gpu::IndexedDrawStep>(supplied);
             require(packet_fields(other.indices) == packet_fields(draw->indices));
             same_state(other.registers, draw->registers);
-            auto get = [&](Word reg) { return gpu::register_value(draw->registers, 0xa000 + reg); };
-            if (get(0x31c) == 0x8828) {
-                const auto shape = gpu::linear_bgra_target_from_cx(get);
-                output(shape.address, shape.bytes);
-            } else {
-                const auto shape = gpu::dcc_target_layout(*draw);
-                output(shape.address, shape.bytes);
-                output(shape.key_address, shape.key_bytes);
-            }
+            const auto shape = gpu::indexed_attachment(*draw);
+            output(shape.color.address,shape.color.bytes);
+            if (shape.linear_rg16) single_mapping.insert(shape.color.address);
+            if (shape.keys.bytes) output(shape.keys.address,shape.keys.bytes);
             drawn = true;
         } else {
             const auto& grid = std::get<gpu::GridStep>(step);
@@ -117,14 +117,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             require(std::tie(grid.offset,grid.x,grid.y,grid.z,grid.control) ==
                     std::tie(other.offset,other.x,other.y,other.z,other.control));
             same_state(other.registers, grid.registers);
-            std::array<Word,8> image;
-            for (Word j = 0; j < image.size(); ++j) {
-                const auto word = gpu::register_value(grid.registers, 0x2e40+j);
-                require(word.has_value());
-                image[j] = *word;
-            }
-            const auto shape = gpu::linear_bgra_image(image);
+            const auto shape = gpu::indexed_grid_extent(capture,grid,memory);
             output(shape.address, shape.bytes);
+            if (gpu::register_value(grid.registers,0x2e13) == 0xa0)
+                single_mapping.insert(shape.address);
         }
     }
     require(drawn && writes.size() == outputs.size());
@@ -144,7 +140,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             immutable(draw->indices.address, draw->indices.bytes);
         }
 
-    std::vector<gpu::BufferRange> large;
+    std::vector<gpu::BufferRange> large, mapped;
     size_t captured_outputs = 0;
     for (const auto& r : capture.resources) {
         const auto n = r.bytes.size();
@@ -153,18 +149,23 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             require(it->second == n);
             ++captured_outputs;
         }
+        else if (mappings.owns_virtual(r.address,n)) mapped.push_back({r.address,n});
         else if (n >= 65536 && !(n % 65536) && !(r.address % 65536)) large.push_back({r.address,n});
         else base.resources.push_back(r);
     }
     require(labels.empty() && captured_outputs == outputs.size());
     ScopedWriteSet journal(engine, mappings, base, descriptor, &vm);
+    for (auto r : mapped) journal.protect_image(r.address,r.bytes);
     for (auto r : large) journal.protect_offscreen(r.address,r.bytes);
     for (const auto& write : writes) {
         auto it = outputs.find(write.address);
         require(it != outputs.end() && it->second == write.bytes.size());
         gpu::resource_range(write.address, write.bytes.size(), memory);
         outputs.erase(it);
-        journal.stage_offscreen(write.address,write.bytes);
+        // Structured data and dense RG16 rows can end between tiles.
+        // Require a single owned mapping and use the ordinary write budget.
+        if (single_mapping.contains(write.address)) journal.stage(write.address,write.bytes);
+        else journal.stage_offscreen(write.address,write.bytes);
     }
     stage_scoped_indexed_sync(plan, journal, clock_ticks);
     std::array<uint8_t,65536> block;
