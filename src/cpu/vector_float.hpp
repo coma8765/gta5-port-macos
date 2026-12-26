@@ -1,10 +1,65 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 
 namespace ps5::cpu::detail {
+// F16C uses the guest rounding mode and NaN payload, independent of the
+// host FP environment. The caller accumulates exceptions across all lanes.
+inline uint16_t narrow_half(uint32_t raw, unsigned mode, bool daz, uint32_t& flags) {
+    const uint32_t sign = (raw >> 16) & 0x8000;
+    const int exponent = int((raw >> 23) & 255) - 127;
+    const uint32_t fraction = raw & 0x7fffff;
+    if (exponent == 128) {
+        if (!fraction) return sign | 0x7c00;
+        if (!(fraction & 0x400000)) flags |= 1;
+        return sign | 0x7e00 | (fraction >> 13);
+    }
+    if (exponent == -127) {
+        if (!fraction || daz) return sign;
+        flags |= 2;
+    }
+    const bool outward = mode == (sign ? 1u : 2u);
+    // Preserve a sticky remainder even for values below half a subnormal.
+    // FTZ does not apply to the binary16 result.
+    const uint32_t mantissa = 0x800000 | fraction;
+    const unsigned shift = 13 + std::clamp(-14 - exponent, 0, 12);
+    const uint32_t midpoint = 1u << (shift - 1);
+    const uint32_t tail = mantissa & (2 * midpoint - 1);
+    uint32_t result = (uint32_t(std::max(exponent + 14, 0)) << 10) + (mantissa >> shift);
+    if (tail) {
+        flags |= 0x20;
+        if (outward || (!mode && (tail > midpoint || (tail == midpoint && (result & 1)))))
+            ++result;
+        if (result < 0x400) flags |= 0x10;
+    }
+    if (result >= 0x7c00) {
+        flags |= 0x28;
+        return sign | ((!mode || outward) ? 0x7c00 : 0x7bff);
+    }
+    return sign | result;
+}
+
+inline uint32_t widen_half(uint16_t raw, uint32_t& flags) {
+    const uint32_t sign = uint32_t(raw & 0x8000) << 16;
+    const unsigned exponent = (raw >> 10) & 31;
+    const uint32_t fraction = raw & 1023;
+    if (exponent == 31) {
+        if (!fraction) return sign | 0x7f800000;
+        if (!(fraction & 0x200)) flags |= 1;
+        return sign | 0x7fc00000 | (fraction << 13);
+    }
+    if (!exponent) {
+        if (!fraction) return sign;
+        // Half subnormals normalize exactly, without DAZ or a denormal exception.
+        const unsigned shift = 11 - std::bit_width(fraction);
+        return sign | ((113 - shift) << 23) | (((fraction << shift) & 1023) << 13);
+    }
+    return sign | ((112 + exponent) << 23) | (fraction << 13);
+}
+
 // VCVTPD2PS under the default masked round-to-nearest-even mode. Work
 // with the source bits to avoid host flush modes and NaN canonicalization.
 inline uint32_t narrow_binary64(uint64_t raw, uint32_t& status) {

@@ -313,6 +313,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
     const bool scalar_fma = map == 2 && pp == 1 && !wide && ((opcode & 0xf9) == 0x99 ||
         (opcode & 0xf9) == 0xa9 || (opcode & 0xf9) == 0xb9);
+    const bool to_half = map == 3 && opcode == 0x1d;
+    const bool from_half = map == 2 && opcode == 0x13;
+    if ((to_half || from_half) && (pp != 1 || w || lhs)) return {};
     const bool double_convert = map == 1 && ((pp == 2 && opcode == 0xe6) || (pp == 1 && opcode == 0x5a));
     const bool double_binary = map == 1 && pp == 1 && (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c);
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
@@ -410,7 +413,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool mask_move = map == 2 && pp == 1 &&
         (opcode == 0x2c || opcode == 0x2e || (!w && (opcode == 0x8c || opcode == 0x8e)));
     if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
-    if ((sib || extended_index) && !reciprocal && !mask_move &&
+    if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
@@ -461,7 +464,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     using Kind = detail::VectorKind;
     Kind kind;
     unsigned length = wide ? 32 : 16;
-    if (extend_q) {
+    if (to_half || from_half) {
+        kind = Kind::load;
+        length /= 2;
+    } else if (extend_q) {
         kind = Kind::load;
         length /= opcode == 0x22 ? 8 : 4;
     } else if (scoped_convert) {
@@ -633,7 +639,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const auto operand = op[prefix + 2];
     const bool no_base = sib && mod == 0 && (operand & 7) == 5;
     const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const bool immediate = (float_binary && opcode == 0xc2) || extract_small || (kind == Kind::insert && !scoped_convert) || kind == Kind::extract || kind == Kind::extract_lane128 ||
+    const bool immediate = to_half || (float_binary && opcode == 0xc2) || extract_small || (kind == Kind::insert && !scoped_convert) || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words ||
                            shuffle_pd || insert_ps || insert_half || mix_ps;
@@ -686,6 +692,23 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         return {next};
     }
 #endif
+    uint32_t half_status{}, half_flags{};
+    if (to_half) {
+        // VCVTPS2PH reverses ModRM operands. Convert into scratch storage
+        // and defer sticky flags until the checked store succeeds.
+        if (!read(UC_X86_REG_MXCSR, half_status) || !read(UC_X86_REG_YMM0 + reg, value)) return {};
+        const unsigned mode = ((selector & 4) ? half_status >> 13 : selector) & 3;
+        std::array<uint16_t, 16> packed{};
+        for (unsigned i = 0; i < length / 2; ++i)
+            packed[i] = detail::narrow_half(value[i], mode, half_status & 0x40, half_flags);
+        if (half_flags & ~(half_status >> 7)) return {0, {}, "unsupported_f16c_mxcsr"};
+        rhs = std::bit_cast<Vector>(packed);
+        if (direct) {
+            if (!write(UC_X86_REG_YMM0 + rm, rhs) ||
+                (half_flags && !write(UC_X86_REG_MXCSR, half_status | half_flags))) return {};
+            return {next};
+        }
+    }
     if (kind == Kind::extract_small) {
         Vector source{};
         if (!read(UC_X86_REG_XMM0 + (map == 1 ? rm : reg), source)) return {};
@@ -766,14 +789,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             return {next};
         }
         auto data = std::span(reinterpret_cast<uint8_t*>(rhs.data()), length);
-        const bool store = kind == Kind::store || kind == Kind::extract_lane128 || extract_small;
+        const bool store = to_half || kind == Kind::store || kind == Kind::extract_lane128 || extract_small;
         if (kind == Kind::store && !read(UC_X86_REG_YMM0 + reg, rhs)) return {};
         const auto status = store ? memory.write(address, data) : memory.read(address, data);
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Scalar moves used to go through Unicorn. Preserve its report
             // of the first inaccessible page for a split scalar operand.
-            if (scalar_memory_move) {
+            if (scalar_memory_move || to_half || from_half) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -782,7 +805,17 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             return {0, address, store ? (denied ? "write_protected" : "write_unmapped") :
                                         (denied ? "read_protected" : "read_unmapped")};
         }
+        if (to_half && half_flags && !write(UC_X86_REG_MXCSR, half_status | half_flags)) return {};
         if (store) return {next};
+    }
+    if (from_half) {
+        if (!read(UC_X86_REG_MXCSR, half_status)) return {};
+        const auto packed = std::bit_cast<std::array<uint16_t, 16>>(rhs);
+        for (unsigned i = 0; i < length / 2; ++i)
+            value[i] = detail::widen_half(packed[i], half_flags);
+        if (half_flags & ~(half_status >> 7)) return {0, {}, "unsupported_f16c_mxcsr"};
+        if (!commit_scalar(value.data(), half_status | half_flags, half_status)) return {};
+        return {next};
     }
     if (scoped_convert) {
         uint32_t status{};
