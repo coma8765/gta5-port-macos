@@ -21,10 +21,6 @@ struct IndexedMeshTargets {
     Word pixel_bytes() const { return packed ? 4 : 8; }
 };
 
-inline bool indexed_mesh_route(const IndexedDrawStep& draw) {
-    return draw.indices.automatic && (register_value(draw.registers,0xa2d5).value_or(0) & 0x20);
-}
-
 // Geometry alone can identify compatible consecutive passes. It does not
 // establish snapshot ownership or authorize writeback.
 inline IndexedMeshTargets indexed_mesh_layout(const IndexedDrawStep& draw) try {
@@ -74,6 +70,13 @@ inline IndexedMeshTargets indexed_mesh_layout(const IndexedDrawStep& draw) try {
             throw Error{"unsupported_blend",at};
         const IndexedMeshTarget target{{ranges.address,ranges.bytes},{ranges.key_address,ranges.key_bytes},
                                        (mask >> (slot*4)) & 15u,blend.enabled};
+        if (!draw.indices.automatic) {
+            const Address start = draw.indices.address;
+            const auto bytes = indexed_mesh_index_descriptor(draw.indices)[2];
+            for (auto plane : {target.color,target.keys})
+                if (plane.address < start + bytes && start < plane.address + plane.bytes)
+                    throw Error{"indexed_index_alias",at,plane.address,plane.bytes};
+        }
         for (const auto& previous : result.targets)
             for (auto a : {previous.color,previous.keys})
                 for (auto b : {target.color,target.keys})
