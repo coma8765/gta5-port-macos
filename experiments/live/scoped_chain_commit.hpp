@@ -108,7 +108,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
             words = storage;
         }
         // SH writes after the last draw still affect the next submission.
-        for (const auto& p : gpu::inspect({words.first(s.consumed),memory})) {
+        for (const auto& p : gpu::inspect({words.first(s.consumed),memory},gpu::RegisterTables::indexed)) {
             if (!p.pairs.empty()) inputs.push_back({p.address,p.pairs.size()*4});
             if (p.opcode == 0x63)
                 for (size_t i = 0; i < p.pairs.size(); i+=2)

@@ -13,6 +13,27 @@ inline bool indexed_array_grid(const GridStep& grid) {
            register_value(grid.registers,0x2e43) == 0x91b003ac;
 }
 #endif
+// A standalone grid needs a complete graphics-queue release and no
+// presentation event. This selects the scatter validator only. Its code,
+// inputs and grid are authenticated again in execution and publication.
+inline bool standalone_indexed_grid(const IndexedQueue& queue) {
+    if (queue.steps.empty()) return false;
+    const auto* end = std::get_if<SyncStep>(&queue.steps.back());
+    if (!end || end->kind != SyncStep::release || !end->address ||
+        end->mask != UINT64_MAX || end->timestamp) return false;
+    const GridStep* found = nullptr;
+    for (const auto& step : queue.steps) {
+        if (auto* sync = std::get_if<SyncStep>(&step)) {
+            if (sync->kind == SyncStep::blank_flip) return false;
+            continue;
+        }
+        if (found) return false;
+        found = std::get_if<GridStep>(&step);
+        if (!found || register_value(found->registers,0x2e13) != 0xa0) return false;
+    }
+    return found != nullptr;
+}
+
 // The register layout selects a validator. That validator must still
 // authenticate the complete bound program and every referenced view.
 inline Resource indexed_grid(const SubmissionCapture& capture, const GridStep& grid,

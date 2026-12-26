@@ -33,7 +33,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             return address < r.address ? r.address - address < 8 : address - r.address < r.data.size();
         });
     }
-    const auto packets = inspect({input.commands.words,memory});
+    const auto packets = inspect({input.commands.words,memory}, RegisterTables::indexed);
     size_t budget = 128u << 20;
     auto stage = [&](Resource result, size_t offset) {
         const auto size = result.bytes.size();
@@ -107,7 +107,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
         pending = true;
     }
-    if (out.changed_pixels.empty()) throw Error{"missing_indexed_draw",0};
+    if (out.changed_pixels.empty() && !standalone_indexed_grid(queue)) throw Error{"missing_indexed_draw",0};
     return out;
 }
 

@@ -149,7 +149,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 single_mapping.insert(shape.address);
         }
     }
-    require(drawn && writes.size() == outputs.size());
+    require((drawn || gpu::standalone_indexed_grid(checked)) && writes.size() == outputs.size());
     // Registration is proven against whole, disjoint resources. Keep
     // each allocation immutable even after its shader's last dispatch.
     for (const auto address : programs)
@@ -162,7 +162,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(a-range->first < range->second && n <= range->second-(a-range->first) &&
                 !labels.contains(range->first) && !outputs.contains(range->first));
     };
-    for (const auto& packet : gpu::inspect(input))
+    for (const auto& packet : gpu::inspect(input, gpu::RegisterTables::indexed))
         if (!packet.pairs.empty()) immutable(packet.address, packet.pairs.size()*4);
     for (const auto& step : checked.steps)
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {

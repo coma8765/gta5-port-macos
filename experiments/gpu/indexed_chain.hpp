@@ -43,7 +43,7 @@ inline IndexedExecution execute_indexed_chain(const SubmissionCapture& capture,
             std::memcpy(child.data(),bytes.data(),bytes.size());
             words = child;
         }
-        for (const auto& p : inspect({words.first(segment.consumed),memory}))
+        for (const auto& p : inspect({words.first(segment.consumed),memory}, RegisterTables::indexed))
             if (!p.pairs.empty()) tables.push_back({p.address,p.pairs.size()*4});
         for (const auto& step : segment.queue.steps) {
             if (const auto* draw = std::get_if<IndexedDrawStep>(&step)) {

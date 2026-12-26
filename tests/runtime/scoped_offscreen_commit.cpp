@@ -12,6 +12,10 @@ void check(bool ok) {
 int main() try {
     const std::array<uint32_t,5> draw{0xc0033500,6,0,6,0};
     check(offscreen_indexed(draw));
+    std::array<uint32_t,5> dispatch{0xc0031500,2,1,1,0x41};
+    check(offscreen_indexed(dispatch));
+    check(!offscreen_indexed(std::span(dispatch).first(4)));
+    check(!offscreen_indexed(std::array<uint32_t,2>{0xc0001000,0xc0031500}));
     check(!offscreen_indexed(std::span(draw).first(4)));
     check(!offscreen_indexed(std::array<uint32_t,2>{0xc0001000,0xc0033500}));
     std::vector<uint32_t> sequence(draw.begin(),draw.end());

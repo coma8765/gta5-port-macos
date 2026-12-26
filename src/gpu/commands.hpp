@@ -42,7 +42,7 @@ struct Packet {
 };
 // The public C1 probe has snapshots for UC only. Leave CX/SH opaque
 // there, while normal inspection requires every referenced register pair.
-enum class RegisterTables { all, c1_uc_only };
+enum class RegisterTables { all, c1_uc_only, indexed };
 std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTables::all);
 
 // Generated draw and 1D dispatch boundaries. The consumer decides which

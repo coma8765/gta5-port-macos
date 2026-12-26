@@ -108,7 +108,7 @@ inline std::array<Fill,2> pair(const SubmissionCapture& capture, const GridStep&
     for (const auto* b : {&capture.commands,&capture.vertex,&capture.fragment})
         immutable({b->address,b->words.size()*4});
     bool found_first = false, found_second = false;
-    for (const auto& p : inspect({capture.commands.words,memory})) {
+    for (const auto& p : inspect({capture.commands.words,memory}, RegisterTables::indexed)) {
         if (!p.pairs.empty()) immutable({p.address,p.pairs.size()*4});
         if (p.offset == first.offset) found_first = true;
         if (p.offset == second.offset) found_second = true;

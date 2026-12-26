@@ -51,7 +51,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
         auto flush = [&](size_t end) {
             if (start == end) return;
             auto part = words.subspan(start,end-start);
-            for (const auto& p : inspect({part,input.snapshots})) {
+            for (const auto& p : inspect({part,input.snapshots}, RegisterTables::indexed)) {
                 if (p.pairs.empty()) continue;
                 if (p.pairs.size() > expansion) throw Error{"table_limit",total+start+p.offset};
                 expansion -= p.pairs.size();

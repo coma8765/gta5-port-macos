@@ -16,11 +16,12 @@ namespace ps5::runtime::live_profile {
 // A root with no explicit flip can still transfer control to a display
 // segment. Only the complete plan can authorize presentation.
 inline bool offscreen_indexed(std::span<const uint32_t> words) {
-    bool draw = false;
+    bool draw = false, dispatch = false;
     while (!words.empty()) {
         const auto header = words.front();
         if (header == 0xc004105c || header == 0xc0021018) return false;
         if (header == 0xc0033500) draw = true;
+        if (header == 0xc0031500) dispatch = true;
         const size_t size = header == 0x80000000 ? 1 : 2 + ((header >> 16) & 0x3fff);
         if (size > words.size()) return false;
         if (header == 0xc00c3f00) {
@@ -29,7 +30,7 @@ inline bool offscreen_indexed(std::span<const uint32_t> words) {
         }
         words = words.subspan(size);
     }
-    return draw;
+    return draw || dispatch;
 }
 
 inline ScopedSyncResult execute_scoped_indexed_stream(cpu::Engine& engine, const services::ScopedMap& mappings,
@@ -86,7 +87,9 @@ inline ScopedSyncResult execute_scoped_indexed_stream(cpu::Engine& engine, const
     history.check_defaults(queue);
     const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned);
     const auto path = std::filesystem::path(store) / scoped_shader_key(original);
-    if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");
+    if (!plan.draws) {
+        if (!gpu::standalone_indexed_grid(queue)) throw std::runtime_error("unsupported_offscreen_compute");
+    } else if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");
     auto result = gpu::replay_indexed_passes(capture,queue,original,path,extended);
     return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks);
 } catch (const gpu::Error& e) {

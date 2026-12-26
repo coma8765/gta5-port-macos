@@ -88,6 +88,28 @@ int main() try {
     expected[scratch - base] = 1;
     check(snapshot() == expected);
 
+    // A leading empty context list leaves the register banks unchanged.
+    // Scratch addresses remain relative to the original command buffer.
+    const auto sync_tail = std::vector<uint32_t>(w.begin()+42,w.end());
+    w = {0xc0039f00,0,0,0x80000000,0,0xc0107600,0x240};
+    w.resize(23,17);
+    w.insert(w.end(),{0xc01c7600,0xc});
+    w.resize(53,18);
+    w.insert(w.end(),{0xc0187600,0x8c});
+    w.resize(79,19);
+    for (auto word : sync_tail) w.push_back(word == scratch ? scratch+37*4 : word);
+    check(matches_scoped_register_sync(capture) && !ScopedQueueRegisters::matches(capture));
+    for (size_t i = 0; i < 5; ++i) {
+        w[i] ^= 1;
+        check(!matches_scoped_register_sync(capture));
+        w[i] ^= 1;
+    }
+    upload();
+    const auto with_prefix = run();
+    check(with_prefix.interrupt && with_prefix.releases == 4 && with_prefix.waits == 1 &&
+          regs.words[15] == 17 && regs.pixel[27] == 18 && regs.vertex[23] == 19);
+    check(snapshot()[scratch+37*4-base] == 1);
+
     // An inline release-only tail may restore both extended graphics banks.
     // No interrupt, scratch traffic, dispatch or draw is implied.
     auto restore = [&](uint32_t pixels, uint32_t vertices) {

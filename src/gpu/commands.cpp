@@ -1,4 +1,5 @@
 #include "gpu/commands.hpp"
+#include "gpu/empty_context.hpp"
 #include "gpu/indexed_queue.hpp"
 #include "gpu/sync.hpp"
 
@@ -129,6 +130,7 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables) try {
         if (cx_or_sh && tables == RegisterTables::c1_uc_only) continue;
         if ((cx_or_sh || p.opcode == 0x64) && (input.words[p.offset] & 0xff))
             throw Error{"unsupported_table", p.offset};
+        if (tables == RegisterTables::indexed && !p.offset && empty_context_prefix(input.words)) continue;
         validate(p, memory, budget);
     }
     return stream;
@@ -320,7 +322,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         else events.push_back(event);
         pending.reset();
     };
-    const auto packets = inspect(input);
+    const auto packets = inspect(input, indexed ? RegisterTables::indexed : RegisterTables::all);
     std::span<const Packet> body = packets;
     if (frame) {
         const bool reset_packet = !body.empty() && input.words[0] == 0xc0001200;
@@ -443,6 +445,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 pending.reset();
                 continue;
             }
+            if (!p.offset && header == 0xc0039f00 && p.pairs.empty()) continue;
             if (p.opcode != 0x76 && p.pairs.empty()) throw Error{"unsupported_operation", p.offset};
             if (header == 0xc0036300 && p.address)
                 launch = BufferLaunch::shader;

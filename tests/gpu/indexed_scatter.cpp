@@ -1,4 +1,4 @@
-#include "../../experiments/gpu/indexed_scatter.hpp"
+#include "../../experiments/gpu/indexed_execution.hpp"
 
 #include <stdexcept>
 
@@ -63,6 +63,42 @@ void inspect(const SubmissionCapture& c, auto&& test) {
     test(grid,program,memory);
 }
 
+void standalone() {
+    auto c = fixture();
+    auto& w = c.commands.words;
+    w.insert(w.begin(),{0xc0039f00,0,0,0x80000000,0});
+    w.insert(w.end(),{0xc0064900,0x6000528,0x40000000,0x81000,0,2,0,0});
+    auto reduce = [&]{ return CommandReducer{}.reduce_indexed({w,{}},c.commands.address); };
+    auto queue = reduce();
+    check(standalone_indexed_grid(queue));
+    check(std::get<GridStep>(queue.steps[0]).offset == 39);
+    check(!std::get<SyncStep>(queue.steps[1]).interrupt);
+    rejects("unsupported_scatter_kernel",[&]{
+        execute_indexed_passes(c,queue,[](auto,auto) -> IndexedPassResult {
+            throw std::runtime_error("unexpected draw");
+        });
+    });
+    rejects("unsupported_table",[&]{ ps5::gpu::inspect({w,{}}); });
+    for (Word i : {0,1,2,3}) {
+        w[i] ^= 1;
+        rejects("unsupported_table",reduce);
+        w[i] ^= 1;
+    }
+    w[4] = 1;
+    rejects("missing_range",reduce);
+    w[4] = 0;
+    w[w.size()-6] = 0x60000000;
+    check(!standalone_indexed_grid(reduce()));
+    auto two = queue;
+    two.steps.insert(two.steps.begin(),queue.steps.front());
+    check(!standalone_indexed_grid(two));
+    auto mixed = queue;
+    mixed.steps.insert(mixed.steps.begin(),IndexedDrawStep{});
+    check(!standalone_indexed_grid(mixed));
+    queue.steps.pop_back();
+    check(!standalone_indexed_grid(queue));
+}
+
 void generated() {
     auto c = fixture();
     const auto before = c;
@@ -102,6 +138,7 @@ void bad(std::string_view reason, auto mutate) {
 }
 
 int main() {
+    standalone();
     generated();
     for (Word divisor : {2u,3u,7u,13u,64u,511u,512u,513u,8191u,65537u,scatter::record_limit}) {
         const auto inverse = scatter::reciprocal(divisor);
