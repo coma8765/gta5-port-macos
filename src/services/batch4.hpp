@@ -201,19 +201,12 @@ struct Batch4 {
         return publish(m, {{dest, bytes(p).first(size)}, {r.rdi, bytes(b)}}) ? 0 : fault;
     }
 
-    // Reserve the 480+32 GiB unbacked mapper window in the session VM.
-    // Stage the reservation and all four copyouts before committing either.
-    uint64_t ranges(Memory& m, const Regs& r, ScopedVm& vm) {
-        constexpr uint64_t window = 512ull << 30;
-        std::array<uint64_t, 4> ptr{r.rdi, r.rsi, r.rdx, r.rcx}, old{};
-        for (size_t i = 0; i < 4; ++i) {
-            if (!read(m, ptr[i], old[i])) return fault;
-            for (size_t j = 0; j < i; ++j)
-                if (overlap(ptr[i], 8, ptr[j], 8)) return invalid;
-        }
-        if (amm_base && !vm.contains(amm_base, window)) throw std::runtime_error("amm_reservation_lost");
-        auto staged = vm;
-        uint64_t base = amm_base;
+    static constexpr uint64_t window = 512ull << 30;
+    bool overlaps_amm(uint64_t address, uint64_t size) const {
+        return amm_base && size && overlap(address, size, amm_base, window);
+    }
+    static uint32_t reserve_amm(ScopedVm& staged, uint64_t& base) {
+        if (base && !staged.contains(base, window)) throw std::runtime_error("amm_reservation_lost");
         if (!base) {
             // A private slot lets ScopedVm select a free guest address without
             // treating the caller's previous output as an allocation hint.
@@ -233,6 +226,21 @@ struct Batch4 {
             if (auto err = staged.reserve(slot, 8, window, 0, 0)) return err;
             base = slot.value;
         }
+        return 0;
+    }
+
+    // Reserve the 480+32 GiB unbacked mapper window in the session VM.
+    // Stage the reservation and all four copyouts before committing either.
+    uint64_t ranges(Memory& m, const Regs& r, ScopedVm& vm) {
+        std::array<uint64_t, 4> ptr{r.rdi, r.rsi, r.rdx, r.rcx}, old{};
+        for (size_t i = 0; i < 4; ++i) {
+            if (!read(m, ptr[i], old[i])) return fault;
+            for (size_t j = 0; j < i; ++j)
+                if (overlap(ptr[i], 8, ptr[j], 8)) return invalid;
+        }
+        auto staged = vm;
+        uint64_t base = amm_base;
+        if (auto err = reserve_amm(staged, base)) return err;
         const auto split = base + (480ull << 30);
         const std::array<uint64_t, 4> values{base, split, split, base + window};
         for (size_t i = 0; i < 4; ++i) {
@@ -534,9 +542,19 @@ struct Batch4 {
                 (r.rsi ? r.rsi <= r.rdi : (!r.rdi || r.rdi >= ScopedDirect::capacity)))
                 return invalid;
             if (uint32_t(r.r8) > 1 || !r.r9 || !r.rdx || ((r.rdx | r.rcx) & 0x3fff)) return invalid;
-            if (uint32_t(r.r8)) throw std::runtime_error("unsupported_amm_page_pool");
             if (!direct) throw std::runtime_error("batch4_direct_required");
-            return direct->allocate_range(m, r);
+            if (!uint32_t(r.r8)) return direct->allocate_range(m, r);
+            // AnyPS5 7251c7a8 libkernel/Apr/src/Apr.cpp:980-1001. Usage 1
+            // gives type-zero physical memory to the AMM pool. Publish both
+            // owners only after the checked offset write succeeds.
+            if (!vm) throw std::runtime_error("batch4_vm_required");
+            auto staged = *vm;
+            uint64_t base = amm_base;
+            if (auto err = reserve_amm(staged, base)) return err;
+            if (auto err = direct->allocate_range(m, r, true)) return err;
+            *vm = staged;
+            amm_base = base;
+            return 0;
         }
         if (id == Submit) return submit(m, r);
         // libSceAgcDriver/State/src/Configuration.cpp, configuration only.

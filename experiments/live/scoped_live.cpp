@@ -174,12 +174,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
     using scoped_detail::check;
     services::ScopedVm vm;
+    ScopedBatches batches;
+    const auto& mapper = std::get<services::Batch4>(batches.handlers);
     auto direct = options.large_mappings ? services::ScopedDirect::large() : services::ScopedDirect{};
     auto mappings = options.large_mappings ? services::ScopedMap::large()
                                            : services::ScopedMap(options.extended_mappings);
     const auto map_direct = [&](const cpu::Registers& args) {
         const auto result = mappings.map(engine, args,
-            [&](auto start, auto size) { return vm.contains(start, size); },
+            [&](auto start, auto size) { return !mapper.overlaps_amm(start, size) && vm.contains(start, size); },
             [&](auto start, auto size) { return direct.contains(start, size); });
         progress.mapped_bytes = mappings.mapped_bytes();
         if (result && !progress.map_result) {
@@ -212,7 +214,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     ScopedUpdateModule updates;
     services::ScopedModules modules;
     services::ScopedOptional optional;
-    ScopedBatches batches;
     services::ScopedTrophy trophy;
     ScopedUds uds;
     services::ScopedPeripherals peripherals;
@@ -1073,7 +1074,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
                 value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
             else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
-                value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
+                value = mapper.overlaps_amm(regs.rdi, regs.rsi) || mappings.overlaps_virtual(regs.rdi, regs.rsi)
+                    ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
             else if (b.required.module == "libkernel.prx" && pc == scoped_services + 0x414 && nid == scoped_query_nid)
                 value = services::scoped_virtual_query(engine.memory(), regs, vm, mappings, direct);
             else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid) {
@@ -1256,7 +1258,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services36-direct-protection/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services37-amm-pool/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");
