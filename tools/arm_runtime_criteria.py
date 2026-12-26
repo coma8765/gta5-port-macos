@@ -1,0 +1,177 @@
+"""Check ARM runtime counters from a single run without launching the application.
+
+    python3 tools/arm_runtime_criteria.py stderr.log --first 5 --last 30
+
+The inclusive window is reported separately. Every frame from 1 through the
+expected final frame must pass, including startup. Output is aggregate JSON.
+Exit 0 means the recorded criteria passed, 1 indicates a missed target and
+2 means incomplete or inconsistent evidence. A counters-only run cannot
+verify deadline reads. Compilation excludes offline generation and unrelated
+startup costs. These counters cannot certify application correctness or FPS.
+"""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+
+class Invalid(ValueError):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Invalid(reason)
+
+
+def uint(token):
+    require(len(token) <= 20 and token.isascii() and token.isdecimal() and int(token) < 2**64,
+            'expected an unsigned 64-bit counter')
+    return int(token)
+
+
+# The base FEX schema may include four link counters and four checked IR counters.
+WIDTHS = {'ARM_NATIVE': (9,), 'FEX_FRAME': (29, 33, 37), 'FEX_COMPILE': (5,),
+          'ARM_DEADLINE': (3,), 'ARM_DUE': (3,)}
+FIELDS = {'ARM_WARM': {'regions', 'compile_ns', 'bytes', 'wall_ns'},
+          'FEX_DEADLINE_500X': {'interval', 'polls', 'skipped'}}
+
+
+def parse(lines, last):
+    rows = {key: [] for key in WIDTHS}
+    markers = {}
+    for line in lines:
+        parts = line.split()
+        if not parts:
+            continue
+        tag, fields = parts[0], parts[1:]
+        if tag in WIDTHS:
+            series = rows[tag]
+            require(len(fields) in WIDTHS[tag] and (not series or len(fields) == len(series[0])),
+                    'invalid or changing ' + tag + ' width')
+            row = tuple(map(uint, fields))
+            # Partial deadline telemetry can report observed reads, never a pass.
+            previous = series[-1][0] if series else 0
+            require(previous < row[0] <= last, 'unexpected ' + tag + ' sequence')
+            series.append(row)
+        elif tag in FIELDS:
+            require(tag not in markers, 'duplicate ' + tag)
+            values = {}
+            for field in fields:
+                key, _, value = field.partition('=')
+                require(key in FIELDS[tag] and key not in values, 'invalid ' + tag + ' field')
+                values[key] = uint(value)
+            require(values.keys() == FIELDS[tag], 'missing ' + tag + ' fields')
+            markers[tag] = values
+    for tag in ('ARM_NATIVE', 'FEX_FRAME', 'FEX_COMPILE'):
+        require(len(rows[tag]) == last, 'incomplete ' + tag)
+    require('ARM_WARM' in markers, 'missing ARM_WARM')
+    return rows, markers
+
+
+def dispatches(rows):
+    previous = (0,) * 11
+    for arm, fex in zip(rows['ARM_NATIVE'], rows['FEX_FRAME'], strict=True):
+        current = arm[1:] + fex[1:4]
+        delta = [a-b for a, b in zip(current, previous, strict=True)]
+        probes, entries, charges, blocks, checks, rejected, residual, _, total, native, calls = delta
+        require(min(delta) >= 0 and entries <= min(probes, charges, blocks) and
+                bool(entries) == bool(charges) and rejected <= checks and
+                charges + residual <= native <= total and (calls or not residual),
+                'inconsistent ARM or FEX counters')
+        require(entries + calls > 0, 'zero dispatch denominator')
+        yield arm[0], entries, calls
+        previous = current
+
+
+def share(frames):
+    entries = calls = failures = 0
+    peak, numerator, denominator = None, 0, 1
+    for seq, arm, fex in frames:
+        count = arm + fex
+        entries += arm
+        calls += fex
+        failures += 100 * fex >= count
+        # Use integer comparisons even for ratios indistinguishable in binary64.
+        if peak is None or fex * denominator > numerator * count:
+            peak, numerator, denominator = seq, fex, count
+    return dict(frames=len(frames), arm_entries=entries, fex_calls=calls,
+                fex_pct=100*calls/(entries+calls), worst_pct=100*numerator/denominator,
+                worst_frame=peak, worst_calls=numerator, worst_dispatches=denominator,
+                frames_at_or_above_1pct=failures, passed=failures == 0)
+
+
+def compile_cost(rows, warm):
+    _, regions, first, size, _ = rows[0]
+    require(warm['regions'] <= regions and warm['bytes'] <= size and
+            warm['compile_ns'] <= min(first, warm['wall_ns']), 'inconsistent ARM_WARM')
+    # CompileNS is cumulative. The warm wall interval already contains its compilation.
+    initial = first - warm['compile_ns'] + warm['wall_ns']
+    peak = failures = 0
+    frame = None
+    for a, b in zip(rows, rows[1:]):
+        require(all(x <= y for x, y in zip(a[1:], b[1:], strict=True)), 'decreasing FEX_COMPILE')
+        elapsed = b[2] - a[2]
+        if frame is None or elapsed > peak:
+            peak, frame = elapsed, b[0]
+        failures += elapsed > 16_000_000
+    return dict(frame_one_compile_ns=first, warm_compile_ns=warm['compile_ns'],
+                warm_wall_ns=warm['wall_ns'], initial_ns=initial,
+                initial_under_70ms=initial < 70_000_000, later_frames=len(rows)-1,
+                later_peak_ns=peak, later_peak_frame=frame, later_over_16ms=failures,
+                passed=initial < 70_000_000 and not failures)
+
+
+def deadlines(rows, shutdown, last):
+    def detail(series):
+        if not series:
+            return None
+        return dict(frames=len(series), reads=sum(r[1] for r in series),
+                    bypasses=sum(r[2] for r in series))
+
+    arm, due = detail(rows['ARM_DEADLINE']), detail(rows['ARM_DUE'])
+    if (shutdown and shutdown['polls']) or any(s and s['reads'] for s in (arm, due)):
+        status = 'fail'
+    elif shutdown and shutdown['interval'] and all(s and s['frames'] == last for s in (arm, due)):
+        status = 'pass'
+    else:
+        status = 'unknown'
+    return dict(status=status, arm_deadline=arm, arm_due=due, fex_shutdown=shutdown)
+
+
+def assess(lines, first, last):
+    try:
+        require(type(first) is int and type(last) is int and 1 <= first <= last < 2**64,
+                'invalid frame bounds')
+        rows, markers = parse(lines, last)
+        frames = list(dispatches(rows))
+        all_frames = share(frames)
+        compile_report = compile_cost(rows['FEX_COMPILE'], markers['ARM_WARM'])
+        evidence = deadlines(rows, markers.get('FEX_DEADLINE_500X'), last)
+        status = 'pass' if evidence['status'] == 'pass' else 'unverified'
+        if not all_frames['passed'] or not compile_report['passed'] or evidence['status'] == 'fail':
+            status = 'fail'
+        return dict(status=status, first=first, last=last, all_frames=all_frames,
+                    window=share(frames[first-1:]), compilation=compile_report, deadlines=evidence)
+    except Invalid as exc:
+        return dict(status='unverified', reason=str(exc))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
+    parser.add_argument('stderr_log', type=Path)
+    parser.add_argument('--first', type=int, required=True)
+    parser.add_argument('--last', type=int, required=True)
+    args = parser.parse_args(argv)
+    try:
+        with args.stderr_log.open(encoding='utf-8', errors='replace') as lines:
+            report = assess(lines, args.first, args.last)
+    except OSError:
+        report = dict(status='unverified', reason='cannot read stderr log')
+    print(json.dumps(report, sort_keys=True, allow_nan=False))
+    return {'pass': 0, 'fail': 1, 'unverified': 2}[report['status']]
+
+
+if __name__ == '__main__':
+    sys.exit(main())

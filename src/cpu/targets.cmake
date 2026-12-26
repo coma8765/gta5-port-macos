@@ -7,6 +7,8 @@ if(BUILD_TESTING AND PS5_CPU)
     if(Python3_VERSION VERSION_GREATER_EQUAL 3.10)
         add_test(NAME cpu.arm_profile COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_profile.py")
+        add_test(NAME cpu.arm_runtime_criteria COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_runtime_criteria.py")
     endif()
     add_test(NAME cpu_serialized_report COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/cpu/test_serialized.py")
