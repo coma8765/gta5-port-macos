@@ -259,6 +259,61 @@ std::optional<GridActivity> fragment_activity(const ResourceCapture& resources,
     return ordered;
 }
 
+// ResourceMaterializer places buffer sources first. Require a one-to-one
+// match in binding order before attaching any control flow activity bits.
+void prove_buffer_activity(const ResourceCapture& resources, const RecompileResult& result,
+                           const std::vector<DescriptorValue>& values, const std::vector<uint8_t>& sources,
+                           std::vector<Word>& active, std::vector<Word>& original) {
+    const auto& plan = *resources.plan;
+    for (const auto& b : result.bindings) {
+        if (b.role != DescriptorRole::GuestBuffers) continue;
+        if (!active.empty() || b.count != plan.info.buffers.size() ||
+            b.guestDescriptor.size() != size_t(b.count)*4)
+            throw std::runtime_error("unexpected_compute_buffer_plan");
+        for (size_t i=0; i<b.count; ++i) {
+            const auto& value = values.at(i);
+            const auto source = plan.materializationSources.at(i);
+            const bool enabled = sources.at(source) != 0;
+            const auto words = std::span(b.guestDescriptor).subspan(i*4,4);
+            const auto& materialized = resources.snapshot.buffers.at(i);
+            const auto& info = plan.info.buffers[i];
+            if (value.dwordCount != 4 || materialized.dwordCount != 4 ||
+                source != info.source ||
+                !std::equal(words.begin(),words.end(),materialized.dwords.begin()) ||
+                (enabled && !words[0] && !(words[1] & 0xffffu)) ||
+                (!enabled && std::ranges::any_of(words, [](Word w) { return w != 0; })))
+                throw std::runtime_error("unverified_compute_buffer_activity");
+            // ResourceMaterializer::materializeTables can normalize a
+            // scalar-only load. Retain its original V# for live matching.
+            const auto raw = std::span(value.dwords).first<4>();
+            if (!std::ranges::equal(raw,words) &&
+                (!enabled || !info.scalar || info.written || info.atomic || info.formatted ||
+                 info.imageAlias != BufferResource::NoImageAlias ||
+                 raw[0] != words[0] || (raw[1] & ~0x40000000u) != words[1] ||
+                 raw[2] != words[2] || words[3]))
+                throw std::runtime_error("unexpected_compute_buffer_normalization");
+            original.insert(original.end(),raw.begin(),raw.end());
+            active.push_back(enabled);
+        }
+    }
+}
+
+MeshActivity prove_mesh_activity(const ResourceCapture& resources, const RecompileResult& result,
+                                 const SrtRuntime& runtime) {
+    const auto& plan = *resources.plan;
+    std::vector<DescriptorValue> values;
+    std::vector<Word> flat, original, buffers;
+    std::vector<uint8_t> sources;
+    SrtWalker{}.EvaluateRuntimeSources(plan,plan.materializationSources,runtime,
+        values,flat,plan.cleanFlatSlots,sources);
+    auto proof = grid_activity(resources,result,runtime,values,flat,sources);
+    if (!proof) throw std::runtime_error("unverified_mesh_flat_activity");
+    prove_buffer_activity(resources,result,values,sources,buffers,original);
+    if (buffers.size()!=plan.info.buffers.size())
+        throw std::runtime_error("missing_mesh_buffer_activity");
+    return {std::move(buffers),std::move(proof->flat)};
+}
+
 // AnyPS5 7251c7a8 Dispatch.cpp and ShaderInputState.cpp. Compilation uses
 // an immutable snapshot, never permission to execute or publish GPU writes.
 int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion>& memory,
@@ -320,37 +375,7 @@ int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion
             SrtWalker{}.EvaluateRuntimeSources(plan,plan.materializationSources,runtime,
                 values,flat,plan.cleanFlatSlots,sources);
             activity = grid_activity(*resources,*result,runtime,values,flat,sources);
-            for (const auto& b : result->bindings) {
-                if (b.role != DescriptorRole::GuestBuffers) continue;
-                if (!active.empty() || b.count != plan.info.buffers.size() ||
-                    b.guestDescriptor.size() != size_t(b.count)*4)
-                    throw std::runtime_error("unexpected_compute_buffer_plan");
-                for (size_t i=0; i<b.count; ++i) {
-                    const auto& value = values.at(i);
-                    const auto source = plan.materializationSources.at(i);
-                    const bool enabled = sources.at(source) != 0;
-                    const auto words = std::span(b.guestDescriptor).subspan(i*4,4);
-                    const auto& materialized = resources->snapshot.buffers.at(i);
-                    const auto& info = plan.info.buffers[i];
-                    if (value.dwordCount != 4 || materialized.dwordCount != 4 ||
-                        source != info.source ||
-                        !std::equal(words.begin(),words.end(),materialized.dwords.begin()) ||
-                        (enabled && !words[0] && !(words[1] & 0xffffu)) ||
-                        (!enabled && std::ranges::any_of(words, [](Word w) { return w != 0; })))
-                        throw std::runtime_error("unverified_compute_buffer_activity");
-                    // ResourceMaterializer::materializeTables can normalize a
-                    // scalar-only load. Retain its original V# for live matching.
-                    const auto raw = std::span(value.dwords).first<4>();
-                    if (!std::ranges::equal(raw,words) &&
-                        (!enabled || !info.scalar || info.written || info.atomic || info.formatted ||
-                         info.imageAlias != BufferResource::NoImageAlias ||
-                         raw[0] != words[0] || (raw[1] & ~0x40000000u) != words[1] ||
-                         raw[2] != words[2] || words[3]))
-                        throw std::runtime_error("unexpected_compute_buffer_normalization");
-                    original.insert(original.end(),raw.begin(),raw.end());
-                    active.push_back(enabled);
-                }
-            }
+            prove_buffer_activity(*resources,*result,values,sources,active,original);
             return result;
         } catch (const std::exception& e) {
             // Upstream diagnostics may append the full serialized request.
@@ -486,10 +511,19 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             std::nullopt, pixel, std::nullopt, memory, fragment_float_mode(*ps.header_resource), {}, {}};
         RequestMemoryView bounded(memory);
         std::optional<GridActivity> sampling;
+        std::optional<MeshActivity> mesh_activity;
         const auto compile = [&](const RecompileRequest& request) {
             const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);
             if (!runtime.readMemory || !runtime.accessible) throw std::runtime_error("bounded_runtime_callbacks_missing");
             try {
+                if (request.shader.stage == ShaderStage::Mesh && !packet.automatic) {
+                    const auto resources = CaptureResources(request,runtime);
+                    const auto captured = Recompile(request,*resources);
+                    if (captured->poisonedSrtReads || captured->imageTableFaults)
+                        throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+                    mesh_activity = prove_mesh_activity(*resources,*captured,runtime);
+                    return *captured;
+                }
                 auto result = Recompile(request);
                 if (result.poisonedSrtReads || result.imageTableFaults)
                     throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
@@ -530,7 +564,8 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         write_module(nullptr, pixel_result);
         if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
         write_module((dir / (mesh ? "mesh.spv" : "vertex.spv")).c_str(), vertex_result);
-        write_metadata((dir / (mesh ? "mesh.json" : "vertex.json")).c_str(), vertex_result, selected, capture, hash, pair.linked[0].binary);
+        write_metadata((dir / (mesh ? "mesh.json" : "vertex.json")).c_str(), vertex_result, selected, capture, hash, pair.linked[0].binary,
+                       nullptr, mesh_activity ? &*mesh_activity : nullptr);
         write_module((dir / "fragment.spv").c_str(), pixel_result);
         write_metadata((dir / "fragment.json").c_str(), pixel_result, selected, capture, hash,
                        pair.linked[1].binary, sampling ? &*sampling : nullptr);
