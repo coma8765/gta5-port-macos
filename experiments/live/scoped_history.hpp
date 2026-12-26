@@ -85,8 +85,8 @@ class ScopedRegisterHistory {
     }
 
 public:
-    // Only the immediately preceding retired submission can authorize an
-    // HTILE fast clear. A pending compute job cannot share this handoff.
+    // A prior graphics fill may coexist with a pending compute job. Its
+    // writes must still be checked for overlap at retirement.
     std::optional<gpu::BufferRange> depth_fill{};
 
     ScopedRegisterHistory(bool requested, bool fresh, bool verbose = false) noexcept : enabled(requested), trace(verbose) {
@@ -111,12 +111,15 @@ public:
         }
         if (!ar.loading()) require(enabled);
         constexpr Word tag = 0x48524753; // SGRH
-        Word marker = tag, version = depth_fill ? 3 : waiting ? 2 : 1, position = serial;
+        Word marker = tag, version = depth_fill ? (waiting ? 4 : 3) : (waiting ? 2 : 1), position = serial;
         uint64_t completed = submissions;
         ar(marker, version, position, completed);
-        require(marker == tag && (version == 1 || (version == 2 && shader_store && visit_wait) ||
-                (version == 3 && shader_store && !waiting && serial && submissions)) &&
+        require(marker == tag && version >= 1 && version <= 4 &&
                 position == serial && completed == submissions);
+        const bool has_wait = version == 2 || version == 4;
+        const bool has_fill = version == 3 || version == 4;
+        if (has_wait) require(shader_store && visit_wait);
+        if (has_fill) require(shader_store && serial && submissions && (!waiting || has_wait));
         ScopedResourceState staged;
         auto& paths = !ar.loading() && retired ? retired->paths : staged.paths;
         Word count = Word(paths.size());
@@ -139,9 +142,9 @@ public:
             }
         }
         if (!serial || !submissions) require(count == 1 && paths.front() == Registers{});
-        if (version == 2) visit_wait();
+        if (has_wait) visit_wait();
         std::optional<gpu::BufferRange> fill;
-        if (version == 3) {
+        if (has_fill) {
             uint64_t address = ar.loading() ? 0 : depth_fill->address;
             uint64_t bytes = ar.loading() ? 0 : depth_fill->bytes;
             ar(address,bytes);

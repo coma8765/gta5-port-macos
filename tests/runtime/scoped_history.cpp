@@ -413,7 +413,7 @@ void adjacent_depth_fill(Fixture& fixture) {
     rejected([&] { save(file,history,1,1,false); });
     rejected([&] {
         checkpoint::Archive{}.save(file.path,{},[&](auto& ar) {
-            history.checkpoint(ar,true,1,1,true,[] { std::abort(); });
+            history.checkpoint(ar,true,1,1,true); // missing compute visitor
         });
     });
     save(file,history,1,1);
@@ -446,6 +446,43 @@ void adjacent_depth_fill(Fixture& fixture) {
     load(file,restored,1,1);
     load(legacy,restored,0,0);
     check(!restored.depth_fill);
+}
+
+void pending_depth_fill() {
+    ScopedRegisterHistory history(true,true), restored(true,true);
+    constexpr size_t page = 32 * 1024;
+    history.depth_fill = gpu::BufferRange{4*page,page};
+    uint32_t payload = 47;
+    auto visit = [&](auto& ar) {
+        auto& h = ar.loading() ? restored : history;
+        h.checkpoint(ar,true,1,2,!ar.loading(),[&] { ar(payload); });
+    };
+    File file;
+    checkpoint::Archive{}.save(file.path,{},visit);
+    rejected([&] { load(file,restored,1,2); }); // no compute visitor
+    rejected([&] {
+        checkpoint::Archive{}.load(file.path,{},[&](auto& ar) {
+            restored.checkpoint(ar,false,1,2,false,[] { std::abort(); });
+        });
+    });
+    payload = 0;
+    checkpoint::Archive{}.load(file.path,{},visit);
+    check(payload == 47 && restored.depth_fill && restored.depth_fill->address == 4*page &&
+          restored.depth_fill->bytes == page);
+
+    // Independent v4 wire order with a valid digest. The compute visitor
+    // must see its own word before the malformed fill is rejected.
+    File invalid;
+    checkpoint::Archive{}.save(invalid.path,{},[&](auto& ar) {
+        uint32_t words[] = {0x48524753,4,1,2,0,1,0,0,0};
+        ar.bytes(words,sizeof(words));
+        bool saved{};
+        uint32_t wait = 91;
+        uint64_t address = page+1, bytes = page;
+        ar(saved,wait,address,bytes);
+    });
+    rejected([&] { checkpoint::Archive{}.load(invalid.path,{},visit); });
+    check(payload == 91 && restored.depth_fill && restored.depth_fill->address == 4*page);
 }
 
 void malformed() {
@@ -558,6 +595,7 @@ int main() try {
     malformed();
     Fixture fixture;
     adjacent_depth_fill(fixture);
+    pending_depth_fill();
     legacy(fixture);
     roundtrip(fixture);
     {
