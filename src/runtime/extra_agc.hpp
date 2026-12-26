@@ -11,7 +11,7 @@ inline constexpr std::array<std::string_view, 29> extra_agc_nids{
     "eAy8eGNsCuU", "y5K5tPktiL8", // WRITE_DATA cache policy
     "tmy-+rBpspY", "EJBA4dbmvfg", "d4NZIlguzv0", // destination and async address
     "n485EBnIWmk", "7nOoijNPvEU", // WAIT_REG_MEM comparison and reference
-    "Ikfdt-rIqCE", "7Wa3aeJgeVU", "rP5xLdOf26k", // jump, then, else
+    "Ikfdt-rIqCE", "7Wa3aeJgeVU", "rP5xLdOf26k", // jump, then, else (_0300)
     "W0WEyog0f74", "s+VGAMDQ0AQ", // acquire engine, data payload range
     "N7M3+N-sBCw", "8Kly1JrJUlw", "BYcSvEsINWU", "pxx-GoOSdw4", // push/set span
     "LFSPFmGc9Hg", "rVOmPz2RBlg", // active
@@ -52,13 +52,20 @@ class ExtraAgc {
             write(mem, p + 4, (word(1) & 0x7fffffffu) | (uint32_t(arg) << 31));
         } else if (nid == "Ikfdt-rIqCE" || nid == "7Wa3aeJgeVU" || nid == "rP5xLdOf26k") {
             const unsigned field = nid == "Ikfdt-rIqCE" ? 1 : nid == "7Wa3aeJgeVU" ? 8 : 11;
-            const auto size = uint32_t(r.rdx);
+            // Patch/src/{Jump,Branch}.cpp: the _0300 exports insert a
+            // cache policy before the address. Jump takes a full uint64_t,
+            // while both branch arms take the low byte of the register.
+            const auto policy = field == 1 ? r.rsi : uint64_t(arg);
+            const auto address = r.rdx;
+            const auto size = uint32_t(r.rcx);
             check(header == (field == 1 ? 0xc0023f00u : 0xc00c3f00u));
-            check(r.rsi && !(r.rsi & 3) && size <= 0xfffff);
+            check(policy <= 3 && address && !(address & 3) && size <= 0xfffff);
             const auto pos = p + field * 4;
-            auto target = read<std::array<uint32_t, 3>>(mem, pos);
-            target = {uint32_t(r.rsi), uint32_t(r.rsi >> 32), (target[2] & ~0xfffffu) | size};
-            write(mem, pos, target);
+            const auto prior = read<std::array<uint32_t, 3>>(mem, pos);
+            const auto control = (prior[2] & ~((3u << 28) | 0xfffffu)) | (uint32_t(policy) << 28) | size;
+            // This is one checked guest CPU write. GPU read-only command
+            // storage remains read-only to the GPU. Never follow the target.
+            write(mem, pos, std::array<uint32_t, 3>{uint32_t(address), uint32_t(address >> 32), control});
         } else if (nid == "n485EBnIWmk" || nid == "7nOoijNPvEU") {
             const auto flags = header & 4;
             check(header == (0xc0027900u | flags) && word(1) == 0x342);

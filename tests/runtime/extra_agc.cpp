@@ -65,11 +65,39 @@ int main() try {
         check(word(8)==0xdeadbeef);
     }
     for (auto [nid,field] : {std::pair{"Ikfdt-rIqCE",1}, {"7Wa3aeJgeVU",8}, {"rP5xLdOf26k",11}}) {
-        put(p,field==1 ? 0xc0023f00u : 0xc00c3f00u);
-        put(p+4*(field+2),0xfff00000u);
-        check(!call(nid,p,0x100000004ull,64));
-        check(word(field)==4 && word(field+1)==1 && word(field+2)==0xfff00040);
-        rejects([&] { call(nid,p,4,0x100000); });
+        // The _0300 exports insert the cache policy before the target.
+        std::array<uint32_t,16> packet{};
+        packet.fill(0xfeedface);
+        packet[0]=field==1 ? 0xc0023f00u : 0xc00c3f00u;
+        packet[field+2]=0xfff00000u;
+        put(p,packet);
+        engine->protect_gpu_readonly(p,page);
+        auto unchanged = [&] {
+            check(get.operator()<decltype(packet)>(p)==packet);
+            check(engine->gpu_readable(p,page) && !engine->gpu_writable(p,page));
+        };
+        for (unsigned policy : {2u,0u,1u,3u}) {
+            const uint32_t length = policy==3 ? 0xfffff : 184;
+            const auto arg = field==1 ? policy : policy | 0x100u;
+            check(!call(nid,p,arg,0x100000004ull,length));
+            packet[field]=4;
+            packet[field+1]=1;
+            packet[field+2]=0xcff00000u | (policy<<28) | length;
+            unchanged();
+        }
+        if (field==1) rejects([&] { call(nid,p,0x100,4,64); });
+        rejects([&] { call(nid,p,4,4,64); });
+        rejects([&] { call(nid,p,2,0,64); });
+        rejects([&] { call(nid,p,2,5,64); });
+        rejects([&] { call(nid,p,2,4,0x100000); });
+        rejects([&] { call(nid,p+4,2,4,64); });
+        put(p+page-4,packet[0]);
+        rejects([&] { call(nid,p+page-4,2,4,64); });
+        unchanged();
+        engine->protect_data(p,page,4);
+        rejects([&] { call(nid,p,2,4,64); });
+        unchanged();
+        engine->protect_data(p,page,6);
     }
     check(call("W0WEyog0f74",p,1)==0x8a6c000c);
     put(p,std::array{0xc0065800u,3u});
