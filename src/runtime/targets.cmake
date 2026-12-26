@@ -97,7 +97,11 @@ if(TARGET ps5_cpu)
 
 endif()
 
+include("${PROJECT_SOURCE_DIR}/src/runtime/service_profile.cmake")
+
 if(BUILD_TESTING)
+    add_test(NAME runtime.arm_service_profile COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/integration/arm_service_profile.py")
     if(TARGET ps5_bounded)
         set(bounded_test_command "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/integration/bounded.py" "$<TARGET_FILE:ps5_bounded>")
