@@ -325,6 +325,10 @@ struct Batch4 {
                 uint32_t key, reserved;
                 uint64_t value, length;
             };
+            static_assert(sizeof(Attribute) == 24);
+            // AnyPS5 7251c7a8 AudioOut2Context.cpp:586 and SceTypes.hpp.
+            // This setter validates the descriptor list only. Values are
+            // opaque and neither copied nor retained by the silent context.
             const auto count = uint32_t(r.rdx);
             if (!r.rsi || (count && !ampr_detail::valid(r.rsi, uint64_t(count) * sizeof(Attribute)))) return bad;
             if (count > 256) throw std::runtime_error("audio_context_attribute_limit");
@@ -334,7 +338,6 @@ struct Batch4 {
                     x.key == UINT32_MAX || (x.key == 2 && (!x.value || !x.length)))
                     return bad;
             }
-            if (count) throw std::runtime_error("unsupported_audio_context_attributes");
             return 0;
         }
         if (!audio->initialized) return 0x80268006u;

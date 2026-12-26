@@ -10,7 +10,7 @@ void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::logic_error("batch4 line " + std::to_string(line));
 }
 struct Mem : cpu::GuestMemory {
-    std::array<uint8_t, 4096> data{};
+    std::array<uint8_t, 8192> data{};
     uint64_t deny{};
     cpu::CopyResult read(uint64_t a, std::span<uint8_t> out) override {
         if (!a || a > data.size() || out.size() > data.size() - a) return cpu::CopyResult::unmapped;
@@ -87,8 +87,43 @@ struct Fixture {
         auto ctx = m.get(64);
         check(!run(1, {.rdi = ctx, .rsi = 128}));
         check(run(1, {.rdi = ctx, .rsi = 128, .rdx = 1}) == 0x80268001);
-        m.put(128, 1u);
-        stop(1, {.rdi = ctx, .rsi = 128, .rdx = 1}, "unsupported_audio_context_attributes");
+        // ContextSetAttributes validates 24-byte descriptors without
+        // dereferencing values or interpreting the padding as flags.
+        constexpr uint32_t bad=0x80268001;
+        struct Attribute { uint32_t key, padding; uint64_t value, length; };
+        static_assert(sizeof(Attribute)==24);
+        auto attributes=[&](uint64_t at,uint64_t n,uint32_t expected) {
+            const auto before=m.data;
+            check(run(1,{.rdi=ctx,.rsi=at,.rdx=n})==expected && before==m.data);
+        };
+        attributes(0,0,bad);
+        attributes(0,1,bad);
+        attributes(UINT64_MAX-8,1,bad);
+        constexpr auto pair=std::array{Attribute{2,0xfeedface,512,1},Attribute{1,0xbaadbeef,512,1}};
+        m.put(512,uint8_t{1});
+        m.put(128,pair);
+        attributes(128,2,0);
+        attributes(128,0x100000002ull,0);
+        for (uint32_t id : {1u,2u,5u,6u,0x101u}) {
+            m.put(152,Attribute{id,0,UINT64_MAX,4});
+            attributes(128,2,0);
+        }
+        for (uint32_t id : {0u,3u,4u,0x100u,UINT32_MAX}) {
+            m.put(152,Attribute{id,0,512,1});
+            attributes(128,2,bad);
+        }
+        m.put(152,Attribute{2,0,0,1});
+        attributes(128,2,bad);
+        m.put(152,Attribute{2,0,512,0});
+        attributes(128,2,bad);
+        const auto last=m.data.size()-sizeof(Attribute);
+        m.put(last,pair.front());
+        attributes(last,1,0);
+        attributes(last,2,bad);
+        constexpr uint64_t list=2048;
+        for (size_t i=0;i<256;++i) m.put(list+i*sizeof(Attribute),pair[i%2]);
+        attributes(list,256,0);
+        stop(1,{.rdi=ctx,.rsi=list,.rdx=257},"audio_context_attribute_limit");
         check(run(2, {.rdi = 255}) == 0x80268001 && !run(2, {.rdi = 255, .rsi = 2}) && h.latency[1] == 2);
         check(run(3, {.rdi = 32}) == 392);
         stop(3, {.rdi = 33}, "invalid_speaker_count");
