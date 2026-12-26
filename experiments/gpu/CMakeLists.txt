@@ -297,7 +297,7 @@ if(BUILD_TESTING)
         endforeach()
     endif()
 
-    foreach(case IN ITEMS indexed_attachment indexed_fills indexed_clear indexed_stage_resources indexed_sampler_constants indexed_raster indexed_streams indexed_surface)
+    foreach(case IN ITEMS volume_clear indexed_attachment indexed_fills indexed_clear indexed_stage_resources indexed_sampler_constants indexed_raster indexed_streams indexed_surface)
         add_executable(gpu_${case}_test ../../tests/gpu/${case}.cpp)
         target_link_libraries(gpu_${case}_test PRIVATE ps5_gpu)
         add_test(NAME gpu.${case} COMMAND gpu_${case}_test)

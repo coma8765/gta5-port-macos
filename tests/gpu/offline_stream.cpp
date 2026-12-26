@@ -3,9 +3,60 @@
 #include "offline_blank_fixture.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include <array>
+#include <fstream>
 #include "observed_fixture.hpp"
 
 using namespace ps5::gpu;
+
+static void deferred_capture(const std::filesystem::path& path, SubmissionCapture compute) {
+    stream::Writer writer(path);
+    auto rejects = [](std::string_view reason, auto&& operation) {
+        try { operation(); }
+        catch (const Error& error) {
+            if (reason == error.reason) return;
+            throw;
+        }
+        throw Error{"expected_capture_rejection", 0};
+    };
+    rejects("invalid_capture_defer", [&] { writer.defer(); });
+    rejects("invalid_capture_resume", [&] { writer.resume(); });
+    writer.submit(compute);
+    writer.clock(10);
+    writer.defer();
+    ++compute.sequence;
+    rejects("pending_deferred_capture", [&] { writer.finish(); });
+    rejects("unexpected_capture_clock", [&] { writer.clock(11); });
+    rejects("unexpected_capture_retire", [&] { writer.retire(); });
+    rejects("invalid_capture_submit", [&] { writer.submit(compute); });
+    rejects("invalid_capture_suspend", [&] { writer.suspend(compute.queue_id, compute.sequence); });
+    writer.suspend(1, 1);
+    auto graphics = compute;
+    graphics.queue_id = 1;
+    graphics.sequence = 2;
+    writer.submit(graphics);
+    rejects("invalid_capture_defer", [&] { writer.defer(); });
+    rejects("invalid_capture_resume", [&] { writer.resume(); });
+    writer.clock(20);
+    writer.retire();
+    writer.resume();
+    writer.clock(30);
+    writer.retire();
+    rejects("invalid_capture_resume", [&] { writer.resume(); });
+    writer.submit(compute);
+    writer.clock(40);
+    writer.retire();
+    writer.finish();
+
+    std::ifstream index(path / stream::index_name);
+    std::string line;
+    for (std::string_view expected : {"PS5GPU 1", "submit 1 33 4 ", "clock 10", "defer 1",
+             "suspend 1 1", "submit 2 1 2 ", "clock 20", "retire 2", "resume 1", "clock 30",
+             "retire 1", "submit 3 33 5 ", "clock 40", "retire 3", "end 3 "}) {
+        stream::require(std::getline(index, line) &&
+            (expected.back() == ' ' ? line.starts_with(expected) : line == expected), "capture_record_order");
+    }
+    stream::require(!std::getline(index, line), "extra_capture_records");
+}
 
 // Supply an actual RELEASE_MEM timestamp, then require the written label in a
 // different queue. No first-frame data is assumed.
@@ -91,6 +142,7 @@ int main(int argc, char** argv) try {
     stream::Writer writer(argv[1]);
     SubmissionCapture release{Origin::generated, 33, 4, 0x100001040};
     release.commands = {0x4000, {0xc0064900, 0x528, 0x60000000, 0x2000, 1, 0, 0, 0}};
+    deferred_capture(std::filesystem::path(argv[1]) / "deferred", release);
     std::array<Resource, 1> label{{{0x100002000, std::vector<uint8_t>(8)}}};
     writer.submit(release, label);
     writer.clock(0x803cf014803c28dc);

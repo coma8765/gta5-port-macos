@@ -16,6 +16,7 @@
 #include "scoped_graphics.hpp"
 #include "scoped_indexed.hpp"
 #include "scoped_offscreen.hpp"
+#include "scoped_volume.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_register_sync.hpp"
 #include "../gpu/save.hpp"
@@ -265,7 +266,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
         history.checkpoint(ar, options.shader_store != nullptr, progress.serials[0], progress.retired_submissions);
     };
+    std::optional<ScopedVolumeJob> waiting;
     auto transfer = [&](bool load) {
+        if (!load && waiting) throw std::runtime_error("checkpoint_pending_compute");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
         checkpoint::Archive archive(options.extended_mappings);
@@ -283,6 +286,34 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
+    const auto clock_ticks = [&] {
+        const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+        const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
+        if (progress.stream) progress.stream->clock(tick);
+        return tick;
+    };
+    auto advance_volume = [&](const ScopedVolumeJob& job, bool resume) {
+        const bool done = job.execute(engine,mappings,vm,shaders,video,
+            [&](uint64_t at, uint64_t bytes, bool code) {
+                return owns_shader_range(engine,mappings,heap,plan,at,bytes,code);
+            },clock_ticks,resume);
+        progress.retired_releases += (resume ? 0 : 2) + (done ? 4 : 0);
+        if (done) {
+            ++progress.retired_waits;
+            ++progress.retired_acquires;
+        }
+        progress.submission = done ? "compute" : "compute_wait";
+        return done;
+    };
+    auto resume_compute = [&] {
+        if (!waiting || !waiting->ready(engine,mappings)) return false;
+        if (progress.stream) progress.stream->resume();
+        advance_volume(*waiting,true);
+        waiting.reset();
+        ++progress.retired_submissions;
+        if (progress.stream) progress.stream->retire();
+        return true;
+    };
     bool varied_flip = false;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted) {
@@ -294,12 +325,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             transfer(false);
             return;
         }
+        if (resume_compute()) continue;
         if (options.enabled()) {
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
         auto event = pending ? std::move(*pending) : schedule.next(allowed, &interrupted);
         pending.reset();
+        // Guest CPU instructions may signal the label on the way to this
+        // trap. Keep the trap pending until retirement and checkpointing.
+        if (resume_compute()) {
+            if (options.enabled()) --progress.events;
+            pending = std::move(event);
+            continue;
+        }
         if (!options.nid.empty() && event.exit.reason == cpu::Reason::service) {
             auto it = startup.targets.find(event.exit.trap_pc);
             if (it != startup.targets.end() && it->second->symbol.starts_with(options.nid)) {
@@ -437,6 +476,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (b.required.module == "libSceAgcDriver.prx" && (nid == submit_dcb_nid || compute || agr)) {
                 progress.submission = "rejected";
                 progress.guest_queue = compute ? uint32_t(regs.rdi) : 0;
+                if (waiting && waiting->queue() == progress.guest_queue)
+                    throw std::runtime_error("pending_compute_fifo");
                 progress.first_opcode = 0;
                 progress.command_words = 0;
                 auto capture = compute ? scoped_submit_acb(engine, mappings, b, pc, progress.caller, regs)
@@ -488,12 +529,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.saved = true;
                     throw std::runtime_error("scoped_submission_pending_execution");
                 }
-                const auto clock_ticks = [&] {
-                    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
-                    const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
-                    if (progress.stream) progress.stream->clock(tick);
-                    return tick;
-                };
                 const auto descriptor = compute ? regs.rsi : regs.rdi;
                 const auto& words = capture.commands.words;
                 bool release_only = words.size() % 8 == 0;
@@ -501,7 +536,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     release_only = words[i] == 0xc0064900;
                 if (release_only && words.size() >= 8 && words[words.size() - 6] == 0x42000000u)
                     release_only = false; // terminal interrupt requires graphics event delivery
-                if (release_only) {
+                bool deferred = false;
+                if (compute && matches_scoped_volume(capture)) {
+                    if (waiting) throw std::runtime_error("pending_compute_limit");
+                    ScopedVolumeJob job(engine,mappings,shaders,std::move(capture),descriptor,
+                        [&](uint64_t at, uint64_t bytes, bool code) {
+                            return owns_shader_range(engine,mappings,heap,plan,at,bytes,code);
+                        });
+                    if (!advance_volume(job,false)) {
+                        waiting.emplace(std::move(job));
+                        if (progress.stream) progress.stream->defer();
+                        deferred = true;
+                    }
+                } else if (release_only) {
                     progress.retired_releases += execute_scoped_releases(engine, mappings, capture, clock_ticks, descriptor);
                     progress.submission = "release_only";
                 } else if (!compute && !video.fresh_graphics() && ScopedQueueRegisters::matches(capture)) {
@@ -575,9 +622,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;
-                ++progress.retired_submissions;
-                if (!compute) history.retire();
-                if (progress.stream) progress.stream->retire();
+                if (!deferred) {
+                    ++progress.retired_submissions;
+                    if (!compute) history.retire();
+                    if (progress.stream) progress.stream->retire();
+                }
                 value = 0;
             } else if (pc >= web_model_end && pc < extended_end) {
                 const auto& ext = extended_import(pc, b.required.module.value_or(""), nid);
@@ -1096,7 +1145,9 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         try {
             execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish());
         } catch (...) {
-            if (progress.stream) progress.stream->finish();
+            // A pending capture must not hide the execution failure.
+            try { if (progress.stream) progress.stream->finish(); }
+            catch (...) {}
             throw;
         }
         if (progress.stream) progress.stream->finish();

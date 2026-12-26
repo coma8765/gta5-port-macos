@@ -78,7 +78,9 @@ class Writer {
     Order order;
     size_t count{}, length{};
     uint32_t crc{};
-    bool pending{}, seen_graphics{};
+    struct Job { size_t id{}; Word queue{}; };
+    Job pending{}, deferred{};
+    bool seen_graphics{};
 
     void record(std::string line) {
         line += '\n';
@@ -109,7 +111,8 @@ public:
     void submit(const SubmissionCapture& capture, std::span<const Resource> extra = {},
                 std::span<const BufferRange> missing = {}, const OfflineDisplay* display = nullptr,
                 bool fresh_graphics = false) {
-        require(!pending && count < max_events, "invalid_capture_submit");
+        require(!pending.id && count < max_events && (!deferred.id || deferred.queue != capture.queue_id),
+                "invalid_capture_submit");
         if (display) display->validate();
         order.observe(capture.queue_id, capture.sequence);
         auto bytes = encode_submission(capture);
@@ -133,24 +136,38 @@ public:
                    std::to_string(display->mode) + " " + std::to_string(display->pitch) + " " +
                    std::to_string(display->format));
         }
-        ++count;
-        pending = true;
+        pending = {++count, capture.queue_id};
     }
     void suspend(Word queue, Word serial) {
-        require(!pending, "invalid_capture_suspend");
+        require(!pending.id && (!deferred.id || deferred.queue != queue), "invalid_capture_suspend");
         order.observe(queue, serial);
         record("suspend " + std::to_string(queue) + " " + std::to_string(serial));
     }
+    // Preserve the submission's original ID and queue position across work
+    // on another queue. Readers without this ordering model reject the record.
+    void defer() {
+        require(pending.id && !deferred.id, "invalid_capture_defer");
+        record("defer " + std::to_string(pending.id));
+        deferred = pending;
+        pending = {};
+    }
+    void resume() {
+        require(!pending.id && deferred.id, "invalid_capture_resume");
+        record("resume " + std::to_string(deferred.id));
+        pending = deferred;
+        deferred = {};
+    }
     void clock(uint64_t tick) {
-        require(pending, "unexpected_capture_clock");
+        require(pending.id, "unexpected_capture_clock");
         record("clock " + std::to_string(tick));
     }
     void retire() {
-        require(pending, "unexpected_capture_retire");
-        record("retire " + std::to_string(count));
-        pending = false;
+        require(pending.id, "unexpected_capture_retire");
+        record("retire " + std::to_string(pending.id));
+        pending = {};
     }
     void finish() {
+        require(!deferred.id, "pending_deferred_capture");
         record("end " + std::to_string(count) + " " + std::to_string(crc));
         const int status = close(fd);
         fd = -1;

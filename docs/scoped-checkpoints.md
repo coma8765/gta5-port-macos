@@ -252,3 +252,12 @@ Metal path renders batches in issue order. The runtime verifies the physical
 command buffers and live snapshots before committing the final color planes,
 compression metadata, scratch and release labels in one journal. Only then
 can it advance the video slot. A committed flip can still be uniform.
+
+A tagged compute wait can leave one validated volume clear pending. Its
+queue serial and preceding timestamps have been issued, but retirement,
+image stores and completion writes require a matching guest label. Other
+queues may progress independently. Saving while the wait is outstanding
+fails with `checkpoint_pending_compute`. Use an earlier checkpoint and
+choose a later retirement boundary. A second submission on the blocked
+queue cannot overtake it. Stream captures record `defer` and `resume`
+explicitly. The synchronous offline reader rejects those records.

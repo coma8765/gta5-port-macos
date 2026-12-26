@@ -927,6 +927,24 @@ int main() try {
         arrays.commit();
         verify(slab,chain);
         verify(keys,codes);
+        std::copy(chain.begin(),chain.end(),block.begin());
+        const gpu::VolumeClearTarget target{{slab,bytes},{keys,bytes/256}};
+        {
+            ScopedWriteSet stale(*engine,mappings,capture,desc,&combined);
+            stale.stage_volume_clear(target);
+            store(keys,0u);
+            rejected("stale_scoped_write_target", [&] { stale.commit(); });
+            verify(slab,block);
+        }
+        ScopedWriteSet volume(*engine,mappings,capture,desc,&combined);
+        volume.stage_volume_clear(target);
+        check(volume.bytes() == bytes/2 + bytes/256);
+        verify(slab,block);
+        volume.commit();
+        for (size_t off = 0; off < bytes; off += tile)
+            std::fill_n(block.data()+off,tile/2,0);
+        verify(slab,block);
+        verify(keys,std::vector<uint8_t>(bytes/256,0xff));
     }
     check(!engine->began_execution());
     return 0;

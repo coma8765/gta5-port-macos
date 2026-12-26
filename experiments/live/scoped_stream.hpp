@@ -29,6 +29,8 @@ public:
         writer.submit(copy, ranges.overflow, ranges.missing, active, fresh_graphics);
     }
     void suspend(uint32_t serial) { writer.suspend(1, serial); }
+    void defer() { writer.defer(); }
+    void resume() { writer.resume(); }
     void clock(uint64_t tick) { writer.clock(tick); }
     void retire() { writer.retire(); }
     void finish() { writer.finish(); }

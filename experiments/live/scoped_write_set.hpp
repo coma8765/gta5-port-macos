@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/submission.hpp"
+#include "../gpu/volume_clear.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_vm.hpp"
 
@@ -33,7 +34,7 @@ class ScopedWriteSet {
     std::map<uint64_t, size_t> spans;
     std::vector<bool> scratch_nops;
     bool closed{};
-    size_t attachment_bytes{}, dense_bytes{}, mip_bytes{};
+    size_t attachment_bytes{}, dense_bytes{}, mip_bytes{}, volume_bytes{};
 
     static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
         return n && m && (a >= b ? a - b < m : b - a < n);
@@ -94,7 +95,7 @@ class ScopedWriteSet {
     }
     void append(uint64_t address, std::span<const uint8_t> data, bool scratch, bool dense = false) {
         const auto n = data.size();
-        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes + mip_bytes - pending.size())
+        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes + mip_bytes + volume_bytes - pending.size())
             throw std::runtime_error("scoped_write_budget");
         check_target(address, n);
         if (!scratch && overlaps(address, n, commands.address, command_bytes()))
@@ -249,6 +250,29 @@ public:
         begin();
         mip_bytes += codes.size();
         append(keys, codes, false, true);
+    }
+    // Each validated launch has exactly four destinations. Store only
+    // active rows in shared memory. Padding is never copied or replaced.
+    void stage_volume_clear(gpu::VolumeClearTarget target) {
+        begin();
+        constexpr size_t tile = 65536, limit = 4 * (64 * (tile/2) + 16384);
+        gpu::volume_clear_detail::check(target);
+        if (volume_bytes >= limit) throw std::runtime_error("scoped_volume_limit");
+        const auto plane = target.color;
+        const auto chunk = offscreen_chunk(plane.address,plane.bytes);
+        for (size_t n = 0; n < plane.bytes; n += chunk) check_target(plane.address+n,chunk);
+        std::array<uint8_t,tile/2> zero{};
+        gpu::volume_clear_rows(target,[&](gpu::BufferRange row) {
+            if (!closed) begin();
+            if (row.bytes != zero.size()) throw std::runtime_error("invalid_scoped_volume_row");
+            volume_bytes += zero.size();
+            append(row.address,zero,false,true);
+        });
+        begin();
+        std::array<uint8_t,16384> keys;
+        keys.fill(0xff);
+        volume_bytes += keys.size();
+        append(target.keys.address,keys,false,true);
     }
     // Permit one checked display attachment in addition to the ordinary
     // packet budget. Keep the same alias checks and atomic rollback.
