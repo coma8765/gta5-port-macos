@@ -21,6 +21,7 @@
 #include "gpu/indexed_stage_resources.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_sampler_constants.hpp"
+#include "gpu/indexed_sampler_state.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
 #include "native_metal_stage.hpp"
@@ -2846,7 +2847,8 @@ namespace {
 // Explicit host-provided shader packs only. Guest bytes never supply MSL.
 struct IndexedStage {
     StageInput input;
-    StageBindings<8> bindings{};
+    StageBindings<24> bindings{};
+    Word flattened_index{};
     IndexedStageResources resources;
     IndexedMeshResources mesh{};
     std::array<Word,3> local{};
@@ -2996,10 +2998,18 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                 (it->kind == CompiledBindingKind::sampled_image ? @"sampled_image" : @"sampler");
             const auto index = word(b[@"metal_index"]);
             const bool shader_data = it->role == CompiledBindingRole::shader_data;
-            if (![type isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) != (storage && !shader_data))
+            const bool flat = it->role == CompiledBindingRole::flattened_srt;
+            if (![type isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) != (storage && !shader_data && !flat))
                 fail("indexed_translation_slot");
             if (storage) {
-                if (index != (shader_data ? slots.shader_data_index : slots.storage_base))
+                if (flat) {
+                    // The resolver proved the flattened order against the guest table.
+                    if (!layout || !slots.shader_data.empty() || index >= 25 ||
+                        index != slots.storage_base+result.resources.buffers.size() ||
+                        it->guest_descriptor.size() != layout->words)
+                        fail("indexed_srt_slot");
+                    result.flattened_index = index;
+                } else if (index != (shader_data ? slots.shader_data_index : slots.storage_base))
                     fail("indexed_translation_slot");
             } else if (it->kind == CompiledBindingKind::sampled_image) {
                 NSString* shape = slot == base+7 ? @"3d" : slot == base+4 ? @"2d_array" : @"2d";
@@ -3137,11 +3147,13 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         const auto raw = resource_range(layout.address,layout.bytes,memory);
         const bool bgra = layout.format == IndexedMipFormat::bgra8_unorm;
         if (!bgra && !device.supportsBCTextureCompression) fail("unsupported_indexed_bc_device");
-        const auto format = bgra ? MTLPixelFormatBGRA8Unorm :
+        const bool bc1 = layout.format == IndexedMipFormat::bc1_srgb;
+        const auto format = bgra ? MTLPixelFormatBGRA8Unorm : bc1 ? MTLPixelFormatBC1_RGBA_sRGB :
+            layout.format == IndexedMipFormat::bc3_srgb ? MTLPixelFormatBC3_RGBA_sRGB :
             layout.format == IndexedMipFormat::bc5_unorm ? MTLPixelFormatBC5_RGUnorm :
                                                            MTLPixelFormatBC7_RGBAUnorm_sRGB;
         auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-            width:layout.width height:layout.height mipmapped:YES];
+            width:layout.width height:layout.height mipmapped:(layout.levels>1)];
         desc.storageMode = MTLStorageModeShared;
         desc.usage = MTLTextureUsageShaderRead;
         auto texture = [device newTextureWithDescriptor:desc];
@@ -3149,11 +3161,11 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         for (Word i=0; i<layout.levels; ++i) {
             const auto data = indexed_mip_level(layout,raw,i);
             const Word width = std::max(1u,layout.width >> i), height = std::max(1u,layout.height >> i);
-            const size_t row = bgra ? width*4 : ((width+3)/4)*16;
+            const size_t row = bgra ? width*4 : ((width+3)/4)*(bc1 ? 8 : 16);
             [texture replaceRegion:MTLRegionMake2D(0,0,width,height)
                       mipmapLevel:i withBytes:data.data() bytesPerRow:row];
         }
-        mipmapped = true;
+        mipmapped = layout.levels>1;
         return texture;
     }
     if (indexed_unorm_array_control(d[3])) {
@@ -3244,14 +3256,42 @@ static id<MTLTexture> inactive_sampled_2d(id<MTLDevice> device) {
 namespace {
 #include "indexed_geometry_uma.inc"
 
-void bind_indexed_images(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
+// A sampler can be shared by views with different mip counts. The guest
+// selects its filters independently of the number of allocated levels.
+id<MTLSamplerState> indexed_graphics_sampler(id<MTLDevice> device, const std::array<Word,4>& words) {
+    const auto s = indexed_sampler_state(words);
+    auto d = [MTLSamplerDescriptor new];
+    d.sAddressMode = d.tAddressMode = s.wrap ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+    d.rAddressMode = s.r_wrap ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+    d.lodMaxClamp = 4095.f / 256.f;
+    d.minFilter = d.magFilter = s.linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    d.mipFilter = s.mip_linear ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+    d.maxAnisotropy = s.anisotropy;
+    if (s.bias != 0) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0,*)) d.lodBias = s.bias;
+        else fail("unsupported_indexed_lod_bias");
+#else
+        fail("unsupported_indexed_lod_bias");
+#endif
+    }
+    return [device newSamplerStateWithDescriptor:d];
+}
+
+void bind_indexed_descriptors(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
                          const IndexedStage& stage, std::span<const Snapshot> memory, bool vertex) {
     if (stage.resources.images.size() != stage.texture_slots.size() ||
         stage.resources.samplers.size() > indexed_sampler_limit)
         fail("indexed_resource_count");
+    if (!stage.resources.eud.empty()) {
+        if (vertex) [encoder setVertexBytes:stage.resources.eud.data() length:stage.resources.eud.size_bytes()
+                          atIndex:stage.flattened_index];
+        else [encoder setFragmentBytes:stage.resources.eud.data() length:stage.resources.eud.size_bytes()
+                        atIndex:stage.flattened_index];
+    }
     std::vector<id<MTLTexture>> textures;
     std::vector<id<MTLSamplerState>> samplers;
-    std::array<std::optional<bool>,indexed_sampler_limit> mip_usage{};
+    std::array<bool,indexed_sampler_limit> used{};
     for (size_t i=0; i<stage.resources.images.size(); ++i) {
         bool mipmapped = false;
         if (!stage.input.image_active.empty() && !stage.input.image_active[i]) {
@@ -3266,14 +3306,13 @@ void bind_indexed_images(id<MTLDevice> device, id<MTLRenderCommandEncoder> encod
         textures.push_back(texture);
         for (size_t j=0; j<stage.resources.samplers.size(); ++j) {
             if (!(stage.sampler_masks[i] & (uint64_t{1} << j))) continue;
-            if (mip_usage[j] && *mip_usage[j] != mipmapped) fail("indexed_mixed_mip_usage");
-            mip_usage[j] = mipmapped;
+            used[j] = true;
         }
     }
     for (size_t j=0; j<stage.resources.samplers.size(); ++j) {
         const bool active = stage.input.sampler_active.empty() || stage.input.sampler_active[j];
-        if (active != mip_usage[j].has_value()) fail("indexed_unused_sampler");
-        auto sampler = active ? indexed_sampler(device,stage.resources.samplers[j],*mip_usage[j]) :
+        if (active != used[j]) fail("indexed_unused_sampler");
+        auto sampler = active ? indexed_graphics_sampler(device,stage.resources.samplers[j]) :
             [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
         if (!sampler) fail("indexed_sampler_allocation");
         samplers.push_back(sampler);
@@ -3422,8 +3461,11 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                     desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
                 auto layout = [MTLVertexDescriptor vertexDescriptor];
                 std::vector<DrawUpload> streams;
-                // 0 is push data, 1..8 storage and 25 the byte-size table.
-                constexpr size_t first = 9;
+                // Keep the former stream slots for small layouts. An extended
+                // vertex stage may also consume storage and a flat user table.
+                const size_t first = std::max<size_t>(9,vs.bindings.storage_base +
+                    vs.bindings.buffer_count + !vs.resources.eud.empty());
+                if (first > 25 || fetch.streams.size() > 25-first) fail("indexed_vertex_slot_collision");
                 for (const auto& stream : fetch.streams) {
                     const size_t slot = first + streams.size();
                     auto attr = layout.attributes[stream.location];
@@ -3467,8 +3509,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             }
             if (!ps.sampled_only && (!ps.input.module.push_constants.empty() || !ps.input.module.bindings.empty()))
                 bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
-            if (!mesh) bind_indexed_images(device,encoder,vs,memory,true);
-            bind_indexed_images(device,encoder,ps,memory,false);
+            if (!mesh) bind_indexed_descriptors(device,encoder,vs,memory,true);
+            bind_indexed_descriptors(device,encoder,ps,memory,false);
             const auto& r = state.raster;
             [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
             [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
