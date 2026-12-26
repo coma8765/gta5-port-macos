@@ -1,6 +1,14 @@
 add_executable(gpu_decode c1.cpp)
 target_link_libraries(gpu_decode PRIVATE ps5_gpu)
 
+if(BUILD_TESTING)
+    add_executable(gpu_host_timing_test ../../tests/gpu/host_timing.cpp)
+    target_include_directories(gpu_host_timing_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME gpu.host_timing COMMAND gpu_host_timing_test)
+    add_test(NAME gpu.arm_host_time COMMAND "${Python3_EXECUTABLE}" -IB
+        "${PROJECT_SOURCE_DIR}/tests/gpu/test_arm_host_time.py")
+endif()
+
 if(APPLE)
     add_executable(gpu_continuous continuous.mm)
     target_compile_options(gpu_continuous PRIVATE -fobjc-arc)

@@ -277,3 +277,39 @@ The gap between first draw entry and capture is an optimistic opportunity
 for a design that needs that draw. It says nothing about input stability,
 the readiness of earlier fills, or permission to render or publish.
 Recording adds work during capture. Leave it disabled for scored runs.
+
+### Host time with overlapping Metal execution
+
+For a headless Metal diagnostic, add `PS5_EXPERIMENT_ARM_HOST_TIMING=1`
+to both the FEX and native launches. Use the same frame lag, workload and
+sampling settings. Keep the complete stderr log private. Each `RT_FRAME`
+now has a separate `ARM_GPU_SPANS` record. Use the expected final sequence
+from the launch and the first frame of the measurement window.
+
+```sh
+python3 -IB tools/arm_host_time.py "$PRIVATE/stderr.log" --first "$FIRST" --last "$LAST" --rows
+```
+
+The checker reads from frame one, including the predecessor of the chosen
+window. It requires paired ordered markers and a drained final frame. It
+rejects missing or invalid clocks and recomputes the exclusion from the
+recorded spans. Validate inputs, guest state and outputs separately.
+
+* `cpu` is the runtime engine timer, including native entry, handback and
+  fallback. Outer service dispatch and publication are in the host interval.
+* `return_wall` runs from the previous checked guest return to this one.
+  `host` subtracts only verified device execution during a blocked wait.
+  A deferred publication charges that wait to the next return. The final
+  synchronous drain can include both the pending and current submissions.
+* `completion_wall` runs between successive completions, each the later of
+  retirement and guest return. `spacing` subtracts the current publication's
+  exclusion from that interval. Use it to cross-check throughput.
+
+The diagnostic reads [Metal GPU timestamps](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)
+after completion. It brackets system uptime with monotonic samples before
+and after replay. Each span is shortened at both ends by the clock uncertainty.
+Only the union within the interval after both the host join and final commit
+return, ending at worker completion, is excluded. Encoding, commits, gaps
+between buffers, concurrent CPU work, readback and publication remain charged.
+Invalid calibration gives zero credit and invalidates the measurement. Keep
+the unadjusted intervals to assess instrumentation overhead.
