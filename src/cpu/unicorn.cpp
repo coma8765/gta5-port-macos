@@ -281,6 +281,9 @@ protected:
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{}, worker_fences{};
     arm_native::Worker* fence_host{};
+#ifdef PS5_ARM_SERVICE_PROBE
+    uint64_t service_mutations{};
+#endif
     uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
@@ -975,6 +978,9 @@ public:
                           reinterpret_cast<void*>(tail_access), this,
                           tail_end > saved.size() ? tail_end - saved.size() : 0, address + 4095));
         checked.record(address, size, 6);
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
     }
 
     void map(uint64_t address, uint64_t size, unsigned flags) override {
@@ -996,6 +1002,9 @@ public:
             check(uc_mem_map(engine.get(), address, size, prot));
         }
         checked.record(address, size, flags);
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
     }
 
     bool defer_gpu_writes(std::span<const GpuWriteRange> ranges, std::function<void()> callback) override {
@@ -1051,6 +1060,9 @@ public:
         if (checked_gpu_pages) shared_memory->fence_gpu_pages(fenced);
 #endif
         ticket = next_ticket;
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
         retire = std::move(callback);
         return true;
     }
@@ -1066,6 +1078,9 @@ public:
 
 private:
     void retire_gpu_writes() {
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
         std::function<void()> callback;
         callback.swap(retire);
 #ifdef PS5_FEXCORE
@@ -1095,6 +1110,9 @@ public:
     void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
         finish_gpu_writes();
         checked.protect_data(engine.get(), address, size, flags);
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
 #ifdef PS5_FEXCORE
         if (executor) executor->invalidate_jump_pages();
         if (shared_memory) shared_memory->protect(address, size, flags);
@@ -1111,6 +1129,9 @@ public:
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (bytes.empty()) return;
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
         synchronize(address, bytes.size());
         // Host writes can replace guest read-only instructions. Unicorn may
         // retain their old translation even when the byte cache is invalid.
@@ -1696,6 +1717,13 @@ protected:
         return !gpu_failure && !fence_host && lazy && resident && thread < threads.size() &&
                resident == threads[thread].saved.get();
     }
+    bool service_controls(uint32_t& flags, uint32_t& mxcsr) const {
+        // Register-only queries on the matched resident. No guest memory
+        // access, vector materialization, callback or deadline check.
+        constexpr int ids[]{UC_X86_REG_EFLAGS, UC_X86_REG_MXCSR};
+        void* values[]{&flags, &mxcsr};
+        return uc_reg_read_batch(engine.get(), ids, values, 2) == UC_ERR_OK;
+    }
 #endif
     // Loader writes before the first context skip executor invalidation.
     // A checked read under this predicate cannot retire a GPU callback.
@@ -1764,6 +1792,39 @@ class FexEngine final : private Backing, public CheckedEngine
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
     arm_native::Stats stats{};
+#ifdef PS5_ARM_SERVICE_PROBE
+    struct Observation {
+        enum Phase { idle, reading, ready, committed } phase{};
+        Registers paused{};
+        Continuation pre{};
+        unsigned thread{}, reads{};
+        uint64_t mutations{}, ret{};
+        uint32_t flags{}, mxcsr{};
+        struct Operand { uint64_t address, value; size_t size; } operands[3]{};
+        FexExecutor::ServiceBank bank{};
+
+        bool same_trap(const Exit& trap) const {
+            return trap.reason == Reason::service && trap.detail == "int3" && !trap.fault_address &&
+                   trap.trap_pc && paused.rip && trap.trap_pc == paused.rip - 1 &&
+                   !std::memcmp(&paused, &trap.state, sizeof(paused));
+        }
+        bool same_return(const Exit& exit) const {
+            auto expected = paused;
+            expected.rsp += 8;
+            expected.rip = ret;
+            return exit.reason == Reason::stopped && !exit.trap_pc && !exit.fault_address &&
+                   exit.detail.empty() && !std::memcmp(&expected, &exit.state, sizeof(expected));
+        }
+        void record(uint64_t address, std::span<const uint8_t> bytes) {
+            if (phase != reading) return;
+            if (reads >= 3) { phase = idle; return; }
+            auto& op = operands[reads++];
+            op = {address, 0, bytes.size()};
+            std::memcpy(&op.value, bytes.data(), bytes.size());
+        }
+    };
+    mutable Observation observation;
+#endif
 
     // Retirement may publish through guest memory, but the suspended
     // quantum still owns its context and awaits exactly one reply.
@@ -1836,6 +1897,65 @@ public:
         if (!use_hosts || !paused_at_service || !resident_owner(thread)) return {};
         return {true, native.resident_arm_service(), worker_gpu_pending()};
     }
+
+    void begin_observation(unsigned thread, const Exit& trap) const override {
+        auto& o = observation;
+        o.phase = Observation::idle;
+        o.pre = {};
+        if (!use_hosts || !paused_at_service || thread >= first_child || !resident_owner(thread) ||
+            !o.same_trap(trap)) return;
+        o.pre.resident = true;
+        o.pre.gpu_pending = worker_gpu_pending();
+        o.pre.charged = native.service_bank(o.paused.rip, pages.text_epoch(), o.bank);
+        o.thread = thread;
+        o.mutations = service_mutations;
+        o.reads = 0;
+        o.phase = Observation::reading;
+    }
+
+    Continuation observe_service(unsigned thread, const Exit& trap, uint64_t slot, uint64_t ret) const override {
+        auto& o = observation;
+        if (o.phase != Observation::reading) return {};
+        o.phase = Observation::idle;
+        auto pre = o.pre;
+        if (!pre.charged || !paused_at_service || thread != o.thread || !resident_owner(thread) || !o.same_trap(trap) ||
+            o.mutations != service_mutations || o.reads != 3) return pre;
+        const auto& [stack, target, stub] = o.operands;
+        if (stack.address != o.paused.rsp || stack.size != 8 || stack.value != ret ||
+            target.address != slot || target.size != 8 || target.value != trap.trap_pc ||
+            stub.address != trap.trap_pc || stub.size != 2 || stub.value != 0xc3cc) return pre;
+        pre.operands = true;
+        if (!ret || !slot || (stack.address & 15) != 8 || !o.bank.matches_gprs(o.paused) ||
+            (pre.gpu_pending && (!checked_gpu_pages || !pages.has_gpu_fences())) ||
+            !service_controls(o.flags, o.mxcsr)) return pre;
+        static std::atomic<uint64_t> next{1};
+        pre.token = next.fetch_add(1, std::memory_order_relaxed);
+        pre.xmm0 = o.bank.lo[0][0];
+        pre.xmm1 = o.bank.lo[1][0];
+        pre.eligible = true;
+        o.pre = pre;
+        o.ret = ret;
+        o.phase = Observation::ready;
+        return pre;
+    }
+
+    bool verify_service(unsigned thread, const Continuation& pre, const Exit& stopped,
+                        uint64_t result, unsigned bytes) const override {
+        auto& o = observation;
+        const bool committed = o.phase == Observation::committed;
+        o.phase = Observation::idle;
+        if (!committed || thread != o.thread || !resident_owner(thread) || pre != o.pre ||
+            o.mutations != service_mutations || !o.same_return(stopped) || (bytes != 4 && bytes != 8))
+            return false;
+        uint32_t flags, mxcsr;
+        FexExecutor::ServiceBank current;
+        if (!service_controls(flags, mxcsr) || flags != o.flags || mxcsr != o.mxcsr ||
+            !native.service_bank(o.paused.rip, pages.text_epoch(), current)) return false;
+        o.bank.gpr[4] += 8;
+        o.bank.dirty |= 1;
+        std::memcpy(&o.bank.lo[0][0], &result, bytes);
+        return current.matches_gprs(stopped.state) && current == o.bank;
+    }
 #endif
     uint64_t service_text_epoch() const override {
         return use_hosts && service_text_ready() ? pages.text_epoch() : 0;
@@ -1855,6 +1975,9 @@ public:
         const auto* source = pages.lookup(address, size, 4);
         if (!source) return false;
         std::memcpy(bytes.data(), source, size);
+#ifdef PS5_ARM_SERVICE_PROBE
+        observation.record(address, bytes);
+#endif
         return true;
     }
     void release_host(unsigned thread) {
@@ -1873,9 +1996,22 @@ public:
     std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
                                                 uint64_t stop, const Exit& trap) override {
         if (fence_host) return std::nullopt;
+#ifdef PS5_ARM_SERVICE_PROBE
+        auto& o = observation;
+        const bool observed = o.phase == Observation::ready && paused_at_service && thread == o.thread &&
+                              stop == o.ret && o.same_trap(trap) && resident_owner(thread);
+        o.phase = Observation::idle;
+#endif
         paused_at_service = false;
         if (thread >= first_child && hosts.contains(thread)) return std::nullopt;
+#ifdef PS5_ARM_SERVICE_PROBE
+        auto result = CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
+        if (observed && result && budget && unspent() == budget - 1 && o.same_return(*result))
+            o.phase = Observation::committed;
+        return result;
+#else
         return CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
+#endif
     }
 #endif
 #endif
@@ -1883,6 +2019,9 @@ public:
 #ifdef PS5_ARM_NATIVE_HEADER
         reject_fence_reentry();
         paused_at_service = false;
+#ifdef PS5_ARM_SERVICE_PROBE
+        observation.phase = Observation::idle;
+#endif
         if (thread >= first_child) {
             auto it = hosts.find(thread);
             if (it == hosts.end()) return run_owned(thread, budget, limit, stop);
@@ -1926,6 +2065,9 @@ private:
         native.end(budget - unspent(), result.reason == Reason::budget);
 #ifdef PS5_ARM_NATIVE_HEADER
         paused_at_service = result.reason == Reason::service && result.detail == "int3";
+#ifdef PS5_ARM_SERVICE_PROBE
+        if (paused_at_service) observation.paused = result.state;
+#endif
 #endif
 #ifdef PS5_FEX_REPLAY
         replay.finish(pc, result.reason, budget);

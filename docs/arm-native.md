@@ -119,6 +119,36 @@ These are upper bounds for a continuation restricted to those conditions.
 The probe cannot prove a safe return, guard reuse or elapsed savings. Compare
 guest work, outputs and terminal state against a run with the flag unset.
 
+### Check a proposed register-only return
+
+Add `PS5_EXPERIMENT_ARM_SERVICE_SHADOW=1` to the detailed probe launch above.
+The shadow records the existing operand reads on the paused owner. The ordinary
+handler and checked RET still run once. No new guest loads or alternate
+continuation are issued. The arithmetic result comes from the handler, so
+this checks the transition only. Keep this build out of timing comparisons.
+
+For each submission, match the `ARM_SERVICE_SHADOW` frame number to the
+probe. Read the counts in the following order.
+
+* `entered` counts untraced scalar candidates at the stack guard. `guarded`
+  counts those that passed the ordinary caller, binding, frame and budget checks.
+* Deduct `owner_declines`, `charge_declines`, `operand_declines` and
+  `other_declines` from `guarded` to obtain `eligible`. Admission requires
+  a charged native predecessor, the paused owner, the observed stack target,
+  live slot and stub, and a readable register bank. Pending GPU work requires
+  active page fences and successful reads of the specific operands.
+* `eligible` equals `ret_declines` plus `matched` plus `mismatches`.
+  `pending` and `matched_pending` count the GPU-pending subsets of
+  `eligible` and `matched`. A declined checked RET supplies no proof.
+* Require zero mismatches and report coverage against the probe's `math`
+  count. A match checks the published stop, register state, scalar transfers,
+  one tick of RET budget and the expected service and continuation counts.
+  A mismatch is reported without changing guest control flow.
+
+Compare a full replay with a control, including per-frame service counts,
+terminal state and rendered outputs. Matching this observation leaves
+arithmetic accuracy and the safety of any future scheduling change open.
+
 ## What runs where
 
 * Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. When the profile contains an interior entry, a separate cold path handles every instruction boundary of that block. A short budget enters that path with individual access checks and exits exactly at the cut. A guard failure publishes only the completed prefix.

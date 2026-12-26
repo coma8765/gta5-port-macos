@@ -688,6 +688,7 @@ struct FexExecutor::Impl {
     bool lazy_state{}, pending{};
 #ifdef PS5_ARM_SERVICE_PROBE
     bool native_service{};
+    uint64_t service_rip{}, service_epoch{}, service_charges{};
 #endif
     uint16_t live_vectors{}, dirty_vectors{};
     unsigned long long resumes{}, spills{};
@@ -1283,6 +1284,13 @@ struct FexExecutor::Impl {
                 ++r.pc;
                 --r.remaining;
                 ++services;
+#if defined(PS5_ARM_SERVICE_PROBE) && defined(FEXCORE_CHECKED_VEX_V1)
+                if (native_service && r.primary) {
+                    service_rip = r.pc;
+                    service_epoch = memory.text_epoch();
+                    service_charges = initial - r.remaining;
+                }
+#endif
                 return leave(Boundary::service);
             }
             if (!imported) {
@@ -2091,6 +2099,29 @@ void FexExecutor::invalidate() {
 bool FexExecutor::resident_arm_service() const {
     return impl->native_service && impl->pending && impl->live_vectors == 0xffff;
 }
+
+bool FexExecutor::ServiceBank::matches_gprs(const Registers& r) const {
+    // Independent check of overlay's public GPR mapping, plus resident RSP.
+    // RIP and FS belong to the checked context, outside this bank.
+    return gpr[0] == r.rax && gpr[1] == r.rcx && gpr[2] == r.rdx && gpr[4] == r.rsp &&
+           gpr[5] == r.rbp && gpr[6] == r.rsi && gpr[7] == r.rdi && gpr[8] == r.r8 &&
+           gpr[9] == r.r9 && gpr[11] == r.r11;
+}
+
+bool FexExecutor::service_bank(uint64_t rip, uint64_t epoch, ServiceBank& bank) const {
+    const auto& x = *impl;
+    if (!resident_arm_service() || x.service_charges <= 1 || x.service_rip != rip ||
+        x.service_epoch != epoch) return false;
+    const auto& state = x.thread->CurrentFrame->State;
+    static_assert(sizeof(bank.gpr) == sizeof(state.gregs));
+    static_assert(sizeof(bank.lo) <= sizeof(state.xmm.sse.data));
+    static_assert(sizeof(bank.hi) <= sizeof(state.avx_high));
+    std::memcpy(bank.gpr, state.gregs, sizeof(bank.gpr));
+    std::memcpy(bank.lo, state.xmm.sse.data, sizeof(bank.lo));
+    std::memcpy(bank.hi, state.avx_high, sizeof(bank.hi));
+    bank.dirty = x.dirty_vectors;
+    return true;
+}
 #endif
 
 bool FexExecutor::enable_lazy_state() {
@@ -2399,11 +2430,19 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
     return true;
 }
 void FexExecutor::begin() {
+#ifdef PS5_ARM_SERVICE_PROBE
+    impl->service_charges = 0;
+#endif
     impl->before = impl->fallback_calls;
     if (impl->detailed_timing) impl->start = now();
 }
 void FexExecutor::end(uint64_t charged, bool budget) {
     auto& x = *impl;
+#ifdef PS5_ARM_SERVICE_PROBE
+    // Require this primary ARM predecessor plus INT3 to account for the
+    // whole quantum, including any otherwise invisible reference fallback.
+    if (budget || x.service_charges != charged || x.fallback_calls != x.before) x.service_charges = 0;
+#endif
     if (x.detailed_timing) x.elapsed += now() - x.start;
     ++x.dispatches;
     x.total += charged;
@@ -2507,6 +2546,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     auto& x = *impl;
 #ifdef PS5_ARM_SERVICE_PROBE
     x.native_service = false;
+    x.service_charges = 0;
 #endif
     auto& frame = *x.thread->CurrentFrame;
     auto& s = frame.State;
