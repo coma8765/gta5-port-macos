@@ -57,10 +57,27 @@ inline int startup_inventory(const char* source) {
     if (m.elf_type != 0xfe10 || m.relocations.size() != plan.bindings.size())
         throw std::runtime_error("incomplete_scoped_plan");
     std::set<uint32_t> eager, unresolved, data, functions, stops;
+    const auto* flag = std::getenv("PS5_IMPORT_REPORT");
+    const bool report = flag && std::string_view(flag) == "1";
     size_t deferred = 0, rejected = 0, bound = 0;
     for (size_t i = 0; i < m.relocations.size(); ++i) {
         const auto& r = m.relocations[i];
         const auto& b = plan.bindings[i];
+        if (report && r.symbol) {
+            for (const auto& ref : imports.symbols) {
+                if (ref.symbol_index != r.symbol) continue;
+                auto& mod = imports.modules.at(ref.module);
+                auto& lib = imports.libraries.at(ref.library);
+                const bool terminal = std::ranges::any_of(scoped_calls, [&](auto c) {
+                    return c.terminal && c.pc == b.value;
+                });
+                std::cerr << "IMPORT " << r.symbol << ' ' << mod.dependency << ' ' << lib.name
+                          << ' ' << ref.nid << ' ' << unsigned(ref.type) << ' '
+                          << (b.deferred ? "deferred" : terminal ? "terminal" :
+                              b.decision == BindingDecision::bound ? "bound" : "rejected")
+                          << ' ' << mod.version << ' ' << lib.version << '\n';
+            }
+        }
         if (b.decision == BindingDecision::rejected) ++rejected;
         if (b.deferred) ++deferred;
         if (!r.symbol || r.symbol >= m.symbols.size() || m.symbols[r.symbol].section ||

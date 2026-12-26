@@ -190,6 +190,16 @@ std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
     std::set<Pair> selected;
     std::set<uint64_t> addresses;
     for (const auto& dep : catalog) {
+        if (dep.allow_unused && !requested.contains({dep.dependency, dep.library}) &&
+            (dep.startup == NativeStartup::stateless || dep.startup == NativeStartup::offline_lazy)) {
+            // Both IDs must be unused. A reference that pairs either ID
+            // with a different partner still fails qualify_offline.
+            NativeDependency declaration{dep.dependency, dep.module, dep.library, dep.module_bits,
+                                         dep.library_bits, dep.abi, NativeStartup::offline_unused, {}};
+            if (auto error = qualify_offline(declaration, imports, catalog, observed, stateless); !error.empty())
+                return error;
+            continue;
+        }
         if (dep.startup == NativeStartup::offline_lazy || dep.startup == NativeStartup::offline_unused) {
             if (auto error = qualify_offline(dep, imports, catalog, observed, stateless); !error.empty())
                 return error;

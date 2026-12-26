@@ -44,15 +44,18 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto on_exit = import(2, "8G2LB+A3rzg");
     const auto missing = import(3, "BBBBBBBBBBB");
     const auto create = import(4, "6UgtwV+0zb4", true);
+    const bool archive = mode == "archive";
+    const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
+    const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
-    elf.put(0x7804, 5u);
+    elf.put(0x7804, archive ? 7u : 5u);
     const auto libc = text("libc");
     const auto kernel = text("libkernel");
     const uint64_t tags[]{
         1, text("libc.prx"), 0x61000045, (257ull << 32) + libc, 0x61000049, (0x30001ull << 32) + libc,
         1, text("libkernel.prx"), 0x61000045, (0x10101ull << 32) + kernel, 0x61000049, (0x20001ull << 32) + kernel,
         12, init, 5, 0x7000, 10, name, 6, 0x7400, 11, 24, 4, 0x7800,
-        23, 0x9000, 2, 4 * 24, 20, 7, 0, 0
+        23, 0x9000, 2, (archive ? 6ull : 4ull) * 24, 20, 7, 0, 0
     };
     std::memcpy(elf.bytes.data() + 0x8000, tags, sizeof(tags));
     elf.segment(2, 0, 0x8000, sizeof(tags), sizeof(tags));
@@ -78,6 +81,20 @@ Elf app(uint32_t iterations, std::string_view mode) {
     call(init);
     elf.bytes[init] = 0xc3;
 
+    if (archive) {
+        constexpr char path[] = "/app0/appdata0.rpf";
+        std::memcpy(elf.bytes.data() + 0x4200, path, sizeof(path));
+        emit({0x48, 0x8d, 0x3d}); displacement(0x4200); // rdi = path
+        emit({0x31, 0xf6, 0x31, 0xd2});
+        call(open_file);
+        emit({0x89, 0xc7, 0x48, 0x8d, 0x35}); displacement(0x4300);
+        emit({0xba, 4, 0, 0, 0, 0xb9, 37, 0, 0, 0}); // four bytes at offset 37
+        call(pread_file);
+        // Report guest-observed bytes and returned count at the known stop.
+        emit({0x89, 0xc6, 0x8b, 0x3d}); displacement(0x4300);
+        call(missing);
+        return elf;
+    }
     if (mode == "worker") {
         // Null output and entry. The kernel provider returns EINVAL.
         emit({0x31, 0xff, 0x31, 0xf6, 0x31, 0xd2});
@@ -112,7 +129,7 @@ void write_image(const std::filesystem::path& path, const Elf& image) {
 int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
-    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault") return 2;
+    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

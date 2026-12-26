@@ -1,5 +1,7 @@
 #pragma once
 
+#include "services/archive_probe.hpp"
+
 #include "content/internal.hpp"
 #include "services/scoped_file_meta.hpp"
 
@@ -157,7 +159,9 @@ class ScopedApr {
         catch (const std::runtime_error&) { return 5; }
         if (data.size() != count) return 5;
         data.resize(read.size, 0); // _readFile zero-fills only the EOF suffix.
-        return memory.write(read.destination, data) == cpu::CopyResult::ok ? 0 : 14;
+        if (memory.write(read.destination, data) != cpu::CopyResult::ok) return 14;
+        archive_probe(memory, file.name, read.offset, read.destination, std::span(data).first(count));
+        return 0;
     }
 
     // _submitGuest / _submit. Serialized synchronous completion, so priority

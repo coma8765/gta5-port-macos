@@ -14,6 +14,28 @@ supplies missing `PS5_FEX_CONTINUOUS=1` and `PS5_FEX_PRIMARY=1` settings,
 respects explicit overrides and avoids adding primary mode during coverage.
 It does not enable the optional restored experiments.
 
+## Scoped ARM64 startup
+
+Scoped mode defaults to Unicorn. On a checked Apple silicon Release build,
+compare fresh processes using the same application tree.
+
+```sh
+build/ps5_live "$GAME" --execute-scoped --unicorn --validate-runtime
+build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtime
+ctest --test-dir build -R '^runtime[.]scoped_fex$' --output-on-failure
+```
+
+The FEX selector requires the checked continuous primary frontend and keeps
+Unicorn fallback. Conflicting continuous, primary, coverage or offline native
+settings fail before execution. Check stderr for `CPU_BACKEND fexcore` and a
+positive `native_instructions` value in `FEX_STATS`. Engine construction alone
+does not prove native retirement. The generated test compares the terminal
+import, service counts and retained call history against Unicorn.
+
+Use Unicorn for checkpoint save, load and observation. The FEX engine does
+not support the checkpoint wire format or scoped data unmapping. Treat
+`unsupported_data_unmap` as a stop and compare with a fresh Unicorn run.
+
 ## Build and selection
 
 Use the normal Release CPU prerequisites and the same private collector as

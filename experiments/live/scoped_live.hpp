@@ -11,12 +11,19 @@ struct Checkpoints {
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
-    bool extended_mappings{}, validate_runtime{};
+    bool extended_mappings{}, validate_runtime{}, fexcore{};
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, char** argv) {
+        bool selected = false;
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
+            if (flag == "--experimental-fexcore" || flag == "--unicorn") {
+                if (selected) return false;
+                selected = true;
+                fexcore = flag == "--experimental-fexcore";
+                continue;
+            }
             if (flag == "--validate-runtime" && !validate_runtime) { validate_runtime = true; continue; }
             if (flag == "--extended-mappings") {
                 if (extended_mappings) return false;
@@ -45,6 +52,8 @@ struct Checkpoints {
                 else return false;
             }
         }
+        // The archive wire format only covers the Unicorn engine.
+        if (fexcore && enabled()) return false;
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };

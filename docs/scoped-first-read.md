@@ -1,0 +1,33 @@
+# Scoped ARM64 integration
+
+Use an Apple silicon Release build with testing, checked FEXCore and Unicorn enabled. Follow the dependency setup in README.md and docs/fexcore.md. The tested build used Apple Clang 21 and the macOS 26.5 SDK. Use a fresh build directory. Set GAME to a private directory containing source/eboot.bin, source/sce_module and app0/sce_sys/param.json. The split view exposes only the two module paths from source. Asset lookups go to app0. Existing flat applications retain their layout.
+
+```sh
+cmake --build build -j 8 --target ps5_live ps5_inventory_probe content_split_test scoped_validation_fixture native_objects_test scoped_entry_test scoped_providers_test fallback_files_test scoped_apr_test
+ctest --test-dir build -R '^(content.split|loader_plan|runtime.scoped_(archive|entry|validation_live|fex|providers)|services.(native_objects|fallback_files|scoped_apr))$' --output-on-failure
+```
+
+The generated archive guest opens a file, requests four bytes at offset 37, and returns the loaded word and byte count as arguments to an intentional terminal call. Tests change the payload and check EOF on both backends. The optional sample run stages only the first 128 bytes of appdata0.rpf in a temporary directory. That test still runs generated guest code.
+
+```sh
+build/content_split_test "$GAME"
+python3 tests/runtime/scoped_archive.py build/ps5_live build/scoped_validation_fixture "$GAME"
+build/ps5_inventory_probe --startup "$GAME"
+python3 tools/scoped_first_read.py build "$GAME"
+```
+
+The final command runs the actual executable once on Unicorn and twice on checked FEXCore. It requires native instruction retirement and matching first verified archive ranges. It exits with status 1 if no verified read occurs. The private game check is separate from CTest. Keep logs private.
+
+For one diagnostic run use the command below. Scoped FEX requires fresh execution. Checkpoint operations and data unmapping still require Unicorn.
+
+```sh
+PS5_VERIFY_ARCHIVE_READ=1 build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtime
+```
+
+The opt-in check compares guest memory with nonempty .rpf data copied by kernel read/pread, buffered stdio or APR. It excludes EOF padding and loader reads. A readback failure is diagnostic and does not change the service result. Matching offsets and lengths alone cannot identify the file. No graphics or playability claim follows from the check.
+
+## Private diagnostics
+
+Set `PS5_IMPORT_REPORT=1` for `ps5_inventory_probe --startup` to emit import records on stderr. Each record gives the symbol index, module, library, identifier, type, binding state and two version words. The normal JSON result stays on stdout.
+
+Set `PS5_SERVICE_TIMING=1` for `ps5_live --execute-scoped` to log service attempts on stderr. A `SERVICE_NS` line contains the prior completed count, indexed flips, module, identifier, handler thread CPU nanoseconds and completion flag. The timer includes service validation and excludes guest execution, waiting and printing the log line. Timing perturbs short calls. A failed or deferred call measures only the attempted dispatch. Keep both diagnostics disabled for ordinary runs.

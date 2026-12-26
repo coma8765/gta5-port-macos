@@ -30,4 +30,32 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
     for (auto name : {"libSceIme", "libSceRandom", "libSceContentExport"})
         add(name, name, name, 0x101, NativeStartup::offline_unused);
 }
+
+// Additional scoped declarations with no host implementation. A referenced
+// function must be lazy and still stops at its unresolved trap. Keep these
+// separate from the original, stricter offline inventory.
+inline void extend_scoped_dependencies(loader::LinkOptions& options) {
+    using loader::NativeStartup;
+    for (auto& dep : options.native_dependencies) {
+        if (dep.dependency == "libSceMouse.prx") dep.allow_unused = true;
+        if (dep.startup == NativeStartup::offline_unused &&
+            (dep.module == "libSceIme" || dep.module == "libSceRandom" || dep.module == "libSceContentExport")) {
+            dep.startup = NativeStartup::offline_lazy;
+            dep.allow_unused = true;
+        }
+    }
+    auto add = [&](std::string file, std::string module, std::string library,
+                   uint16_t version = 0x101, NativeStartup policy = NativeStartup::offline_lazy) {
+        options.native_dependencies.push_back({file + ".prx", std::move(module), std::move(library),
+                                               version, 1, 0x209, policy, {}});
+    };
+    add("libScePsml_debug", "libScePsml", "libScePsml_mfsr2");
+    add("libSceFont-module", "libSceFont", "libSceFont");
+    add("libSceContentSearch", "libSceContentSearch", "libSceContentSearch", 0x100);
+    for (auto name : {"libSceVoice", "libSceContentDelete", "libSceSigninDialog", "libSceSharePlay",
+                      "libSceNpEntitlementAccess", "libSceTextToSpeech2"})
+        add(name, name, name);
+    for (auto name : {"libSceRazorCpu", "libSceNpUtility"})
+        add(name, name, name, 0x101, NativeStartup::offline_unused);
+}
 }

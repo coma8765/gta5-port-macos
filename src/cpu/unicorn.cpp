@@ -2020,7 +2020,7 @@ void enable_native_instruction_guard(Engine& engine) {
 }
 
 void enable_scoped_vdivss(Engine& engine) {
-    dynamic_cast<Unicorn&>(engine).enable_scoped_vdivss();
+    dynamic_cast<CheckedEngine&>(engine).enable_scoped_vdivss();
 }
 
 #ifdef PS5_FEXCORE

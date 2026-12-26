@@ -21,6 +21,8 @@ struct Tree {
     virtual std::optional<Entry> stat(std::string_view path) const = 0;
     virtual Bytes read(std::string_view path, uint64_t offset, size_t length) const = 0;
 };
+// Ordinary app directories take precedence. For a split install, open
+// its parent to expose source/{eboot.bin,sce_module} alongside app0/*.
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path&);
 
 // Pin a regular image across multiple reads. Metadata and path identity must

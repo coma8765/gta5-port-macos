@@ -76,6 +76,12 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_validation_live.py"
         "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
     set_tests_properties(runtime.scoped_validation_live PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+    if(PS5_FEXCORE AND frontend)
+        add_test(NAME runtime.scoped_fex COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_fex.py"
+            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+        set_tests_properties(runtime.scoped_fex PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 420)
+    endif()
 
     add_executable(scoped_providers_test tests/runtime/scoped_providers.cpp)
     target_include_directories(scoped_providers_test PRIVATE experiments/live)
@@ -243,4 +249,11 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/inventory.py")
     add_test(NAME runtime.inventory_compare COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/inventory_compare.py" "$<TARGET_FILE:ps5_inventory_probe>" "${FIXTURE_LLVM}")
+endif()
+
+if(TARGET scoped_validation_fixture AND PS5_FEXCORE AND PS5_FEX_CHECKED_IR)
+    add_test(NAME runtime.scoped_archive COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_archive.py"
+        "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>")
+    set_tests_properties(runtime.scoped_archive PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
 endif()

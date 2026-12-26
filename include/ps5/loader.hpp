@@ -51,6 +51,9 @@ struct NativeDependency {
     uint16_t module_bits{}, library_bits{}, abi{};
     NativeStartup startup{NativeStartup::unknown};
     std::vector<NativeExport> exports;
+    // Scoped only. An unreferenced declaration may instead pass the exact
+    // offline_unused proof. No exports are offered along that path.
+    bool allow_unused{};
 };
 
 struct LinkOptions {

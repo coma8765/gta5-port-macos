@@ -167,9 +167,11 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
     };
     std::map<std::string_view, uint64_t> source;
     std::map<uint64_t, size_t> mapped;
-    for (auto [nid, size, kind] : specs) {
+    auto install = [&](Spec spec, bool optional = false) {
+        auto [nid, size, kind] = spec;
         const auto name = std::string(nid) + "#D#A";
         auto it = std::ranges::find(m.symbols, name, &loader::Symbol::name);
+        if (optional && it == m.symbols.end()) return;
         check(it != m.symbols.end() && it->section && it->section < 0xff00 &&
               (it->info == 0x11 || it->info == 0x21) && it->visibility == 3 && it->size == size &&
               !(it->value % std::min(8u, size)) &&
@@ -187,7 +189,8 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
         objects.push_back({nid, loader::SymbolKind::data, base + dest});
         verified.push_back(base + dest);
         sizes.emplace(base + dest, size);
-    }
+    };
+    for (auto spec : specs) install(spec);
 
     // Only class and single-inheritance type descriptors are supported.
     // Their address points follow offset-to-top and typeinfo (two words).
@@ -255,5 +258,9 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
             }
         }
     }
+    // Some libc revisions also export this 8-byte writable BSS object.
+    // Append it after the stream buffers so existing guest addresses stay
+    // stable. Absence supplies no provider. Malformed definitions still fail.
+    install({"VmqsS6auJzo", 8, zero}, true);
 }
 }
