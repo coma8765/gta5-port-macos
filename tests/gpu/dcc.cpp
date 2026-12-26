@@ -179,6 +179,68 @@ void sampling() {
     reject("invalid_dcc_output", [&] { dcc_output_keys(layout, {color, data}); });
 }
 
+void rgba16_capture() {
+    constexpr Word width = 132, height = 67, depth = 5;
+    constexpr size_t slice = 2 * 2 * 65536; // 128 by 64 texels per thin block
+    constexpr Address end = Address{1} << 48;
+    auto image = [](Address base, Address keys) {
+        auto d = descriptor(width, height, keys);
+        d[0] = Word(base >> 8);
+        d[1] = Word(base >> 40) | (71u << 20) | ((width - 1) << 30);
+        d[3] = 0xa1b00fac;
+        d[4] = depth - 1;
+        return d;
+    };
+    auto verify = [](DccCaptureRanges r, size_t bytes) {
+        check(r.address == color && r.bytes == bytes &&
+              r.key_address == metadata && r.key_bytes == bytes / 256);
+    };
+    auto d = image(color,metadata);
+    verify(rgba16_dcc_sample_ranges(d), slice * depth);
+    d[3] = 0x91b00fac;
+    reject("unsupported_rgba16_sample", [&] { rgba16_dcc_sample_ranges(d); });
+    d[4] = 0;
+    verify(rgba16_dcc_sample_ranges(d), slice);
+    d = image(color,metadata);
+    for (auto [i,bits] : std::map<Word,Word>{{1,1u<<20},{2,1u<<12},{3,1},{4,1u<<16},{5,1},{6,1u<<21}}) {
+        d[i] ^= bits;
+        reject("unsupported_rgba16_sample", [&] { rgba16_dcc_sample_ranges(d); });
+        d[i] ^= bits;
+    }
+    // A valid first slice does not prove the remaining slices or their keys.
+    reject("invalid_dcc_range", [&] { rgba16_dcc_sample_ranges(image(color,color+slice)); });
+    reject("buffer_overflow", [&] { rgba16_dcc_sample_ranges(image(end-slice,metadata)); });
+    reject("buffer_overflow", [&] { rgba16_dcc_sample_ranges(image(color,end-4096)); });
+
+    constexpr Word slot = 3, stride = slot * 15;
+    std::map<Word,Word> cx{
+        {0x318+stride, Word(color >> 8)}, {0x390+slot, Word(color >> 40)},
+        {0x31b+stride, (depth-1)<<13}, {0x31c+stride, 0x10040730}, {0x31d+stride, 0},
+        {0x31e + stride, 0x180028}, {0x3b0+slot, ((width-1)<<14) | (height-1)},
+        {0x3b8+slot, 0x4ec6c000 | (depth-1)}, {0x325+stride, Word(metadata >> 8)},
+        {0x3a8+slot, Word(metadata >> 40)}
+    };
+    auto get = [&](Word reg) -> std::optional<Word> {
+        if (auto it = cx.find(reg); it != cx.end()) return it->second;
+        return {};
+    };
+    auto target = [&] { return rgba16_dcc_volume_ranges(get,slot); };
+    verify(target(), slice * depth);
+    cx[0x31b+stride] = depth << 13; // end clamped to actual volume depth
+    verify(target(), slice * depth);
+    for (Word view : {(depth-2)<<13, (depth<<13)|1, (depth<<13)|(1u<<26), (depth<<13)|(1u<<31)}) {
+        cx[0x31b+stride] = view;
+        reject("unsupported_rgba16_volume", target);
+    }
+    cx[0x31b+stride] = (depth-1)<<13;
+    cx[0x3b0+slot] |= 1u << 28;
+    reject("unsupported_rgba16_volume", target);
+    cx[0x3b0+slot] ^= 1u << 28;
+    cx[0x325+stride] = Word((color+slice) >> 8);
+    cx[0x3a8+slot] = Word(color >> 40);
+    reject("invalid_dcc_range", target);
+}
+
 void materialization() {
     const auto layout = dcc_sampled_layout(descriptor(129, 128, metadata));
     check(layout.bytes == 2 * 65536 && layout.key_bytes == 4096);
@@ -292,6 +354,7 @@ int main() {
     copy_destinations();
     linear();
     sampling();
+    rgba16_capture();
     materialization();
     target();
 }

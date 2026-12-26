@@ -179,6 +179,31 @@ int main() try {
         plane(target,65536,62);
         plane(source_keys,4096,0x40);
         plane(target_keys,4096,0xff);
+        {
+            auto volume = make({0xc0087600,0xc,texture>>8,71u<<20,0,0xa1b00fac,1,0x700000,
+                                0x6b0000,source_keys>>16, 0xc0016900,0x318,(large+0x40000)>>8,
+                                0xc0046900,0x31b,2u<<13,0x10040730,0,0x180028,
+                                0xc0016900,0x325,target_keys>>8,0xc0016900,0x390,0,
+                                0xc0016900,0x3a8,0,0xc0016900,0x3b0,0,0xc0016900,0x3b8,0x4ec6c001,
+                                0xc0012d00,3,2});
+            const auto out = capture_resources(*engine,mappings,volume,shaders);
+            check(out.missing.empty() && out.overflow.empty() && volume.resources.size() == 4);
+            for (auto [at,size] : std::array<std::pair<uint32_t,size_t>,4>{{
+                     {texture,131072},{large+0x40000,131072},{source_keys,512},{target_keys,512}}}) {
+                auto it = std::ranges::find(volume.resources,at,&gpu::Resource::address);
+                check(it != volume.resources.end() && it->bytes.size() == size);
+            }
+            auto partial = make({0xc0047600,0xc,texture>>8,71u<<20,0,0xa1b00fac,
+                                 0xc0012d00,3,2});
+            auto absent = capture_resources(*engine,mappings,partial,shaders);
+            check(absent.missing.size() == 1 && absent.missing.front().address == texture);
+            volume.resources.clear();
+            auto& words = volume.commands.words;
+            *std::ranges::find(words,0x390u) = 0x391; // missing high word for slot zero
+            absent = capture_resources(*engine,mappings,volume,shaders);
+            check(absent.missing.size() == 1 && absent.missing.front().address == large+0x40000);
+
+        }
 
         // The tiled extent can cross a remap boundary. A gap or a
         // non-visible mapping still fails the whole observation.

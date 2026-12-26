@@ -67,6 +67,53 @@ struct DccCaptureRanges {
     std::size_t key_bytes;
 };
 
+// AnyPS5 TextureTiling.cpp ComputeMipLayout and DccMetadata.cpp:
+// single-level R64KBX volumes use independent thin slices. These ranges
+// authorize neither a 2D reinterpretation nor compressed writeback.
+inline DccCaptureRanges rgba16_dcc_planes(Address base, Address keys, Word width, Word height, Word depth) {
+    const auto slice = color_tiles(base,width,height,TiledPixelFormat::rgba16_float);
+    const auto bytes = Address(slice.size) * depth;
+    check_resource_range(base,bytes);
+    const auto key_bytes = bytes / 256;
+    check_resource_range(keys,key_bytes);
+    if (!keys || (keys < base + bytes && base < keys + key_bytes))
+        throw Error{"invalid_dcc_range",0,keys,key_bytes};
+    return {base,bytes,keys,key_bytes};
+}
+
+inline DccCaptureRanges rgba16_dcc_sample_ranges(std::span<const Word,8> d) {
+    const bool volume = d[3] == 0xa1b00fac;
+    if ((d[1] & ~0xc00000ffu) != (71u<<20) || (d[2] & ~0x0fffcfffu) ||
+        (!volume && d[3] != 0x91b00fac) || d[4] > (volume ? 0x1fffu : 0u) ||
+        d[5] != 0x700000 || (d[6] & 0xffffff) != 0x6b0000)
+        throw Error{"unsupported_rgba16_sample",0};
+    return rgba16_dcc_planes((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
+        (Address(d[7]) << 16) | (Address(d[6] >> 24) << 8),
+        1 + (d[1] >> 30) + ((d[2] & 4095) << 2),1 + (d[2] >> 14),1 + d[4]);
+}
+
+inline DccCaptureRanges rgba16_dcc_volume_ranges(auto&& get, Word slot) {
+    if (slot >= 8) throw Error{"invalid_dcc_slot",0};
+    auto read = [&](Word reg) {
+        const auto value = get(reg);
+        if (!value) throw Error{"missing_dcc_register",0};
+        return *value;
+    };
+    const Word stride = 15 * slot;
+    const auto mode = read(0x3b8 + slot), dims = read(0x3b0 + slot);
+    const auto view = read(0x31b + stride), depth = (mode & 0x1fffu) + 1;
+    const auto high = read(0x390 + slot), key_high = read(0x3a8 + slot);
+    // State.cpp clamps the inclusive last slice to the volume depth.
+    // Only full views from slice zero at mip zero are supported here.
+    if ((mode & ~0x1fffu) != 0x4ec6c000 || dims >> 28 || high > 255 || key_high > 255 ||
+        (view & ~0x03ffe000u) || (view >> 13) + 1 < depth ||
+        read(0x31c + stride) != 0x10040730 || read(0x31d + stride) || read(0x31e + stride) != 0x180028)
+        throw Error{"unsupported_rgba16_volume",0};
+    return rgba16_dcc_planes((Address(high)<<40) | (Address(read(0x318 + stride))<<8),
+        (Address(key_high)<<40) | (Address(read(0x325 + stride))<<8),
+        1 + (dims >> 14),1 + (dims & 16383),depth);
+}
+
 inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
     if (slot >= 8) throw Error{"invalid_dcc_slot", 0};
     const Word stride = 15 * slot;

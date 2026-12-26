@@ -312,7 +312,17 @@ class Snapshotter {
     // AnyPS5 TextureTiling.cpp, DescribeSurface and ComputeThickLayout.
     // Only the byte extent is inferred. Selectors do not change allocation
     // size, and capturing a view does not imply renderer format support.
+    void half_float_planes(std::span<const Word,8> image) {
+        gpu::DccCaptureRanges ranges;
+        try { ranges = gpu::rgba16_dcc_sample_ranges(image); }
+        catch (const gpu::Error&) { return missing((pointer(image)<<8) & 0xffffffffffffull,4); }
+        fetch(ranges.key_address,ranges.key_bytes);
+        fetch(ranges.address,ranges.bytes,Source::color_plane);
+    }
+
     void storage_image(Words image) {
+        if (image[3] == 0xa1b00fac && (image[6] || image[7]))
+            return half_float_planes(image.first<8>());
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
         const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
         const Word height = 1 + ((image[2] >> 14) & 0x3fff);
@@ -410,6 +420,8 @@ class Snapshotter {
     }
 
     void sampled_tiles(std::span<const Word,8> image) {
+        if (((image[1] >> 20) & 511) == 71 && (image[6] || image[7]))
+            return half_float_planes(image);
         std::optional<gpu::DccLayout> packed;
         std::optional<gpu::TiledSurface> plain;
         try {
@@ -479,7 +491,7 @@ class Snapshotter {
             if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
             else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
             else if (d[3] == 0x90000fac) linear_image(d);
-            else if (d[3] == 0x90900f2e) storage_image(d);
+            else if (d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
             else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c) sampled_tiles(d.first<8>());
         }
     }
@@ -607,6 +619,14 @@ class Snapshotter {
                 const auto desc = at<4>(state.sh, bank + i);
                 if (!desc) continue;
                 auto& d = *desc;
+                // Require the full declared image before resolving either plane.
+                // Registers outside the live bank and EUD pointers are not descriptors.
+                if ((d[3] == 0xa1b00fac || d[3] == 0x91b00fac) &&
+                    ((d[1] >> 20) & 511) == 71 && i+8 <= bound && !overlaps_pointer(8) &&
+                    !image_words()) {
+                    missing((pointer(d) << 8) & 0xffffffffffffull,4);
+                    continue;
+                }
                 const auto stride = d[1] >> 16;
                 const auto address = pointer(d) & 0xffffffffffffull;
                 // A registered indexed vertex program may load an entire
@@ -703,20 +723,31 @@ class Snapshotter {
             auto hi = at<1>(state.cx, 0x390 + i);
             auto info = at<1>(state.cx, 0x31c + i*15);
             auto dims = at<1>(state.cx, 0x3b0 + i);
+            const auto mode = at<1>(state.cx, 0x3b8 + i);
+            const auto read_cx = [&](Word reg) -> std::optional<Word> {
+                if (const auto value = at<1>(state.cx, reg)) return value->front();
+                return {};
+            };
+            if (base && info && info->front() && mode && (mode->front() & ~0x1fffu) == 0x4ec6c000) {
+                gpu::DccCaptureRanges ranges;
+                try { ranges = gpu::rgba16_dcc_volume_ranges(read_cx,i); }
+                catch (const gpu::Error&) {
+                    missing((Address(base->front()) << 8) | (hi ? Address(hi->front() & 255) << 40 : 0),4);
+                    continue;
+                }
+                fetch(ranges.key_address,ranges.key_bytes);
+                fetch(ranges.address,ranges.bytes,Source::color_plane);
+                continue;
+            }
             if (!base || !hi || !info || !dims || hi->front() > 255 || dims->front() >> 28) continue;
             Address target = (Address(base->front()) << 8) | (Address(hi->front()) << 40);
             if (!target || !info->front()) continue;
-            const auto mode = at<1>(state.cx, 0x3b8 + i);
             const Word width = 1 + (dims->front() >> 14);
             const Word height = 1 + (dims->front() & 16383);
             if (mode && mode->front() == 0x09000000 && info->front() == 0x8028 && !(width % 64)) {
                 fetch(target, Address(width)*height*4);
                 continue;
             }
-            const auto read_cx = [&](Word reg) -> std::optional<Word> {
-                if (const auto value = at<1>(state.cx, reg)) return value->front();
-                return {};
-            };
             if (mode && mode->front() == 0x4dc00000 &&
                 (info->front() == 0x8828 || info->front() == 0x40714)) {
                 gpu::LinearColor layout;
