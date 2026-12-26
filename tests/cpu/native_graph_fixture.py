@@ -5,6 +5,7 @@ import sys
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'tools'))
 import arm_native as arm
+import native_graph
 from native_graph import Graph, Block
 
 
@@ -107,6 +108,10 @@ PROGRAMS = [
      (32, rip(13, 32, '4c8b0d', DATA+4094) + ' eb17'),
      (64, rip(13, 64, 'c57b1005', DATA+8184) + ' eb16'),
      (96, rip(13, 96, '488b1d', DATA+8192) + ' eb17')],
+    # 72 blocks. ADD, spill, reload and jump back after crossing the old
+    # graph limit. Only the offset dispatcher gets the expanded graph.
+    [(0, 'eb00'*70 + '01d0 48894424f8 eb00 488b5424f8 e9' +
+      (-159).to_bytes(4, 'little', signed=True).hex())],
 ]
 
 
@@ -127,6 +132,8 @@ def program():
     for j in range(len(PROGRAMS)):
         start = BASE + 256*j
         pcs = [pc for pc in blocks if start <= pc < start+256]
+        if j == 14:
+            continue
         nodes = []
         for pc in pcs:
             seq = blocks[pc]
@@ -154,6 +161,10 @@ def program():
 
 def generate(folder):
     image, blocks, spans, observed, graphs = program()
+    ring_pcs = [pc for pc in blocks if BASE+14*256 <= pc < BASE+15*256]
+    ring, = native_graph.select(blocks, spans, ring_pcs*4, arm.continuations(blocks), expanded=True)
+    if ring.roots != tuple(range(16)) or len(ring.nodes) != 72:
+        raise ValueError('missing expanded ring')
     # Deterministic cancellation after the Nth admitted block, before the
     # following guard. Only the synthetic copies receive this test hook.
     source = (root / 'src/cpu/arm_native.cpp').read_text()
@@ -163,10 +174,10 @@ def generate(folder):
     source = source.replace(hook, hook + '''
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
-    for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs), ('offset', graphs)]:
+    for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs), ('offset', graphs+[ring])]:
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
-                                    offsets={} if name == 'offset' else None))
+                                    offsets={} if name == 'offset' else None, expanded_graphs=name == 'offset'))
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
         marker = 'm.publish_scalar(8, scalar)'

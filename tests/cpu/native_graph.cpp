@@ -262,6 +262,30 @@ void exercise(Runner run) {
     require(s == seed(0), "stale text");
 }
 
+void expanded_paths() {
+    const auto start = seed(14);
+    // The first 70 jumps reach ADD, store, jump, load and a back edge.
+    // All 16 external roots must actually enter the same expanded body.
+    for (unsigned entry = 0; entry < 16; ++entry) {
+        auto s = start;
+        s.pc += 2*entry;
+        const auto stats = offset(s,{.budget=75u-entry});
+        require(stats.regions == 1 && stats.steps == 75u-entry && stats.blocks == 72u-entry &&
+                s.pc == start.pc && s.retired == stats.steps && s.blocks == stats.blocks &&
+                s.r[0] == 0x1234567b && s.r[2] == s.r[0] && word(s,sp-8) == s.r[0],
+                "expanded graph inactive or lost live state");
+    }
+    for (unsigned n = 0; n <= 150; ++n) compare(offset,start,{.budget=n});
+    for (unsigned n = 1; n <= 144; ++n) compare(offset,start,{.cancel_at=n});
+    for (unsigned off : {128u, 140u, 142u, 147u, 149u, 154u}) {
+        compare(offset,start,{.stop=start.pc+off});
+        compare(offset,start,{.service=start.pc+off});
+    }
+    compare(offset,start,{.fence=sp-8});
+    compare(offset,seed(14,2),{});
+    compare(offset,start,{.mutate=true});
+}
+
 void scalar_paths() {
     constexpr uint64_t first = 0xaabbccdd3fc00000ull, second = 0x7654321040200000ull;
     for (bool narrow : {false, true}) for (bool redefine : {false, true}) {
@@ -448,6 +472,7 @@ int main() try {
     exercise(selected);
     exercise(granted);
     exercise(offset);
+    expanded_paths();
     offset_paths();
     scalar_paths();
     fixed_reads();
