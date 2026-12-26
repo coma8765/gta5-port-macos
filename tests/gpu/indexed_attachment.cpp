@@ -865,6 +865,60 @@ void geometry() {
     check(!same_indexed_attachment(first,draw(changed)));
     std::vector<Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+    {
+        // A proven depth-only clear supersedes stale D32 pixels, not S8.
+        auto inputs = memory;
+        const auto fill = layout.depth.htile;
+        std::vector<uint8_t> stale(layout.depth.depth.bytes,0xab);
+        std::vector<uint8_t> stencil(layout.depth.stencil.bytes,0x42);
+        std::vector<uint8_t> zero(fill.bytes);
+        for (auto& r : inputs) {
+            if (r.address == layout.depth.depth.address) r.data = stale;
+            if (r.address == layout.depth.stencil.address) r.data = stencil;
+            if (r.address == fill.address) r.data = zero;
+        }
+        reject([&] { indexed_geometry_pass(first,inputs); },"unsupported_indexed_htile_state");
+        const auto pass = indexed_geometry_pass(first,inputs,fill);
+        check(pass == layout && pass.current_fill && !layout.current_fill);
+        const auto src = indexed_geometry_depth(pass,inputs);
+        check(src.current_fill);
+        auto linear = indexed_depth_decode(pass.depth,src);
+        check(linear.depth.size()==64*64*4 && linear.stencil.size()==64*64);
+        check(std::ranges::all_of(linear.depth,[](auto b){ return b==0; }));
+        check(std::ranges::all_of(linear.stencil,[](auto b){ return b==0x42; }));
+        const Word z = 0x3f000000;
+        std::memcpy(linear.depth.data(),&z,4);
+        auto db = indexed_depth_writeback(pass.depth,src,linear.depth,linear.stencil);
+        check(!std::memcmp(db.depth.data()+indexed_depth_offset(64,4,0,0),&z,4) &&
+              db.depth.back()==0xab && db.stencil==stencil && db.htile==outputs.back().bytes);
+        auto written = outputs;
+        written[6].bytes = std::move(db.depth);
+        written[7].bytes = std::move(db.stencil);
+        written[8].bytes = std::move(db.htile);
+        validate_indexed_geometry_outputs(pass,inputs,written,0);
+        written.back().bytes.back() = 0;
+        reject([&] { validate_indexed_geometry_outputs(pass,inputs,written,0); },"invalid_geometry_htile");
+        for (auto bad : {BufferRange{fill.address+4,fill.bytes},BufferRange{fill.address,fill.bytes-4},
+                         BufferRange{fill.address,fill.bytes+4},BufferRange{}})
+            reject([&] { indexed_geometry_pass(first,inputs,bad); },"invalid_indexed_geometry_fill");
+        for (auto field : {&IndexedDepthLayout::depth_only_keys,&IndexedDepthLayout::stencil_keys,
+                           &IndexedDepthLayout::write_depth}) {
+            auto bad = pass;
+            bad.depth.*field = !(bad.depth.*field);
+            reject([&] { indexed_geometry_depth(bad,inputs); },"invalid_indexed_geometry_fill");
+        }
+        auto bad = pass;
+        bad.depth.element = 2;
+        reject([&] { indexed_geometry_depth(bad,inputs); },"invalid_indexed_geometry_fill");
+        auto clear = cx;
+        clear[0xb] = 0x3f800000;
+        bad = indexed_geometry_layout(draw(clear));
+        bad.current_fill = fill;
+        reject([&] { indexed_geometry_depth(bad,inputs); },"invalid_indexed_geometry_fill");
+        zero.back() = 1;
+        reject([&] { indexed_geometry_depth(pass,inputs); },"invalid_indexed_geometry_fill");
+        reject([&] { indexed_geometry_pass(first,memory,fill); },"invalid_indexed_geometry_fill");
+    }
     const auto only_colors = std::span(outputs).first(6);
     validate_indexed_geometry_outputs(readonly,memory,only_colors,0);
     reject([&] { validate_indexed_geometry_outputs(readonly,memory,outputs,0); },"invalid_geometry_outputs");

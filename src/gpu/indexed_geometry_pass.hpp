@@ -3,6 +3,8 @@
 #include "gpu/indexed_depth.hpp"
 #include "gpu/indexed_mrt.hpp"
 
+#include <optional>
+
 namespace ps5::gpu {
 // Mesh uses automatic draws. Keep the existing depth-free two-slot path
 // separate, including its key-page padding rules.
@@ -15,6 +17,9 @@ inline bool indexed_geometry_route(const IndexedDrawStep& draw) {
 struct IndexedGeometryPass {
     IndexedMrtTargets colors;
     IndexedDepthLayout depth;
+    // The queue proves an acquired fill with no intervening writes.
+    // It describes the incoming content, not attachment identity.
+    std::optional<BufferRange> current_fill{};
 
     std::vector<BufferRange> writes() const {
         std::vector<BufferRange> result;
@@ -83,13 +88,23 @@ inline IndexedDepthSnapshot indexed_geometry_depth(const IndexedGeometryPass& pa
     const auto& d = pass.depth;
     // Bytes alone cannot establish a prior fast clear.
     IndexedDepthSnapshot src{exact(d.depth),exact(d.stencil),exact(d.htile),false};
+    if (pass.current_fill) {
+        const auto fill = *pass.current_fill;
+        if (!fill.address || !fill.bytes || fill.address != d.htile.address || fill.bytes != d.htile.bytes ||
+            d.element != 4 || !d.write_depth || !d.depth_only_keys || d.stencil_keys || d.clear_bits ||
+            !std::ranges::all_of(src.htile, [](uint8_t b) { return b == 0; }))
+            throw Error{"invalid_indexed_geometry_fill",0,fill.address,fill.bytes};
+        src.current_fill = true;
+    }
     indexed_depth_detail::validate(d,src);
     return src;
 }
 
 inline IndexedGeometryPass indexed_geometry_pass(const IndexedDrawStep& draw,
-                                                  std::span<const Snapshot> memory) try {
+                                                  std::span<const Snapshot> memory,
+                                                  std::optional<BufferRange> current_fill = {}) try {
     auto pass = indexed_geometry_layout(draw);
+    pass.current_fill = current_fill;
     (void)indexed_mrt_targets(draw,memory);
     (void)indexed_mrt_raster(draw,pass.colors);
     (void)indexed_geometry_depth(pass,memory);
