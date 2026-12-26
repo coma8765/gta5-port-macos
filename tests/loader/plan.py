@@ -6,11 +6,19 @@ import sys
 import tempfile
 
 
+def assemble_object(root, output, source):
+    subprocess.run(["/usr/bin/clang", "-target", "x86_64-unknown-none-elf", "-x", "assembler",
+                    "-c", "-", "-o", output], cwd=root, input=source, text=True, check=True)
+
+
+def link_object(root, llvm, name, obj, *flags):
+    subprocess.run([Path(llvm) / "ld.lld", "-o", name, obj, *flags], cwd=root, check=True)
+
+
 def assemble(root, llvm, name, source, *flags):
     with tempfile.NamedTemporaryFile(suffix=".o") as obj:
-        subprocess.run(["/usr/bin/clang", "-target", "x86_64-unknown-none-elf", "-x", "assembler",
-                        "-c", "-", "-o", obj.name], cwd=root, input=source, text=True, check=True)
-        subprocess.run([Path(llvm) / "ld.lld", "-o", name, obj.name, *flags], cwd=root, check=True)
+        assemble_object(root, obj.name, source)
+        link_object(root, llvm, name, obj.name, *flags)
 
 
 def strip_sections(root, name):

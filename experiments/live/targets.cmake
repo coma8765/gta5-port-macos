@@ -35,7 +35,9 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     ps5_sign_cpu(native_boundary_test)
     add_test(NAME runtime.native_boundary COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/cpu/native.py" "$<TARGET_FILE:native_boundary_test>" "${FIXTURE_LLVM}" --libc)
-    set_tests_properties(runtime.native_boundary PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+    # The wrapper builds six ELF graphs and runs all native boundary cases.
+    # Bound the combined host work separately from individual guest limits.
+    set_tests_properties(runtime.native_boundary PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
 
     add_executable(progression_batch_test tests/runtime/progression_batch.cpp)
     target_include_directories(progression_batch_test PRIVATE experiments/live)

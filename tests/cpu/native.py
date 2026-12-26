@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
-from plan import assemble, library
+from plan import assemble, assemble_object, library, link_object
 
 
 def native_imports(data, intent, video, user, pad):
@@ -188,7 +188,7 @@ def shader_mapping(site, index, label, output, source, size):
 
 
 def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False,
-                pad=False, return_probe=None):
+                pad=False, return_probe=None, *, build_library=library):
     flags = []
     if libc or return_probe:
         deps = ("libc.prx", "libc", "spare")
@@ -211,7 +211,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
                      "libSceAgcDriver.prx", "libSceAgcDriver", "spare13",
                      "libSceSystemService.prx", "libSceSystemService", "spare14")
         for dep in deps:
-            library(root, llvm, dep, ".text\nret")
+            build_library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
     assemble(root, llvm, "eboot.bin", f"""
         .text
@@ -1807,31 +1807,56 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
     path.write_bytes(native_imports(data, intent, video, user, pad) if libc or return_probe else data)
 
 
+def fixture_builder(root, llvm):
+    # All dependency stubs in this invocation have the same text. Keep
+    # objects and linked images local to the fresh fixture directory.
+    objects = {}
+    linked = {}
+
+    def stub(directory, toolchain, name, source):
+        if source not in objects:
+            obj = directory / f"stub-{len(objects)}.o"
+            assemble_object(directory, obj, source)
+            objects[source] = obj
+        key = (name, source)
+        if key not in linked:
+            link_object(directory, toolchain, name, objects[source], "-shared", "-soname", name)
+            linked[key] = (directory / name).read_bytes()
+        else:
+            (directory / name).write_bytes(linked[key])
+
+    def build(*args, **kwargs):
+        make_native(root, llvm, *args, **kwargs, build_library=stub)
+
+    return build
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         libc = sys.argv[3:] == ["--libc"]
-        make_native(root, Path(sys.argv[2]), libc)
+        build = fixture_builder(root, Path(sys.argv[2]))
+        build(libc)
         command = [sys.argv[1], root / "eboot.bin"]
         status = subprocess.call(command)
         for text in (0x2000, 0x9000):
             if status == 0 and not libc:
-                make_native(root, Path(sys.argv[2]), return_probe=text)
+                build(return_probe=text)
                 status = subprocess.call([*command, hex(text)])
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True)
+            build(libc=True, constructors=True)
             status = subprocess.call([*command, "--constructors"])
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True)
+            build(libc=True, constructors=True, intent=True)
             status = subprocess.call([*command, "--intent"])
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True, video=True)
+            build(libc=True, constructors=True, intent=True, video=True)
             status = subprocess.call([*command, "--video"])
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True, video=True, user=True)
+            build(libc=True, constructors=True, intent=True, video=True, user=True)
             status = subprocess.call([*command, "--user"])
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True,
-                        video=True, user=True, pad=True)
+            build(libc=True, constructors=True, intent=True,
+                  video=True, user=True, pad=True)
             status = subprocess.call([*command, "--pad"])
         sys.exit(status)
