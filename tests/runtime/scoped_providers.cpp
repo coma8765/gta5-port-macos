@@ -683,6 +683,20 @@ int main() try {
               scoped_worker_operation("3kg7rT0NQIs") == "FJrT5LuUBAU" &&
               scoped_worker_operation("YvmY5Jf0VYU") == "YvmY5Jf0VYU", "worker aliases");
     }
+    // Verify added offers separately so the original module export counts
+    // and address assertions still cover every pre-existing provider.
+    auto batch_count = [](const NativeDependency& dep) {
+        return size_t(std::ranges::count_if(dep.exports, [&](const auto& e) {
+            if (e.address < batch_first || e.address >= batch_end) return false;
+            auto& item = batch_imports[(e.address - batch_first)/2];
+            check(!(e.address & 1) && item.module == dep.dependency && item.library == dep.library &&
+                  item.module_version == dep.module_bits && item.nid == e.nid &&
+                  e.kind == SymbolKind::function && dep.library_bits == 1 && dep.abi == 0x209,
+                  "invalid batch export");
+            return true;
+        }));
+    };
+    for (auto& dep : actual.native_dependencies) batch_count(dep);
     size_t extended_stops = 0;
     for (size_t i=0; i<extended_imports.size(); ++i) {
         const auto& ext = extended_imports[i];
@@ -761,7 +775,7 @@ int main() try {
     for (size_t i = 0; i < web_modules.size(); ++i) {
         const auto d = std::ranges::find(actual.native_dependencies, web_modules[i], &NativeDependency::dependency);
         check(d != actual.native_dependencies.end() && d->startup == NativeStartup::stateless &&
-              d->exports.size() == size_t(std::ranges::count(web_modules, web_modules[i])) +
+              d->exports.size() == batch_count(*d) + size_t(std::ranges::count(web_modules, web_modules[i])) +
                   std::ranges::count(extended_imports, web_modules[i], &ExtendedImport::module) +
                   (web_modules[i] == "libSceNet.prx" ? services::scoped_resolver_nids.size() : 0), "offline web dependency");
         const auto nid = services::scoped_web_nids[i];
@@ -801,7 +815,7 @@ int main() try {
         "libSceAppContent.prx", &NativeDependency::dependency);
     check(content_dep != actual.native_dependencies.end() &&
           content_dep->module == "libSceAppContentUtil" && content_dep->library == "libSceAppContent" &&
-          content_dep->startup == NativeStartup::stateless && content_dep->exports.size() == 2,
+          content_dep->startup == NativeStartup::stateless && content_dep->exports.size() == 2 + batch_count(*content_dep),
           "AppContent identity");
     for (const auto& d : actual.native_dependencies)
         for (const auto& e : d.exports)

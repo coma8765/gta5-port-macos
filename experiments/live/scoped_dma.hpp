@@ -116,7 +116,14 @@ inline uint64_t append_write_data(cpu::Engine& engine, const cpu::Registers& arg
         throw std::runtime_error("invalid_scoped_write_data");
 
     // Snapshot before appending, even when the payload aliases the output.
-    std::vector<uint32_t> packet(count + 4);
+    if (args.r8 > UINT64_MAX - (count * sizeof(uint32_t) - 1))
+        throw std::runtime_error("invalid_scoped_write_payload");
+    // Command/src/Memory.cpp uses an inline snapshot for up to 64 payload
+    // words. Keep the four header words with it for a single checked append.
+    std::array<uint32_t, 68> local;
+    std::vector<uint32_t> large;
+    if (count > 64) large.resize(count + 4);
+    std::span<uint32_t> packet(count > 64 ? large.data() : local.data(), count + 4);
     packet[0] = 0xc0003700u | ((count + 2) << 16);
     const auto destination = compute ? uint32_t(dst) << 8 : ((dst & 1u) << 30) | ((dst & 30u) << 7);
     packet[1] = destination | (uint32_t(increment) << 16) |

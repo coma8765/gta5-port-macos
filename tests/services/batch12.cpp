@@ -1,0 +1,202 @@
+#include "scoped_bsearch.hpp"
+#include "scoped_providers.hpp"
+#include "services/scoped_map.hpp"
+#include "services/scoped_memory.hpp"
+#include <chrono>
+
+using namespace ps5;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) throw std::logic_error("batch12 line " + std::to_string(line));
+}
+void rejects(std::string_view why, auto fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& e) {
+        check(e.what() == why);
+        return;
+    }
+    check(false);
+}
+
+constexpr uint64_t code = 0x400000, service = code + 64, compare = code + 96, stub = code + 128;
+constexpr uint64_t data = 0x1234560000ull, key = data + 64, array = data + 128, top = data + 4096;
+void search() {
+    auto engine = cpu::unicorn();
+    auto& e = *engine;
+    e.map(code, 4096, 5);
+    e.map(data, 4096, 6);
+    std::array<uint8_t, 129> bytes{};
+    const auto left = data + 512, right = left + 256;
+    e.write(left, bytes);
+    e.write(right, bytes);
+    auto cmp = [&](uint64_t a, uint64_t b) { return services::scoped_memcmp(e.memory(), a, b, bytes.size()); };
+    check(!cmp(left, right));
+    for (unsigned i : {128, 127, 64, 63, 0}) {
+        bytes[i] = uint8_t(i + 1);
+        e.write(right, bytes);
+        check(cmp(left, right) == uint32_t(-int(bytes[i])) && cmp(right, left) == bytes[i]);
+    }
+    check(cmp(top - 1, right) == UINT32_MAX);
+    rejects("fallback_libc_read_denied", [&] { cmp(top - 1, left); });
+    // Call the import, stop at its caller. Compare signed low 32-bit values
+    // by subtraction. Both operands above 4 GiB catch pointer truncation.
+    e.write(code, std::array<uint8_t, 6>{0xe8, 59, 0, 0, 0, 0xcc});
+    e.write(service, std::array<uint8_t, 2>{0xcc, 0xc3});
+    e.write(compare, std::array<uint8_t, 5>{0x8b, 0x07, 0x2b, 0x06, 0xc3});
+    e.write(array, std::bit_cast<std::array<uint8_t, 20>>(std::array<int, 5>{2, 4, 6, 8, 10}));
+    ScopedBsearch h;
+    h.install(e, stub);
+    for (int n : {6, 2, 10, 7, -1, 11}) {
+        e.write(key, std::bit_cast<std::array<uint8_t, 4>>(n));
+        auto t = e.create({.rip = code, .rsp = top, .rdi = key, .rsi = array, .rdx = 5, .rcx = 4, .r8 = compare});
+        auto run = [&](uint64_t pc) {
+            auto x = e.run(t, 64, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+            check(x.reason == cpu::Reason::service && x.trap_pc == pc);
+            return x.state;
+        };
+        auto r = run(service);
+        auto begin = [&](auto regs) { h.begin(e, t, regs, code + 5, data, top, stub); };
+        auto invalid = r;
+        invalid.rdx = UINT64_MAX;
+        rejects("invalid_bsearch_range", [&] { begin(invalid); });
+        check(!h.active());
+        begin(r);
+        rejects("unsupported_nested_bsearch", [&] { begin(r); });
+        for (unsigned i = 0;; ++i) {
+            check(i < 3 && h.active(t));
+            auto next = run(ScopedBsearch::stop(stub));
+            auto stale = next;
+            ++stale.fs;
+            rejects("invalid_bsearch_return", [&] { h.resume(e, t, stale, data, top); });
+            rejects("unsolicited_bsearch_return", [&] { h.resume(e, t + 1, next, data, top); });
+            if (h.resume(e, t, next, data, top)) break;
+        }
+        auto done = run(code + 5);
+        check(!h.active() && done.rsp == top && done.rax == (n % 2 ? 0 : array + 4 * (n / 2 - 1)));
+    }
+}
+
+void large_fill() {
+    using namespace services;
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    Heap heap;
+    auto fill = [&](uint64_t dst, uint64_t byte, uint64_t length, bool large = true) {
+        return scoped_memory(memset_nid, heap, memory, {.rdi = dst, .rsi = byte, .rdx = length}, large);
+    };
+    auto verify = [&](uint64_t dst, uint64_t length, uint8_t byte) {
+        std::array<uint8_t, 4096> block;
+        while (length) {
+            auto part = std::span(block).first(std::min<uint64_t>(length, block.size()));
+            check(memory.read(dst, part) == cpu::CopyResult::ok);
+            check(std::ranges::all_of(part, [=](uint8_t v) { return v == byte; }));
+            length -= part.size();
+            dst += part.size();
+        }
+    };
+    // Unaligned start and a short final chunk across adjacent mappings.
+    constexpr uint64_t base = 0x100000000, mb = 1 << 20, dst = base + 0x90, n = 2625536;
+    engine->map(base, mb, 6);
+    engine->map(base + mb, 2 * mb, 6);
+    rejects("memset_limit", [&] { fill(dst, 0, n, false); });
+    rejects("memset_limit", [&] { fill(dst, 0, scoped_large_fill_limit + 1); });
+    rejects("invalid_scoped_memory_range", [&] { fill(UINT64_MAX - n + 2, 0, n); });
+    rejects("invalid_scoped_memory_range", [&] { fill(0, 0, n); });
+    check(fill(UINT64_MAX, 1, 0) == UINT64_MAX);
+    check(fill(dst - 1, 0x1a5, n + 2) == dst - 1);
+    verify(dst - 1, n + 2, 0xa5);
+    check(fill(dst, 0, n) == dst);
+    verify(dst, n, 0);
+    verify(dst - 1, 1, 0xa5);
+    verify(dst + n, 1, 0xa5);
+
+    // No writable prefix may change on a hole or a protected final page.
+    constexpr auto end = base + 3 * mb;
+    rejects("memset_write_denied", [&] { fill(end - n + 1, 1, n); });
+    verify(end - n + 1, 1, 0);
+    engine->map(end, 4096, 4);
+    rejects("memset_write_denied", [&] { fill(end - n + 1, 1, n); });
+    verify(end - n + 1, 1, 0);
+    verify(dst + n, 1, 0xa5);
+    check(memory.fill(UINT64_MAX - 15, 1, 32) == cpu::CopyResult::overflow);
+    auto allocation = heap.malloc(n - 1);
+    rejects("invalid_scoped_memory_range", [&] { fill(allocation, 0, n); });
+
+    auto maps = ScopedMap::large();
+    constexpr uint64_t region = base + 8 * mb;
+    engine->write(base, std::bit_cast<std::array<uint8_t, 8>>(region));
+    check(!maps.map(*engine, {.rdi = base, .rsi = 3 * mb, .rdx = 3, .rcx = 0x10},
+                    [](auto a, auto len) { return a == region && len == 3 * mb; },
+                    [](auto a, auto len) { return !a && len == 3 * mb; }));
+    check(maps.fill(memory, region, 0x142, n) == region);
+    verify(region, n, 0x42);
+    rejects("unowned_direct_fill", [&] { maps.fill(memory, region, 0, 3 * mb + 1); });
+    engine->protect_data(region + 2 * mb, 16384, 4);
+    rejects("memset_write_denied", [&] { maps.fill(memory, region, 0, n); });
+    verify(region, n, 0x42);
+}
+
+void math() {
+    auto e = cpu::unicorn();
+    e->map(code, 4096, 5);
+    auto t = e->create({.rip = code});
+    auto primary = [&](std::string_view nid) {
+        const auto a = std::ranges::find(adapters, nid, &Adapter::nid);
+        check(a != adapters.end() && primary_scalar(*e, t, a->trap, nid, {}));
+    };
+    auto unary = [&](std::string_view nid, float expected) {
+        e->set_scalar_result(t, 0.5f);
+        primary(nid);
+        check(e->scalar_args(t)[0] == expected);
+    };
+    unary("GZWjF-YIFFk", std::asin(.5f));
+    unary("weDug8QD-lE", std::atan(.5f));
+    unary("EH-x713A99c", std::atan2(.5f, 0.f));
+    unary("-P6FNMzk2Kc", std::cos(.5f));
+    unary("wuAQt-j+p4o", std::exp2(.5f));
+    e->set_double_result(t, .5);
+    primary("2WE3BTYVwKM");
+    check(e->double_arg(t) == std::cos(.5));
+    e->set_double_result(t, .5);
+    primary("NVadfnzQhHQ");
+    check(e->double_arg(t) == std::exp(.5));
+    for (auto nid : {"HUbZmOnT-Dg", "QI-x0SL8jhw", "8zsu04XNsZ4"}) {
+        using namespace loader;
+        auto f = std::ranges::find(fallback_offers, nid, &FallbackOffer::nid);
+        check(f != fallback_offers.end());
+        Binding b{};
+        b.symbol = std::string(nid) + "#A#B";
+        b.required = {"libc.prx", 0x209, "257/1", SymbolKind::function, b.symbol};
+        b.value = fallback_base + 2 * (f - fallback_offers.begin());
+        b.selected = Provider{b.required, ProviderSource::runtime, b.value};
+        b.decision = BindingDecision::bound;
+        services::FallbackKernel kernel;
+        const bool dbl = f->nid == "HUbZmOnT-Dg";
+        if (dbl)
+            e->set_double_result(t, .5);
+        else
+            e->set_scalar_result(t, .5f);
+        check(fallback_dispatch(kernel, e->memory(), b.value, b, {.rax = 9}, nullptr, e.get(), t) == 9);
+        if (dbl)
+            check(e->double_arg(t) == std::atan2(.5, 0.));
+        else
+            check(e->scalar_args(t)[0] == (f->nid == "QI-x0SL8jhw" ? std::acos(.5f) : std::exp(.5f)));
+    }
+    services::Random sequence;
+    sequence.seed(1);
+    check(sequence.next() == 0x1851f42d);
+    sequence.seed(0);
+    check(sequence.next() == 0);
+}
+} // namespace
+int main() try {
+    search();
+    large_fill();
+    math();
+} catch (const std::runtime_error& e) {
+    if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

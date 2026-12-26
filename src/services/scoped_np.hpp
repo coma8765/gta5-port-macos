@@ -52,7 +52,12 @@ public:
             return at && at <= UINT64_MAX - 7 &&
                 memory.write(at, std::bit_cast<std::array<uint8_t, 8>>(token)) == cpu::CopyResult::ok;
         };
-        if (nid == context) return store(r.rdi, 0) ? 0 : invalid;
+        if (nid == context) {
+            // Reconstructing a live context would destroy its guest token
+            // while leaving the session unable to terminate or unload it.
+            if (contexts.contains(r.rdi)) throw std::runtime_error("np_web_live_context_reconstruction");
+            return store(r.rdi, 0) ? 0 : invalid;
+        }
         if (nid == term) {
             auto it = contexts.find(r.rdi);
             std::array<uint8_t, 8> data{};

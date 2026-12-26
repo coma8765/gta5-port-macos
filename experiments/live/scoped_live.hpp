@@ -11,7 +11,7 @@ struct Checkpoints {
     uint64_t calls{}, submissions{}, before_event{};
     bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
-    bool extended_mappings{}, validate_runtime{}, fexcore{};
+    bool extended_mappings{}, validate_runtime{}, fexcore{}, large_mappings{};
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, char** argv) {
@@ -25,6 +25,11 @@ struct Checkpoints {
                 continue;
             }
             if (flag == "--validate-runtime" && !validate_runtime) { validate_runtime = true; continue; }
+            if (flag == "--large-mappings") {
+                if (large_mappings) return false;
+                large_mappings = true;
+                continue;
+            }
             if (flag == "--extended-mappings") {
                 if (extended_mappings) return false;
                 extended_mappings = true;
@@ -52,6 +57,8 @@ struct Checkpoints {
                 else return false;
             }
         }
+        // Neither archive size profile covers the large direct-memory budget.
+        if (large_mappings && (extended_mappings || enabled())) return false;
         // The archive wire format only covers the Unicorn engine.
         if (fexcore && enabled()) return false;
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_append.hpp"
+#include "runtime/agc_interpolant.hpp"
 
 #include <algorithm>
 #include <array>
@@ -31,13 +32,18 @@ static_assert(sizeof(Header) == 96 && offsetof(Header, inputs) == 48 &&
 
 // Shader/src/{InterpolantMapping,ShaderUtils}.cpp. Both _0100 entries use
 // the low default in bits 8:9, even for high-only half inputs.
-inline uint32_t mapping(uint32_t input, const std::vector<uint32_t>& outputs) {
+inline uint32_t mapping(uint32_t input, const std::vector<uint32_t>& outputs, bool split = false) {
     const auto it = std::find_if(outputs.begin(), outputs.end(), [input](uint32_t output) {
         return (input & 0xffu) == (output & 0xffu);
     });
     const bool matched = it != outputs.end();
     uint32_t value = (input >> 20) & 0x300u;
-    if (input & 0x00300000u) {
+    // CreateInterpolantValueSplitF16 (_10000) remaps the high-only lane
+    // to the low default and takes presence from the high producer bit.
+    if (split && (input & 0x00300000u) == 0x00200000u) {
+        value = 0x02080000u | ((input >> 9) & 0x00600000u) | ((input >> 22) & 0x300u);
+        if (!matched || !(*it & 0x00200000u)) value |= 0x20u;
+    } else if (input & 0x00300000u) {
         const auto common = matched ? input & *it : 0u;
         value |= 0x80000u | ((input << 4) & 0x03000000u) | ((input >> 9) & 0x00600000u);
         if (!(common & 0x00100000u)) value |= 0x20u;
@@ -57,7 +63,8 @@ inline uint32_t mapping(uint32_t input, const std::vector<uint32_t>& outputs) {
 // to the renderer and is not represented by this register array.
 inline uint64_t scoped_interp(cpu::Engine& engine, std::string_view nid,
                               const cpu::Registers& r, ScopedStackBounds) {
-    const bool create = nid == scoped_interp_nids[0];
+    const bool split = nid == interpolant_nid;
+    const bool create = split || nid == scoped_interp_nids[0];
     if (!create && nid != scoped_interp_nids[1]) throw std::runtime_error("unsupported_scoped_interp");
     if (!r.rdi || (!create && !r.rdx)) throw std::runtime_error("invalid_scoped_interp");
     auto& memory = engine.memory();
@@ -87,7 +94,7 @@ inline uint64_t scoped_interp(cpu::Engine& engine, std::string_view nid,
     std::array<uint32_t, 64> pairs{};
     for (uint32_t i = 0; i < count; ++i) {
         pairs[2 * i] = 0x191u + i;
-        pairs[2 * i + 1] = i < ps.input_count ? scoped_interp_detail::mapping(inputs[i], outputs) : i;
+        pairs[2 * i + 1] = i < ps.input_count ? scoped_interp_detail::mapping(inputs[i], outputs, split) : i;
     }
     const auto bytes = 2 * count * sizeof(uint32_t);
     if (r.rdi > UINT64_MAX - bytes ||

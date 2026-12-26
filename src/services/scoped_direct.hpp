@@ -29,6 +29,15 @@ public:
         ar(blocks, mapped);
         if (blocks.size() > max_blocks || mapped.size() > max_blocks)
             throw std::runtime_error("checkpoint_direct_limit");
+        // Restore the derived prefix only from ordered, valid intervals.
+        uint64_t end = 0;
+        for (const auto& b : blocks) {
+            if (b.start < end || b.end <= b.start || !valid_span(b.start, b.end - b.start))
+                throw std::runtime_error("checkpoint_direct_range");
+            end = b.end;
+        }
+        prefix = 0;
+        extend_prefix();
     }
 
     static constexpr uint64_t page = 0x4000;
@@ -115,6 +124,7 @@ private:
         if (const auto error = next.release(start, length)) return error;
         unmap();
         blocks.swap(next.blocks);
+        prefix = next.prefix;
         return 0;
     }
 
@@ -127,6 +137,14 @@ private:
         uint32_t type;
     };
     std::vector<Block> blocks; // Sorted, disjoint, half-open physical ranges.
+
+    // Number of adjacent blocks covering [0, first free page). This
+    // avoids a linear scan per allocation when filling an empty pool.
+    size_t prefix{};
+    uint64_t first_free() const { return prefix ? blocks[prefix-1].end : 0; }
+    void extend_prefix() {
+        while (prefix < blocks.size() && blocks[prefix].start == first_free()) ++prefix;
+    }
 
     struct Mapping { uint64_t start, end; };
     std::vector<Mapping> mapped;
@@ -152,6 +170,7 @@ private:
 
         // Physical alignment can be any page multiple. Offset zero satisfies
         // even an alignment larger than the pool.
+        lower = std::max(lower, first_free());
         if (lower >= upper) return exhausted;
         uint64_t start = lower;
         if (auto remainder = start % alignment) {
@@ -159,7 +178,8 @@ private:
             if (padding > upper - start) return exhausted;
             start += padding;
         }
-        auto next = blocks.begin();
+        auto next = std::upper_bound(blocks.begin() + prefix, blocks.end(), start,
+            [](uint64_t value, const Block& b) { return value < b.end; });
         for (; next != blocks.end(); ++next) {
             if (start <= next->start && length <= next->start - start) break;
             if (start >= next->end) continue;
@@ -187,6 +207,7 @@ private:
         const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(start);
         if (memory.write(output, bytes) != cpu::CopyResult::ok) return fault;
         blocks.insert(blocks.begin() + index, Block{start, start + length, type});
+        extend_prefix();
         return 0;
     }
 
@@ -195,24 +216,35 @@ private:
         const auto end = start + length;
         // Mappings installed by map() are pinned independently of ScopedMap.
         if (overlaps_mapping(start, end)) return busy;
-        // The unchecked release API ignores free pages. Only a cut wholly
-        // inside one block can grow the table, so stage that split first.
-        for (auto it = blocks.begin(); it != blocks.end() && it->start < end; ++it) {
-            if (it->end <= start) continue;
-            if (it->start < start && it->end > end) {
-                if (blocks.size() == max_blocks) return no_memory;
-                try {
-                    auto right = blocks.insert(it + 1, Block{end, it->end, it->type});
-                    (right - 1)->end = start;
-                } catch (const std::bad_alloc&) {
-                    return no_memory;
-                }
-                return 0;
+        // Locate just the intersecting slice. An interior cut is the
+        // only case that needs another slot, so stage it before edits.
+        auto first = std::upper_bound(blocks.begin(), blocks.end(), start,
+            [](uint64_t value, const Block& b) { return value < b.end; });
+        if (first == blocks.end() || first->start >= end) return 0;
+        const auto index = size_t(first - blocks.begin());
+        if (first->start < start && first->end > end) {
+            if (blocks.size() == max_blocks) return no_memory;
+            try {
+                auto right = blocks.insert(first + 1, Block{end, first->end, first->type});
+                (right - 1)->end = start;
+            } catch (const std::bad_alloc&) {
+                return no_memory;
             }
-            if (it->start < start) it->end = start;
-            else if (it->end > end) it->start = end;
+        } else {
+            auto last = std::lower_bound(first, blocks.end(), end,
+                [](const Block& b, uint64_t value) { return b.start < value; });
+            if (first->start < start) {
+                first->end = start;
+                ++first;
+            }
+            if (first != last && (last - 1)->end > end) {
+                --last;
+                last->start = end;
+            }
+            blocks.erase(first, last);
         }
-        std::erase_if(blocks, [&](const Block& b) { return b.start >= start && b.end <= end; });
+        prefix = std::min(prefix, index);
+        extend_prefix();
         return 0;
     }
 };

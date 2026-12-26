@@ -217,6 +217,11 @@ public:
         saved_caller = pending.caller;
         return std::move(pending.event);
     }
+    const ScopedWorkers::Worker* live_worker(uint64_t fs) const {
+        for (const auto& [id, context] : contexts)
+            if (!context.result && context.worker.fs == fs) return &context.worker;
+        return nullptr;
+    }
     void validate(uint64_t caller) const {
         if (saved_caller && caller != *saved_caller) throw std::runtime_error("changed_scoped_return");
     }
@@ -256,6 +261,8 @@ public:
         queue_waits.push_back({e, caller});
     }
     void notify_queues(const services::ScopedEqueue& queues) {
+        if (queues.has_timed_waits())
+            notify_sleepers([&](uint64_t fs) { return queues.timed_ready(fs); });
         for (auto it = queue_waits.begin(); it != queue_waits.end();) {
             if (!queues.can_resume(it->event.exit.state.rdi)) {
                 ++it;

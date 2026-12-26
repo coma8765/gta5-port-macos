@@ -82,8 +82,9 @@ int main() {
         reject("unsupported_wprintf_encoding", [&] { print(std::u16string(1, bad)); });
     }
     check(scoped_console(scoped_fflush_nid, m, {.rdi = stream}, stream) == 0);
-    for (auto bad : {uint64_t{0}, uint64_t{1}, stream + 1, UINT64_MAX})
+    check(scoped_console(scoped_fflush_nid, m, {}, stream) == 0);
+    for (auto bad : {uint64_t{1}, stream + 1, UINT64_MAX})
         reject("unsupported_fflush_stream", [&] { scoped_console(scoped_fflush_nid, m, {.rdi = bad}, stream); });
-    reject("unsupported_fflush_stream", [&] { scoped_console(scoped_fflush_nid, m, {}, 0); });
+    check(scoped_console(scoped_fflush_nid, m, {}, 0) == 0);
     reject("unsupported_scoped_console", [&] { scoped_console("unknown", m, {}, stream); });
 }

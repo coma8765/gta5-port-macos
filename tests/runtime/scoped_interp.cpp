@@ -92,6 +92,14 @@ int main() try {
         updated[2 * i + 1] = created[2 * i + 1] = values[i];
     }
     expect(create, args, created);
+    auto split = created;
+    split[5] = 0x02480220;
+    expect("dbOlWdppb4o", args, split);
+    store(outputs + 12, 0x00200a03u);
+    split[5] = 0x0248020a;
+    expect("dbOlWdppb4o", args, split);
+    store(outputs + 12, 0x00000a01u);
+    reject("dbOlWdppb4o", {.rdi=UINT64_MAX, .rsi=gs, .rdx=ps});
     expect(update, args, updated);
     // Snapshot all source semantics before overwriting the input array.
     auto aliased = snapshot();

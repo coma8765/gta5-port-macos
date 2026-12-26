@@ -2,12 +2,26 @@
 
 #include "runtime/agc_submit.hpp"
 #include "services/scoped_map.hpp"
+#include "services/scoped_agc.hpp"
 
 namespace ps5::runtime::live_profile {
 // AnyPS5 7251c7a8 Submit/src/Acb.cpp and Driver/Queues/SubmissionRing.hpp.
 // Guest compute queue indices are preserved in PS5S with its one-based bias.
 inline constexpr std::string_view submit_acb_nid = "gSRnr79F8tQ";
 inline constexpr uint32_t compute_begin = 0x20, compute_end = 0x59;
+
+// AnyPS5 7251c7a8 Driver/Queues/Submission.cpp:1131. A suspend
+// boundary consumes a graphics queue serial. All prior scoped work has
+// retired synchronously, so no worker wait or interrupt is due.
+inline uint32_t scoped_suspend_point(const services::ScopedAgc& agc,
+                                     std::array<uint32_t, compute_end>& serials,
+                                     uint64_t& points, auto& stream) {
+    if (!agc.initialized()) throw std::runtime_error("invalid_agc_setup");
+    ++serials[0];
+    if (stream) stream->suspend(serials[0]);
+    ++points;
+    return 0;
+}
 
 // The paused scoped dispatcher has qualified the catalog, live relocation
 // and saved continuation. Accept both eager and PLT function references.

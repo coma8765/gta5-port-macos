@@ -45,6 +45,17 @@ class ScopedUdsProperties {
             else ++it;
         }
     }
+    // Event.cpp bounds guest names to 0x1000. Apply the same offline
+    // budget to discarded strings before invalidating any child handles.
+    static bool readable_string(cpu::GuestMemory& mem, uint64_t at, bool allow_empty) {
+        if (!at) return false;
+        for (size_t i = 0; i < 4096 && i <= UINT64_MAX - at; ++i) {
+            uint8_t ch{};
+            if (mem.read(at + i, {&ch, 1}) != cpu::CopyResult::ok) return false;
+            if (!ch) return allow_empty || i != 0;
+        }
+        return false;
+    }
     static bool read_key(cpu::GuestMemory& mem, uint64_t at, std::string& key) {
         if (!at) return false;
         for (size_t i = 0; i < 256 && i <= UINT64_MAX - at; ++i) {
@@ -93,6 +104,8 @@ public:
         for (auto [id, op] : uds_events) {
             if (id != nid || (op != UdsOp::stats && op != UdsOp::create &&
                              op != UdsOp::post && op != UdsOp::destroy)) continue;
+            if (op == UdsOp::create && uds.initialized() && !readable_string(mem, r.rdi, false))
+                return uint32_t(-2141900531); // INVALID_EVENT_NAME
             auto status = events.call(uds, mem, op, r);
             if (!status && op == UdsOp::destroy) discard(root, {});
             return status;
@@ -114,8 +127,10 @@ public:
             if (value && !live(value, child_array, root)) return child_array ? bad_array : bad_object;
             return issue(mem, array ? r.rdx : r.rcx, {r.rdi, std::move(key), child_array});
         }
-        if ((nid == uds_events[6].nid || nid == uds_events[7].nid) && !value)
-            return uint32_t(-2141900523);
+        if (nid == uds_events[6].nid || nid == uds_events[7].nid) {
+            if (!value) return uint32_t(-2141900523);
+            if (!readable_string(mem, value, true)) return invalid;
+        }
         if (object) discard(r.rdi, key);
         return 0;
     }

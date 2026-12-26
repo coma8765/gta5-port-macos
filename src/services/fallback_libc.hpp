@@ -42,7 +42,21 @@ inline uint32_t scoped_memcmp(cpu::GuestMemory& memory, uint64_t a, uint64_t b, 
     if (size > (1u << 20)) throw std::runtime_error("fallback_libc_limit");
     if (size && (!a || !b || size - 1 > UINT64_MAX - a || size - 1 > UINT64_MAX - b))
         throw std::runtime_error("fallback_libc_read_denied");
-    for (uint64_t i = 0; i < size; ++i) {
+    // Read only complete blocks inside the requested span. If either read
+    // crosses an inaccessible boundary, retry bytewise so a decisive prefix
+    // still wins. Preserve the exact unsigned-byte difference in EAX.
+    uint64_t i = 0;
+    std::array<uint8_t, 64> lhs, rhs;
+    while (size - i >= lhs.size()) {
+        if (memory.read(a + i, lhs) != cpu::CopyResult::ok ||
+            memory.read(b + i, rhs) != cpu::CopyResult::ok) break;
+        if (lhs != rhs) {
+            const auto mismatch = std::mismatch(lhs.begin(), lhs.end(), rhs.begin());
+            return uint32_t(*mismatch.first - *mismatch.second);
+        }
+        i += lhs.size();
+    }
+    for (; i < size; ++i) {
         uint8_t left{}, right{};
         if (memory.read(a + i, {&left, 1}) != cpu::CopyResult::ok ||
             memory.read(b + i, {&right, 1}) != cpu::CopyResult::ok)
@@ -191,12 +205,13 @@ inline uint64_t fallback_libc(std::string_view nid, cpu::GuestMemory& memory,
             throw std::runtime_error("fallback_libc_write_denied");
         // Stage the prefix and zero padding for one checked copy-out. A
         // truncated source does not acquire an extra terminating byte.
-        std::array<uint8_t, string_limit> bytes{};
+        std::array<uint8_t, string_limit> bytes;
         uint64_t read = 0;
         while (read < r.rdx) {
             bytes[read] = uint8_t(unit(r.rsi, read));
             if (!bytes[read++]) break;
         }
+        std::fill(bytes.begin()+read, bytes.begin()+r.rdx, 0);
         if (r.rdi >= r.rsi ? r.rdi - r.rsi < read : r.rsi - r.rdi < r.rdx)
             throw std::runtime_error("fallback_libc_overlap");
         if (memory.write(r.rdi, std::span(bytes).first(r.rdx)) != cpu::CopyResult::ok)

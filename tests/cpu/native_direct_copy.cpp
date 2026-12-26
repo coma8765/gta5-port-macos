@@ -223,6 +223,7 @@ void fex_remap(bool enabled) {
     const auto before = snapshot(e,dst,96);
     e.unmap_data(hole,page);
     f.decline(dst,aux,32); // even intact ranges require a new pause
+    check(f.memory.fill(hole-8,0x31,32) != cpu::CopyResult::ok,"bulk fill crossed hole");
     f.pause(f.owner);
     f.reject(dst,hole-8,32,"memcpy_read_denied");
     f.reject(hole-8,src,32,"memcpy_write_denied");
@@ -236,6 +237,8 @@ void fex_remap(bool enabled) {
 
     e.map(hole,page,6);
     check(snapshot(e,hole,page) == Bytes(page),"remap exposed stale bytes");
+    check(f.memory.fill(hole,0x31,32) == cpu::CopyResult::ok &&
+          snapshot(e,hole,32) == Bytes(32,0x31),"bulk fill after remap");
     const auto fresh = pattern(page,53);
     e.write(hole,fresh);
     e.protect_data(aux,region,4);

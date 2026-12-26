@@ -96,7 +96,7 @@ inline uint32_t scoped_system_param(cpu::GuestMemory& memory, uint32_t id, uint6
     else if (id >= 100 && id < 112) value = settings[id - 100];
     else if (!(id >= 2 && id <= 5) && !(id >= 200 && id <= 213) && id != 300)
         return invalid;
-    if (!output || memory.write(output, std::bit_cast<std::array<uint8_t,4>>(value)) != cpu::CopyResult::ok)
+    if (!output || output > UINT64_MAX - 3 || memory.write(output, std::bit_cast<std::array<uint8_t,4>>(value)) != cpu::CopyResult::ok)
         return invalid;
     return 0;
 }

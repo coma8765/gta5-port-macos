@@ -29,12 +29,24 @@ class ScopedMap {
 public:
     static constexpr uint64_t budget = 1536ull << 20;
     static constexpr uint64_t extended_budget = 3ull << 30;
+    // Session-local virtual backing limit. Both macOS CPU backends map
+    // anonymous pages on demand. This does not increase the physical pool,
+    // the checked copy/fill limits or either checkpoint profile.
+    static constexpr uint64_t large_budget = 8ull << 30;
+    static_assert(large_budget <= ScopedDirect::capacity);
+    static ScopedMap large() {
+        ScopedMap result;
+        result.active_budget = large_budget;
+        return result;
+    }
+
     ScopedMap() = default;
     explicit ScopedMap(bool extended) : active_budget(extended ? extended_budget : budget) {}
 
     // Keep the vector wire format (count, records, used) while checking the
     // host-selected limit before allocating any records on restore.
     template<class A> void checkpoint(A& ar) {
+        if (active_budget == large_budget) throw std::runtime_error("checkpoint_large_mappings");
         uint64_t count = mappings.size(), total = 0, recorded = used;
         ar(count);
         if (count > active_budget / page) throw std::runtime_error("checkpoint_map_limit");
@@ -76,6 +88,11 @@ public:
     uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
         if (size > fill_limit || !covers_virtual(start, size))
             throw std::runtime_error("unowned_direct_fill");
+        if (active_budget == large_budget) {
+            if (memory.fill(start, static_cast<uint8_t>(value), size) != cpu::CopyResult::ok)
+                throw std::runtime_error("memset_write_denied");
+            return start;
+        }
         const std::vector<uint8_t> data(size, static_cast<uint8_t>(value));
         if (memory.write(start, data) != cpu::CopyResult::ok)
             throw std::runtime_error("memset_write_denied");

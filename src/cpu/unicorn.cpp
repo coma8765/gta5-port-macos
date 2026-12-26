@@ -262,6 +262,24 @@ public:
 
     CopyResult probe_write(uint64_t address, size_t size) const { return validate(address, size, 2); }
 
+    CopyResult fill(uint64_t address, uint8_t byte, size_t size) override {
+        if (!size) return CopyResult::ok;
+        if (const auto status = probe_write(address, size); status != CopyResult::ok) return status;
+        // The owner is paused. Complete any pending GPU publication before
+        // the first chunk, including a fence on the last page of the fill.
+        engine.finish_gpu_writes();
+        if (const auto status = probe_write(address, size); status != CopyResult::ok) return status;
+        std::array<uint8_t, 16384> block;
+        block.fill(byte);
+        while (size) {
+            const auto chunk = std::min(size, block.size());
+            engine.write(address, std::span(block).first(chunk));
+            address += chunk;
+            size -= chunk;
+        }
+        return CopyResult::ok;
+    }
+
     CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
         auto result = probe_write(address, bytes.size());
         if (result == CopyResult::ok) engine.write(address, bytes);

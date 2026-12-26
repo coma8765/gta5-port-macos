@@ -69,6 +69,12 @@ public:
     }
 
     static constexpr uint16_t module_id = 164;
+    uint32_t unload() {
+        if (!loads) return 0x805a1001u;
+        if (!--loads) { initialized = finished = false; }
+        return 0;
+    }
+    uint32_t load_count() const { return loads; }
     uint32_t load() {
         if (loads == INT32_MAX) throw std::runtime_error("sysmodule_load_limit");
         ++loads;

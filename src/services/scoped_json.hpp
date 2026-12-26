@@ -20,6 +20,7 @@ inline constexpr std::array<std::string_view, 9> scoped_json_nids{
 // Only the per-session lifecycle and guest object fields are modeled. No
 // allocator callbacks, default JSON values, parsing or file operations.
 class ScopedJson {
+    friend struct Batch3;
     struct Parameters {
         uint64_t allocator{}, user_data{}, file_buffer_size{};
         uint32_t float_format = 2;

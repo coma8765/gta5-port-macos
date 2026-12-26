@@ -53,6 +53,11 @@ public:
         return 0;
     }
 
+    uint32_t unload() {
+        if (!loads) return 0x805a1001u;
+        if (!--loads) { ready = false; speed = 2; }
+        return 0;
+    }
     uint32_t load_count() const { return loads; }
     bool initialized() const { return ready; }
 

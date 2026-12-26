@@ -31,6 +31,7 @@ inline constexpr std::array<std::string_view, 8> fallback_kernel_nids{
 // System/src/Process.cpp:1061-1083. Map serialized execution lane zero
 // to the first allowed guest CPU. Never query the host processor, PID or wall clock.
 class FallbackKernel {
+    friend struct Batch1;
     using Sample = Counter::Time (*)();
     // Pthread/include/Pthread.hpp DEFAULT_THREAD_AFFINITY and GuestCpuFromHost.
     static constexpr uint64_t process_mask = 0x1fff;

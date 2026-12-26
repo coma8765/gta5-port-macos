@@ -8,6 +8,8 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <string>
+#include <vector>
 
 namespace ps5::services {
 // libSceNet.txt PoolCreate/PoolDestroy, libSceSsl.txt Init/Term,
@@ -26,10 +28,22 @@ inline constexpr std::array<std::string_view, 24> scoped_web_nids{
 class ScopedWeb {
     friend class ScopedNetwork;
     struct Parents { uint32_t pool, ssl; };
+    friend class ScopedMedia;
+    // AnyPS5 7251c7a8 libSceNpWebApi2/Export.cpp. Each request belongs to
+    // exactly one user. Erasing a user or library retires all its requests.
+    struct Header { std::string name, value; };
+    struct Request {
+        uint32_t timeout{};
+        std::vector<Header> headers;
+    };
+    struct User {
+        uint32_t id{}, next_request = 1;
+        std::map<uint64_t, Request> requests;
+    };
     struct Library {
         uint32_t next_user = 1;
         std::set<uint32_t> handles;
-        std::map<uint32_t, uint32_t> users;
+        std::map<uint32_t, User> users;
     };
     std::map<uint32_t, Library> libraries;
     uint32_t next_library = 1, next_push = 1;
@@ -121,13 +135,13 @@ public:
             if (it == libraries.end()) return invalid_context;
             auto& lib = it->second;
             for (const auto& entry : lib.users)
-                if (entry.second == user) return 0x8055340a;
+                if (entry.second.id == user) return 0x8055340a;
             if (lib.users.size() >= context_limit) return 0x80553402;
             for (;;) {
                 const auto slot = lib.next_user;
                 lib.next_user = slot == 0xffff ? 1 : slot + 1;
                 const auto handle = (id << 16) | slot;
-                if (lib.users.emplace(handle, user).second) return handle;
+                if (lib.users.emplace(handle, User{user, 1, {}}).second) return handle;
             }
         }
         if (nid == np_delete) {

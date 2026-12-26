@@ -5,6 +5,8 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <map>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -21,6 +23,7 @@ inline constexpr std::array<std::string_view, 5> scoped_audio_nids{
 // Muted endpoint. Validate PCM while the guest is paused, then discard it.
 // Only guest-visible queue occupancy and port lifetimes survive a call.
 class ScopedAudio {
+    friend struct Batch4;
     using Clock = std::chrono::steady_clock;
     using Time = Clock::time_point;
     using Us = std::chrono::microseconds;
@@ -30,6 +33,8 @@ class ScopedAudio {
         uint32_t grain{}, depth{};
         Time end{};
         auto duration() const { return std::chrono::nanoseconds(uint64_t(grain) * 1000000000 / 48000); }
+        void enqueue(Time now) { end = std::max(end, now) + duration(); }
+        Time next_room() const { return end - duration() * (depth - 1); }
         uint32_t level(Time now) const {
             if (end <= now) return 0;
             return uint32_t(1 + (end - now - Clock::duration{1}) / duration());
@@ -40,6 +45,7 @@ class ScopedAudio {
         uint32_t frames{}, rate{}, channels{}, sample_bytes{};
         bool main{}, closed_main{};
         Time end{};
+        uint32_t type{};
     };
     bool initialized{}, legacy_initialized{};
     uint64_t next_context{0x100000000ull}, next_user{1};
@@ -47,6 +53,10 @@ class ScopedAudio {
     std::array<Port, 64> ports{};
     std::array<uint64_t, 64> users{};
     std::array<Legacy, 32> legacy{};
+    // Blocked threads with a grain already committed. A timer retry must
+    // complete that call without submitting the same grain a second time.
+    struct Submitted { uint64_t context; Time until; };
+    std::map<uint64_t, Submitted> submitted;
 
     const Context* context(uint64_t id) const {
         const auto i = std::ranges::find(contexts, id, &Context::id);
@@ -54,20 +64,51 @@ class ScopedAudio {
     }
     static bool samples(cpu::GuestMemory& memory, uint64_t ptr, uint64_t bytes) {
         if (!ptr) return true;
-        if (bytes > (1u << 20) || ptr > UINT64_MAX - bytes) return false;
+        if (!bytes || bytes > (1u << 20) || ptr > UINT64_MAX - (bytes - 1)) return false;
+        // Typical 256-frame grains fit here, including 12-channel floats.
+        // Keep one checked copy for larger grains and crossing page tails.
+        std::array<uint8_t, 12288> grain;
+        if (bytes <= grain.size())
+            return memory.read(ptr, std::span(grain).first(bytes)) == cpu::CopyResult::ok;
         std::vector<uint8_t> pcm(bytes);
         return memory.read(ptr, pcm) == cpu::CopyResult::ok;
     }
 public:
     // The archive encodes steady_clock time points relative to its epoch.
     template<class A> void checkpoint(A& ar) {
-        ar(initialized, legacy_initialized, next_context, next_user, contexts, ports, users, legacy);
+        ar(initialized, legacy_initialized, next_context, next_user, contexts, ports, users, legacy, submitted);
+        if (submitted.size() > 65) throw std::runtime_error("invalid_audio_checkpoint");
         for (const auto& c : contexts)
             if (c.id && (!c.grain || c.grain > 12000 || !c.depth))
                 throw std::runtime_error("invalid_audio_checkpoint");
         for (const auto& p : legacy)
             if (p.frames && (!p.rate || !p.channels || p.channels > 8))
                 throw std::runtime_error("invalid_audio_checkpoint");
+    }
+
+    // AnyPS5 AudioOut2Context.cpp:502-550 waits for room both before and
+    // after a blocking push. Sleep only the guest thread on the scoped timer.
+    std::optional<uint32_t> blocking_push(const cpu::Registers& r, Time& wake, Time now = Clock::now()) {
+        auto c = std::ranges::find(contexts, r.rdi, &Context::id);
+        if (auto it = submitted.find(r.fs); it != submitted.end()) {
+            if (it->second.context != r.rdi) throw std::runtime_error("changed_audio_push");
+            if (c != contexts.end() && it->second.until > now) {
+                wake = it->second.until;
+                return std::nullopt;
+            }
+            submitted.erase(it);
+            return c == contexts.end() ? bad_handle : 0;
+        }
+        if (!r.rdi || c == contexts.end()) return bad_handle;
+        if (c->level(now) >= c->depth) {
+            wake = c->next_room();
+            return std::nullopt;
+        }
+        c->enqueue(now);
+        if (c->level(now) < c->depth) return 0;
+        wake = c->next_room();
+        submitted.emplace(r.fs, Submitted{r.rdi, wake});
+        return std::nullopt;
     }
 
     uint32_t delay_us(std::string_view nid, const cpu::Registers& r) const {
@@ -79,7 +120,7 @@ public:
         if (nid == scoped_audio2_nids[11] && uint32_t(r.rsi)) {
             const auto* c = context(r.rdi);
             if (c && c->level(now) >= c->depth)
-                return until(c->end - c->duration() * (c->depth - 1));
+                return until(c->next_room());
         }
         const auto index = uint32_t(r.rdi) - 1u;
         if (nid == scoped_audio_nids[3] && index < legacy.size() && legacy[index].frames)
@@ -90,11 +131,11 @@ public:
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
         auto read = [&](uint64_t at, auto& out) {
-            return at && at <= UINT64_MAX - sizeof(out) &&
+            return at && at <= UINT64_MAX - (sizeof(out) - 1) &&
                 memory.read(at, {reinterpret_cast<uint8_t*>(&out), sizeof(out)}) == cpu::CopyResult::ok;
         };
         auto write = [&](uint64_t at, const auto& value) {
-            return at && at <= UINT64_MAX - sizeof(value) &&
+            return at && at <= UINT64_MAX - (sizeof(value) - 1) &&
                 memory.write(at, {reinterpret_cast<const uint8_t*>(&value), sizeof(value)}) == cpu::CopyResult::ok;
         };
         const auto& [init, reset, query, create, destroy, user_create, user_destroy, port_create,
@@ -173,7 +214,7 @@ public:
                 return 0;
             }
             if (queued >= c->depth) return 0x80260507u;
-            c->end = std::max(c->end, now) + c->duration();
+            c->enqueue(now);
             return 0;
         }
         if (nid == port_destroy || nid == state || nid == attributes) {
@@ -185,7 +226,7 @@ public:
             if (nid == state)
                 return write(r.rsi, Params{1u | (port.channels << 16), 127}) ? 0 : invalid;
             const auto count = uint32_t(r.rdx);
-            if (count > 64 || (count && !r.rsi) || r.rsi > UINT64_MAX - 24ull * count) return invalid;
+            if (count > 64 || (count && (!r.rsi || r.rsi > UINT64_MAX - (24ull * count - 1)))) return invalid;
             for (uint32_t i = 0; i < count; ++i) {
                 std::array<uint64_t, 3> a{};
                 if (!read(r.rsi + i * 24, a)) return invalid;
@@ -213,7 +254,7 @@ public:
                 frames > rate) throw std::runtime_error("unsupported_legacy_audio_buffer");
             auto slot = std::ranges::find(legacy, 0, &Legacy::frames);
             if (slot == legacy.end()) return 0x80260005u;
-            *slot = {frames, rate, channels[format], bytes, type == 0, false, Clock::now()};
+            *slot = {frames, rate, channels[format], bytes, type == 0, false, Clock::now(), type};
             return uint64_t(slot - legacy.begin() + 1);
         }
         if (nid != close && nid != output && nid != volume) throw std::runtime_error("unsupported_scoped_audio");
