@@ -18,6 +18,7 @@
 #include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_user_data.hpp"
+#include "gpu/indexed_mip.hpp"
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/dcc.hpp"
 #include "gpu/linear_color.hpp"
@@ -94,7 +95,7 @@ class Snapshotter {
     std::set<std::array<Word,2>> verified_primitives;
     std::set<std::array<Word,2>> verified_copies;
     std::map<std::array<Word,2>, gpu::IndexedFetchLayout> layouts;
-    std::map<std::array<Word,2>, gpu::IndexedDescriptorLayout> pixel_layouts, compute_layouts;
+    std::map<std::array<Word,2>, gpu::IndexedDescriptorLayout> pixel_layouts, vertex_layouts, compute_layouts;
     std::map<std::array<Word,2>, std::vector<Word>> mesh_entries;
     size_t index_budget = gpu::generic_vertex_budget;
     gpu::IndexedSnapshotBudget read_budget;
@@ -250,6 +251,7 @@ class Snapshotter {
                 ? gpu::indexed_pixel_layout(r.header, header) : std::nullopt;
             if (!indexed_inputs && slot == 0x20c)
                 descriptors = gpu::captured_compute_layout(r.header, header);
+            if (layout) descriptors = gpu::indexed_vertex_layout(r.header, header);
             if (descriptors && !gpu::program_detail::relocated_program(
                     {r.header, {header.begin(),header.end()}}, slot, (*pair)[0], (*pair)[1],
                     gpu::program_detail::Sections::indexed))
@@ -270,9 +272,9 @@ class Snapshotter {
                 return;
             }
             if (descriptors) {
-                auto& layouts_by_stage = slot == 8 ? pixel_layouts : compute_layouts;
+                auto& layouts_by_stage = slot == 8 ? pixel_layouts : slot == 0xc8 ? vertex_layouts : compute_layouts;
                 layouts_by_stage.emplace(*pair, std::move(*descriptors));
-                return;
+                if (slot != 0xc8) return;
             }
             verified_primitives.insert(*pair);
             if (!indexed_inputs && slot == 0xc8 && r.type == 2 && n%4 == 0 && r.code%4 == 0) {
@@ -561,6 +563,23 @@ class Snapshotter {
         }
     }
 
+    void sampled_input(std::span<const Word,8> d, Word bank) {
+        if (bank == 0x8c && gpu::indexed_mip_control(d[3])) {
+            gpu::IndexedMipLayout layout;
+            try { layout = gpu::indexed_mip_layout(d); }
+            catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
+            return sampled_plane(layout.address,layout.bytes);
+        }
+        const bool graphics = bank != 0x240;
+        if (graphics && gpu::indexed_unorm_array_control(d[3])) storage_image(d);
+        else if (graphics && data_control(d[3])) data_image(d);
+        else if (graphics && gpu::indexed_bgra_volume_control(d[3])) bgra_volume(d);
+        else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
+        else if (d[3] == 0x90000fac) linear_image(d);
+        else if (d[3] == 0xa1b00204 || d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
+        else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c) sampled_tiles(d);
+    }
+
     // The declared EUD pointer is relative to the stage user bank. Copy its
     // table before fetching any nested ranges which could coalesce with it.
     void extended_inputs(const Registers& state, const gpu::IndexedDescriptorLayout& layout, Word bank) {
@@ -593,13 +612,7 @@ class Snapshotter {
                     compute_sample(d.first<8>());
                 else if (d[3]==0xd1b003ac || d[3]==0x9000022c) capture_destination(d.first<8>());
             }
-            if (bank == 0xc && gpu::indexed_unorm_array_control(d[3])) storage_image(d);
-            else if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
-            else if (bank == 0xc && gpu::indexed_bgra_volume_control(d[3])) bgra_volume(d.first<8>());
-            else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
-            else if (d[3] == 0x90000fac) linear_image(d);
-            else if (d[3] == 0xa1b00204 || d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
-            else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c) sampled_tiles(d.first<8>());
+            sampled_input(d.first<8>(), bank);
         }
     }
 
@@ -699,12 +712,27 @@ class Snapshotter {
         const bool declared = indexed && primitive && layouts.contains(*primitive);
         // For every verified VS, including draws inside predicated IBs,
         // RSRC2 bounds the live user bank. Ignore leftover descriptors.
+        const gpu::IndexedDescriptorLayout* vertex_layout = nullptr;
         Word vertex_words = 32;
         if (!compute && primitive && verified_primitives.contains(*primitive)) {
             if (auto rsrc = at<1>(state.sh, 0x8b)) {
                 const auto r = rsrc->front();
                 vertex_words = ((r >> 1) & 31) | ((r >> 22) & 32);
                 if (vertex_words > 32) throw gpu::Error{"stage_user_count_overflow", 0};
+                if (declared) {
+                    const auto it = vertex_layouts.find(*primitive);
+                    if (it != vertex_layouts.end()) {
+                        vertex_layout = &it->second;
+                        const auto& fetch_layout = layouts.at(*primitive);
+                        if (vertex_layout->pointer+2 <= vertex_words &&
+                            fetch_layout.buffers+2 <= vertex_words && fetch_layout.attributes+2 <= vertex_words) {
+                            extended_inputs(state, *vertex_layout, 0x8c);
+                            for (Word slot : vertex_layout->direct_images)
+                                if (slot+8 <= vertex_words)
+                                    if (auto d = at<8>(state.sh,0x8c+slot)) sampled_input(*d,0x8c);
+                        }
+                    }
+                }
             }
         }
         // ShaderRegistry.cpp::PlanRegistered uses the low five count bits
@@ -743,12 +771,16 @@ class Snapshotter {
             if ((bank == 0x240) != compute) continue;
             const Word bound = compute ? compute_words : bank == 0x8c ? vertex_words : bank == 0xc ? pixel_words : 32;
             for (Word i = 0; i + 4 <= bound; i += 4) {
+                // The declared T#s were handled above. Never reinterpret a
+                // fetch/EUD pointer, sampler or texture suffix as a V#.
+                if (bank == 0x8c && vertex_layout &&
+                    std::ranges::find(vertex_layout->direct_buffers,i) == vertex_layout->direct_buffers.end()) continue;
                 auto overlaps_pointer = [&](Word size) {
                     return (bank == 0xc || bank == 0x240) && extended_pointer && i < *extended_pointer + 2 && *extended_pointer < i + size;
                 };
                 if (overlaps_pointer(4)) continue;
                 auto image_words = [&] {
-                    return i + 8 <= bound && !overlaps_pointer(8) ? at<8>(state.sh, bank + i) : std::nullopt;
+                    return !(bank == 0x8c && vertex_layout) && i + 8 <= bound && !overlaps_pointer(8) ? at<8>(state.sh, bank + i) : std::nullopt;
                 };
                 const auto desc = at<4>(state.sh, bank + i);
                 if (!desc) continue;

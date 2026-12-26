@@ -3,7 +3,7 @@
 #include "gpu/commands.hpp"
 
 namespace ps5::gpu {
-// Cap the copied pixel table at one KiB. Compute has separate fixed-size scratch.
+// Cap the copied graphics table at one KiB. Compute has separate fixed-size scratch.
 inline constexpr Word indexed_pixel_eud_words = 256;
 struct IndexedDescriptorLayout {
     Word pointer, words; // User SGPR pair index and extended user-data size in dwords.
@@ -20,10 +20,11 @@ using IndexedPixelLayout = IndexedDescriptorLayout;
 // ShaderConstants.hpp PtrExtendedUserData. The caller supplies the exact
 // registered, relocated stage header. Never follow a guest pointer here.
 inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
-        Address header, std::span<const uint8_t> h, bool compute, bool capture_images = false) {
+        Address header, std::span<const uint8_t> h, bool compute, bool capture_images = false,
+        bool vertex = false) {
     constexpr Address limit = Address{1} << 48;
     if (!header || header % 8 || h.size() < 96 || h.size() > 65536 ||
-        header > limit - h.size() || h[90] != (compute ? 0 : 1)) return {};
+        header > limit - h.size() || (vertex && compute) || h[90] != (compute ? 0 : vertex ? 2 : 1)) return {};
     auto read = [&](size_t at, unsigned bytes) {
         Address value = 0;
         for (unsigned i = 0; i < bytes; ++i) value |= Address(h[at+i]) << (8*i);
@@ -53,10 +54,24 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     if ((!compute && !words) || words > (compute ? 128u : indexed_pixel_eud_words) || !direct) return {};
     const Word pointer = Word(read(*direct+5*2,2));
     // Direct-only compute headers declare no EUD and mark its SGPR absent.
-    if (words ? (pointer >= 31 || (compute && pointer % 2)) : pointer != 0xffff) return {};
+    if (words ? (pointer >= 31 || ((compute || vertex) && pointer % 2)) : pointer != 0xffff) return {};
     IndexedDescriptorLayout result{pointer,words,{},{},{}};
     std::array<bool,32+indexed_pixel_eud_words> occupied{};
     if (words) occupied[pointer] = occupied[pointer+1] = true;
+    // The primitive shader shares its direct user bank with the fetch
+    // tables. Only the three known pointer pairs may appear in this layout.
+    if (vertex) {
+        for (size_t i = 0; i < 11; ++i) {
+            if (i == 5) continue;
+            const auto slot = read(*direct+2*i,2);
+            if (i != 8 && i != 10) {
+                if (slot != 0xffff) return {};
+                continue;
+            }
+            if (slot >= 31 || slot % 2 || occupied[slot] || occupied[slot+1]) return {};
+            occupied[slot] = occupied[slot+1] = true;
+        }
+    }
     for (size_t kind = 0; kind < 4; ++kind) {
         const auto count = read(*user+46+kind*2,2);
         const auto table = section(*user+8+kind*8,count*2,2);
@@ -76,7 +91,7 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
                 occupied[j] = true;
             }
             if (offset < 32) {
-                if (offset + width > 32 || (compute && offset % 4)) return {};
+                if (offset + width > 32 || ((compute || vertex) && offset % 4)) return {};
                 if (kind == 1) (buffer ? result.direct_rw_buffers : result.direct_rw_images).push_back(offset);
                 if (kind == 2) result.direct_samplers.push_back(offset);
                 else (buffer ? result.direct_buffers : result.direct_images).push_back(offset);
@@ -89,6 +104,10 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
         }
     }
     return result;
+}
+
+inline auto indexed_vertex_layout(Address header, std::span<const uint8_t> h) {
+    return indexed_descriptor_layout(header,h,false,false,true);
 }
 
 inline auto indexed_pixel_layout(Address header, std::span<const uint8_t> h) {

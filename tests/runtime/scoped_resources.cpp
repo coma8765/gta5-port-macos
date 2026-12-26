@@ -1134,6 +1134,61 @@ int main() try {
         exact(eud,extended);
         exact(cb,records);
         exact(tex,tile);
+        // A primitive has a separate user bank. Its extended pointer
+        // and two fetch pointers must all fit and be disjoint from T#s.
+        {
+            constexpr uint32_t vh = ph+256, vc = pc+4096;
+            std::array<uint8_t,pairs+24> vs{};
+            std::ranges::copy(shader,vs.begin());
+            vs[90] = 2;
+            put(vs,64,uint32_t(vs.size()));
+            put(vs,48,uint64_t(pairs+16-48));
+            put(vs,80,1u);
+            put(vs,pairs,0xc8u);
+            put(vs,pairs+8,0xc9u);
+            std::fill_n(vs.begin()+direct,22,0xff);
+            put(vs,direct+10,uint16_t{24});
+            put(vs,direct+16,uint16_t{26});
+            put(vs,direct+20,uint16_t{28});
+            write(vh,vs);
+            services::ScopedShader vertices;
+            check(!vertices.create(engine->memory(),slot+40,vh,vc,[](auto...) { return true; }));
+            engine->read(vh,vs);
+            auto vertex = gpu::indexed_vertex_layout(vh,vs);
+            check(vertex && vertex->pointer==24 && vertex->words==12 &&
+                  vertex->images==std::vector<gpu::Word>{0} &&
+                  vertex->direct_images==std::vector<gpu::Word>{4} &&
+                  vertex->buffers==std::vector<gpu::Word>{8});
+            check(!gpu::indexed_pixel_layout(vh,vs) && !gpu::indexed_compute_layout(vh,vs));
+            auto malformed = [&](size_t field, uint16_t value) {
+                auto bad = vs;
+                put(bad,field,value);
+                check(!gpu::indexed_vertex_layout(vh,bad));
+            };
+            malformed(direct+10,26);
+            malformed(direct+16,28);
+            malformed(direct+20,31);
+            malformed(direct,0);
+            malformed(images+2,20);
+            malformed(buffers,0x801c);
+            for (auto [count,hi] : {std::pair{30u,0u},{29u,0u},{25u,0u},{30u,0x100u}}) {
+                second = make({0xc0027600,0xc8,vc>>8,hi,0xc0017600,0x8b,count<<1,
+                               0xc0087600,0x90,texture>>8,0xc3800000,0x3fc03f,0x90980f2e,0,0x700080,0,0,
+                               0xc0067600,0xa4,eud,0,0,0,0,0,
+                               0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                               0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                const auto result = capture_resources(*engine,mappings,second,vertices);
+                check(result.overflow.empty());
+                if (count==30 && !hi) {
+                    check(result.missing.empty() && present(texture));
+                    const auto mip = std::ranges::find(second.resources,texture,&gpu::Resource::address);
+                    check(mip->bytes.size()==6*65536);
+                    exact(eud,extended);
+                    exact(tex,tile);
+                    exact(cb,records);
+                } else check(!present(eud) && !present(tex) && !present(cb) && !present(texture));
+            }
+        }
         // A direct T# at user word 4 also appears in the registered Sharp
         // layout. It does not require a separate indexed fetch shader.
         for (uint32_t count : {11u,12u}) {
