@@ -1142,6 +1142,16 @@ int main() try {
                   invalid.front().bytes == sizeof(extended));
             check(!present(eud) && !present(cb) && !present(tex));
         }
+        // Compute-only typed V#s must not turn a pixel EUD slot into a buffer.
+        for (auto stride : {4u,16u}) {
+            auto pixel = extended;
+            pixel[9] = stride<<16;
+            pixel[11] = 0x5204;
+            write(eud,pixel);
+            check(observe(0,30u<<1,0).empty() && !present(cb));
+            exact(eud,pixel);
+            exact(tex,tile);
+        }
         extended[8] = cb+1;
         write(eud,extended);
         const auto invalid = observe(0,30u<<1,0);
@@ -1168,11 +1178,15 @@ int main() try {
         check(!compute.create(engine->memory(),slot+32,ph,pc,[](auto...) { return true; }));
         const std::array<uint32_t,8> table{tex,4u<<16,64,0x14204, cb,16u<<16,3,0x4dfac};
         write(eud,table);
-        auto dispatch = [&](uint32_t hi, uint32_t words) {
+        auto dispatch = [&](uint32_t hi, uint32_t words, uint32_t missing = 0) {
             second = make({0xc0027602,0x20c,pc>>8,hi, 0xc0017602,0x213,words<<1,
                            0xc0027602,0x244,eud,0, 0xc0031502,1,1,1,0x41});
             auto result = capture_resources(*engine,mappings,second,compute);
-            check(result.missing.empty() && result.overflow.empty());
+            check(result.overflow.empty());
+            if (missing) {
+                check(result.missing.size() == 1 && result.missing.front().address == missing &&
+                      result.missing.front().bytes == tile.size());
+            } else check(result.missing.empty());
         };
         dispatch(0,8);
         exact(eud,table);
@@ -1186,6 +1200,34 @@ int main() try {
         dispatch(0,8);
         exact(eud,halfwords);
         exact(tex,tile);
+        // A 0x5204 V# in the declared compute EUD reads stride * records.
+        // Ignore unknown pairs without dropping the valid neighboring buffer.
+        for (auto stride : {4u,16u}) {
+            auto typed = table;
+            typed[1] = stride<<16;
+            typed[2] = uint32_t(tile.size())/stride;
+            typed[3] = 0x5204;
+            write(eud,typed);
+            dispatch(0,8);
+            exact(eud,typed);
+            exact(tex,tile);
+            exact(cb,records);
+            dispatch(0,5);
+            check(!present(eud) && !present(tex) && !present(cb));
+            for (auto field : {1u,2u,3u}) {
+                auto bad = typed;
+                bad[field] = field == 1 ? 8u<<16 : field == 2 ? 0u : 0x5205u;
+                write(eud,bad);
+                dispatch(0,8);
+                exact(eud,bad);
+                exact(cb,records);
+                check(!present(tex));
+            }
+            typed[0] += 2;
+            write(eud,typed);
+            dispatch(0,8,tex+2);
+            check(!present(tex+2));
+        }
         write(eud,table);
         auto relocated = shader;
         engine->read(ph,relocated);
