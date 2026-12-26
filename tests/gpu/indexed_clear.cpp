@@ -207,9 +207,95 @@ void chained_passes(ChainCase test, std::string_view failure = {}) {
     }
     check(c == original);
 }
+
+enum class DisplayCase { adjacent, changed_target, split };
+
+void root_display(DisplayCase test) {
+    constexpr Word indices = 0x70000, label = 0x90000, table = 0xa0000;
+    constexpr Word display = 0x4000000, cmask = 0x5000000, width = 128, height = 253;
+    SubmissionCapture c{};
+    c.commands.address = 0x40000;
+    auto save = [&](Word address, std::initializer_list<Word> words) {
+        Resource r{address, std::vector<uint8_t>(words.size() * 4)};
+        std::memcpy(r.bytes.data(), words.begin(), r.bytes.size());
+        c.resources.push_back(std::move(r));
+    };
+    save(table, {0x318,display >> 8, 0x390,0, 0x31b,0, 0x31c,0xa828,
+                 0x31d,0, 0x31e,0x48, 0x3b0,((width-1) << 14) | (height-1), 0x3b8,0x4dc6c000,
+                 0x31f,cmask >> 8, 0x398,0, 0x323,0, 0x324,0});
+    save(indices, {0x10000,0x20002,0x30001});
+    save(label, {0,0});
+    c.resources.push_back({display, std::vector<uint8_t>(bytes, 0x3d)});
+    c.resources.push_back({cmask, std::vector<uint8_t>(4096)});
+    auto& root = c.commands.words;
+    root = {0xc0021018,1,0,0, 0xc0039f00,table,0,0x80000000,12};
+    auto draw = [&] {
+        root.insert(root.end(), {0xc0002f00,1, 0xc0012600,indices,0, 0xc0001300,6,
+                                 0xc0017a00,0x20000243,0x400, 0xc0033500,6,0,6,0});
+        return root.size() - 5;
+    };
+    const auto first = draw();
+    if (test == DisplayCase::changed_target) {
+        save(table + 0x1000, {0x318,target >> 8});
+        c.resources.push_back({target, std::vector<uint8_t>(bytes)});
+        root.insert(root.end(), {0xc0039f00,table + 0x1000,0,0x80000000,1});
+    }
+    if (test == DisplayCase::split)
+        root.insert(root.end(), {0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+    const auto second = draw();
+    root.insert(root.end(), {0xc004105c,1,0,1,17,0, 0xc0064900,0x528,0x42000000,label,0,9,0,0});
+
+    const auto original = c;
+    std::vector<Snapshot> initial;
+    for (const auto& r : c.resources) initial.push_back({r.address,r.bytes});
+    const auto plan = plan_indexed_segments({root, initial}, c.commands.address);
+    check(plan.segments.size() == 1 && plan.draws == 2 && plan.wait && !plan.wait->offset &&
+          plan.flip && plan.flip->offset == second + 5 && !plan.before_flip);
+    const auto& release = std::get<SyncStep>(plan.segments.front().queue.steps.back());
+    check(release.kind == SyncStep::release && release.interrupt && release.address == label);
+    size_t calls = 0;
+    auto render = [&](std::span<const IndexedBatchItem> batch,
+                      std::span<const Snapshot> memory) -> IndexedPassResult {
+        ++calls;
+        check(test == DisplayCase::adjacent && calls == 1 && batch.size() == 2);
+        check(find_resource_range(label,8,memory).empty());
+        for (size_t i = 0; i < batch.size(); ++i)
+            check(batch[i].segment == c.commands.address && batch[i].ordinal == i &&
+                  batch[i].draw->indices.draw_offset == (i ? second : first));
+        auto surface = indexed_target(*batch[0].draw, memory);
+        check(surface.address == display && surface.key_address == cmask &&
+              surface.width == width && surface.height == height &&
+              std::ranges::all_of(surface.linear, [](auto b) { return b == 0; }));
+        surface.linear.front() = 91;
+        surface.linear[surface.linear.size() - 2] = 127;
+        return {indexed_writeback(surface, surface.linear),2,3};
+    };
+    try {
+        const auto result = execute_indexed_chain(c, plan, display, render);
+        check(test == DisplayCase::adjacent && calls == 1 && !result.grids && result.writes.size() == 2);
+        check(result.changed_pixels == std::vector<size_t>{2} && result.distinct_rgb == std::vector<size_t>{3});
+        // The clear applies only to active texels. Three rows of tile padding must survive.
+        const auto layout = rgba_tiles(display,width,height);
+        Resource expected{display, std::vector<uint8_t>(bytes, 0x3d)};
+        for (Word y = 0; y < height; ++y)
+            for (Word x = 0; x < width; ++x)
+                std::fill_n(expected.bytes.data() + guest_surface_offset(layout,x,y), 4, 0);
+        expected.bytes.front() = 91;
+        expected.bytes[guest_surface_offset(layout,width-1,height-1) + 2] = 127;
+        check(result.writes[0] == expected &&
+              result.writes[1] == Resource{cmask, std::vector<uint8_t>(4096,0xff)});
+    } catch (const Error& e) {
+        check(test != DisplayCase::adjacent && calls == 0 && e.offset == second &&
+              std::string_view(e.reason) == "indexed_display_mismatch");
+    }
+    check(c == original);
+}
 }
 
 int main() {
+    root_display(DisplayCase::adjacent);
+    root_display(DisplayCase::changed_target);
+    root_display(DisplayCase::split);
     chained_passes(ChainCase::valid);
     chained_passes(ChainCase::grid_barrier, "missing_indexed_acquire");
     chained_passes(ChainCase::draw_barrier, "missing_indexed_acquire");

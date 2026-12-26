@@ -124,7 +124,13 @@ int main() {
     bad(0x204,0,"unsupported_clip_control");
     bad(0x2f8,1,"unsupported_multisampling");
     bad(0x30e,0,"unsupported_sample_mask");
-    bad(0x1e0,0x65010504,"unsupported_blend");
+    coverage[0x1e0] = 0x65010504;
+    const auto over = indexed_raster(draw(coverage), 256, 256);
+    const auto& source = over.raster.blend_equations;
+    check(source && source->enabled && source->color == equations->color);
+    check(source->alpha == BlendEquation{BlendFactor::one,
+                                          BlendFactor::one_minus_source_alpha, BlendOperation::add});
+    bad(0x1e0,0x65020504,"unsupported_blend");
     bad(0x1e0,0x61070501,"unsupported_blend"); // Premultiplied source RGB.
     bad(0x1e0,0x61270504,"unsupported_blend"); // Subtract alpha.
     bad(0x1e0,0x41070504,"unsupported_blend"); // Shared RGB/alpha factors.

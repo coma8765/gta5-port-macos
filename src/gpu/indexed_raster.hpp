@@ -50,7 +50,11 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
                                 BlendOperation::add};
     constexpr BlendEquation alpha{BlendFactor::one_minus_destination_alpha, BlendFactor::one,
                                   BlendOperation::add};
-    if (blend.enabled && (blend.color != rgb || blend.alpha != alpha))
+    // Source-over can encode coverage as As + Ad*(1-As) as well as
+    // As*(1-Ad) + Ad. Preserve the requested factors for Metal rounding.
+    constexpr BlendEquation over{BlendFactor::one, BlendFactor::one_minus_source_alpha,
+                                 BlendOperation::add};
+    if (blend.enabled && (blend.color != rgb || (blend.alpha != alpha && blend.alpha != over)))
         throw Error{"unsupported_blend", at};
 
     // State.cpp DecodeState: filled faces, first provoking vertex, no

@@ -305,3 +305,24 @@ after guest writes and flip retirement. Offscreen attachments never go
 to the window. A later blank flip clears the view. The initial
 non-indexed submission has no presentation texture. Window drawable
 completion is separate from the guest flip counter.
+
+### Direct indexed display batches
+
+An indexed root can wait for the registered display slot, draw several
+times into the same tiled color and CMASK surfaces, then flip. A single
+shader pack covers every draw in issue order. An acquire between these
+draws would start another display pass and is rejected. The shared journal
+rechecks the command bytes, immutable shader allocations, indices, tables,
+labels, and any guarded child before publishing one final surface version.
+
+For these direct batches the launcher selects the shared path when a
+complete capture has a matching shader-store directory. Without a complete
+capture or matching pack, the previous renderer still requires its own
+independent checks. A selected pack that fails validation or execution
+cannot fall back. The existing child-chain and offscreen pack requirements
+are unchanged.
+
+`indexed_flips` includes earlier checkpoint history.
+`shared_indexed_flips_this_run` counts only shared indexed flips committed
+since this launch. Its subset `direct_indexed_flips_this_run` counts
+direct display batches. None of these counts measures visible content.

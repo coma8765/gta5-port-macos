@@ -14,7 +14,8 @@ namespace ps5::runtime::live_profile {
 inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedVm& vm, ScopedQueueRegisters& registers,
         const gpu::SubmissionCapture& capture, const gpu::IndexedSegments& plan,
-        std::span<const gpu::Resource> writes, uint64_t descriptor, auto&& clock_ticks,
+        std::span<const gpu::Resource> writes, const std::set<gpu::Address>& programs,
+        uint64_t descriptor, auto&& clock_ticks,
         uint64_t display_address) {
     using gpu::Address;
     using gpu::Word;
@@ -23,7 +24,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
     };
     require(capture.origin == gpu::Origin::live && capture.queue_id == 1 &&
             capture.vertex.words.empty() && capture.fragment.words.empty() &&
-            capture.resources.size() <= 4096 && writes.size() == 3);
+            capture.resources.size() <= 4096 && !programs.empty());
     gpu::SubmissionCapture base{capture.origin,capture.queue_id,capture.sequence,capture.submit_pc,
                                 capture.commands,{},{},{}};
     gpu::validate_submission(base);
@@ -49,14 +50,16 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
         memory.push_back({r.address,r.bytes});
     }
     const auto checked = gpu::plan_indexed_segments({base.commands.words,memory},base.commands.address);
-    require(checked.segments.size() >= 2 && checked.segments.size() == plan.segments.size() &&
-            checked.wait && plan.wait && checked.flip && plan.flip && checked.before_flip && plan.before_flip &&
-            checked.draws >= 2 && checked.draws == plan.draws);
+    const bool direct = checked.segments.size() == 1;
+    require(writes.size() == (direct ? 2 : 3) && checked.segments.size() == plan.segments.size() &&
+            checked.wait && plan.wait && checked.flip && plan.flip &&
+            (direct || checked.before_flip) && bool(checked.before_flip) == bool(plan.before_flip) &&
+            checked.draws >= (direct ? 1u : 2u) && checked.draws == plan.draws);
     auto wait = [](const auto& w) { return std::tie(w.offset,w.handle,w.index); };
     auto flip = [](const auto& f) { return std::tie(f.offset,f.handle,f.buffer,f.mode,f.argument); };
     auto guard = [](const auto& g) { return std::tie(g.predicate,g.child,g.count); };
     require(wait(*checked.wait) == wait(*plan.wait) && flip(*checked.flip) == flip(*plan.flip) &&
-            guard(*checked.before_flip) == guard(*plan.before_flip));
+            (!checked.before_flip || guard(*checked.before_flip) == guard(*plan.before_flip)));
 
     // Only whole captured resources can be outputs, child commands or
     // external labels. A role cannot overlap a second role, even exactly.
@@ -66,13 +69,15 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
         require(it != extents.end() && it->second == n && reserved.insert(a).second);
         return gpu::resource_range(a,n,memory);
     };
-    const auto& jump = *checked.before_flip;
-    const auto predicate = claim(jump.predicate,8);
-    require(std::ranges::all_of(predicate, [](uint8_t b) { return !b; }));
-    const auto child = claim(jump.child,jump.count*4);
-    std::vector<Word> guarded(jump.count);
-    std::memcpy(guarded.data(),child.data(),child.size());
-    validate_scoped_jump_child(guarded);
+    if (checked.before_flip) {
+        const auto& jump = *checked.before_flip;
+        const auto predicate = claim(jump.predicate,8);
+        require(std::ranges::all_of(predicate, [](uint8_t b) { return !b; }));
+        const auto child = claim(jump.child,jump.count*4);
+        std::vector<Word> guarded(jump.count);
+        std::memcpy(guarded.data(),child.data(),child.size());
+        validate_scoped_jump_child(guarded);
+    }
     auto same_state = [&](const auto& lhs, const auto& rhs) {
         for (Word bank : {0x2c00u,0xa000u,0xc000u})
             for (Word reg = bank; reg < bank+0x400; ++reg)
@@ -141,7 +146,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
                 }
             } else if (const auto* launch = std::get_if<gpu::GridStep>(&step)) {
                 const auto& expected = std::get<gpu::GridStep>(supplied);
-                require(!j && !color && grid(*launch) == grid(expected));
+                require(!direct && !j && !color && grid(*launch) == grid(expected));
                 same_state(launch->registers,expected.registers);
                 // Reprove the full tiled kernel, descriptor and dispatch shape.
                 auto sh = [&](Word reg) {
@@ -159,30 +164,42 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
             } else {
                 const auto& draw = std::get<gpu::IndexedDrawStep>(step);
                 const auto& expected = std::get<gpu::IndexedDrawStep>(supplied);
-                require(color && packet(draw.indices) == packet(expected.indices));
+                require((direct || color) && packet(draw.indices) == packet(expected.indices));
                 same_state(draw.registers,expected.registers);
                 inputs.push_back({draw.indices.address,size_t(draw.indices.bytes)});
                 const auto target = gpu::indexed_tiled_bgra_target_from_cx([&](Word reg) {
                     return gpu::register_value(draw.registers,0xa000+reg);
                 });
                 const auto offset = s.offset+draw.indices.draw_offset;
-                if (++draws < checked.draws) {
+                ++draws;
+                if (!direct && draws < checked.draws) {
                     require((draws > 1 || acquired) && offset < checked.wait->offset &&
                             target.color == *color && !target.cmask);
                 } else {
-                    require(acquired && offset > checked.wait->offset && target.cmask &&
-                            target.color.address == display_address);
-                    claim(display_address,target.color.size);
-                    const auto mask = claim(target.cmask,target.cmask_bytes);
-                    require(std::ranges::all_of(mask, [](uint8_t b) { return b == 0; }) ||
-                            std::ranges::all_of(mask, [](uint8_t b) { return b == 255; }));
-                    display = target;
+                    require(offset > checked.wait->offset && offset < checked.flip->offset &&
+                            target.cmask && target.color.address == display_address);
+                    if (display) {
+                        // One uninterrupted terminal batch. A global acquire
+                        // would require a separate display resource version.
+                        require(direct && !acquired && target.color == display->color &&
+                                target.cmask == display->cmask && target.cmask_bytes == display->cmask_bytes);
+                    } else {
+                        require(direct || acquired);
+                        claim(display_address,target.color.size);
+                        const auto mask = claim(target.cmask,target.cmask_bytes);
+                        require(std::ranges::all_of(mask, [](uint8_t b) { return b == 0; }) ||
+                                std::ranges::all_of(mask, [](uint8_t b) { return b == 255; }));
+                        display = target;
+                    }
                 }
                 acquired = false;
             }
         }
     }
-    require(color && display && result.interrupt);
+    require((direct || color) && display && result.interrupt);
+    for (auto address : programs)
+        require(std::ranges::find(memory,address,&gpu::Snapshot::address) != memory.end() &&
+                !reserved.contains(address));
     for (const auto& [a,n] : inputs) {
         gpu::resource_range(a,n,memory);
         const auto it = extents.upper_bound(a);
@@ -202,7 +219,8 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
         size_t nop = 0;
         for (const auto& step : s.queue.steps) {
             if (std::holds_alternative<gpu::IndexedDrawStep>(step)) {
-                if (++draws == checked.draws-1)
+                ++draws;
+                if (color && draws == checked.draws-1)
                     stage_output(color->address,color->size,[&](Address a,const auto& b) { journal.stage_offscreen(a,b); });
                 if (draws == checked.draws) {
                     stage_output(display_address,display->color.size,[&](Address a,const auto& b) { journal.stage_attachment(a,b); });

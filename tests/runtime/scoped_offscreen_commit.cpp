@@ -28,6 +28,16 @@ int main() try {
     check(offscreen_indexed(chain));
     chain[15] = 0;
     check(!offscreen_indexed(chain));
+    std::vector<uint32_t> direct{0xc0021018,1,0,0};
+    direct.insert(direct.end(),draw.begin(),draw.end());
+    direct.insert(direct.end(),draw.begin(),draw.end());
+    direct.insert(direct.end(),{0xc004105c,1,0,1,0,0});
+    check(direct_indexed_display(direct) && !offscreen_indexed(direct));
+    check(!direct_indexed_display(std::span(direct).first(direct.size()-1)));
+    check(!direct_indexed_display(std::span(direct).subspan(4)));
+    check(!direct_indexed_display(sequence));
+    direct.insert(direct.begin(),dispatch.begin(),dispatch.end());
+    check(!direct_indexed_display(direct));
     auto store = [](const char* path) {
         Checkpoints options;
         const char* args[]{"runner","game","--execute-scoped","--shader-store",path};

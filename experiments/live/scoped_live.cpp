@@ -55,6 +55,9 @@ struct Progress {
     std::array<uint32_t, compute_end> serials{};
     uint32_t guest_queue{}, first_opcode{};
     uint64_t retired_dma{}, retired_waits{}, retired_acquires{}, indexed_flips{};
+    // Diagnostics for this invocation only. Restored flips do not count as
+    // evidence that a pack was selected by the current launcher.
+    uint64_t shared_indexed_flips_this_run{}, direct_indexed_flips_this_run{};
     uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
@@ -110,6 +113,8 @@ struct Progress {
                   << ",\"retired_dma\":" << retired_dma << ",\"retired_waits\":" << retired_waits
                   << ",\"retired_acquires\":" << retired_acquires
                   << ",\"indexed_flips\":" << indexed_flips
+                  << ",\"shared_indexed_flips_this_run\":" << shared_indexed_flips_this_run
+                  << ",\"direct_indexed_flips_this_run\":" << direct_indexed_flips_this_run
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
@@ -595,23 +600,30 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             graphics = true;
                             result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
                                 capture, descriptor, clock_ticks, owned_shader);
-                        } else if (!video.fresh_graphics() && options.shader_store && offscreen_indexed(words)) {
-                            graphics = true;
-                            bool presented = false;
-                            result = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
-                                capture, descriptor, clock_ticks, owned_shader, vm, history, options.shader_store, [&] { return counter.read(); },
-                                   presented, options.varied ? &varied_flip : nullptr, window ? &display_request : nullptr);
-                            if (presented) {
-                                ++progress.indexed_flips;
-                                session.begin_scoped_flip_interval();
-                            }
                         } else if (!video.fresh_graphics()) {
                             graphics = true;
-                            result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
-                                capture, descriptor, clock_ticks, owned_shader, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm,
-                                window ? &display_request : nullptr);
-                            ++progress.indexed_flips;
-                            session.begin_scoped_flip_interval();
+                            bool presented = false;
+                            std::optional<ScopedSyncResult> shared;
+                            if (options.shader_store && (offscreen_indexed(words) || direct_indexed_display(words)))
+                                shared = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
+                                    capture, descriptor, clock_ticks, owned_shader, vm, history, options.shader_store,
+                                    [&] { return counter.read(); }, presented, options.varied ? &varied_flip : nullptr,
+                                    window ? &display_request : nullptr);
+                            if (shared) result = *shared;
+                            else {
+                                result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
+                                    capture, descriptor, clock_ticks, owned_shader, [&] { return counter.read(); },
+                                    options.varied ? &varied_flip : nullptr, vm, window ? &display_request : nullptr);
+                                presented = true;
+                            }
+                            if (presented) {
+                                ++progress.indexed_flips;
+                                if (shared) {
+                                    ++progress.shared_indexed_flips_this_run;
+                                    if (direct_indexed_display(words)) ++progress.direct_indexed_flips_this_run;
+                                }
+                                session.begin_scoped_flip_interval();
+                            }
                         } else {
                             const auto units = plan_scoped_graphics(words, capture.commands.address);
                             std::vector<ScopedDispatchState> states;

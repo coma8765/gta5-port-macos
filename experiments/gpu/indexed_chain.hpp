@@ -123,7 +123,10 @@ inline IndexedExecution execute_indexed_chain(const SubmissionCapture& capture,
             return register_value(draw.registers,0xa000+reg);
         });
         const bool display = at > plan.wait->offset;
-        if (displayed || at >= plan.flip->offset || display != (target.color.address == display_address) ||
+        // All post-wait draws must form one final pass on the same surface.
+        // A second pass could read a display version withheld until the last batch.
+        if ((displayed && (!display || !pending)) || at >= plan.flip->offset ||
+            display != (target.color.address == display_address) ||
             target.cmask == display_address)
             throw Error{"indexed_display_mismatch",at};
         displayed = display;
