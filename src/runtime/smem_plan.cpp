@@ -40,6 +40,26 @@ struct Provenance {
     }
 };
 
+// One frame-plan pass owns its storage. Only the small flags need clearing
+// per draw. First reach assigns the whole incoming state before any join
+// or pending read. No shader bytes, addresses or analysis results are cached.
+struct Scratch {
+    struct Flags { bool reached{}, payload{}; };
+    struct Reference { Provenance& incoming; bool& reached; bool& payload; };
+    std::vector<Provenance> states;
+    std::vector<Flags> flags;
+    std::vector<std::size_t> pending;
+
+    void reset(std::size_t words) {
+        if (states.size() < words) states.resize(words);
+        flags.assign(words, Flags{});
+        pending.clear();
+    }
+    Reference operator[](std::size_t i) {
+        return {states[i], flags[i].reached, flags[i].payload};
+    }
+};
+
 // The planner checks alignment, allocation size, each instruction and
 // extension index before reading. Use the existing little-endian reader
 // directly on the immutable resource, without aliasing bytes as Word*.
@@ -197,22 +217,29 @@ struct Planner {
         }
     }
 
-    void walk(std::size_t entry) {
+    void walk(std::size_t entry, Scratch* scratch = nullptr) {
         if (users.size() > 32) throw Error{"stage_user_count_overflow", entry};
         if (code.size() > max_words || code.size() > budget.words)
             throw Error{"planner_code_budget", entry};
         budget.words -= code.size();
         if (entry >= code.size()) throw Error{"fragment_entry_outside_code", entry};
-
-        // Intersect unchanged registers at every join. Revisiting a block
-        // can only lose proofs. Reject branches into decoded payload words.
+        if (scratch) {
+            scratch->reset(code.size());
+            return visit(entry, *scratch, scratch->pending);
+        }
         struct Node { Provenance incoming{}; bool reached{}, payload{}; };
-        unsigned instructions = 0, steps = 0;
         std::vector<Node> nodes(code.size());
         std::vector<std::size_t> pending;
+        visit(entry, nodes, pending);
+    }
+
+    void visit(std::size_t entry, auto& nodes, std::vector<std::size_t>& pending) {
+        // Intersect unchanged registers at every join. Revisiting a block
+        // can only lose proofs. Reject branches into decoded payload words.
+        unsigned instructions = 0, steps = 0;
         auto enqueue = [&](std::size_t at) {
             if (at >= code.size() || nodes[at].payload) throw Error{"planner_branch_target", pc};
-            auto& node = nodes[at];
+            auto&& node = nodes[at];
             if (node.reached) {
                 if (!node.incoming.join(live)) return;
             } else {
@@ -275,7 +302,7 @@ Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const
 }
 
 static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                       bool direct_only, ProgramCopies* copies = nullptr) {
+                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr) {
     using namespace gpu::fragment_resource;
     validate_capture(capture);
     std::vector<gpu::Snapshot> snapshots;
@@ -305,7 +332,7 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
         if (words > max_words || words > budget.words) throw Error{"planner_code_budget", draw->offset};
         if (copies) {
             Planner<RegisteredWords>{{resource}, std::span(users).first(count), budget, out,
-                                     true, direct_only, snapshots}.walk(start/4);
+                                     true, direct_only, snapshots}.walk(start/4, scratch);
             ++copies->avoided;
             copies->bytes += resource.bytes.size();
         } else {
@@ -319,8 +346,9 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
 }
 
 Plan plan_borrowed(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                   bool direct_only, ProgramCopies& copies) {
-    return frame_plan(capture, frame, direct_only, &copies);
+                   bool direct_only, ProgramCopies& copies, bool reuse_scratch) {
+    Scratch scratch;
+    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr);
 }
 
 Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {

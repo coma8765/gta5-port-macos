@@ -1,6 +1,8 @@
 #include "runtime/smem_plan.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #include <cstdio>
+#include <cstdlib>
+#include <string_view>
 
 namespace ps5::runtime::smem {
 
@@ -40,10 +42,12 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
         capture.submit_pc, capture.commands, {}, {},
         {capture.resources.begin(), capture.resources.begin() + prefix}};
     const bool borrow = cpu::arm_native_active(engine);
+    const auto* option = borrow ? std::getenv("PS5_EXPERIMENT_ARM_SMEM_SCRATCH") : nullptr;
+    const bool reuse = option && std::string_view(option) == "1";
     ProgramCopies copies;
-    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies) : roots(registered, frame);
+    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies, reuse) : roots(registered, frame);
     const auto descriptors = materialize(engine, direct, capture, state, authority, prefix, frame, direct_reads);
-    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies) : plan(descriptors, frame);
+    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse) : plan(descriptors, frame);
     if (ranges.size() > 4096) throw gpu::Error{"smem_range_budget", 0};
     std::size_t next = 0;
     for (const auto& r : ranges) {
