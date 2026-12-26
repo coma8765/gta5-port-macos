@@ -3,6 +3,7 @@
 #include <atomic>
 #include <exception>
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace ps5::cpu {
 uint64_t FexMemory::next_epoch() {
@@ -40,18 +41,27 @@ uint8_t* FexMemory::Window::refill(FexMemory& memory, uint64_t address,
     return p;
 }
 
-FexMemory::Region::Region(uint64_t address, uint64_t size, unsigned elf)
-    : start(address), permissions(size / page, static_cast<uint8_t>(elf)) {
+FexMemory::Allocation::Allocation(uint64_t size, unsigned elf)
+    : flags(size / page, static_cast<uint8_t>(elf)) {
     // macOS may round this up to 16 KiB. Only the requested 4 KiB guest
     // pages are visible, and guest code bytes are never host executable.
     auto* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) throw std::bad_alloc();
-    bytes = static_cast<uint8_t*>(p);
+    base = static_cast<uint8_t*>(p);
 }
 
-FexMemory::Region::~Region() {
-    munmap(bytes, page * permissions.size());
+FexMemory::Allocation::~Allocation() {
+    munmap(base, page * flags.size());
 }
+
+FexMemory::Region::Region(uint64_t address, uint64_t size, unsigned elf)
+    : start(address), owner(std::make_shared<Allocation>(size, elf)),
+      permissions(owner->flags), bytes(owner->base) {}
+
+FexMemory::Region::Region(const Region& source, uint64_t address, uint64_t end)
+    : start(address), owner(source.owner),
+      permissions(source.permissions.subspan((address - source.start) / page, (end - address) / page)),
+      bytes(source.bytes + (address - source.start)), uniform(source.uniform) {}
 
 uint8_t* FexMemory::map(uint64_t address, uint64_t size, unsigned elf) {
     if (!size || (address | size) % page || size > UINT64_MAX - address || elf > 7)
@@ -59,7 +69,9 @@ uint8_t* FexMemory::map(uint64_t address, uint64_t size, unsigned elf) {
     auto next = regions.upper_bound(address);
     if (next != regions.end() && next->second.start < address + size)
         throw std::runtime_error("overlapping_guest_mapping");
+    if (size > mapping_budget - live_bytes) throw std::runtime_error("fex_mapping_limit");
     auto* bytes = regions.try_emplace(next, address + size, address, size, elf)->second.bytes;
+    live_bytes += size;
     if (elf & 1) bump_text_epoch();
     return bytes;
 }
@@ -71,7 +83,54 @@ void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
     tlb.fill({});
     cache.fill(nullptr);
     data_epoch = code_epoch = next_epoch();
+    live_bytes -= size;
     regions.erase(it);
+}
+
+void FexMemory::unmap_data(uint64_t address, uint64_t size, const std::function<void()>& detach) {
+    if (!size || (address | size) % page || size > UINT64_MAX - address || has_gpu_fences())
+        throw std::invalid_argument("invalid_data_unmap");
+    const auto end = address + size;
+    const auto first = regions.upper_bound(address);
+    auto last = first;
+    // One protected range in CheckedMemory can span several allocations.
+    for (auto pos = address; pos < end; ++last) {
+        if (last == regions.end() || last->second.start > pos)
+            throw std::invalid_argument("invalid_data_unmap");
+        const auto& r = last->second;
+        const auto stop = std::min(end, last->first);
+        const auto slice = r.permissions.subspan((pos - r.start) / page, (stop - pos) / page);
+        if (!std::ranges::all_of(slice, [](uint8_t f) { return f == 4 || f == 6; }))
+            throw std::invalid_argument("invalid_data_unmap");
+        pos = stop;
+    }
+    decltype(regions) fragments;
+    if (first->second.start < address)
+        fragments.try_emplace(address, first->second, first->second.start, address);
+    const auto tail = std::prev(last);
+    if (end < tail->first)
+        fragments.try_emplace(tail->first, tail->second, end, tail->first);
+    detach();
+
+    // No allocations or fallible state changes after successful detachment.
+    tlb.fill({});
+    cache.fill(nullptr);
+    data_epoch = code_epoch = next_epoch();
+    for (auto it = first; it != last; ++it) {
+        auto& r = it->second;
+        if (r.owner.use_count() == 1) continue; // The erase below returns the entire reservation.
+        // Keep the virtual reservation for surviving slices. Discard only
+        // whole host pages inside the hole. This is a residency hint, never
+        // a substitute for a new zero-filled mapping on guest address reuse.
+        const auto mask = uintptr_t(getpagesize()) - 1;
+        const auto base = reinterpret_cast<uintptr_t>(r.bytes);
+        const auto lo = (base + (std::max(address, r.start) - r.start) + mask) & ~mask;
+        const auto hi = (base + (std::min(end, it->first) - r.start)) & ~mask;
+        if (lo < hi) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_FREE_REUSABLE);
+    }
+    regions.erase(first, last);
+    regions.merge(fragments);
+    live_bytes -= size;
 }
 
 void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {

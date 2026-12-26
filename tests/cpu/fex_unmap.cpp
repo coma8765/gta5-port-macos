@@ -1,0 +1,184 @@
+#include "../../src/cpu/fex_memory.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdio>
+#include <sys/mman.h>
+#include <unistd.h>
+
+using namespace ps5::cpu;
+using namespace std::chrono_literals;
+
+namespace {
+constexpr uint64_t page = 4096, gpu = 4 * page, base = 0x100004000, code = 0x180000;
+using Word = std::array<uint8_t, 8>;
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+void reject(auto op) {
+    try { op(); }
+    catch (const std::invalid_argument&) { return; }
+    throw std::runtime_error("invalid unmap accepted");
+}
+
+void budget_and_residency() {
+    // Exceed 32-bit offsets without writing a dense guest image.
+    constexpr auto span = 5ull << 30;
+    FexMemory memory(span);
+    auto* ptr = memory.map(base, span, 6);
+    check(memory.mapped_bytes() == span, "mapping accounting");
+    bool blocked = false;
+    try { memory.map(base + span, page, 6); }
+    catch (const std::runtime_error& e) { blocked = std::string_view(e.what()) == "fex_mapping_limit"; }
+    check(blocked && memory.mapped_bytes() == span, "mapping budget");
+    auto resident = [&] {
+        const auto host_page = getpagesize();
+        constexpr uint64_t chunk = 64ull << 20;
+        std::vector<char> pages(chunk / host_page);
+        size_t total = 0;
+        for (size_t i = 0; i < span; i += chunk) {
+            check(mincore(ptr + i, chunk, pages.data()) == 0, "mincore failed");
+            total += std::ranges::count_if(pages, [](auto p) { return p & MINCORE_INCORE; });
+        }
+        return total;
+    };
+    const auto cold = resident();
+    ptr[0] = 9;
+    ptr[span - 1] = 11;
+    ptr[1ull << 32] = 12;
+    const auto touched = resident();
+    std::fprintf(stderr, "FEX_SPARSE bytes=%llu cold_pages=%zu touched_pages=%zu\n", span, cold, touched);
+    check(!cold && touched <= 8 && touched >= 1, "eagerly backed pages");
+    constexpr auto hole = 1ull << 32;
+    memory.unmap_data(base + gpu, hole, [] {});
+    check(memory.mapped_bytes() == span - hole && !memory.lookup(base + hole, 1, 4), "wide hole");
+    auto* next = memory.map(base + gpu, hole, 6);
+    check(next[hole - gpu] == 0 && ptr[0] == 9 && ptr[span - 1] == 11, "fresh sparse remap");
+    memory.discard_unpublished(base + gpu, hole);
+    check(memory.mapped_bytes() == span - hole, "rollback budget");
+    memory.unmap_data(base, gpu, [] {});
+    memory.unmap_data(base + gpu + hole, span - gpu - hole, [] {});
+    check(!memory.mapped_bytes(), "unmap budget");
+
+    // Exercise the same width through Unicorn's borrowed-memory API, including
+    // removal spanning the 4 GiB boundary while preserving both end fragments.
+    auto cpu = shared_unicorn(memory);
+    cpu->map(base, span, 6);
+    ptr = memory.lookup(base, span, 6);
+    check(ptr && resident() == 0, "shared mapping committed user data");
+    check(cpu->memory().write(base + hole, Word{42}) == CopyResult::ok && ptr[hole] == 42,
+          "wide guest store");
+    cpu->unmap_data(base + gpu, hole);
+    check(!memory.lookup(base + hole, 1, 4) && memory.mapped_bytes() == span - hole,
+          "shared wide unmap");
+    cpu->map(base + gpu, hole, 6);
+    Word replacement{1};
+    check(cpu->memory().read(base + hole, replacement) == CopyResult::ok && replacement == Word{},
+          "shared wide reuse");
+}
+
+void shared_views() {
+    FexMemory memory;
+    auto cpu = shared_unicorn(memory);
+    cpu->map(base, gpu, 6);
+    auto* p = memory.lookup(base, gpu, 6);
+    p[0] = 11;
+    p[page] = 12;
+    p[2 * page] = 13;
+    FexMemory::Window w;
+    check(w.access<true>(memory, base + page, 4) == p + page, "no window");
+    const auto epoch = memory.text_epoch();
+    bool rejected = false;
+    try { memory.unmap_data(base + page, page, [] { throw std::runtime_error("detach"); }); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected && memory.text_epoch() == epoch && memory.mapped_bytes() == gpu &&
+          *w.access<true>(memory, base + page, 4) == 12, "failed detach changed mapping");
+
+    cpu->unmap_data(base + page, page);
+    check(memory.text_epoch() != epoch && !memory.lookup(base + page, 1, 4) &&
+          !memory.lookup(base + page - 1, 2, 4) && !memory.text(base + page) &&
+          !w.access<false>(memory, base + page, 1), "stale translation");
+    w.borrow_writable(memory, [](auto...) { throw std::runtime_error("stale native grant"); });
+    check(*memory.lookup(base, 1, 4) == 11 && *memory.lookup(base + 2 * page, 1, 4) == 13,
+          "lost neighbors on shared host page");
+    check(cpu->memory().write(base + page - 1, Word{1}) == CopyResult::unmapped && !p[page - 1],
+          "partial service store");
+    cpu->map(base + page, page, 4);
+    check(w.access<false>(memory, base + page, 1) && !*memory.lookup(base + page, 1, 4) &&
+          !w.access<true>(memory, base + page, 1), "stale permissions on reused address");
+    // protect_data joins CheckedMemory records even when backed by distinct
+    // uc_mem_map_ptr allocations. Unmap the resulting record atomically.
+    cpu->protect_data(base, gpu, 6);
+    cpu->unmap_data(base, gpu);
+    check(memory.mapped_bytes() == 0 && !memory.lookup(base, 1, 4) && !memory.lookup(base + page, 1, 4) &&
+          !memory.lookup(base + 2 * page, 1, 4), "multiple allocations retained");
+}
+
+void guest(Engine& cpu) {
+    constexpr auto middle = base + gpu;
+    cpu.map(code, page, 5);
+    cpu.map(base, 3 * gpu, 6);
+    cpu.map_tail(base + 3 * gpu, 17);
+    cpu.protect_data(base, 3 * gpu, 6);
+    cpu.write(code, std::array<uint8_t, 4>{0x48,0x8b,0x07,0xcc});    // mov rax,[rdi]
+    cpu.write(code + 8, std::array<uint8_t, 4>{0x48,0x89,0x07,0xcc}); // mov [rdi],rax
+    cpu.write(code + 16, std::array<uint8_t, 2>{0xff,0x27});         // jmp [rdi]
+    cpu.write(code + 32, std::array<uint8_t, 6>{0xb8,7,0,0,0,0xcc});
+    cpu.write(code + 48, std::array<uint8_t, 6>{0xb8,9,0,0,0,0xcc});
+    auto run = [&](uint64_t offset, uint64_t value = 0) {
+        auto id = cpu.create({.rip=code + offset, .rax=value, .rdi=middle});
+        return cpu.run(id, 64, std::chrono::steady_clock::now() + 3s);
+    };
+    for (int i = 0; i < 4; ++i) {
+        check(run(8, code + 32).reason == Reason::service && run(0).state.rax == code + 32 &&
+              run(16).state.rax == 7, "warm dispatch");
+    }
+    reject([&] { cpu.unmap_data(code, page); });
+    reject([&] { cpu.unmap_data(middle, 0); });
+    reject([&] { cpu.unmap_data(middle, page); });
+    reject([&] { cpu.unmap_data(base + 3 * gpu, page); });
+    reject([&] { cpu.unmap_data(base, 4 * gpu); });
+    reject([&] { cpu.unmap_data(UINT64_MAX - page + 1, page); });
+    check(run(16).state.rax == 7, "failed unmap invalidated guest");
+
+    int pubs = 0;
+    check(cpu.defer_gpu_writes(std::array{GpuWriteRange{middle, 8}}, [&] {
+        ++pubs;
+        bool blocked = false;
+        try { cpu.unmap_data(middle, gpu); }
+        catch (const std::logic_error& e) { blocked = std::string_view(e.what()) == "unmap_during_retirement"; }
+        check(blocked, "callback detached live operand");
+        Word v{};
+        check(cpu.memory().read(middle, v) == CopyResult::ok && std::bit_cast<uint64_t>(v) == code + 32,
+              "retired after detach");
+    }), "missing GPU fence");
+    cpu.unmap_data(middle, gpu);
+    check(pubs == 1 && !cpu.gpu_readable(middle, 1) && cpu.gpu_writable(base, gpu) &&
+          cpu.gpu_writable(middle + gpu, gpu), "GPU mapping split");
+    reject([&] { cpu.unmap_data(middle, gpu); });
+    for (auto pc : {0, 8, 16}) {
+        auto e = run(pc);
+        check(e.reason == Reason::fault && e.fault_address == middle && e.state.rip == code + pc,
+              "unmapped operand was not a precise guest fault");
+    }
+    cpu.map(middle, gpu, 6);
+    auto fresh = run(0);
+    check(fresh.reason == Reason::service && fresh.state.rax == 0 && !cpu.gpu_readable(middle, 1),
+          "mapping inherited state");
+    check(run(8, code + 48).reason == Reason::service && run(16).state.rax == 9,
+          "stale indirect target");
+}
+}
+
+int main() try {
+    budget_and_residency();
+    shared_views();
+    guest(*unicorn());
+    guest(*fexcore());
+} catch (const std::runtime_error& e) {
+    if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}

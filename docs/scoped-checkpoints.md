@@ -112,6 +112,22 @@ snapshots. Limits include 65 CPU contexts, 2 GiB of guest mappings, 131072
 mapping records and a 3 GiB file. Other launch modes keep their existing
 execution paths.
 
+The 65 contexts cover the main thread and up to 64 worker slots. The
+first 64 creations retain their original layout. After that, the scheduler
+can reuse a slot after a detached exit or a consumed join. Exited joinable
+workers still own their return values until a join consumes them. Recycling
+retains the guard page, remaps the stack and moves TLS to a fresh address.
+The old FS handle never identifies a new worker. The session can issue
+up to 2^24 additional FS addresses before reporting resource exhaustion.
+
+The saved creation counter now also identifies the next TLS address. The
+wire layout is unchanged. Existing snapshots through the first 64 creations
+remain readable. Older binaries reject counters above 64. On resume, the
+loader checks worker addresses, identities, active counts and errno slots
+before recycling any mapping. The generated `runtime.scoped_recycle_live`
+test saves during worker 80 and verifies the remaining guest joins against
+a cold launch. Only Unicorn supports restoring a snapshot.
+
 For larger workloads, pass `--extended-mappings` with `--execute-scoped`.
 This raises the direct mapping allowance from 1.5 GiB to 3 GiB and allows
 4 GiB of guest mappings, 262144 mapping records and a 5 GiB archive. The

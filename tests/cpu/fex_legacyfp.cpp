@@ -69,7 +69,7 @@ int main() try {
     for (unsigned i = 0; i < std::size(forms); ++i) {
         const auto f = forms[i];
         const auto pc = code + i * 64;
-        const bool corrected = f.op == 0x5c || (f.memory && (f.op == 0x58 || f.op == 0x59));
+        const bool corrected = f.op == 0x5c || f.op == 0x58 || f.op == 0x59;
         auto compare = [&](uint32_t a, uint32_t b, uint32_t mode, unsigned offset, bool profile) {
             Words initial{
                 a,11,12,13,14,15,16,17,

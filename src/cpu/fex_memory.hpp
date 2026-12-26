@@ -24,13 +24,24 @@ public:
 private:
 #endif
     static constexpr uint64_t page = 4096;
+    // Unicorn borrows direct pointers into a demand-paged anonymous mapping.
+    // Slices of it can share a 16 KiB host page even after a 4 KiB unmap.
+    struct Allocation {
+        std::vector<uint8_t> flags;
+        uint8_t* base;
+        Allocation(uint64_t size, unsigned elf);
+        ~Allocation();
+        Allocation(const Allocation&) = delete;
+        Allocation& operator=(const Allocation&) = delete;
+    };
     struct Region {
         uint64_t start;
-        std::vector<uint8_t> permissions;
+        std::shared_ptr<Allocation> owner;
+        std::span<uint8_t> permissions;
         uint8_t* bytes;
         bool uniform{true};
         Region(uint64_t address, uint64_t size, unsigned elf);
-        ~Region();
+        Region(const Region& source, uint64_t address, uint64_t end);
         Region(const Region&) = delete;
         Region& operator=(const Region&) = delete;
     };
@@ -38,6 +49,8 @@ private:
     // Exclusive ends. Distinct adjacent allocations are never treated as
     // one host object, even if they happen to have adjacent host pointers.
     std::map<uint64_t, Region> regions;
+    const uint64_t mapping_budget;
+    uint64_t live_bytes{};
     mutable std::array<const Region*, 256> cache{};
     // Guest page base plus raw ELF permissions in the low bits. A zero
     // tag cannot authorize any access, including a fetch at address zero.
@@ -117,12 +130,16 @@ public:
             if ((region.permissions.front() & 3) == 1)
                 visit(region.start, std::span<const uint8_t>(region.bytes, end - region.start));
     }
-    FexMemory() = default;
+    explicit FexMemory(uint64_t byte_limit = 1ull << 47) : mapping_budget(byte_limit) {}
+    uint64_t mapped_bytes() const { return live_bytes; }
     FexMemory(const FexMemory&) = delete;
     FexMemory& operator=(const FexMemory&) = delete;
     uint8_t* map(uint64_t address, uint64_t size, unsigned elf);
     // Rollback only, before the backing was accepted by uc_mem_map_ptr.
     void discard_unpublished(uint64_t address, uint64_t size);
+    // Paused owner only. Stage fragments before calling the backing consumer.
+    // The consumer must remove its own references before returning.
+    void unmap_data(uint64_t address, uint64_t size, const std::function<void()>& detach);
     void protect(uint64_t address, uint64_t size, unsigned elf);
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
     void release_gpu_pages() {
@@ -148,8 +165,8 @@ public:
         return size <= page - address % page && resolve(address, size, 4, 3);
     }
     // Instruction fetch must not replace a data TLB entry immediately
-    // after a checked fault refilled the same direct-mapped slot. Mappings
-    // are stable, and this cache is cleared on unpublished map rollback.
+    // after a checked fault refilled the same direct-mapped slot. All region
+    // pointers are cleared before rollback, removal or splitting.
     [[nodiscard]] const uint8_t* text(uint64_t pc) const {
         auto& region = cache[pc / page % cache.size()];
         if (!region || pc < region->start || (pc - region->start) / page >= region->permissions.size()) {

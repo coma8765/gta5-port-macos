@@ -370,7 +370,7 @@ void vector_moves() {
                 if (!protect) {
                     for (unsigned i = 0; i < 16; ++i) {
                         expected[64 + i] = i < size ? input[32 + i] : 0;
-                        expected[80 + i] = input[16 + i]; // reference scalar loads preserve YMMH
+                        expected[80 + i] = 0; // VEX scalar loads zero the rest of YMM
                     }
                     for (unsigned i = 0; i < size; ++i) expected[96 + i] = input[32 + i];
                 }
@@ -402,9 +402,9 @@ void extended_moves() {
     for (unsigned i = 0; i < input.size(); ++i) input[i] = uint8_t(i * 13 + 9);
     Buffer expected = input;
     for (unsigned i = 0; i < 32; ++i) {
-        // Legacy SSE delegation preserves YMMH on narrow moves.
-        expected[65+i] = input[(i < 16 ? 1 : 33) + i];
-        expected[97+i] = input[(i < 4 || i >= 16 ? 1 : 33) + i];
+        // VEX.128 moves clear YMMH, including scalar register merges.
+        expected[65+i] = i < 16 ? input[1+i] : 0;
+        expected[97+i] = i < 16 ? input[(i < 4 ? 1 : 33) + i] : 0;
     }
     for (unsigned i = 0; i < 8; ++i) {
         expected[129+i] = expected[97+i];

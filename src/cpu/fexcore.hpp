@@ -29,6 +29,7 @@ public:
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
     };
+    void enable_scoped_ss();
     bool enable_lazy_state();
     void materialize(uc_engine*);
     void overlay(Registers&, bool committed_ret = false);

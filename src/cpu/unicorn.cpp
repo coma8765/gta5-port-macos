@@ -327,6 +327,7 @@ private:
     std::optional<GpuWriteRange> ticket;
     std::optional<uint64_t> prior_ticket;
     bool ticket_rewritten{};
+    unsigned retirement_depth{};
 
     bool pending_access(uint64_t address, uint64_t size) const {
         if (!retire || !size) return false;
@@ -715,8 +716,9 @@ private:
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
                     self.halt(Reason::fault, "invalid_instruction");
             } else if (step.detail) {
-                self.fault_address = step.fault;
-                self.halt(Reason::fault, step.detail);
+                const auto fault = self.tail_fault(step);
+                self.fault_address = fault.fault;
+                self.halt(Reason::fault, fault.detail);
             }
             return;
         }
@@ -919,6 +921,20 @@ public:
     // Unicorn still reports some vector stores as separate writes. Preserve
     // up to one 64-byte operand across fragments of the same instruction.
     uint64_t tail_end{};
+
+    // Checked VEX operations bypass the Unicorn tail hook. The host page
+    // exists, but guest access ends at tail_end. Report the first denied
+    // byte just as tail_access does for ordinary loads and stores.
+    VectorStep tail_fault(VectorStep step) const {
+        if (!tail_end || !step.fault || !step.detail ||
+            (*step.fault >> 12) != (tail_end >> 12)) return step;
+        const std::string_view detail(step.detail);
+        if (detail == "write_unmapped") step.detail = "write_protected";
+        else if (detail == "read_unmapped") step.detail = "read_protected";
+        else return step;
+        step.fault = std::max(*step.fault, tail_end);
+        return step;
+    }
     std::array<uint8_t, 64> saved{};
     bool rejected_tail_write{};
 
@@ -1083,6 +1099,13 @@ private:
             ticket_rewritten = false;
             prior_ticket.reset();
             ticket.reset();
+            // A guest quantum can be suspended inside the callback with a
+            // borrowed host pointer. Retirement may publish but cannot detach.
+            struct Publishing {
+                unsigned& depth;
+                explicit Publishing(unsigned& d) : depth(d) { ++depth; }
+                ~Publishing() { --depth; }
+            } publishing(retirement_depth);
             callback();
             if (preserve) check(uc_mem_write(engine.get(), address, &acknowledged, 8));
         } catch (...) {
@@ -1161,7 +1184,8 @@ public:
         check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
     }
 
-    unsigned create(Registers regs) override {
+private:
+    void initialize_thread(Registers regs) {
         // Always start with pristine general, SIMD, flag and segment registers.
         spill_resident();
         check(uc_context_restore(engine.get(), initial.get()));
@@ -1178,6 +1202,19 @@ public:
         set(UC_X86_REG_R8, regs.r8);
         set(UC_X86_REG_R9, regs.r9);
         set(UC_X86_REG_RBP, regs.rbp);
+    }
+
+public:
+    void reset_thread(unsigned thread, Registers regs) override {
+        auto& slot = threads.at(thread);
+        initialize_thread(regs);
+        check(uc_context_save(engine.get(), slot.saved.get()));
+        slot.service_stop = 0;
+        slot.at_service = false;
+    }
+
+    unsigned create(Registers regs) override {
+        initialize_thread(regs);
         threads.push_back({snapshot()});
         return threads.size() - 1;
     }
@@ -1496,6 +1533,7 @@ public:
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
                 if (step.detail && std::string_view(step.detail) != "invalid_instruction") {
+                    step = tail_fault(step);
                     fault_address = step.fault;
                     reason = Reason::fault;
                     detail = step.detail;
@@ -1699,7 +1737,9 @@ protected:
                checked.read(pc, bytes) == CopyResult::ok;
     }
 #endif
-    void unmap_unicorn_data(uint64_t address, uint64_t size) {
+public:
+    void unmap_data(uint64_t address, uint64_t size) override {
+        if (retirement_depth) throw std::logic_error("unmap_during_retirement");
         finish_gpu_writes();
         // Only ordinary data may be removed. GPU-visible fragments must
         // remain aligned for protect_data during checkpoint restoration.
@@ -1718,7 +1758,16 @@ protected:
         if (original.start < address) fragments.emplace(address, original);
         if (end < region->first)
             fragments.emplace(region->first, CheckedMemory::Mapping{end, original.flags, original.gpu});
-        check(uc_mem_unmap(engine.get(), address, size));
+        auto detach = [&] { check(uc_mem_unmap(engine.get(), address, size)); };
+#ifdef PS5_FEXCORE
+        if (shared_memory) {
+            if (executor) executor->invalidate_jump_pages();
+            shared_memory->unmap_data(address, size, detach);
+        } else
+#endif
+        {
+            detach();
+        }
         layout.erase(region);
         layout.merge(fragments);
         checked.invalidate_text();
@@ -1732,9 +1781,6 @@ protected:
 class Unicorn final : public CheckedEngine {
 public:
     using CheckedEngine::CheckedEngine;
-    void unmap_data(uint64_t address, uint64_t size) override {
-        unmap_unicorn_data(address, size);
-    }
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
         return run_quantum<false>(thread, budget, limit, stop);
     }
@@ -1766,6 +1812,7 @@ class FexEngine final : private Backing, public CheckedEngine
     }
 #endif
 public:
+    void enable_scoped_ss() { native.enable_scoped_ss(); }
 #ifdef PS5_FEX_REPLAY
     FexReplay replay;
 #endif
@@ -2021,6 +2068,9 @@ void enable_native_instruction_guard(Engine& engine) {
 
 void enable_scoped_vdivss(Engine& engine) {
     dynamic_cast<CheckedEngine&>(engine).enable_scoped_vdivss();
+#ifdef PS5_FEXCORE
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) fex->enable_scoped_ss();
+#endif
 }
 
 #ifdef PS5_FEXCORE

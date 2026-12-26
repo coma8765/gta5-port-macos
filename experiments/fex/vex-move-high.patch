@@ -1,0 +1,85 @@
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -853,13 +853,6 @@
+                         ((PP == 0 || (!Wide && PP == 1)) && (Opcode == 0x28 || Opcode == 0x29)) ||
+                         ((PP == 2 || (!Wide && PP == 1)) && (Opcode == 0x6f || Opcode == 0x7f)) ||
+                         (Wide && PP == 1 && Opcode == 0x6f && Memory && Mem.IsRIPRelative());
+-    // The checked reference delegates narrow moves to SSE, preserving
+-    // YMMH, except for VMOVDQU with a SIB, which its AVX hook corrects.
+-    const bool KeepHigh = !Wide && !(Memory && (Bytes[N + 1] & 7) == 4 && PP == 2 && Opcode == 0x6f);
+-    // vector_step clears YMMH on VMOVD loads and on VMOVQ loads
+-    // without SIB or an extended index. The other qword loads use SSE.
+-    const bool ClearHigh = ShortMemory && !Write &&
+-                           (Width == 4 || ((Bytes[N + 1] & 7) != 4 && (!C4 || (Bytes[1] & 64))));
+     const bool RegisterMove = !Memory && (Scalar || Packed || QuadMove);
+     uint64_t Inputs = 0, Outputs = 0;
+     // Some forms still use the pinned SSE helper. Match vector_step for corrected VEX forms.
+@@ -1133,7 +1126,7 @@
+       const auto Mask = VectorBit(Reg.Data.GPR.GPR);
+       const unsigned Index = ((Op->ModRM >> 3) & 7) | ((~Bytes[1] & 128) >> 4);
+       if (Mask != (1ULL << Index)) return Stop();
+-      if (Write || (KeepHigh && !ClearHigh)) Inputs = Mask;
++      if (Write) Inputs = Mask;
+       if (!Write) Outputs = Mask;
+     } else {
+       if (Op->InstSize != N + 2 + (WordShift || ShuffleD) || (C4 && (Bytes[1] & 0x5f) != 0x41 && (Bytes[1] & 0x5f) != 0x42) ||
+@@ -1166,8 +1159,7 @@
+         const auto From = Source.Data.GPR.GPR;
+         if (!VectorBit(Dst) || !VectorBit(From)) return Stop();
+         if (Scalar || QuadMove) {
+-          // The reference merges scalar moves into the old destination
+-          // even for a distinct encoded vvvv. Opcode 11 reverses reg/rm.
++          // Scalar moves merge from VEX.vvvv. Opcode 11 reverses reg/rm.
+           const unsigned RM = (Op->ModRM & 7) | (C4 ? ((~Bytes[1] & 32) >> 2) : 0);
+           if (Wide || !(Op->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) ||
+               VectorBit(Dst) != (1ULL << (Write ? RM : FPIndex)) ||
+@@ -1175,7 +1167,7 @@
+           if (Scalar ? VectorBit(Src) != (1ULL << Merge) : Merge || !Op->Src[1].IsNone()) return Stop();
+         } else if ((Ctrl & 0x78) != 0x78 || !Op->Src[1].IsNone() ||
+                    GetSrcSize(Op) != Width || GetDstSize(Op) != Width) return Stop();
+-        Inputs = VectorBit(From) | (KeepHigh ? VectorBit(Dst) : 0);
++        Inputs = VectorBit(From) | (Scalar ? VectorBit(Src) : 0);
+         Outputs = VectorBit(Dst);
+       } else if (Arithmetic) {
+         using namespace X86Tables::DecodeFlags;
+@@ -1584,7 +1576,7 @@
+       const bool Unaligned = ShortMemory || Scalar || LowStore || Opcode == 0x10 || Opcode == 0x11 ||
+                              (PP == 2 && (Opcode == 0x6f || Opcode == 0x7f));
+       CheckedMemoryPointer = CheckedRAM(Op, Mem, Width, Write, Unaligned);
+-      if (ShortMemory || Scalar || LowStore || (KeepHigh && !Write)) {
++      if (ShortMemory || Scalar || LowStore || (!Wide && !Write)) {
+         const auto Index = Reg.Data.GPR.GPR - X86State::REG_XMM_0;
+         const auto Size = Width == 4 ? OpSize::i32Bit : Width == 8 ? OpSize::i64Bit : OpSize::i128Bit;
+         // Use FPR memory operations with byte alignment. Their TSO
+@@ -1593,7 +1585,7 @@
+           _StoreMemFPRAutoTSO(Size, CheckedMemoryPointer, AVX128_LoadXMMRegister(Index, false));
+         } else {
+           AVX128_StoreXMMRegister(Index, _LoadMemFPRAutoTSO(Size, CheckedMemoryPointer), false);
+-          if (ClearHigh) AVX128_StoreXMMRegister(Index, LoadZeroVector(OpSize::i128Bit), true);
++          AVX128_StoreXMMRegister(Index, LoadZeroVector(OpSize::i128Bit), true);
+         }
+       } else {
+         AVX128_VMOVAPS(Op);
+@@ -1606,10 +1598,10 @@
+       if (QuadMove) Low = _VMov(OpSize::i64Bit, Low);
+       if (Scalar) {
+         const auto Size = Width == 4 ? OpSize::i32Bit : OpSize::i64Bit;
+-        Low = _VInsElement(OpSize::i128Bit, Size, 0, 0, AVX128_LoadXMMRegister(Dst, false), Low);
++        Low = _VInsElement(OpSize::i128Bit, Size, 0, 0, AVX128_LoadXMMRegister(Merge, false), Low);
+       }
+       AVX128_StoreXMMRegister(Dst, Low, false);
+-      if (Wide) AVX128_StoreXMMRegister(Dst, AVX128_LoadXMMRegister(Src, true), true);
++      AVX128_StoreXMMRegister(Dst, Wide ? AVX128_LoadXMMRegister(Src, true) : LoadZeroVector(OpSize::i128Bit), true);
+     }
+     if (!InlineDiv && (Arithmetic || Legacy)) {
+       // Choose bounds at translation time. Both zero signs are allowed
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -64,6 +64,7 @@
+ #define FEXCORE_CHECKED_VADDSS_MEM_V1 1
+ #define FEXCORE_CHECKED_VEX_FLOAT_V1 1
+ #define FEXCORE_CHECKED_VEX_DOUBLE_V1 1
++#define FEXCORE_CHECKED_VEX_MOVE_HIGH_V1 1
+   uint64_t VectorLive{}, VectorDirty{}, VectorRequest{};
+ #define FEXCORE_CHECKED_METRICS_V1 1
+   uint64_t CompileNS{}, EmittedBytes{};

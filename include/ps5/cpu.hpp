@@ -103,6 +103,10 @@ struct Engine {
     virtual void unmap_data(uint64_t, uint64_t) {
         throw std::runtime_error("unsupported_data_unmap");
     }
+    // Paused owner only. Reinitialize a retired, unscheduled worker slot.
+    virtual void reset_thread(unsigned, Registers) {
+        throw std::runtime_error("unsupported_thread_reset");
+    }
 };
 // Initializers and exit handlers use fresh registers on the session owner.
 // Neither creates another logical guest thread.

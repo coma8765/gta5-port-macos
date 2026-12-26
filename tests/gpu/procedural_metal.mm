@@ -23,7 +23,7 @@ struct Inputs {
 
 // Geometric oracle for procedural.s. The unequal axis resolutions keep
 // U and V strictly unequal, exercising both sides of the comparison.
-void verify(const Target& pixels, const Image& texels, Inputs p, bool invert) {
+void verify(const Target& pixels, const Image& texels, Inputs p, bool invert, bool capped) {
     auto texel = [](double normalized) {
         const double address = normalized * side;
         check(std::abs(address - std::round(address)) > 0.01, "ambiguous nearest texel");
@@ -34,7 +34,9 @@ void verify(const Target& pixels, const Image& texels, Inputs p, bool invert) {
             const double u = (x+0.5)/w, v = (y+0.5)/h;
             const double ramp = 2*u + p.phase/2;
             const double repeat = ramp - std::floor(ramp);
-            const double column = repeat/p.x + (((u > v) != invert) ? u/8 : 0);
+            const double shift = capped ? std::min(0.5, u < v ? u : u-1)
+                                        : (((u > v) != invert) ? u : 0);
+            const double column = repeat/p.x + shift/8;
             const double steps = (v > 0.5 ? 3 : 1) - (u > 0.5 ? 1 : 0);
             const double row = (1+v)/8 + std::abs(v-0.5)/p.y + steps/16;
             Pixel expected = texels[texel(row)*side + texel(column)];
@@ -49,8 +51,8 @@ void verify(const Target& pixels, const Image& texels, Inputs p, bool invert) {
     }
 }
 
-void test(id<MTLDevice> device, bool invert) {
-    auto code = procedural_fixture;
+void test(id<MTLDevice> device, bool invert, bool capped = false) {
+    auto code = capped ? capped_ramp : procedural_fixture;
     if (invert) {
         // LLVM 19 v_cndmask_b32_sdwa v14, s26, -1.0, vcc, DWORD sources.
         code[43] = 0x021de6f9;
@@ -126,7 +128,7 @@ vertex ModulationInput cover(uint id [[vertex_id]]) {
         Target pixels;
         [output getBytes:pixels.data() bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h)
               mipmapLevel:0];
-        verify(pixels, texels, p, invert);
+        verify(pixels, texels, p, invert, capped);
     }
 }
 }
@@ -137,6 +139,7 @@ int main() try {
         if (!device) return 77;
         test(device, false);
         test(device, true);
+        test(device, false, true);
     }
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';

@@ -144,9 +144,8 @@ void differential(bool aot) {
             for (uint64_t i = 0; i < 3; ++i) initial[i][0] |= (100 + i) << 32;
         if (memory && !pair) initial[0][2] = initial[0][3] = 0;
         State expected = initial;
-        // A scalar memory move paired with arithmetic still preserves
-        // the reference engine's upper 128 bits of the loaded register.
-        if (pair) expected[2] = {rhs, 0, initial[2][2], initial[2][3]};
+        // Scalar VEX memory loads clear every bit above the loaded operand.
+        if (pair) expected[2] = {rhs, 0, 0, 0};
         if (!fp64) value |= initial[merge][0] & 0xffffffff00000000ULL;
         expected[0] = {value, initial[merge][1], 0, 0};
         expected[3][0] |= sticky;

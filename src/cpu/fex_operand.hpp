@@ -18,8 +18,8 @@ struct FexOperand {
     bool relative{};
     int32_t displacement{};
 
-    // The checked reference delegates narrow 0F 10 memory forms with
-    // F3/F2 to Unicorn's MOVSS/MOVSD path. These preserve YMM[255:128].
+    // The block compiler can use legacy MOVSS/MOVSD only after
+    // checking the VEX destination already has a zero upper half.
     bool legacy_scalar_load() const {
         return vex && opcode == 0x10 && !store && (width == 4 || width == 8);
     }
