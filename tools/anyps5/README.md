@@ -76,6 +76,16 @@ the capture once and exports the requested prefixes in queue order with
 independent zero-based draw and grid ordinals. Each count may be 0–4096
 and at least one must be positive. Standalone frames keep single-pair export.
 
+For diagnostic recovery, set `APS5_SKIP_INVALID_INDIRECT_REGISTERS=1`
+on both the scoped runtime and the export worker. This opts extended streams
+into a limited version of the AnyPS5 invalid-list policy. Only indirect
+context offsets exceeding 16 bits after excluding bits 28–30 are ignored.
+Previously bound values survive. Unbound registers stay unbound. Direct
+writes, shader and user-config lists, valid but unsupported offsets and
+memory checks remain strict. The runtime reports skipped pair counts and
+only permits recovery on single-segment offscreen or existing-display passes.
+Treat these results as approximate. Unset the variable for strict validation.
+
 The raw compiler writes into a new staging directory. Use the Python tools
 for publication. They check the exact member set, validate each module,
 translate it and check its reflection before publishing the whole pack.

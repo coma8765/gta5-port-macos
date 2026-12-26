@@ -8,6 +8,7 @@
 #include "gpu/indexed_fetch.hpp"
 #include "gpu/indexed_mesh.hpp"
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_compat.hpp"
 #include "gpu/indexed_stream.hpp"
 #include "gpu/shader/indexed_program.hpp"
 #include <charconv>

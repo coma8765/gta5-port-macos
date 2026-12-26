@@ -145,6 +145,70 @@ void graphics_user_banks() {
     reject({0xc0017600, 0x8b, 2, 0xc0017600, 0x0c, 9}, true, "missing_stage_user_word", 0x2c8c);
 }
 
+void indexed_context_policy() {
+    constexpr auto skip = IndexedRegisterPolicy::skip_invalid_context;
+    constexpr Address base = 0x100000;
+    constexpr Word table = 0x300000, child = 0x400000;
+    constexpr Word cx = 0xc0039f00;
+    using Words = std::vector<Word>;
+    auto snapshot = [](Address address, const Words& words) -> Snapshot {
+        return {address,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*sizeof(Word)}};
+    };
+    const Words pairs{0x10,11, 0x11,22, 0x10010,99, 0x80000011,98, 0x12,33};
+    const std::array memory{snapshot(table,pairs)};
+    const Words initial{cx,table,0,0x80000000,1};
+    Words stream{cx,table+8,0,0x80000000,4};
+    const auto draw = packet(0x200000,0x400,9,3,6);
+    stream.insert(stream.end(),draw.begin(),draw.end());
+    CommandReducer reducer;
+    check(reducer.reduce_indexed({initial,memory},base).skipped_context_pairs == 0);
+    const auto prior = reducer.register_state();
+    auto reject = [&](auto action) {
+        const auto saved = reducer.register_state();
+        try { action(); }
+        catch (const Error& error) {
+            check(std::string_view(error.reason) == "unsupported_register" && reducer.register_state() == saved);
+            return;
+        }
+        throw std::runtime_error("accepted unsupported register");
+    };
+    reject([&] { (void)reducer.reduce_indexed({stream,memory},base); });
+    const auto queue = reducer.reduce_indexed({stream,memory},base,skip);
+    check(queue.skipped_context_pairs == 2 && queue.steps.size() == 1);
+    auto verify = [](const auto& state) {
+        check(register_value(state,0xa010) == 11 && register_value(state,0xa011) == 22 &&
+              register_value(state,0xa012) == 33);
+    };
+    verify(std::get<IndexedDrawStep>(queue.steps.front()).registers);
+    verify(reducer.register_state());
+    check(register_value(prior,0xa010) == 11 && !register_value(prior,0xa011));
+    reject([&] { (void)reducer.reduce_indexed({stream,memory},base); });
+
+    // A second segment inherits the register file. Count skipped writes across both segments.
+    Words root{cx,table,0,0x80000000,3,0xc00c3f00,1,0,0,0,0,0,0,
+               child,0,Word(stream.size()),0,0,0};
+    const std::array chain{memory.front(),snapshot(child,stream)};
+    reject([&] { (void)plan_indexed_segments({root,chain},base); });
+    reject([&] { (void)plan_indexed_segments({root,chain},base,IndexedTailPolicy::uma); });
+    const auto plan = plan_indexed_segments({root,chain},base,IndexedTailPolicy::uma,skip);
+    check(plan.skipped_context_pairs == 3 && plan.segments.size() == 2 && plan.draws == 1);
+    check(plan.segments.front().queue.skipped_context_pairs == 1 &&
+          plan.segments.back().queue.skipped_context_pairs == 2);
+    verify(plan.final_state);
+    verify(std::get<IndexedDrawStep>(plan.segments.back().queue.steps.at(0)).registers);
+
+    auto unsupported = [&](Word header, Word index) {
+        const Words bad{0x10,44,index,55};
+        const std::array ranges{snapshot(table,bad)};
+        const Words commands{header,table,0,0x80000000,2};
+        reject([&] { (void)reducer.reduce_indexed({commands,ranges},base,skip); });
+        reject([&] { (void)plan_indexed_segments({commands,ranges},base,IndexedTailPolicy::uma,skip); });
+    };
+    for (Word header : {0xc0036300u,0xc0036400u}) unsupported(header,0x10010);
+    // Masking is only a skip predicate. It never authorizes tagged writes.
+    for (Word index : {0x400u,0xffffu,0x70000012u,0x70000400u,0x7000ffffu}) unsupported(cx,index);
+}
+
 void indexed_uma_tail() {
     using Words = std::vector<Word>;
     constexpr Address base = 0x100000, src = 0x100400000ull, dst = 0x200800000ull;
@@ -604,6 +668,7 @@ int main() {
     automatic_draws();
     indexed_queue();
     indexed_segments();
+    indexed_context_policy();
     indexed_uma_tail();
     constexpr Address limit = Address{1} << 48;
     std::array<Word,33> stream{};

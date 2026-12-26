@@ -19,5 +19,6 @@ struct GridStep {
 // visibility and completion remain the execution consumer's responsibility.
 struct IndexedQueue {
     std::vector<std::variant<IndexedDrawStep, GridStep, SyncStep>> steps;
+    std::size_t skipped_context_pairs{};
 };
 }

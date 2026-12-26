@@ -140,7 +140,13 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     for (auto& r : ranges.overflow) capture.resources.push_back(std::move(r));
     std::vector<gpu::Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
-    const auto plan = gpu::plan_indexed_segments({capture.commands.words,memory}, capture.commands.address, gpu::IndexedTailPolicy::uma);
+    const auto plan = gpu::plan_indexed_segments({capture.commands.words,memory}, capture.commands.address,
+        gpu::IndexedTailPolicy::uma, extended ? gpu::indexed_context_policy() : gpu::IndexedRegisterPolicy::strict);
+    if (plan.skipped_context_pairs) {
+        if (plan.segments.size() != 1 || (plan.flip && !plan.existing_display))
+            throw std::runtime_error("unsupported_indexed_context_recovery");
+        std::fprintf(stderr, "scoped_indexed_skipped_context_pairs=%zu\n", plan.skipped_context_pairs);
+    }
     if (direct && (!plan.flip || plan.segments.size() != 1))
         throw std::runtime_error("invalid_scoped_indexed_chain");
     auto require_pack = [&](bool stream) {

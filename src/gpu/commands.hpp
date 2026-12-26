@@ -157,6 +157,7 @@ struct FrameCommands {
     }
 };
 
+enum class IndexedRegisterPolicy { strict, skip_invalid_context };
 enum class FramePolicy { profiled, generic };
 // Generic capture is still bounded before any vertex/input ownership proof.
 // This is a host safety budget, not a game/profile allowlist.
@@ -173,13 +174,15 @@ class CommandReducer {
     std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*,
                                           FrameCommands* frame = nullptr,
                                           FramePolicy policy = FramePolicy::profiled,
-                                          IndexedQueue* indexed = nullptr);
+                                          IndexedQueue* indexed = nullptr,
+                                          IndexedRegisterPolicy registers = IndexedRegisterPolicy::strict);
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);
     // Indexed work and synchronization only, without an implicit queue
     // reset or presentation. Include gpu/indexed_queue.hpp for the steps.
-    IndexedQueue reduce_indexed(Submission input, Address commands);
+    IndexedQueue reduce_indexed(Submission input, Address commands,
+                                IndexedRegisterPolicy registers = IndexedRegisterPolicy::strict);
     std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands,
                                              FramePolicy policy = FramePolicy::profiled);
     // Consume the checked flip prefix and reduce the body from unknown

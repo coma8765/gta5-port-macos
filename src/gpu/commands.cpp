@@ -285,12 +285,13 @@ std::vector<CommandEvent> CommandReducer::reduce(Submission input) {
     return reduce_impl(input, 0, nullptr);
 }
 
-IndexedQueue CommandReducer::reduce_indexed(Submission input, Address commands) {
+IndexedQueue CommandReducer::reduce_indexed(Submission input, Address commands,
+                                             IndexedRegisterPolicy registers) {
     // Address zero selects unanchored scratch validation in the standalone
     // decoder. A queue must always validate labels against its actual DCB.
     if (!commands) throw Error{"invalid_command_range", 0, commands, input.words.size_bytes(), "metadata"};
     IndexedQueue queue;
-    reduce_impl(input, commands, nullptr, nullptr, FramePolicy::generic, &queue);
+    reduce_impl(input, commands, nullptr, nullptr, FramePolicy::generic, &queue, registers);
     return queue;
 }
 
@@ -309,7 +310,7 @@ FrameCommands CommandReducer::reduce_frame(Submission input, Address commands, F
 std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address commands,
                                                        std::vector<OrderedEvent>* ordered,
                                                        FrameCommands* frame, FramePolicy policy,
-                                                       IndexedQueue* indexed) try {
+                                                       IndexedQueue* indexed, IndexedRegisterPolicy registers) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -470,8 +471,16 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         case 0x63:
         case 0x64: {
             const auto bank = p.opcode == 0x9f ? cx : p.opcode == 0x63 ? sh : uc;
-            for (std::size_t i = 0; i < p.pairs.size(); i += 2)
+            for (std::size_t i = 0; i < p.pairs.size(); i += 2) {
+                // AnyPS5 Pm4::IndirectRegistersValid, narrowed to indexed
+                // context lists. Unsupported in-range offsets still fail.
+                if (indexed && bank == cx && registers == IndexedRegisterPolicy::skip_invalid_context &&
+                    (p.pairs[i] & ~0x70000000u) > 0xffffu) {
+                    ++indexed->skipped_context_pairs;
+                    continue;
+                }
                 write(bank, p.pairs[i], p.pairs[i+1]);
+            }
             break;
         }
         case 0x2d: {

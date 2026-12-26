@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/indexed_segments.hpp"
+#include "gpu/indexed_compat.hpp"
 #include "gpu/indexed_grid_proof.hpp"
 #include "gpu/indexed_raster.hpp"
 #include "gpu/shader/indexed_program.hpp"
@@ -58,7 +59,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         memory.push_back({r.address, r.bytes});
     }
     const gpu::Submission input{capture.commands.words, memory};
-    const auto reduced = gpu::plan_indexed_segments(input, capture.commands.address, gpu::IndexedTailPolicy::uma);
+    const auto reduced = gpu::plan_indexed_segments(input, capture.commands.address, gpu::IndexedTailPolicy::uma,
+        queue.skipped_context_pairs ? gpu::indexed_context_policy() : gpu::IndexedRegisterPolicy::strict);
+    require(reduced.skipped_context_pairs == queue.skipped_context_pairs);
     require(reduced.segments.size() == 1 && (scanout ? reduced.existing_display : !reduced.flip));
     if (!reduced.depth_entries.empty()) {
         require(history);

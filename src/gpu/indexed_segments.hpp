@@ -33,6 +33,7 @@ struct IndexedSegments {
     std::optional<RenderingWaitRequest> wait;
     std::optional<FlipRequest> flip;
     size_t draws{};
+    size_t skipped_context_pairs{};
     // All rendering precedes the wait. Scan out existing registered bytes
     // only after the earlier offscreen work and labels retire.
     bool existing_display{};
@@ -53,7 +54,8 @@ struct IndexedSegments {
 };
 
 inline IndexedSegments plan_indexed_segments(Submission input, Address base,
-                                             IndexedTailPolicy tail = IndexedTailPolicy::reject) {
+                                             IndexedTailPolicy tail = IndexedTailPolicy::reject,
+                                             IndexedRegisterPolicy registers = IndexedRegisterPolicy::strict) {
     IndexedSegments plan;
     CommandReducer reducer;
     size_t total = 0, expansion = max_submission_words, vertices = generic_vertex_budget;
@@ -90,7 +92,9 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 expansion -= p.pairs.size();
                 tables.emplace_back(p.address,p.pairs.size()*4);
             }
-            auto queue = reducer.reduce_indexed({part,input.snapshots},base+start*4);
+            auto queue = reducer.reduce_indexed({part,input.snapshots},base+start*4,registers);
+            segment.queue.skipped_context_pairs += queue.skipped_context_pairs;
+            plan.skipped_context_pairs += queue.skipped_context_pairs;
             for (auto& step : queue.steps) {
                 if (auto* draw = std::get_if<IndexedDrawStep>(&step)) {
                     auto& indices = draw->indices;
