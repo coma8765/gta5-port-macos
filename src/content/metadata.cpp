@@ -10,6 +10,7 @@ namespace {
 struct Value {
     char kind = 0;
     std::string text;
+    std::string_view number; // Borrow from the bounded input for exact integer parsing.
     std::map<std::string, Value, std::less<>> object;
     std::vector<Value> array;
 
@@ -127,6 +128,7 @@ class Parser {
         } else if (result.kind == '"') {
             result.text = string();
         } else if (!take("true") && !take("false") && !take("null")) {
+            const auto start = in;
             take("-");
             if (!take("0")) digits();
             if (take(".")) digits();
@@ -134,6 +136,7 @@ class Parser {
                 if (!take("+")) take("-");
                 digits();
             }
+            result.number = start.substr(0, start.size() - in.size());
         }
         return result;
     }
@@ -160,6 +163,20 @@ Application describe(const Tree& tree) {
     app.entry = data.field("entry", "eboot.bin");
     app.title_id = data.field("titleId");
     app.version = data.field("contentVersion");
+    // AnyPS5 7251c7a8 AppMetadata/ParamJsonParser.cpp:374-387. Absent
+    // parameters are zero. Both signed and unsigned 32-bit spellings are valid.
+    for (size_t i = 0; i < app.user_defined_params.size(); ++i) {
+        const auto* field = data.get("userDefinedParam" + std::to_string(i + 1));
+        if (!field) continue;
+        const auto number = field->number;
+        if (number.empty()) invalid();
+        int64_t value{};
+        const auto end = number.data() + number.size();
+        const auto parsed = std::from_chars(number.data(), end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || value < INT32_MIN || value > UINT32_MAX)
+            invalid();
+        app.user_defined_params[i] = static_cast<uint32_t>(value);
+    }
     if (auto localized = data.get("localizedParameters")) {
         auto language = localized->field("defaultLanguage");
         auto selected = localized->get(language);

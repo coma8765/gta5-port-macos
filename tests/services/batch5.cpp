@@ -44,7 +44,8 @@ int main(int argc,char**) {
     Memory m;
     Tree tree;
     ScopedPlayGo playgo(tree);
-    ScopedAppContent app;
+    constexpr std::array<uint32_t,4> params{0x80000000, UINT32_MAX, 0xfffffffe, 17};
+    ScopedAppContent app(params);
     ScopedPad pad;
     ExtraSave save;
     using R=cpu::Registers;
@@ -79,7 +80,9 @@ int main(int argc,char**) {
     CHECK(call(68,{.rdi=1,.rsi=UINT64_MAX,.rdx=1})==0x80b2000a);
 
     stop(71,{},"app_content_module_not_loaded");
+    stop(257,{.rdi=1,.rsi=272},"app_content_module_not_loaded");
     CHECK(!app.load(180) && call(71)==0x80d90001);
+    CHECK(call(257,{.rdi=1,.rsi=272})==0x80d90001);
     CHECK(!app.dispatch(scoped_app_content_nids[0],m,{.rdi=64,.rsi=128}));
     for (unsigned id=71;id<=74;++id) {
         CHECK(call(id,{.rsi=200,.rdx=240})==0x80d90005);
@@ -93,8 +96,21 @@ int main(int argc,char**) {
     m.set(272,UINT64_MAX);
     CHECK(call(204,{.rdi=240,.rsi=272})==0x80d90004);
     CHECK(!call(205,{.rdi=240,.rsi=272}) && !m.get(272));
-    CHECK(call(257,{.rdi=5,.rsi=272})==0x80d90002);
-    stop(257,{.rsi=272},"missing_app_integer_metadata");
+    for (unsigned id=1;id<=4;++id) {
+        m.set(271,UINT64_MAX);
+        CHECK(!call(257,{.rdi=id,.rsi=272}));
+        CHECK(m.get(271)==(0xffffff00000000ffull | (uint64_t(params[id-1])<<8)));
+    }
+    CHECK(!call(257,{.rdi=4,.rsi=8188}) && (m.get(8184)>>32)==17);
+    const auto before=m.bytes;
+    for (auto ptr:std::array<uint64_t,4>{0,4000,8189,UINT64_MAX})
+        CHECK(call(257,{.rdi=1,.rsi=ptr})==0x80d90002 && m.bytes==before);
+    CHECK(call(257,{.rdi=5,.rsi=272})==0x80d90002 && m.bytes==before);
+    stop(257,{.rsi=272},"missing_app_integer_metadata"); // SKU requires separate entitlement data.
+    ScopedAppContent empty;
+    CHECK(!empty.load(180) && !empty.dispatch(scoped_app_content_nids[0],m,{.rdi=64,.rsi=128}));
+    R integer{.rdi=1,.rsi=272};
+    CHECK(!batch.dispatch(nid(257),m,integer,playgo,empty,pad,save) && !uint32_t(m.get(272)));
     for (unsigned id=113;id<=118;++id) {
         CHECK(!call(id,{.rdi=user,.rsi=288}) && m.get(288)==(id==115 || id==116 || id==118));
         CHECK(call(id,{.rsi=288})==0x80960009 && call(id,{.rdi=user,.rsi=4000})==0x80960005);
@@ -194,6 +210,7 @@ int main(int argc,char**) {
         measure(71,{.rsi=200,.rdx=240});
         measure(113,{.rdi=user,.rsi=288});
         measure(205,{.rdi=240,.rsi=272});
+        measure(257,{.rdi=1,.rsi=272});
         measure(226,{.rdi=setup,.rsi=1024});
         measure(227,{.rdi=get});
         measure(228,{.rdi=set});

@@ -1,5 +1,6 @@
 #pragma once
 #include "content/content.hpp"
+#include <array>
 #include <memory>
 #include <string>
 
@@ -12,6 +13,7 @@ struct Entry {
 struct Application {
     std::string entry, title_id, version, title;
     std::vector<std::string> test_nids;
+    std::array<uint32_t, 4> user_defined_params{};
     bool operator==(const Application&) const = default;
 };
 // Exact relative paths. Empty path denotes root. Only absence returns nullopt.
