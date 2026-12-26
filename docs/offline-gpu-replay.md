@@ -209,7 +209,8 @@ PS5S codec, guest mapping checks, register reducers and Metal pipelines.
   `ranges.bin` with little-endian 64-bit extra and missing counts, address/length
   pairs and inline data for extra ranges. CRCs detect accidental corruption.
   Limits include 65,536 submissions, a 16 MiB journal, 4096 ranges per list
-  and a 128 MiB resource read budget per submission.
+  and a 256 MiB input budget per submission, including the inline resources.
+  Each range is limited to 128 MiB. Output and per-image limits remain separate.
 * Capture follows known direct and indirect bindings, registered shader headers
   and code, vertex and index ranges, texture and target layouts, DMA and labels.
   Predicated indirect commands, known CMASK layouts and supported depth,

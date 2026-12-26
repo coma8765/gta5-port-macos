@@ -462,7 +462,10 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (p.opcode != 0x76 && p.pairs.empty()) throw Error{"unsupported_operation", p.offset};
             if (header == 0xc0036300 && p.address)
                 launch = BufferLaunch::shader;
-            else if (previous == BufferLaunch::shader && header == 0xc0087600 && w[0] == 0x240)
+            // A buffer launch can carry one or two four-word descriptors.
+            // Binding and access permissions remain execution checks.
+            else if (previous == BufferLaunch::shader && w[0] == 0x240 &&
+                     (header == 0xc0047600 || header == 0xc0087600))
                 launch = BufferLaunch::users;
             // A 2D image grid supplies a T# plus four additional user
             // words. Image binding and write extents are execution checks.

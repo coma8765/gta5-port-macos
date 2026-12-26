@@ -615,6 +615,19 @@ void indexed_buffer_acquire() {
         reject(words);
     };
     mutate(0,0xc0039f00); // No fresh SH table, despite inherited SH values.
+    auto single = stream;
+    single[5] = 0xc0047600;
+    single.erase(single.begin()+11,single.begin()+15);
+    const auto one = reducer.reduce_indexed({single,memory},base);
+    check(one.steps.size() == 3 && std::get<SyncStep>(one.steps.back()).value == 0x103e0);
+    single[13] = 2;
+    reject(single);
+    single[13] = 1;
+    single[6] = 0x241;
+    reject(single);
+    single[6] = 0x240;
+    single.erase(single.begin(),single.begin()+5);
+    reject(single);
     auto image = stream;
     image[5] = 0xc00c7600;
     image[17] = 3;
