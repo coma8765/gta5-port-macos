@@ -360,6 +360,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         body = body.subspan(prefix_count, packet_count);
     }
     uint64_t indexed_budget = generic_vertex_budget;
+    // The indexed buffer store permits a stronger global acquire only
+    // immediately after its partial flush. Keep this proof local to one
+    // reduction, even when a queue inherits registers from a prior DCB.
+    enum class BufferLaunch { none, shader, users, grid, context, flushed };
+    auto launch = BufferLaunch::none;
     // An indexed draw or scratch sequence validates several complete
     // packets together. Skip only the interiors of those checked spans.
     std::size_t consumed = 0;
@@ -390,14 +395,20 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         };
         const auto w = p.payload;
         if (indexed) {
+            const auto previous = launch;
+            launch = BufferLaunch::none;
             const auto remaining = input.words.subspan(p.offset);
             if (const auto length = graphics_sync_words(remaining)) {
                 if (length > remaining.size()) throw Error{"unsupported_sync", p.offset};
                 try {
                     const auto base = commands + p.offset * sizeof(Word);
                     Word label = 0;
-                    for (auto step : decode_graphics_sync(remaining.first(length), base)) {
+                    const bool after_flush = previous == BufferLaunch::flushed;
+                    for (auto step : decode_graphics_sync(remaining.first(length), base, after_flush)) {
                         step.offset += p.offset;
+                        if (header == 0xc0004600 && step.kind == SyncStep::event && step.value == 0x407 &&
+                            (previous == BufferLaunch::grid || previous == BufferLaunch::context))
+                            launch = BufferLaunch::flushed;
                         if (step.interrupt && length != remaining.size())
                             throw Error{"unsupported_sync", step.offset};
                         if (step.kind == SyncStep::release && step.mask == UINT32_MAX) label = Word(step.value);
@@ -426,11 +437,21 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (header == 0xc0031500) {
                 if (!w[0] || !w[1] || !w[2] || (w[3] != 0x41 && w[3] != 0x61))
                     throw Error{"unsupported_dispatch", p.offset};
+                if (previous == BufferLaunch::users && w[1] == 1 && w[2] == 1 && w[3] == 0x41)
+                    launch = BufferLaunch::grid;
                 indexed->steps.emplace_back(GridStep{p.offset, w[0], w[1], w[2], w[3], current});
                 pending.reset();
                 continue;
             }
             if (p.opcode != 0x76 && p.pairs.empty()) throw Error{"unsupported_operation", p.offset};
+            if (header == 0xc0036300 && p.address)
+                launch = BufferLaunch::shader;
+            else if (previous == BufferLaunch::shader && header == 0xc0087600 && w[0] == 0x240)
+                launch = BufferLaunch::users;
+            // One validated CX table can restore graphics context without
+            // changing SH bindings or issuing work between grid and flush.
+            else if (previous == BufferLaunch::grid && header == 0xc0039f00 && p.address)
+                launch = BufferLaunch::context;
         }
         switch (p.opcode) {
         case 0x76:

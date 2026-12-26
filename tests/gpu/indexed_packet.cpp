@@ -246,6 +246,91 @@ void indexed_segments() {
     reject(guarded, {target});
 }
 
+void indexed_buffer_acquire() {
+    using Words = std::vector<Word>;
+    constexpr Address base = 0x100000;
+    constexpr Word table = 0x200000, child = 0x300000;
+    const std::array<uint8_t,8> pair{0x13,2,0,0, 0x90,0,0,0};
+    const std::array<Snapshot,1> memory{{{table,pair}}};
+    const Words stream{0xc0036300,table,0,0x80000000,1,
+                       0xc0087600,0x240,1,2,3,4,5,6,7,8,
+                       0xc0031500,4,1,1,0x41, 0xc0004600,0x407,
+                       0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103e0};
+    const Words context{0xc0039f00,table,0,0x80000000,1};
+    CommandReducer reducer;
+    for (bool restore : {false,true}) {
+        auto words = stream;
+        if (restore) words.insert(words.begin()+20, context.begin(), context.end());
+        const auto queue = reducer.reduce_indexed({words,memory},base);
+        check(queue.steps.size() == 3);
+        const auto& grid = std::get<GridStep>(queue.steps[0]);
+        const auto& flush = std::get<SyncStep>(queue.steps[1]);
+        const auto& acquire = std::get<SyncStep>(queue.steps[2]);
+        check(grid.offset == 15 && grid.x == 4 && register_value(grid.registers,0x2e40) == 1);
+        check(flush.kind == SyncStep::event && flush.value == 0x407 && flush.offset == words.size()-10);
+        check(acquire.kind == SyncStep::acquire && acquire.value == 0x103e0 && acquire.offset == flush.offset+2);
+    }
+    auto reject = [&](const Words& words) {
+        const auto saved = reducer.register_state();
+        try { (void)reducer.reduce_indexed({words,memory},base); }
+        catch (const Error& e) {
+            check(std::string_view(e.reason) == "unsupported_sync" && e.offset == words.size()-8 &&
+                  reducer.register_state() == saved);
+            return;
+        }
+        throw std::runtime_error("accepted unproven buffer acquire");
+    };
+    auto mutate = [&](size_t index, Word value) {
+        auto words = stream;
+        words[index] = value;
+        reject(words);
+    };
+    mutate(0,0xc0039f00); // No fresh SH table, despite inherited SH values.
+    mutate(6,0x241);
+    mutate(17,2);
+    mutate(18,2);
+    mutate(19,0x61);
+    mutate(21,0x410);
+    mutate(26,1); // Not the global acquire.
+    mutate(29,0x103e1);
+    for (Word header : {0xc0036300u,0xc0036400u}) {
+        auto words = stream;
+        words.insert(words.begin()+20, context.begin(), context.end());
+        words[20] = header;
+        reject(words);
+    }
+    auto gap = stream;
+    gap.insert(gap.begin()+22, context.begin(), context.end());
+    reject(gap);
+    auto duplicate = stream;
+    duplicate.insert(duplicate.begin()+20, context.begin(), context.end());
+    duplicate.insert(duplicate.begin()+20, context.begin(), context.end());
+    reject(duplicate);
+    auto fake = stream;
+    fake.insert(fake.begin()+20,{0xc0027600,0x10}); // Flush words are register data.
+    reject(fake);
+    const Words acquire(stream.begin()+22,stream.end());
+    auto repeated = stream;
+    repeated.insert(repeated.end(),acquire.begin(),acquire.end());
+    reject(repeated);
+    Words prefix(stream.begin(),stream.begin()+22);
+    (void)reducer.reduce_indexed({prefix,memory},base);
+    reject(acquire);
+    reject(Words(stream.begin()+20,stream.end()));
+    auto ordinary = acquire;
+    ordinary.back() = 0x103c0;
+    check(reducer.reduce_indexed({ordinary,{}},base).steps.size() == 1);
+    prefix.insert(prefix.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,8,0,0,0});
+    const std::array<Snapshot,2> chain{{memory.front(),
+        {child,{reinterpret_cast<const uint8_t*>(acquire.data()),acquire.size()*sizeof(Word)}}}};
+    try { (void)plan_indexed_segments({prefix,chain},base); }
+    catch (const Error& e) {
+        check(std::string_view(e.reason) == "unsupported_sync" && e.offset == 0);
+        return;
+    }
+    throw std::runtime_error("buffer flush leaked across indexed segments");
+}
+
 void indexed_queue() {
     constexpr Address commands = 0x100000;
     const auto small = packet(0x200000, 0x400, 9, 3, 6);
@@ -332,6 +417,7 @@ int main() {
     indexed_ranges();
     selected_indices();
     graphics_user_banks();
+    indexed_buffer_acquire();
     indexed_queue();
     indexed_segments();
     constexpr Address limit = Address{1} << 48;
