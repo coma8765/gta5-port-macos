@@ -11,15 +11,51 @@ void check(bool ok) {
 }
 
 int main() try {
+    for (int mode=0; mode<5; ++mode) {
+        namespace fs = std::filesystem;
+        using namespace std::chrono;
+        char temp[] = "/tmp/request-test-XXXXXX";
+        check(mkdtemp(temp) != nullptr);
+        const fs::path root(temp);
+        const auto dir = root/"requests";
+        gpu::create_shader_requests(dir);
+        std::stop_source cancel;
+        const auto deadline = steady_clock::now()+seconds(mode==4 ? 0 : 3);
+        ScopedShaderRequests requests{dir,cancel.get_token(),deadline};
+        const auto identity = gpu::indexed_identity(std::array<uint8_t,2>{1,2},std::array<uint8_t,2>{3,4});
+        const auto pack = root/scoped_shader_key(identity);
+        const auto request = dir/pack.filename();
+        if (mode==3) cancel.request_stop();
+        std::jthread worker([&](std::stop_token stop) {
+            if (mode>=3) return;
+            while (!fs::exists(request/"request.ready")) {
+                if (stop.stop_requested() || steady_clock::now() >= deadline) return;
+                std::this_thread::sleep_for(milliseconds(1));
+            }
+            std::string counts;
+            std::getline(std::ifstream(request/"request.ready"),counts);
+            if (counts!="2 3" || fs::file_size(request/"frame.ps5s")!=2 ||
+                fs::file_size(request/"ranges.bin")!=2) return;
+            if (mode==0) fs::create_directory(pack);
+            std::ofstream(request/(mode==1 ? "export.failed" : "export.ready"));
+        });
+        std::string error;
+        try { requests.prepare(pack,identity,true,2,3); }
+        catch (const std::runtime_error& e) { error=e.what(); }
+        worker.join();
+        check(error==std::array{"","realtime_export_failed","missing_indexed_export","cancelled","realtime_export_timeout"}[mode]);
+        check(mode<3 || !fs::exists(request));
+        fs::remove_all(root);
+    }
     for (bool extended : {false,true}) {
         char root[] = "/tmp/pack-test-XXXXXX";
         check(mkdtemp(root) != nullptr);
         const std::filesystem::path dir = std::filesystem::path(root) / "pack-input";
         const std::vector<uint8_t> frame{0,1,2,3}, ranges{9,8,7};
         const auto identity = extended ? gpu::indexed_identity(frame,ranges) : frame;
-        save_missing_pack_input(root,identity,extended);
+        save_pack_input(dir,identity,extended);
         bool rejected = false;
-        try { save_missing_pack_input(root,ranges,false); }
+        try { save_pack_input(dir,ranges,false); }
         catch (const std::runtime_error&) { rejected = true; }
         check(rejected);
         auto read = [&](const char* name) {

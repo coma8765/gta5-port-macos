@@ -246,8 +246,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const std::array threads{main_thread};
     // Startup can generate sample buffers with tens of millions of scalar
     // imports while workers run. Keep the independent wall-clock deadline.
-    Session session(engine, threads, 100000, 100'000'000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(360));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(360);
+    Session session(engine, threads, 100000, 100'000'000, deadline);
+    std::stop_source shader_stop;
+    std::optional<ScopedShaderRequests> requests;
+    if (options.shader_requests) {
+        gpu::create_shader_requests(options.shader_requests);
+        requests.emplace(ScopedShaderRequests{options.shader_requests,shader_stop.get_token(),deadline});
+    }
     // Session::dispatch can execute many budget slices between services.
     std::atomic_bool closed{};
     std::jthread cancel([&](std::stop_token stop) {
@@ -255,6 +261,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         if (interrupted || (window && window->closed)) {
             closed = true;
+            shader_stop.request_stop();
             engine.cancel();
         }
     });
@@ -609,7 +616,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 shared = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
                                     capture, descriptor, clock_ticks, owned_shader, vm, history, options.shader_store,
                                     [&] { return counter.read(); }, presented, options.varied ? &varied_flip : nullptr,
-                                    window ? &display_request : nullptr, options.gpu_directory);
+                                    window ? &display_request : nullptr, options.gpu_directory,
+                                    requests ? &*requests : nullptr);
                             if (shared) result = *shared;
                             else {
                                 result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,

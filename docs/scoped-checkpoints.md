@@ -314,6 +314,34 @@ to the window. A later blank flip clears the view. The initial
 non-indexed submission has no presentation texture. Window drawable
 completion is separate from the guest flip counter.
 
+### Prepare missing indexed packs during a scoped run
+
+Use `--shader-store ABS_DIR --shader-requests NEW_ABS_DIR` with
+`--execute-scoped` to pause at a supported indexed pack miss. The store
+must already exist. The runtime creates the private request directory.
+Start one worker in a second shell with the same two absolute paths.
+
+```sh
+python3 tools/anyps5/indexed_export_worker.py \
+  --requests "$REQUESTS" --store "$STORE" \
+  --first-draw "$FIRST_DRAW" --translate-stage "$TRANSLATE_STAGE" \
+  --spirv-val "$SPIRV_VAL" --limit 16 --idle-timeout 120
+```
+
+Supply absolute paths to trusted host tools. The worker defaults to one
+export. Choose a limit covering the expected misses before a checkpoint.
+An idle worker exits after the specified number of seconds. The session
+deadline still applies while the guest waits. If the worker exits early,
+a later request can wait until that deadline or cancellation.
+
+Each request contains exact private guest snapshots under their capture
+digest. Keep the request directory and store out of source control. The
+worker verifies the digest, compiles the declared draws and grids and
+publishes the pack before signaling readiness. The normal loader validates
+the published artifacts. Compilation failure stops the submission. No
+request is made for an existing pack or an incomplete capture. Omit
+`--shader-requests` to retain the previous missing-pack behavior.
+
 ### Direct indexed display batches
 
 An indexed root can wait for the registered display slot, draw several

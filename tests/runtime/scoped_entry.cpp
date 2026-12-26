@@ -21,7 +21,10 @@ void mapping_options() {
         for (auto& flag : flags) argv.push_back(flag.data());
         Checkpoints options;
         check(options.parse(static_cast<int>(argv.size()), argv.data()) == valid,
-              "unexpected extended mappings parse result");
+              "unexpected scoped options parse result");
+        if (valid && std::ranges::find(flags,"--shader-requests") != flags.end())
+            check(options.shader_requests && std::string_view(options.shader_requests) == "/requests" && options.shader_store &&
+                  std::string_view(options.shader_store) == "/store", "lost shader request paths");
         return std::pair{options.extended_mappings, options.enabled()};
     };
     constexpr auto external = "--pad-stdin";
@@ -39,6 +42,21 @@ void mapping_options() {
     parse({flag, flag}, false);
     parse({flag, "1"}, false);
     parse({flag, "--checkpoint-save", "next"}, false);
+    constexpr auto store = "--shader-store", requests = "--shader-requests";
+    check(!parse({store,"/store",requests,"/requests"},true).second, "shader requests enabled checkpoints");
+    check(parse({requests,"/requests",store,"/store","--checkpoint-load","previous",
+                 "--gpu-capture-dir","/stream"},true).second, "lost shader request restore");
+    parse({store,"/store"},true);
+    parse({requests,"/requests"},false);
+    parse({store,"/store",requests},false);
+    parse({store,"/store",requests,"relative"},false);
+    parse({store,"relative",requests,"/requests"},false);
+    parse({store,"/store",requests,"/requests",requests,"/other"},false);
+    for (auto path : {"/store","/store/","/other/../store"})
+        parse({store,"/store",requests,path},false);
+    parse({store,"/store",requests,"/requests","--gpu-capture-dir","/requests"},false);
+    parse({store,"/store",requests,"/requests","--capture-submission","file"},false);
+    parse({store,"/store",requests,"/requests","--checkpoint-save","next","--checkpoint-before-failure"},false);
 }
 
 void varied_flip_options() {

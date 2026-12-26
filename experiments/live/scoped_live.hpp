@@ -3,6 +3,7 @@
 #include <atomic>
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
@@ -14,6 +15,7 @@ struct Checkpoints {
     bool initialized{}, failure{}, varied{};
     uint64_t observe{}, expected_prefix{};
     bool extended_mappings{}, pad_stdin{};
+    const char* shader_requests{};
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, const char* const* argv) {
@@ -35,6 +37,7 @@ struct Checkpoints {
             if (++i >= argc || !*argv[i]) return false;
             std::string_view arg(argv[i]);
             if (flag == "--shader-store" && !shader_store && arg.front() == '/') shader_store = argv[i];
+            else if (flag == "--shader-requests" && !shader_requests && arg.front() == '/') shader_requests = argv[i];
             else if (flag == "--checkpoint-save" && !save) save = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
@@ -54,6 +57,16 @@ struct Checkpoints {
         }
         // External input cannot be serialized or replayed on a failure retry.
         if (pad_stdin && save) return false;
+        if (shader_requests) {
+            if (!shader_store || failure || capture) return false;
+            auto directory = [](const char* name) {
+                auto path = std::filesystem::path(name).lexically_normal();
+                return path.has_filename() ? path : path.parent_path();
+            };
+            const auto requests = directory(shader_requests);
+            if (requests == directory(shader_store) || (gpu_directory && requests == directory(gpu_directory)))
+                return false;
+        }
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
