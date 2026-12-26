@@ -239,6 +239,56 @@ void mesh_targets() {
     single[0x8e] = single[0x8f] = 15;
     single[0x1c5] = 4;
     check(indexed_mesh_targets(step(single),std::span(memory).first(2)).targets.size() == 1);
+    {
+        // Same layer export and addresses as FP16, different physical format.
+        auto packed = single;
+        packed[0x31c] = 0x10008024;
+        packed[0x1e0] = 0x20010001;
+        const auto d = step(packed);
+        check(!same_indexed_attachment(step(single),d) && same_indexed_attachment(d,d));
+        std::vector<uint8_t> raw(bytes,0xad), meta(bytes/256);
+        const std::array planes{Snapshot{color,raw},Snapshot{keys,meta}};
+        const auto layout = indexed_mesh_targets(d,planes);
+        check(layout.packed && layout.pixel_bytes()==4 && layout.targets.size()==1 &&
+              layout.depth==depth && !layout.targets[0].additive);
+        const auto v = indexed_packed_volume_planes(color,keys,width,height,depth);
+        raw[bytes-253] = 0x18;
+        for (Word z=0; z<depth; ++z) raw[v.offset(0,0,z)] = uint8_t(7+z);
+        for (auto key : {0,0x40,0x80,0xc0,0x10,0xff}) {
+            std::ranges::fill(meta,key);
+            auto linear = indexed_mesh_linear(layout,0,planes);
+            check(linear.size()==size_t(width)*height*depth*4);
+            Word clear = (key&0x80 ? 0x3fffffffu : 0) | (key&0x40 ? 0xc0000000u : 0);
+            for (Word z=0; z<depth; ++z) {
+                auto* row = linear.data()+size_t(z)*width*height*4;
+                if (key==0x10 || key==0xff) check(row[0]==7+z && row[1]==0xad);
+                else check(!std::memcmp(row,&clear,4));
+                row[0] = uint8_t(17+z);
+            }
+            const auto writes = indexed_mesh_writeback(layout,0,planes,linear);
+            check(writes.size()==2 && writes[0].address==color && writes[0].bytes.size()==bytes &&
+                  writes[1].address==keys && writes[1].bytes==std::vector<uint8_t>(bytes/256,0xff));
+            const std::array after{Snapshot{color,writes[0].bytes},Snapshot{keys,writes[1].bytes}};
+            check(indexed_packed_volume_linear(v,after)==linear);
+            // Last block is inactive padding in every 65x33 slice.
+            if (key==0x10 || key==0xff) check(writes[0].bytes.back()==(key==0x10 ? 0x18 : 0xad));
+            else check(!std::memcmp(writes[0].bytes.data()+bytes-4,&clear,4));
+        }
+        auto rejects = [](const char* reason,auto call) {
+            try { call(); } catch (const Error& e) { check(std::string_view(e.reason)==reason); return; }
+            throw std::runtime_error("accepted invalid packed volume");
+        };
+        meta.front() = 0x10;
+        rejects("mixed_dcc_keys",[&]{ indexed_mesh_linear(layout,0,planes); });
+        std::ranges::fill(meta,0x20);
+        rejects("unsupported_dcc_key",[&]{ indexed_mesh_linear(layout,0,planes); });
+        rejects("invalid_guest_surface_write_extent",[&]{ indexed_mesh_writeback(layout,0,planes,raw); });
+        packed[0x1e0] = 0x61010101;
+        rejects("unsupported_blend",[&]{ indexed_mesh_layout(step(packed)); });
+        packed[0x8e]=packed[0x8f]=0xff;
+        packed[0x1c5]=0x44;
+        rejects("unsupported_mesh_color_mask",[&]{ indexed_mesh_layout(step(packed)); });
+    }
     const auto raster = indexed_mesh_raster(step(single),width,height);
     check(raster.raster.x == 0 && raster.raster.y == 0 &&
           raster.raster.width == width && raster.raster.height == height &&

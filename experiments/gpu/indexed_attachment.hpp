@@ -136,7 +136,7 @@ inline bool same_indexed_attachment(const IndexedDrawStep& a, const IndexedDrawS
         if (indexed_mesh_route(a) || indexed_mesh_route(b)) {
             if (!indexed_mesh_route(a) || !indexed_mesh_route(b)) return false;
             const auto x = indexed_mesh_layout(a), y = indexed_mesh_layout(b);
-            if (x.width != y.width || x.height != y.height || x.depth != y.depth ||
+            if (x.width != y.width || x.height != y.height || x.depth != y.depth || x.packed != y.packed ||
                 x.targets.size() != y.targets.size()) return false;
             for (size_t i=0; i<x.targets.size(); ++i)
                 if (x.targets[i].color.address != y.targets[i].color.address ||

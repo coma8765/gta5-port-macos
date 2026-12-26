@@ -107,7 +107,8 @@ struct MeshAttachments {
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.renderTargetArrayLength = plan.depth;
         while (textures.size() < plan.targets.size()) {
-            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+            const auto format = plan.packed ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA16Float;
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                 width:plan.width height:plan.height mipmapped:NO];
             desc.textureType = MTLTextureType2DArray;
             desc.arrayLength = plan.depth;
@@ -116,7 +117,7 @@ struct MeshAttachments {
             auto texture = [device newTextureWithDescriptor:desc];
             if (!texture) fail("mesh_target_allocation");
             auto linear = indexed_mesh_linear(plan,textures.size(),current);
-            const size_t row = plan.width*8, layer = row*plan.height;
+            const size_t row = size_t(plan.width)*plan.pixel_bytes(), layer = row*plan.height;
             for (Word z=0;z<plan.depth;++z)
                 [texture replaceRegion:MTLRegionMake2D(0,0,plan.width,plan.height) mipmapLevel:0 slice:z
                     withBytes:linear.data()+z*layer bytesPerRow:row bytesPerImage:layer];
@@ -137,7 +138,7 @@ struct MeshAttachments {
                              std::span<const Snapshot> current) {
         const auto active = indexed_mesh_targets(draw,current);
         if (active.width!=plan.width || active.height!=plan.height || active.depth!=plan.depth ||
-            active.targets.size()!=plan.targets.size()) fail("indexed_attachment_change");
+            active.packed!=plan.packed || active.targets.size()!=plan.targets.size()) fail("indexed_attachment_change");
         auto desc = [MTLMeshRenderPipelineDescriptor new];
         desc.meshFunction = vs.function;
         desc.fragmentFunction = ps.function;
@@ -166,7 +167,7 @@ struct MeshAttachments {
 
 IndexedPassResult MeshAttachments::finish(std::span<const Snapshot> current) const {
     for (const auto& address : addresses) address.verify();
-    const size_t row = size_t(plan.width)*8, layer = row*plan.height;
+    const size_t row = size_t(plan.width)*plan.pixel_bytes(), layer = row*plan.height;
     IndexedPassResult result;
     std::vector<uint8_t> bytes(layer*plan.depth);
     for (size_t slot=0;slot<textures.size();++slot) {
@@ -179,11 +180,12 @@ IndexedPassResult MeshAttachments::finish(std::span<const Snapshot> current) con
         // Report the primary color attachment only, as for vertex draws.
         if (!slot) {
             std::set<uint64_t> colors;
-            for (size_t i=0;i<bytes.size();i+=8) {
-                result.changed_pixels += std::memcmp(bytes.data()+i,initial.data()+i,8)!=0;
+            for (size_t i=0;i<bytes.size();i+=plan.pixel_bytes()) {
+                result.changed_pixels += std::memcmp(bytes.data()+i,initial.data()+i,plan.pixel_bytes())!=0;
                 if (colors.size()<256) {
                     uint64_t value{};
-                    std::memcpy(&value,bytes.data()+i,6);
+                    std::memcpy(&value,bytes.data()+i,plan.packed ? 4 : 6);
+                    if (plan.packed) value &= 0x3fffffffu;
                     colors.insert(value);
                 }
             }
