@@ -3163,7 +3163,7 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
     }
     auto sampled = [&](MTLPixelFormat format, Word width, Word height, Word layers,
                        size_t row, size_t slice, std::span<const uint8_t> bytes) {
-        const bool array = d[3] >> 28 == 13;
+        const bool array = d[3] >> 28 == 13 || d[3] == 0xb0100f2e;
         if (!layers || layers > 2048 || bytes.size() != slice*layers) fail("indexed_texture_shape");
         auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                              width:width height:height mipmapped:NO];
@@ -3180,6 +3180,37 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
                 withBytes:bytes.data()+slice*layer bytesPerRow:row bytesPerImage:slice];
         return texture;
     };
+    if (d[3] == 0xb0100f2e) {
+        const auto layout = indexed_unit_bgra_cube(d);
+        const auto data = resource_range(layout.address,layout.bytes,memory);
+        // AnyPS5 GuestTextureResource exposes cube slices as Image2DArray.
+        std::array<uint8_t,24> texels{};
+        for (size_t slice=0; slice<6; ++slice)
+            std::memcpy(texels.data()+slice*4,data.data()+slice*256,4);
+        return sampled(MTLPixelFormatBGRA8Unorm,1,1,6,4,4,texels);
+    }
+    if (d[3] == 0x909a0204) {
+        const auto chain = indexed_r16_chain(d);
+        const auto raw = resource_range(chain.address,chain.bytes,memory);
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+               width:chain.width height:chain.height mipmapped:YES];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.mipmapLevelCount = indexed_r16_detail::positions.size();
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture) fail("indexed_texture_allocation");
+        for (Word i=0; i<desc.mipmapLevelCount; ++i) {
+            const auto mip = indexed_r16_mip(chain.address,i);
+            std::vector<uint8_t> pixels(size_t(mip.width)*mip.height*2);
+            for (Word y=0; y<mip.height; ++y)
+                for (Word x=0; x<mip.width; ++x)
+                    std::memcpy(pixels.data()+(size_t(y)*mip.width+x)*2,raw.data()+mip.offset(x,y),2);
+            [texture replaceRegion:MTLRegionMake2D(0,0,mip.width,mip.height) mipmapLevel:i
+                withBytes:pixels.data() bytesPerRow:mip.width*2];
+        }
+        mipmapped = true;
+        return texture;
+    }
     if (d[3] == 0x909003ac && indexed_float_sample_control(d)) {
         const auto layout = indexed_float_sample_ranges(d);
         const Word width = 1+(d[1]>>30)+((d[2]&4095)<<2), height = 1+(d[2]>>14);
@@ -3380,7 +3411,7 @@ void bind_indexed_descriptors(id<MTLDevice> device, id<MTLRenderCommandEncoder> 
         auto& texture = cache[d];
         if (!texture) texture = indexed_sampled_uma(device,d,memory,mipmapped);
         if (!texture || (texture.pixelFormat == MTLPixelFormatR8Uint) != stage.unsigned_textures[i] ||
-            (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
+            (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13 || d[3]==0xb0100f2e))
             fail("indexed_texture_shape");
         textures.push_back(texture);
         for (size_t j=0; j<stage.resources.samplers.size(); ++j) {

@@ -4,6 +4,7 @@
 #include "gpu/compiled_draw.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_mesh.hpp"
+#include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_user_data.hpp"
 #include "gpu/shader/graphics_users.hpp"
 
@@ -317,7 +318,9 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             require(!(mask & inactive_samplers), "invalid_indexed_image_sampler");
             const auto image = descriptor.template operator()<8>(*binding, i);
             const Word dimension = binding == volume_images ? 10u : binding == array_image ? 13u : 9u;
-            require((image[3] >> 28) == dimension, "invalid_indexed_image_layout");
+            if (!vertex && binding == array_image && image[3]==0xb0100f2e)
+                (void)indexed_unit_bgra_cube(image);
+            else require((image[3] >> 28) == dimension, "invalid_indexed_image_layout");
             require((((image[1] >> 20) & 0x1ffu) == 5) == (binding == uint_images),
                     "invalid_indexed_image_layout");
             if (binding == uint_images) {

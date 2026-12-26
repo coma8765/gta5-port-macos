@@ -27,7 +27,7 @@ id<MTLTexture> indexed_grid_sampled(id<MTLDevice> device, const std::array<Word,
     if ((binding == 3 && indexed_data_control(d[3]) && !tiled_uint) ||
         (binding == 10 && tiled_uint) ||
         (binding == 4 && d[3] == 0xd0900fac) ||
-        (binding == 7 && (d[3] == 0xa1b00fac || d[3] == 0xa0900204 || d[3] == 0xa1b00204))) {
+        (binding == 7 && (d[3] == 0xa0500f2e || d[3] == 0xa1b00fac || d[3] == 0xa0900204 || d[3] == 0xa1b00204))) {
         bool mipmapped = false;
         return indexed_sampled_uma(device,d,memory,mipmapped);
     }

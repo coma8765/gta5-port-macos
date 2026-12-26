@@ -63,7 +63,7 @@ inline DccCaptureRanges indexed_float_sample_ranges(std::span<const Word,8> d) {
     if (d[3] == 0x909003ac) {
         if (d[6] || d[7]) throw Error{"unsupported_indexed_float_sample",0};
         // Standard64KB uses 128x128 blocks for four-byte pixels.
-        const auto image = color_tiles(base,width,height);
+        const auto image = color_tiles(base,width,height,TiledPixelFormat::rgba8_unorm);
         return {base,image.size,0,0};
     }
     if ((d[6]&0xffffff)!=0x6b0000) throw Error{"unsupported_indexed_float_sample",0};
