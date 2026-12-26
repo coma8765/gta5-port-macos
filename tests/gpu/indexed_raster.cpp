@@ -283,6 +283,28 @@ void mesh_groups() {
     cx.erase(0x205);
     cx[0x2d5] |= 1u<<22;
     uc[0x242] = 4;
+    // Merged GS uses the selected bytes, not the allocation base. Odd
+    // u16 counts expose the final dword, with only three indices issued.
+    for (Word width : {2u,4u}) {
+        auto indexed = step();
+        auto& p = indexed.indices;
+        const Address address = 0x200100000ull;
+        p = IndexedPacket{17,22,address,address+2*width,5,2,3,width,3*width,1};
+        const auto u = merged_mesh_users(indexed);
+        const Word bytes = width == 2 ? 8u : 12u;
+        check(u.words == std::vector<Word>({0x10000,1,0,0,Word(p.address),2,bytes,0x31016fac,71,83}));
+        const auto dispatch = indexed_mesh_dispatch(indexed,local,limits);
+        check(dispatch.groups==Grid{1,1,1} &&
+              dispatch.push==std::array<Word,6>{3,17,0,width,0,0});
+        ++p.first;
+        denied(indexed,"invalid_mesh_draw");
+        --p.first;
+        ++p.bytes;
+        denied(indexed,"invalid_mesh_draw");
+        --p.bytes;
+        p.address += width;
+        denied(indexed,"invalid_mesh_draw");
+    }
     const auto list = indexed_mesh_plan(step());
     check(list.inputPrimitive == 4 && list.primitivesPerGroup == 4 && list.verticesPerGroup == 12 &&
           list.threadsPerGroup == 96 && list.provokingVertex == 0);

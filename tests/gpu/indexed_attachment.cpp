@@ -314,6 +314,26 @@ void mesh_targets() {
     const std::vector<uint8_t> pixels(bytes), metadata(bytes/256);
     std::vector<Snapshot> memory{{color,pixels},{keys,metadata},
                                  {color+bytes,pixels},{keys+bytes/256,metadata}};
+    {
+        // Indexed triangle lists use the same layered MRT and mesh raster
+        // checks as the automatic strip, with a real input index interval.
+        auto indexed = mesh_capture(cx);
+        const Word list = 4;
+        std::memcpy(indexed.resources[1].bytes.data()+4,&list,sizeof(list));
+        auto& w = indexed.commands.words;
+        w.resize(w.size()-8);
+        w.insert(w.end(),{0xc0002f00,1,0xc0012600,0x100000,0,0xc0001300,18,
+                          0xc0017a00,0x20000243,0x400,0xc0033500,18,0,18,0});
+        auto draw = std::get<IndexedDrawStep>(reduce(indexed).steps.front());
+        check(indexed_mesh_route(draw) && !indexed_dual_route(draw) &&
+              indexed_mesh_targets(draw,memory).targets.size()==2 &&
+              indexed_mesh_raster(draw,width,height).write_mask==15);
+        for (auto alias : {color,keys+bytes/256}) {
+            draw.indices.address = draw.indices.base = alias;
+            try { (void)indexed_mesh_layout(draw); check(false); }
+            catch (const Error& e) { check(std::string_view(e.reason)=="indexed_index_alias"); }
+        }
+    }
     const auto both = indexed_mesh_targets(step(cx),memory);
     check(both.width == width && both.height == height && both.depth == depth &&
           both.targets.size() == 2 && both.targets[0].additive && !both.targets[1].additive);
