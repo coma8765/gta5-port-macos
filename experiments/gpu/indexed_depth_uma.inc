@@ -1,9 +1,11 @@
 // One D32 or packed D32/S8 pass. The caller ends rendering before resolve and owns submission.
 // A depth read returns a scalar float. Store its bits directly in shared memory.
+#include "indexed_depth_load.inc"
+
 struct IndexedDepthUma {
     id<MTLTexture> texture = nil;
 
-    static float uniform_depth(Word width, Word height, std::span<const uint8_t> linear) {
+    static float check_depth(Word width, Word height, std::span<const uint8_t> linear, bool& restore) {
         if (!width || !height || size_t(width)*height > SIZE_MAX/sizeof(float) ||
             linear.size() != size_t(width)*height*sizeof(float))
             fail("invalid_indexed_depth_extent");
@@ -11,18 +13,26 @@ struct IndexedDepthUma {
         std::memcpy(&value,linear.data(),sizeof(value));
         if (!(value >= 0 && value <= 1)) fail("invalid_indexed_depth_value");
         // Compare representations even for signed zero. No aligned input required.
-        if (std::memcmp(linear.data(),linear.data()+sizeof(value),linear.size()-sizeof(value)))
-            fail("nonuniform_indexed_depth");
+        restore = std::memcmp(linear.data(),linear.data()+sizeof(value),linear.size()-sizeof(value)) != 0;
+        if (restore) {
+            for (size_t i=sizeof(float); i<linear.size(); i+=sizeof(float)) {
+                float z;
+                std::memcpy(&z,linear.data()+i,sizeof(z));
+                if (!(z >= 0 && z <= 1)) fail("invalid_indexed_depth_value");
+            }
+        }
         return value;
     }
 
     void prepare(id<MTLDevice> device, MTLRenderPassDescriptor* pass, Word width, Word height,
                  std::span<const uint8_t> linear_depth,
-                 std::span<const uint8_t> linear_stencil = {}) {
+                 std::span<const uint8_t> linear_stencil = {}, id<MTLCommandBuffer> commands = nil) {
         if (!device.hasUnifiedMemory) fail("indexed_uma_required");
         if (texture || !pass.depthAttachment || pass.depthAttachment.texture ||
             pass.depthAttachment.resolveTexture) fail("invalid_indexed_depth_pass");
-        const float clear = uniform_depth(width,height,linear_depth);
+        bool restore = false;
+        const float clear = check_depth(width,height,linear_depth,restore);
+        if (restore && !commands) fail("nonuniform_indexed_depth");
         if (linear_depth.size() > device.maxBufferLength) fail("invalid_indexed_depth_extent");
         const bool packed = !linear_stencil.empty();
         if (packed) {
@@ -30,8 +40,10 @@ struct IndexedDepthUma {
                 fail("invalid_indexed_stencil_pass");
             if (linear_stencil.size() != size_t(width)*height)
                 fail("invalid_indexed_stencil_extent");
-            if (std::memcmp(linear_stencil.data(),linear_stencil.data()+1,linear_stencil.size()-1))
-                fail("nonuniform_indexed_stencil");
+            if (std::memcmp(linear_stencil.data(),linear_stencil.data()+1,linear_stencil.size()-1)) {
+                if (!commands) fail("nonuniform_indexed_stencil");
+                restore = true;
+            }
         }
         const auto format = packed ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
         auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
@@ -41,16 +53,17 @@ struct IndexedDepthUma {
         if (packed) descriptor.usage |= MTLTextureUsagePixelFormatView;
         texture = [device newTextureWithDescriptor:descriptor];
         if (!texture) fail("indexed_depth_texture");
+        if (restore) restore_rows(commands,texture,linear_depth,linear_stencil);
         if (packed) {
             stencil = [texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
             if (!stencil) fail("indexed_stencil_view");
             pass.stencilAttachment.texture = texture;
-            pass.stencilAttachment.loadAction = MTLLoadActionClear;
+            pass.stencilAttachment.loadAction = restore ? MTLLoadActionLoad : MTLLoadActionClear;
             pass.stencilAttachment.clearStencil = linear_stencil.front();
             pass.stencilAttachment.storeAction = MTLStoreActionStore;
         }
         pass.depthAttachment.texture = texture;
-        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.loadAction = restore ? MTLLoadActionLoad : MTLLoadActionClear;
         pass.depthAttachment.clearDepth = clear;
         pass.depthAttachment.storeAction = MTLStoreActionStore;
         length = linear_depth.size();

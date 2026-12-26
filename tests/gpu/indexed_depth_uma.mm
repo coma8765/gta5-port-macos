@@ -79,7 +79,10 @@ void nonuniform(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     }
     initial.back() = 1.0f;
 
-    for (bool packed : {false,true}) {
+    for (int variant = 0; variant < 3; ++variant) {
+        const bool packed = variant != 0;
+        // A varying stencil alone must also select restoration over a clear.
+        if (variant == 2) for (auto& value : initial) value = 0.25f;
         auto commands = [queue commandBuffer];
         auto pass = [MTLRenderPassDescriptor new];
         IndexedDepthUma target;

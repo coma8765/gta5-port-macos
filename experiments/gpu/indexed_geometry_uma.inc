@@ -24,7 +24,7 @@ struct GeometryAttachments {
         const auto& d = plan.depth;
         if (d.element != 4) fail("unsupported_indexed_geometry_depth");
         auto decoded = indexed_depth_decode(d,indexed_geometry_depth(plan,current));
-        depth.prepare(device,pass,d.width,d.height,decoded.depth,decoded.stencil);
+        depth.prepare(device,pass,d.width,d.height,decoded.depth,decoded.stencil,commands);
         for (Word slot=0; slot<plan.colors.targets.size(); ++slot) {
             if (display && display->selects(plan.colors.targets[slot].color.address))
                 fail("invalid_geometry_display");
