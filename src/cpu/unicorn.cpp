@@ -398,6 +398,10 @@ public:
 
     CopyResult probe_write(uint64_t address, size_t size) const { return validate(address, size, 2); }
 
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    bool publish_masked_store(uint64_t address, size_t length, unsigned stride, auto enabled) const;
+#endif
+
     CopyResult fill(uint64_t address, uint8_t byte, size_t size) override {
         if (!size) return CopyResult::ok;
         if (const auto status = probe_write(address, size); status != CopyResult::ok) return status;
@@ -2096,6 +2100,19 @@ public:
 };
 
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+// Called only after all enabled lanes passed preflight. Retire one
+// overlapping publication and let the caller restart the whole preflight.
+bool CheckedMemory::publish_masked_store(uint64_t address, size_t length, unsigned stride, auto enabled) const {
+    if (!host_spans || !host_spans->retire) return false;
+    for (unsigned offset = 0; offset < length; offset += stride) {
+        if (enabled(offset) && host_spans->pending_access(address + offset, stride)) {
+            engine.finish_gpu_writes();
+            return true;
+        }
+    }
+    return false;
+}
+
 // The guest has already passed a full-width preflight. A publication may
 // revoke any part of the span or install another overlapping publication.
 // Check the entire store again after each callback, before any byte changes.

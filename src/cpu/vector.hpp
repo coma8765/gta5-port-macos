@@ -793,16 +793,22 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             // Never touch disabled lanes. Preflight every enabled store
             // before publishing any byte, including on write-only pages.
             auto bytes = std::span(reinterpret_cast<uint8_t*>(value.data()), length);
-            for (unsigned offset = 0; offset < length; offset += stride) {
-                if (!enabled(offset)) continue;
-                const auto lane = address + offset;
-                const auto status = lane < address ? CopyResult::overflow :
-                    store ? memory.probe_write(lane, stride) : memory.read(lane, bytes.subspan(offset, stride));
-                if (status != CopyResult::ok) {
-                    const bool denied = status == CopyResult::protected_access;
-                    return {0, lane, store ? (denied ? "write_protected" : "write_unmapped") :
-                                            (denied ? "read_protected" : "read_unmapped")};
+            for (;;) {
+                for (unsigned offset = 0; offset < length; offset += stride) {
+                    if (!enabled(offset)) continue;
+                    const auto lane = address + offset;
+                    const auto status = lane < address ? CopyResult::overflow :
+                        store ? memory.probe_write(lane, stride) : memory.read(lane, bytes.subspan(offset, stride));
+                    if (status != CopyResult::ok) {
+                        const bool denied = status == CopyResult::protected_access;
+                        return {0, lane, store ? (denied ? "write_protected" : "write_unmapped") :
+                                                (denied ? "read_protected" : "read_unmapped")};
+                    }
                 }
+                // A callback can revoke any lane or rearm an earlier one.
+                if constexpr (requires { memory.publish_masked_store(address, length, stride, enabled); })
+                    if (store && memory.publish_masked_store(address, length, stride, enabled)) continue;
+                break;
             }
             if (store) {
                 for (unsigned offset = 0; offset < length; offset += stride)
