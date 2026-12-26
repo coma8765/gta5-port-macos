@@ -6,6 +6,12 @@
 #include <cstring>
 #include <stdexcept>
 
+#ifdef PS5_ARM_NATIVE_READ_STATS
+namespace ps5::cpu {
+uint64_t privileged_text_reads_for_test(const Engine&);
+}
+#endif
+
 using namespace ps5;
 namespace {
 void check(bool ok, const char* what) {
@@ -55,7 +61,7 @@ void shared_reads(bool enabled) {
     put(hidden,42);
     check(memory.read(hidden,bytes) == CopyResult::protected_access && bytes == sentinel,"execute only");
     engine->read(hidden,bytes);
-    check(std::bit_cast<uint64_t>(bytes) == 42,"privileged fallback");
+    check(std::bit_cast<uint64_t>(bytes) == 42,"privileged host read");
 
     // A guest poll may observe a provisional value. A host read must
     // retire exactly once, restoring the old word before the callback.
@@ -77,6 +83,68 @@ void shared_reads(bool enabled) {
     check(!joins && get(ticket) == 13 && joins == 1,"host ticket publication");
     engine->finish_gpu_writes();
     check(joins == 1,"duplicate retirement");
+}
+
+void privileged_reads(bool enabled) {
+    using Word = std::array<uint8_t,8>;
+    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
+    auto engine = cpu::fexcore();
+    cpu::enable_native_instruction_guard(*engine);
+    constexpr uint64_t data = 0x764000, code = data+16384, wx = code+8192;
+    engine->map(data,16384,6);
+    engine->protect_data(data,16384,6);
+    engine->map(code,8192,1);
+    engine->map(wx,4096,3); // Executable and writable, no data read.
+    engine->map(wx+4096,4096,2);
+    cpu::create_constructor(*engine,{.rip=code});
+    const Word first{1,2,3,4,5,6,7,8}, next{9,10,11,12,13,14,15,16};
+    auto read = [&](uint64_t address, const Word& expected, [[maybe_unused]] bool eligible) {
+#ifdef PS5_ARM_NATIVE_READ_STATS
+        const auto before = cpu::privileged_text_reads_for_test(*engine);
+#endif
+        Word bytes{};
+        engine->read(address,bytes);
+        check(bytes == expected,"wrong privileged read");
+#ifdef PS5_ARM_NATIVE_READ_STATS
+        check(cpu::privileged_text_reads_for_test(*engine) == before + (enabled && eligible),
+              "privileged text route");
+#endif
+    };
+    for (auto address : {code, code+4096-8, code+4096, code+8192-8}) {
+        engine->write(address,first);
+        read(address, first, true);
+        engine->write(address,next);
+        read(address, next, true);
+        auto bytes = first;
+        check(engine->memory().read(address,bytes) == cpu::CopyResult::protected_access && bytes == first,
+              "privileged text leaked to guest");
+        check(engine->memory().write(address,first) == cpu::CopyResult::protected_access,
+              "privileged text changed guest writes");
+    }
+    for (auto address : {code+4096-4, wx-4, wx, wx+4096}) {
+        engine->write(address,first);
+        read(address, first, false);
+    }
+    const cpu::GpuWriteRange invalid{code,8}, fence{data,8};
+    check(!engine->defer_gpu_writes({&invalid,1},[] {}),"executable GPU write");
+    unsigned joined = 0;
+    check(engine->defer_gpu_writes({&fence,1},[&] {
+        ++joined;
+        engine->write(data,first);
+    }),"privileged defer");
+    read(code, next, true);
+    check(!joined,"unrelated text retired GPU work");
+    read(data, first, false);
+    check(joined == 1,"missing publication");
+    check(engine->defer_gpu_writes({&fence,1},[] { throw std::runtime_error("failed publication"); }),
+          "privileged defer failure");
+    for (auto address : {data, code}) {
+        bool failed = false;
+        auto bytes = first;
+        try { engine->read(address,bytes); }
+        catch (const std::runtime_error& e) { failed = std::string_view(e.what()) == "failed publication"; }
+        check(failed && bytes == first,"publication failure hidden by text read");
+    }
 }
 
 void guards(bool enabled) {
@@ -259,6 +327,8 @@ void test(bool enabled) {
 int main() try {
     shared_reads(false);
     shared_reads(true);
+    privileged_reads(false);
+    privileged_reads(true);
     test(false);
     test(true);
     guards(false);

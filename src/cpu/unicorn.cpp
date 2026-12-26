@@ -280,6 +280,9 @@ protected:
     bool checked_gpu_pages{};
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{};
+#ifdef PS5_ARM_NATIVE_READ_STATS
+    uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
+#endif
 #endif
     FexExecutor* executor{};
     FexExecutor* lazy{};
@@ -1109,7 +1112,25 @@ public:
                 std::memmove(bytes.data(), src, bytes.size());
                 return;
             }
+            // Engine::read already permits instruction inspection on execute-only
+            // pages. This is not a data grant. text() checks the current page
+            // for executable, nonwritable shared backing. No byte on that page
+            // can belong to a deferred GPU write, which requires ordinary RW.
+            // Keep every crossing on the backend and never retain a pointer.
+            if (bytes.size() <= 4096 - address % 4096) {
+                if (const auto* src = shared_memory->text(address)) {
+                    std::memmove(bytes.data(), src, bytes.size());
+#ifdef PS5_ARM_NATIVE_READ_STATS
+                    ++text_reads;
+                    deferred_text_reads += bool(retire);
+#endif
+                    return;
+                }
+            }
         }
+#ifdef PS5_ARM_NATIVE_READ_STATS
+        if (use_hosts) ++backend_reads;
+#endif
 #endif
         check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
     }
@@ -1718,6 +1739,13 @@ public:
 #endif
     void profile_frame(uint64_t sequence) override {
         CheckedEngine::profile_frame(sequence);
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_ARM_NATIVE_READ_STATS)
+        if (use_hosts) {
+            std::fprintf(stderr, "ARM_TEXT_READS frame=%llu hits=%llu deferred=%llu backend=%llu\n",
+                         sequence, text_reads, deferred_text_reads, backend_reads);
+            text_reads = deferred_text_reads = backend_reads = 0;
+        }
+#endif
         native.frame(sequence);
         if (!single_fallback) single_fallback = native.enable_coverage(sequence);
 #ifdef PS5_FEX_REPLAY
@@ -1750,6 +1778,9 @@ public:
         return id;
     }
     arm_native::Stats thread_stats() const { return stats; }
+#ifdef PS5_ARM_NATIVE_READ_STATS
+    uint64_t text_read_hits() const { return text_reads; }
+#endif
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
     NativeServiceText* service_text() { return use_hosts ? this : nullptr; }
@@ -1858,6 +1889,12 @@ bool arm_native_active(const Engine& engine) {
 }
 
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#ifdef PS5_ARM_NATIVE_READ_STATS
+uint64_t privileged_text_reads_for_test(const Engine& engine) {
+    return dynamic_cast<const FexEngine&>(engine).text_read_hits();
+}
+#endif
+
 NativeServiceText* native_service_text(Engine& engine) {
     if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->service_text();
     return nullptr;
