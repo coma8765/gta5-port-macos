@@ -1,6 +1,7 @@
 #pragma once
 #include "fex_memory.hpp"
 #include <span>
+#include <memory>
 #include <unordered_map>
 
 namespace ps5::cpu::arm_native {
@@ -27,6 +28,8 @@ class Dispatcher {
     bool valid{};
     std::vector<Entry> table;
     FexMemory::Window windows[8];
+    // Keep the layout independent of private build definitions.
+    std::unique_ptr<class PrivateTrace> trace;
     bool validate(FexMemory&);
     struct Residual { uint64_t calls{}, retired{}, empty{}; };
     std::unordered_map<uint64_t, Residual> residuals;
@@ -37,6 +40,7 @@ public:
     Dispatcher();
     static std::span<const uint64_t> warm_sites();
     bool validate_generation(FexMemory&);
+    ~Dispatcher();
     void fallback(uint64_t pc, uint64_t retired);
     void report_fallbacks(uint64_t frame);
     Block lookup(uint64_t pc) const;

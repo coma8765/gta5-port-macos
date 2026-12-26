@@ -40,6 +40,12 @@ A direct service call can reuse its verified immutable CALL and PLT bytes for th
 
 `ARM_NATIVE_THREADS` reports worker creations, handoffs and GPU-owner exceptions. `ARM_WARM` reports startup compilation included in the first cumulative `FEX_COMPILE` sample. Only add preparation wall time less overlapping compiler time. Detailed runs also give `ARM_RESIDUAL` for the top twelve fallback sites per frame, `ARM_CALLSITE` for up to 32 sites ranked by call count (frame, PC, calls, zero-retirement calls, retirements, native entry present), and `ARM_SERVICE` grouped by service and operation. Detailed mode also emits cumulative ARM_LINKS with the sequence, specialized frame entries, shared return probes and successful predictions. These records are private diagnostics. Subtract nested engine time before attributing service costs. Use the outer engine interval including handoffs and transitions, then the full retirement-to-retirement frame interval, to evaluate gameplay.
 
+### Private block traces
+
+For a separate diagnostic build, set `-DPS5_ARM_TRACE_FRAME=N` with a positive frame sequence. The default is `OFF`. Frame 1 includes native execution before the first frame report. Use the normal native launch with `PS5_EXPERIMENT_ARM_NATIVE=1`, detailed timing (`PS5_FEX_TIMING=1`) and `PS5_ARM_PRIVATE_TRACE` pointing to a fresh file in a private directory. Keep the trace out of source control and avoid timing comparisons with this build.
+
+The binary input to `--region-trace` contains little-endian 64-bit guest PCs. Each successful block entry contributes one PC, even if a later guard refuses. Zero ends each dispatch with at least one such entry. The limit is 8,000,000 words including delimiters. At the selected frame report, the recorder publishes a complete file with mode 0600 and never replaces an existing destination. Empty, oversized or failed recordings leave guest execution running and report a diagnostic without the path or PCs.
+
 ## Synthetic verification
 
 Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.

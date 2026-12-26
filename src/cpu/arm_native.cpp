@@ -1,4 +1,5 @@
 #include "arm_native.hpp"
+#include "arm_private_trace.hpp"
 #include "guest_integer.hpp"
 #include "arm_fp.hpp"
 #include <algorithm>
@@ -28,6 +29,9 @@ struct Machine {
 
     bool refused{};
     Dispatcher::Links* links{};
+#ifdef PS5_ARM_TRACE_FRAME
+    PrivateTrace* trace{};
+#endif
 
     // Host-only prediction. The guest never supplies a code pointer. A
     // hint belongs to one validated Machine and cannot cross a dispatch.
@@ -56,6 +60,9 @@ struct Machine {
     bool enter(uint64_t start, unsigned bytes, unsigned count) {
         if (left < count || stop - start < bytes || service - start < bytes ||
             std::atomic_ref(cancel).load(std::memory_order_relaxed)) return false;
+#ifdef PS5_ARM_TRACE_FRAME
+        if (trace) trace->record(start);
+#endif
         ++blocks;
         return true;
     }
@@ -171,12 +178,17 @@ struct Machine {
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
 Dispatcher::Dispatcher() : table(std::bit_ceil(std::size(arm_native::entries) * 2)) {
+#ifdef PS5_ARM_TRACE_FRAME
+    trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
+#endif
     for (auto e : arm_native::entries) {
         size_t slot = hash_pc(e.pc) & (table.size()-1);
         while (table[slot].run) slot = (slot+1) & (table.size()-1);
         table[slot] = e;
     }
 }
+
+Dispatcher::~Dispatcher() = default;
 
 Block Dispatcher::lookup(uint64_t pc) const {
     size_t slot = hash_pc(pc) & (table.size()-1);
@@ -225,6 +237,9 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
     std::fprintf(stderr, "ARM_LINKS %llu %llu %llu %llu\n",
                  frame, links.frames, links.returns, links.hits);
     residuals.clear();
+#ifdef PS5_ARM_TRACE_FRAME
+    if (trace) trace->boundary(frame);
+#endif
 }
 
 std::span<const uint64_t> Dispatcher::warm_sites() {
@@ -267,6 +282,9 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
     if (trace_links) m.links = &links;
+#ifdef PS5_ARM_TRACE_FRAME
+    if (trace_links && trace && trace->active()) m.trace = trace.get();
+#endif
     do {
         const auto before = m.left;
         b(m);
@@ -275,6 +293,9 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
         // are compulsory tail calls, including backward branches.
         b = lookup(m.pc);
     } while (b);
+#ifdef PS5_ARM_TRACE_FRAME
+    if (m.trace && m.blocks) m.trace->record(0);
+#endif
     blocks += m.blocks;
     pc = m.pc;
     flags = m.flags;
