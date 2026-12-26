@@ -3410,6 +3410,11 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             auto overlaps = [&](Address base,size_t bytes) {
                 return bytes && (base < r.address ? r.address-base < bytes : base-r.address < r.data.size());
             };
+            // Query draws cannot write DB. The depth attachment is a separate
+            // private view of the validated expanded bytes. Pixel sampling
+            // may use those same immutable guest rows, never the metadata.
+            if (query && r.address == gbuffer.plan.depth.depth.address &&
+                r.data.size() == gbuffer.plan.depth.depth.bytes) return false;
             if (geometry || query) return gbuffer.active(overlaps);
             if (mesh) {
                 for (const auto& t : layered.plan.targets)

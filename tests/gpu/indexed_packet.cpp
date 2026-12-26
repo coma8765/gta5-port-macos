@@ -122,6 +122,15 @@ void indexed_occlusion() {
     auto invalid = [&](const Words& bad) {
         reject([&] { plan_indexed_segments({bad,{}},base,uma); });
     };
+    auto presented = w;
+    presented.insert(presented.end(),{0xc0021018,1,0,0});
+    presented.insert(presented.end(),draw.begin(),draw.end());
+    presented.insert(presented.end(),{0xc004105c,1,0,1,13,0,
+        0xc0064900,0x528,0x42000000,0x500000,0,9,0,0});
+    try {
+        (void)plan_indexed_segments({presented,{}},base,uma);
+        throw std::runtime_error("accepted presented indexed query");
+    } catch (const Error& e) { check(std::string_view(e.reason) == "unsupported_indexed_query_flip"); }
     auto child = w;
     child.insert(child.end(),draw.begin(),draw.end());
     constexpr Word next = 0x400000;

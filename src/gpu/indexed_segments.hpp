@@ -276,6 +276,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             } else if (h == 0xc0021018) {
                 flush(i);
                 if (plan.wait || !words[i+1] || words[i+3]) throw Error{"invalid_rendering_wait",total+i};
+                if (!plan.queries.empty()) throw Error{"unsupported_indexed_query_flip",total+i};
                 plan.wait = RenderingWaitRequest{total+i,words[i+1],words[i+2]};
                 before_wait = plan.draws;
             } else if (h == 0xc0022000) {

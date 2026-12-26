@@ -31,8 +31,15 @@ inline std::set<Address> reserve_indexed_queries(const IndexedSegments& plan, st
     for (const auto& q : plan.queries) {
         check_resource_range(q.address,264);
         auto claim = [&](Address address,size_t size) {
-            auto it = std::ranges::find(memory,address,&Snapshot::address);
-            if (it == memory.end() || it->data.size() != size || !destinations.insert(address).second)
+            bool found = false;
+            for (const auto& r : memory) {
+                if (r.address < address ? address-r.address >= r.data.size() : r.address-address >= size)
+                    continue;
+                if (found || r.address != address || r.data.size() != size)
+                    throw Error{"invalid_indexed_query_range",q.offset,address,size};
+                found = true;
+            }
+            if (!found || !destinations.insert(address).second)
                 throw Error{"invalid_indexed_query_range",q.offset,address,size};
             plan.check_guard_write(address,size,q.offset);
         };
