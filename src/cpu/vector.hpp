@@ -361,6 +361,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool wrapping = map == 1 && pp == 1 &&
         ((opcode >= 0xf8 && opcode <= 0xfe) || opcode == 0xd4);
     const bool unpack_low_ps = map == 1 && ((!pp && opcode == 0x14) || (pp == 1 && opcode == 0x62));
+    const bool unpack_high = map == 1 && pp == 1 && opcode == 0x6a;
+    const bool sad_bytes = map == 1 && pp == 1 && opcode == 0xf6;
     const bool or_ps = map == 1 && pp <= 1 && opcode == 0x56;
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
     const bool test_signs = map == 2 && (opcode == 0x0e || opcode == 0x0f);
@@ -443,7 +445,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
-        !minmax && !multiply_low && !horizontal_add && !unpack_low_ps && !variable_shift && !shared_shift &&
+        !minmax && !multiply_low && !horizontal_add && !unpack_low_ps && !unpack_high && !sad_bytes && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
         !shuffle_bytes && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
@@ -525,8 +527,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         if (scalar_memory_move) length = pp == 2 ? 4 : 8;
         kind = streaming_store || opcode == 0x7f || opcode == 0x11 || opcode == 0x29 ? Kind::store : Kind::load;
-    } else if (unpack_low_ps) {
-        kind = Kind::unpack_low;
+    } else if (unpack_low_ps || unpack_high) {
+        kind = unpack_high ? Kind::unpack_high : Kind::unpack_low;
+    } else if (sad_bytes) {
+        kind = Kind::sad_bytes;
     } else if (map == 1 && pp == 0 && opcode == 0x13 && !direct) {
         if (lhs || wide) return {};
         kind = Kind::store; // VMOVLPS m64, xmm
@@ -837,7 +841,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if (unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -1435,7 +1439,18 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
 #endif
         for (unsigned i = 0; i < length / 4; ++i) {
             switch (kind) {
-            case Kind::unpack_low: value[i] = (i & 1 ? rhs : x)[(i & ~3u) + (i % 4) / 2]; break;
+            case Kind::unpack_low:
+            case Kind::unpack_high:
+                value[i] = (i & 1 ? rhs : x)[(i & ~3u) + (unpack_high ? 2 : 0) + (i % 4) / 2];
+                break;
+            case Kind::sad_bytes:
+                // One unsigned sum per eight bytes. The remaining bits
+                // of each qword and any inactive upper lane stay zero.
+                for (unsigned shift = 0; shift < 32; shift += 8) {
+                    const auto a = (x[i] >> shift) & 255, b = (rhs[i] >> shift) & 255;
+                    value[i & ~1u] += a > b ? a-b : b-a;
+                }
+                break;
             case Kind::xor_bits: value[i] = x[i] ^ rhs[i]; break;
             case Kind::equal: value[i] = x[i] == rhs[i] ? UINT32_MAX : 0; break;
             case Kind::equal_bytes: {

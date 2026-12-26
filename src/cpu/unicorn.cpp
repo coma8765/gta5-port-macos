@@ -710,6 +710,7 @@ private:
             switch (opcode) {
             case 0x2c: return (op[prefix - 1] & 3) == 3; // VCVTTSD2SI
             case 0x14: return (op[prefix - 1] & 3) == 0; // VUNPCKLPS
+            case 0x6a: case 0xf6: return (op[prefix - 1] & 3) == 1; // VPUNPCKHDQ / VPSADBW
             case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
             case 0xda: case 0xde: case 0xea: case 0xee: return (op[prefix - 1] & 3) == 1; // VPMIN/MAXUB/SW
             case 0xf8: case 0xf9: case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBB/W/Q
