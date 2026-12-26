@@ -312,6 +312,8 @@ std::array<std::uint8_t, 8> export_mappings(const auto& draw, bool indexed = fal
         // Case 1: single R8_UNORM maps red to red only for SWAP zero.
         const bool known = (indexed && format == 1u && number == 0u) ||
                            (indexed && format == 6u && number == 7u) ||
+                           // State.cpp DecodeColorFormatRaw case 14, RGBA32_FLOAT.
+                           (indexed && format == 14u && number == 7u && slot_export == 9u) ||
                            (format == 10u && number == 0u) ||
                            (format == 5u && number == 7u) ||
                            (format == 12u && number == 7u);
