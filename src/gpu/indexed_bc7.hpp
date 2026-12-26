@@ -5,6 +5,17 @@
 #include <cstring>
 
 namespace ps5::gpu {
+inline Word standard_bc16_offset(Word x, Word y) {
+    // TextureDetile.comp standardOffset + standard64Extra at
+    // 16 bytes per element. The first 4x4 blocks are column-major.
+    Word offset = ((y & 3) << 4) | ((x & 3) << 6);
+    for (Word i = 2; i < 6; ++i) {
+        const Word pair = ((y >> i) & 1) | (((x >> i) & 1) << 1);
+        offset |= pair << (4 + 2*i);
+    }
+    return offset;
+}
+
 struct IndexedBC7 {
     Word width, height, layers;
     bool srgb;
@@ -37,13 +48,7 @@ inline IndexedBC7 indexed_bc7(std::span<const Word> d, std::span<const Snapshot>
         for (Word y = 0; y < rows; ++y)
             for (Word x = 0; x < columns; ++x) {
                 const auto tile = (size_t(layer) * tile_rows + y / 64) * pitch + x / 64;
-                // TextureDetile.comp standardOffset + standard64Extra at
-                // 16 bytes per element. The first 4x4 blocks are column-major.
-                Word offset = ((y & 3) << 4) | ((x & 3) << 6);
-                for (Word i = 2; i < 6; ++i) {
-                    const Word pair = ((y >> i) & 1) | (((x >> i) & 1) << 1);
-                    offset |= pair << (4 + 2*i);
-                }
+                const auto offset = standard_bc16_offset(x,y);
                 std::memcpy(image.linear.data()+dst,tiled.data()+tile*65536+offset,16);
                 dst += 16;
             }
