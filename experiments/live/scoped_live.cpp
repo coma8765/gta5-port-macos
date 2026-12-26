@@ -950,7 +950,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         if (!record(*words)) continue;
                     } else value = operation(engine, regs);
                 } else if (pc == user_trap + 218 && nid == compute_list_nid)
-                    value = scoped_sh_pairs(engine, regs);
+                    value = scoped_sh_pairs(engine, regs, stack);
                 else if (pc == user_trap + 170 && nid == prim_nid)
                     value = scoped_prim(engine, nid, regs, stack);
                 else if (pc == user_trap + 178 && nid == interpolant_nid)
@@ -960,7 +960,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 else if (pc == user_trap + 156 && nid == set_flip_nid)
                     value = video.record_flip(engine, regs, stack);
                 else if (pc == user_trap + 224 && nid == wait_safe_nid)
-                    value = video.record_wait(engine, regs);
+                    value = video.record_wait(engine, regs, stack);
                 else if (pc == user_trap + 182 && nid == payload_nid)
                     value = scoped_payload(engine, regs);
                 else if (pc == user_trap + 198 && nid == event_write_nid) {
@@ -979,7 +979,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 else if (pc == user_trap + 212 && nid == patch_release_nid)
                     value = scoped_patch_release(engine, regs);
                 else if (pc == user_trap + 214 && nid == acquire_nid) {
-                    value = agc_acquire_standalone(engine, regs);
+                    value = scoped_acquire_mem(engine, regs, stack);
                     ++progress.acquire_packets;
                 } else throw std::runtime_error("unsupported_scoped_service");
             } else if (b.required.module && scoped_ajm_call(pc, *b.required.module, nid)) {
