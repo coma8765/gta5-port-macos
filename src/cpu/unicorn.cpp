@@ -587,6 +587,7 @@ private:
         case 2:
             switch (opcode) {
             case 0x2c: case 0x2e: return (op[2] & 3) == 1; // VMASKMOVPS
+            case 0x8c: case 0x8e: return (op[2] & 0x83) == 1; // VPMASKMOVD
             case 0x00: case 0x0c: case 0x0d: case 0x13: case 0x16: case 0x18: case 0x19: case 0x1a: case 0x29: case 0x2b:
             case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
             case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
@@ -602,7 +603,8 @@ private:
                 return false;
             }
         case 3:
-            return opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
+            return opcode == 0x06 || opcode == 0x46 || // VPERM2F128 / VPERM2I128
+                   opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
                    opcode == 0x18 || opcode == 0x19 || opcode == 0x1d || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
                    opcode == 0x17 || opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
         default:
