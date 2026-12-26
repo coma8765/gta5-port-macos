@@ -26,6 +26,7 @@ class IndexedPack(unittest.TestCase):
         self.argv = [str(self.capture), str(self.output), "--sha256", self.sha, "--count", "2",
                      "--first-draw", tool, "--spirv-val", tool, "--translate-stage", tool]
         self.calls = []
+        self.compilers = []
         self.ranges = None
         self.bad_draw = {}
         self.mesh = False
@@ -46,12 +47,7 @@ class IndexedPack(unittest.TestCase):
         self.argv[self.argv.index("--sha256") + 1] = self.sha
         self.argv.extend(["--ranges", str(self.ranges)])
 
-    def tool(self, cmd, *, cwd, env, stdin, check):
-        self.assertTrue(check)
-        self.assertEqual(stdin, subprocess.DEVNULL)
-        self.assertEqual(env["ANYPS5_NO_SHADER_CACHE"], "1")
-        self.assertEqual(cwd.stat().st_mode & 0o777, 0o700)
-        self.assertFalse(self.output.exists())
+    def emit_member(self, cmd, cwd):
         if cmd[1] in ("--indexed-pair", "--indexed-stream-pair"):
             if self.ranges is None:
                 _, flag, snapshot, ordinal, pair = cmd
@@ -106,6 +102,36 @@ class IndexedPack(unittest.TestCase):
             if self.fault in ("capture_sha256", "spirv_sha256"):
                 module[self.fault] = "0" * 64
             (grid / "compute.json").write_text(json.dumps(module))
+
+    def tool(self, cmd, *, cwd, env, stdin, check):
+        self.assertTrue(check)
+        self.assertEqual(stdin, subprocess.DEVNULL)
+        self.assertEqual(env["ANYPS5_NO_SHADER_CACHE"], "1")
+        self.assertEqual(cwd.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(self.output.exists())
+        if cmd[1] == "--indexed-stream-batch":
+            tool, flag, snapshot, ranges, draws, grids, target = cmd
+            self.compilers.append(flag)
+            self.assertEqual(tool, Path(self.argv[self.argv.index("--first-draw") + 1]))
+            self.assertEqual((draws, grids), ("2", "1"))
+            self.assertEqual(target.parent, cwd)
+            self.assertFalse(target.exists())
+            target.mkdir()
+            for role, count in (("pair", draws), ("grid", grids)):
+                for i in range(int(count)):
+                    member = target / f"{role}{i}"
+                    if self.fault == "missing_member" and role == "grid":
+                        continue
+                    self.emit_member((tool, "--indexed-stream-" + role, snapshot, ranges,
+                                      str(i), member), cwd)
+            if self.fault == "extra_member":
+                (target / "pair2").mkdir()
+            if self.fault == "linked_member":
+                grid = target / "grid0"
+                grid.symlink_to(grid.rename(cwd / "other"), target_is_directory=True)
+        elif cmd[1] in ("--indexed-pair", "--indexed-stream-pair", "--indexed-stream-grid"):
+            self.compilers.append(cmd[1])
+            self.emit_member(cmd, cwd)
         elif cmd[1] == "--target-env":
             _, _, target, spv = cmd
             self.assertEqual(target, "vulkan1.2" if self.mesh and spv.parent.name == "pair0" else "vulkan1.1")
@@ -177,6 +203,47 @@ class IndexedPack(unittest.TestCase):
             self.assertEqual(set(manifest), {"compute.json", "compute.spv", "compute.metal", "compute.abi.json"})
             for name, sha in manifest.items():
                 self.assertEqual(indexed_pack.digest(grid / name), sha)
+
+    def test_batch_stream(self):
+        self.stream()
+        self.mesh = True
+        argv = self.argv + ["--grid-count", "1"]
+        indexed_pack.main(argv)
+        self.assertEqual(self.compilers, ["--indexed-stream-pair"] * 2 + ["--indexed-stream-grid"])
+        baseline = self.output.rename(self.root / "serial")
+        expected = [event for event in self.calls if not event.startswith("pair")]
+        self.calls.clear()
+        self.compilers.clear()
+        indexed_pack.main(argv + ["--batch-stream"])
+        self.assertEqual(self.compilers, ["--indexed-stream-batch"])
+        self.assertEqual([event for event in self.calls if not event.startswith("pair")], expected)
+
+        def files(root):
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        self.assertEqual(files(self.output), files(baseline))
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o700)
+
+    def test_batch_flag_preserves_plain_frames(self):
+        self.argv.append("--batch-stream")
+        self.check_success()
+        self.assertEqual(self.compilers, ["--indexed-pair"] * 2)
+
+    def test_batch_rollback(self):
+        self.stream()
+        self.failed(self.argv + ["--grid-count", "4097", "--batch-stream"])
+        self.assertFalse(self.compilers)
+        argv = self.argv + ["--grid-count", "1", "--batch-stream"]
+        for fault in ("missing_member", "extra_member", "linked_member", "ordinal",
+                      "translate", "frame", "ranges"):
+            with self.subTest(fault=fault):
+                self.compilers.clear()
+                self.fault = fault
+                self.bad_grid = {"ordinal": 1} if fault == "ordinal" else {}
+                self.failed(argv)
+                self.assertEqual(self.compilers, ["--indexed-stream-batch"])
+                self.assertFalse(self.output.exists())
+                self.assertEqual(indexed_pack.capture_digest(self.capture, self.ranges), self.sha)
 
     def test_grid_image_namespace(self):
         declarations = [dict(kind=4, binding=4, set=0, image_shape=2, count=2),

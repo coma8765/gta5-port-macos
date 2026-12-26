@@ -54,7 +54,7 @@ def export(args, request):
     indexed_pack.pack(argparse.Namespace(
         capture=frame, ranges=ranges, sha256=request.name, output=args.store / request.name,
         count=draws, grid_count=grids, first_draw=args.first_draw, spirv_val=args.spirv_val,
-        translate_stage=args.translate_stage))
+        translate_stage=args.translate_stage, batch_stream=args.batch_stream))
 
 
 def serve(args):
@@ -102,6 +102,8 @@ def main(argv=None):
         parser.add_argument(flag, type=Path, required=True)
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--idle-timeout", type=float, default=60)
+    parser.add_argument("--batch-stream", action="store_true",
+                        help="compile extended input with a single first_draw invocation")
     args = parser.parse_args(argv)
     if args.limit < 1 or not math.isfinite(args.idle_timeout) or args.idle_timeout <= 0:
         parser.error("expected positive limit and finite positive idle timeout")

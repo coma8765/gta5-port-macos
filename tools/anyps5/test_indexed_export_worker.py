@@ -1,6 +1,7 @@
 import contextlib
 import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -33,7 +34,10 @@ class IndexedExport(unittest.TestCase):
         self.assertFalse((args.capture.parent / "export.ready").exists())
         self.assertEqual(indexed_pack.capture_digest(snapshot, ranges), args.sha256)
         self.calls.append((args.sha256, folder.name, ordinal))
-        folder.mkdir()
+        if args.batch_stream and ranges is not None:
+            self.assertTrue(folder.is_dir())
+        else:
+            folder.mkdir()
 
     def request(self, counts=b"1 0\n", extended=False):
         self.requests.mkdir(mode=0o700, exist_ok=True)
@@ -66,6 +70,54 @@ class IndexedExport(unittest.TestCase):
             self.assertFalse((item / "export.failed").exists())
             self.assertTrue((self.store / item.name / "pair0").is_dir())
         self.assertTrue((self.store / b.name / "grid0").is_dir())
+
+    def batch(self, counts, expected):
+        plain = self.request()
+        item = self.request(counts, True)
+
+        def emit(cmd, *, cwd, **kwargs):
+            tool, flag, frame, ranges, draws, grids, target = cmd
+            self.assertEqual(tool, Path(self.argv[self.argv.index("--first-draw") + 1]))
+            self.assertEqual(flag, "--indexed-stream-batch")
+            self.assertEqual(f"{draws} {grids}\n".encode(), counts)
+            self.assertEqual(indexed_pack.capture_digest(frame, ranges), item.name)
+            self.assertEqual((frame.parent, ranges.parent, target.parent), (cwd, cwd, cwd))
+            self.assertFalse((item / "export.ready").exists())
+            self.assertFalse((self.store / item.name).exists())
+            target.mkdir()
+            for name in expected:
+                (target / name).mkdir()
+
+        with patch.object(indexed_pack.subprocess, "run", side_effect=emit) as action:
+            worker.main(self.argv + ["--batch-stream", "--limit", "2"])
+        action.assert_called_once()
+        self.assertCountEqual(self.calls, [(plain.name, "pair0", 0)] +
+                              [(item.name, name, int(name[4:])) for name in expected])
+        self.assertEqual({p.name for p in (self.store / item.name).iterdir()}, set(expected))
+        for request in (plain, item):
+            self.assertTrue((request / "export.ready").is_file())
+            self.assertFalse((request / "export.failed").exists())
+
+    def test_batch_draws(self):
+        self.batch(b"1 0\n", ["pair0"])
+
+    def test_batch_grids(self):
+        self.batch(b"0 1\n", ["grid0"])
+
+    def test_batch_mixed(self):
+        self.batch(b"2 1\n", ["pair0", "pair1", "grid0"])
+
+    def test_batch_failure(self):
+        item = self.request(b"2 1\n", True)
+        self.argv.append("--batch-stream")
+        with patch.object(indexed_pack.subprocess, "run",
+                          side_effect=subprocess.CalledProcessError(1, "first_draw")) as action:
+            self.reject()
+        action.assert_called_once()
+        self.assertEqual(action.call_args.args[0][1], "--indexed-stream-batch")
+        self.assertEqual((item / "export.failed").stat().st_mode & 0o777, 0o600)
+        self.assertFalse((item / "export.ready").exists())
+        self.assertFalse((self.store / item.name).exists())
 
     def test_wait_for_publication(self):
         def publish(_):

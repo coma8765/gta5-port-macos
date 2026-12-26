@@ -150,7 +150,7 @@ def check_fragment_activity(module):
 def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
     if ranges is None:
         run(args.first_draw, "--indexed-pair", snapshot, str(ordinal), pair)
-    else:
+    elif not getattr(args, "batch_stream", False):
         run(args.first_draw, "--indexed-stream-pair", snapshot, ranges, str(ordinal), pair)
     if pair.is_symlink() or not pair.is_dir():
         raise ValueError("invalid compiler output directory")
@@ -336,7 +336,8 @@ def check_grid_images(bindings, resources):
 
 
 def build_grid(run, args, snapshot, grid, ordinal, ranges):
-    run(args.first_draw, "--indexed-stream-grid", snapshot, ranges, str(ordinal), grid)
+    if not getattr(args, "batch_stream", False):
+        run(args.first_draw, "--indexed-stream-grid", snapshot, ranges, str(ordinal), grid)
     if grid.is_symlink() or not grid.is_dir():
         raise ValueError("invalid grid compiler output directory")
     spv = artifact(grid / "compute.spv")
@@ -395,12 +396,23 @@ def pack(args):
         if capture_digest(snapshot, ranges) != args.sha256:
             raise ValueError("capture SHA-256 mismatch")
         result = work / "result"
-        result.mkdir(mode=0o700)
         env = dict(os.environ, ANYPS5_NO_SHADER_CACHE="1", ANYPS5_SHADER_CACHE_DIR=str(work / "cache"))
 
         def run(*command):
             subprocess.run(command, cwd=work, env=env, stdin=subprocess.DEVNULL, check=True)
 
+        if ranges is not None and getattr(args, "batch_stream", False):
+            if max(args.count, args.grid_count) > 4096:
+                raise ValueError("invalid indexed batch count")
+            run(args.first_draw, "--indexed-stream-batch", snapshot, ranges,
+                str(args.count), str(args.grid_count), result)
+            expected = {f"pair{i}" for i in range(args.count)} | {f"grid{i}" for i in range(args.grid_count)}
+            if (result.is_symlink() or not result.is_dir() or
+                    {entry.name for entry in result.iterdir()} != expected):
+                raise ValueError("invalid indexed batch members")
+            result.chmod(0o700)
+        else:
+            result.mkdir(mode=0o700)
         for ordinal in range(args.count):
             build_pair(run, args, snapshot, result / f"pair{ordinal}", ordinal, ranges)
         for ordinal in range(args.grid_count):
@@ -424,6 +436,8 @@ def main(argv=None):
     parser.add_argument("--grid-count", type=int, default=0, help="compute dispatch prefix length")
     for flag in ("--first-draw", "--spirv-val", "--translate-stage"):
         parser.add_argument(flag, required=True, type=Path, help="absolute path to trusted host tool")
+    parser.add_argument("--batch-stream", action="store_true",
+                        help="compile extended input with a single first_draw invocation")
     args = parser.parse_args(argv)
     try:
         pack(args)

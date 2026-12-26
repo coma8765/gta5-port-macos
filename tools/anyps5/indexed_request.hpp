@@ -349,13 +349,23 @@ int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion
 }
 
 int run_indexed_pair(const char* path, std::string_view selection, const char* pair_dir,
-                     const char* ranges_path = nullptr, bool compute = false) {
-    std::size_t ordinal{};
-    const auto end = selection.data() + selection.size();
-    const auto parsed = std::from_chars(selection.data(), end, ordinal);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) throw std::runtime_error("invalid_indexed_draw_ordinal");
-    const std::filesystem::path dir(pair_dir);
-    if (std::filesystem::exists(dir)) throw std::runtime_error("pair_output_directory_exists");
+                     const char* ranges_path = nullptr, bool compute = false,
+                     const char* batch_grids = nullptr) {
+    auto parse = [](std::string_view text) {
+        std::size_t value{};
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(),end,value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            throw std::runtime_error("invalid_indexed_draw_ordinal");
+        return value;
+    };
+    const auto requested = parse(selection);
+    const auto grids = batch_grids ? parse(batch_grids) : 0;
+    if (batch_grids && (!ranges_path || compute || (!requested && !grids) ||
+                        requested > 4096 || grids > 4096))
+        throw std::runtime_error("invalid_indexed_batch_count");
+    const std::filesystem::path output(pair_dir);
+    if (std::filesystem::exists(output)) throw std::runtime_error("pair_output_directory_exists");
     const auto bytes = read_file(path);
     auto capture = ps5::gpu::decode_submission(bytes);
     ps5::gpu::validate_submission(capture);
@@ -388,16 +398,10 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         auto queue = ps5::gpu::CommandReducer{}.reduce_indexed(input, address);
         plan.segments.push_back({address, 0, std::move(queue), input.words.size(), input.words.size()});
     }
-    // Ordinals span the chain, but packet offsets stay local to their physical segment.
-    std::size_t n = 0;
-    for (const auto& segment : plan.segments) for (const auto& event : segment.queue.steps) {
-        if (compute) {
-            const auto* grid = std::get_if<ps5::gpu::GridStep>(&event);
-            if (!grid || n++ != ordinal) continue;
-            return export_grid(capture, memory, hash, dir, segment.address, *grid, ordinal);
-        }
-        const auto* draw = std::get_if<ps5::gpu::IndexedDrawStep>(&event);
-        if (!draw || n++ != ordinal) continue;
+    // All borrowed ranges and register states stay alive throughout this
+    // synchronous export. Linked programs and their SGPR spans are draw-local.
+    auto export_draw = [&](const auto& segment, const ps5::gpu::IndexedDrawStep* draw,
+                           size_t ordinal, const std::filesystem::path& dir) {
         const auto& packet = draw->indices;
         auto reg = [&](Word key) { return ps5::gpu::register_value(draw->registers, key); };
         const auto base = reg(0xc24a);
@@ -491,8 +495,38 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         std::printf("mode=%s ordinal=%zu packet_word_offset=%zu index_count=%u index_width=%u compile_success=1\n",
                     ranges_path ? "indexed_stream_pair" : "indexed_pair",
                     ordinal, packet.draw_offset, packet.count, packet.width);
-        return 0;
+    };
+    // Ordinals span the chain, but packet offsets stay local to each segment.
+    if (batch_grids) {
+        size_t dispatches = 0;
+        for (const auto& segment : plan.segments)
+            for (const auto& event : segment.queue.steps)
+                dispatches += std::holds_alternative<ps5::gpu::GridStep>(event);
+        if (requested > plan.draws) throw std::runtime_error("indexed_draw_ordinal_out_of_range");
+        if (grids > dispatches) throw std::runtime_error("grid_ordinal_out_of_range");
+        if (!std::filesystem::create_directory(output))
+            throw std::runtime_error("cannot_create_batch_output_directory");
     }
-    throw std::runtime_error(compute ? "grid_ordinal_out_of_range" : "indexed_draw_ordinal_out_of_range");
+    size_t draws_seen = 0, grids_seen = 0;
+    for (const auto& segment : plan.segments) for (const auto& event : segment.queue.steps) {
+        if (const auto* grid = std::get_if<ps5::gpu::GridStep>(&event)) {
+            const auto i = grids_seen++;
+            if (batch_grids && i < grids)
+                export_grid(capture,memory,hash,output/("grid"+std::to_string(i)),segment.address,*grid,i);
+            else if (!batch_grids && compute && i == requested)
+                return export_grid(capture,memory,hash,output,segment.address,*grid,i);
+        } else if (const auto* draw = std::get_if<ps5::gpu::IndexedDrawStep>(&event)) {
+            const auto i = draws_seen++;
+            if (batch_grids && i < requested)
+                export_draw(segment,draw,i,output/("pair"+std::to_string(i)));
+            else if (!batch_grids && !compute && i == requested) {
+                export_draw(segment,draw,i,output);
+                return 0;
+            }
+        }
+    }
+    if (batch_grids && draws_seen >= requested && grids_seen >= grids) return 0;
+    throw std::runtime_error(compute || grids_seen < grids ? "grid_ordinal_out_of_range" :
+                                                        "indexed_draw_ordinal_out_of_range");
 }
 }

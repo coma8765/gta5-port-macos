@@ -68,6 +68,19 @@ order. Each stage records the segment address, local packet offset and
 global ordinal. Missing ranges, ambiguous aliases and truncated inputs
 are rejected before compilation.
 
+To compile multiple draws and grids from one extended capture, pass
+`--batch-stream` to `indexed_pack.py` or `indexed_export_worker.py`. Both
+use `first_draw --indexed-stream-batch FRAME.ps5s ranges.bin DRAW_COUNT GRID_COUNT NEW_DIRECTORY`.
+Rebuild the host compiler before enabling this option. The adapter decodes
+the capture once and exports the requested prefixes in queue order with
+independent zero-based draw and grid ordinals. Each count may be 0–4096
+and at least one must be positive. Standalone frames keep single-pair export.
+
+The raw compiler writes into a new staging directory. Use the Python tools
+for publication. They check the exact member set, validate each module,
+translate it and check its reflection before publishing the whole pack.
+A failed batch never retries through the single-ordinal compiler.
+
 For a compute dispatch in the same stream use
 `first_draw --indexed-stream-grid FRAME.ps5s ranges.bin GRID_ORDINAL NEW_DIRECTORY`.
 The zero-based ordinal counts dispatches only. The adapter requires direct

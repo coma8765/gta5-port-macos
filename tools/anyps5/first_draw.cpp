@@ -775,17 +775,19 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 
 int main(int argc, char** argv) {
     const bool indexed_mode = argc == 5 && std::string_view(argv[1]) == "--indexed-pair";
+    const bool batch_mode = argc == 7 && std::string_view(argv[1]) == "--indexed-stream-batch";
     const bool grid_mode = argc == 6 && std::string_view(argv[1]) == "--indexed-stream-grid";
     const bool stream_mode = argc == 6 && std::string_view(argv[1]) == "--indexed-stream-pair";
     const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
-    const char* path = compile_mode || frame_mode || indexed_mode || stream_mode || grid_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
+    const char* path = compile_mode || frame_mode || indexed_mode || stream_mode || grid_mode || batch_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s DRAW_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-pair CAPTURE.ps5s RANGES.bin DRAW_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-grid CAPTURE.ps5s RANGES.bin GRID_ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
+        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s DRAW_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-pair CAPTURE.ps5s RANGES.bin DRAW_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-grid CAPTURE.ps5s RANGES.bin GRID_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-batch CAPTURE.ps5s RANGES.bin DRAW_COUNT GRID_COUNT NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {
+        if (batch_mode) return run_indexed_pair(path,argv[4],argv[6],argv[3],false,argv[5]);
         if (stream_mode || grid_mode) return run_indexed_pair(path, argv[4], argv[5], argv[3], grid_mode);
         if (indexed_mode) return run_indexed_pair(path, argv[3], argv[4]);
         if (frame_mode) return run_frame(path, argv[3]);
