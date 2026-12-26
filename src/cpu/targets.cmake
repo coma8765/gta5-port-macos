@@ -134,6 +134,11 @@ if(BUILD_TESTING)
     ps5_sign_cpu(f16c_test)
     add_test(NAME cpu.f16c COMMAND f16c_test)
     set_tests_properties(cpu.f16c PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+    add_executable(permil_test tests/cpu/permil.cpp)
+    target_link_libraries(permil_test PRIVATE ps5_cpu)
+    ps5_sign_cpu(permil_test)
+    add_test(NAME cpu.permil COMMAND permil_test)
+    set_tests_properties(cpu.permil PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
     add_executable(cpu_test tests/cpu/test.cpp)
     target_link_libraries(cpu_test PRIVATE ps5_cpu)
     ps5_sign_cpu(cpu_test)
@@ -543,8 +548,9 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.continuous_broadcast128 COMMAND broadcast128_test --fex)
             add_test(NAME cpu.continuous_word_shuffle COMMAND word_shuffle_test --fex)
             add_test(NAME cpu.continuous_f16c COMMAND f16c_test --fex)
+            add_test(NAME cpu.continuous_permil COMMAND permil_test --fex)
             set_tests_properties(cpu.continuous_broadcast128 cpu.continuous_word_shuffle
-                cpu.continuous_f16c
+                cpu.continuous_f16c cpu.continuous_permil
                 PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
                 ENVIRONMENT "PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_FEX_MULTIBLOCK=1")
             ps5_continuous_case(fex_bmishift)

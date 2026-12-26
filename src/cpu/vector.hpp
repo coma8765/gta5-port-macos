@@ -350,7 +350,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
     const bool test_bits = map == 2 && pp == 1 && opcode == 0x17;
     const bool extend_q = map == 2 && pp == 1 && (opcode == 0x22 || opcode == 0x34);
-    const bool horizontal = map == 1 && pp == 1 && opcode == 0x7c;
+    const bool horizontal = map == 1 && (pp == 1 || pp == 3) && opcode == 0x7c;
+    const bool lane_permute = map == 2 && (opcode == 0x0c || opcode == 0x0d);
+    if (lane_permute && (pp != 1 || w)) return {};
     const bool scoped_convert = scoped_vdivss && map == 1 && pp == 2 && !w && !wide && opcode == 0x2a;
     if ((extend_q || test_bits) && lhs) return {};
     const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
@@ -414,7 +416,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x2c || opcode == 0x2e || (!w && (opcode == 0x8c || opcode == 0x8e)));
     if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
     if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
-        !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !scoped_convert &&
+        !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !lane_permute && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
@@ -475,7 +477,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 4;
     } else if (or_ps) {
         kind = Kind::bit_or;
-    } else if (reciprocal || mask_move || sign_bytes || test_bits || horizontal) {
+    } else if (reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute) {
         kind = Kind::load;
     } else if (scalar_binary || scalar_double) {
         kind = Kind::float_lanes;
@@ -794,9 +796,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const auto status = store ? memory.write(address, data) : memory.read(address, data);
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
-            // Scalar moves used to go through Unicorn. Preserve its report
-            // of the first inaccessible page for a split scalar operand.
-            if (scalar_memory_move || to_half || from_half) {
+            // Report the first inaccessible page for split operands.
+            if (scalar_memory_move || to_half || from_half || lane_permute || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -823,6 +824,38 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if ((status & ~0x807fu) != 0x1f80) return {0, {}, "unsupported_vcvtsi2ss_mxcsr"};
         const auto original = status;
         value[0] = detail::dword_to_binary32(rhs[0], status);
+        if (!commit_scalar(value.data(), status, original)) return {};
+        return {next};
+    }
+    if (lane_permute) {
+        Vector source{};
+        if (!read(UC_X86_REG_YMM0 + lhs, source)) return {};
+        // Variable VPERMILPS/PD never select across 128-bit lane boundaries.
+        // Each PD control qword uses bit 1 to select an aligned pair of dwords.
+        const unsigned step = opcode == 0x0c ? 1 : 2;
+        for (unsigned i = 0; i < length / 4; i += step) {
+            const unsigned index = (i & ~3u) | (rhs[i] & (4 - step));
+            value[i] = source[index];
+            if (step == 2) value[i + 1] = source[index + 1];
+        }
+        if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
+        return {next};
+    }
+    if (horizontal && pp == 3) {
+        // VHADDPS concatenates adjacent sums of the left and right inputs
+        // inside each lane. Reuse VADDPS rounding and exception handling.
+        Vector left{}, even{}, odd{};
+        uint32_t status{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left) || !read(UC_X86_REG_MXCSR, status)) return {};
+        const auto original = status;
+        for (unsigned i = 0; i < length / 4; ++i) {
+            const auto& source = (i & 2) ? rhs : left;
+            const unsigned index = (i & ~3u) | ((i & 1) << 1);
+            even[i] = source[index];
+            odd[i] = source[index + 1];
+        }
+        if (auto reason = detail::packed_float(0x58, 0, 0, even, odd, value, status, accelerated, wide, scoped_vdivss))
+            return {0, {}, reason};
         if (!commit_scalar(value.data(), status, original)) return {};
         return {next};
     }
