@@ -13,6 +13,7 @@
 #include "gpu/indexed_fetch.hpp"
 #include "gpu/indexed_copy_views.hpp"
 #include "gpu/indexed_bgra.hpp"
+#include "gpu/indexed_unorm_array.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
@@ -363,6 +364,12 @@ class Snapshotter {
     }
 
     void storage_image(Words image) {
+        if (gpu::indexed_unorm_array_control(image[3])) {
+            gpu::IndexedUnormArrayLayout layout;
+            try { layout = gpu::indexed_unorm_array_layout(image); }
+            catch (const gpu::Error&) { return missing((pointer(image)<<8) & 0xffffffffffffull,4); }
+            return sampled_plane(layout.address,layout.bytes);
+        }
         if (image[3] == 0xa1b00204) {
             // Capture the original selectors. The normalized writable view
             // may be bound only after the reflected shader is verified.
@@ -576,7 +583,8 @@ class Snapshotter {
                     compute_sample(d.first<8>());
                 else if (d[3]==0xd1b003ac || d[3]==0x9000022c) capture_destination(d.first<8>());
             }
-            if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
+            if (bank == 0xc && gpu::indexed_unorm_array_control(d[3])) storage_image(d);
+            else if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
             else if (bank == 0xc && gpu::indexed_bgra_volume_control(d[3])) bgra_volume(d.first<8>());
             else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
             else if (d[3] == 0x90000fac) linear_image(d);
@@ -632,6 +640,7 @@ class Snapshotter {
                         if (at_word+8 > pixel_words) continue;
                         const auto d = at<8>(state.sh,0xc+at_word);
                         if (d && gpu::indexed_bgra_volume_control((*d)[3])) sampled_bgra_volume_slots |= 1u << at_word;
+                        else if (d && gpu::indexed_unorm_array_control((*d)[3])) storage_image(*d);
                         else if (d && data_control((*d)[3])) data_image(*d);
                     }
                 }

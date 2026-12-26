@@ -1,0 +1,95 @@
+#include "gpu/indexed_unorm_array.hpp"
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5::gpu;
+namespace {
+constexpr Address address = (Address{0xab} << 40) | 0x10000;
+using Descriptor = std::array<Word,8>;
+
+Descriptor descriptor(Word width, Word height, Word layers, bool large, bool rg) {
+    return {Word(address>>8),Word(address>>40)|((rg ? 14u : 7u)<<20)|((width-1)<<30),
+            ((width-1)>>2)|((height-1)<<14), (large ? 0xd0900000u : 0xd0500000u)|(rg ? 0x22cu : 0x204u),
+            layers-1,0x700000,0,0};
+}
+
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("indexed unorm array mismatch");
+}
+
+void reject(std::string_view reason, std::span<const Word> d, std::span<const Snapshot> memory = {}) {
+    try { (void)indexed_unorm_array(d,memory); }
+    catch (const Error& e) { check(e.reason == reason); return; }
+    throw std::runtime_error("invalid indexed unorm array accepted");
+}
+
+void exercise(bool large, bool rg) {
+    const Word bw = large ? 256 : 64, bh = bw/2, width = bw+3, height = bh+1;
+    const Word block = large ? 65536 : 4096;
+    const auto d = descriptor(width,height,2,large,rg);
+    const auto layout = indexed_unorm_array_layout(d);
+    check(indexed_unorm_array_control(d[3]) && layout.address == address &&
+          layout.slice_bytes == block*4 && layout.bytes == block*8);
+
+    // Invert the pinned standard-tile bit ordering from physical byte positions.
+    constexpr std::array<unsigned,8> xb{1,2,3,7,9,11,13,15};
+    constexpr std::array<unsigned,7> yb{4,5,6,8,10,12,14};
+    std::vector<uint8_t> tiled(block*8,0xcc);
+    for (Word t=0; t<8; ++t) {
+        for (Word p=0; p<block; p+=2) {
+            Word x = (t%2)*bw, y = ((t/2)%2)*bh;
+            for (Word i=0; i<xb.size(); ++i) x |= ((p>>xb[i])&1)<<i;
+            for (Word i=0; i<yb.size(); ++i) y |= ((p>>yb[i])&1)<<i;
+            if (x >= width || y >= height) continue;
+            tiled[t*block+p] = uint8_t(x+11*y);
+            tiled[t*block+p+1] = uint8_t(y+3*(x>>8)+71*(t/4));
+        }
+    }
+    const std::array memory{Snapshot{address,tiled}};
+    const auto image = indexed_unorm_array(d,memory);
+    check(image.width == width && image.height == height && image.layers == 2 &&
+          image.rg == rg && image.linear.size() == 4*width*height);
+    size_t pos = 0;
+    for (Word layer=0; layer<2; ++layer)
+        for (Word y=0; y<height; ++y)
+            for (Word x=0; x<width; ++x) {
+                check(image.linear[pos++] == uint8_t(x+11*y));
+                check(image.linear[pos++] == uint8_t(y+3*(x>>8)+71*layer));
+            }
+    const std::array short_memory{Snapshot{address,std::span(tiled).first(tiled.size()-1)}};
+    reject("missing_range",d,short_memory);
+    const std::array aliased{memory[0],Snapshot{address+block,std::span(tiled).first(2)}};
+    reject("overlapping_snapshot",d,aliased);
+    auto invalid = [&](Word slot, Word mask) {
+        auto bad = d;
+        bad[slot] ^= mask;
+        reject("unsupported_indexed_unorm_array",bad);
+    };
+    invalid(1,1u<<8);
+    invalid(1,(7^14)<<20);
+    invalid(2,1u<<12);
+    invalid(3,1);
+    invalid(3,1u<<12);
+    invalid(4,2048);
+    invalid(4,1u<<16);
+    for (Word i=5; i<8; ++i) invalid(i,1);
+    auto bad = d;
+    bad[0] |= 1;
+    reject("invalid_indexed_unorm_array_base",bad);
+    reject("unsupported_indexed_unorm_array",std::span(d).first<7>());
+}
+}
+
+int main() {
+    for (bool rg : {false,true}) {
+        exercise(false,rg);
+        exercise(true,rg);
+        check(indexed_unorm_array_layout(descriptor(1024,1024,12,true,rg)).bytes == 0x1800000);
+        check(indexed_unorm_array_layout(descriptor(64,64,225,false,rg)).bytes == 0x1c2000);
+    }
+    reject("indexed_unorm_array_budget",descriptor(16384,16384,1,true,false));
+    auto high = descriptor(1,1,2,true,false);
+    high[0] = 0xffffff00;
+    high[1] |= 255;
+    reject("buffer_overflow",high);
+}

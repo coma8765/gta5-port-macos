@@ -678,6 +678,21 @@ int main() try {
     second = make({0xc0087600, 0x0c, texture >> 8, 56u << 20, 0,
                    0x90100fac, 1, 0x700000, 0, 0, 0xc0012d00, 3, 2});
     check(capture_resources(*engine, mappings, second, shaders).missing.size() == 1);
+    // Both graphics banks can hold standard two-byte array views. Include
+    // the padded slice extent and reject a mismatched channel selector.
+    for (uint32_t bank : {0x0cu,0x8cu}) {
+        auto array = [&](uint32_t format, uint32_t control, uint32_t layers) {
+            second = make({0xc0087600,bank,texture>>8,0xc0000000u|(format<<20),0xfc00f,
+                           control,layers-1,0x700000,0,0,0xc0012d00,3,2});
+            return capture_resources(*engine,mappings,second,shaders);
+        };
+        check(array(7,0xd0500204,4).missing.empty());
+        verify(texture,32768,61);
+        check(array(14,0xd090022c,2).missing.empty());
+        verify(texture,131072,61);
+        auto bad = array(7,0xd050022c,4);
+        check(bad.missing.size()==1 && bad.missing[0].address==texture && second.resources.empty());
+    }
     // A predicated IB may be skipped. Capture resources in both cases
     // without using the pre-submit value of the GPU predicate to decide.
     constexpr auto ib = base + 1024;
