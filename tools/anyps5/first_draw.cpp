@@ -298,7 +298,7 @@ void write_draw(std::ostream& out, const IndexedSelection& draw) {
 void write_metadata(const char* path, const RecompileResult& result, const auto& draw,
                     const SubmissionCapture& capture, std::string_view capture_hash,
                     const ShaderBinary& binary, const GridActivity* fragment_activity = nullptr,
-                    const MeshActivity* mesh_activity = nullptr) {
+                    const MeshActivity* mesh_activity = nullptr, std::span<const Word> graphics_buffers = {}) {
     const bool fragment = binary.stage == ShaderStage::Fragment;
     const bool compute = binary.stage == ShaderStage::Compute;
     std::ofstream out(path, std::ios::trunc);
@@ -358,6 +358,12 @@ void write_metadata(const char* path, const RecompileResult& result, const auto&
         json_array(out,mesh_activity->buffers,[&](Word bit) { out << (bit ? "true" : "false"); });
         out << R"(,"flat_active":)";
         json_array(out,mesh_activity->flat,[&](Word bit) { out << (bit ? "true" : "false"); });
+    }
+    if (!graphics_buffers.empty()) {
+        if (mesh_activity || (!fragment && binary.stage != ShaderStage::Vertex))
+            throw std::runtime_error("unexpected_graphics_buffer_activity");
+        out << R"(,"buffer_active":)";
+        json_array(out,graphics_buffers,[&](Word bit) { out << (bit ? "true" : "false"); });
     }
     if (fragment_activity) {
         if (!fragment) throw std::runtime_error("unexpected_fragment_activity");

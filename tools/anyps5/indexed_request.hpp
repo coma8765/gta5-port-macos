@@ -207,9 +207,10 @@ std::optional<GridActivity> grid_activity(const ResourceCapture& capture,
 
 // A null Sharp is only a reason to request a control-flow proof. It is
 // never evidence that the corresponding Metal argument is unused.
-bool has_null_sampling_descriptor(const RecompileResult& result) {
+bool has_null_descriptor(const RecompileResult& result, bool buffers) {
     for (const auto& b : result.bindings) {
-        const size_t width = b.role == DescriptorRole::GuestImages ? 8 :
+        const size_t width = buffers ? (b.role == DescriptorRole::GuestBuffers ? 4 : 0) :
+                             b.role == DescriptorRole::GuestImages ? 8 :
                              b.role == DescriptorRole::GuestSamplers ? 4 : 0;
         if (!width || b.guestDescriptor.size() != width*b.count) continue;
         for (size_t i=0; i<b.count; ++i)
@@ -512,7 +513,8 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         RequestMemoryView bounded(memory);
         std::optional<GridActivity> sampling;
         std::optional<MeshActivity> mesh_activity;
-        const auto compile = [&](const RecompileRequest& request) {
+        std::vector<Word> vertex_buffers, pixel_buffers;
+        const auto compile = [&](const RecompileRequest& request, std::vector<Word>& buffer_activity) {
             const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);
             if (!runtime.readMemory || !runtime.accessible) throw std::runtime_error("bounded_runtime_callbacks_missing");
             try {
@@ -527,13 +529,29 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
                 auto result = Recompile(request);
                 if (result.poisonedSrtReads || result.imageTableFaults)
                     throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
-                if (request.shader.stage == ShaderStage::Fragment && has_null_sampling_descriptor(result)) {
+                const bool pixel_stage = request.shader.stage == ShaderStage::Fragment;
+                const bool prove_sampling = pixel_stage && has_null_descriptor(result,false);
+                const bool prove_buffers = (pixel_stage || request.shader.stage == ShaderStage::Vertex) &&
+                                           has_null_descriptor(result,true);
+                if (prove_sampling || prove_buffers) {
                     const auto resources = CaptureResources(request,runtime);
                     const auto captured = Recompile(request,*resources);
                     if (captured->poisonedSrtReads || captured->imageTableFaults)
                         throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
-                    sampling = fragment_activity(*resources,*captured,runtime);
-                    if (sampling) return *captured;
+                    if (prove_sampling) sampling = fragment_activity(*resources,*captured,runtime);
+                    if (prove_buffers) {
+                        const auto& plan = *resources->plan;
+                        std::vector<DescriptorValue> values;
+                        std::vector<Word> flat, original;
+                        std::vector<uint8_t> sources;
+                        SrtWalker{}.EvaluateRuntimeSources(plan,plan.materializationSources,runtime,
+                            values,flat,plan.cleanFlatSlots,sources);
+                        prove_buffer_activity(*resources,*captured,values,sources,buffer_activity,original);
+                        if (buffer_activity.size() != plan.info.buffers.size() ||
+                            std::ranges::find(buffer_activity,0u) == buffer_activity.end())
+                            throw std::runtime_error("missing_graphics_buffer_activity");
+                    }
+                    if (prove_buffers || (prove_sampling && sampling)) return *captured;
                 }
                 return result;
             } catch (const std::exception& error) {
@@ -544,7 +562,7 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
                     std::string(text.substr(0, std::min<std::size_t>(text.find("RecompileRequest:"), 512))));
             }
         };
-        const auto vertex_result = compile({pair.linked[0].binary, vc, Target(bool(mesh)), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 124u}, vg, false});
+        const auto vertex_result = compile({pair.linked[0].binary, vc, Target(bool(mesh)), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 124u}, vg, false},vertex_buffers);
         if (!packet.automatic && !vertex.resourcesNum &&
             (!vertex_result.vertexAttributes.empty() || !vertex_result.vertexInputs.empty()))
             throw std::runtime_error(mesh ? "unsupported_indexed_mesh_vertex_inputs" :
@@ -559,16 +577,16 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             if (slot >= vs_users.words.size() || vs_users.words[slot])
                 throw std::runtime_error("unsupported_indexed_shader_offset");
         }
-        const auto pixel_result = compile({pair.linked[1].binary, pc, Target(bool(mesh), !packet.automatic), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 128u}, pg, false});
+        const auto pixel_result = compile({pair.linked[1].binary, pc, Target(bool(mesh), !packet.automatic), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 128u}, pg, false},pixel_buffers);
         write_module(nullptr, vertex_result);
         write_module(nullptr, pixel_result);
         if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
         write_module((dir / (mesh ? "mesh.spv" : "vertex.spv")).c_str(), vertex_result);
         write_metadata((dir / (mesh ? "mesh.json" : "vertex.json")).c_str(), vertex_result, selected, capture, hash, pair.linked[0].binary,
-                       nullptr, mesh_activity ? &*mesh_activity : nullptr);
+                       nullptr, mesh_activity ? &*mesh_activity : nullptr,vertex_buffers);
         write_module((dir / "fragment.spv").c_str(), pixel_result);
         write_metadata((dir / "fragment.json").c_str(), pixel_result, selected, capture, hash,
-                       pair.linked[1].binary, sampling ? &*sampling : nullptr);
+                       pair.linked[1].binary, sampling ? &*sampling : nullptr,nullptr,pixel_buffers);
         std::printf("mode=%s ordinal=%zu packet_word_offset=%zu index_count=%u index_width=%u compile_success=1\n",
                     ranges_path ? "indexed_stream_pair" : "indexed_pair",
                     ordinal, packet.draw_offset, packet.count, packet.width);
