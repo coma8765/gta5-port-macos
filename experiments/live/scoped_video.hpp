@@ -75,6 +75,15 @@ public:
         if (!size || !mappings.owns_virtual(address, size) || !engine.gpu_readable(address, size))
             throw std::runtime_error("unowned_scoped_surface");
     }
+    // The synchronous queue has no outstanding presentation ticket.
+    // A registered slot is reusable only after it has left scanout.
+    uint64_t validate_render_wait(cpu::Engine& engine, const services::ScopedMap& mappings,
+                                  uint32_t handle, uint32_t index) const {
+        validate_surface(engine, mappings, handle, index);
+        if (index == current_index) throw std::runtime_error("scoped_render_would_block");
+        return registration(handle)->addresses[index];
+    }
+
     void retire_validated_flip(uint32_t index, uint64_t argument, uint64_t ticks) noexcept {
         graphics_started = true;
         current_index = index;

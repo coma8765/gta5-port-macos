@@ -180,6 +180,52 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     check(std::bit_cast<std::array<uint64_t,6>>(bytes)==std::array<uint64_t,6>{
         0xffffffff00000000,tick,0xffffffff00000004,0xffffffff00000002,tick+1,1});
 
+    // A render wait selects a reusable display slot before any draw.
+    // Unlike a label wait, this requires validation against video state.
+    auto render=[&](const auto& packets,auto wait,std::string_view error={}) {
+        auto head=parent;
+        head.back()=0x2f300000|uint32_t(packets.size());
+        engine.write(child,{reinterpret_cast<const uint8_t*>(packets.data()),packets.size()*4});
+        auto capture=submit(head);
+        auto parents=resolve(capture);
+        ScopedWriteSet writes(engine,mappings,capture,descriptor);
+        const auto before=snapshot();
+        unsigned draws=0;
+        try {
+            auto result=stage_scoped_chain(capture,parents,writes,[] {return tick;},
+                [&](auto,auto&,uint32_t,uint32_t) {++draws;},wait);
+            check(error.empty() && draws==1 && result.sync.waits==3 && result.handle==5 &&
+                  result.index==1 && snapshot()==before);
+        } catch (const std::runtime_error& e) {
+            check(!error.empty() && error==e.what() && !draws && !writes.size() && snapshot()==before);
+        }
+    };
+    unsigned waits=0;
+    auto validate=[&](uint32_t handle,uint32_t index) {
+        check(handle==5 && index==1);
+        ++waits;
+    };
+    auto waiting=words;
+    waiting.insert(waiting.begin()+32,{0xc0021018,5,1,0});
+    render(waiting,validate);
+    check(waits==1);
+    constexpr auto unsupported="unsupported_scoped_submission";
+    render(waiting,nullptr,unsupported);
+    render(waiting,[](uint32_t,uint32_t) {throw std::runtime_error("scoped_render_would_block");},
+           "scoped_render_would_block");
+    waiting[33]=0;
+    render(waiting,validate,unsupported);
+    waiting[33]=5;
+    waiting[35]=1;
+    render(waiting,validate,unsupported);
+    check(waits==1);
+    waiting[35]=0;
+    waiting.insert(waiting.begin()+36,{0xc0021018,5,1,0});
+    render(waiting,validate,unsupported);
+    auto late=words;
+    late.insert(late.begin()+draw_end,{0xc0021018,5,1,0});
+    render(late,validate,unsupported);
+
     // A later submission issues two draws before the guest has published
     // its continuation. It has a new serial, but no display flip.
     words.resize(162);

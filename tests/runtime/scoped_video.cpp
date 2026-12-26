@@ -322,6 +322,18 @@ int main() try {
     video.validate_first_flip(*engine, mappings, handle, 1);
     video.retire_validated_flip(1, high | 7, services::Counter::frequency());
     check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
+    auto reject_wait = [&](uint32_t port, uint32_t index, std::string_view reason) {
+        try { video.validate_render_wait(*engine, mappings, port, index); }
+        catch (const std::runtime_error& e) {
+            check(reason == e.what());
+            return;
+        }
+        throw std::runtime_error("accepted_invalid_render_wait");
+    };
+    reject_wait(handle, 1, "scoped_render_would_block");
+    reject_wait(handle, 2, "invalid_scoped_surface_flip");
+    reject_wait(2, 0, "invalid_scoped_surface_flip");
+    check(video.validate_render_wait(*engine, mappings, handle, 0) == start);
     auto active = blank;
     active[0] = 2;
     active[6] = 7;
@@ -345,6 +357,8 @@ int main() try {
     active[14] = 0;
     status(flip_status, active);
     check(video.retired_surface_sequence(0) == 3 && !video.retired_surface_sequence(1));
+    reject_wait(handle, 0, "scoped_render_would_block");
+    check(video.validate_render_wait(*engine, mappings, handle, 1) == start + tile);
     video.retire_blank(services::Counter::frequency());
     check(!video.retired_surface_sequence(1) && !video.retired_surface_sequence(UINT32_MAX));
     blank[0] = 4;
