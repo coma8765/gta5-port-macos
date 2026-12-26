@@ -219,6 +219,14 @@ sparse pages can provide zeroes to GPU reads. They never populate the
 cache. Reads crossing a sparse boundary still visit all segments, and
 replacing the sparse table invalidates cached permissions.
 
+Set `PS5_EXPERIMENT_ARM_HOST_SPANS=pages` to retain those two records and
+allocate a second table with 512 entries (12 KiB on arm64). The first
+requested 4 KiB page selects a slot. The full interval and permissions
+still have to match. A collision evicts an entry. A full match can also
+prove a GPU request must fail, for example a write to read-only GPU data
+or a read of CPU-only data. Failed lookups never populate the table.
+Both modes require native host threads.
+
 Guest stores preflight the whole interval. After any overlapping GPU
 publication they check it again before modifying memory, including when a
 callback arms a second overlapping publication. A direct host store requires
@@ -231,7 +239,10 @@ Build with `PS5_ARM_HOST_SPAN_STATS=ON` to emit `ARM_HOST_SPANS` during
 detailed native profiling. Each row counts CPU data checks, GPU visibility
 checks, hits on the respective checks, host write attempts, direct writes and
 bytes written directly since the previous report. This includes host
-publication. A hit avoids one permission walk. The counts cannot establish
+publication. The `enabled` field is 0 for off, 1 for two records and 2
+for the extra table. A hit avoids one permission walk. The `gpu_hits`
+field includes cached refusals. Subtract `gpu_denied` to count cached
+approvals. The counts cannot establish
 the fraction of a frame spent in mapping or validation. Time a separate
 build with statistics off.
 
@@ -239,6 +250,8 @@ With `PS5_ARM_NATIVE_FIXTURE=ON`, run `cpu.native_host_spans` and its
 `_no_pages` and `_no_native` variants. Build `native_host_spans_bench`
 explicitly to exercise synthetic list and scratch sequences. It checks
 contents and publication ordering and retains fixture-only counters.
+Use the same binary with the switch unset, set to `1` and set to
+`pages`. The `--reverse` option reverses workload and publication order.
 
 ## Measurement
 
