@@ -33,6 +33,9 @@ class ScopedVideo {
 public:
     uint64_t last_flip_argument() const { return last_argument; }
     uint64_t last_flip_ticks() const { return last_counter; }
+    uint64_t retired_surface_sequence(uint32_t index) const {
+        return graphics_started && index != UINT32_MAX && index == current_index ? flip_count : 0;
+    }
     // Output.cpp:403-412. The scheduler owns the wait after validation.
     uint32_t validate_wait_vblank(uint64_t handle) const {
         return port.lookup(uint32_t(handle)) ? 0u : 0x8029000bu;

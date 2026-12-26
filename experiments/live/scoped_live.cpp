@@ -19,6 +19,9 @@
 #include "scoped_shader_image.hpp"
 #include "scoped_capture.hpp"
 #include "scoped_graphics.hpp"
+#include "scoped_chain_draw.hpp"
+#include "scoped_chain_sync.hpp"
+#include "scoped_readback.hpp"
 #include "scoped_indexed.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_register_sync.hpp"
@@ -84,7 +87,7 @@ struct Progress {
     bool saved{};
     std::array<uint32_t, compute_end> serials{};
     uint32_t guest_queue{}, first_opcode{};
-    uint64_t retired_dma{}, retired_waits{}, retired_acquires{}, indexed_flips{};
+    uint64_t retired_dma{}, retired_waits{}, retired_acquires{}, indexed_flips{}, chain_flips{};
     uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
@@ -114,7 +117,7 @@ struct Progress {
         ar(workers_started, worker_create_errors, workers_exited, worker_calls, fallback_calls,
            calls, pc, trap, caller, fault, map_prot, map_bytes, map_result, mapped_bytes,
            rejected_at_bytes, fill_bytes, batches, batch_result, serials, guest_queue, first_opcode,
-           retired_submissions, retired_releases, retired_dma, retired_waits, retired_acquires, indexed_flips, synchronized, graphics,
+           retired_submissions, retired_releases, retired_dma, retired_waits, retired_acquires, indexed_flips, chain_flips, synchronized, graphics,
            suspend_points, release_packets, acquire_packets,
            command_words, agc_version, defaults_queries, shader_calls, nid, busiest_return,
            busiest_count, window_end, events);
@@ -142,6 +145,7 @@ struct Progress {
                   << ",\"retired_dma\":" << retired_dma << ",\"retired_waits\":" << retired_waits
                   << ",\"retired_acquires\":" << retired_acquires
                   << ",\"indexed_flips\":" << indexed_flips
+                  << ",\"chain_flips\":" << chain_flips
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
@@ -409,7 +413,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             const auto pending = growing.find(thread);
             check(pending != growing.end(), "unsolicited_agc_growth_return");
             progress.nid = pending->second.nid;
-            ServiceTimer timer(progress.nid, "libSceAgc.prx", progress.calls, progress.indexed_flips);
+            ServiceTimer timer(progress.nid, "libSceAgc.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
             pending->second.link.finish(engine.memory(), regs);
             const auto result = advance_context(pending->second, true);
             if (!result) continue;
@@ -426,7 +430,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         if (pc == ScopedQsort::stop(sort_stub)) {
             progress.nid = services::qsort_nid;
-            ServiceTimer timer(progress.nid, "libc.prx", progress.calls, progress.indexed_flips);
+            ServiceTimer timer(progress.nid, "libc.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
             if (!sorts.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
             schedule.wake();
             if (thread != main_thread) ++progress.worker_calls;
@@ -490,7 +494,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (validation) validation->begin(progress.events, regs, progress.nid,
                                           b.required.module ? std::string_view(*b.required.module) : std::string_view{});
         ServiceTimer timer(progress.nid, b.required.module ? std::string_view(*b.required.module) : std::string_view{},
-                           progress.calls, progress.indexed_flips);
+                           progress.calls, progress.indexed_flips + progress.chain_flips);
         std::array<uint8_t, 8> bytes{};
         check(regs.rsp >= context.worker.bottom && regs.rsp <= context.worker.top - 8 &&
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
@@ -646,6 +650,28 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             batch_flip(video.last_flip_argument(), video.last_flip_ticks());
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
+                        } else if (auto chain = resolve_scoped_chain(engine, mappings, capture, descriptor);
+                                   !chain.parents.empty()) {
+                            ScopedWriteSet journal(engine, mappings, capture, descriptor);
+                            auto pending_registers = queue_registers;
+                            const auto flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
+                                [&](auto packets, ScopedWriteSet& writes, uint32_t handle, uint32_t index) {
+                                    stage_scoped_chain_draw(engine, mappings, shaders, video, pending_registers,
+                                        packets, writes, handle, index, [&](uint64_t at, uint64_t bytes, bool code) {
+                                            return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
+                                        });
+                                });
+                            video.validate_first_flip(engine, mappings, flip.handle, flip.index);
+                            const auto ticks = counter.read();
+                            journal.commit();
+                            queue_registers = pending_registers;
+                            video.retire_validated_flip(flip.index, flip.argument, ticks);
+                            batch_flip(flip.argument, ticks);
+                            result = flip.sync;
+                            graphics = true;
+                            ++progress.chain_flips;
+                            session.begin_scoped_flip_interval();
+                            dump_scoped_flip(engine, video, flip.handle, flip.index);
                         } else {
                             const auto units = plan_scoped_graphics(words, capture.commands.address);
                             std::vector<ScopedDispatchState> states;
@@ -1267,7 +1293,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services39-apr-counters/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services40-chain-flips/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

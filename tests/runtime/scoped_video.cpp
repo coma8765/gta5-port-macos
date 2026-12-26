@@ -1,4 +1,5 @@
 #include "scoped_video.hpp"
+#include "scoped_readback.hpp"
 #include "services/video_attribute.hpp"
 
 #include <algorithm>
@@ -10,9 +11,34 @@ namespace {
 void check(bool value) {
     if (!value) throw std::runtime_error("scoped_video_test_failed");
 }
+
+void readback_layout() {
+    const std::string header = "P6\n3 2\n255\n";
+    for (auto mode : {0u, 1u}) for (auto format : {0u, 0x22000000u}) {
+        const gpu::OfflineDisplay display{1, 3, 2, {0x10000, 0x20000}, mode, mode ? 5u : 0u, format};
+        std::vector<uint8_t> guest(display.allocation_size(), 0xee);
+        std::vector<uint8_t> expected(header.begin(), header.end());
+        const auto surface = gpu::rgba_tiles(display.addresses[1], 3, 2);
+        for (uint32_t y = 0; y < 2; ++y) for (uint32_t x = 0; x < 3; ++x) {
+            const auto offset = mode ? (y * 5 + x) * 4 : gpu::guest_surface_offset(surface, x, y);
+            const uint8_t red = 10 * y + x;
+            guest[offset] = format ? red : 90;
+            guest[offset + 1] = 60;
+            guest[offset + 2] = format ? 90 : red;
+            expected.insert(expected.end(), {red, 60, 90});
+        }
+        check(live::scoped_readback_ppm(display, 1, guest) == expected);
+        guest.pop_back();
+        bool rejected = false;
+        try { (void)live::scoped_readback_ppm(display, 1, guest); }
+        catch (const std::runtime_error& e) { rejected = std::string_view(e.what()) == "invalid_scoped_readback"; }
+        check(rejected);
+    }
+}
 }
 
 int main() try {
+    readback_layout();
     constexpr auto open = services::video_out_open_nid;
     constexpr auto attr = services::video_attribute_nid;
     constexpr auto group = services::video_buffers_nid;
@@ -295,6 +321,7 @@ int main() try {
     }
     video.validate_first_flip(*engine, mappings, handle, 1);
     video.retire_validated_flip(1, high | 7, services::Counter::frequency());
+    check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
     auto active = blank;
     active[0] = 2;
     active[6] = 7;
@@ -303,6 +330,7 @@ int main() try {
     status(flip_status, active);
     check(!video.fresh_graphics() && call(unregister, {.rdi=handle}) == 0x80290009u);
     video.retire_blank(services::Counter::frequency());
+    check(!video.retired_surface_sequence(1) && !video.retired_surface_sequence(UINT32_MAX));
     blank[0] = 3;
     status(flip_status, blank);
     check(!call(unregister, {.rdi=handle}));
