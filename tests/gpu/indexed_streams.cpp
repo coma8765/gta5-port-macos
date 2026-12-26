@@ -1,3 +1,4 @@
+#include "gpu/indexed_stream.hpp"
 #include "gpu/indexed_streams.hpp"
 
 #include <array>
@@ -14,6 +15,40 @@ constexpr std::string_view mismatch = "indexed_vertex_binding_mismatch";
 
 void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::runtime_error("indexed stream assertion at " + std::to_string(line));
+}
+
+void split_identity() {
+    const std::vector<uint8_t> frame(257,0x41), ranges(258,0x92);
+    const auto bytes = indexed_identity(frame,ranges);
+    const auto parts = indexed_identity_parts(bytes,true);
+    check(parts.frame.data() == bytes.data()+13 && parts.ranges.data() == bytes.data()+21+frame.size());
+    check(std::ranges::equal(parts.frame,frame) && std::ranges::equal(parts.ranges,ranges));
+    check(indexed_identity(parts.frame,parts.ranges) == bytes);
+    const auto plain = indexed_identity_parts(frame,false);
+    check(plain.frame.data() == frame.data() && plain.frame.size() == frame.size() && plain.ranges.empty());
+    const auto empty = indexed_identity({},{});
+    const auto split = indexed_identity_parts(empty,true);
+    check(split.frame.empty() && split.ranges.empty());
+    auto fails = [](std::span<const uint8_t> bad, std::string_view reason, bool extended = true) {
+        try { (void)indexed_identity_parts(bad,extended); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("accepted malformed indexed identity");
+    };
+    for (size_t n : std::array<size_t,4>{5,12,13+frame.size()+7,bytes.size()-1})
+        fails(std::span(bytes).first(n),"truncated_indexed_identity");
+    fails(std::span(bytes).first(4),"invalid_indexed_identity");
+    auto bad = bytes;
+    bad[4] ^= 1;
+    fails(bad,"invalid_indexed_identity");
+    for (size_t offset : std::array<size_t,2>{5,13+frame.size()}) {
+        bad = bytes;
+        bad[offset+7] = 0xff;
+        fails(bad,"invalid_capture_file_size");
+    }
+    bad = bytes;
+    bad.push_back(0);
+    fails(bad,"trailing_indexed_identity");
+    fails(std::vector<uint8_t>(max_submission_bytes+1),"invalid_capture_file_size",false);
 }
 
 IndexedDrawStep step(Word width, Word base = 1, Word first_instance = 0) {
@@ -109,6 +144,7 @@ void reject(auto mutate, std::string_view reason = mismatch) {
 }
 
 int main() {
+    split_identity();
     positive(2);
     positive(4);
     for (Word format : {29u,57u,60u}) {

@@ -10,6 +10,7 @@
 #include "../gpu/indexed_display.hpp"
 #include "scoped_chain_commit.hpp"
 
+#include <cstdio>
 #include <filesystem>
 
 namespace ps5::runtime::live_profile {
@@ -59,6 +60,18 @@ inline bool direct_indexed_display(std::span<const uint32_t> words) {
     return false;
 }
 
+// A queue-history capture may contain additional resources. Preserve the
+// exact standalone compiler input on a miss, outside the replay journal.
+// Publish the frame last so a partial extended input cannot appear standalone.
+inline void save_missing_pack_input(const char* root, std::span<const uint8_t> identity,
+                                    bool extended) {
+    const auto parts = gpu::indexed_identity_parts(identity,extended);
+    const auto dir = std::filesystem::path(root) / "pack-input";
+    if (mkdir(dir.c_str(),0700)) throw std::runtime_error("pack_input_create_failed");
+    if (extended) gpu::save_capture((dir / "ranges.bin").c_str(),parts.ranges);
+    gpu::save_capture((dir / "frame.ps5s").c_str(),parts.frame);
+}
+
 // Only direct batches without a complete pack identity or a matching pack
 // may use the compatibility renderer and its independent resource checks.
 // An existing pack must pass every validation and execute successfully.
@@ -66,7 +79,8 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         gpu::SubmissionCapture capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned,
         const services::ScopedVm& vm, const ScopedRegisterHistory& history, const char* store,
-        auto&& counter, bool& presented, bool* varied, gpu::IndexedPresentation* display_request) try {
+        auto&& counter, bool& presented, bool* varied, gpu::IndexedPresentation* display_request,
+        const char* capture_dir = nullptr) try {
     const bool direct = direct_indexed_display(capture.commands.words);
     const auto* registration = video.registration(1);
     if (!registration) throw std::runtime_error("missing_offscreen_display_bounds");
@@ -97,11 +111,18 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     const auto plan = gpu::plan_indexed_segments({capture.commands.words,memory},capture.commands.address);
     if (direct && (!plan.flip || plan.segments.size() != 1))
         throw std::runtime_error("invalid_scoped_indexed_chain");
+    auto require_pack = [&](bool stream) {
+        if ((!stream || extended) && std::filesystem::is_directory(path)) return;
+        if (capture_dir && (!stream || extended)) {
+            try { save_missing_pack_input(capture_dir,original,extended); }
+            catch (...) { std::fputs("scoped_pack_input_save_failed\n",stderr); }
+        }
+        throw std::runtime_error(stream ? "missing_indexed_stream_pack" : "missing_indexed_shader_pack");
+    };
     if (plan.existing_display) {
         video.validate_surface(engine,mappings,plan.flip->handle,plan.flip->buffer);
         const auto address = gpu::indexed_display_address(capture,plan,display);
-        if (!extended || !std::filesystem::is_directory(path))
-            throw std::runtime_error("missing_indexed_stream_pack");
+        require_pack(true);
         const auto& queue = plan.segments.front().queue;
         if (!plan.depth_entries.empty()) history.check_depth_entry();
         history.check_defaults(queue);
@@ -140,8 +161,7 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
             programs.merge(verify_scoped_offscreen_programs(engine,shaders,capture,segment.queue,owned));
         }
         const auto address = gpu::indexed_display_address(capture,plan,display);
-        if (!extended || !std::filesystem::is_directory(path))
-            throw std::runtime_error("missing_indexed_stream_pack");
+        require_pack(true);
         if (display_request) *display_request = {address,display.width,display.height,{}};
         const auto rendered = gpu::execute_indexed_chain(capture,plan,address,[&](auto draws,auto current) {
             return gpu::replay_indexed_batch(capture,original,draws,current,path.c_str(),display_request);
@@ -164,7 +184,7 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned,&plan);
     if (!plan.draws) {
         if (!gpu::standalone_indexed_grid(queue)) throw std::runtime_error("unsupported_offscreen_compute");
-    } else if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");
+    } else require_pack(false);
     auto result = gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
     return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,&history,result.proofs);
 } catch (const gpu::Error& e) {

@@ -1,5 +1,6 @@
 #include "scoped_offscreen.hpp"
 #include "scoped_live.hpp"
+#include <fstream>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -10,6 +11,26 @@ void check(bool ok) {
 }
 
 int main() try {
+    for (bool extended : {false,true}) {
+        char root[] = "/tmp/pack-test-XXXXXX";
+        check(mkdtemp(root) != nullptr);
+        const std::filesystem::path dir = std::filesystem::path(root) / "pack-input";
+        const std::vector<uint8_t> frame{0,1,2,3}, ranges{9,8,7};
+        const auto identity = extended ? gpu::indexed_identity(frame,ranges) : frame;
+        save_missing_pack_input(root,identity,extended);
+        bool rejected = false;
+        try { save_missing_pack_input(root,ranges,false); }
+        catch (const std::runtime_error&) { rejected = true; }
+        check(rejected);
+        auto read = [&](const char* name) {
+            std::ifstream f(dir/name,std::ios::binary);
+            return std::vector<uint8_t>(std::istreambuf_iterator<char>(f),{});
+        };
+        check(read("frame.ps5s")==frame);
+        check(std::filesystem::exists(dir/"ranges.bin")==extended);
+        if (extended) check(read("ranges.bin")==ranges);
+        std::filesystem::remove_all(root);
+    }
     const std::array<uint32_t,5> draw{0xc0033500,6,0,6,0};
     check(offscreen_indexed(draw));
     std::array<uint32_t,5> dispatch{0xc0031500,2,1,1,0x41};

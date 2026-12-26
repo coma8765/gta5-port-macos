@@ -245,10 +245,14 @@ drops this evidence. A diagnostic trace alone does not persist it.
 The observer tracks possible register banks across conditional calls. A
 pending bank is published only on successful retirement. Unreadable tables,
 invalid context stacks and disagreement with required defaults prevent use
-of the new path. For a missing pack, restore immediately before the affected
-submission and start a **new single-submission** capture directory there.
-Earlier stateful captures may contain additional ranges and have a different
-identity. A successful offscreen write does not advance display flips.
+of the new path. If a supported indexed input needs a missing shader pack
+and `--gpu-capture-dir` is enabled, use `pack-input/frame.ps5s` in that
+directory and pass
+`--ranges pack-input/ranges.bin` only when present. The numbered journal
+entries can include earlier queue state and have a different identity.
+The extra files are private compiler inputs and do not add a replay event.
+If saving the input fails, restore immediately before the affected submission
+and start a new single-submission capture directory. A successful offscreen write does not advance display flips.
 
 
 For indexed chains that request presentation in a child buffer, the shared

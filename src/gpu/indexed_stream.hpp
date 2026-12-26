@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/submission.hpp"
 
+#include <algorithm>
 #include <iterator>
 #include <map>
 #include <span>
@@ -76,5 +77,38 @@ inline std::vector<uint8_t> indexed_identity(std::span<const uint8_t> frame, std
     append(frame);
     append(ranges);
     return bytes;
+}
+
+struct IndexedIdentityParts {
+    std::span<const uint8_t> frame, ranges;
+};
+
+// Borrow the exact hashed bytes. The caller supplies the framing mode and
+// owns the storage. PS5S and range payload validation remain separate.
+inline IndexedIdentityParts indexed_identity_parts(std::span<const uint8_t> bytes, bool extended) {
+    if (!extended) {
+        if (bytes.size() > max_submission_bytes)
+            throw Error{"invalid_capture_file_size",0,0,0,"stream"};
+        return {bytes,{}};
+    }
+    constexpr uint8_t magic[]{'P','S','5','I','1'};
+    if (bytes.size() < sizeof(magic) || !std::equal(bytes.begin(),bytes.begin()+sizeof(magic),magic))
+        throw Error{"invalid_indexed_identity",0,0,0,"stream"};
+    bytes = bytes.subspan(sizeof(magic));
+    auto take = [&](size_t limit) {
+        if (bytes.size() < 8) throw Error{"truncated_indexed_identity",0,0,0,"stream"};
+        uint64_t size{};
+        for (unsigned i = 0; i < 8; ++i) size |= uint64_t(bytes[i]) << (8*i);
+        bytes = bytes.subspan(8);
+        if (size > limit) throw Error{"invalid_capture_file_size",0,0,0,"stream"};
+        if (size > bytes.size()) throw Error{"truncated_indexed_identity",0,0,0,"stream"};
+        auto part = bytes.first(size);
+        bytes = bytes.subspan(size);
+        return part;
+    };
+    const auto frame = take(max_submission_bytes);
+    const auto ranges = take(indexed_ranges_limit);
+    if (!bytes.empty()) throw Error{"trailing_indexed_identity",0,0,0,"stream"};
+    return {frame,ranges};
 }
 }

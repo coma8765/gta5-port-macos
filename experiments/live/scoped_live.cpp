@@ -609,7 +609,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 shared = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
                                     capture, descriptor, clock_ticks, owned_shader, vm, history, options.shader_store,
                                     [&] { return counter.read(); }, presented, options.varied ? &varied_flip : nullptr,
-                                    window ? &display_request : nullptr);
+                                    window ? &display_request : nullptr, options.gpu_directory);
                             if (shared) result = *shared;
                             else {
                                 result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
