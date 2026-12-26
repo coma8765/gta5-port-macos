@@ -7,9 +7,9 @@ namespace ps5::runtime::smem {
 Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame);
 
 // Synchronous planning over a validated capture. Nothing borrowed escapes.
-struct ProgramCopies { std::size_t avoided{}, bytes{}; };
+struct ProgramCopies { std::size_t avoided{}, bytes{}, linear{}; };
 Plan plan_borrowed(const gpu::SubmissionCapture&, const gpu::FrameCommands&,
-                   bool direct_only, ProgramCopies&, bool reuse_scratch = false);
+                   bool direct_only, ProgramCopies&, bool reuse_scratch = false, bool try_linear = false);
 
 // Entry is a word index into the full registered allocation.
 Plan plan_program(std::span<const gpu::Word> code, std::size_t entry,

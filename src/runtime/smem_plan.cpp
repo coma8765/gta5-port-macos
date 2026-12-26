@@ -20,7 +20,7 @@ struct Budget {
 };
 constexpr std::size_t max_words = 65536;
 constexpr std::size_t max_reads = 4096;
-
+constexpr unsigned max_instructions = 16384;
 
 struct Provenance {
     Word users = UINT32_MAX;
@@ -217,12 +217,71 @@ struct Planner {
         }
     }
 
-    void walk(std::size_t entry, Scratch* scratch = nullptr) {
+    static bool branch(Word w) {
+        const Word op = (w >> 16) & 127;
+        return (w & 0xff800000) == 0xbf800000 && (op == 2 || (op >= 4 && op <= 9));
+    }
+
+    bool straight_line(std::size_t entry) const {
+        // Scan the immutable words before interpreting any instruction. Treat even
+        // a branch-shaped literal or unreachable word as a reason to use the CFG.
+        for (auto i = entry; i < code.size(); ++i)
+            if (branch(code[i])) return false;
+        return true;
+    }
+
+    // Shared non-branch semantics. A zero length means S_ENDPGM.
+    unsigned instruction(Word w, auto&& record) {
+        unsigned length = 1;
+        if (w >> 26 == 0x3d) {
+            if (auto range = load(w)) record(*range);
+            length = 2;
+        } else if ((w & 0xff800000) == 0xbf800000) { // SOPP
+            const Word op = (w >> 16) & 127;
+            if (op == 12 && (w & 0x3f00) == 0) // S_WAITCNT lgkmcnt(0)
+                live.outstanding.reset();
+            if (op == 1) return 0;
+            if (op != 0 && op != 12 && op != 32 && op != 33)
+                throw Error{"unsupported_scalar_control", pc};
+        } else length = ordinary(w);
+        if (length > code.size() - pc) throw Error{"truncated_shader", pc};
+        return length;
+    }
+
+    void charge(unsigned& steps) {
+        if (++steps > 65536 || !budget.work) throw Error{"planner_work_budget", pc};
+        --budget.work;
+    }
+
+    void linear_walk(std::size_t entry) {
+        // No joins or revisits. The single live state is already the next input
+        // and PC order is the final read order. The plan stays private on error.
+        pc = entry;
+        unsigned steps = 0;
+        for (;;) {
+            if (steps == max_instructions) throw Error{"planner_instruction_budget", pc};
+            charge(steps);
+            const auto length = instruction(code[pc], [&](const Range& range) {
+                if (out.size() >= max_reads) throw Error{"planner_budget", pc};
+                out.push_back(range);
+            });
+            if (!length) return;
+            if (pc + length == code.size()) throw Error{"planner_branch_target", pc};
+            pc += length;
+        }
+    }
+
+    void walk(std::size_t entry, Scratch* scratch = nullptr, std::size_t* linear = nullptr) {
         if (users.size() > 32) throw Error{"stage_user_count_overflow", entry};
         if (code.size() > max_words || code.size() > budget.words)
             throw Error{"planner_code_budget", entry};
         budget.words -= code.size();
         if (entry >= code.size()) throw Error{"fragment_entry_outside_code", entry};
+        if (linear && straight_line(entry)) {
+            linear_walk(entry);
+            ++*linear;
+            return;
+        }
         if (scratch) {
             scratch->reset(code.size());
             return visit(entry, *scratch, scratch->pending);
@@ -243,7 +302,7 @@ struct Planner {
             if (node.reached) {
                 if (!node.incoming.join(live)) return;
             } else {
-                if (++instructions > 16384) throw Error{"planner_instruction_budget", at};
+                if (++instructions > max_instructions) throw Error{"planner_instruction_budget", at};
                 node.incoming = live;
                 node.reached = true;
             }
@@ -255,33 +314,24 @@ struct Planner {
         while (!pending.empty()) {
             pc = pending.back();
             pending.pop_back();
-            if (++steps > 65536 || !budget.work) throw Error{"planner_work_budget", pc};
-            --budget.work;
+            charge(steps);
             live = nodes[pc].incoming;
             const Word w = code[pc];
-            unsigned length = 1;
-            if (w >> 26 == 0x3d) {
-                if (auto range = load(w)) reads.insert_or_assign(pc, *range);
+            if (branch(w)) {
+                const auto target = int64_t(pc) + 1 + std::bit_cast<int16_t>(uint16_t(w));
+                if (target < 0) throw Error{"planner_branch_target", pc};
+                enqueue(std::size_t(target));
+                if (((w >> 16) & 127) != 2) enqueue(pc + 1);
+                continue;
+            }
+            const auto length = instruction(w, [&](const Range& range) {
+                reads.insert_or_assign(pc, range);
                 if (reads.size() + out.size() > max_reads) throw Error{"planner_budget", pc};
-                length = 2;
-            } else if ((w & 0xff800000) == 0xbf800000) { // SOPP
-                const Word op = (w >> 16) & 127;
-                if (op == 12 && (w & 0x3f00) == 0) // S_WAITCNT lgkmcnt(0)
-                    live.outstanding.reset();
-                if (op == 1) {
-                    ended = true;
-                    continue;
-                }
-                if (op == 2 || (op >= 4 && op <= 9)) {
-                    const auto target = int64_t(pc) + 1 + std::bit_cast<int16_t>(uint16_t(w));
-                    if (target < 0) throw Error{"planner_branch_target", pc};
-                    enqueue(std::size_t(target));
-                    if (op == 2) continue;
-                } else if (op != 0 && op != 12 && op != 32 && op != 33) {
-                    throw Error{"unsupported_scalar_control", pc};
-                }
-            } else length = ordinary(w);
-            if (length > code.size() - pc) throw Error{"truncated_shader", pc};
+            });
+            if (!length) {
+                ended = true;
+                continue;
+            }
             for (unsigned i = 1; i < length; ++i) {
                 if (nodes[pc+i].reached) throw Error{"planner_branch_target", pc+i};
                 nodes[pc+i].payload = true;
@@ -302,7 +352,8 @@ Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const
 }
 
 static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr) {
+                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr,
+                       bool try_linear = false) {
     using namespace gpu::fragment_resource;
     validate_capture(capture);
     std::vector<gpu::Snapshot> snapshots;
@@ -332,7 +383,8 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
         if (words > max_words || words > budget.words) throw Error{"planner_code_budget", draw->offset};
         if (copies) {
             Planner<RegisteredWords>{{resource}, std::span(users).first(count), budget, out,
-                                     true, direct_only, snapshots}.walk(start/4, scratch);
+                                     true, direct_only, snapshots}.walk(start/4, scratch,
+                                                                        try_linear ? &copies->linear : nullptr);
             ++copies->avoided;
             copies->bytes += resource.bytes.size();
         } else {
@@ -346,9 +398,9 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
 }
 
 Plan plan_borrowed(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                   bool direct_only, ProgramCopies& copies, bool reuse_scratch) {
+                   bool direct_only, ProgramCopies& copies, bool reuse_scratch, bool try_linear) {
     Scratch scratch;
-    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr);
+    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr, try_linear);
 }
 
 Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {

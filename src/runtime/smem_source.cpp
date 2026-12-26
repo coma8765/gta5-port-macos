@@ -42,12 +42,18 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
         capture.submit_pc, capture.commands, {}, {},
         {capture.resources.begin(), capture.resources.begin() + prefix}};
     const bool borrow = cpu::arm_native_active(engine);
-    const auto* option = borrow ? std::getenv("PS5_EXPERIMENT_ARM_SMEM_SCRATCH") : nullptr;
-    const bool reuse = option && std::string_view(option) == "1";
+    const auto enabled = [borrow](const char* name) {
+        const auto* option = borrow ? std::getenv(name) : nullptr;
+        return option && std::string_view(option) == "1";
+    };
+    const bool reuse = enabled("PS5_EXPERIMENT_ARM_SMEM_SCRATCH");
+    const bool linear = enabled("PS5_EXPERIMENT_ARM_SMEM_LINEAR");
     ProgramCopies copies;
-    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies, reuse) : roots(registered, frame);
+    const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies, reuse, linear)
+                                     : roots(registered, frame);
     const auto descriptors = materialize(engine, direct, capture, state, authority, prefix, frame, direct_reads);
-    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse) : plan(descriptors, frame);
+    const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse, linear)
+                               : plan(descriptors, frame);
     if (ranges.size() > 4096) throw gpu::Error{"smem_range_budget", 0};
     std::size_t next = 0;
     for (const auto& r : ranges) {
@@ -81,9 +87,13 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     }
     for (const auto& r : ranges)
         (void)gpu::resource_range(r.address, r.bytes, memory);
-    if (borrow && cpu::arm_native_service_timing(engine))
+    if (borrow && cpu::arm_native_service_timing(engine)) {
         std::fprintf(stderr, "ARM_CAPTURE frame=%u program_copies_avoided=%zu bytes_avoided=%zu\n",
                      unsigned(capture.sequence), copies.avoided, copies.bytes);
+        if (linear)
+            std::fprintf(stderr, "ARM_CAPTURE_LINEAR frame=%u walks=%zu linear=%zu\n",
+                         unsigned(capture.sequence), copies.avoided, copies.linear);
+    }
     return {std::move(staged), ranges.size()};
 }
 }

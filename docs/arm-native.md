@@ -126,6 +126,10 @@ A direct service call can reuse its verified immutable CALL and PLT bytes for th
 
 With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Omit the switch for ordinary per-draw allocation.
 
+Set `PS5_EXPERIMENT_ARM_SMEM_LINEAR=1` with the source SMEM collector and an active native ARM dispatcher to try a straight-line walk. It defaults to off. Before binding any scalar reads, each pass scans the registered shader from its entry through the end of the allocation. Any possible branch, including a branch-shaped literal, selects the original control-flow walker with the current scratch setting. Without branches, each instruction has one predecessor at most and reads are already in program order. This avoids allocating per-word join states and sorting the reads. Both passes still read current user registers and descriptors, apply all budgets and validate the completed snapshot. No program, memory address or read proof survives the walk.
+
+Detailed service diagnostics with this switch emit `ARM_CAPTURE_LINEAR frame=N walks=W linear=L`. Each successful submission counts both passes. Compare W with `program_copies_avoided` on the corresponding `ARM_CAPTURE` line. The ratio L/W measures accepted walks only. Use separate counters-only launches for timing.
+
 ### Entering services and fallback code
 
 With the ARM experiment enabled, a continuous dispatch starts with the compact guest flags. Generated blocks pass this word to one another. If only generated blocks retire, the adapter exports CF, PF, AF, ZF, SF and OF from the word and preserves the other guest flags. Before the first handoff to checked code it materializes the FEX state. FEX then owns the arithmetic flags for the remainder of that dispatch, including retries. A failed attempt that retires nothing does not publish its speculative changes.

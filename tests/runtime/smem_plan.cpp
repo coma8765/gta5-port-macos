@@ -154,23 +154,33 @@ void assembled_shaders() {
     check(plan_program(batch_shaders::mask, 0, users).empty(), "mask");
 }
 
-Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
+Plan reduced(const SubmissionCapture& capture, bool roots_only = false,
+             std::optional<std::size_t> expected_linear = {}, std::size_t repeat = 1) {
     std::vector<Snapshot> memory;
     for (auto& r : capture.resources) memory.push_back({r.address, r.bytes});
-    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
-                                                     capture.commands.address, FramePolicy::generic);
+    auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
+                                               capture.commands.address, FramePolicy::generic);
+    if (repeat > 1) {
+        const auto draw = frame.events.back();
+        check(std::get<CommandEvent>(draw).kind == CommandKind::draw, "expected final draw");
+        frame.events.insert(frame.events.end(), repeat - 1, draw);
+    }
     Plan expected;
     try {
         expected = roots_only ? roots(capture, frame) : plan(capture, frame);
     } catch (const Error& baseline) {
-        for (bool reuse : {false, true}) {
+        for (bool linear : {false, true}) for (bool reuse : {false, true}) {
             ProgramCopies copies;
             try {
-                (void)plan_borrowed(capture, frame, roots_only, copies, reuse);
+                (void)plan_borrowed(capture, frame, roots_only, copies, reuse, linear);
                 throw std::runtime_error("borrowed planner accepted invalid capture");
             } catch (const Error& actual) {
                 check(std::string_view(actual.reason) == baseline.reason && actual.offset == baseline.offset &&
-                      actual.address == baseline.address && actual.bytes == baseline.bytes,
+                      actual.address == baseline.address && actual.bytes == baseline.bytes &&
+                      std::string_view(actual.stage ? actual.stage : "") == (baseline.stage ? baseline.stage : "") &&
+                      actual.operation == baseline.operation && actual.draw_index == baseline.draw_index &&
+                      actual.submit_pc == baseline.submit_pc && actual.queue_id == baseline.queue_id &&
+                      actual.word_address == baseline.word_address && actual.prior_draws == baseline.prior_draws,
                       "borrowed planner changed error");
             }
         }
@@ -181,6 +191,13 @@ Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
     check(plan_borrowed(capture, frame, roots_only, reused, true) == expected, "scratch plan mismatch");
     check(copies.avoided && copies.bytes >= copies.avoided * 8, "missing shader copy accounting");
     check(reused.avoided == copies.avoided && reused.bytes == copies.bytes, "scratch changed copy accounting");
+    check(!copies.linear && !reused.linear, "linear path enabled by default");
+    for (bool reuse : {false, true}) {
+        ProgramCopies stats;
+        check(plan_borrowed(capture, frame, roots_only, stats, reuse, true) == expected, "linear plan mismatch");
+        check(stats.avoided == copies.avoided && stats.bytes == copies.bytes, "linear changed copy accounting");
+        if (expected_linear) check(stats.linear == *expected_linear, "wrong linear coverage");
+    }
     return expected;
 }
 
@@ -240,6 +257,13 @@ void dependent_loads() {
     reject([&] { reduced(capture); });
     capture.resources.push_back(mixed_sequence::bytes(0x90000, {0x5000, 0x100000, 1, 0x4dfac}));
     check(reduced(capture) == Plan{{0x90000, 16, 0x90000}, {0x5000, 8}}, "dependent read");
+    // Same shader, different live descriptor bytes. Neither pass can carry
+    // an address or a previously authorized range into the next walk.
+    auto& binding = mixed_sequence::resource(capture, 0x90000).bytes;
+    const Word changed = 0x6000, original = 0x5000;
+    std::memcpy(binding.data(), &changed, sizeof(changed));
+    check(reduced(capture) == Plan{{0x90000, 16, 0x90000}, {0x6000, 8}}, "stale descriptor");
+    std::memcpy(binding.data(), &original, sizeof(original));
     constexpr Word vcc_lo = 106u << 25;
     program({direct, null_offset, wait, indirect, vcc_lo, endpgm});
     check(reduced(capture) == Plan{{0x90000, 16, 0x90000}, {0x5000, 16}}, "dynamic buffer extent");
@@ -260,6 +284,80 @@ void dependent_loads() {
     reject([&] { reduced(capture); }); // s_mov_b32 clobbers s33
     program({indirect, null_offset, endpgm});
     reject([&] { reduced(capture); });
+}
+
+void linear_programs() {
+    auto capture = mixed_sequence::fixture(false, 1, false, true);
+    auto& code = mixed_sequence::resource(capture, mixed_sequence::modulation).bytes;
+    auto& header = mixed_sequence::resource(capture, mixed_sequence::modulation + 65536).bytes;
+    const auto replace = [&](const std::vector<Word>& words) {
+        check(words.size() % 4 == 0 && words.size() <= 16384, "bad test program size");
+        const Word bytes = Word(words.size() * 4);
+        std::memcpy(header.data() + 68, &bytes, sizeof(bytes));
+        code.resize(bytes);
+        std::memcpy(code.data(), words.data(), bytes);
+    };
+    constexpr Word nop = 0xbf800000, wait = 0xbf8cc07f, direct = 0xf4080808;
+    auto& table = mixed_sequence::resource(capture, 0x41000).bytes;
+    const auto user = [&](Word index, Word value) {
+        for (std::size_t i = 0; i < table.size(); i += 8) {
+            Word reg;
+            std::memcpy(&reg, table.data() + i, 4);
+            if (reg == 0x0c + index) {
+                std::memcpy(table.data() + i + 4, &value, 4);
+                return;
+            }
+        }
+        throw std::runtime_error("missing user register");
+    };
+    user(16, 0x90000);
+    user(17, 0);
+    user(18, 16);
+    replace({direct, 18u << 25, wait, endpgm});
+    for (bool roots_only : {false, true}) {
+        check(reduced(capture, roots_only, 1) == Plan{{0x90010, 16, 0x90000}}, "register offset");
+    }
+    user(16, 0x93000);
+    user(18, 8);
+    check(reduced(capture, true, 1) == Plan{{0x93008, 16, 0x93000}}, "stale register");
+    user(18, 1);
+    reject([&] { reduced(capture); }, "invalid_interval");
+    replace({0xbe8803ff, 0xbf820001, endpgm, nop}); // branch-shaped literal
+    check(reduced(capture, false, 0).empty(), "literal fallback");
+    replace({0xbf820001, direct, endpgm, nop});
+    check(reduced(capture, false, 0).empty(), "unconditional branch");
+    for (Word op = 4; op <= 9; ++op) {
+        replace({0xbf800001 | (op << 16), nop, endpgm, nop});
+        check(reduced(capture, true, 0).empty(), "conditional branch");
+    }
+    replace({endpgm, 0xbf82ffff, nop, nop});
+    check(reduced(capture, false, 0).empty(), "unreachable branch");
+    replace({nop, nop, nop, nop});
+    reject([&] { reduced(capture); }, "planner_branch_target");
+    replace({nop, nop, nop, direct});
+    reject([&] { reduced(capture); }, "truncated_shader");
+    replace({nop, nop, nop, 0xbe8803ff});
+    reject([&] { reduced(capture); }, "truncated_shader");
+    replace({nop, nop, 0xbf830000, endpgm});
+    reject([&] { reduced(capture); }, "unsupported_scalar_control");
+
+    // 32 reads in each of 128 draws exhaust the frame's ordered read limit.
+    std::vector<Word> reads;
+    for (unsigned i = 0; i < 32; ++i) reads.insert(reads.end(), {direct, null_offset, wait});
+    reads.insert(reads.end(), {endpgm, nop, nop, nop});
+    replace(reads);
+    check(reduced(capture, false, 128, 128).size() == 4096, "read limit");
+    reads.insert(reads.begin(), {direct, null_offset, wait, nop});
+    replace(reads);
+    reject([&] { reduced(capture, true, {}, 128); }, "planner_budget");
+
+    // 64 complete allocations of 16,384 instructions reach both the code
+    // and work limits. The next draw must fail at admission, before a scan.
+    std::vector<Word> full(16384, nop);
+    full.back() = endpgm;
+    replace(full);
+    check(reduced(capture, true, 64, 64).empty(), "instruction limit");
+    reject([&] { reduced(capture, true, {}, 65); }, "planner_code_budget");
 }
 
 void draw() {
@@ -285,6 +383,7 @@ int main() try {
     draw();
     multiple_draws();
     dependent_loads();
+    linear_programs();
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';
     return 1;
