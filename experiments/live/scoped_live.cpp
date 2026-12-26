@@ -42,19 +42,25 @@ namespace ps5::runtime::live_profile {
 namespace {
 // Diagnostic only. Stop the clock before emitting the sample.
 struct ServiceTimer {
-    const char* enabled = std::getenv("PS5_SERVICE_TIMING");
+    static bool active() {
+        static const bool on = [] {
+            auto* value = std::getenv("PS5_SERVICE_TIMING");
+            return value && std::string_view(value) == "1";
+        }();
+        return on;
+    }
     const std::string& nid;
     std::string_view module;
     const uint64_t& completed;
     uint64_t before, flips, start;
     ServiceTimer(const std::string& n, std::string_view m, const uint64_t& c, uint64_t f)
         : nid(n), module(m), completed(c), before(c), flips(f),
-          start(enabled ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0) {}
+          start(active() ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0) {}
     ~ServiceTimer() {
-        if (!enabled) return;
+        if (!active()) return;
         auto end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         std::fprintf(stderr, "SERVICE_NS %llu %llu %.*s %s %llu %d\n",
-                     before, flips, int(module.size()), module.data(), nid.c_str(), end-start,
+                     before, flips, int(module.size()), module.empty() ? "" : module.data(), nid.c_str(), end-start,
                      int(completed > before));
     }
 };

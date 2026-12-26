@@ -25,3 +25,9 @@ PS5_VERIFY_ARCHIVE_READ=1 build/ps5_live "$GAME" --execute-scoped --experimental
 ```
 
 The opt-in check compares guest memory with nonempty .rpf data copied by kernel read/pread, buffered stdio or APR. It excludes EOF padding and loader reads. A readback failure is diagnostic and does not change the service result. Matching offsets and lengths alone cannot identify the file. No graphics or playability claim follows from the check.
+
+## Private diagnostics
+
+Set `PS5_IMPORT_REPORT=1` for `ps5_inventory_probe --startup` to emit import records on stderr. Each record gives the symbol index, module, library, identifier, type, binding state and two version words. The normal JSON result stays on stdout.
+
+Set `PS5_SERVICE_TIMING=1` for `ps5_live --execute-scoped` to log service attempts on stderr. A `SERVICE_NS` line contains the prior completed count, indexed flips, module, identifier, handler thread CPU nanoseconds and completion flag. The timer includes service validation and excludes guest execution, waiting and printing the log line. Timing perturbs short calls. A failed or deferred call measures only the attempted dispatch. Keep both diagnostics disabled for ordinary runs.

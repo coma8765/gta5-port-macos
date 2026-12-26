@@ -57,11 +57,13 @@ inline int startup_inventory(const char* source) {
     if (m.elf_type != 0xfe10 || m.relocations.size() != plan.bindings.size())
         throw std::runtime_error("incomplete_scoped_plan");
     std::set<uint32_t> eager, unresolved, data, functions, stops;
+    const auto* flag = std::getenv("PS5_IMPORT_REPORT");
+    const bool report = flag && std::string_view(flag) == "1";
     size_t deferred = 0, rejected = 0, bound = 0;
     for (size_t i = 0; i < m.relocations.size(); ++i) {
         const auto& r = m.relocations[i];
         const auto& b = plan.bindings[i];
-        if (std::getenv("PS5_IMPORT_REPORT") && r.symbol) {
+        if (report && r.symbol) {
             for (const auto& ref : imports.symbols) {
                 if (ref.symbol_index != r.symbol) continue;
                 auto& mod = imports.modules.at(ref.module);
