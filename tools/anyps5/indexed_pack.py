@@ -196,9 +196,16 @@ def check_fragment_activity(module):
     return True
 
 
-def check_graphics_buffers(module, reflection):
-    """Match ordinary indexed storage, flattened SRT and spilled shader data."""
+def check_graphics_buffers(module, reflection, *, mesh=False):
+    """Match indexed vertex/fragment storage, flattened SRT and spilled shader data."""
     vertex = module["stage"] == "vertex"
+    if (module["stage"] not in ("vertex", "fragment") or (mesh and vertex) or
+            "flat_active" in module):
+        raise ValueError("invalid graphics activity stage")
+    active = module.get("buffer_active")
+    if "buffer_active" in module and (not isinstance(active, list) or
+            any(type(bit) is not bool for bit in active) or all(active)):
+        raise ValueError("invalid graphics buffer activity")
     base = 0 if vertex else 65
     roles = {base: 0, base + 61: 6}
     if not vertex:
@@ -218,8 +225,20 @@ def check_graphics_buffers(module, reflection):
                 b.get("image_samplers") or "image_shape" in b):
             raise ValueError("invalid indexed storage binding")
         if role == 0:
-            if not 1 <= count <= (24 if vertex else 8) or len(words) != count * 4:
+            wide = mesh and active and 25 <= count <= 29
+            if (not wide and not 1 <= count <= (24 if vertex else 8)) or len(words) != count * 4:
                 raise ValueError("invalid indexed storage count")
+            bounds = b.get("buffer_read_bound")
+            if active and (len(active) != count or not isinstance(bounds, list) or len(bounds) != count or
+                           any(type(n) is not int or not 0 <= n <= 0xffffffff for n in bounds)):
+                raise ValueError("unmatched graphics buffer activity")
+            for i in range(count):
+                raw = words[i*4:i*4+4]
+                if active and not active[i]:
+                    if any(raw) or bounds[i]:
+                        raise ValueError("invalid inactive graphics buffer")
+                elif not (raw[0] or raw[1] & 0xffff):
+                    raise ValueError("null active graphics buffer")
             for key in ("buffer_written", "buffer_atomic"):
                 if not isinstance(b.get(key), list) or len(b[key]) != count or any(x is not False for x in b[key]):
                     raise ValueError("writable indexed storage")
@@ -232,6 +251,10 @@ def check_graphics_buffers(module, reflection):
     # follow the active user words, packed four per dword, with zero bias.
     spill = buffers.get(127)
     count = buffers[base]["count"] if base in buffers else 0
+    if active and not count:
+        raise ValueError("missing graphics buffers")
+    if mesh and base + 61 in buffers:
+        raise ValueError("unexpected flattened mesh fragment SRT")
     if spill:
         words = spill["guest_descriptor"]
         users = module.get("shader_data_user_words")
@@ -243,15 +266,19 @@ def check_graphics_buffers(module, reflection):
                 reflection.get("push_constant") is not None):
             raise ValueError("invalid indexed shader data")
 
-    # SPIRV-Cross reserves buffer 25 for the size table. The texture and
-    # sampler indices are independent of this namespace.
+    # translate_stage reserves buffer 30 only for a wide fragment array.
+    # Texture and sampler indices are independent of this namespace.
+    table = 30 if count >= 25 else 25
     first = 0 if spill else 1
+    if not buffers and reflection.get("buffer_size_table_index") == 30:
+        raise ValueError("unexpected wide indexed size table")
     if buffers:
         push = reflection.get("push_constant")
         if not spill and (not isinstance(push, dict) or type(push.get("metal_index")) is not int or
                           push["metal_index"] != 0 or push.get("declared_bytes") != 128):
             raise ValueError("invalid indexed push binding")
-        if reflection.get("buffer_size_table_index") != 25:
+        if (type(reflection.get("buffer_size_table_index")) is not int or
+                reflection["buffer_size_table_index"] != table):
             raise ValueError("invalid indexed size table")
     for r in reflection.get("resources", []):
         slot, start, n = r.get("binding"), r.get("metal_index"), r.get("count")
@@ -262,11 +289,15 @@ def check_graphics_buffers(module, reflection):
         if (any(type(x) is not int for x in (slot, start, n, r.get("set"))) or
                 r.get("type") != "storage_buffer" or r["set"] != 0 or slot not in buffers or
                 n != buffers[slot]["count"] or start != (first if slot == base else first + count) or
-                start + n > 25 or
+                start + n > table or
                 r.get("needs_byte_size") is not (slot == base)):
             raise ValueError("invalid indexed storage reflection")
         b = buffers.pop(slot)
         if slot != base:
+            # Mesh PS spill bindings predate --indexed-auxiliary and have
+            # their full extent fixed by the shader data contract above.
+            if mesh and slot == 127 and "minimum_dwords" not in r:
+                continue
             minimum = r.get("minimum_dwords")
             if type(minimum) is not int or not 1 <= minimum <= len(b["guest_descriptor"]):
                 raise ValueError("indexed auxiliary read exceeds descriptor")
@@ -360,7 +391,8 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
             elif any(port.get("name") in ("gl_BaryCoordKHR", "gl_BaryCoordNoPerspKHR",
                                           "gl_BarycentricReciprocalW") for port in reflection.get("inputs", [])):
                 raise ValueError("unlinked indexed barycentric varying")
-            check_graphics_buffers(module, reflection)
+        if stage != "mesh":
+            check_graphics_buffers(module, reflection, mesh=mesh)
         if stage == "mesh":
             size = reflection.get("local")
             vertices = reflection.get("output_vertices")

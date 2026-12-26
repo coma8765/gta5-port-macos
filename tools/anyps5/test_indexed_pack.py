@@ -518,10 +518,90 @@ class IndexedPack(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(module | dict(bindings=[storage | dict(buffer_written=[True]*n), aux]), abi)
             if spill:
+                # Mesh PS passes omit --indexed-auxiliary. Keep ordinary PS strict.
+                legacy = extra.copy()
+                del legacy["minimum_dwords"]
+                legacy_abi = abi | dict(resources=[guest, legacy])
+                check(module, legacy_abi, mesh=True)
+                with self.assertRaises(ValueError):
+                    check(module, legacy_abi)
+                with self.assertRaises(ValueError):
+                    check(module | dict(shader_data_dwords=33), legacy_abi, mesh=True)
                 for change in (dict(shader_data_dwords=33), dict(push_constants=[1]),
                                dict(memory_offset_dword=31), dict(shader_data_user_words=[1]*32)):
                     with self.assertRaises(ValueError):
                         check(module | change, abi)
+
+    @staticmethod
+    def inactive_storage(stage, flags):
+        slot = 0 if stage == "vertex" else 65
+        n = len(flags)
+        words = [w for bit in flags for w in ([4096, 16<<16, 1, 0] if bit else [0]*4)]
+        storage = dict(set=0, kind=1, role=0, binding=slot, count=n, guest_descriptor=words,
+                       buffer_atomic=[False]*n, buffer_written=[False]*n,
+                       buffer_read_bound=[16 if bit else 0 for bit in flags])
+        module = dict(stage=stage, bindings=[storage], buffer_active=flags)
+        guest = dict(set=0, type="storage_buffer", binding=slot, count=n,
+                     metal_index=1, needs_byte_size=True)
+        abi = dict(resources=[guest], buffer_size_table_index=30 if n >= 25 else 25,
+                   push_constant=dict(metal_index=0, declared_bytes=128))
+        return module, abi
+
+    def test_graphics_buffer_activity(self):
+        check = indexed_pack.check_graphics_buffers
+        for stage in ("vertex", "fragment"):
+            flags = [True]*4 + [False, True]
+            module, abi = self.inactive_storage(stage, flags)
+            check(module, abi)
+            storage = module["bindings"][0]
+            for bad in (None, [], flags[:-1], [True]*6, [False]*6, [True]*4+[0, True]):
+                with self.assertRaises(ValueError):
+                    check(module | dict(buffer_active=bad), abi)
+            for bad in (dict(flat_active=[]), dict(bindings=[])):
+                with self.assertRaises(ValueError):
+                    check(module | bad, abi)
+            with self.assertRaises(ValueError):
+                check(dict(stage=stage, bindings=[storage]), abi)
+            for bad in (dict(buffer_read_bound=[16]*6), dict(buffer_read_bound=[]),
+                        dict(buffer_read_bound=[0]*4+[False, 0]), dict(guest_descriptor=[1]*24),
+                        dict(guest_descriptor=[0]*24), dict(buffer_written=[True]*6)):
+                with self.assertRaises(ValueError):
+                    check(module | dict(bindings=[storage | bad]), abi)
+
+    def test_wide_mesh_fragment_storage(self):
+        check = indexed_pack.check_graphics_buffers
+        for n in (25, 29):
+            module, abi = self.inactive_storage("fragment", [True]+[False]*(n-1))
+            check(module, abi, mesh=True)
+            with self.assertRaises(ValueError):
+                check(module, abi)
+            for bad in (25, 30.0, None):
+                with self.assertRaises(ValueError):
+                    check(module, abi | dict(buffer_size_table_index=bad), mesh=True)
+            with self.assertRaises(ValueError):
+                check(module, abi | dict(resources=[abi["resources"][0] | dict(metal_index=2)]), mesh=True)
+            populated, abi = self.inactive_storage("fragment", [True]*n)
+            del populated["buffer_active"]
+            with self.assertRaises(ValueError):
+                check(populated, abi, mesh=True)
+        module, abi = self.inactive_storage("fragment", [True]+[False]*29)
+        with self.assertRaises(ValueError):
+            check(module, abi, mesh=True)
+        module, abi = self.inactive_storage("fragment", [True,False])
+        with self.assertRaises(ValueError):
+            check(module, abi | dict(buffer_size_table_index=30), mesh=True)
+        module, abi = self.inactive_storage("vertex", [True]+[False]*24)
+        with self.assertRaises(ValueError):
+            check(module, abi)
+
+    def test_mesh_fragment_activity_before_publication(self):
+        self.stream()
+        self.mesh = True
+        self.fragment_activity = dict(buffer_active=[False])
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            indexed_pack.main(self.argv)
+        self.assertIn("missing graphics buffers", errors.getvalue())
+        self.assertFalse(self.output.exists())
 
     def test_fragment_activity(self):
         self.image_pair(True)
