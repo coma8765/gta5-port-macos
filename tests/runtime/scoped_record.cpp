@@ -324,6 +324,49 @@ int main() try {
                {0xc0031500, 7, 8, 9, 0xa079});
     grow_fixed(sites[11].nid, {.rdi=dcb, .rsi=upper | 120, .rdx=0x100}, {0xc0012d00, 120, 0x22});
 
+    // An empty command buffer can acquire its first backing through the
+    // guest callback. A zero jump target is a placeholder for later patching.
+    auto grow_jump = [&](std::string_view nid, cpu::Registers args, std::array<uint32_t, 4> words) {
+        const auto plan = scoped_fixed_words(nid, args);
+        check(plan && plan->size == 4);
+        ScopedContextOp op;
+        op.begin(dcb, *plan);
+        store(dcb, Descriptor{});
+        fail_advance(op, false, "unsupported_agc_command_capacity");
+        store(dcb, Descriptor{0, cursor, 0, 0, target, user});
+        fail_advance(op, false, "invalid_agc_command_cursors");
+        store(dcb, Descriptor{0, 0, 0, 0, target, user});
+        const auto before = snapshot();
+        check(!op.advance(*engine, false) && op.requested == 4 && op.callback == target &&
+              op.user == user && snapshot() == before);
+        auto unbound = op;
+        store(scratch, sentinel);
+        store(dcb, Descriptor{scratch, scratch + 16, scratch, 0, target, user});
+        fail_advance(unbound, true, "invalid_agc_packet_range");
+        check(packet() == sentinel);
+        store(dcb, Descriptor{cursor, cursor + 16, cursor, 0, target, user});
+        store(cursor, sentinel);
+        check(op.advance(*engine, true) == cursor);
+        auto wanted = sentinel;
+        std::copy(words.begin(), words.end(), wanted.begin());
+        std::array<uint8_t, sizeof(Packet)> bytes{};
+        engine->read(cursor, bytes);
+        engine->read(dcb + 16, head);
+        check(std::bit_cast<Packet>(bytes) == wanted && std::bit_cast<uint64_t>(head) == cursor + 16);
+        fail_advance(op, true, "invalid_agc_context_resume");
+
+        constexpr auto local = scratch + 128, storage = local + sizeof(Descriptor);
+        store(local, Descriptor{storage, storage + 0x400, storage, storage + 0x400, target});
+        op.begin(local, *plan, scratch, {scratch, scratch + map_size});
+        check(op.advance(*engine, false) == storage && !engine->gpu_readable(storage, 16));
+        std::array<uint8_t, 16> recorded{};
+        engine->read(storage, recorded);
+        check(std::bit_cast<decltype(words)>(recorded) == words);
+    };
+    grow_jump("xSAR0LTcRKM", {.rdi=dcb, .rsi=1, .rdx=2, .r9=1}, {0xc0023f00, 0, 0, 0x2f300000});
+    grow_jump("e1DFTg+Sd8U", {.rdi=dcb, .rsi=7, .rdx=0x123456780003, .rcx=upper | 12},
+              {0xc0023f00, 0x56780000, 0x1234, 0x3f90000c});
+
     // The scoped recorder and patchers can work on CPU staging memory.
     // Ordinary GPU patchers must reject precisely the same packet.
     for (size_t bank = 0; bank < 3; ++bank) {
