@@ -492,11 +492,14 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         auto* timing = result.live_cpu_timing ? &*result.live_cpu_timing : nullptr;
         CaptureTimer capture_timer(timing, &LiveCpuTiming::capture_us);
         try {
+            uint64_t begin{};
             {
                 CaptureTimer timer(timing, &LiveCpuTiming::snapshot_us);
+                if (session.draw_timeline) begin = DrawTimeline::now();
                 result.snapshot_attempt(engine.memory(), startup.origin,
                     site->trap_pc, sequence, site->ranges(result.exit.state));
             }
+            if (session.draw_timeline) session.report_draw_timeline(*result.submission, begin);
             DrawInputRecording* recording = nullptr;
             if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
                 recording = &result.draw_inputs.emplace();
@@ -537,6 +540,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
     auto dispatch = [&](unsigned thread, uint64_t stop) {
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline, false, limits.dynamic_agc);
+        if (!result.in_initializer && startup.origin == gpu::Origin::live &&
+            DrawTimeline::requested(std::getenv("PS5_EXPERIMENT_DRAW_TIMELINE")))
+            session.draw_timeline.emplace();
         const auto* trace = std::getenv("PS5_TRACE_SERVICES");
         if (trace && std::string_view(trace) == "1" && startup.origin == gpu::Origin::live) {
             session.trace_counts.reserve(startup.targets.size());

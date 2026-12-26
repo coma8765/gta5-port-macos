@@ -8,6 +8,7 @@
 #include "runtime/sampler_handoff_checks.hpp"
 #include "runtime/upload_slices.hpp"
 #include "runtime/agc_dynamic.hpp"
+#include "runtime/draw_timeline.hpp"
 #include "runtime/agc_dynamic_capture.hpp"
 #include "runtime/agc_vertices.hpp"
 #include "services/read.hpp"
@@ -264,6 +265,10 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    std::optional<DrawTimeline> draw_timeline;
+    void report_draw_timeline(const gpu::SubmissionCapture& capture, uint64_t begin) {
+        draw_timeline->emit(capture, begin, dynamic_agc_state.generation(), dynamic_agc_state.baseline());
+    }
     // This hook is owned by launch() and invoked only at a checked live
     // SubmitDcb trap. It retains the Engine and Session for the real RET.
     std::function<bool(const Event&, gpu::Word)> on_dcb;

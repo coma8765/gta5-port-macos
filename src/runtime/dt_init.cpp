@@ -954,15 +954,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return ok;
         }
         case Service::draw_auto: {
-            uint64_t dcb{}, draw_packet{};
+            uint64_t dcb{}, draw_packet{}, production{};
             uint32_t draw_count{};
             const auto ok = run([&](const auto& args) {
                 dcb = args.rdi;
                 draw_count = static_cast<uint32_t>(args.rsi);
+                if (draw_timeline) production = DrawTimeline::now();
                 draw_packet = dynamic_agc_state.draw(engine, args);
                 return draw_packet;
             });
-            if (ok) dynamic_agc_state.commit_draw(engine, dcb, draw_packet, draw_count);
+            if (ok) {
+                dynamic_agc_state.commit_draw(engine, dcb, draw_packet, draw_count);
+                if (draw_timeline) draw_timeline->commit(*dynamic_agc_state.last_draw(), production);
+            }
             return ok;
         }
         case Service::sh_direct:
@@ -1556,6 +1560,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return event;
                 }
                 const auto started = std::chrono::steady_clock::now();
+                if (draw_timeline) draw_timeline->submit();
                 submitted_counter = counter.read(started);
                 profile.frame(returned_dcbs + 1);
                 if (!on_dcb(event, returned_dcbs + 1)) return event;
@@ -1602,6 +1607,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pending_save_lookup.reset();
                 ++platform_calls;
                 dynamic_agc_state.reset();
+                if (draw_timeline) draw_timeline->reset();
                 dynamic_agc_active = false;
                 dynamic_scratch.reset();
                 frame_site = main.frame_calls.begin();
@@ -1891,6 +1897,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     command_buffer = call.output;
                     command_base = event.exit.state.rax;
                     dynamic_agc_state.reset();
+                    if (draw_timeline) draw_timeline->reset();
                     dynamic_scratch.reset();
                     break;
                 case Service::set_flip:
@@ -1905,6 +1912,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     // flip packets. Every later list/draw is recorded from the
                     // ABI-level calls instead of reusing the first frame.
                     dynamic_agc_state.activate_capture(engine, command_buffer);
+                    if (draw_timeline) draw_timeline->activate(*dynamic_agc_state.baseline());
                     dynamic_agc_active = true;
                     break;
                 default:
@@ -4379,6 +4387,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 dynamic_agc_state.adopt(indirect::uc, config.packet, command_buffer, config.table,
                                         static_cast<uint32_t>(config.count), config.capacity);
                 dynamic_agc_state.activate_capture(engine, command_buffer);
+                if (draw_timeline) draw_timeline->activate(*dynamic_agc_state.baseline());
                 dynamic_agc_active = true;
             }
             if (direct_tail.outer) {
@@ -5349,6 +5358,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             command_base = event.exit.state.rax;
             ++queue_generation;
             dynamic_agc_state.reset();
+            if (draw_timeline) draw_timeline->reset();
             dynamic_agc_active = false;
             dynamic_scratch.reset();
             stream_surface = {};
