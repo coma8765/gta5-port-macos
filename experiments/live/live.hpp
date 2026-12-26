@@ -5,8 +5,19 @@
 #include <filesystem>
 #include <iomanip>
 #include <ostream>
+#include <string_view>
 
 namespace ps5::runtime {
+// Only the complete, cancellable live launch may replace its own preparation
+// deadline. The caller must finish preparation and check that deadline first.
+inline bool clockless_live_launch(std::string_view option, LiveMode mode, const Limits& limits,
+                                  bool arm_active) {
+    return option == "all" && mode == LiveMode::launch && arm_active &&
+           limits.timeout == UploadSlices::max_timeout(true) && limits.max_dispatches &&
+           limits.dynamic_agc && limits.continue_submission && limits.upload_slices &&
+           limits.preserve_join_time && limits.cancel.stop_possible() && !limits.cancel.stop_requested();
+}
+
 inline void write_event_caller_rejection(std::ostream& out, const Result& result) {
     if (result.event_caller_rejection)
         out << R"(,"event_caller_rejection":)" << std::quoted(result.event_caller_rejection);

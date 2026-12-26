@@ -93,16 +93,19 @@ static void submission_budget_checks() {
     using namespace std::chrono_literals;
     constexpr uint64_t pc = 0x100000, stack = 0x200000;
     constexpr std::array<Trap, 3> traps{{{pc, pc + 1}, {pc + 2, pc + 3}, {pc + 4, pc + 5}}};
-    enum class Mode { normal, clockless, cancel, expired, overflow };
-    for (auto mode : {Mode::normal, Mode::clockless, Mode::cancel, Mode::expired, Mode::overflow}) {
+    enum class Mode { normal, clockless, cancel, expired, overflow, launch, launch_cap, launch_cancel };
+    for (auto mode : {Mode::normal, Mode::clockless, Mode::cancel, Mode::expired, Mode::overflow,
+                      Mode::launch, Mode::launch_cap, Mode::launch_cancel}) {
         ObservedEngine engine;
         engine.map(pc, 4096, 5);
         engine.map(stack, 4096, 6);
         engine.write(pc, Bytes{0xcc, 0xc3, 0xcc, 0xc3, 0xcc});
         engine.write(stack, std::bit_cast<std::array<uint8_t, 16>>(std::array{pc + 2, pc + 4}));
         const auto thread = engine.create({.rip = pc, .rsp = stack});
-        const auto startup = mode == Mode::expired ? Clock::time_point{} : Clock::now() + 5s;
-        Session session(engine, std::array{thread}, 8, 2, startup, false, true);
+        const bool launch = mode == Mode::launch || mode == Mode::launch_cap || mode == Mode::launch_cancel;
+        const auto startup = launch ? Clock::time_point::max()
+                           : mode == Mode::expired ? Clock::time_point{} : Clock::now() + 5s;
+        Session session(engine, std::array{thread}, 8, mode == Mode::launch_cap ? 1u : 2u, startup, false, true);
         if (mode == Mode::normal) session.set_frame_budget(2, 8s, 1);
         else if (mode == Mode::overflow) session.set_frame_budget(UINT_MAX, 8s, {}, true);
         else session.set_frame_budget(2, 8s, 1, true);
@@ -112,8 +115,20 @@ static void submission_budget_checks() {
                     !session.ticks(), "clockless launch bypassed startup deadline");
             continue;
         }
-        require(engine.observed_deadline == startup && !session.submission_budget_renewals(),
-                "armed clockless execution before first submission");
+        require(engine.observed_deadline == startup && session.current_deadline() == startup &&
+                !session.submission_budget_renewals(), "changed startup budget before first submission");
+        if (mode == Mode::launch_cap || mode == Mode::launch_cancel) {
+            require(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == pc &&
+                    session.ticks() == 1, "clockless launch missed first trap");
+            const bool cap = mode == Mode::launch_cap;
+            if (!cap) engine.cancel();
+            const auto end = session.dispatch({}, traps[1].pc);
+            require(end.exit.reason == cpu::Reason::cancelled && end.exit.state.rip == pc + 1 &&
+                    end.exit.detail == (cap ? "dispatch_limit" : "cancelled") && session.ticks() == (cap ? 1u : 2u) &&
+                    session.current_deadline() == startup && !session.submission_budget_renewals(),
+                    "clockless launch bypassed dispatch cap or cancellation before renewal");
+            continue;
+        }
         if (mode == Mode::overflow) {
             require(event.exit.reason == cpu::Reason::service && session.ticks() == 1, "missing initial trap");
             try {
