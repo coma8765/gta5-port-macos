@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/dcc.hpp"
+#include "gpu/indexed_float_planes.hpp"
 #include "gpu/indexed_geometry_pass.hpp"
 #include "gpu/indexed_query.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
@@ -13,7 +14,7 @@ struct IndexedAttachment {
     Word width, height;
     bool linear_rg16;
     bool packed_mip{};
-    size_t rgba16_keys{}; // Active RGBA16/32 float keys, excluding captured page padding.
+    size_t rgba16_keys{}; // Active float keys, excluding captured page padding.
     bool linear_r8{};
 };
 
@@ -35,8 +36,15 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
         const auto layout = rg16 ? linear_rg16_target_from_cx(get,slot) : linear_bgra_target_from_cx(get,slot);
         out = {{layout.address, layout.bytes}, {}, layout.width, layout.height, rg16};
     } else if (info == 0x10040718) {
-        const auto planes = dcc_capture_ranges(get,slot);
-        out = {{planes.address,planes.bytes},{planes.key_address,planes.key_bytes},256,256,false,true};
+        const auto dims = get(0x3b0 + slot);
+        if (dims && !(*dims >> 28)) {
+            const auto planes = indexed_rgb11_target_ranges(get,slot);
+            out = {{planes.address,planes.bytes},{planes.key_address,planes.key_bytes},
+                   1 + (*dims >> 14),1 + (*dims & 16383),false,false,planes.key_bytes};
+        } else {
+            const auto planes = dcc_capture_ranges(get,slot);
+            out = {{planes.address,planes.bytes},{planes.key_address,planes.key_bytes},256,256,false,true};
+        }
     } else if (info == 0x10040730 || info == 0x10040738) {
         const auto layout = float_dcc_target_from_cx(get,slot);
         const auto extent = memory.empty() ? layout.key_bytes : float_dcc_key_extent(layout,memory);

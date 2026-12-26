@@ -487,6 +487,50 @@ void rgba16_dcc_roundtrip() {
     check(result.size() == 2 && result[0].bytes == padded && result[1].bytes == active);
 }
 
+void rgb11_single_level() {
+    constexpr Word w=129,h=9;
+    auto descriptor = image(dest,w,h,keys);
+    descriptor[1] = (descriptor[1] & ~(511u << 20)) | (36u << 20);
+    descriptor[3] = 0x91b003ac;
+    const auto step = draw(descriptor,w,h,true,0x10040718,keys,0x13572468);
+    std::vector<uint8_t> color(2*65536,0xab), meta(4096,0xff);
+    color[0]=1;
+    color[4]=2;
+    color[4096]=3;
+    color[65536]=4;
+    const std::array memory{Snapshot{dest,color},Snapshot{keys,meta}};
+    const auto target = indexed_target(step,memory);
+    const auto sampled = indexed_texture(step,memory);
+    check(target.target && !sampled.target && target.format == IndexedSurfaceFormat::rg11b10_float &&
+          sampled.format == target.format && sampled.linear == target.linear && sampled.width == w &&
+          sampled.height == h && sampled.linear.size() == w*h*4 && sampled.linear[0] == 1 &&
+          sampled.linear[4] == 2 && sampled.linear[4*(8*w+8)] == 3 && sampled.linear[4*128] == 4);
+    reject("invalid_indexed_writeback",[&] { indexed_writeback(sampled,sampled.linear); });
+    auto edited = target.linear;
+    edited[4*(8*w+8)] = 0x55;
+    auto expected = color;
+    expected[4096] = 0x55;
+    const auto writes = indexed_writeback(target,edited);
+    check(writes.size() == 2 && writes[0].bytes == expected && writes[1].bytes == meta);
+    std::ranges::fill(meta,0x10);
+    const auto single = indexed_texture(step,memory);
+    check(single.linear[4] == 1 && single.linear[4*128] == 4);
+    for (uint8_t k : {0,0x40,0x80,0xc0,0x20}) {
+        std::ranges::fill(meta,k);
+        const auto cleared = indexed_target(step,memory);
+        const Word value = k == 0x20 ? 0x13572468u : (k & 0x80) ? 0x781e03c0u : 0;
+        check(std::memcmp(cleared.linear.data(),&value,4) == 0);
+        if (k != 0x20) check(indexed_texture(step,memory).linear == cleared.linear);
+        else reject("missing_dcc_clear_word",[&] { indexed_texture(step,memory); });
+        const auto saved = indexed_writeback(cleared,cleared.linear);
+        check(std::ranges::all_of(saved[1].bytes,[](uint8_t x) { return x == 0xff; }));
+    }
+    meta.back() = 0xff;
+    reject("mixed_dcc_keys",[&] { indexed_texture(step,memory); });
+    descriptor[5] |= 0x80;
+    reject("unsupported_indexed_float_sample",[&] { indexed_texture(descriptor,memory); });
+}
+
 void packed_mip_zero() {
     constexpr std::size_t tile = 65536, mip = 2*tile;
     // Materialized keys make the nonzero clear register inactive.
@@ -517,7 +561,7 @@ void packed_mip_zero() {
     check(writes.size() == 2 && writes[0].address == dest && writes[0].bytes == expected &&
           writes[1].address == keys && writes[1].bytes == meta && src[mip+3*tile] == 4);
     reject("invalid_indexed_writeback", [&] { indexed_writeback(target,src); });
-    reject("unsupported_dcc_capture", [&] { indexed_target(draw({},256,256,true,0x10040718),memory); });
+    reject("missing_range", [&] { indexed_target(draw({},256,256,true,0x10040718),memory); });
     reject("missing_range", [&] { indexed_target(step,std::span(memory).first(1)); });
     const std::array truncated{Snapshot{dest,std::span(src).first(4*tile)},memory[1]};
     reject("missing_range", [&] { indexed_target(step,truncated); });
@@ -579,5 +623,6 @@ int main() {
     rgba16_dcc_roundtrip();
     rgba32_dcc_roundtrip();
     packed_roundtrip();
+    rgb11_single_level();
     packed_mip_zero();
 }

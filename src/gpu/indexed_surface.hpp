@@ -3,6 +3,7 @@
 #include "gpu/dcc.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/indexed_sampled.hpp"
+#include "gpu/indexed_float_planes.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/shader/graphics_users.hpp"
 #include "gpu/submission.hpp"
@@ -131,10 +132,11 @@ private:
         detile(data, [&](Word x, Word y) { return guest_surface_offset(layout.color, x, y); });
     }
 
-    // The three UNORM/sRGB targets use the same four-byte R_X equation.
+    // Single-level UNORM/sRGB and RGB11_FLOAT use the same four-byte R_X equation.
     // Keep their native channel order for upload, including BGRA and sRGB.
     IndexedSurface(DccCaptureRanges ranges, Word dims, IndexedSurfaceFormat kind,
-                   std::optional<Word> clear_word, std::span<const Snapshot> memory, bool render_target = true)
+                   std::optional<Word> clear_word, std::span<const Snapshot> memory,
+                   bool render_target = true)
         : address(ranges.address), width(1 + (dims >> 14)), height(1 + (dims & 16383)),
           format(kind), bytes(ranges.bytes), key_address(ranges.key_address),
           key_bytes(ranges.key_bytes), target(render_target), tiles(rgba_tiles(address,width,height)) {
@@ -163,8 +165,15 @@ private:
             texel = *clear_word;
         } else {
             if (key & 0x3f) throw Error{"unsupported_dcc_key",0,key_address,key_bytes,"resource"};
-            const Word alpha = kind == IndexedSurfaceFormat::rg16_unorm ? 0xffff0000u : 0xff000000u;
-            texel = ((key & 0x80) ? ~alpha : 0) | ((key & 0x40) ? alpha : 0);
+            if (kind == IndexedSurfaceFormat::rg11b10_float) {
+                // AnyPS5 FillDccClear and One: a three-channel format has no
+                // alpha channel. Encode 1.0 at each unsigned float width.
+                constexpr Word ones = 0x3c0u | (0x3c0u << 11) | (0x1e0u << 22);
+                texel = (key & 0x80) ? ones : 0;
+            } else {
+                const Word alpha = kind == IndexedSurfaceFormat::rg16_unorm ? 0xffff0000u : 0xff000000u;
+                texel = ((key & 0x80) ? ~alpha : 0) | ((key & 0x40) ? alpha : 0);
+            }
         }
         // Draw.cpp writeTexels materializes uniform clears over all padding.
         native.resize(bytes);
@@ -273,7 +282,13 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
         return {ranges,*get(0x3b0 + slot),kind,get(0x323 + 15*slot),memory};
     }
     if (info == 0x10008024) return {dcc_target_layout_from_cx(get, slot), memory};
-    if (info == 0x10040718) return {dcc_capture_ranges(get, slot), memory};
+    if (info == 0x10040718) {
+        const auto dims = get(0x3b0 + slot);
+        if (dims && !(*dims >> 28))
+            return {indexed_rgb11_target_ranges(get,slot),*dims,IndexedSurfaceFormat::rg11b10_float,
+                    get(0x323 + 15*slot),memory};
+        return {dcc_capture_ranges(get, slot), memory};
+    }
     if (info == 0x10040730 || info == 0x10040738) return {float_dcc_target_from_cx(get, slot), memory, true};
     throw Error{"unsupported_indexed_target", 0};
 } catch (Error& e) {
@@ -287,6 +302,11 @@ inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const
     if (d[3] == 0x90000204)
         return {linear_r8_image(d), memory, IndexedSurfaceFormat::r8_unorm, false};
     const auto format = (d[1] >> 20) & 0x1ff;
+    if (d[3] == 0x91b003ac && format == 36) {
+        const auto ranges = indexed_float_sample_ranges(d);
+        const Word dims = (((d[1] >> 30) | ((d[2] & 4095) << 2)) << 14) | (d[2] >> 14);
+        return {ranges,dims,IndexedSurfaceFormat::rg11b10_float,std::nullopt,memory,false};
+    }
     if (d[3] == 0x91b00fac && (format == 71 || format == 77)) {
         const auto ranges = format == 77 ? rgba32_dcc_sample_ranges(d) : rgba16_dcc_sample_ranges(d);
         const auto color = color_tiles(ranges.address, 1 + (d[1] >> 30) + ((d[2] & 4095) << 2),

@@ -111,6 +111,12 @@ void dense() {
 }
 
 void packed() {
+    const auto single = target(0x10040718,513,129);
+    const auto shape = indexed_attachment(draw(single));
+    check(!shape.packed_mip && shape.width == 513 && shape.height == 129 &&
+          shape.color.bytes == 10*65536 && shape.keys.bytes == 8192 && shape.rgba16_keys == 8192);
+    reject(draw(single,color+shape.color.bytes-2),"indexed_index_alias");
+    reject(draw(single,keys+shape.keys.bytes-2),"indexed_index_alias");
     auto mip = target(0x10040718,256,256);
     mip[0x3b0] |= 8u<<28;
     const auto plane = indexed_attachment(draw(mip));
