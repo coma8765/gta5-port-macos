@@ -4,6 +4,7 @@
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_float_planes.hpp"
+#include "gpu/indexed_r8_dcc.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/shader/graphics_users.hpp"
 #include "gpu/submission.hpp"
@@ -73,8 +74,18 @@ private:
     // Preserve inactive texels for tiled target writeback.
     std::optional<TiledSurface> tiles;
     std::optional<DccLayout> dcc;
+    std::optional<IndexedR8Dcc> r8;
     std::vector<uint8_t> native;
     std::vector<uint8_t> key_padding;
+
+    IndexedSurface(IndexedR8Dcc layout, std::span<const Snapshot> memory)
+        : address(layout.address), width(layout.width), height(layout.height),
+          format(IndexedSurfaceFormat::r8_unorm), bytes(layout.bytes),
+          key_address(layout.key_address), key_bytes(layout.key_bytes), target(layout.target), r8(layout) {
+        auto image = layout.read(memory);
+        native = std::move(image.native);
+        linear = std::move(image.linear);
+    }
 
     IndexedSurface(LinearColor layout, std::span<const Snapshot> memory,
                    IndexedSurfaceFormat kind = IndexedSurfaceFormat::bgra8_unorm, bool writable = true)
@@ -267,6 +278,7 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
     if (slot >= 8) throw Error{"invalid_indexed_target_slot", 0};
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c + 15 * slot);
+    if (info == 0x10008004) return {indexed_r8_dcc_target(get,slot),memory};
     if (info == 0x8004 && get(0x3b8 + slot) == 0x4dc00000)
         return {linear_r8_target_from_cx(get, slot), memory, IndexedSurfaceFormat::r8_unorm};
     if (info == 0x40714 && get(0x3b8 + slot) == 0x4dc00000)
@@ -297,6 +309,8 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
 }
 
 inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const Snapshot> memory) {
+    if (d[3] == 0x91b00204 && ((d[1]>>20)&511)==1)
+        return {indexed_r8_dcc_sampled(d),memory};
     if (d[3] == 0x90000204 && (d[1] & ~0xc00000ffu) == (22u << 20))
         return {linear_r32_image(d), memory, IndexedSurfaceFormat::r32_float, false};
     if (d[3] == 0x90000204)
@@ -356,6 +370,7 @@ inline std::vector<Resource> indexed_writeback(const IndexedSurface& target, std
     if (!target.target || linear.size() != std::size_t(target.width) * target.height * target.pixel_bytes())
         throw Error{"invalid_indexed_writeback", 0, target.address, linear.size(), "resource"};
     std::vector<Resource> out;
+    if (target.r8) return target.r8->writeback(target.native,linear);
     if (!target.tiles) {
         out.push_back({target.address, {linear.begin(), linear.end()}});
         return out;

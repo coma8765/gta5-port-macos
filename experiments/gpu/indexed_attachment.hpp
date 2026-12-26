@@ -27,7 +27,12 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c + slot*15);
     IndexedAttachment out{};
-    if (info == 0x8004) {
+    if (info == 0x10008004 || info == 0x10008014) {
+        const auto planes = dcc_capture_ranges(get,slot);
+        const auto dims = *get(0x3b0+slot);
+        out = {{planes.address,planes.bytes},{planes.key_address,planes.key_bytes},
+               1 + (dims >> 14),1 + (dims & 16383),false,false,planes.key_bytes};
+    } else if (info == 0x8004) {
         const auto layout = linear_r8_target_from_cx(get,slot);
         out = {{layout.address, layout.bytes}, {}, layout.width, layout.height, false};
         out.linear_r8 = true;

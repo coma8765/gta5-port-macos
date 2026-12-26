@@ -487,6 +487,29 @@ void rgba16_dcc_roundtrip() {
     check(result.size() == 2 && result[0].bytes == padded && result[1].bytes == active);
 }
 
+void unorm_dcc_views() {
+    constexpr Word w=129,h=9;
+    for (bool single : {true,false}) {
+        auto d = image(dest,w,h,keys);
+        d[1] = (d[1] & ~(511u << 20)) | ((single?1u:23u)<<20);
+        d[3] = single?0x91b00204:0x91b0022c;
+        d[6] = (d[6]&0xff000000) | (single?0x2b0000:0x6b0000);
+        const auto step = draw(d,w,h,true,single?0x10008004:0x10008014,keys,0);
+        std::vector<uint8_t> color(single?65536:131072,0xab), meta(single?256:4096,0xff);
+        const std::array memory{Snapshot{dest,color},Snapshot{keys,meta}};
+        const auto target = indexed_target(step,memory);
+        const auto sample = indexed_texture(step,memory);
+        check(target.target && !sample.target && sample.linear==target.linear &&
+              sample.linear.size()==w*h*(single?1:4));
+        const auto output = indexed_writeback(target,sample.linear);
+        check(output.size()==2 && output[0].bytes==color && output[1].bytes==meta);
+        reject("invalid_indexed_writeback",[&]{ indexed_writeback(sample,sample.linear); });
+        d[6] ^= 0x400000;
+        reject(single?"unsupported_r8_dcc_sample":"unsupported_rg16_dcc_sample",
+               [&]{ indexed_texture(d,memory); });
+    }
+}
+
 void rgb11_single_level() {
     constexpr Word w=129,h=9;
     auto descriptor = image(dest,w,h,keys);
@@ -623,6 +646,7 @@ int main() {
     rgba16_dcc_roundtrip();
     rgba32_dcc_roundtrip();
     packed_roundtrip();
+    unorm_dcc_views();
     rgb11_single_level();
     packed_mip_zero();
 }
