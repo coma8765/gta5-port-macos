@@ -10,43 +10,70 @@ struct LinearColor {
 };
 
 namespace linear_detail {
+enum class Plane { bgra, data };
+
 // AnyPS5 7251c7a8 ColorTargetLayout.cpp, SW_LINEAR. Only dense rows
 // whose active bytes already satisfy the 256-byte pitch alignment.
-inline LinearColor bgra_extent(Address base, Word width, Word height) {
+inline LinearColor dense_extent(Address base, Word width, Word height, Plane plane) {
     const auto bytes = std::size_t(width) * height * 4;
     if (!base || width % 64 || base > (Address{1} << 48) - bytes)
-        throw Error{"invalid_linear_bgra_extent", 0, base, bytes, "resource"};
+        throw Error{plane == Plane::bgra ? "invalid_linear_bgra_extent" : "invalid_linear_data_extent",
+                    0, base, bytes, "resource"};
     return {base, width, height, bytes};
 }
+
+// GuestTextureResource.cpp and TextureFormat.cpp. One slice, one mip,
+// no metadata. PERF_MOD does not affect storage. Match format, dimension,
+// swizzle mode and selectors together even for aliases of the same bytes.
+inline LinearColor image(std::span<const Word, 8> d, Plane plane) {
+    const Word format = d[1] & ~0xc00000ffu;
+    const bool valid = plane == Plane::bgra ?
+        (format == (56u << 20) && d[3] == 0xd0000f2e) :
+        ((format == (29u << 20) && d[3] == 0xd000022c) ||  // RG16_FLOAT, array
+         (format == (22u << 20) && d[3] == 0xd0000204) ||  // R32_FLOAT, array
+         (format == (27u << 20) && d[3] == 0x9000022c));   // RG16_UINT, 2D
+    if (!valid || (d[2] & ~0x0fffcfffu) ||
+        d[4] || (d[5] & ~0x00700000u) || d[6] || d[7])
+        throw Error{plane == Plane::bgra ? "unsupported_linear_bgra_image" : "unsupported_linear_data_image", 0};
+    return dense_extent((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
+                        1 + (d[1] >> 30) + ((d[2] & 4095) << 2), 1 + (d[2] >> 14), plane);
 }
 
-// GuestTextureResource.cpp. One slice, one mip, format 56 with BGRA
-// selectors and no metadata. PERF_MOD does not affect storage.
-inline LinearColor linear_bgra_image(std::span<const Word, 8> d) {
-    if ((d[1] & ~0xc00000ffu) != (56u << 20) || (d[2] & ~0x0fffcfffu) ||
-        d[3] != 0xd0000f2e || d[4] || (d[5] & ~0x00700000u) || d[6] || d[7])
-        throw Error{"unsupported_linear_bgra_image", 0};
-    return linear_detail::bgra_extent((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
-                                     1 + (d[1] >> 30) + ((d[2] & 4095) << 2),
-                                     1 + (d[2] >> 14));
-}
-
-// State.cpp DecodeColorBuffer. COLOR_8_8_8_8, UNORM, alternate swap,
-// linear, single sample and slice, no fast-clear or compression.
-inline LinearColor linear_bgra_target_from_cx(auto&& get, Word slot = 0) {
-    if (slot >= 8) throw Error{"unsupported_linear_bgra_target", 0};
+// State.cpp DecodeColorBuffer. Linear, single sample and slice, no
+// fast-clear or compression. BGRA8 UNORM or RG16_FLOAT.
+inline LinearColor target(auto&& get, Word slot, Plane plane) {
+    const bool bgra = plane == Plane::bgra;
+    const auto unsupported = bgra ? "unsupported_linear_bgra_target" : "unsupported_linear_rg16_target";
+    if (slot >= 8) throw Error{unsupported, 0};
     const Word stride = 0xf * slot;
     auto read = [&](Word reg) -> Word {
         const std::optional<Word> value = get(reg);
-        if (!value) throw Error{"missing_linear_bgra_register", 0};
+        if (!value) throw Error{bgra ? "missing_linear_bgra_register" : "missing_linear_rg16_register", 0};
         return *value;
     };
     const Word high = read(0x390 + slot), dims = read(0x3b0 + slot);
     if (high > 255 || dims >> 28 || read(0x31b + stride) ||
-        read(0x31c + stride) != 0x8828 || read(0x31d + stride) ||
+        read(0x31c + stride) != (bgra ? 0x8828u : 0x40714u) || read(0x31d + stride) ||
         read(0x31e + stride) != 0x48 || read(0x3b8 + slot) != 0x4dc00000)
-        throw Error{"unsupported_linear_bgra_target", 0};
-    return linear_detail::bgra_extent((Address(read(0x318 + stride)) << 8) | (Address(high) << 40),
-                                     1 + (dims >> 14), 1 + (dims & 16383));
+        throw Error{unsupported, 0};
+    return dense_extent((Address(read(0x318 + stride)) << 8) | (Address(high) << 40),
+                        1 + (dims >> 14), 1 + (dims & 16383), plane);
+}
+}
+
+inline LinearColor linear_bgra_image(std::span<const Word, 8> d) {
+    return linear_detail::image(d, linear_detail::Plane::bgra);
+}
+
+inline LinearColor linear_data_image(std::span<const Word, 8> d) {
+    return linear_detail::image(d, linear_detail::Plane::data);
+}
+
+inline LinearColor linear_bgra_target_from_cx(auto&& get, Word slot = 0) {
+    return linear_detail::target(get, slot, linear_detail::Plane::bgra);
+}
+
+inline LinearColor linear_rg16_target_from_cx(auto&& get, Word slot = 0) {
+    return linear_detail::target(get, slot, linear_detail::Plane::data);
 }
 }

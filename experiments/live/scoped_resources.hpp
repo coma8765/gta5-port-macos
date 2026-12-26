@@ -224,11 +224,14 @@ class Snapshotter {
     }
 
     // AnyPS5 7251c7a8 GuestTextureResource.cpp and TextureTiling.cpp:
-    // kStandard256B uses 8x8 blocks for single-level RGBA8. This is a
+    // kStandard256B uses 8x8 blocks for RGBA8 and RGB10A2. This is a
     // capture extent only, separate from the 64 KiB renderer layout.
     void standard_256_image(Words image) {
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
-        if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) ||
+        const auto format = image[1] & ~0xc00000ffu;
+        const bool supported = (format == (56u << 20) && image[3] == 0x90100fac) ||
+                               (format == (50u << 20) && image[3] == 0xd0100fac);
+        if (!supported || (image[2] & ~0x0fffcfffu) ||
             image[4] || image[5] != 0x700000 || image[6] || image[7]) {
             missing(base, 4);
             return;
@@ -257,9 +260,13 @@ class Snapshotter {
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
         const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
         const Word height = 1 + ((image[2] >> 14) & 0x3fff);
-        if (image[3] == 0xd0000f2e) {
+        if (image[3] == 0xd0000f2e || image[3] == 0xd000022c ||
+            image[3] == 0xd0000204 || image[3] == 0x9000022c) {
             gpu::LinearColor layout;
-            try { layout = gpu::linear_bgra_image(image.first<8>()); }
+            try {
+                layout = image[3] == 0xd0000f2e ? gpu::linear_bgra_image(image.first<8>())
+                                                 : gpu::linear_data_image(image.first<8>());
+            }
             catch (const gpu::Error&) { missing(base, 4); return; }
             fetch(layout.address, layout.bytes);
             return;
@@ -387,9 +394,13 @@ class Snapshotter {
                 if (vertex_words > 32) throw gpu::Error{"stage_user_count_overflow", 0};
             }
         }
+        // ShaderRegistry.cpp::PlanRegistered uses the low five count bits
+        // for compute. A short dispatch can leave old image words above it.
+        const auto compute_rsrc = at<1>(state.sh, 0x213);
+        const Word compute_words = compute_rsrc ? (compute_rsrc->front() >> 1) & 31 : 32;
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
-            const Word bound = bank == 0x8c ? vertex_words : 32;
+            const Word bound = compute ? compute_words : (bank == 0x8c ? vertex_words : 32);
             for (Word i = 0; i + 4 <= bound; i += 4) {
                 auto image_words = [&] {
                     return i + 8 <= bound ? at<8>(state.sh, bank + i) : std::nullopt;
@@ -420,7 +431,11 @@ class Snapshotter {
                 if (((d[3] == 0x14204 || d[3] == 0x14004) && stride == 4) ||
                     (d[3] == 0x5004 && stride == 1)) {
                     fetch(address, size_t(stride) * d[2]);
-                } else if (d[3] >> 28 == 13 || d[3] >> 28 == 10) {
+                } else if (d[3] == 0xd0100fac) {
+                    if (auto image = image_words()) standard_256_image(*image);
+                    i += 4;
+                } else if (d[3] >> 28 == 13 || d[3] >> 28 == 10 ||
+                           (compute && !i && d[3] == 0x9000022c)) {
                     if (auto image = image_words()) storage_image(*image);
                     i += 4;
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
@@ -498,9 +513,13 @@ class Snapshotter {
                 if (const auto value = at<1>(state.cx, reg)) return value->front();
                 return {};
             };
-            if (mode && mode->front() == 0x4dc00000 && info->front() == 0x8828) {
+            if (mode && mode->front() == 0x4dc00000 &&
+                (info->front() == 0x8828 || info->front() == 0x40714)) {
                 gpu::LinearColor layout;
-                try { layout = gpu::linear_bgra_target_from_cx(read_cx, i); }
+                try {
+                    layout = info->front() == 0x8828 ? gpu::linear_bgra_target_from_cx(read_cx, i)
+                                                     : gpu::linear_rg16_target_from_cx(read_cx, i);
+                }
                 catch (const gpu::Error&) { missing(target, 4); continue; }
                 fetch(layout.address, layout.bytes);
                 continue;
