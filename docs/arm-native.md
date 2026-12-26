@@ -46,7 +46,11 @@ Add `--startup-text "$RUNTIME_BASE" "$PRIVATE/text.bin"` to the preceding comman
 
 The compiler checks every intersecting N0 publication against the segment. A partial overlap or a byte mismatch rejects the input. A complete, count-matched publication ending in a compiled conditional branch or direct call can lead to a gap. For a direct call the compiler considers only the return address immediately after the call. Indirect calls cannot seed a gap. The runtime still validates the actual return target from the guest stack.
 
-A recorded byte extent bounds the gap. The compiler decodes those bytes independently from the image and accepts only a complete straight-line sequence of up to 16 supported instructions. It skips already covered addresses, including reduced rows below the gameplay cut. Both kinds of gap share a limit of 1,024 new instructions. Each receives a cold entry with zero profile weight. Conflicting evidence or an empty result fails generation.
+A recorded byte extent bounds the initial sequence. The compiler decodes those bytes independently from the image and accepts only a complete straight-line sequence of up to 16 supported instructions. It skips already covered addresses, including reduced rows below the gameplay cut.
+
+Only a direct call continuation that consumes its entire extent in fewer than 16 instructions can add one more instruction. The compiler decodes it from the same executable segment. It must be supported, fall straight through and end exactly at an existing compiled block start backed by a complete, count-matched publication. No published start or publication byte may lie inside that instruction, including evidence from empty or rejected records. A failed extension leaves the verified sequence intact. Newly added entries cannot seed further extensions.
+
+The extra instruction counts toward both the 16-instruction sequence limit and the shared limit of 1,024 new instructions. Each added instruction receives a cold entry with zero profile weight. Conflicting evidence or an empty result fails generation.
 
 The runtime checks immutable text as usual. Fallback handles the end of the new sequence and any declined instruction. Check charge counts and the live replay separately. A candidate entry in the header does not guarantee a successful execution.
 

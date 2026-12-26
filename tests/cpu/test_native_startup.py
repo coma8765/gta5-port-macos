@@ -267,6 +267,88 @@ class Startup(unittest.TestCase):
                 self.evidence([(4096, 1, call), (4101, 3, '9090'), (occupied, 1, '90')])
                 self.cli(*extension, error=True)
 
+    def test_static_call_bridge(self):
+        # The unreported load ends exactly at a separately published RET.
+        # Keep both the cold resume and its precise refusal boundary.
+        raw = self.root / 'text'
+        call, gap = 'e8fb0f0000', '488b07'
+        raw.write_bytes(bytes.fromhex(call + '90' + gap + 'c3'))
+        self.evidence([(4096, 1, call), (4101, 2, '90'), (4105, 1, 'c3')])
+        before = self.cli(*self.extended)
+        self.assertEqual(entries(before), {4096, 4105})
+        after = self.cli(*self.extended, '--startup-text', '4096', raw)
+        self.assertEqual(entries(after), entries(before) | {4101, 4102})
+        self.assertEqual(spans(after), {**spans(before), 4101: bytes.fromhex('90' + gap)})
+        self.assertIn('m.refuse(0x1006ULL, budget - 1)', after)
+        self.assertIn('m.commit(0x1009ULL, budget - 2)', after)
+        self.assertEqual(self.cli(*self.extended), before)
+
+    def test_static_call_bridge_instruction_limit(self):
+        raw = self.root / 'text'
+        call = 'e8fb0f0000'
+        for n in (15, 16):
+            with self.subTest(published=n):
+                tail = '90' * n
+                raw.write_bytes(bytes.fromhex(call + tail + '90c3'))
+                self.evidence([(4096, 1, call), (4101, n+1, tail), (4102+n, 1, 'c3')])
+                after = self.cli(*self.extended, '--startup-text', '4096', raw)
+                self.assertEqual(entries(after), {4096, 4102+n} | set(range(4101, 4117)))
+                self.assertEqual(spans(after)[4101], b'\x90' * 16)
+
+    def test_static_call_bridge_rejections(self):
+        raw = self.root / 'text'
+        call = 'e8fb0f0000'
+        # Retain the original independently verified span when an extension
+        # would cross an instruction boundary or introduce control flow.
+        for head, gap in [(call, 'eb00'), (call, '7400'), (call, 'e800000000'),
+                          (call, 'ffe0'), (call, 'c3'), (call, '0f0b'), (call, '488b'),
+                          (call, '9090'), ('7510', '90')]:
+            with self.subTest(head=head, gap=gap):
+                start = 4096 + len(head)//2
+                end = start + 1 + len(gap)//2
+                raw.write_bytes(bytes.fromhex(head + '90' + gap + 'c3'))
+                self.evidence([(4096, 1, head), (start, 2, '90'), (end, 1, 'c3')])
+                after = self.cli(*self.extended, '--startup-text', '4096', raw)
+                self.assertEqual(entries(after), {4096, start, end})
+                self.assertEqual(spans(after)[start], b'\x90')
+
+        # The image stops inside a MOV. A publication beyond the segment
+        # cannot complete that instruction or authorize a resume there.
+        raw.write_bytes(bytes.fromhex(call + '90488b'))
+        self.evidence([(4096, 1, call), (4101, 2, '90'), (4105, 1, 'c3')])
+        after = self.cli(*self.extended, '--startup-text', '4096', raw)
+        self.assertEqual(entries(after), {4096, 4101, 4105})
+        self.assertEqual(spans(after)[4101], b'\x90')
+
+    def test_static_call_bridge_evidence(self):
+        raw = self.root / 'text'
+        call = 'e8fb0f0000'
+        seed = [(4096, 1, call), (4101, 2, '90')]
+        # A fully decoded endpoint must also be an existing compiled block.
+        # Even a selected gameplay row needs its own count-matched proof.
+        for endpoint, extra, reduced in [
+                ('c3', [], (0,)),
+                ('0f0b', [(4103, 1, '0f0b')], (0,)),
+                ('c3', [(4103, 2, 'c3')], (0, 2)),
+                ('c3', [(4103, 1, 'c3'), (4102, 0, '')], (0,)),
+                ('c3', [(4103, 1, 'c3'), (4102, 2, '90')], (0,)),
+                # No publication starts in the gap, but a truncated longer
+                # publication already decoded the intervening instruction.
+                ('4889c8', [(4103, 1, '4889c8'), (4101, 3, '909048')], (0,))]:
+            with self.subTest(extra=extra):
+                raw.write_bytes(bytes.fromhex(call + '9090' + endpoint))
+                self.evidence(seed + extra, reduced=reduced)
+                before = self.cli(*self.extended)
+                after = self.cli(*self.extended, '--startup-text', '4096', raw)
+                self.assertEqual(entries(after), entries(before) | {4101})
+                self.assertEqual(spans(after)[4101], b'\x90')
+
+        raw.write_bytes(bytes.fromhex(call + '90488b07c3'))
+        self.evidence(seed + [(4105, 1, 'c3'), (4104, 0, '')])
+        after = self.cli(*self.extended, '--startup-text', '4096', raw)
+        self.assertEqual(entries(after), {4096, 4101, 4105})
+        self.assertEqual(spans(after)[4101], b'\x90')
+
     def test_static_evidence(self):
         raw = self.root / 'text'
         extension = [*self.extended, '--startup-text', '4096', raw]
