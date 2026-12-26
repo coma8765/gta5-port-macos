@@ -467,6 +467,123 @@ void dual_targets() {
     reject_output(bad,"invalid_dual_outputs");
 }
 
+Context geometry_context() {
+    constexpr Word half = 0x42000000; // 32.0f
+    Context cx{{0xc,0},{0xd,0x400040},{0x94,0},{0x95,0x400040},{0xb4,0},{0xb5,0x3f800000},
+               {0x10f,half},{0x110,half},{0x111,half|0x80000000},{0x112,half},
+               {0x113,0x3f800000},{0x114,0},{0x204,0x1080000},{0x205,0x245},{0x207,0},
+               {0x292,2},{0x2d5,0x02002000},{0x2f8,0},{0x8e,0xfff},{0x8f,0xfff},{0x1c5,0x444},
+               {0,0},{2,0},{7,0x3f003f},{0x200,7},{0x10b,0x30},{0x10c,0xff0000},{0x10,0x20000183},{0x11,0x20000181},
+               {0x12,0x1000},{0x14,0x1000},{0x13,0x2000},{0x15,0x2000},{5,0x3000},{0xb,0}};
+    for (Word high=0x1a; high<=0x1e; ++high) cx[high]=0;
+    for (Word slot=0;slot<3;++slot) {
+        const auto offset = 15*slot;
+        for (auto [reg,value] : target(0x10008024,64,64))
+            cx[reg+(reg>=0x390 ? slot : offset)] = value;
+        cx[0x318+offset] += slot*256;
+        cx[0x325+offset] += slot*16;
+        cx[0x31c+offset] = 0x10008828;
+        cx[0x323+offset] = cx[0x324+offset] = cx[0x1e0+slot] = 0;
+    }
+    return cx;
+}
+
+void geometry() {
+    auto cx = geometry_context();
+    SubmissionCapture capture{};
+    capture.commands.address = 0x10000;
+    capture.commands.words = {0xc0036400,0x30000,0,0x80000000,1};
+    capture.resources.push_back({0x30000,{0x42,2,0,0,4,0,0,0}});
+    append(capture,cx,0x40000);
+    // Reuse the same context and change only the draw's index range.
+    auto& w = capture.commands.words;
+    w.insert(w.end(),{0xc0002f00,1,0xc0012600,0x40010,0,0xc0001300,6,0xc0017a00,0x20000243,0x400,0xc0033500,6,0,6,0});
+    capture.resources.push_back({0x40000,std::vector<uint8_t>(28)});
+    const auto queue = reduce(capture);
+    const auto& first = std::get<IndexedDrawStep>(queue.steps.at(0));
+    check(indexed_geometry_route(first));
+    const auto layout = indexed_geometry_layout(first);
+    check(layout.colors.targets.size()==3 && layout.writes().size()==9);
+    std::vector<Resource> outputs;
+    for (auto r : layout.writes()) {
+        Resource input{r.address,std::vector<uint8_t>(r.bytes)};
+        if (r.address == layout.depth.htile.address)
+            for (size_t i=0; i<r.bytes; i+=4) {
+                const Word expanded = 0xfffc000f;
+                std::memcpy(input.bytes.data()+i,&expanded,4);
+            }
+        capture.resources.push_back(input);
+        if (r.address != layout.depth.htile.address) std::ranges::fill(input.bytes,0xff);
+        outputs.push_back(std::move(input));
+    }
+    const auto original = capture;
+    size_t calls = 0;
+    auto run = [&](const auto& writes,const IndexedSegments* plan = nullptr) {
+        return execute_indexed_passes(capture,queue,[&](auto batch, auto) {
+            ++calls;
+            check(batch.size()==2);
+            return IndexedPassResult{writes};
+        },plan);
+    };
+    check(run(outputs).writes == outputs && calls==1 && capture==original);
+    auto reject = [&](auto action,std::string_view reason,size_t renders=0) {
+        calls = 0;
+        try { action(); }
+        catch (const Error& e) { check(e.reason==reason && calls==renders); return; }
+        throw std::runtime_error("invalid geometry accepted");
+    };
+    for (auto reg : {0x12u,0x13u,5u}) {
+        auto bad = cx;
+        bad[reg] = 0x400;
+        if (reg != 5) bad[reg+2] = 0x400;
+        reject([&] { indexed_geometry_layout(draw(bad)); },"indexed_index_alias");
+    }
+    auto alias = cx;
+    alias[0x12] = alias[0x14] = alias[0x318];
+    alias[0x1a] = alias[0x1c] = alias[0x390];
+    reject([&] { indexed_geometry_layout(draw(alias)); },"indexed_geometry_alias");
+    auto changed = cx;
+    changed[7]++;
+    reject([&] { indexed_geometry_layout(draw(changed)); },"indexed_geometry_dimensions");
+    changed = cx;
+    changed[0x200] = 2;
+    const auto readonly = indexed_geometry_layout(draw(changed));
+    check(readonly != layout && readonly.writes().size()==6);
+    check(!same_indexed_attachment(first,draw(changed)));
+    std::vector<Snapshot> memory;
+    for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+    const auto only_colors = std::span(outputs).first(6);
+    validate_indexed_geometry_outputs(readonly,memory,only_colors,0);
+    reject([&] { validate_indexed_geometry_outputs(readonly,memory,outputs,0); },"invalid_geometry_outputs");
+    memory.erase(memory.end()-2);
+    reject([&] { indexed_geometry_depth(readonly,memory); },"missing_range");
+    changed = cx;
+    changed[0x12] = changed[0x14] = 0x4000;
+    check(indexed_geometry_layout(draw(changed)) != layout);
+    check(!same_indexed_attachment(first,draw(changed)));
+    IndexedSegments guarded;
+    guarded.guard_inputs.push_back({layout.depth.stencil.address+4,8});
+    reject([&] { run(outputs,&guarded); },"indexed_guard_alias");
+    capture.resources.back().bytes.push_back(0);
+    reject([&] { run(outputs); },"invalid_indexed_depth_snapshot");
+    capture.resources.back().bytes.pop_back();
+    capture.resources.back().bytes.front() = 0;
+    reject([&] { run(outputs); },"unsupported_indexed_htile_state");
+    capture = original;
+    auto bad = outputs;
+    bad[1].bytes.back() = 0;
+    reject([&] { run(bad); },"invalid_geometry_keys",1);
+    bad = outputs;
+    bad.back().bytes.back() = 0;
+    reject([&] { run(bad); },"invalid_geometry_htile",1);
+    bad.pop_back();
+    reject([&] { run(bad); },"invalid_geometry_outputs",1);
+    bad = outputs;
+    bad[6].bytes.pop_back();
+    reject([&] { run(bad); },"invalid_geometry_outputs",1);
+    check(capture == original);
+}
+
 void version_budget() {
     IndexedVersionBudget budget;
     constexpr size_t single = 128u << 20;
@@ -492,6 +609,16 @@ void version_budget() {
     reject_charge((8u<<20)+1);
     budget.charge(8u<<20,16);
     reject_charge(1);
+    // Six 3840x2160 targets, their keys, D32/S8 and HTILE.
+    IndexedVersionBudget wide;
+    for (size_t plane : {66846720u,261120u,33423360u,163840u,33423360u,163840u,
+                         33423360u,163840u,33423360u,163840u,33423360u,163840u,
+                         33423360u,8847360u,655360u}) wide.charge(plane,0,true);
+    check(wide.geometry_remaining==0 && wide.remaining==(384u<<20)-277969920u);
+    wide.charge(wide.remaining,0,true);
+    try { wide.charge(1,0,true); }
+    catch (const Error& e) { check(e.reason==std::string_view("indexed_working_set_limit")); return; }
+    throw std::runtime_error("oversized geometry accepted");
 }
 
 enum class Boundary { adjacent, changed, event, acquire };
@@ -554,6 +681,7 @@ void grouping(Boundary boundary, bool extra_exports = false) {
 
 int main() {
     version_budget();
+    geometry();
     dense();
     packed();
     wide();

@@ -1,0 +1,134 @@
+#pragma once
+
+#include "gpu/indexed_depth.hpp"
+#include "gpu/indexed_mrt.hpp"
+
+namespace ps5::gpu {
+// Mesh uses automatic draws. Keep the existing depth-free two-slot path
+// separate, including its key-page padding rules.
+inline bool indexed_geometry_route(const IndexedDrawStep& draw) {
+    const auto mask = register_value(draw.registers,0xa08e).value_or(0);
+    return !draw.indices.automatic &&
+           (mask > 0xff || (mask == 0xff && (register_value(draw.registers,0xa200).value_or(0) & 3)));
+}
+
+struct IndexedGeometryPass {
+    IndexedMrtTargets colors;
+    IndexedDepthLayout depth;
+
+    std::vector<BufferRange> writes() const {
+        std::vector<BufferRange> result;
+        for (const auto& target : colors.targets) {
+            result.push_back(target.color);
+            result.push_back(target.keys);
+        }
+        if (depth.write_depth) result.push_back(depth.depth);
+        if (depth.write_stencil) result.push_back(depth.stencil);
+        if (depth.htile.bytes && (depth.write_depth || (depth.write_stencil && depth.stencil_keys)))
+            result.push_back(depth.htile);
+        return result;
+    }
+
+    bool operator==(const IndexedGeometryPass& other) const {
+        const auto& a = depth;
+        const auto& b = other.depth;
+        auto same = [](BufferRange x, BufferRange y) { return x.address == y.address && x.bytes == y.bytes; };
+        return colors == other.colors && a.width == b.width && a.height == b.height &&
+               a.element == b.element && same(a.depth,b.depth) && same(a.stencil,b.stencil) &&
+               same(a.htile,b.htile) && a.stencil_keys == b.stencil_keys &&
+               a.write_depth == b.write_depth && a.write_stencil == b.write_stencil &&
+               a.clear_bits == b.clear_bits && a.clear_stencil == b.clear_stencil;
+    }
+};
+
+inline IndexedGeometryPass indexed_geometry_layout(const IndexedDrawStep& draw) {
+    const auto at = draw.indices.draw_offset;
+    if (!indexed_geometry_route(draw) || !(register_value(draw.registers,0xa200).value_or(0) & 3))
+        throw Error{"unsupported_indexed_geometry",at};
+    IndexedGeometryPass pass{indexed_mrt_layout(draw),indexed_depth_layout(draw)};
+    const auto& depth = pass.depth;
+    if (pass.colors.width != depth.width || pass.colors.height != depth.height)
+        throw Error{"indexed_geometry_dimensions",at};
+    // Count all reads, including read-only DB attachments. The CB and DB
+    // decoders separately check their own internal aliases.
+    IndexedSnapshotBudget budget;
+    for (const auto& t : pass.colors.targets)
+        if (!budget.charge(t.color.bytes) || !budget.charge(t.keys.bytes))
+            throw Error{"indexed_working_set_limit",at};
+    for (auto plane : {depth.depth, depth.stencil, depth.htile}) {
+        if (!plane.bytes) continue;
+        if (!budget.charge(plane.bytes)) throw Error{"indexed_working_set_limit",at};
+        auto overlaps = [&](BufferRange r) {
+            return plane.address < r.address+r.bytes && r.address < plane.address+plane.bytes;
+        };
+        if (overlaps({draw.indices.address,draw.indices.bytes}))
+            throw Error{"indexed_index_alias",at,plane.address,plane.bytes};
+        for (const auto& t : pass.colors.targets)
+            if (overlaps(t.color) || overlaps(t.keys))
+                throw Error{"indexed_geometry_alias",at,plane.address,plane.bytes};
+    }
+    return pass;
+}
+
+inline IndexedDepthSnapshot indexed_geometry_depth(const IndexedGeometryPass& pass,
+                                                    std::span<const Snapshot> memory) {
+    auto exact = [&](BufferRange plane) -> std::span<const uint8_t> {
+        if (!plane.bytes) return {};
+        const auto bytes = resource_range(plane.address,plane.bytes,memory);
+        const auto it = std::ranges::find(memory,plane.address,&Snapshot::address);
+        if (it == memory.end() || it->data.size() != plane.bytes)
+            throw Error{"invalid_indexed_depth_snapshot",0,plane.address,plane.bytes};
+        return bytes;
+    };
+    const auto& d = pass.depth;
+    // Bytes alone cannot establish a prior fast clear.
+    IndexedDepthSnapshot src{exact(d.depth),exact(d.stencil),exact(d.htile),false};
+    indexed_depth_detail::validate(d,src);
+    return src;
+}
+
+inline IndexedGeometryPass indexed_geometry_pass(const IndexedDrawStep& draw,
+                                                  std::span<const Snapshot> memory) try {
+    auto pass = indexed_geometry_layout(draw);
+    (void)indexed_mrt_targets(draw,memory);
+    (void)indexed_mrt_raster(draw,pass.colors);
+    (void)indexed_geometry_depth(pass,memory);
+    return pass;
+} catch (Error& e) {
+    e.offset = draw.indices.draw_offset;
+    throw;
+}
+
+// Require one full replacement of every writable plane and no other
+// writes. DCC must be expanded. HTILE must preserve any unwritten aspect.
+inline void validate_indexed_geometry_planes(const IndexedGeometryPass& pass, std::span<const Snapshot> memory,
+                                               std::span<const Resource> outputs, size_t at) {
+    const auto writes = pass.writes();
+    const auto& d = pass.depth;
+    for (auto plane : writes) {
+        const auto it = std::ranges::find(outputs,plane.address,&Resource::address);
+        if (it == outputs.end() || it->bytes.size() != plane.bytes)
+            throw Error{"invalid_geometry_outputs",at,plane.address,plane.bytes};
+        for (const auto& t : pass.colors.targets)
+            if (plane.address == t.keys.address && !std::ranges::all_of(it->bytes,[](auto b) { return b == 0xff; }))
+                throw Error{"invalid_geometry_keys",at,plane.address,plane.bytes};
+        if (plane.address == d.htile.address) {
+            const auto prior = resource_range(plane.address,plane.bytes,memory);
+            for (size_t i=0; i<plane.bytes; i+=4) {
+                Word before, after;
+                std::memcpy(&before,prior.data()+i,4);
+                std::memcpy(&after,it->bytes.data()+i,4);
+                if (d.write_depth) before = d.stencil_keys ? (before & 0x3f0u) | 0xfffff00fu : 0xfffc000fu;
+                if (d.write_stencil && d.stencil_keys) before |= 0x3f0;
+                if (before != after) throw Error{"invalid_geometry_htile",at,plane.address+i,4};
+            }
+        }
+    }
+}
+
+inline void validate_indexed_geometry_outputs(const IndexedGeometryPass& pass, std::span<const Snapshot> memory,
+                                               std::span<const Resource> outputs, size_t at) {
+    if (outputs.size() != pass.writes().size()) throw Error{"invalid_geometry_outputs",at};
+    validate_indexed_geometry_planes(pass,memory,outputs,at);
+}
+}

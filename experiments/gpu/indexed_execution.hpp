@@ -24,10 +24,15 @@ using IndexedGridRenderer = std::function<std::vector<Resource>(
 struct IndexedVersionBudget {
     size_t remaining = 256u << 20;
 
-    void charge(size_t bytes, size_t offset) {
-        if (!bytes || bytes > indexed_range_payload_limit || bytes > remaining)
+    // A wide geometry pass may write six color planes plus DB. Only
+    // those validated outputs may use this additional allowance.
+    size_t geometry_remaining = indexed_range_payload_limit;
+    void charge(size_t bytes, size_t offset, bool geometry = false) {
+        const auto extra = geometry ? std::min(geometry_remaining,bytes) : 0;
+        if (!bytes || bytes > indexed_range_payload_limit || bytes-extra > remaining)
             throw Error{"indexed_working_set_limit",offset};
-        remaining -= bytes;
+        geometry_remaining -= extra;
+        remaining -= bytes-extra;
     }
 };
 
@@ -149,9 +154,9 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
     }
     IndexedVersionBudget budget;
-    auto stage = [&](Resource result, size_t offset) {
+    auto stage = [&](Resource result, size_t offset, bool geometry = false) {
         const auto size = result.bytes.size();
-        budget.charge(size,offset);
+        budget.charge(size,offset,geometry);
         if (plan) plan->check_guard_write(result.address,size,offset);
         // The reducer already read all tables from the initial snapshots.
         for (const auto& table : tables) {
@@ -221,10 +226,13 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             // Consecutive draws sharing compatible attachments run inside a
             // single encoder. No synchronization or compute step is crossed.
             std::vector<IndexedBatchItem> batch{{&draw,location.segment,ordinal++}};
+            std::optional<IndexedGeometryPass> geometry;
+            if (indexed_geometry_route(draw)) geometry = indexed_geometry_pass(draw,memory);
             while (i+1 < count) {
                 const auto following = locate(i+1);
                 auto next = std::get_if<IndexedDrawStep>(following.step);
                 if (!next || !same_indexed_attachment(draw,*next)) break;
+                if (geometry) (void)indexed_mrt_raster(*next,geometry->colors);
                 batch.push_back({next,following.segment,ordinal++});
                 ++i;
             }
@@ -238,7 +246,18 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                         if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
                     }
             };
-            if (indexed_mesh_route(draw)) {
+            if (geometry) {
+                auto projected = budget;
+                for (auto plane : geometry->writes()) {
+                    projected.charge(plane.bytes,offset,true);
+                    if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
+                    if (command_alias(plane.address,plane.bytes))
+                        throw Error{"indexed_write_command_alias",offset,plane.address,plane.bytes};
+                    for (const auto& table : tables)
+                        if (overlaps(plane.address,plane.bytes,table.address,table.bytes))
+                            throw Error{"indexed_write_table_alias",offset,plane.address,plane.bytes};
+                }
+            } else if (indexed_mesh_route(draw)) {
                 mesh = indexed_mesh_targets(draw,memory);
                 preflight(mesh->targets);
             } else if (indexed_dual_route(draw)) {
@@ -278,7 +297,8 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                             throw Error{"invalid_dual_keys",offset,plane.address,plane.bytes};
                     }
             }
-            for (auto& write : pass.writes) stage(std::move(write),offset);
+            if (geometry) validate_indexed_geometry_outputs(*geometry,memory,pass.writes,offset);
+            for (auto& write : pass.writes) stage(std::move(write),offset,geometry.has_value());
             out.changed_pixels.push_back(pass.changed_pixels);
             out.distinct_rgb.push_back(pass.distinct_rgb);
         }
