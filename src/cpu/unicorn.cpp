@@ -279,7 +279,8 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 protected:
     bool checked_gpu_pages{};
 #ifdef PS5_ARM_NATIVE_HEADER
-    bool use_hosts{};
+    bool use_hosts{}, worker_fences{};
+    arm_native::Worker* fence_host{};
     uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
@@ -1057,6 +1058,14 @@ public:
     void finish_gpu_writes() override {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (!retire) return;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        if (fence_host) return fence_host->on_owner([this] { retire_gpu_writes(); });
+#endif
+        retire_gpu_writes();
+    }
+
+private:
+    void retire_gpu_writes() {
         std::function<void()> callback;
         callback.swap(retire);
 #ifdef PS5_FEXCORE
@@ -1082,6 +1091,7 @@ public:
         }
     }
 
+public:
     void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
         finish_gpu_writes();
         checked.protect_data(engine.get(), address, size, flags);
@@ -1748,6 +1758,12 @@ class FexEngine final : private Backing, public CheckedEngine
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
     arm_native::Stats stats{};
+
+    // Retirement may publish through guest memory, but the suspended
+    // quantum still owns its context and awaits exactly one reply.
+    void reject_fence_reentry() const {
+        if (fence_host) [[unlikely]] throw std::logic_error("worker_fence_reentry");
+    }
 #endif
 public:
 #ifdef PS5_FEX_REPLAY
@@ -1780,6 +1796,8 @@ public:
 #ifdef PS5_ARM_NATIVE_HEADER
         const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
+        const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
+        worker_fences = use_hosts && fences && std::string_view(fences) == "1";
 #endif
         const auto* gpu_pages = std::getenv("PS5_FEX_GPU_PAGES");
         checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
@@ -1828,6 +1846,7 @@ public:
         return true;
     }
     void release_host(unsigned thread) {
+        reject_fence_reentry();
         auto it = hosts.find(thread);
         if (it == hosts.end() || !it->second) return;
         // No quantum is in flight. Keep the role for a later explicit enqueue.
@@ -1841,6 +1860,7 @@ public:
 #ifdef PS5_NATIVE_CHECKED_RET
     std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
                                                 uint64_t stop, const Exit& trap) override {
+        if (fence_host) return std::nullopt;
         paused_at_service = false;
         if (thread >= first_child && hosts.contains(thread)) return std::nullopt;
         return CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
@@ -1849,13 +1869,13 @@ public:
 #endif
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
 #ifdef PS5_ARM_NATIVE_HEADER
+        reject_fence_reentry();
         paused_at_service = false;
         if (thread >= first_child) {
             auto it = hosts.find(thread);
             if (it == hosts.end()) return run_owned(thread, budget, limit, stop);
-            // GPU retirement may call back into the owner. Keep that whole
-            // quantum local, including virtual-ticket and failure handling.
-            if (!worker_gpu_pending()) {
+            const bool pending_gpu = worker_gpu_pending();
+            if (!pending_gpu || worker_fences) {
                 auto& host = it->second;
                 if (!host) {
                     host = std::make_unique<arm_native::Worker>();
@@ -1865,7 +1885,18 @@ public:
                 ++stats.handoffs;
                 Exit result;
                 auto job = [&] { result = run_owned(thread, budget, limit, stop); };
-                host->invoke(job);
+                if (pending_gpu) {
+                    // Only a real retirement borrows the caller. Clear the route
+                    // even when the quantum throws or leaves the fence pending.
+                    struct Reset {
+                        arm_native::Worker*& slot;
+                        ~Reset() { slot = nullptr; }
+                    } reset{fence_host};
+                    fence_host = host.get();
+                    host->invoke(job);
+                } else {
+                    host->invoke(job);
+                }
                 return result;
             }
             ++stats.gpu_owner_runs;
