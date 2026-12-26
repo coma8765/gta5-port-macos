@@ -29,6 +29,13 @@ struct IndexedVersionBudget {
     // A wide geometry pass may write six color planes plus DB. Only
     // those validated outputs may use this additional allowance.
     size_t geometry_remaining = indexed_range_payload_limit;
+
+    // Only post-depth passes with a validated wait/grid/draw/wait scanout can reserve this budget.
+    // Multiple passes can replace the same tile backing, so version traffic
+    // is bounded independently of the smaller final publication budget.
+    static constexpr IndexedVersionBudget postprocess() {
+        return {9 * indexed_range_payload_limit,0};
+    }
     void charge(size_t bytes, size_t offset, bool geometry = false) {
         const auto extra = geometry ? std::min(geometry_remaining,bytes) : 0;
         if (!bytes || bytes > indexed_range_payload_limit || bytes-extra > remaining)
@@ -46,6 +53,7 @@ struct IndexedDisplayTail {
     const IndexedDrawStep* draw{};
     Snapshot color{}, mask{};
     std::array<Word,4> descriptor{};
+    bool postprocess{};
 };
 
 inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& input,
@@ -76,7 +84,13 @@ inline IndexedDisplayTail reserve_indexed_display_tail(const SubmissionCapture& 
         const auto* draw = std::get_if<IndexedDrawStep>(&step);
         if (draw) ++draws;
         const auto at = draw ? draw->indices.draw_offset : std::get<GridStep>(step).offset;
-        if (at < first.offset && !tail.grid) continue;
+        if (at < first.offset && !tail.grid) {
+            if (draw && !tail.postprocess && indexed_post_depth_route(*draw)) {
+                (void)indexed_post_depth_layout(*draw);
+                tail.postprocess = true;
+            }
+            continue;
+        }
         if (!acquired || at >= last.offset || tail.draw) throw invalid;
         if (!draw) {
             if (tail.grid) throw invalid;
@@ -239,7 +253,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     }
     std::set<Address> pending_outputs;
     std::set<Address> grid_buffers;
-    IndexedVersionBudget budget;
+    auto budget = tail.postprocess ? IndexedVersionBudget::postprocess() : IndexedVersionBudget{};
     auto stage = [&](Resource result, size_t offset, bool geometry = false) {
         const auto size = result.bytes.size();
         budget.charge(size,offset,geometry);

@@ -792,6 +792,21 @@ void version_budget() {
     reject_charge((8u<<20)+1);
     budget.charge(8u<<20,16);
     reject_charge(1);
+    auto display=IndexedVersionBudget::postprocess();
+    for (unsigned i=0;i<9;++i) display.charge(single,i,i%2);
+    check(!display.remaining && !display.geometry_remaining);
+    auto invalid = [&](size_t n) {
+        try { display.charge(n,21,true); }
+        catch (const Error& e) {
+            check(e.reason==std::string_view("indexed_working_set_limit") && e.offset==21);
+            return;
+        }
+        throw std::runtime_error("oversized display pass accepted");
+    };
+    invalid(1);
+    display = IndexedVersionBudget::postprocess();
+    invalid(single+1);
+    check(display.remaining==9*single);
     // Six 3840x2160 targets, their keys, D32/S8 and HTILE.
     IndexedVersionBudget wide;
     for (size_t plane : {66846720u,261120u,33423360u,163840u,33423360u,163840u,

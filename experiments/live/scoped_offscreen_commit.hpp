@@ -132,9 +132,11 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     size_t query_index = 0;
     const auto display_address = scanout ? gpu::indexed_display_address(capture,reduced,*scanout) : Address{};
     gpu::BufferRange display_mask{};
+    bool postprocess = false;
     if (presenting) {
         const auto tail = gpu::reserve_indexed_display_tail(capture,reduced.segments.front().queue,
                                                             reduced,display_address,bindings);
+        postprocess = tail.postprocess;
         display_mask = {tail.mask.address,tail.mask.data.size()};
         require(display_mask.bytes && extents.at(display_mask.address)==display_mask.bytes &&
                 mappings.owns_virtual(display_mask.address,display_mask.bytes));
@@ -382,7 +384,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             if (shape.rgba16_keys) {
                 // A single float attachment can cover the same full-size tiled
                 // plane as an MRT slot. Keep its DCC keys separately validated.
-                if (shape.color.bytes > gpu::max_submission_bytes)
+                if (postprocess || shape.color.bytes > gpu::max_submission_bytes)
                     tiled_colors.insert(shape.color.address);
                 const auto [it, inserted] = rgba16_keys.emplace(shape.keys.address,shape.rgba16_keys);
                 require(inserted || it->second == shape.rgba16_keys);
@@ -572,7 +574,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         else base.resources.push_back(r);
     }
     require(labels.empty() && captured_outputs == outputs.size());
-    ScopedWriteSet journal(engine, mappings, base, descriptor, &vm);
+    ScopedWriteSet journal(engine, mappings, base, descriptor, &vm, postprocess);
     for (auto r : mapped) journal.protect_image(r.address,r.bytes);
     for (auto r : split_inputs) journal.protect_geometry_input(r.address,r.bytes);
     for (auto r : large) journal.protect_offscreen(r.address,r.bytes);

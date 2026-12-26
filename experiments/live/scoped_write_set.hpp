@@ -23,11 +23,19 @@ struct ScopedComputeBudget {
     static constexpr size_t limit = 256u << 20;
     static constexpr size_t geometry_extra = 128u << 20;
     size_t used{}, extra_used{};
+    // A synchronized presentation submission can combine storage images,
+    // postprocessing and depth planes. Only its final unique outputs enter
+    // the rollback journal. The display attachment has a separate cap.
+    size_t ordinary_limit = limit;
+    size_t extra_limit = geometry_extra;
+    static constexpr ScopedComputeBudget postprocess() {
+        return {0,0,5 * gpu::indexed_range_payload_limit,0};
+    }
 
     constexpr bool charge(size_t bytes, bool geometry = false) {
         // Only verified geometry destinations may draw on the extra allowance.
-        const auto extra = geometry ? std::min(bytes,geometry_extra-extra_used) : 0;
-        if (!bytes || bytes > gpu::indexed_range_payload_limit || bytes-extra > limit-(used-extra_used))
+        const auto extra = geometry ? std::min(bytes,extra_limit-extra_used) : 0;
+        if (!bytes || bytes > gpu::indexed_range_payload_limit || bytes-extra > ordinary_limit-(used-extra_used))
             return false;
         extra_used += extra;
         used += bytes;
@@ -158,8 +166,9 @@ class ScopedWriteSet {
 public:
     ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
                    const gpu::SubmissionCapture& capture, uint64_t descriptor,
-                   const services::ScopedVm* vm = nullptr)
-        : engine(cpu), mappings(owners), reservations(vm) {
+                   const services::ScopedVm* vm = nullptr, bool postprocess = false)
+        : engine(cpu), mappings(owners), reservations(vm),
+          compute(postprocess ? ScopedComputeBudget::postprocess() : ScopedComputeBudget{}) {
         gpu::validate_submission(capture);
         if (capture.origin != gpu::Origin::live || !descriptor || descriptor % 8 ||
             descriptor > UINT64_MAX - 16 || !capture.commands.address)

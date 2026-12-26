@@ -15,6 +15,11 @@ static_assert([] {
     if (!budget.charge(128*mib) || !budget.charge(128*mib) || budget.charge(1)) return false;
     if (budget.charge(128*mib+1,true) || !budget.charge(128*mib,true) || budget.charge(1,true))
         return false;
+    auto display = ScopedComputeBudget::postprocess();
+    if (display.charge(128*mib+1)) return false;
+    for (int i=0;i<5;++i)
+        if (!display.charge(128*mib,i%2)) return false;
+    if (display.charge(1,true) || display.charge(1) || display.used!=640*mib) return false;
     ScopedComputeBudget reversed;
     return reversed.charge(96*mib,true) && reversed.charge(64*mib,true) &&
            reversed.charge(128*mib) && reversed.charge(96*mib) && !reversed.charge(1) &&
