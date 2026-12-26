@@ -239,13 +239,18 @@ void differential(bool aot) {
     trial("VMULSD negative zero", {0xc5,0xf3,0x59,0xc2}, 0, 0, std::bit_cast<uint64_t>(-2.0),
           std::bit_cast<uint64_t>(-0.0), 0, 1, true);
     trial("VMULSS alias lhs", {0xc5,0xfa,0x59,0xc2}, 0, 0, 0xc0000000, 0x80000000, 0);
-    // The finite probe sees a denormal only when it precedes the NaN.
-    trial("VMULSS denormal then qNaN", {0xc5,0xf2,0x59,0xc2}, 0, 1, 0xffc54321, 0xffc54321, 2, 1);
+    // Intel SDM vol. 1 §4.9.2 gives NaNs priority over a denormal in either source.
+    // A signaling NaN sets invalid. Previously raised MXCSR flags remain sticky.
+    trial("VMULSS denormal then qNaN", {0xc5,0xf2,0x59,0xc2}, 0, 1, 0xffc54321, 0xffc54321, 0, 1);
     trial("VMULSS qNaN then denormal", {0xc5,0xf2,0x59,0xc2}, 0, 0xffc54321, 1, 0xffc54321, 0, 1);
+    trial("VMULSS sNaN then denormal", {0xc5,0xf2,0x59,0xc2}, 0, 0xff812345, 1, 0xffc12345, 1, 1);
+    trial("VMULSS qNaN preserves sticky DE", {0xc5,0xf2,0x59,0xc2}, 0, 1, 0xffc54321,
+          0xffc54321, 0, 1, false, false, false, false, 0x1f86);
+    trial("VMULSS denormal times one", {0xc5,0xf2,0x59,0xc2}, 0, 1, 0x3f800000, 1, 2, 1);
     trial("VMULSS qNaN then sNaN", {0xc5,0xf2,0x59,0xc2}, 0, 0x7fc13579, 0xff812345, 0x7fc13579, 1, 1);
     trial("VMULSS infinity times zero", {0xc5,0xf2,0x59,0xc2}, 0, 0x7f800000, 0, 0xffc00000, 1, 1);
     trial("VMOVSS + VMULSS denormal then sNaN", {0xc5,0xfa,0x10,0x57,0x40, 0xc5,0xf2,0x59,0xc2},
-          0, 1, 0xff812345, 0xffc12345, 3, 1, false, false, true, true);
+          0, 1, 0xff812345, 0xffc12345, 1, 1, false, false, true, true);
     trial("VMULSS overflow", {0xc5,0xf2,0x59,0xc2}, 0, 0x7f7fffff, 0x40000000, 0x7f800000, 0x28, 1);
     trial("VMULSS underflow", {0xc5,0xf2,0x59,0xc2}, 0, 0x00800001, 0x3f000000, 0x00400000, 0x30, 1);
     trial("VDIVSS alias lhs", {0xc5,0xfa,0x5e,0xc2}, 0x40c00000, 0, 0x40400000, 0x40000000, 0, 0, false, true);
