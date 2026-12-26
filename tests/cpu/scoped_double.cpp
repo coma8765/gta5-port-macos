@@ -25,10 +25,11 @@ struct Cases {
 
     void probe(std::vector<uint8_t> op, Lanes a, Lanes b, uint32_t mode,
                Lanes expected, uint32_t flags, uint64_t rax = UINT64_MAX, uint64_t rcx = 0,
-               std::string_view fault = {}) {
+               std::string_view fault = {}, unsigned indexed_width = 0) {
         const auto pc = next;
         next += 64;
-        const auto address = end - 8 + (fault == "read_unmapped");
+        const auto width = indexed_width ? indexed_width : 8;
+        const auto address = end - width + (fault == "read_unmapped");
         std::vector<uint8_t> bytes{
             0x0f, 0xae, 0x57, 64,        // ldmxcsr [rdi+64]
             0xc5, 0xfe, 0x6f, 7,         // vmovdqu ymm0, [rdi]
@@ -41,8 +42,9 @@ struct Cases {
         cpu.write(data, std::bit_cast<Bytes>(a));
         cpu.write(data + 32, std::bit_cast<Bytes>(b));
         cpu.write(data + 64, std::bit_cast<std::array<uint8_t,4>>(mode));
-        if (address == end - 8) cpu.write(address, std::bit_cast<std::array<uint8_t,8>>(b[0]));
-        const auto id = cpu.create({.rip = pc, .rax = UINT64_MAX, .rdi = data, .rsi = address});
+        cpu.write(address, std::span<const uint8_t>(std::bit_cast<Bytes>(b)).first(end-address));
+        const auto id = cpu.create({.rip = pc, .rax = UINT64_MAX, .rdi = data, .rsi = address,
+                                    .rdx = address - 108 - 3, .rcx = indexed_width ? 3u : 0u});
         const auto result = cpu.run(id, 16, std::chrono::steady_clock::now() + 3s);
         const auto mxcsr = cpu.jump_state(id).mxcsr;
         Bytes output{};
@@ -50,7 +52,7 @@ struct Cases {
         const bool ok = fault.empty()
             ? result.reason == Reason::service && result.trap_pc == pc + bytes.size() - 1
             : result.reason == Reason::fault && result.detail == fault && result.state.rip == entry &&
-              (fault != "read_unmapped" || result.fault_address == address);
+              (fault != "read_unmapped" || result.fault_address == (indexed_width ? end : address));
         if (ok && std::bit_cast<Lanes>(output) == expected && mxcsr == (mode | flags) &&
             result.state.rax == rax && result.state.rcx == rcx) return;
         std::fprintf(stderr, "case=%llu %s rip=%llx mxcsr=%x rax=%llx rcx=%llx\n",
@@ -78,6 +80,34 @@ struct Cases {
         probe({0xc5,0xf9,0x5a,0xc0}, {bits(0x1p-140),sign|1,3,4}, {}, scoped, {sign}, 0x30);
         probe({0xc5,0xfb,0x59,0x06}, {bits(2)}, {bits(3)}, 0x3fc0, {bits(2)}, 0,
               UINT64_MAX, 0, "unsupported_double_mxcsr");
+    }
+
+    void widen() {
+        auto floats = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+            return std::bit_cast<Lanes>(std::array<uint32_t, 8>{a,b,c,d,1,2,3,4});
+        };
+        const auto values = floats(0x80000000, 0x3fc00000, 0xff800000, 0x7f800000);
+        const Lanes result{sign, bits(1.5), 0xfff0000000000000, 0x7ff0000000000000};
+        for (unsigned width : {8, 16}) {
+            // VCVTPS2PD reads only half the output width at [rdx+rcx+108].
+            const std::vector<uint8_t> op{0xc5,uint8_t(width == 8 ? 0xf8 : 0xfc),0x5a,0x44,0x0a,0x6c};
+            const Lanes prior{1,2,3,4};
+            probe(op, prior, values, scoped, width == 8 ? Lanes{sign, bits(1.5)} : result,
+                  0, UINT64_MAX, 3, {}, width);
+            probe(op, prior, values, scoped, prior, 0, UINT64_MAX, 3, "read_unmapped", width);
+        }
+        const std::vector<uint8_t> reg{0xc5,0xfc,0x5a,0xc0};
+        const auto special = floats(1, 0x80000001, 0x7fc12345, 0xff823456);
+        constexpr uint64_t quiet = 0x7ff82468a0000000, quieted = 0xfff8468ac0000000;
+        for (unsigned mode : {0x1f80,0x3f80,0x5f80,0x7f80}) {
+            probe(reg, special, {}, mode | 0x8020, {bits(0x1p-149),bits(-0x1p-149),quiet,quieted}, 3);
+            probe(reg, special, {}, mode | 0x40, {0,sign,quiet,quieted}, 1);
+        }
+        // Narrow input ignores the signaling NaN in the inactive upper lanes.
+        probe({0xc4,0xe1,0xf8,0x5a,0xc0}, special, {}, scoped, {0,sign}, 0);
+        probe(reg, values, {}, 0x1f00, result, 0);
+        probe(reg, special, {}, 0x1f00, special, 0, UINT64_MAX, 0, "unsupported_double_mxcsr");
+        probe({0xc5,0xf4,0x5a,0xc0}, values, {}, scoped, values, 0, UINT64_MAX, 0, "invalid_instruction");
     }
 
     void truncate() {
@@ -112,6 +142,7 @@ int main(int argc, char** argv) try {
     Cases cases{*cpu};
     cases.arithmetic();
     cases.truncate();
+    cases.widen();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());

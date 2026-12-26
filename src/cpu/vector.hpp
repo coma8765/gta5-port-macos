@@ -321,7 +321,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool to_half = map == 3 && opcode == 0x1d;
     const bool from_half = map == 2 && opcode == 0x13;
     if ((to_half || from_half) && (pp != 1 || w || lhs)) return {};
-    const bool double_convert = map == 1 && ((pp == 2 && opcode == 0xe6) || (pp == 1 && opcode == 0x5a));
+    const bool double_convert = map == 1 && ((pp == 2 && opcode == 0xe6) || (pp <= 1 && opcode == 0x5a));
+    const bool widen_ps = double_convert && !pp;
     const bool double_binary = map == 1 && pp == 1 && (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c);
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && !pp &&
@@ -499,7 +500,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (scalar_fma) length = w ? 8 : 4;
     } else if (double_convert || double_binary) {
         if (double_convert && lhs) return {};
-        if (opcode == 0xe6) length /= 2;
+        if (opcode == 0xe6 || widen_ps) length /= 2;
         kind = Kind::float_lanes;
     } else if (float_convert || float_binary) {
         if (float_convert && lhs) return {};
@@ -807,7 +808,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (scalar_memory_move || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if (scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -1029,7 +1030,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         uint32_t status{};
         if (!read(UC_X86_REG_MXCSR, status)) return {};
         const auto original = status;
-        if (opcode == 0xe6) {
+        if (widen_ps) {
+            std::array<uint64_t, 4> result{};
+            uint32_t flags{};
+            for (unsigned i = 0; i < length / 4; ++i)
+                result[i] = detail::widen_binary32(rhs[i], status & 0x40u, flags);
+            if (flags & ~(status >> 7)) return {0, {}, "unsupported_double_mxcsr"};
+            status |= flags;
+            value = std::bit_cast<Vector>(result);
+        } else if (opcode == 0xe6) {
             // All signed 32-bit integers have exact binary64 representations.
             std::array<double, 4> result{};
             for (int i = 0; i < (wide ? 4 : 2); ++i) result[i] = std::bit_cast<int32_t>(rhs[i]);
