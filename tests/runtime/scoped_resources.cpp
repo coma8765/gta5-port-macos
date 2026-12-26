@@ -376,6 +376,52 @@ int main() try {
                 .r8=(16u << 20)+offset}, all, all));
         };
         map_half(0);
+        constexpr uint32_t list = split + 32768 - 8;
+        constexpr std::array<uint32_t,4> pairs{0x30,0x11223344,0x31,0x55667788};
+        write(list,std::array{pairs[0],pairs[1]});
+        auto split_tables = [&](bool mapped) {
+            for (auto packet : {0xc0039f00u,0xc0036300u,0xc0036400u}) {
+                auto registers = make({packet,list,0,0x80000000,2});
+                auto draw = registers;
+                draw.commands.words.insert(draw.commands.words.end(),{0xc0033500,3,0,3,0});
+                const auto original = draw;
+                const auto result = capture_resources(*engine,mappings,registers,shaders);
+                check(result.overflow.empty());
+                ScopedResourceRegisters expected;
+                auto& bank = packet == 0xc0039f00 ? expected.cx :
+                             packet == 0xc0036300 ? expected.sh : expected.uc;
+                bank = {{pairs[0],pairs[1]},{pairs[2],pairs[3]}};
+                ScopedResourceState state;
+                size_t visits = 0;
+                auto observe = [&] {
+                    resource_detail::Snapshotter(*engine,mappings,draw,shaders,state,nullptr)
+                        .observe_registers([&](size_t offset, const auto& paths, const auto& local) {
+                            ++visits;
+                            check(offset == 5 && paths.size() == 1 && paths.front() == expected && local == expected);
+                        });
+                };
+                if (!mapped) {
+                    check(result.missing.size() == 1 && result.missing.front().address == list &&
+                          result.missing.front().bytes == sizeof(pairs) && registers.resources.empty());
+                    try { observe(); check(false); }
+                    catch (const gpu::Error& e) { check(std::string_view(e.reason) == "incomplete_history_table"); }
+                    check(!visits && state.paths == ScopedResourceState{}.paths);
+                } else {
+                    check(result.missing.empty() && registers.resources.size() == 1);
+                    const auto& resource = registers.resources.front();
+                    check(resource.address == list && resource.bytes.size() == sizeof(pairs) &&
+                          !std::memcmp(resource.bytes.data(),pairs.data(),sizeof(pairs)));
+                    observe();
+                    check(visits == 1 && state.paths.size() == 1 && state.paths.front() == expected);
+                }
+                check(draw == original);
+                std::array<uint8_t,sizeof(pairs)> live{};
+                const size_t available = mapped ? sizeof(pairs) : 8;
+                engine->read(list,std::span(live).first(available));
+                check(!std::memcmp(live.data(),pairs.data(),available));
+            }
+        };
+        split_tables(false);
         capture.commands.words[2] = split >> 8;
         capture.resources.clear();
         auto incomplete = capture_resources(*engine, mappings, capture, shaders);
@@ -386,6 +432,23 @@ int main() try {
         check(gap.missing.size() == 1 && gap.missing.front().bytes == 65536 && volume.resources.empty());
         map_half(32768);
         check(!mappings.owns_virtual(split,65536) && mappings.covers_virtual(split,65536));
+        write(list+8,std::array{pairs[2],pairs[3]});
+        split_tables(true);
+        // Only the register table may span mappings. An identical WRITE_DATA
+        // range and a nested wait must still require single-mapping ownership.
+        for (bool first : {false,true}) {
+            auto mixed = make({0xc0039f00,list,0,0x80000000,2});
+            auto& words = mixed.commands.words;
+            words.insert(first ? words.begin() : words.end(),{0xc0063700,0x500,list,0,1,2,3,4});
+            words.insert(words.end(),{0xc0079300,0x10,list+4,0,0,0,0,0,0});
+            const auto observed = capture_resources(*engine,mappings,mixed,shaders);
+            check(observed.missing.size() == 2 && observed.missing[0].address == list &&
+                  observed.missing[0].bytes == 16 && observed.missing[1].address == list+4 &&
+                  observed.missing[1].bytes == 8);
+            check(mixed.resources.size() == 1 && mixed.resources.front().address == list &&
+                  mixed.resources.front().bytes.size() == sizeof(pairs) &&
+                  !std::memcmp(mixed.resources.front().bytes.data(),pairs.data(),sizeof(pairs)));
+        }
         write(split+32768, uint32_t(0x12345678));
         check(capture_resources(*engine,mappings,volume,shaders).missing.empty());
         check(volume.resources.size() == 1 && volume.resources.front().bytes.size() == 65536 &&

@@ -85,6 +85,7 @@ class Snapshotter {
     std::set<Address> active_buffers;
     std::map<Address, std::vector<uint8_t>> data;
     std::set<std::pair<Address, size_t>> absent;
+    std::set<Address> split_tables;
     std::set<std::pair<Word, Address>> programs;
     std::set<std::array<Word,2>> verified_primitives;
     std::set<std::array<Word,2>> verified_copies;
@@ -104,10 +105,12 @@ class Snapshotter {
     // Requests can be repeated, nested or partially overlapping. Never
     // merge adjacent allocations. Never authorize a read from an address
     // alone, including references embedded in descriptor or index tables.
-    enum class Source { mapping, registered_shader, color_plane };
+    enum class Source { mapping, registered_shader, color_plane, register_table };
     std::span<const uint8_t> fetch(Address base, size_t n, Source source = Source::mapping) {
         constexpr Address end = 1ull << 48;
-        if (!n || absent.contains({base, n})) return {};
+        // A prior single-mapping miss must remain reported, but it does
+        // not rule out fetching the same bytes as a read-only table.
+        if (!n || (source != Source::register_table && absent.contains({base, n}))) return {};
         if (!base || base >= end || n > end - base) {
             missing(base, n);
             return {};
@@ -118,8 +121,16 @@ class Snapshotter {
             if (base - prev->first < prev->second.size()) first = prev;
         }
         if (first != data.end() && first->first <= base &&
-            first->first + first->second.size() >= base + n)
+            first->first + first->second.size() >= base + n) {
+            // Cached table bytes grant no extra access to command buffers,
+            // sync words or other ordinary operands.
+            if (source == Source::mapping && split_tables.contains(first->first) &&
+                !mappings.owns_virtual(base, n)) {
+                missing(base,n);
+                return {};
+            }
             return std::span(first->second).subspan(base - first->first, n);
+        }
 
         auto lo = base, hi = base + n;
         auto last = first;
@@ -153,7 +164,11 @@ class Snapshotter {
         const auto authorized = [&] {
             if (source == Source::registered_shader) return length == n;
             if (!engine.gpu_readable(lo, length)) return false;
-            if (source == Source::color_plane && length == n) return mappings.covers_virtual(lo, length);
+            // A read-only indirect list can cross a physical mapping
+            // boundary in the contiguous guest address space. Only grant
+            // coverage for the exact packet extent, never a widened union.
+            if ((source == Source::color_plane || source == Source::register_table) && length == n)
+                return mappings.covers_virtual(lo, length);
             return mappings.owns_virtual(lo, length);
         };
         if (length > read_budget || data.size() >= 4096 || !authorized()) {
@@ -166,7 +181,10 @@ class Snapshotter {
             missing(base, n);
             return {};
         }
+        for (auto it = first; it != last; ++it) split_tables.erase(it->first);
         data.erase(first, last);
+        if (source == Source::register_table && !mappings.owns_virtual(lo,length))
+            split_tables.insert(lo);
         auto it = data.emplace(lo, std::move(bytes)).first;
         return std::span(it->second).subspan(base-lo, n);
     }
@@ -1219,7 +1237,7 @@ class Snapshotter {
                     const auto base = pointer(p.subspan(1));
                     if (bytes > table_budget) throw gpu::Error{"capture_table_limit", 0, base, bytes};
                     table_budget -= bytes;
-                    table = fetch(base, bytes);
+                    table = fetch(base, bytes, Source::register_table);
                 }
                 if (observe && table_write && table.empty() && (length != 5 || p[4]))
                     throw gpu::Error{"incomplete_history_table", 0};
