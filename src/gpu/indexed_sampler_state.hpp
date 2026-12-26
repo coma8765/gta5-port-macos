@@ -7,6 +7,7 @@ struct IndexedSamplerState {
     bool wrap, r_wrap, linear, mip_linear;
     Word anisotropy;
     float bias;
+    bool transparent_border{}; // U/V only. R has its own address mode.
 };
 
 // AnyPS5 7251c7a8 GuestSamplerResource.cpp::DecodeSamplerResource.
@@ -24,8 +25,11 @@ inline IndexedSamplerState indexed_sampler_state(std::array<Word,4> s) {
     // above the mip selector, and matching linear XY filters.
     const bool filtered = (s[2] & 0xf30fc000u) == 0x02000000 &&
                           mag == min && (mag & 1) && (mip == 1 || mip == 2);
+    // GuestSamplerResource.cpp::toVkAddressMode maps 6 to border, 2
+    // to edge. Only border-color type 0 (transparent black) is accepted.
+    const bool border = axes == 0xb6; // (6,6,2)
     if (s[1] != 0xfff000 || s[3] || ratio > 4 ||
-        (axes != 0 && axes != 0x12 && axes != 0x92) || (!nearest && !clamp_linear && !filtered))
+        (axes != 0 && axes != 0x12 && axes != 0x92 && !border) || (!nearest && !clamp_linear && !filtered))
         throw Error{"unsupported_indexed_sampler",0};
 
     // Convert signed S5.8 exactly to MTLSamplerDescriptor's S4.6.
@@ -34,7 +38,7 @@ inline IndexedSamplerState indexed_sampler_state(std::array<Word,4> s) {
     const int bias = int((s[2] & 0x3fffu) ^ 0x2000u) - 0x2000;
     if (bias % 4 || bias < -15*256 || bias > 15*256)
         throw Error{"unsupported_indexed_sampler",0};
-    return {axes == 0, axes != 0x92, mag != 0, mip == 2,
-            mag == 3 ? 1u << ratio : 1u, float(bias)/256.f};
+    return {axes == 0, axes != 0x92 && !border, mag != 0, mip == 2,
+            mag == 3 ? 1u << ratio : 1u, float(bias)/256.f, border};
 }
 }

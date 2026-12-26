@@ -221,11 +221,14 @@ void sampler_states() {
         const auto s = indexed_sampler_state({mode,0xfff000,filters,0});
         check(s.wrap == expected.wrap && s.r_wrap == expected.r_wrap &&
               s.linear == expected.linear && s.mip_linear == expected.mip_linear &&
-              s.anisotropy == expected.anisotropy && s.bias == expected.bias);
+              s.anisotropy == expected.anisotropy && s.bias == expected.bias &&
+              s.transparent_border == expected.transparent_border);
     };
     expect(0x600,0x06f00000,{true,true,true,false,8,0});
     expect(0x600,0x06f03fb4,{true,true,true,false,8,-19.f/64});
     expect(0x692,0x06f03fb4,{false,false,true,false,8,-19.f/64});
+    expect(0x0b6,0x06500000,{false,false,true,false,1,0,true});
+    expect(0x092,0x06500000,{false,false,true,false,1,0});
     expect(0x092,0x05500000,{false,false,true,false,1,0});
     expect(0x000,0x06500000,{true,true,true,false,1,0});
     expect(0x000,0x0a500000,{true,true,true,true,1,0});
@@ -251,6 +254,10 @@ void sampler_states() {
         if (bit < 20 || bit >= 28) reject({0x600,0xfff000,0x06f00000u | (1u<<bit),0});
     for (Word mode : {0x001u,0x080u,0xa00u,0x1000u,0x80000000u})
         reject({mode,0xfff000,0x06f00000,0});
+    for (Word mode : {0x096u,0x0b2u,0x1b6u}) // mixed U/V or border on R
+        reject({mode,0xfff000,0x06500000,0});
+    for (Word type : {1u,2u,3u})
+        reject({0xb6,0xfff000,0x06500000,type<<30});
     reject({0,0xfff001,0x06500000,0});
     reject({0,0xfff000,0x06500000,1});
 }

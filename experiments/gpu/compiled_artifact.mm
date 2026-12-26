@@ -3390,7 +3390,9 @@ namespace {
 id<MTLSamplerState> indexed_graphics_sampler(id<MTLDevice> device, const std::array<Word,4>& words) {
     const auto s = indexed_sampler_state(words);
     auto d = [MTLSamplerDescriptor new];
-    d.sAddressMode = d.tAddressMode = s.wrap ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+    d.sAddressMode = d.tAddressMode = s.transparent_border ? MTLSamplerAddressModeClampToBorderColor :
+        s.wrap ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+    if (s.transparent_border) d.borderColor = MTLSamplerBorderColorTransparentBlack;
     d.rAddressMode = s.r_wrap ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
     d.lodMaxClamp = 4095.f / 256.f;
     d.minFilter = d.magFilter = s.linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
