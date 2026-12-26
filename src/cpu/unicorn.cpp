@@ -1120,12 +1120,18 @@ public:
         if (direct_host_writes && !threads.empty() && !retire &&
             address < limit && bytes.size() <= limit - address) {
             if (auto* dst = shared_memory->lookup(address, bytes.size(), 6)) {
-                std::memmove(dst, bytes.data(), bytes.size());
+                // A split backend mapping can copy in several pieces.
+                // Preserve its ordering whenever the source aliases the write.
+                const auto to = reinterpret_cast<uintptr_t>(dst);
+                const auto from = reinterpret_cast<uintptr_t>(bytes.data());
+                if ((to < from ? from - to : to - from) >= bytes.size()) {
+                    std::memcpy(dst, bytes.data(), bytes.size());
 #ifdef PS5_ARM_NATIVE_READ_STATS
-                ++shared_writes;
-                shared_write_bytes += bytes.size();
+                    ++shared_writes;
+                    shared_write_bytes += bytes.size();
 #endif
-                return;
+                    return;
+                }
             }
         }
 #ifdef PS5_ARM_NATIVE_READ_STATS
