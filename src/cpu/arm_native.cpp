@@ -16,7 +16,7 @@ using integer::mask;
 using integer::sext;
 struct Machine {
     FexMemory& memory;
-    FexMemory::Window* windows;
+    WindowCache& windows;
     uint64_t* r;
     uint8_t* xmm;
     uint8_t* high;
@@ -88,7 +88,7 @@ struct Machine {
 
     template<bool Write>
     uint8_t* ram(uint64_t addr, unsigned size) const {
-        return windows[(addr >> 16) & 7].access<Write>(memory, addr, size);
+        return windows.select(addr).access<Write>(memory, addr, size);
     }
     // Borrow one RW extent per base register, scoped to this Machine.
     // Use separate slots because RBP need not point into the stack.
@@ -100,7 +100,7 @@ struct Machine {
     } stack[2]{};
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
-        auto& window = windows[(addr >> 16) & 7];
+        auto& window = windows.select(addr);
         auto* p = window.access<Write>(memory, addr, size);
         if (p) window.borrow_writable(memory, [&](uint64_t base, uint64_t bytes, uint8_t* host) {
             stack[BP] = {base, bytes, host};

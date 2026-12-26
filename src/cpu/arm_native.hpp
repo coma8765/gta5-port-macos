@@ -1,5 +1,6 @@
 #pragma once
 #include "fex_memory.hpp"
+#include <array>
 #include <span>
 #include <memory>
 #include <unordered_map>
@@ -21,13 +22,23 @@ struct Machine;
 using Block = void (PS5_ARM_BLOCK *)(Machine&);
 struct Entry { uint64_t pc; Block run; };
 
+// Index by guest page for both data and stack misses. A slot is only
+// a hint. Window::access still checks the full range, epoch and rights.
+class WindowCache {
+    std::array<FexMemory::Window, 128> slots;
+public:
+    FexMemory::Window& select(uint64_t address) {
+        return slots[(address >> 12) % slots.size()];
+    }
+};
+
 // No generated program can select a host pointer. A guest target must match
 // an entry compiled into this binary and the immutable text generation.
 class Dispatcher {
     uint64_t generation{};
     bool valid{};
     std::vector<Entry> table;
-    FexMemory::Window windows[8];
+    WindowCache windows;
     // Keep the layout independent of private build definitions.
     std::unique_ptr<class PrivateTrace> trace;
     bool validate(FexMemory&);
