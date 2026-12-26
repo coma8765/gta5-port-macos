@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
@@ -21,13 +22,35 @@ def inventory(images):
     return arm.inventory(rows, len(rows))[:2]
 
 
-def choose(blocks, spans, offsets, *, weights=None, expanded=False):
+def choose(blocks, spans, offsets, *, weights=None, expanded=False, lean_entries=False):
     words = array('Q', (0 if p is None else BASE+p for p in offsets))
     return native_graph.select(blocks, spans, words, arm.continuations(blocks),
-                               weights=weights, expanded=expanded)
+                               weights=weights, expanded=expanded, lean_entries=lean_entries)
 
 
 class GraphTest(unittest.TestCase):
+    def test_lean_entries(self):
+        blocks, spans = inventory([(0, '7502 eb02 eb00 ffe0')])
+        path = [0, 2, 6, None]*3 + [0, 4, 6, None]*3 + [4, 6, None]*9 + [6, None]*20
+        for expanded in (False, True):
+            stock_weights, lean_weights = {}, {}
+            stock, = choose(blocks, spans, path, weights=stock_weights, expanded=expanded)
+            lean, = choose(blocks, spans, path, weights=lean_weights, expanded=expanded, lean_entries=True)
+            self.assertEqual(stock.roots, (0, 1, 2, 3))
+            self.assertEqual(lean.roots, (2, 0, 1))
+            self.assertEqual(stock.nodes, lean.nodes)
+            self.assertEqual(stock_weights, lean_weights)
+            self.assertEqual([lean], choose(dict(reversed(blocks.items())), spans, path,
+                                            expanded=expanded, lean_entries=True))
+            source = '\n'.join(arm.emit(blocks, spans, set(), graphs=[lean],
+                                        offsets=lean_weights, expanded_graphs=expanded))
+            self.assertNotIn(f'ordinary{BASE+6}(', source)
+            self.assertIn(f'void b{BASE+6}(Machine& m)', source)
+            # If only a terminal makes the shortlist, do not refill from below the cap.
+            preset = 'EXPANDED' if expanded else 'DEFAULT'
+            with patch.object(native_graph, preset, replace(getattr(native_graph, preset), roots=1)):
+                self.assertEqual(choose(blocks, spans, path, expanded=expanded, lean_entries=True), [])
+
     def test_calls(self):
         # CALL +8, INC / RET, INC / RET. Neither the continuation nor an
         # observed unrelated return is an authorized direct CALL edge.
@@ -158,20 +181,30 @@ class GraphTest(unittest.TestCase):
                 native_graph.validate(bad, blocks, spans, starts, hints, expanded=True)
         self.assertEqual(len(choose(blocks, spans, path)), 12)
 
-    def test_expanded_cli(self):
+    def test_graph_cli_presets(self):
         with tempfile.TemporaryDirectory() as folder:
             code, trace, out = (Path(folder)/name for name in ('image', 'trace', 'header'))
             code.write_bytes(b'\xeb\x00'*127 + b'\xe9' + (-259).to_bytes(4, 'little', signed=True))
-            trace.write_bytes(b''.join((BASE+2*k).to_bytes(8, 'little') for k in range(128))*4)
+            # Five independent visits beat all four arrivals at a partition boundary.
+            trace.write_bytes(((BASE+6).to_bytes(8, 'little') + bytes(8))*5 +
+                              b''.join((BASE+2*k).to_bytes(8, 'little') for k in range(128))*4)
             cmd = [sys.executable, '-B', arm.__file__, '--raw', code, '--base', str(BASE), '--output', out]
-            option = '--experimental-expanded-graphs'
-            failed = subprocess.run([*cmd, option], capture_output=True, text=True)
-            self.assertEqual(failed.returncode, 2)
-            self.assertIn(option+' requires --graph-trace', failed.stderr)
-            self.assertFalse(out.exists())
-            result = subprocess.check_output([*cmd, option, '--graph-trace', trace, '--graph-offsets'], text=True)
-            self.assertIn('experimental graphs 1 blocks 128', result)
-            self.assertIn(f'void graph{BASE}(Machine& m)', out.read_text())
+            expanded = '--experimental-expanded-graphs'
+            lean = '--experimental-lean-graph-entries'
+            for option in (expanded, lean):
+                failed = subprocess.run([*cmd, option], capture_output=True, text=True)
+                self.assertEqual(failed.returncode, 2)
+                self.assertIn(option+' requires --graph-trace', failed.stderr)
+                self.assertFalse(out.exists())
+            for flags in ([], [lean], [expanded], [expanded, lean]):
+                result = subprocess.check_output([*cmd, *flags, '--graph-trace', trace, '--graph-offsets'],
+                                                 text=True)
+                expected = 1 if expanded in flags else 2
+                self.assertIn(f'experimental graphs {expected} blocks 128', result)
+                root = BASE + (6 if lean in flags else 0)
+                definitions = [s for s in out.read_text().splitlines() if 'void graph' in s]
+                self.assertIn(f'static PS5_ARM_BLOCK void graph{root}(Machine& m) {{', definitions)
+                out.unlink()
 
     def test_bounds_and_order(self):
         # Fifteen disjoint 72-block rings, each too large for one graph.

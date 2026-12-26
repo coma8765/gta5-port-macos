@@ -114,7 +114,7 @@ def _size(pc, seq, starts, spans):
     return end - pc
 
 
-def select(blocks, spans, words, continuations, *, weights=None, expanded=False):
+def select(blocks, spans, words, continuations, *, weights=None, expanded=False, lean_entries=False):
     """Consume native_region.trace_words. Zero and unknown PCs cut edges."""
     limits = EXPANDED if expanded else DEFAULT
     legal = {pc: _edges(seq, continuations) for pc, seq in blocks.items()}
@@ -146,6 +146,12 @@ def select(blocks, spans, words, continuations, *, weights=None, expanded=False)
             for v in targets[u]:
                 incoming[v] -= hot[u, v]
         roots = sorted(group, key=lambda u: (-incoming[u], -visits[u], u))[:limits.roots]
+        if lean_entries:
+            # A terminal entry cannot save a transfer. Filter after the cap
+            # so no previously unselected root can extend the reachable set.
+            roots = [u for u in roots if targets[u]]
+            if not roots:
+                continue
         live, todo = set(roots), list(roots)
         while todo:
             for v in targets[todo.pop()]:
@@ -156,7 +162,9 @@ def select(blocks, spans, words, continuations, *, weights=None, expanded=False)
         nodes = tuple(Block(u, len(blocks[u]), _size(u, blocks[u], starts, spans),
                             legal[u][0], tuple(labels[v] for v in targets[u]))
                       for u in labels)
-        graphs.append(Graph(tuple(sorted(labels[u] for u in roots)), nodes))
+        # The emitter checks roots in tuple order. Keep PC order by default.
+        entries = roots if lean_entries else sorted(roots)
+        graphs.append(Graph(tuple(labels[u] for u in entries), nodes))
     return graphs
 
 

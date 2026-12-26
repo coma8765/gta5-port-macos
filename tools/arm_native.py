@@ -391,6 +391,8 @@ def main():
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
     cli.add_argument('--experimental-expanded-graphs', action='store_true',
                      help='select up to 24 graphs of 128 blocks and 16 entries (requires --graph-trace)')
+    cli.add_argument('--experimental-lean-graph-entries', action='store_true',
+                     help='omit terminal graph entries and check frequent entries first (requires --graph-trace)')
     proofs = cli.add_mutually_exclusive_group()
     proofs.add_argument('--graph-offsets', action='store_true',
                         help='share checked stack ranges along compatible graph edges')
@@ -405,6 +407,8 @@ def main():
         cli.error('--startup-text requires --include-startup')
     if args.experimental_expanded_graphs and not args.graph_trace:
         cli.error('--experimental-expanded-graphs requires --graph-trace')
+    if args.experimental_lean_graph_entries and not args.graph_trace:
+        cli.error('--experimental-lean-graph-entries requires --graph-trace')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
@@ -465,7 +469,8 @@ def main():
         import native_graph
         graphs = native_graph.select(blocks, spans, native_region.trace_words(args.graph_trace),
                                      continuations(blocks), weights=weights,
-                                     expanded=args.experimental_expanded_graphs)
+                                     expanded=args.experimental_expanded_graphs,
+                                     lean_entries=args.experimental_lean_graph_entries)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
     if args.region_trace:
         if not 1 <= args.regions <= 512:
