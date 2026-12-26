@@ -1,6 +1,6 @@
 #include "arm_native.hpp"
 #include "arm_private_trace.hpp"
-#include "guest_integer.hpp"
+#include "arm_flags.hpp"
 #include "arm_fp.hpp"
 #include <algorithm>
 #include <atomic>
@@ -22,7 +22,7 @@ struct Machine {
     uint8_t* high;
     uint32_t mxcsr;
     uint64_t pc, left, stop, service;
-    uint32_t flags;
+    integer::ArmFlags flags;
     uint8_t& cancel;
     uint16_t modified{};
     uint64_t blocks{};
@@ -352,7 +352,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
 #endif
     blocks += m.blocks;
     pc = m.pc;
-    flags = m.flags;
+    flags = (flags & ~integer::ArmFlags::mask) | uint32_t(m.flags);
     modified = m.modified;
     mxcsr = m.mxcsr;
     charges += limit - m.left;

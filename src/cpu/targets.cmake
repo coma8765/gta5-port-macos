@@ -294,6 +294,10 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_moves_test)
             add_test(NAME cpu.native_moves COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/native_moves.py" "$<TARGET_FILE:native_moves_test>")
+            add_executable(native_flags_test tests/cpu/native_flags.cpp)
+            target_include_directories(native_flags_test PRIVATE src/cpu)
+            ps5_sign_cpu(native_flags_test)
+            add_test(NAME cpu.native_flags COMMAND native_flags_test)
             set(graph_sources "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.cpp"

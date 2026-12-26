@@ -63,7 +63,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     # Every ingress initializes the same local bank. A join can see
     # different dirty registers on each predecessor, including back edges.
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
-    yield '  uint32_t flags = m.flags;'
+    yield '  auto flags = m.flags;'
     yield '  uint16_t loaded = 0;'
     if scalar and scalar.reg is not None:
         yield '  uint64_t scalar;'
