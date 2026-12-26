@@ -68,4 +68,38 @@ int main() {
     history.validate(access({0x40000,4},false,true),{},9);
     history.acquire();
     history.validate({},image,10);
+
+    // Both color outputs and both key planes require visibility. A sampled
+    // input participates in WAR even when no shader buffer references it.
+    history.acquire();
+    IndexedGridViews volumes{{},{{0x10000,64}},
+        {{0x20000,65536},{0x30000,256},{0x40000,65536},{0x50000,256}}};
+    history.validate({}, {},11,volumes);
+    conflict(history,access({0x10000,4},false,true));
+    for (auto r : volumes.writes) conflict(history,access({r.address+r.bytes-4,4},true,false));
+    history.acquire();
+    history.validate({}, {},12,volumes);
+
+    IndexedDescriptorLayout layout{0,12,{8},{0},{}};
+    std::array<Word,12> raw{1,2,3,4,5,6,7,8,9,10,11,12};
+    auto data = std::span(reinterpret_cast<const uint8_t*>(raw.data()),sizeof(raw));
+    const std::array<Snapshot,1> memory{{{0x60000,data}}};
+    table.eud={0x60000,data.size()};
+    std::array<Word,12> ordered{9,10,11,12,1,2,3,4,5,6,7,8};
+    validate_grid_table(layout,table,memory,ordered,{},13);
+    auto reject = [&](auto flat, std::vector<bool> activity) {
+        try { validate_grid_table(layout,table,memory,flat,{},13,activity); }
+        catch (const Error& e) { if (e.offset==13) return; }
+        throw std::runtime_error("invalid grid descriptor table accepted");
+    };
+    std::vector<bool> active(12,true);
+    active[0]=false;
+    reject(ordered,active);
+    std::fill_n(ordered.begin(),4,0);
+    reject(ordered,active);
+    reject(ordered,{});
+    std::fill_n(active.begin(),4,false);
+    validate_grid_table(layout,table,memory,ordered,{},13,active);
+    std::swap(ordered[4],ordered[8]);
+    reject(ordered,active);
 }

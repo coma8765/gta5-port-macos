@@ -89,6 +89,12 @@ walk and `original_descriptors` before scalar-only normalization. Each
 flag corresponds to one four-word guest buffer descriptor. Inactive
 entries have no guest address and grant no write permission. These
 decisions apply only to the captured state used during compilation.
+When the compiler walk can prove all three, the dispatch also includes
+`image_active` (sampled and storage images together), `sampler_active`
+and `flattened_srt_active`. Image and sampler arrays follow the emitted
+binding order and then element order. SRT flags follow dword order.
+Inactive elements must contain only zero words. A zero word alone cannot
+establish inactivity. Packs without these fields provide no such evidence.
 Each `gridN` directory has a separate hash manifest. A failed grid
 prevents publication of the whole pack. Preserve queue order from the
 capture when consuming the files.

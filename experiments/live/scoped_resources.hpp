@@ -452,6 +452,10 @@ class Snapshotter {
         if (raw.empty()) return;
         std::array<Word,8> descriptor;
         std::memcpy(descriptor.data(), raw.data(), 32);
+        capture_destination(descriptor);
+    }
+
+    void capture_destination(std::span<const Word,8> descriptor) {
         if (const auto view = gpu::indexed_copy_destination(descriptor)) {
             const auto source = descriptor[3] == 0x90000204 ? Source::mapping : Source::color_plane;
             fetch(view->color.address, view->color.bytes, source);
@@ -467,6 +471,27 @@ class Snapshotter {
         if (address % 2) missing(address, size_t(d[2])*2);
         else fetch(address, size_t(d[2])*2);
         return true;
+    }
+
+    // Mixed compute reads are rooted at declared sampled Sharp slots.
+    // Storage permissions are checked separately during execution and commit.
+    void compute_sample(std::span<const Word,8> d) {
+        if (gpu::indexed_data_control(d[3])) return data_image(d);
+        const Address base = (Address(d[0])<<8) | (Address(d[1]&255)<<40);
+        if (d[3]==0xd0900fac) return storage_image(d);
+        if ((d[1]&~255u)==(56u<<20) && !d[2] && d[5]==0x700000 && !d[6] && !d[7]) {
+            if (d[3]==0xb0100f2e && d[4]==5 && !(base%256)) fetch(base,6*256);
+            if (d[3]==0xa1b00f2e && !d[4] && !(base%65536)) fetch(base,65536,Source::color_plane);
+        }
+        // Single-layer packed 11:11:10 view. Each layer includes the two
+        // small mip blocks and four base blocks. DCC uses one byte per 256.
+        if (d[3]==0x91b003ac && (d[1]&~255u)==0xc2200000 && d[2]==0x3fc03f &&
+            !d[4] && d[5]==0x700080 && (d[6]&0xffffff)==0x6b0000 && !(base%65536)) {
+            const Address keys=(Address(d[7])<<16)|(Address(d[6]>>24)<<8);
+            if (keys%4096) return missing(keys,4);
+            fetch(base,6*65536,Source::color_plane);
+            fetch(keys,6*256);
+        }
     }
 
     // The declared EUD pointer is relative to the stage user bank. Copy its
@@ -496,6 +521,11 @@ class Snapshotter {
         }
         for (auto offset : layout.images) {
             const auto d = Words(table).subspan(offset,8);
+            if (bank==0x240) {
+                if (std::ranges::find(layout.rw_images,offset)==layout.rw_images.end())
+                    compute_sample(d.first<8>());
+                else if (d[3]==0xd1b003ac) capture_destination(d.first<8>());
+            }
             if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
             else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
             else if (d[3] == 0x90000fac) linear_image(d);
@@ -599,8 +629,17 @@ class Snapshotter {
             const auto it = pair ? compute_layouts.find(*pair) : compute_layouts.end();
             if (it != compute_layouts.end() && it->second.words) {
                 extended_pointer = it->second.pointer;
-                if (compute_rsrc && *extended_pointer + 2 <= compute_words)
+                if (compute_rsrc && *extended_pointer + 2 <= compute_words) {
                     extended_inputs(state, it->second, 0x240);
+                    for (Word slot : it->second.direct_images) {
+                        const auto& rw = it->second.direct_rw_images;
+                        if (slot+8>compute_words) continue;
+                        if (auto d=at<8>(state.sh,0x240+slot)) {
+                            if (std::ranges::find(rw,slot)==rw.end()) compute_sample(*d);
+                            else if ((*d)[3]==0xd1b003ac) capture_destination(*d);
+                        }
+                    }
+                }
             }
         }
         // The two authenticated copy kernels read the output T# indirectly

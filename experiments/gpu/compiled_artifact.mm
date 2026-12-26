@@ -2896,6 +2896,8 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             }
         }
     }
+    if (!vertex && !mesh && !layout && !module.specialization.empty())
+        constants = indexed_sampler_constants(program.instructions());
     if (mesh) {
         const auto code = program.instructions();
         if (code.size()%4) fail("invalid_mesh_code_size");
@@ -3139,6 +3141,7 @@ id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,
 }
 }
 
+#include "indexed_grid_sampling.inc"
 #include "indexed_compute_artifact.inc"
 
 namespace {

@@ -190,11 +190,30 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 require(proof.offset == grid.offset);
                 const auto p = gpu::bind_indexed_program(capture.resources,grid);
                 require(programs.contains(p.header_address) && programs.contains(p.code_address));
-                const auto buffers = gpu::resolve_indexed_compute_buffers(capture,grid,grid_memory,proof.accesses);
+                const bool mixed = !proof.images.empty();
+                require(!mixed || !proof.image);
+                const auto buffers = gpu::resolve_indexed_compute_buffers(capture,grid,grid_memory,proof.accesses,mixed);
+                gpu::IndexedGridViews views;
+                if (mixed) views = gpu::resolve_grid_views(capture,grid,grid_memory,buffers,proof.images);
                 std::optional<gpu::IndexedComputeImage> image;
                 if (proof.image)
                     image = gpu::resolve_indexed_compute_image(capture,grid,grid_memory,buffers,*proof.image);
-                hazards.validate(buffers,image,grid.offset);
+                hazards.validate(buffers,image,grid.offset,views);
+                for (const auto& view : views.outputs) {
+                    output(view.range.address,view.range.bytes);
+                    if (view.keys.bytes) {
+                        output(view.keys.address,view.keys.bytes);
+                        if (!view.volume) {
+                            auto [it,inserted] = mip_arrays.emplace(view.range.address,view.keys.address);
+                            if (inserted) require(mip_keys.insert(view.keys.address).second);
+                            else require(it->second==view.keys.address);
+                            continue;
+                        }
+                        const auto [it,inserted] = rgba16_keys.emplace(view.keys.address,view.keys.bytes);
+                        require(inserted || it->second==view.keys.bytes);
+                    }
+                    compute_images.insert(view.range.address);
+                }
                 if (buffers.eud.bytes) static_inputs.push_back(buffers.eud);
                 require(buffers.buffers.size() == proof.accesses.size());
                 for (size_t j = 0; j < proof.accesses.size(); ++j)

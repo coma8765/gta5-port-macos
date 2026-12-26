@@ -62,11 +62,11 @@ struct Fixture {
         accesses[0].descriptor = d;
         std::memcpy(data(eud).data()+16,d.data(),16);
     }
-    IndexedComputeBuffers resolve(const SubmissionCapture& current) const {
+    IndexedComputeBuffers resolve(const SubmissionCapture& current, bool mixed = false) const {
         std::vector<Snapshot> memory;
         for (const auto& r : current.resources) memory.push_back({r.address,r.bytes});
         const auto queue = CommandReducer{}.reduce_indexed({c.commands.words,memory},c.commands.address);
-        return resolve_indexed_compute_buffers(c,std::get<GridStep>(queue.steps.at(0)),memory,accesses);
+        return resolve_indexed_compute_buffers(c,std::get<GridStep>(queue.steps.at(0)),memory,accesses,mixed);
     }
 };
 
@@ -78,9 +78,70 @@ void reject(std::string_view reason, auto change) {
     catch (const Error& e) { check(reason == e.reason && f.c == before); return; }
     throw std::runtime_error("unverified compute buffers accepted");
 }
+
+void mixed_buffers() {
+    Fixture f;
+    auto& h = f.data(header);
+    auto put = [&](size_t pos, auto value) { std::memcpy(h.data()+pos,&value,sizeof(value)); };
+    put(136,Address(header+202));
+    put(152,uint16_t{100});
+    put(160,uint16_t{1});
+    put(162,uint16_t{1});
+    put(178,uint16_t{12});
+    put(192,uint16_t{0});      // direct sampled image
+    put(194,uint16_t{0x8060}); // buffer at EUD word 64
+    put(196,uint16_t{32});     // extended storage image
+    put(200,uint16_t{0x8008}); // direct constant buffer
+    put(202,uint16_t{0x8068}); // extended sampler
+    auto& table = f.data(eud);
+    table.resize(400);
+    std::memcpy(table.data()+64*4,table_read.data(),16);
+    std::memcpy(table.data()+72*4,table_write.data(),16);
+    auto& w = f.c.commands.words;
+    w[6] = 14u<<1;
+    w[7] = 0xc00e7600;
+    w.insert(w.begin()+17,constant.begin(),constant.end());
+    f.accesses = {{table_read,true,false},{constant,true,false,true}};
+    auto denied = [&](const SubmissionCapture& current, std::string_view reason, bool mixed = true) {
+        try { (void)f.resolve(current,mixed); }
+        catch (const Error& e) { check(reason == e.reason); return; }
+        throw std::runtime_error("unproven mixed buffer accepted");
+    };
+    denied(f.c,"invalid_indexed_compute_layout",false);
+    const auto result = f.resolve(f.c,true);
+    check(result.eud.address == eud && result.eud.bytes == 400 &&
+          result.buffers.size() == 2 && result.reads.size() == 2 && result.writes.empty() &&
+          result.buffers[0].address == extended && result.buffers[1].address == cb);
+
+    // Reflected normalized constants must still match the original typed V#.
+    f.accesses[1].descriptor[3] = 0;
+    denied(f.c,"unverified_indexed_compute_descriptor");
+    f.accesses[1].descriptor = constant;
+    auto current = f.c;
+    for (auto& r : current.resources) if (r.address == cb) r.bytes.back() ^= 1;
+    denied(current,"changed_indexed_compute_constant");
+    current = f.c;
+    for (auto& r : current.resources) if (r.address == eud) r.bytes.back() ^= 1;
+    denied(current,"changed_indexed_compute_table");
+
+    // V#-shaped words in an image, sampler or undeclared EUD slot do not
+    // establish a buffer binding. A read-only declaration cannot write.
+    f.accesses[0].written = true;
+    denied(f.c,"unverified_indexed_compute_descriptor");
+    f.accesses[0].written = false;
+    std::memcpy(table.data()+96*4,direct_write.data(),16);
+    for (auto d : {direct_read,table_write,direct_write}) {
+        f.accesses[0].descriptor = d;
+        denied(f.c,"unverified_indexed_compute_descriptor");
+    }
+    f.accesses[0].descriptor = table_read;
+    put(202,uint16_t{0x8010}); // direct sampler beyond the SH user span
+    denied(f.c,"invalid_indexed_compute_users");
+}
 }
 
 int main() {
+    mixed_buffers();
     // A direct-only compute header uses the absent pointer sentinel.
     Fixture direct;
     auto& h = direct.data(header);

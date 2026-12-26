@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu/indexed_compute_image.hpp"
+#include "gpu/indexed_grid_images.hpp"
 
 namespace ps5::gpu {
 // The renderer records only the authenticated binding requests. Commit
@@ -9,6 +9,7 @@ struct IndexedGridProof {
     size_t offset;
     std::vector<IndexedComputeAccess> accesses;
     std::optional<std::array<Word,8>> image;
+    std::vector<IndexedGridImage> images{};
 };
 
 struct IndexedGridHazards {
@@ -18,7 +19,7 @@ struct IndexedGridHazards {
     }
 
     void validate(const IndexedComputeBuffers& buffers, const std::optional<IndexedComputeImage>& image,
-                  size_t offset) {
+                  size_t offset, const IndexedGridViews& views = {}) {
         auto check = [&](BufferRange r, bool write) {
             check_resource_range(r.address,r.bytes);
             auto overlaps = [r](BufferRange other) {
@@ -34,6 +35,10 @@ struct IndexedGridHazards {
         for (auto r : buffers.reads) check(r,false);
         for (auto w : buffers.writes) check(w,true);
         if (image) check(image->range,true);
+        for (auto r : views.reads) check(r,false);
+        for (auto w : views.writes) check(w,true);
+        reads.insert(reads.end(),views.reads.begin(),views.reads.end());
+        writes.insert(writes.end(),views.writes.begin(),views.writes.end());
         if (buffers.eud.bytes) reads.push_back(buffers.eud);
         reads.insert(reads.end(),buffers.reads.begin(),buffers.reads.end());
         writes.insert(writes.end(),buffers.writes.begin(),buffers.writes.end());

@@ -1,0 +1,168 @@
+#pragma once
+
+#include "gpu/indexed_compute_image.hpp"
+
+namespace ps5::gpu {
+struct IndexedGridImage {
+    Word binding;
+    std::array<Word,8> descriptor;
+    bool storage;
+    bool active = true;
+};
+struct IndexedGridViews {
+    std::vector<IndexedComputeImage> outputs;
+    std::vector<BufferRange> reads, writes;
+};
+
+// Compare the reflected view to the registered Sharp, including all address,
+// shape and metadata bits. The compiler expands the alpha select of packed
+// 11:11:10 integer views when it lowers those views to a single uint.
+inline bool grid_image_matches(std::array<Word,8> raw, const IndexedGridImage& view) {
+    if ((raw[1]&0x1ff00000u)==(34u<<20) &&
+        ((view.binding==10 && !view.storage && raw[3]==0x91b003ac) ||
+         (view.binding==39 && view.storage && raw[3]==0xd1b003ac)))
+        raw[3] |= 0xc00;
+    return raw==view.descriptor;
+}
+
+// A flattened SRT is a permutation of declared extended table entries.
+// Check complete descriptors, never individual matching words from the
+// surrounding capture. A compiled inline sampler has no memory address.
+inline void validate_grid_table(const IndexedDescriptorLayout& layout,
+        const IndexedComputeBuffers& buffers,std::span<const Snapshot> memory,
+        std::span<const Word> flat,std::span<const std::array<Word,4>> samplers,size_t at,
+        const std::vector<bool>& flat_active={}, const std::vector<bool>& sampler_active={}) {
+    const auto src = resource_range(buffers.eud.address,buffers.eud.bytes,memory);
+    if (src.size()!=layout.words*4 || flat.size()>layout.words || flat.size()%4)
+        throw Error{"invalid_grid_table",at};
+    auto matches = [&](Word index,const Word* d,size_t words) {
+        return index+words<=layout.words && !std::memcmp(src.data()+index*4,d,words*4);
+    };
+    if ((!flat_active.empty() && flat_active.size()!=flat.size()) ||
+        (!sampler_active.empty() && sampler_active.size()!=samplers.size()))
+        throw Error{"invalid_grid_activity",at};
+    for (size_t i=0;i<samplers.size();++i) {
+        const auto& s=samplers[i];
+        if (!sampler_active.empty() && !sampler_active[i]) {
+            if (s!=std::array<Word,4>{}) throw Error{"invalid_grid_activity",at};
+            continue;
+        }
+        if (s==std::array<Word,4>{0x92,0xfff000,0x5500000,0}) continue;
+        if (!std::ranges::any_of(layout.samplers,[&](Word i){return matches(i,s.data(),4);}))
+            throw Error{"unverified_grid_sampler",at};
+    }
+    std::array<bool,128> used{};
+    for (size_t pos=0;pos<flat.size();) {
+        if (!flat_active.empty() && !flat_active[pos]) {
+            for (size_t i=0;i<4;++i)
+                if (flat_active[pos+i] || flat[pos+i]) throw Error{"invalid_grid_activity",at};
+            pos+=4;
+            continue;
+        }
+        auto consume = [&](const auto& offsets,size_t width) {
+            if (width>flat.size()-pos) return false;
+            if (!flat_active.empty())
+                for (size_t i=0;i<width;++i) if (!flat_active[pos+i]) return false;
+            for (Word i : offsets) {
+                if (i>=used.size() || used[i] || !matches(i,flat.data()+pos,width)) continue;
+                used[i]=true;
+                pos+=width;
+                return true;
+            }
+            return false;
+        };
+        if (!consume(layout.images,8) && !consume(layout.buffers,4) && !consume(layout.samplers,4))
+            throw Error{"unverified_flattened_grid_table",at};
+    }
+}
+
+inline IndexedGridViews resolve_grid_views(const SubmissionCapture& capture, const GridStep& grid,
+        std::span<const Snapshot> current, const IndexedComputeBuffers& buffers,
+        std::span<const IndexedGridImage> requests) try {
+    auto require = [&](bool ok, const char* reason) {
+        if (!ok) throw Error{reason,grid.offset,0,0,"resource"};
+    };
+    const auto p = bind_indexed_program(capture.resources,grid);
+    const auto layout = captured_compute_layout(p.header_address,p.header);
+    require(layout && layout->words && buffers.eud.bytes==layout->words*4 &&
+            !requests.empty() && requests.size()<=16,"invalid_mixed_image_layout");
+    const auto count = (register_value(grid.registers,0x2e13).value_or(0)>>1)&31;
+    const auto table = resource_range(buffers.eud.address,buffers.eud.bytes,current);
+    std::array<Word,160> source{};
+    for (Word i=0;i<count;++i) {
+        auto value = register_value(grid.registers,0x2e40+i);
+        require(value.has_value(),"missing_indexed_compute_user");
+        source[i]=*value;
+    }
+    std::memcpy(source.data()+32,table.data(),table.size());
+    IndexedGridViews result;
+    std::vector<BufferRange> inputs{{p.header_address,p.header.size()},{p.code_address,p.code.size()},
+        {capture.commands.address,capture.commands.words.size()*4},buffers.eud};
+    inputs.insert(inputs.end(),buffers.reads.begin(),buffers.reads.end());
+    auto overlap = [](BufferRange a, BufferRange b) {
+        return a.address<b.address ? b.address-a.address<a.bytes : a.address-b.address<b.bytes;
+    };
+    auto plane = [&](BufferRange r, bool write) {
+        if (!r.bytes) return;
+        check_resource_range(r.address,r.bytes);
+        auto intersects = [&](BufferRange b){ return overlap(r,b); };
+        require(!std::ranges::any_of(result.writes,intersects) &&
+                !std::ranges::any_of(buffers.writes,intersects) &&
+                (!write || (!std::ranges::any_of(inputs,intersects) &&
+                            !std::ranges::any_of(result.reads,intersects))),"indexed_compute_image_alias");
+        if (write) {
+            auto it = std::ranges::find(current,r.address,&Snapshot::address);
+            require(it!=current.end() && it->data.size()==r.bytes,"indexed_write_extent_mismatch");
+            result.writes.push_back(r);
+        } else result.reads.push_back(r);
+    };
+    std::array<bool,160> used{};
+    for (const auto& view : requests) {
+        const auto& d = view.descriptor;
+        if (!view.active) {
+            require(!view.storage && view.binding==3 && d==std::array<Word,8>{},"invalid_grid_activity");
+            continue;
+        }
+        bool matched = false;
+        auto match = [&](Word base,const auto& images,const auto& rw) {
+            for (Word i : images) {
+                if (bool(std::ranges::find(rw,i)!=rw.end())!=view.storage) continue;
+                require(i+8<=(base ? layout->words : count),"invalid_indexed_compute_users");
+                std::array<Word,8> raw;
+                std::copy_n(source.begin()+base+i,8,raw.begin());
+                if (!grid_image_matches(raw,view)) continue;
+                require(!matched && !used[base+i],"ambiguous_indexed_compute_image");
+                used[base+i]=matched=true;
+            }
+        };
+        match(0,layout->direct_images,layout->direct_rw_images);
+        match(32,layout->images,layout->rw_images);
+        require(matched,"unverified_indexed_compute_image");
+        if (view.storage) {
+            auto image = indexed_storage_view(d,current);
+            plane(image.range,true);
+            plane(image.keys,true);
+            result.outputs.push_back(image);
+        } else {
+            // Track the whole captured range covering each plane, including
+            // its padding. The sampler independently checks the typed extent.
+            auto read = [&](Address a) {
+                auto it=std::ranges::find_if(current,[&](const Snapshot& r) {
+                    return a>=r.address && a-r.address<r.data.size();
+                });
+                require(a && it!=current.end(),"missing_grid_sample");
+                plane({it->address,it->data.size()},false);
+            };
+            read((Address(d[0])<<8)|(Address(d[1]&255)<<40));
+            if (d[6]&0xffffff) read((Address(d[7])<<16)|(Address(d[6]>>24)<<8));
+        }
+    }
+    require(!result.outputs.empty() &&
+            result.outputs.size()==layout->direct_rw_images.size()+layout->rw_images.size(),
+            "missing_grid_storage_image");
+    return result;
+} catch (Error& error) {
+    error.offset=grid.offset;
+    throw;
+}
+}

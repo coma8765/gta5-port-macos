@@ -60,9 +60,87 @@ void reject(std::string_view reason, auto change) {
     catch (const Error& e) { check(reason == e.reason && f.current == before); return; }
     throw std::runtime_error("unverified image accepted");
 }
+
+void fails(std::string_view why, auto operation) {
+    try { operation(); }
+    catch (const Error& e) { check(e.reason == why); return; }
+    throw std::runtime_error("invalid storage image accepted");
+}
+
+void storage_volume() {
+    constexpr Address keys = 0x100080000ull;
+    // Eight by eight, two thin slices. Use high address bits in both planes.
+    constexpr Address addr = (Address{1} << 40) | base;
+    constexpr Image d{base>>8,0xc4700001,0x1c001,0xa1b00fac,1,0x700000,0x6b0000,keys>>16};
+    std::vector<uint8_t> color(2*65536,0x93), meta(color.size()/256,0x80);
+    std::array memory{Snapshot{addr,color},Snapshot{keys,meta}};
+    auto resolve = [&] { return indexed_storage_view(d,memory); };
+    const auto image = resolve();
+    check(image.range.address == addr && image.volume && image.keys.address == keys &&
+          image.keys.bytes == meta.size() && image.width == 8 && image.height == 8 &&
+          image.depth == 2 && image.texel_bytes == 8 && image.offset(0,0,1) == 65536+2048);
+    auto pixels = indexed_storage_linear(image);
+    check(pixels.size() == 1024 && pixels[1] == 0x3c && pixels[7] == 0);
+    pixels[512] = 0x41;
+    auto writes = indexed_storage_results(image,pixels);
+    check(writes.size() == 2 && writes[0].address == addr && writes[1].address == keys);
+    check(writes[0].bytes[65536+2048] == 0x41 && writes[0].bytes.back() == 0);
+    check(writes[1].bytes == std::vector<uint8_t>(meta.size(),0xff));
+    check(color[65536+2048] == 0x93 && meta.front() == 0x80);
+    const std::array updated{Snapshot{addr,writes[0].bytes},Snapshot{keys,writes[1].bytes}};
+    check(indexed_storage_linear(indexed_storage_view(d,updated)) == pixels);
+    fails("invalid_indexed_compute_texture_result",[&] { indexed_storage_results(image,{}); });
+    meta.back() = 0x10;
+    fails("mixed_dcc_keys",[&] { resolve(); });
+    std::ranges::fill(meta,0x11);
+    fails("unsupported_dcc_key",[&] { resolve(); });
+    std::ranges::fill(meta,0x10);
+    color[0]=0x28;
+    check(indexed_storage_linear(resolve())[8] == 0x28);
+    memory[1].data = std::span(meta).first(meta.size()-1);
+    fails("indexed_write_extent_mismatch",[&] { resolve(); });
+    auto alias = d;
+    alias[7] = Word(addr>>16);
+    fails("invalid_dcc_range",[&] { indexed_storage_view(alias,memory); });
+}
+
+void storage_array() {
+    constexpr Address keys = 0x800000;
+    constexpr Image d{base>>8,0xc2200000,0x3fc03f,0xd1b00fac,5,0x700080,0x6b0000,keys>>16};
+    std::vector<uint8_t> color(6*6*65536,0x35), meta(color.size()/256,0xff);
+    std::array memory{Snapshot{base,color},Snapshot{keys,meta}};
+    const auto image = indexed_storage_view(d,memory);
+    check(!image.volume && image.width == 256 && image.height == 256 && image.depth == 6 &&
+          image.texel_bytes == 4 && image.offset(0,0,0) == 2*65536 &&
+          image.offset(0,0,1) == 8*65536+2048);
+    auto pixels = indexed_storage_linear(image);
+    check(pixels.size() == 6*256*256*4);
+    pixels[256*256*4] = 0x72;
+    const auto writes = indexed_storage_results(image,pixels);
+    check(writes.size() == 2 && writes[0].bytes[8*65536+2048] == 0x72 &&
+          writes[0].bytes[6*65536] == 0x35 && writes[1].bytes == meta);
+    auto sampled = d;
+    sampled[3] = 0x91b00fac;
+    sampled[4] = 0;
+    const auto input_view = indexed_sampled_packed_view(sampled,memory);
+    check(input_view.range.bytes == 6*65536 && input_view.keys.bytes == 6*256);
+    const auto input_pixels = indexed_storage_linear(input_view);
+    check(input_pixels.size() == 256*256*4 && input_pixels.front() == 0x35);
+    fails("invalid_indexed_compute_texture_result",[&] { indexed_storage_results(input_view,input_pixels); });
+    fails("unsupported_scoped_storage_array",[&] { indexed_storage_view(sampled,memory); });
+    auto bad = d;
+    bad[5] ^= 1;
+    fails("unsupported_indexed_array_layout",[&] { indexed_storage_view(bad,memory); });
+    std::ranges::fill(meta,0x10);
+    color.front() = 0x17;
+    const auto expanded = indexed_storage_results(indexed_storage_view(d,memory),pixels);
+    check(expanded.front().bytes[4] == 0x17 && expanded.front().bytes[256] == 0x35);
+}
 }
 
 int main() {
+    storage_volume();
+    storage_array();
     Fixture f;
     const auto v = f.resolve();
     check(v.volume && v.range.address == base && v.range.bytes == 65536 && v.bytes[0] == 42);

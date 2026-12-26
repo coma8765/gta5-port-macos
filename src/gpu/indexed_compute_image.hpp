@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/indexed_compute_buffers.hpp"
+#include "gpu/indexed_mesh_targets.hpp"
 #include "gpu/scoped_storage_array.hpp"
 #include "gpu/scoped_volume_layout.hpp"
 
@@ -10,13 +11,190 @@ struct IndexedComputeImage {
     std::span<const uint8_t> bytes;
     Word width, height, depth, texel_bytes;
     bool volume;
+    BufferRange keys{};
+    std::span<const uint8_t> metadata{};
 
     size_t offset(Word x, Word y, Word z) const {
+        if (keys.bytes) {
+            if (x >= width || y >= height || z >= depth)
+                throw Error{"scoped_storage_coordinates",0,range.address,range.bytes,"resource"};
+            if (volume) {
+                const TiledSurface slice{range.address,width,height,range.bytes/depth,TiledPixelFormat::rgba16_float};
+                return indexed_volume_offset(slice,x,y,z);
+            }
+            // TextureTiling.cpp FillTiledMipLayout: a nine-level 256²
+            // R64KBX chain stores the tail and level one before mip zero.
+            // Equation 27 (four-byte texels) XORs the layer into pipe bits.
+            const TiledSurface mip{range.address,width,height,4*65536};
+            const Word layer_xor = ((z&1)<<11) | ((z&2)<<9) | ((z&4)<<7);
+            return z*6*65536 + 2*65536 + (guest_surface_offset(mip,x,y)^layer_xor);
+        }
         if (volume)
             return ScopedVolumeLayout{range.address,range.bytes,width,height,depth}.offset(x,y,z);
         return ScopedStorageArray{range.address,range.bytes,width,height,depth,texel_bytes}.offset(x,y,z);
     }
 };
+
+namespace indexed_storage_detail {
+inline void check_keys(const IndexedComputeImage& image) {
+    const auto key = image.metadata.front();
+    if (!std::ranges::all_of(image.metadata,[key](auto k) { return k == key; }))
+        throw Error{"mixed_dcc_keys",0,image.keys.address,image.keys.bytes};
+    if (key != 0xff && key != 0x10 && (key & (image.volume ? 0x3f : 0xff)))
+        throw Error{"unsupported_dcc_key",0,image.keys.address,image.keys.bytes};
+}
+
+inline IndexedComputeImage resolve(const std::array<Word,8>& d,
+                                   std::span<const Snapshot> memory, bool sampled) {
+    IndexedComputeImage image{};
+    if (sampled && d[3] != 0x91b00fac) throw Error{"unsupported_indexed_array_layout",0};
+    if (d[3] == 0xa1b00fac) {
+        const auto r = rgba16_dcc_sample_ranges(d);
+        const Word w = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2), h = 1 + (d[2] >> 14);
+        image = {{r.address,r.bytes},{},w,h,1+d[4],8,true,{r.key_address,r.key_bytes}};
+    } else if (sampled || d[3] == 0xd1b00fac) {
+        // Format11_11_10UInt, identity selectors, mip zero of nine and
+        // slices 0..5. Each image store packs its three fields into X.
+        const Word layers = sampled ? 1u : 6u;
+        if ((d[1] & ~255u) != 0xc2200000 || d[2] != 0x3fc03f || d[4] != layers-1 ||
+            d[5] != 0x700080 || (d[6] & 0xffffff) != 0x6b0000)
+            throw Error{"unsupported_indexed_array_layout",0};
+        const Address base = (Address(d[0]) << 8) | (Address(d[1] & 255) << 40);
+        const Address keys = (Address(d[7]) << 16) | (Address(d[6] >> 24) << 8);
+        const size_t bytes = layers * 6 * 65536;
+        check_resource_range(base,bytes);
+        check_resource_range(keys,bytes/256);
+        if (!base || base%65536 || !keys || keys%4096 || (keys<base+bytes && base<keys+bytes/256))
+            throw Error{"invalid_dcc_range",0,keys,bytes/256};
+        image = {{base,bytes},{},256,256,layers,4,false,{keys,bytes/256}};
+    } else if (d[3] >> 28 == 0xa) {
+        const auto v = scoped_volume_layout(d);
+        image = {{v.address,v.bytes},{},v.width,v.height,v.depth,2,true};
+    } else {
+        const auto a = scoped_storage_array(d);
+        image = {{a.address,a.bytes},{},a.width,a.height,a.layers,a.texel_bytes,false};
+    }
+    if (image.keys.bytes > indexed_range_payload_limit ||
+        image.range.bytes > indexed_range_payload_limit - image.keys.bytes ||
+        (image.volume && (image.width > 2048 || image.height > 2048 || image.depth > 2048)))
+        throw Error{"invalid_indexed_compute_texture_extent",0};
+    auto read = [&](BufferRange r) {
+        const auto it = std::ranges::find(memory,r.address,&Snapshot::address);
+        if (!sampled && (it == memory.end() || it->data.size() != r.bytes))
+            throw Error{"indexed_write_extent_mismatch",0,r.address,r.bytes,"resource"};
+        return resource_range(r.address,r.bytes,memory);
+    };
+    image.bytes = read(image.range);
+    if (image.keys.bytes) {
+        image.metadata = read(image.keys);
+        check_keys(image);
+    }
+    return image;
+}
+
+inline size_t linear_size(const IndexedComputeImage& image) {
+    const auto limit = image.volume ? 2048u : 16384u;
+    const bool supported = image.keys.bytes
+        ? (image.volume ? image.texel_bytes == 8 :
+           image.width == 256 && image.height == 256 && (image.depth == 6 || image.depth == 1) &&
+           image.texel_bytes == 4 && image.range.bytes == image.depth*6*65536)
+        : (image.volume ? image.texel_bytes == 2 :
+           image.depth == 1 && (image.texel_bytes == 1 || image.texel_bytes == 4));
+    if (!supported || !image.width || image.width > limit || !image.height || image.height > limit ||
+        !image.depth || image.depth > 2048 || image.bytes.size() != image.range.bytes ||
+        !image.range.address || image.range.bytes > indexed_range_payload_limit ||
+        image.keys.bytes != image.metadata.size() ||
+        (image.keys.bytes && (image.range.bytes%256 || image.keys.bytes != image.range.bytes/256)))
+        throw Error{"invalid_indexed_compute_texture_extent",0};
+    check_resource_range(image.range.address,image.range.bytes);
+    if (image.keys.bytes) {
+        check_resource_range(image.keys.address,image.keys.bytes);
+        if (!image.keys.address || image.keys.address%256 || image.range.address%65536 ||
+            (image.keys.address < image.range.address+image.range.bytes &&
+             image.range.address < image.keys.address+image.keys.bytes))
+            throw Error{"invalid_dcc_range",0,image.keys.address,image.keys.bytes};
+        check_keys(image);
+    }
+    const size_t bytes = size_t(image.width)*image.height*image.depth*image.texel_bytes;
+    if (bytes > image.range.bytes) throw Error{"invalid_indexed_compute_texture_extent",0};
+    return bytes;
+}
+
+inline IndexedMeshTargets layered(const IndexedComputeImage& image) {
+    return {image.width,image.height,image.depth,{{image.range,image.keys,15,false}}};
+}
+
+inline std::array<Snapshot,2> planes(const IndexedComputeImage& image) {
+    return {{{image.range.address,image.bytes},{image.keys.address,image.metadata}}};
+}
+
+inline void active_texels(const IndexedComputeImage& image, auto copy) {
+    size_t linear = 0;
+    for (Word z=0; z<image.depth; ++z)
+        for (Word y=0; y<image.height; ++y)
+            for (Word x=0; x<image.width; ++x) {
+                const size_t offset = image.offset(x,y,z);
+                if (offset > image.bytes.size()-image.texel_bytes)
+                    throw Error{"invalid_indexed_compute_texture_offset",0};
+                copy(linear,offset,image.texel_bytes);
+                linear += image.texel_bytes;
+            }
+}
+}
+
+// Storage textures expose the raw integer payload written by the shader.
+// Resolve the complete backing, including unaddressed mip levels and DCC.
+// Program identity, access mode and aliases with other bindings are checked
+// separately by the dispatch owner.
+inline IndexedComputeImage indexed_storage_view(const std::array<Word,8>& d,
+                                                std::span<const Snapshot> memory) {
+    return indexed_storage_detail::resolve(d,memory,false);
+}
+
+inline IndexedComputeImage indexed_sampled_packed_view(const std::array<Word,8>& d,
+                                                       std::span<const Snapshot> memory) {
+    return indexed_storage_detail::resolve(d,memory,true);
+}
+
+inline std::vector<uint8_t> indexed_storage_linear(const IndexedComputeImage& image) {
+    using namespace indexed_storage_detail;
+    const auto size = linear_size(image);
+    if (image.volume && image.keys.bytes)
+        return indexed_mesh_linear(layered(image),0,planes(image));
+    std::vector<uint8_t> linear(size);
+    if (image.keys.bytes && !image.metadata.front()) return linear;
+    active_texels(image,[&](size_t dst, size_t src, size_t n) {
+        if (image.keys.bytes && image.metadata.front() == 0x10) src &= ~size_t{255};
+        std::memcpy(linear.data()+dst,image.bytes.data()+src,n);
+    });
+    return linear;
+}
+
+inline std::vector<Resource> indexed_storage_results(const IndexedComputeImage& image,
+                                                     std::span<const uint8_t> linear) {
+    using namespace indexed_storage_detail;
+    if (linear.size() != linear_size(image) || (!image.volume && image.keys.bytes && image.depth != 6))
+        throw Error{"invalid_indexed_compute_texture_result",0};
+    if (image.volume && image.keys.bytes)
+        return indexed_mesh_writeback(layered(image),0,planes(image),linear);
+
+    // Preserve all lower mips and untouched slices when retiring the DCC
+    // keys. For ClearSingle, expand the first packed word of each block.
+    std::vector<Resource> writes;
+    writes.push_back({image.range.address,std::vector<uint8_t>(image.range.bytes)});
+    auto& color = writes.front().bytes;
+    if (!image.keys.bytes || image.metadata.front() == 0xff)
+        std::memcpy(color.data(),image.bytes.data(),color.size());
+    else if (image.metadata.front() == 0x10)
+        for (size_t i=0; i<color.size(); i+=4)
+            std::memcpy(color.data()+i,image.bytes.data()+(i & ~size_t{255}),4);
+    active_texels(image,[&](size_t src, size_t dst, size_t n) {
+        std::memcpy(color.data()+dst,linear.data()+src,n);
+    });
+    if (image.keys.bytes)
+        writes.push_back({image.keys.address,std::vector<uint8_t>(image.keys.bytes,0xff)});
+    return writes;
+}
 
 // The caller resolves the buffer bindings for this grid and authenticates
 // the compiled shader. A reflected T# must independently match the complete

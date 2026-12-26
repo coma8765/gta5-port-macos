@@ -227,12 +227,17 @@ void write_draw(std::ostream& out, const CommandEvent& draw) {
         << R"(,"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count;
 }
 
+struct GridActivity {
+    std::vector<Word> images, samplers, flat;
+};
+
 struct GridSelection {
     const ps5::gpu::GridStep& grid;
     Address segment;
     size_t ordinal;
     std::array<Word,3> local;
     std::vector<Word> buffer_active, original_descriptors;
+    std::optional<GridActivity> activity;
 };
 
 void write_draw(std::ostream& out, const GridSelection& selection) {
@@ -245,6 +250,15 @@ void write_draw(std::ostream& out, const GridSelection& selection) {
     json_array(out, selection.buffer_active, [&](Word value) { out << (value ? "true" : "false"); });
     out << R"(,"original_descriptors":)";
     json_array(out, selection.original_descriptors, [&](Word value) { out << value; });
+    if (selection.activity) {
+        auto emit = [&](const char* name, const auto& bits) {
+            out << ",\"" << name << "\":";
+            json_array(out,bits,[&](Word value) { out << (value ? "true" : "false"); });
+        };
+        emit("image_active",selection.activity->images);
+        emit("sampler_active",selection.activity->samplers);
+        emit("flattened_srt_active",selection.activity->flat);
+    }
 }
 
 void write_draw(std::ostream& out, const IndexedSelection& draw) {

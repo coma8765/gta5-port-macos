@@ -217,6 +217,37 @@ class IndexedPack(unittest.TestCase):
             with self.assertRaises(ValueError):
                 indexed_pack.check_grid_activity(dispatch, [binding | change])
 
+    def test_grid_resource_activity(self):
+        base = dict(original_descriptors=[], buffer_active=[])
+        proof = dict(image_active=[False, True, True], sampler_active=[False, True],
+                     flattened_srt_active=[True, False, True])
+        bindings = [
+            dict(role=1, kind=4, count=2, guest_descriptor=[0]*8 + [5]*8),
+            dict(role=2, kind=6, count=2, guest_descriptor=[0]*4 + [3]*4),
+            dict(role=1, kind=5, count=1, guest_descriptor=[4]*8),
+            dict(role=6, kind=1, count=1, guest_descriptor=[0, 0, 17]),
+        ]
+        validate = indexed_pack.check_grid_activity
+        validate(base, bindings)
+        validate(base | proof, bindings)  # A genuine active read can also produce zero.
+        for field in proof:
+            with self.assertRaises(ValueError):
+                validate(base | {k: v for k, v in proof.items() if k != field}, bindings)
+            for invalid in (None, [1]*len(proof[field]), proof[field][:-1], proof[field]+[False]):
+                with self.assertRaises(ValueError):
+                    validate(base | proof | {field: invalid}, bindings)
+        for i, pos in ((0, 3), (1, 1), (3, 1)):
+            changed = bindings[i]["guest_descriptor"].copy()
+            changed[pos] = 8
+            with self.assertRaises(ValueError):
+                validate(base | proof, bindings[:i]+[bindings[i] | dict(guest_descriptor=changed)]+bindings[i+1:])
+        with self.assertRaises(ValueError):
+            validate(base | proof, bindings[::-1])
+        with self.assertRaises(ValueError):
+            validate(base | proof, bindings + [bindings[-1]])
+        with self.assertRaises(ValueError):
+            validate(base | proof, [bindings[0] | dict(kind=6)] + bindings[1:])
+
     def test_grid_rollback(self):
         self.failed(self.argv + ["--grid-count", "1"])
         self.stream()

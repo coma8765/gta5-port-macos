@@ -39,6 +39,13 @@ Samplers decode(const Program& p, size_t trim = 0) {
 void definitions() {
     const Samplers expected{{0xffffffed,0x1c0,0x13579bdf,0}};
     for (Word base : {0u,12u,56u,100u}) check(decode(block(base)) == expected);
+    auto arithmetic = block(12);
+    arithmetic.insert(arithmetic.begin(),{scalar(38)|107u<<16|144u<<8|106u,
+        scalar(2)|106u<<16|255u<<8|107u,0x950u,scalar(111)|107u<<16|0x930u,
+        smem(20),106u<<25,control(12),0x7e0c0d05u,0xd5480005u,0x022d2102u});
+    check(decode(arithmetic)==expected);
+    arithmetic[1]=scalar(2)|12u<<16|255u<<8|107u;
+    check(decode(arithmetic).empty());
     auto p = block(12);
     p.insert(p.begin()+5,{smem(16),offset,control(12),smem(20),offset});
     p.insert(p.end()-1,{smem(12),offset}); // An overwrite after use is harmless.

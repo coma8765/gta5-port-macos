@@ -21,7 +21,7 @@ inline unsigned vector_words(Word x) {
     switch (op) {
     case 63: // VOP1
         switch ((x >> 9) & 255) {
-        case 1: case 7: case 8: case 37: case 39: case 32: case 35: case 42: case 46: case 51: case 56: break;
+        case 1: case 6: case 7: case 8: case 37: case 39: case 32: case 35: case 42: case 46: case 51: case 56: break;
         default: return 0;
         }
         break;
@@ -130,6 +130,15 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                 if (pc++ == count) return {};
                 continue; // MOV_B32 literal to VCC
             }
+            // Scalar address arithmetic on VCC does not define a user
+            // SGPR. Consume the single optional SOP2 literal in full.
+            if (dst==106 || dst==107) {
+                if (family==111) continue; // S_ADDK_I32
+                if (family==2 || family==38) { // S_ADD_I32, S_MUL_I32
+                    if ((src==255 || op==255) && pc++==count) return {};
+                    continue;
+                }
+            }
             if (dst >= known.size()) return {};
             std::optional<Word> value;
             if (family == 125 && op == 3) { // MOV_B32
@@ -161,7 +170,7 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         if (family == 0x3e) continue; // EXP
         if (family == 0x35) { // VOP3 MAC_F32, MAD_F32
             const Word op = (x >> 16) & 1023;
-            if (op != 0x11f && op != 0x141 && op != 0x101 && op != 0x12f && op != 0x157 && op != 0x36d) return {};
+            if (op != 0x11f && op != 0x141 && op != 0x148 && op != 0x101 && op != 0x12f && op != 0x157 && op != 0x36d) return {};
             if (op == 0x11f && ((y >> 18) & 511)) return {};
             bool literal = false;
             for (unsigned shift : {0,9,18}) {
@@ -174,7 +183,8 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
         }
         if (family == 0x3d) { // S_LOAD_DWORD[Xn], S_BUFFER_LOAD_DWORD[Xn]
             const Word op = (x >> 18) & 255, dst = (x >> 6) & 127;
-            if ((op > 4 && op < 8) || op > 12 || (x & 0x3e000) || (y >> 25) != 125) return {};
+            if ((op > 4 && op < 8) || op > 12 || (x & 0x3e000) ||
+                ((y >> 25) != 125 && (y >> 25) != 106 && (y >> 25) != 107)) return {};
             const Word width = 1u << (op & 7);
             if (dst + width > pending.size() || 2 * (x & 63) + (op < 8 ? 2 : 4) > 108) return {};
             for (Word i = dst; i < dst + width; ++i) {

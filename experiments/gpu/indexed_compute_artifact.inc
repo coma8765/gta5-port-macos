@@ -9,6 +9,10 @@ struct GridArtifacts {
     std::vector<IndexedComputeAccess> accesses;
     IndexedComputeBuffers buffers;
     std::optional<IndexedComputeImage> image;
+    std::vector<IndexedGridImage> images;
+    std::vector<bool> sampler_active;
+    IndexedGridViews views;
+    std::vector<std::array<Word,4>> samplers;
     std::vector<Word> flat;
     std::vector<Word> extents;
     std::optional<std::array<Word,8>> image_words;
@@ -76,7 +80,12 @@ GridArtifacts load_grid_artifacts(const SubmissionCapture& capture, NSString* ha
     const auto raw = words(dispatch[@"original_descriptors"]);
     if (a.active.empty() || a.active.size()>29 || raw.size()!=4*a.active.size())
         fail("invalid_compute_activity");
+    const auto image_active=flags(dispatch[@"image_active"]);
+    const auto flat_active=flags(dispatch[@"flattened_srt_active"]);
+    a.sampler_active=flags(dispatch[@"sampler_active"]);
     auto& image = a.image_words;
+    const auto layout = captured_compute_layout(program.header_address,program.header);
+    const bool mixed = layout && layout->words && (!layout->images.empty() || !layout->direct_images.empty());
     for (id item : array(fields[@"bindings"])) {
         const auto b = object(item);
         if (word(b[@"set"])) fail("indexed_grid_descriptor_set");
@@ -85,6 +94,29 @@ GridArtifacts load_grid_artifacts(const SubmissionCapture& capture, NSString* ha
         const auto kind = static_cast<CompiledBindingKind>(word(b[@"kind"]));
         const auto slot = word(b[@"binding"]);
         const auto n = word(b[@"count"]);
+        if (mixed && role == CompiledBindingRole::guest_images) {
+            const bool storage = kind==CompiledBindingKind::storage_image;
+            if ((!storage && kind!=CompiledBindingKind::sampled_image) ||
+                (storage && boolean(b[@"read_only"])) || n>16-a.images.size() || descriptor.size()!=8*n)
+                fail("invalid_compute_images");
+            for (Word i=0;i<n;++i) {
+                IndexedGridImage request{slot,{},storage};
+                std::copy_n(descriptor.begin()+8*i,8,request.descriptor.begin());
+                if (!image_active.empty()) {
+                    if (a.images.size()>=image_active.size()) fail("invalid_grid_activity");
+                    request.active=image_active[a.images.size()];
+                }
+                a.images.push_back(request);
+            }
+            continue;
+        }
+        if (mixed && role==CompiledBindingRole::guest_samplers) {
+            if (kind!=CompiledBindingKind::sampler || slot!=57 || n>16 || descriptor.size()!=4*n)
+                fail("invalid_compute_samplers");
+            a.samplers.resize(n);
+            for (Word i=0;i<n;++i) std::copy_n(descriptor.begin()+4*i,4,a.samplers[i].begin());
+            continue;
+        }
         if (role == CompiledBindingRole::guest_images) {
             if (image || boolean(b[@"read_only"]) || kind != CompiledBindingKind::storage_image || descriptor.size()!=8 || n!=1)
                 fail("unsupported_compute_image");
@@ -133,7 +165,15 @@ GridArtifacts load_grid_artifacts(const SubmissionCapture& capture, NSString* ha
             } else if (access.descriptor != std::array<Word,4>{}) fail("invalid_compute_activity");
         }
     }
-    a.buffers = resolve_indexed_compute_buffers(capture,grid,memory,a.accesses);
+    a.buffers = resolve_indexed_compute_buffers(capture,grid,memory,a.accesses,mixed);
+    if (mixed) {
+        a.views = resolve_grid_views(capture,grid,memory,a.buffers,a.images);
+        if (!image_active.empty() || !flat_active.empty() || !a.sampler_active.empty()) {
+            if (image_active.size()!=a.images.size() || flat_active.size()!=a.flat.size() ||
+                a.sampler_active.size()!=a.samplers.size()) fail("invalid_grid_activity");
+        }
+        validate_grid_table(*layout,a.buffers,memory,a.flat,a.samplers,grid.offset,flat_active,a.sampler_active);
+    }
     if (image) a.image = resolve_indexed_compute_image(capture,grid,memory,a.buffers,*image);
     return a;
 }
@@ -164,7 +204,7 @@ id<MTLComputePipelineState> grid_pipeline(id<MTLDevice> device, const GridArtifa
     return pipeline;
 }
 
-std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid) {
+std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid, std::span<const Snapshot> memory) {
     auto device = MTLCreateSystemDefaultDevice();
     if (!device || !device.hasUnifiedMemory) fail("indexed_uma_required");
     const auto abi = a.abi;
@@ -195,12 +235,74 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
     guard.fill(0xa5);
     id<MTLBuffer> inactive = nil;
     bool sized = false, flat = false, image = false;
+    std::array<id<MTLTexture>,32> textures{};
+    std::array<id<MTLSamplerState>,16> samplers{};
+    std::vector<id<MTLTexture>> outputs(a.views.outputs.size());
+    std::set<Word> reflected;
+    size_t image_count = 0, sampler_count = 0;
     for (id item : array(abi[@"resources"],32)) {
         const auto b = object(item);
         const Word slot = word(b[@"binding"]), index = word(b[@"metal_index"]), n = word(b[@"count"]);
         if (word(b[@"set"]) || !n) fail("indexed_grid_slot");
         auto it = std::ranges::find(a.input.module.bindings,slot,&CompiledBinding::binding);
         if (it==a.input.module.bindings.end() || n!=it->count) fail("indexed_grid_binding");
+        if (!a.images.empty() && it->role==CompiledBindingRole::guest_images) {
+            const bool storage = it->kind==CompiledBindingKind::storage_image;
+            NSString* shape = slot==42 || slot==7 ? @"3d" : slot==39 || slot==4 ? @"2d_array" : @"2d";
+            NSString* scalar = slot==10 ? @"uint" : @"float";
+            if (![shape isEqual:b[@"shape"]] || (!storage && ![scalar isEqual:b[@"sample_scalar"]]) ||
+                ![(storage ? @"storage_image" : @"sampled_image") isEqual:b[@"type"]] ||
+                boolean(b[@"needs_byte_size"]) || (storage && word(b[@"format"])) ||
+                !reflected.insert(slot).second || index>=textures.size() || n>textures.size()-index)
+                fail("invalid_grid_texture_slot");
+            Word element=0;
+            size_t output=0;
+            for (const auto& view : a.images) {
+                if (view.binding==slot) {
+                    if (element>=n || textures[index+element]) fail("indexed_grid_slot_alias");
+                    auto& texture=textures[index+element++];
+                    if (storage) {
+                        const auto& plane=a.views.outputs.at(output);
+                        if (slot!=(plane.volume ? 42 : 39)) fail("invalid_grid_storage_shape");
+                        const auto format=compute_texture_detail::layout(plane).format;
+                        NSString* expectedScalar = format==MTLPixelFormatR32Float ? @"float" : @"uint";
+                        if (![expectedScalar isEqual:b[@"sample_scalar"]]) fail("invalid_grid_storage_scalar");
+                        texture=indexed_compute_texture(device,plane);
+                        outputs.at(output)=texture;
+                    } else if (!view.active) {
+                        // Metal requires an argument even on a proven inactive
+                        // path. This allocation never represents guest memory.
+                        auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                            width:1 height:1 mipmapped:NO];
+                        d.storageMode=MTLStorageModeShared;
+                        d.usage=MTLTextureUsageShaderRead;
+                        texture=[device newTextureWithDescriptor:d];
+                        Word zero{};
+                        [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
+                    } else texture=indexed_grid_sampled(device,view.descriptor,memory,slot);
+                    const auto expected = slot==42 || slot==7 ? MTLTextureType3D :
+                        slot==39 || slot==4 ? MTLTextureType2DArray : MTLTextureType2D;
+                    if (!texture || texture.textureType!=expected) fail("indexed_grid_texture_shape");
+                }
+                if (view.storage) ++output;
+            }
+            if (element!=n) fail("indexed_grid_texture_count");
+            image_count+=n;
+            continue;
+        }
+        if (!a.images.empty() && it->role==CompiledBindingRole::guest_samplers) {
+            if (slot!=57 || ![@"sampler" isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) ||
+                n!=a.samplers.size() || sampler_count || index>=samplers.size() || n>samplers.size()-index)
+                fail("invalid_grid_sampler_slot");
+            for (Word i=0;i<n;++i) {
+                samplers[index+i]=!a.sampler_active.empty() && !a.sampler_active[i] ?
+                    [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]] :
+                    indexed_grid_sampler(device,a.samplers[i]);
+                if (!samplers[index+i]) fail("indexed_grid_sampler_allocation");
+            }
+            sampler_count=n;
+            continue;
+        }
         if ([@"storage_image" isEqual:b[@"type"]]) {
             if (!a.image || image || n!=1 || index || it->role!=CompiledBindingRole::guest_images ||
                 boolean(b[@"needs_byte_size"]) || word(b[@"format"]) ||
@@ -234,7 +336,8 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
             }
         }
     }
-    if (!sized || flat!=!a.flat.empty() || image!=a.image.has_value()) fail("missing_grid_binding");
+    if (!sized || flat!=!a.flat.empty() || image!=a.image.has_value() ||
+        image_count!=a.images.size() || sampler_count!=a.samplers.size()) fail("missing_grid_binding");
     auto pipeline = grid_pipeline(device,a);
     id<MTLTexture> texture = image ? indexed_compute_texture(device,*a.image) : nil;
     auto queue = [device newCommandQueue];
@@ -246,6 +349,8 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
     for (Word j=1; j<30; ++j) if (bound[j]) [encoder setBuffer:bound[j] offset:0 atIndex:j];
     [encoder setBytes:lengths.data() length:sizeof(lengths) atIndex:30];
     if (texture) [encoder setTexture:texture atIndex:0];
+    for (size_t i=0;i<textures.size();++i) if (textures[i]) [encoder setTexture:textures[i] atIndex:i];
+    for (size_t i=0;i<samplers.size();++i) if (samplers[i]) [encoder setSamplerState:samplers[i] atIndex:i];
     [encoder dispatchThreadgroups:MTLSizeMake(grid.x,grid.y,grid.z) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     [encoder endEncoding];
     [commands commit];
@@ -262,6 +367,10 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
         else if (std::memcmp(bytes,view.bytes.data(),view.bytes.size())) fail("unexpected_grid_write");
     }
     if (texture) results.push_back(indexed_texture_result(texture,*a.image));
+    for (size_t i=0;i<outputs.size();++i) {
+        auto planes=indexed_texture_results(outputs[i],a.views.outputs[i]);
+        for (auto& r : planes) results.push_back(std::move(r));
+    }
     return results;
 }
 }
@@ -273,9 +382,9 @@ std::vector<Resource> replay_indexed_grid(const SubmissionCapture& capture, std:
         if (!pack || !position.segment || identity.empty()) fail("missing_indexed_stream_position");
         auto dir = std::filesystem::path(pack)/("grid"+std::to_string(position.ordinal));
         const auto a = load_grid_artifacts(capture,digest(identity),grid,position,current,dir);
-        hazards.validate(a.buffers,a.image,grid.offset);
-        auto writes = dispatch_grid(a,grid);
-        proof = {grid.offset,a.accesses,a.image_words};
+        hazards.validate(a.buffers,a.image,grid.offset,a.views);
+        auto writes = dispatch_grid(a,grid,current);
+        proof = {grid.offset,a.accesses,a.image_words,a.images};
         return writes;
     }
 }

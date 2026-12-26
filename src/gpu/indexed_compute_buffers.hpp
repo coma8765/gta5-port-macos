@@ -21,11 +21,13 @@ struct IndexedComputeBuffers {
 };
 
 // The caller authenticates the compiled module, dispatch and reflected access
-// flags. Only complete V#s declared by the registered shader are candidates.
+// flags. Match original_descriptors here, before any compiler normalization.
+// Mixed tables admit image and sampler declarations, but only declared
+// buffer slots can prove V#s. Image and sampler use needs separate validation.
 // The submission owner still checks live mappings and commits the final bytes.
 inline IndexedComputeBuffers resolve_indexed_compute_buffers(
         const SubmissionCapture& capture, const GridStep& grid, std::span<const Snapshot> current,
-        std::span<const IndexedComputeAccess> accesses) {
+        std::span<const IndexedComputeAccess> accesses, bool mixed = false) {
     static_assert(std::endian::native == std::endian::little);
     auto require = [&](bool ok, const char* reason) {
         if (!ok) throw Error{reason, grid.offset, 0, 0, "resource"};
@@ -37,7 +39,8 @@ inline IndexedComputeBuffers resolve_indexed_compute_buffers(
     };
     unchanged(program.header_address,program.header);
     unchanged(program.code_address,program.code);
-    const auto layout = indexed_compute_layout(program.header_address,program.header);
+    const auto layout = mixed ? captured_compute_layout(program.header_address,program.header)
+                              : indexed_compute_layout(program.header_address,program.header);
     require(layout && !accesses.empty() &&
             accesses.size() <= layout->buffers.size() + layout->direct_buffers.size(),
             "invalid_indexed_compute_layout");
@@ -76,6 +79,8 @@ inline IndexedComputeBuffers resolve_indexed_compute_buffers(
     }
     for (Word index : layout->direct_images)
         require(index + 8 <= count, "invalid_indexed_compute_users");
+    for (Word index : layout->direct_samplers)
+        require(index + 4 <= count, "invalid_indexed_compute_users");
 
     auto exact = [](BufferRange range, std::span<const Snapshot> memory) {
         const auto it = std::ranges::find(memory,range.address,&Snapshot::address);

@@ -92,6 +92,95 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
     return info;
 }
 
+// AnyPS5 7251c7a8 SrtDescriptorEvaluation.cpp tracks flat-slot activity
+// internally. Mirror each slot's block membership into a distinct unused
+// source bit on a private walk. The original plan owns every borrowed IR
+// node. No observer source enters materialization, code generation or a
+// guest read. Accept only a walk reproducing all original values and bits.
+std::optional<GridActivity> grid_activity(const ResourceCapture& capture,
+        const RecompileResult& result, const SrtRuntime& runtime,
+        const std::vector<DescriptorValue>& values, const std::vector<Word>& flat,
+        const std::vector<uint8_t>& sources) {
+    const auto& plan = *capture.plan;
+    const auto& snapshot = capture.snapshot;
+    const auto n = plan.descriptorSources.size();
+    if (snapshot.nullRootReads || !snapshot.srtPoison.empty() || flat != snapshot.flattenedSrt ||
+        flat.size() != plan.srtReads.size() || n > UINT32_MAX || flat.size() > UINT32_MAX-n ||
+        snapshot.images.size() != plan.info.images.size() ||
+        snapshot.samplers.size() != plan.info.samplers.size() ||
+        sources.size() != n + snapshot.images.size()) return {};
+    GridActivity activity;
+    if (!flat.empty()) {
+        IrResourcePlan observer;
+        observer.stage = plan.stage;
+        observer.shaderHash = plan.shaderHash;
+        observer.userDataBase = plan.userDataBase;
+        observer.userDataCount = plan.userDataCount;
+        observer.memoryInfo = plan.memoryInfo;
+        observer.descriptorSources = plan.descriptorSources;
+        observer.descriptorSources.resize(n + flat.size());
+        observer.controlFlow = plan.controlFlow;
+        observer.info.images = plan.info.images;
+        observer.srtReads = plan.srtReads;
+        observer.pureFlatSlots = plan.pureFlatSlots;
+        observer.compact = plan.compact;
+        observer.srtPlanComplete = plan.srtPlanComplete;
+        for (auto& block : observer.controlFlow) {
+            for (Word slot : block.flatSlots) {
+                if (slot >= flat.size()) return {};
+                block.sources.push_back(Word(n+slot));
+            }
+        }
+        std::vector<DescriptorValue> observed;
+        std::vector<Word> words;
+        std::vector<uint8_t> bits;
+        SrtWalker{}.EvaluateRuntimeSources(observer,plan.materializationSources,runtime,
+            observed,words,plan.cleanFlatSlots,bits);
+        if (observed != values || words != flat || bits.size() != sources.size()+flat.size() ||
+            !std::equal(sources.begin(),sources.begin()+n,bits.begin()) ||
+            !std::equal(sources.begin()+n,sources.end(),bits.begin()+n+flat.size())) return {};
+        for (size_t i=0; i<flat.size(); ++i) {
+            if (plan.srtReads[i].flatOffset != i || (!bits[n+i] && flat[i])) return {};
+            activity.flat.push_back(bits[n+i]);
+        }
+    }
+    // Match the materialized descriptor in reflected binding order. Equal
+    // copies can establish an activity bit only when all agree on it.
+    bool flat_binding = false;
+    for (const auto& b : result.bindings) {
+        if (b.role == DescriptorRole::FlattenedSrt) {
+            if (flat_binding || b.guestDescriptor != flat) return {};
+            flat_binding = true;
+            continue;
+        }
+        const bool image = b.role == DescriptorRole::GuestImages;
+        if (!image && b.role != DescriptorRole::GuestSamplers) continue;
+        const auto& records = image ? snapshot.images : snapshot.samplers;
+        const size_t width = image ? 8 : 4;
+        if (b.guestDescriptor.size() != width*b.count) return {};
+        for (size_t index=0; index<b.count; ++index) {
+            const auto words = std::span(b.guestDescriptor).subspan(index*width,width);
+            std::optional<bool> active;
+            for (size_t j=0; j<records.size(); ++j) {
+                const auto& record = records[j];
+                if (record.dwordCount != width ||
+                    !std::equal(words.begin(),words.end(),record.dwords.begin())) continue;
+                const auto table = image ? plan.info.images[j].table : plan.info.samplers[j].table;
+                const auto source = image ? plan.info.images[j].source : plan.info.samplers[j].source;
+                if (table != NoTable || source >= n) return {};
+                const bool enabled = sources[source] && (!image || sources[n+j]);
+                if (active && *active != enabled) return {};
+                active = enabled;
+            }
+            if (!active || (!*active && std::ranges::any_of(words,[](Word w) { return w != 0; })))
+                return {};
+            (image ? activity.images : activity.samplers).push_back(*active);
+        }
+    }
+    if (flat_binding != !flat.empty()) return {};
+    return activity;
+}
+
 // AnyPS5 7251c7a8 Dispatch.cpp and ShaderInputState.cpp. Compilation uses
 // an immutable snapshot, never permission to execute or publish GPU writes.
 int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion>& memory,
@@ -137,6 +226,7 @@ int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion
     const auto runtime = bounded.MakeRuntime(users,bound.entry);
     if (!runtime.readMemory || !runtime.accessible) throw std::runtime_error("bounded_runtime_callbacks_missing");
     std::vector<Word> active, original;
+    std::optional<GridActivity> activity;
     const auto compiled = [&] {
         try {
             const RecompileRequest request{shader,context,target,{0,0,0,128},std::nullopt,false};
@@ -151,6 +241,7 @@ int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion
             std::vector<uint8_t> sources;
             SrtWalker{}.EvaluateRuntimeSources(plan,plan.materializationSources,runtime,
                 values,flat,plan.cleanFlatSlots,sources);
+            activity = grid_activity(*resources,*result,runtime,values,flat,sources);
             for (const auto& b : result->bindings) {
                 if (b.role != DescriptorRole::GuestBuffers) continue;
                 if (!active.empty() || b.count != plan.info.buffers.size() ||
@@ -196,7 +287,8 @@ int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion
     write_module(nullptr,result);
     if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_grid_directory");
     write_module((dir/"compute.spv").c_str(),result);
-    write_metadata((dir/"compute.json").c_str(),result,GridSelection{grid,segment,ordinal,local,std::move(active),std::move(original)},
+    write_metadata((dir/"compute.json").c_str(),result,
+                   GridSelection{grid,segment,ordinal,local,std::move(active),std::move(original),std::move(activity)},
                    capture,hash,shader);
     std::printf("mode=indexed_stream_grid ordinal=%zu compile_success=1\n",ordinal);
     return 0;

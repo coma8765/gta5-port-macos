@@ -177,11 +177,53 @@ def grid_size(values):
             all(type(v) is int and 0 < v <= 0xffffffff for v in values))
 
 
+def check_grid_resource_activity(dispatch, bindings):
+    fields = ("image_active", "sampler_active", "flattened_srt_active")
+    if not any(key in dispatch for key in fields):
+        return  # Older packs provide no evidence for inactive resources.
+    for key in fields:
+        if not isinstance(dispatch.get(key), list) or any(type(bit) is not bool for bit in dispatch[key]):
+            raise ValueError("invalid grid resource activity")
+    offsets = dict.fromkeys(fields, 0)
+    for b in bindings:
+        role, kind = b.get("role"), b.get("kind")
+        if type(role) is not int or type(kind) is not int:
+            raise ValueError("invalid grid resource role")
+        if role == 1 and kind in (4, 5):
+            key, width = fields[0], 8
+        elif role == 2 and kind == 6:
+            key, width = fields[1], 4
+        elif role == 6 and kind == 1:
+            key, width = fields[2], 1
+        elif role in (1, 2, 6) or kind in (4, 5, 6):
+            raise ValueError("grid activity role mismatch")
+        else:
+            continue
+        count, words = b.get("count"), b.get("guest_descriptor")
+        if (type(count) is not int or count <= 0 or not isinstance(words, list) or
+                any(type(w) is not int or not 0 <= w < 2**32 for w in words)):
+            raise ValueError("invalid grid activity descriptor")
+        if width == 1:
+            if count != 1 or offsets[key] or not words:
+                raise ValueError("invalid grid SRT binding")
+            count = len(words)
+        start = offsets[key]
+        if len(words) != count * width or start + count > len(dispatch[key]):
+            raise ValueError("invalid grid activity extent")
+        for i in range(count):
+            if not dispatch[key][start+i] and any(words[i*width:(i+1)*width]):
+                raise ValueError("nonzero inactive grid resource")
+        offsets[key] += count
+    if any(offsets[key] != len(dispatch[key]) for key in fields):
+        raise ValueError("unmatched grid activity flags")
+
+
 def check_grid_activity(dispatch, bindings):
     # The compiler strips format bits from scalar-only V#s. Preserve the
     # pre-normalization descriptor and an explicit control-flow decision.
     if not isinstance(bindings, list) or not all(isinstance(b, dict) for b in bindings):
         raise ValueError("invalid grid bindings")
+    check_grid_resource_activity(dispatch, bindings)
     buffers = [b for b in bindings if b.get("role") == 0]
     active = dispatch.get("buffer_active")
     raw = dispatch.get("original_descriptors")
