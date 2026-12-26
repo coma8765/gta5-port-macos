@@ -2016,6 +2016,51 @@ void scalar_minmax_rhs_alias(bool guarded, bool maximum) {
           "scalar min/max merge, upper zeroing, source and sticky MXCSR");
 }
 
+void scalar_minmax_memory(bool guarded, bool maximum) {
+    constexpr uint64_t edge = data + page - 4;
+    constexpr uint32_t sign = 0x80000000u, one = 0x3f800000u;
+    constexpr uint32_t qnan = 0x7fc12345u, snan = 0xff800123u;
+    auto cpu = program({
+        0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0, [rdi]
+        0xc5,0xfe,0x6f,0x4f,32,    // vmovdqu ymm1, [rdi+32]
+        0x0f,0xae,0x57,64,         // ldmxcsr [rdi+64]
+        0xc4,0xe1,0x7a,uint8_t(maximum ? 0x5f : 0x5d),0x0e, // vmaxss/vminss xmm1, xmm0, [rsi]
+        0xc5,0xfe,0x7f,0x4f,32,0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    enable_scoped_vdivss(*cpu);
+    auto trial = [&](uint32_t lhs, uint32_t rhs, uint32_t mode, uint32_t expected,
+                     uint32_t raised, bool reject = false) {
+        const Words old{one, 21, 22, 23, 24, 25, 26, 27};
+        cpu->write(data, std::bit_cast<Ymm>(Words{lhs, snan, 12, 13, 14, 15, 16, 17}));
+        cpu->write(data+32, std::bit_cast<Ymm>(old));
+        cpu->write(data+64, std::bit_cast<Ymm>(Words{mode}));
+        cpu->write(edge, std::bit_cast<std::array<uint8_t,4>>(rhs));
+        const auto id = cpu->create({.rip=code, .rdi=data, .rsi=edge});
+        const auto step = run(*cpu,id);
+        if (reject) {
+            check(step.reason == Reason::fault && step.state.rip == code+13 &&
+                  step.detail == "unsupported_scoped_ss_mxcsr" && cpu->jump_state(id).mxcsr == mode &&
+                  std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == lhs &&
+                  std::bit_cast<uint32_t>(cpu->scalar_args(id)[1]) == old[0] &&
+                  read(*cpu,data+32) == std::bit_cast<Ymm>(old), "unmasked scalar min/max mutated state");
+            return;
+        }
+        check(step.reason == Reason::service && cpu->jump_state(id).mxcsr == (mode | raised) &&
+              read(*cpu,data+32) == std::bit_cast<Ymm>(Words{expected, snan, 12, 13}),
+              "VEX3 scalar min/max page-edge m32, lane merge and MXCSR");
+    };
+    trial(0, sign, 0x1f84, sign, 0);
+    trial(sign, 0, 0x1f84, 0, 0);
+    trial(qnan, one, 0x1f84, one, 1);
+    trial(one, snan, 0x1f84, snan, 1);
+    trial(0, sign|1, 0x1fc4, sign, 0); // DAZ creates a signed-zero tie.
+    trial(maximum ? 1 : sign|1, 0, 0x1fc4, 0, 0);
+    const auto subnormal = maximum ? 1u : sign|1;
+    trial(0, subnormal, 0x9f84, subnormal, 2); // FTZ does not flush a selected operand.
+    trial(0, snan, 0x1f04, 0, 0, true);
+}
+
 void packed_minps(bool guarded) {
     constexpr uint32_t sign = 0x80000000u, one = 0x3f800000u, two = 0x40000000u;
     constexpr uint32_t qnan = 0x7fc12345u, snan = 0xff800123u;
@@ -4153,6 +4198,8 @@ int main(int argc, char** argv) try {
         packed_minps(guarded);
         scalar_minmax_rhs_alias(guarded, false);
         scalar_minmax_rhs_alias(guarded, true);
+        scalar_minmax_memory(guarded, false);
+        scalar_minmax_memory(guarded, true);
         scalar_add_divide(guarded);
         scalar_double_distinct(guarded);
         scalar_double_divisor_alias(guarded);
