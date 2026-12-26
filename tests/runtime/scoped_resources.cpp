@@ -1512,6 +1512,46 @@ int main() try {
         }
         // Registered EUD images use the same data-plane proof as direct T#s.
         const auto original_extended = extended;
+        constexpr uint32_t chain = base + (32u << 20), bytes = 171u << 16;
+        write(slot,uint64_t(chain));
+        check(!mappings.map(*engine,{.rdi=slot,.rsi=bytes,.rdx=0x32,.rcx=0x10,
+                                     .r8=32u<<20},all,all));
+        write(slot,uint64_t(base));
+        write(chain+0x500,uint8_t{0x31}); // L10
+        write(chain+0x2b0000,uint8_t{0x82}); // L0
+        write(chain+bytes-1,uint8_t{0x9d});
+        // The pixel layout declares exactly one direct and one extended
+        // image. Neither may authorize sampling outside its live bank.
+        {
+            std::array<uint8_t,1536> faces{};
+            for (unsigned i=0;i<6;++i) faces[i*256]=uint8_t(1+i);
+            faces.back()=42;
+            write(texture,faces);
+            const std::array<uint32_t,8> cube{texture>>8,56u<<20,0,0xb0100f2e,5,0x700000,0,0};
+            const std::array<uint32_t,8> levels{chain>>8,0xc0d00000,0x1ffc1ff,0x909a0204,0,0x7000a0,0,0};
+            for (bool direct_cube : {true,false}) {
+                auto table = extended;
+                std::ranges::copy(direct_cube ? levels : cube,table.begin());
+                write(eud,table);
+                auto view = direct_cube ? cube : levels;
+                for (unsigned n : {11u,12u,29u,30u}) {
+                    second = make({0xc0047600,8,pc>>8,0,0,n<<1,
+                                   0xc0047600,0x28,eud,0,1,0x4dfac,0xc0087600,0x10});
+                    auto& words = second.commands.words;
+                    words.insert(words.end(),view.begin(),view.end());
+                    words.insert(words.end(),{0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                                 0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                    auto result = capture_resources(*engine,mappings,second,registry);
+                    check(result.missing.empty());
+                    if (n>=(direct_cube ? 12u : 30u)) exact(texture,faces);
+                    else check(!present(texture));
+                    if (n>=(direct_cube ? 30u : 12u)) {
+                        check(result.overflow.size()==1 && result.overflow[0].address==chain &&
+                              result.overflow[0].bytes.size()==bytes && result.overflow[0].bytes.back()==0x9d);
+                    } else check(result.overflow.empty());
+                }
+            }
+        }
         {
             std::array<uint8_t,4096> block{9,11,53,77};
             block.back() = 0x81;
@@ -1773,6 +1813,40 @@ int main() try {
             }
         }
 
+        // A single SW_4KB_S block is only valid for a sampled volume.
+        {
+            auto read_shader=shader;
+            put(read_shader,user+8,uint64_t(images-(user+8)));
+            put(read_shader,user+16,uint64_t{0});
+            put(read_shader,user+46,uint16_t{1});
+            put(read_shader,user+48,uint16_t{0});
+            write(ph,read_shader);
+            services::ScopedShader reader;
+            check(!reader.create(engine->memory(),slot+32,ph,pc,[](auto...) { return true; }));
+            auto unit=original_extended;
+            unit[0]=texture>>8;
+            unit[3]=0xa0500f2e;
+            std::array<uint8_t,4096> block{4,8,16,32};
+            block.back()=0xef;
+            write(texture,block);
+            write(eud,unit);
+            for (unsigned n : {5u,6u}) {
+                second = make({0xc0027602,0x20c,pc>>8,0,0xc0017602,0x213,n<<1,
+                               0xc0027602,0x244,eud,0,0xc0031502,1,1,1,0x41});
+                auto result = capture_resources(*engine,mappings,second,reader);
+                check(result.missing.empty() && result.overflow.empty());
+                if (n==6) exact(texture,block);
+                else check(!present(texture));
+            }
+            write(ph,shader);
+            services::ScopedShader restored;
+            check(!restored.create(engine->memory(),slot+32,ph,pc,[](auto...) { return true; }));
+            second = make({0xc0027602,0x20c,pc>>8,0,0xc0017602,0x213,6u<<1,
+                           0xc0027602,0x244,eud,0,0xc0031502,1,1,1,0x41});
+            const auto rw = capture_resources(*engine,mappings,second,restored);
+            check(rw.missing.empty() && rw.overflow.empty() && !present(texture));
+            exact(eud,unit);
+        }
         // A writable dense RG16_UINT T# can be the only reference to
         // the destination. Do not rely on a prior render target snapshot.
         auto dense = original_extended;
@@ -1794,14 +1868,6 @@ int main() try {
         observe_dense(mixed_registry,6,false);
         // A single selected R16_FLOAT level still depends on the whole
         // tiled chain. Keep its base, shared tail and last byte observable.
-        constexpr uint32_t chain = base + (32u << 20), bytes = 171u << 16;
-        write(slot,uint64_t(chain));
-        check(!mappings.map(*engine,{.rdi=slot,.rsi=bytes,.rdx=0x32,.rcx=0x10,
-                                     .r8=32u<<20},all,all));
-        write(slot,uint64_t(base));
-        write(chain+0x500,uint8_t{0x31}); // L10
-        write(chain+0x2b0000,uint8_t{0x82}); // L0
-        write(chain+bytes-1,uint8_t{0x9d});
         auto observe_r16 = [&](const auto& registered, bool direct_slot) {
             const unsigned words = direct_slot ? 16 : 6;
             auto capture_level = [&](unsigned count, uint32_t at, uint32_t max_mip) {

@@ -60,4 +60,13 @@ inline IndexedR16Mip indexed_r16_mip(std::span<const Word> d) {
     const auto base = (Address(d[0])<<8) | (Address(d[1]&255)<<40);
     return indexed_r16_mip(base,(d[3]>>12)&15);
 }
+
+// Pixel sampling exposes levels 0..10 in one view. Keep single-level
+// compute/storage validation separate even though the backing is shared.
+inline IndexedR16Mip indexed_r16_chain(std::span<const Word> d) {
+    if (d.size()!=8 || (d[1]&~255u)!=0xc0d00000 || d[2]!=0x1ffc1ff ||
+        d[3]!=0x909a0204 || d[4] || d[5]!=0x7000a0 || d[6] || d[7])
+        throw Error{"unsupported_indexed_r16_chain",0};
+    return indexed_r16_mip((Address(d[0])<<8) | (Address(d[1]&255)<<40),0);
+}
 }

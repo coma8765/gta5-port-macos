@@ -590,6 +590,7 @@ class Snapshotter {
     // Mixed compute reads are rooted at declared sampled Sharp slots.
     // Storage permissions are checked separately during execution and commit.
     void compute_sample(std::span<const Word,8> d) {
+        if (d[3]==0xa0500f2e) return bgra_volume(d);
         if (gpu::indexed_data_control(d[3])) return data_image(d);
         const Address base = (Address(d[0])<<8) | (Address(d[1]&255)<<40);
         if (d[3]==0xd0900fac || d[3]==0xa0900204 || d[3]==0xa1b00204) return storage_image(d);
@@ -624,6 +625,16 @@ class Snapshotter {
     }
 
     void sampled_input(std::span<const Word,8> d, Word bank) {
+        if (bank==0xc && (d[3]==0x909a0204 || d[3]==0xb0100f2e)) {
+            gpu::BufferRange range;
+            try {
+                if (d[3]==0x909a0204) {
+                    const auto chain = gpu::indexed_r16_chain(d);
+                    range = {chain.address,chain.bytes};
+                } else range = gpu::indexed_unit_bgra_cube(d);
+            } catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
+            return sampled_plane(range.address,range.bytes);
+        }
         if ((bank == 0xc || (bank == 0x8c && d[3]==0x90900fac)) && gpu::indexed_float_sample_control(d)) {
             gpu::DccCaptureRanges planes;
             try { planes = gpu::indexed_float_sample_ranges(d); }
@@ -735,7 +746,8 @@ class Snapshotter {
                         const auto d = at<8>(state.sh,0xc+at_word);
                         if (d && gpu::indexed_bgra_volume_control((*d)[3])) sampled_bgra_volume_slots |= 1u << at_word;
                         else if (d && (gpu::indexed_float_sample_control(*d) || gpu::indexed_mip_control((*d)[3]) ||
-                                       gpu::indexed_small_texture_control((*d)[3]))) sampled_input(*d,0xc);
+                                       gpu::indexed_small_texture_control((*d)[3]) ||
+                                       (*d)[3]==0x909a0204 || (*d)[3]==0xb0100f2e)) sampled_input(*d,0xc);
                         else if (d && gpu::indexed_unorm_array_control((*d)[3])) storage_image(*d);
                         else if (d && data_control((*d)[3])) data_image(*d);
                     }

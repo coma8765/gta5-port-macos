@@ -1,6 +1,7 @@
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_small_texture.hpp"
 #include "gpu/indexed_r16_mip.hpp"
+#include "gpu/indexed_sampled_volume.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -51,6 +52,23 @@ void r16_mip_views() {
             }
         reject("invalid_indexed_r16_mip_coordinates",[&]{ mip.offset(side,0); });
         reject("invalid_indexed_r16_mip_coordinates",[&]{ mip.offset(0,side); });
+    }
+    auto chain = image(2048,2048,13,0x909a0204);
+    chain[5] = 0x7000a0;
+    const auto layout = indexed_r16_chain(chain);
+    check(layout.level==0 && layout.width==2048 && layout.bytes==bytes && layout.address==base);
+    reject("unsupported_indexed_r16_mip",[&]{ indexed_r16_mip(chain); });
+    reject("unsupported_indexed_r16_chain",[&]{ indexed_r16_chain(d); });
+    chain[5] ^= 16;
+    reject("unsupported_indexed_r16_chain",[&]{ indexed_r16_chain(chain); });
+    auto cube = image(1,1,56,0xb0100f2e);
+    cube[4] = 5;
+    const auto faces = indexed_unit_bgra_cube(cube);
+    check(faces.address==base && faces.bytes==1536);
+    for (size_t i=1; i<8; ++i) {
+        auto bad = cube;
+        bad[i] ^= 1u << (i==1 ? 20 : 0);
+        reject("unsupported_unit_bgra_cube",[&]{ indexed_unit_bgra_cube(bad); });
     }
     const auto full = indexed_r16_mip(base,0);
     check(full.offset(255,127)==starts[0]+65534 && full.offset(256,0)==starts[0]+65536 &&

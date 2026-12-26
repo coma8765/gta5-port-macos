@@ -32,6 +32,19 @@ inline BufferRange indexed_unit_bgra_volume(std::span<const Word,8> d) {
     return {base,4096};
 }
 
+// GuestTextureResource.cpp exposes cube faces through an Image2DArray.
+// TextureTiling.cpp FillTiledMipLayout: in Standard256B mode, a single
+// mip and one BGRA texel per face give six separate 256-byte blocks.
+inline BufferRange indexed_unit_bgra_cube(std::span<const Word,8> d) {
+    if ((d[1]&~255u)!=(56u<<20) || d[2] || d[3]!=0xb0100f2e ||
+        d[4]!=5 || d[5]!=0x700000 || d[6] || d[7])
+        throw Error{"unsupported_unit_bgra_cube",0};
+    const Address base = (Address(d[0])<<8) | (Address(d[1]&255)<<40);
+    if (!base) throw Error{"invalid_unit_bgra_cube_base",0,base,6*256,"resource"};
+    check_resource_range(base,6*256);
+    return {base,6*256};
+}
+
 struct IndexedBgraVolume {
     BufferRange storage;
     Word width, height, depth, pitch;
