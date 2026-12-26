@@ -60,6 +60,14 @@ Host reads under the ARM experiment synchronize pending GPU writes before consul
 
 A direct service call can reuse its verified immutable CALL and PLT bytes for the current image epoch. The slot, stub, frame, binding and return checks remain live. While paused at a service trap, the ARM adapter can copy a two-byte stub or an eight-byte slot or return address from one readable shared page. It checks pending GPU writes and publication failures first. Every decline follows the original read path, including cross-page reads, hooked tails and GPU synchronization. No mutable service value or host pointer survives the read. The next guest quantum or checked return clears the pause state. The source SMEM planner may also borrow shader bytes for the duration of its synchronous walk. The first FEX fallback after a generated prefix receives a one-instruction budget so it can return to an available native successor quickly.
 
+### Entering services and fallback code
+
+With the ARM experiment enabled, a continuous dispatch starts with the compact guest flags. Generated blocks pass this word to one another. If only generated blocks retire, the adapter exports CF, PF, AF, ZF, SF and OF from the word and preserves the other guest flags. Before the first handoff to checked code it materializes the FEX state. FEX then owns the arithmetic flags for the remainder of that dispatch, including retries. A failed attempt that retires nothing does not publish its speculative changes.
+
+The engine can already inspect executable text while validating a service call. After synchronizing pending writes, a privileged read wholly inside one nonwritable executable page can use the shared backing directly if the existing cache and readable mapping paths miss. A crossing or unavailable page uses the existing backend. Guest data access still requires read permission. No pointer survives the read.
+
+The fixture tests `cpu.native_service_xmm`, `cpu.native_service_calls` and `cpu.native_service_calls_no_fences` exercise these transitions. The service-call tests check the route with fixture-only counters. Normal release builds omit these counters.
+
 ## Measurement
 
 `ARM_NATIVE` reports cumulative probes, productive entries, generated instruction charges, block attempts, text validations and rejects, FEX retirements and detailed nanoseconds after the sequence. Use frame deltas. Divide actual generated charges and FEX retirements separately by total guest charges. The remainder includes service traps and reference work. The legacy native counter pools multiple engines. Measure FEX call share as FEX entries divided by FEX entries plus productive native entries. Call share and instruction share have different denominators. Neither estimates elapsed time.
