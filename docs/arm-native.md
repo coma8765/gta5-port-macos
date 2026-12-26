@@ -40,11 +40,17 @@ Every reduced record must agree with its full-table ID, start, instruction count
 
 The extension rejects inventories above 262,144 distinct shapes, 16 MiB of distinct shape data or 1,048,576 distinct decoded instruction addresses. It accepts at most 65,536 extra shapes and 262,144 declared extra instructions. Larger programs increase offline build time and binary size. No part of the offline build is included in runtime compilation timers.
 
-### Check conditional fallthroughs against a separate image
+### Check conditional fallthroughs and direct call continuations against a separate image
 
 Add `--startup-text "$RUNTIME_BASE" "$PRIVATE/text.bin"` to the preceding command to supply one raw file-backed executable segment from the same authorized build. Use its loaded guest address and file bytes, up to 64 MiB. The input and generated header must remain private. The normal `--include-startup` path and its instruction count checks remain unchanged.
 
-The compiler checks every intersecting N0 publication against the segment. A partial overlap or a byte mismatch rejects the input. A complete, count-matched publication ending in a compiled conditional branch can lead to a gap. A recorded byte extent bounds the gap. The compiler decodes those bytes independently from the image and accepts only a complete straight-line sequence of up to 16 supported instructions. It skips already covered addresses, including reduced rows below the gameplay cut. At most 1,024 new instructions can be added. Each receives a cold entry with zero profile weight. Conflicting evidence or an empty result fails generation.
+The compiler checks every intersecting N0 publication against the segment. A partial overlap or a byte mismatch rejects the input. A complete, count-matched publication ending in a compiled conditional branch or direct call can lead to a gap. For a direct call the compiler considers only the return address immediately after the call. Indirect calls cannot seed a gap. The runtime still validates the actual return target from the guest stack.
+
+A recorded byte extent bounds the initial sequence. The compiler decodes those bytes independently from the image and accepts only a complete straight-line sequence of up to 16 supported instructions. It skips already covered addresses, including reduced rows below the gameplay cut.
+
+Only a direct call continuation that consumes its entire extent in fewer than 16 instructions can add one more instruction. The compiler decodes it from the same executable segment. It must be supported, fall straight through and end exactly at an existing compiled block start backed by a complete, count-matched publication. No published start or publication byte may lie inside that instruction, including evidence from empty or rejected records. A failed extension leaves the verified sequence intact. Newly added entries cannot seed further extensions.
+
+The extra instruction counts toward both the 16-instruction sequence limit and the shared limit of 1,024 new instructions. Each added instruction receives a cold entry with zero profile weight. Conflicting evidence or an empty result fails generation.
 
 The runtime checks immutable text as usual. Fallback handles the end of the new sequence and any declined instruction. Check charge counts and the live replay separately. A candidate entry in the header does not guarantee a successful execution.
 

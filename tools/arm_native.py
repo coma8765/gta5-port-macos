@@ -384,7 +384,7 @@ def main():
     cli.add_argument('--include-startup', action='store_true',
                      help='append verified N0 shapes after the selected gameplay rows')
     cli.add_argument('--startup-text', nargs=2, metavar=('BASE', 'FILE'),
-                     help='independently decode bounded conditional fallthroughs from raw RX text')
+                     help='decode bounded conditional fallthroughs and direct call continuations from raw RX text')
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
