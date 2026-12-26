@@ -31,6 +31,9 @@ class ScopedApr {
     ScopedEqueue* queues;
     AmprCounters* counters;
     ScopedFileMeta& metadata;
+    static constexpr uint64_t normal_budget = 64u << 20;
+    static constexpr uint64_t large_budget = 256u << 20;
+    uint64_t read_budget;
     struct File { std::string name; uint64_t size; };
     std::vector<File> files;
     std::map<std::string, uint32_t, std::less<>> ids;
@@ -112,7 +115,7 @@ class ScopedApr {
     std::vector<Operation> decode(std::span<const uint8_t> commands,
                                   std::optional<AmprCounters>& next) const {
         std::vector<Operation> ops;
-        uint64_t budget = 64u << 20; // session work cap per submit
+        uint64_t budget = read_budget; // session work cap per submit
         while (!commands.empty()) {
             if (const auto n = ampr_marker_size(commands)) {
                 commands = commands.subspan(n);
@@ -185,9 +188,23 @@ class ScopedApr {
         const auto& file = files[read.file];
         const auto count = std::min(read.size, file.size - std::min(file.size, read.offset));
         content::Bytes data;
-        try { if (count) data = tree.read(file.name, read.offset, count); }
-        catch (const std::runtime_error&) { return 5; }
-        if (data.size() != count) return 5;
+        try {
+            if (read.size <= normal_budget) {
+                if (count) data = tree.read(file.name, read.offset, count);
+                if (data.size() != count) return 5;
+            } else {
+                // Stream bounded source reads into one staging buffer. A late
+                // I/O fault must leave even the first guest page unchanged.
+                constexpr uint64_t chunk = 4u << 20;
+                data.reserve(read.size);
+                while (data.size() < count) {
+                    const auto n = std::min(chunk, count - data.size());
+                    auto part = tree.read(file.name, read.offset + data.size(), n);
+                    if (part.size() != n) return 5;
+                    data.insert(data.end(), part.begin(), part.end());
+                }
+            }
+        } catch (const std::runtime_error&) { return 5; }
         data.resize(read.size, 0); // _readFile zero-fills only the EOF suffix.
         if (memory.write(read.destination, data) != cpu::CopyResult::ok) return 14;
         archive_probe(memory, file.name, read.offset, read.destination, std::span(data).first(count));
@@ -305,8 +322,9 @@ public:
     }
 
     ScopedApr(const content::Tree& source, ScopedFileMeta& meta, ScopedEqueue* events = nullptr,
-              AmprCounters* bank = nullptr)
-        : tree(source), queues(events), counters(bank), metadata(meta) {}
+              AmprCounters* bank = nullptr, bool large_mappings = false)
+        : tree(source), queues(events), counters(bank), metadata(meta),
+          read_budget(large_mappings ? large_budget : normal_budget) {}
 
     // On EAX == -1 the dispatcher must copy this positive errno to guest
     // thread state. Successful calls leave errno unchanged.

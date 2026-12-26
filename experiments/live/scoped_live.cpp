@@ -238,7 +238,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::FallbackFiles files(tree);
     services::ScopedStat file_stat(tree, files.metadata);
     services::ScopedEqueue queues;
-    services::ScopedApr apr(tree, files.metadata, &queues, &mapper.counters);
+    services::ScopedApr apr(tree, files.metadata, &queues, &mapper.counters, options.large_mappings);
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
     services::Heap heap;
