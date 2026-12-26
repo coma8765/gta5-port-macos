@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -15,6 +16,75 @@ static void expect(bool pass, const char* error) {
 }
 
 static constexpr uint64_t code = 0x400000;
+
+static void clzero(Engine& cpu) {
+    constexpr uint64_t data = 0x100191000, page = 4096, ro = data + page;
+    cpu.map(code, page, 5);
+    cpu.map(data, page, 6);
+    cpu.map(ro, page, 4);
+    constexpr auto low = uint32_t(data);
+    cpu.map(low, page, 6);
+    constexpr uint8_t clear[]{
+        0x0f, 0x01, 0xfc, 0xcc,  // clzero; int3
+        0xf9, 0x9c, 0x41, 0x58,  // stc; pushfq; pop r8
+        0x0f, 0x01, 0xfc,
+        0x9c, 0x41, 0x59, 0xcc   // pushfq; pop r9; int3
+    };
+    constexpr uint8_t loop[]{
+        0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, // clzero; add rax,64
+        0x48, 0xff, 0xc9, 0x75, 0xf4, 0xcc        // dec rcx; jnz loop; int3
+    };
+    cpu.write(code, clear);
+    cpu.write(code + 32, std::array<uint8_t, 10>{
+        0x67, 0x0f, 0x01, 0xfc, 0xcc, 0xf0, 0x0f, 0x01, 0xfc, 0xcc});
+    cpu.write(code + 64, loop);
+    std::array<uint8_t, page> dirty, after{};
+    dirty.fill(0xa5);
+    cpu.write(ro, dirty);
+    cpu.write(low, dirty);
+    cpu.write(data, dirty);
+    const auto address32 = cpu.create({.rip=code + 32, .rax=data + 1});
+    const auto narrow = cpu.run(address32, 3, Clock::now() + 1s);
+    cpu.read(low, after);
+    auto low_result = dirty;
+    std::fill_n(low_result.begin(), 64, 0);
+    expect(narrow.reason == Reason::service && narrow.state.rax == data + 1 &&
+           after == low_result, "clzero_address32");
+    const auto locked = cpu.create({.rip=code + 37, .rax=data});
+    const auto invalid = cpu.run(locked, 3, Clock::now() + 1s);
+    cpu.read(data, after);
+    expect(invalid.reason == Reason::fault && invalid.detail == "invalid_instruction" &&
+           invalid.state.rip == code + 37 && after == dirty, "clzero_lock");
+    for (auto offset : {0u, 65u, 127u, 4095u}) {
+        cpu.write(data, dirty);
+        const auto id = cpu.create({.rip=code, .rax=data + offset, .rdi=42});
+        const auto step = cpu.run(id, 1, Clock::now() + 1s);
+        expect(step.reason == Reason::budget && step.state.rip == code + 3 &&
+               step.state.rax == data + offset && step.state.rdi == 42, "clzero_step");
+        cpu.read(data, after);
+        auto expected = dirty;
+        std::fill_n(expected.begin() + (offset & ~63u), 64, 0);
+        expect(after == expected, "clzero_line_extent");
+    }
+    const auto flags = cpu.create({.rip=code + 4, .rsp=ro, .rax=data, .rcx=17});
+    const auto saved = cpu.run(flags, 16, Clock::now() + 1s);
+    expect(saved.reason == Reason::service && saved.state.r8 == saved.state.r9 &&
+           (saved.state.r9 & 1) && saved.state.rcx == 17 && saved.state.rax == data, "clzero_flags");
+    for (auto at : {ro, ro + page}) {
+        const auto id = cpu.create({.rip=code, .rax=at + 63});
+        const auto fault = cpu.run(id, 2, Clock::now() + 1s);
+        expect(fault.reason == Reason::fault && fault.state.rip == code && fault.fault_address == at &&
+               fault.detail == (at == ro ? "write_protected" : "write_unmapped"), "clzero_fault");
+    }
+    cpu.read(ro, after);
+    expect(after == dirty, "clzero_protection");
+    cpu.write(data, dirty);
+    const auto repeat = cpu.create({.rip=code + 64, .rax=data, .rcx=page / 64});
+    const auto done = cpu.run(repeat, 4 * (page / 64) + 1, Clock::now() + 1s);
+    cpu.read(data, after);
+    expect(done.reason == Reason::service && done.state.rax == ro && !done.state.rcx &&
+           after == decltype(after){}, "clzero_loop");
+}
 
 static void smoke() {
     auto cpu = unicorn();
@@ -448,6 +518,8 @@ static void replace_translated_text() {
 }
 
 int main() try {
+    clzero(*unicorn());
+    if (fexcore_primary_available()) clzero(*fexcore());
     paused_jump_state();
     replace_translated_text();
     vectors();
