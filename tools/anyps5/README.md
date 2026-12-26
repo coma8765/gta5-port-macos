@@ -77,7 +77,10 @@ It emits `compute.spv` and `compute.json`. Validate the module with
 `compute` to produce Metal source and binding metadata. The dispatch
 record describes the guest group shape. The Metal ABI records the lowered
 local size, which can differ when the compiler maps two guest lanes onto
-one host lane. Compilation alone cannot authorize execution or writeback.
+one host lane. Compute storage arrays can have multiple element views.
+When a set and binding repeats, bind the same buffers in the same order
+at every reflected Metal slot range, supplying byte sizes for each view
+that requests them. Compilation alone cannot authorize execution or writeback.
 
 For indexed pairs pass `--ranges ranges.bin` to `indexed_pack.py`. The
 `--sha256` value is the SHA-256 of the five ASCII bytes `PS5I1`, then

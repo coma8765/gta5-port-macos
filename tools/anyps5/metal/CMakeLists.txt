@@ -44,6 +44,8 @@ if(APPLE)
     if(SPIRV_AS)
       get_filename_component(spirv_bin "${SPIRV_AS}" DIRECTORY)
       if(EXISTS "${spirv_bin}/spirv-val" AND EXISTS "${spirv_bin}/spirv-dis")
+        add_test(NAME metal.compute_views COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/test_compute_views.py" $<TARGET_FILE:translate_stage> "${spirv_bin}")
         add_test(NAME metal.physical COMMAND Python3::Interpreter
           "${CMAKE_CURRENT_SOURCE_DIR}/test_physical.py" $<TARGET_FILE:execute_draw> "${spirv_bin}")
         set_tests_properties(metal.physical PROPERTIES SKIP_RETURN_CODE 77)

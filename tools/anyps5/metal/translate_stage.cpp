@@ -1,3 +1,4 @@
+#include "compute_views.hpp"
 #include "vertex_vote.hpp"
 #include "scalar_product.hpp"
 #include "precise_arithmetic.hpp"
@@ -131,10 +132,12 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
 
     CompilerMSL::Options options;
     options.set_msl_version(2, 3);
+    if (compute) options.buffer_size_buffer_index = 30;
     compiler.set_msl_options(options);
     compiler.rename_entry_point("main", entry, model);
     compiler.set_entry_point(entry, model);
-    auto msl = inline_precise ? bridge::inline_precise_arithmetic(compiler.compile()) : compiler.compile();
+    auto msl = compute ? bridge::compile_compute_views(compiler) :
+        inline_precise ? bridge::inline_precise_arithmetic(compiler.compile()) : compiler.compile();
     if (!vertex && scalar_regions)
         msl = bridge::simplify_loop_products(std::move(msl));
     if (compiler.needs_swizzle_buffer() || compiler.needs_view_mask_buffer())

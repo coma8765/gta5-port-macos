@@ -1,7 +1,7 @@
 #pragma once
 #import <Metal/Metal.h>
 #include "../../../experiments/gpu/native_metal_stage.hpp"
-#include "spirv_msl.hpp"
+#include "compute_views.hpp"
 #include "precise_arithmetic.hpp"
 #include "scalar_product.hpp"
 
@@ -38,7 +38,8 @@ inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_ve
     compiler.rename_entry_point(entries.front().name, "archive_main", model);
     compiler.set_entry_point("archive_main", model);
     spirv_cross::CompilerMSL::Options options;
-    options.set_msl_version(3,1);
+    if (model == spv::ExecutionModelGLCompute) options.set_msl_version(2,3);
+    else options.set_msl_version(3,1);
     // Expanded storage arrays can occupy the default size-table slot (25).
     // The last Metal buffer slot leaves 0..29 for ordinary resources.
     options.buffer_size_buffer_index = 30;
@@ -49,6 +50,7 @@ inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_ve
         (capture_vertices || compiler.has_active_builtin(spv::BuiltInSubgroupLocalInvocationId, spv::StorageClassInput));
     options.vertex_for_tessellation = kernel;
     compiler.set_msl_options(options);
+    if (model == spv::ExecutionModelGLCompute) return compile_compute_views(compiler);
     auto source = inline_precise_arithmetic(compiler.compile());
     if (optimize_products && model == spv::ExecutionModelFragment)
         source = simplify_loop_products(std::move(source));
