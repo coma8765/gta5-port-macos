@@ -351,7 +351,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool unpack_low_ps = map == 1 && ((!pp && opcode == 0x14) || (pp == 1 && opcode == 0x62));
     const bool or_ps = map == 1 && pp <= 1 && opcode == 0x56;
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
-    const bool test_bits = map == 2 && pp == 1 && opcode == 0x17;
+    const bool test_signs = map == 2 && (opcode == 0x0e || opcode == 0x0f);
+    if (test_signs && (pp != 1 || w)) return {};
+    const bool test_bits = test_signs || (map == 2 && pp == 1 && opcode == 0x17);
     // VPMOVSX* and VPMOVZX* share the low opcode nibble and exact source widths.
     const bool widen = map == 2 && pp == 1 && (opcode & 0xe0) == 0x20 && (opcode & 15) <= 5;
     const bool horizontal = map == 1 && (pp == 1 || pp == 3) && opcode == 0x7c;
@@ -805,7 +807,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (scalar_memory_move || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if (scalar_memory_move || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -913,11 +915,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         Vector left{};
         uint32_t flags{};
         if (!read(UC_X86_REG_YMM0 + reg, left) || !read(UC_X86_REG_EFLAGS, flags)) return {};
-        // VPTEST clears OF, SF, AF and PF and reduces over all active bits.
+        // VPTEST examines every bit. VTESTPS/PD use only each element's
+        // sign bit, including for NaNs and signed zero, without touching MXCSR.
+        const unsigned step = opcode == 0x0f ? 2 : 1;
+        const uint32_t mask = test_signs ? 0x80000000u : UINT32_MAX;
         flags = (flags & ~0x8d5u) | 0x41u;
-        for (unsigned i = 0; i < length / 4; ++i) {
-            if (left[i] & rhs[i]) flags &= ~0x40u;
-            if (~left[i] & rhs[i]) flags &= ~1u;
+        for (unsigned i = step - 1; i < length / 4; i += step) {
+            if (left[i] & rhs[i] & mask) flags &= ~0x40u;
+            if (~left[i] & rhs[i] & mask) flags &= ~1u;
         }
         if (!write(UC_X86_REG_EFLAGS, flags)) return {};
         return {next};
