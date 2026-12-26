@@ -24,7 +24,8 @@ id<MTLTexture> indexed_grid_sampled(id<MTLDevice> device, const std::array<Word,
         return texture;
     }
     const bool tiled_uint = d[3] == 0x91800204 && (d[1] & ~0xc00000ffu) == (5u << 20);
-    if ((binding == 3 && indexed_data_control(d[3]) && !tiled_uint) ||
+    if (grid_color_sample(binding,d) ||
+        (binding == 3 && indexed_data_control(d[3]) && !tiled_uint) ||
         (binding == 10 && tiled_uint) ||
         (binding == 4 && d[3] == 0xd0900fac) ||
         (binding == 7 && (d[3] == 0xa0500f2e || d[3] == 0xa1b00fac || d[3] == 0xa0900204 || d[3] == 0xa1b00204))) {

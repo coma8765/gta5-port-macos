@@ -23,7 +23,10 @@ inline IndexedGridLaunch indexed_grid_launch(const GridStep& grid,
         throw Error{"indexed_grid_identity",grid.offset};
     if (local.size()!=3 || host.size()!=3 || host[1]!=1 || host[2]!=1)
         throw Error{"unsupported_grid_local_size",grid.offset};
-    const bool four_waves = local[0]==256 && local[1]==1 && local[2]==1;
+    // For the square four-wave launch the compiler reconstructs X and Y
+    // from both guest lanes of each host invocation, flattening X first.
+    const bool four_waves = local[2]==1 && ((local[0]==256 && local[1]==1) ||
+                                            (local[0]==16 && local[1]==16));
     const Word threads = four_waves ? 256 : 64;
     Word remaining = threads;
     for (Word i=0; i<3; ++i) {

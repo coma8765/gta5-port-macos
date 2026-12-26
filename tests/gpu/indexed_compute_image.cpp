@@ -118,6 +118,61 @@ void direct_z16_storage() {
     fails("unsupported_scoped_storage_array",[&] { scoped_storage_array(d); });
 }
 
+void repeated_grid_colors() {
+    constexpr Word eud = 0x60000;
+    constexpr Image color{base>>8,56u<<20,0,0x91b00f2e,0,0x700000,0,0};
+    constexpr Image half{base>>8,71u<<20,0,0x91b00fac,0,0x700000,0,0};
+    constexpr Image rg{base>>8,23u<<20,0,0x91b0022c,0,0x700000,0,0};
+    for (auto d : {color,half,rg}) {
+        check(grid_color_sample(3,d) && !grid_color_sample(10,d));
+        d[1] ^= 1u<<20;
+        check(!grid_color_sample(3,d));
+    }
+
+    Fixture f;
+    auto& h = f.c.resources.front().bytes;
+    auto put = [&](size_t pos,uint16_t value) { std::memcpy(h.data()+pos,&value,2); };
+    put(152,24); put(178,4);
+    // One direct V#, two equal sampled slots and a separate RW slot.
+    put(158,3); put(194,32); put(196,40);
+    put(128,uint16_t(header+198)); put(198,48);
+    f.c.resources.push_back({eud,std::vector<uint8_t>(96)});
+    f.c.resources.push_back({0x70000,std::vector<uint8_t>(65536)});
+    auto output = array8;
+    output[0] = 0x70000>>8;
+    auto slot = [&](Word index, const Image& d) {
+        std::memcpy(f.c.resources[4].bytes.data()+32*index,d.data(),sizeof(d));
+    };
+    slot(0,color); slot(1,color); slot(2,output);
+    auto& words = f.c.commands.words;
+    words.resize(13);
+    words[6] = 6u<<1;
+    words[7] = 0xc0067600;
+    words.insert(words.end(),{eud,0,0xc0031500,1,1,1,0x41});
+    std::vector<Snapshot> memory;
+    for (const auto& r : f.c.resources) memory.push_back({r.address,r.bytes});
+    const auto queue = CommandReducer{}.reduce_indexed({words,memory},f.c.commands.address);
+    const auto& grid = std::get<GridStep>(queue.steps.front());
+    const IndexedComputeAccess access{{input,4u<<16,8,0x14204},true,false};
+    const auto buffers = resolve_indexed_compute_buffers(f.c,grid,memory,std::span(&access,1),true);
+    const IndexedGridImage read{3,color,false};
+    std::vector<IndexedGridImage> views{read,{39,output,true},read};
+    auto resolve = [&] { return resolve_grid_views(f.c,grid,memory,buffers,views); };
+    const auto v = resolve();
+    check(v.writes.size()==1 && v.reads.size()==2 && v.reads[0].address==base && v.reads[1].address==base);
+    views.push_back(read);
+    fails("ambiguous_indexed_compute_image",resolve);
+    views.pop_back();
+    views.pop_back();
+    fails("ambiguous_indexed_compute_image",resolve);
+    views.push_back(read);
+    views.back().binding=10;
+    fails("ambiguous_indexed_compute_image",resolve);
+    views.back()=read;
+    slot(1,half);
+    fails("ambiguous_indexed_compute_image",resolve);
+}
+
 void standard_float_storage() {
     for (bool rgb11 : {false,true}) {
         const Word rows = rgb11 ? 128 : 64, stride = rgb11 ? 4 : 8;
@@ -584,6 +639,7 @@ void storage_array() {
 
 int main() {
     direct_z16_storage();
+    repeated_grid_colors();
     standard_float_storage();
     tiled_r16_mips();
     thin_r16_volume();

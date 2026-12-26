@@ -63,7 +63,13 @@ void launches() {
     bad([](auto& r) { r.host.pop_back(); },shape);
     bad([](auto& r) { r.local = {64,1,1}; r.host[0]=32; },shape);
     bad([](auto& r) { r.local.push_back(1); },shape);
-    reject(Launch({16,16,1}),shape);
+    Launch square({16,16,1});
+    if (square.plan().threads_x != 128) throw std::runtime_error("wrong square launch");
+    square.host[0] = 32;
+    reject(square,shape);
+    bad([](auto& r) { r.local={16,16,1}; },shape);
+    reject(Launch({8,32,1}),shape);
+    reject(Launch({16,8,2}),shape);
     reject(Launch({128,1,1}),shape);
     reject(Launch({0,1,1}),shape);
     Launch cap;

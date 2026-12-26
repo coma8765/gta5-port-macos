@@ -14,6 +14,15 @@ struct IndexedGridViews {
     std::vector<BufferRange> reads, writes;
 };
 
+// Single-level float-sampled color views handled by the shared draw
+// samplers. They still validate full descriptor fields and DCC planes.
+inline bool grid_color_sample(Word binding,const std::array<Word,8>& d) {
+    const auto format = (d[1]>>20)&511;
+    return binding==3 && ((d[3]==0x91b00f2e && format==56) ||
+                          (d[3]==0x91b00fac && format==71) ||
+                          (d[3]==0x91b0022c && format==23));
+}
+
 // Compare the reflected view to the registered Sharp, including all address,
 // shape and metadata bits. The compiler expands the alpha select of packed
 // 11:11:10 integer views when it lowers those views to a single uint.
@@ -166,6 +175,12 @@ inline IndexedGridViews resolve_grid_views(const SubmissionCapture& capture, con
             require(!view.storage && view.binding==3 && d==std::array<Word,8>{},"invalid_grid_activity");
             continue;
         }
+        // Equal read-only colors can occupy several registered slots.
+        // Require exact multiset equality for these bit-identical slots,
+        // consuming one occurrence per active reflected read. Never use
+        // this exception for storage or normalized descriptors.
+        const bool repeated = !view.storage && grid_color_sample(view.binding,d);
+        size_t matches = 0;
         bool matched = false;
         auto match = [&](Word base,const auto& images,const auto& rw) {
             for (Word i : images) {
@@ -174,12 +189,20 @@ inline IndexedGridViews resolve_grid_views(const SubmissionCapture& capture, con
                 std::array<Word,8> raw;
                 std::copy_n(source.begin()+base+i,8,raw.begin());
                 if (!grid_image_matches(raw,view)) continue;
+                ++matches;
+                if (repeated && (matched || used[base+i])) continue;
                 require(!matched && !used[base+i],"ambiguous_indexed_compute_image");
                 used[base+i]=matched=true;
             }
         };
         match(0,layout->direct_images,layout->direct_rw_images);
         match(32,layout->images,layout->rw_images);
+        if (repeated && matches) {
+            const auto reflected = std::ranges::count_if(requests,[&](const IndexedGridImage& r) {
+                return r.active && !r.storage && r.binding==view.binding && r.descriptor==d;
+            });
+            require(matches==size_t(reflected),"ambiguous_indexed_compute_image");
+        }
         require(matched,"unverified_indexed_compute_image");
         if (view.storage) {
             auto image = indexed_storage_view(d,current);
