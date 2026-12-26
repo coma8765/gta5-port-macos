@@ -1,4 +1,5 @@
 #include "services/compare.hpp"
+#include "services/scoped_sort.hpp"
 
 #include <string_view>
 
@@ -59,6 +60,11 @@ int main() {
     struct Sort final : cpu::GuestMemory {
         std::array<uint32_t, 5> values{UINT32_MAX, 3, 0, 3, 0x80000000};
         bool deny{true};
+        // Generated SysV comparison using xmm2, xmm3 and edx.
+        std::array<uint8_t,scalar_compare_size> code{
+            0xc5,0xfa,0x10,0x17, 0xc5,0xea,0x5c,0x16, 0xc5,0xe0,0x57,0xdb,
+            0x31,0xd2, 0xb8,255,255,255,255, 0xc5,0xf8,0x2e,0xd3,
+            0x0f,0x97,0xc2, 0x0f,0x43,0xc2, 0xc3};
         cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
             if (address != 8 || out.size() != sizeof(values)) return cpu::CopyResult::unmapped;
             std::copy_n(reinterpret_cast<uint8_t*>(values.data()), out.size(), out.data());
@@ -75,6 +81,55 @@ int main() {
         catch (const std::runtime_error&) { require(sort.values == Sort{}.values, "failed sort mutated input"); continue; }
         throw std::runtime_error("invalid sort allowed");
     }
+    cpu::Registers args{};
+    args.rax = 0x1122334455667788;
+    auto run = [&](bool allow = true) {
+        return scoped_sort(sort,args,[&](auto at, auto out) {
+            if (!allow || at != 128 || out.size() != sort.code.size()) return false;
+            std::ranges::copy(sort.code,out.begin());
+            return true;
+        });
+    };
+    require(run() == args.rax, "empty sort");
+    args.rsi = 1;
+    require(run() == args.rax, "singleton sort");
+    args.rsi = 5; args.rdi = 8; args.rdx = 4; args.rcx = 128;
+    auto sort_reject = [&](std::string_view why, bool allow = true) {
+        const auto before = sort.values;
+        try { run(allow); }
+        catch (const std::runtime_error& e) {
+            require(e.what() == why && before == sort.values, "sort rejection");
+            return;
+        }
+        throw std::runtime_error("unexpected sort");
+    };
+    sort_reject("unsupported_sort_comparator",false);
+    sort_reject("unsupported_sort_float");
+    args.rdx = 8;
+    sort_reject("invalid_sort_extent");
+    args.rdx = 4;
+    args.rdi = 16;
+    sort_reject("sort_read_denied");
+    args.rdi = 8;
+    sort.values = {1,0,0,0,0};
+    sort_reject("unsupported_sort_float");
+    sort.values = {0x00800001,0,0,0,0x00800000};
+    sort_reject("unsupported_sort_float");
+    sort.values = {0x40000000,0x80000000,0xbf800000,0,0x3f800000};
+    sort_reject("sort_write_denied");
+    sort.deny = false;
+    for (auto& byte : sort.code) {
+        byte ^= 128;
+        sort_reject("unsupported_sort_comparator");
+        byte ^= 128;
+    }
+    args.rsi = UINT64_MAX;
+    sort_reject("invalid_sort_extent");
+    args.rsi = 5;
+    require(run() == args.rax &&
+            sort.values == std::array<uint32_t,5>{0xbf800000,0x80000000,0,0x3f800000,0x40000000},
+            "finite signed float order");
+    sort.values = Sort{}.values;
     sort.deny = false;
     sort_u32(sort, 8, 5);
     require(sort.values == std::array<uint32_t, 5>{0, 3, 3, 0x80000000, UINT32_MAX}, "unsigned sort");

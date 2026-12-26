@@ -24,6 +24,7 @@
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
+#include "services/scoped_sort.hpp"
 #include "services/scoped_query.hpp"
 #include "services/scoped_shader.hpp"
 #include "scoped_schedule.hpp"
@@ -1053,6 +1054,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = regs.rax;
             } else if (b.required.module == "libc.prx" && nid == services::rand_nid)
                 value = random.next();
+            else if (pc == user_trap + 126 && b.required.module == "libc.prx" && nid == services::qsort_nid)
+                value = services::scoped_sort(engine.memory(),regs,[&](uint64_t target, std::span<uint8_t> code) {
+                    if (target < image.bias) return false;
+                    const auto at = target - image.bias;
+                    // As in the profiled comparator, inspect immutable text
+                    // through Engine. Guest data reads stay permission checked.
+                    if (!std::ranges::any_of(image.module.segments,[&](const auto& s) {
+                        return (s.flags & 3) == 1 && at >= s.vaddr && code.size() <= s.filesz &&
+                               at - s.vaddr <= s.filesz - code.size();
+                    })) return false;
+                    engine.read(target,code);
+                    return true;
+                });
             else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
                 value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
             else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
