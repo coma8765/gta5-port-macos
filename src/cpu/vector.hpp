@@ -366,7 +366,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if (truncate_sd && (wide || lhs)) return {};
     const bool scoped_convert = scoped_vdivss && map == 1 && pp == 2 && !w && !wide && opcode == 0x2a;
     if ((widen || test_bits) && lhs) return {};
-    const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
+    const bool multiply_even = pp == 1 && ((map == 1 && opcode == 0xf4) || (map == 2 && opcode == 0x28));
     const bool variable_shift = map == 2 && pp == 1 &&
         (opcode == 0x47 || opcode == 0x45 || (!w && opcode == 0x46));
     const bool shared_shift = map == 1 && pp == 1 && wide && (opcode == 0xd2 || opcode == 0xf2);
@@ -428,7 +428,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !truncate_sd && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
-        !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
+        !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
         !minmax && !multiply_low && !horizontal_add && !unpack_low_ps && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -567,8 +567,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         case 0xd4: kind = Kind::add_qwords; break;
         default: return {};
         }
-    } else if (multiply_even_unsigned) {
-        kind = Kind::multiply_even_unsigned;
+    } else if (multiply_even) {
+        kind = Kind::multiply_even;
     } else if (pack_unsigned) {
         kind = Kind::pack_unsigned_bytes;
     } else if (permute64) {
@@ -1155,14 +1155,18 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 value[i + 3] = rhs[i + 2] + rhs[i + 3];
             }
         }
-    } else if (kind == Kind::multiply_even_unsigned) {
-        // VPMULUDQ (VEX.66.0F.WIG F4) widens only the even dwords.
-        // Keep the full product and clear the upper half for VEX.128.
+    } else if (kind == Kind::multiply_even) {
+        // VPMULDQ and VPMULUDQ widen only the even dwords. Sign-extend
+        // before multiplication so even INT32_MIN squared fits exactly.
         alignas(uint64_t) Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
         std::array<uint64_t, 4> products{};
-        for (unsigned i = 0; i < length / 8; ++i)
-            products[i] = uint64_t(left[2 * i]) * rhs[2 * i];
+        for (unsigned i = 0; i < length / 8; ++i) {
+            const auto a = left[2 * i], b = rhs[2 * i];
+            if (opcode == 0x28)
+                products[i] = uint64_t(int64_t(std::bit_cast<int32_t>(a)) * std::bit_cast<int32_t>(b));
+            else products[i] = uint64_t(a) * b;
+        }
         value = std::bit_cast<Vector>(products);
     } else if (wrapping && kind != Kind::add && kind != Kind::subtract) {
         Vector left{};
