@@ -1,4 +1,5 @@
 #include "gpu/dcc.hpp"
+#include "gpu/indexed_copy_views.hpp"
 #include "gpu/linear_color.hpp"
 
 #include <map>
@@ -18,6 +19,72 @@ void reject(std::string_view reason, auto&& call) {
 }
 
 constexpr Address color = 0x123456780000, metadata = 0xab1234567000;
+
+void copy_destinations() {
+    using Image = std::array<Word,8>;
+    auto image = [](Address base, Word width, Word height, Word format, Word control) {
+        return Image{Word(base >> 8), Word(base >> 40) | (format << 20) | ((width-1) << 30),
+                     ((width-1) >> 2) | ((height-1) << 14), control, 0, 0x700000, 0, 0};
+    };
+    auto array = [&](Address base, Address keys) {
+        auto d = image(base, 256, 256, 34, 0xd1b003ac);
+        d[4] = 5;
+        d[5] |= 8u << 4;
+        d[6] = 0x6b0000 | (Word(keys >> 8) << 24);
+        d[7] = Word(keys >> 16);
+        return d;
+    };
+    auto single = [](const Image& d, Address base, std::size_t bytes) {
+        const auto view = indexed_copy_destination(d);
+        check(view && view->color.address == base && view->color.bytes == bytes &&
+              !view->keys.address && !view->keys.bytes);
+    };
+    auto invalid = [](const Image& d) { check(!indexed_copy_destination(d)); };
+    auto flip = [&](Image d, unsigned i, Word bits) {
+        d[i] ^= bits;
+        invalid(d);
+    };
+    constexpr Address end = Address{1} << 48;
+    const auto rg = image(color, 128, 128, 27, 0x91b0022c);
+    const auto r8 = image(color, 512, 512, 5, 0x90000204);
+    single(rg, color, 65536);
+    single(image(color, 129, 129, 27, 0x91b0022c), color, 4 * 65536);
+    single(r8, color, 512 * 512);
+    single(image(end-256, 256, 1, 5, 0x90000204), end-256, 256);
+    invalid(image(end-256, 256, 2, 5, 0x90000204));
+    invalid(image(color, 255, 512, 5, 0x90000204));
+    invalid(image(0, 256, 1, 5, 0x90000204));
+    invalid(image(color, 128, 128, 29, 0x91b0022c));
+    invalid(image(end-65536, 129, 1, 27, 0x91b0022c));
+    flip(rg, 0, 1);
+    for (const auto& d : {rg, r8}) {
+        flip(d, 1, 1u << 8);
+        flip(d, 2, 1u << 12);
+        for (unsigned i : {3u,4u,5u,6u,7u}) flip(d, i, 1);
+    }
+
+    const auto packed = array(color, metadata);
+    const auto view = indexed_copy_destination(packed);
+    check(view && view->color.address == color && view->color.bytes == 0x240000 &&
+          view->keys.address == metadata && view->keys.bytes == 0x2400);
+    check(indexed_copy_destination(array(end-0x240000, metadata)).has_value());
+    check(indexed_copy_destination(array(color, color+0x240000)).has_value());
+    invalid(array(end-0x230000, metadata));
+    invalid(array(color, end-0x2000));
+    invalid(array(color, 0));
+    invalid(array(color, metadata+256));
+    invalid(array(color, color-0x2000));
+    invalid(array(color, color+0x230000));
+    flip(packed, 0, 1);
+    flip(packed, 1, 1u << 20);
+    flip(packed, 1, 1u << 30);
+    flip(packed, 2, 1u << 14);
+    flip(packed, 3, 1u << 30);
+    flip(packed, 4, 1);
+    flip(packed, 4, 1u << 16);
+    flip(packed, 5, 1u << 4);
+    flip(packed, 6, 1u << 21);
+}
 
 void linear() {
     std::array<Word,8> image{Word(color >> 8), Word(color >> 40) | 0xc3800000,
@@ -205,6 +272,7 @@ void target() {
 }
 
 int main() {
+    copy_destinations();
     linear();
     sampling();
     materialization();

@@ -9,6 +9,9 @@
 #include "gpu/indexed_packet.hpp"
 #include "gpu/conditional_indirect.hpp"
 #include "gpu/indexed_fetch.hpp"
+#include "gpu/indexed_copy_views.hpp"
+#include "gpu/indexed_user_data.hpp"
+#include "gpu/shader/program_sections.hpp"
 #include "gpu/dcc.hpp"
 #include "gpu/linear_color.hpp"
 #include <string_view>
@@ -81,6 +84,7 @@ class Snapshotter {
     std::set<std::array<Word,2>> verified_primitives;
     std::set<std::array<Word,2>> verified_copies;
     std::map<std::array<Word,2>, gpu::IndexedFetchLayout> layouts;
+    std::map<std::array<Word,2>, gpu::IndexedPixelLayout> pixel_layouts;
     size_t index_budget = gpu::generic_vertex_budget;
     size_t read_budget = 128ull << 20;
     size_t table_budget = 1ull << 20;
@@ -197,10 +201,16 @@ class Snapshotter {
             // Copy layout before fetching code, which may coalesce snapshots.
             auto layout = !indexed_inputs && slot == 0xc8
                 ? gpu::indexed_fetch_layout(r.header, header) : std::nullopt;
+            auto pixel = !indexed_inputs && slot == 8
+                ? gpu::indexed_pixel_layout(r.header, header) : std::nullopt;
+            if (pixel && !gpu::program_detail::relocated_program(
+                    {r.header, {header.begin(),header.end()}}, slot, (*pair)[0], (*pair)[1],
+                    gpu::program_detail::Sections::indexed))
+                pixel.reset();
             const auto code = fetch(r.code, n, Source::registered_shader);
             if (code.size() != n) return;
             const bool copy = !indexed_inputs && slot == 0x20c && entry == r.code && scoped_copy_kernel(code);
-            if (slot != 0xc8 && !copy) return;
+            if (slot != 0xc8 && !copy && !pixel) return;
             // Shared code addresses do not authorize a different HI pair,
             // even for the legacy eight-word attribute path.
             const auto bound = shaders.verified_program(engine.memory(),
@@ -208,6 +218,10 @@ class Snapshotter {
                     return code ? a == r.code && bytes == n : a == r.header && bytes == image.size();
                 });
             if (!bound) return;
+            if (pixel) {
+                pixel_layouts.emplace(*pair, std::move(*pixel));
+                return;
+            }
             if (copy) {
                 verified_copies.insert(*pair);
                 return;
@@ -233,12 +247,13 @@ class Snapshotter {
     }
 
     // AnyPS5 7251c7a8 GuestTextureResource.cpp and TextureTiling.cpp:
-    // kStandard256B uses 8x8 blocks for RGBA8 and RGB10A2. This is a
+    // kStandard256B uses 8x8 blocks for RGBA8 (including sRGB) and RGB10A2. This is a
     // capture extent only, separate from the 64 KiB renderer layout.
     void standard_256_image(Words image) {
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
         const auto format = image[1] & ~0xc00000ffu;
         const bool supported = (format == (56u << 20) && image[3] == 0x90100fac) ||
+                               (format == (130u << 20) && image[3] == 0x90100f2e) ||
                                (format == (50u << 20) && image[3] == 0xd0100fac);
         if (!supported || (image[2] & ~0x0fffcfffu) ||
             image[4] || image[5] != 0x700000 || image[6] || image[7]) {
@@ -355,11 +370,85 @@ class Snapshotter {
         if (z->front() & (1u << 29)) plane(5, 1024, 512, 32768);
     }
 
+    void sampled_tiles(std::span<const Word,8> image) {
+        std::optional<gpu::DccLayout> packed;
+        std::optional<gpu::TiledSurface> plain;
+        try {
+            if (!indexed_inputs && (image[6] & (1u << 21)))
+                packed.emplace(gpu::dcc_sampled_layout(image));
+            else plain = gpu::tiled_image_geometry(image, gpu::TiledFormatPolicy::compiled);
+        } catch (const gpu::Error&) {
+            missing((pointer(image) << 8) & 0xffffffffffffull, 4);
+            return;
+        }
+        if (packed) {
+            fetch(packed->key_address, packed->key_bytes);
+            fetch(packed->address, packed->bytes, Source::color_plane);
+        } else fetch(plain->address, plain->size);
+    }
+
+    void copy_destination(Address address) {
+        if (!address || address % 4) return missing(address, 32);
+        const auto raw = fetch(address, 32);
+        if (raw.empty()) return;
+        std::array<Word,8> descriptor;
+        std::memcpy(descriptor.data(), raw.data(), 32);
+        if (const auto view = gpu::indexed_copy_destination(descriptor)) {
+            const auto source = descriptor[3] == 0x90000204 ? Source::mapping : Source::color_plane;
+            fetch(view->color.address, view->color.bytes, source);
+            if (view->keys.bytes) fetch(view->keys.address, view->keys.bytes);
+        }
+    }
+
+    // The declared EUD pointer is relative to the pixel user bank. Copy its
+    // table before fetching any nested ranges which could coalesce with it.
+    void pixel_inputs(const Registers& state, const gpu::IndexedPixelLayout& layout) {
+        const auto slot = at<2>(state.sh, 0xc + layout.pointer);
+        if (!slot) return;
+        const auto base = pointer(*slot);
+        if (!base || base % 4) return missing(base, layout.words*4);
+        const auto raw = fetch(base, layout.words*4);
+        if (raw.empty()) return;
+        std::array<Word,128> table{};
+        std::memcpy(table.data(), raw.data(), raw.size());
+        for (auto offset : layout.buffers) {
+            const auto d = Words(table).subspan(offset,4);
+            if (d[3] != 0x4dfac) continue;
+            std::optional<gpu::Float4Buffer> buffer;
+            try { buffer.emplace(d,d[2]); }
+            catch (const gpu::Error&) { missing(pointer(d) & 0xffffffffffffull, 4); continue; }
+            fetch(buffer->address(), buffer->size_bytes());
+        }
+        for (auto offset : layout.images) {
+            const auto d = Words(table).subspan(offset,8);
+            if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
+            else if (d[3] == 0x90000fac) linear_image(d);
+            else if (d[3] == 0x90900f2e) storage_image(d);
+            else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c) sampled_tiles(d.first<8>());
+        }
+    }
+
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
     void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
+        Word pixel_words = 32;
+        std::optional<Word> extended_pointer;
+        if (indexed && !indexed_inputs) {
+            const auto pair = at<2>(state.sh, 8);
+            const auto rsrc = at<1>(state.sh, 0xb);
+            if (rsrc) {
+                pixel_words = ((rsrc->front() >> 1) & 31) | ((rsrc->front() >> 22) & 32);
+                if (pixel_words > 32) throw gpu::Error{"stage_user_count_overflow", 0};
+            }
+            const auto it = pair ? pixel_layouts.find(*pair) : pixel_layouts.end();
+            if (it != pixel_layouts.end()) {
+                extended_pointer = it->second.pointer;
+                if (rsrc && !(rsrc->front() >> 28) && *extended_pointer+2 <= pixel_words)
+                    pixel_inputs(state, it->second);
+            }
+        }
         if (copy_inputs && compute) {
             const auto uniform = at<4>(state.sh, 0x248);
             const auto target = at<2>(state.sh, 0x24c);
@@ -422,17 +511,19 @@ class Snapshotter {
             if (pair && verified_copies.contains(*pair)) {
                 const auto user = at<14>(state.sh, 0x240);
                 if (!user) throw gpu::Error{"missing_compute_user_data", 0};
-                const auto address = pointer(std::span(*user).last<2>());
-                if (!address || address % 4) missing(address, 32);
-                else fetch(address, 32);
+                copy_destination(pointer(std::span(*user).last<2>()));
             }
         }
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
-            const Word bound = compute ? compute_words : (bank == 0x8c ? vertex_words : 32);
+            const Word bound = compute ? compute_words : bank == 0x8c ? vertex_words : bank == 0xc ? pixel_words : 32;
             for (Word i = 0; i + 4 <= bound; i += 4) {
+                auto overlaps_pointer = [&](Word size) {
+                    return bank == 0xc && extended_pointer && i < *extended_pointer + 2 && *extended_pointer < i + size;
+                };
+                if (overlaps_pointer(4)) continue;
                 auto image_words = [&] {
-                    return i + 8 <= bound ? at<8>(state.sh, bank + i) : std::nullopt;
+                    return i + 8 <= bound && !overlaps_pointer(8) ? at<8>(state.sh, bank + i) : std::nullopt;
                 };
                 const auto desc = at<4>(state.sh, bank + i);
                 if (!desc) continue;
@@ -474,7 +565,7 @@ class Snapshotter {
                 } else if (d[3] == 0x0004dfac && stride == 32 && bank == 0x4c) {
                     if (auto pair = at<8>(state.sh, bank + i)) vertex_data(state, *pair, count);
                 } else if ((d[3] == 0x90990f2e || d[3] == 0x90970f2e) && bank == 0xc && !i) {
-                    if (auto image = at<8>(state.sh, bank)) {
+                    if (auto image = image_words()) {
                         if (gpu::scoped_mip_descriptor(*image))
                             fetch(Address(d[0]) << 8, gpu::scoped_mip_bytes);
                         else if (gpu::scoped_rect_mip_descriptor(*image))
@@ -483,7 +574,7 @@ class Snapshotter {
                             fetch(Address(d[0]) << 8, gpu::scoped_small_mip_bytes);
                     }
                     i += 4;
-                } else if (d[3] == 0x90100fac) {
+                } else if (d[3] == 0x90100fac || d[3] == 0x90100f2e) {
                     if (auto image = image_words()) standard_256_image(*image);
                 } else if (d[3] == 0x90000fac || (compute && compute_rsrc && !i && d[3] == 0x90000204)) {
                     if (auto image = image_words()) linear_image(*image);
@@ -497,20 +588,7 @@ class Snapshotter {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = image_words();
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
-                    std::optional<gpu::DccLayout> packed;
-                    std::optional<gpu::TiledSurface> plain;
-                    try {
-                        if (!indexed_inputs && ((*image)[6] & (1u << 21)))
-                            packed.emplace(gpu::dcc_sampled_layout(*image));
-                        else plain = gpu::tiled_image_geometry(*image, gpu::TiledFormatPolicy::compiled);
-                    } catch (const gpu::Error&) {
-                        missing((address << 8) & 0xffffffffffffull, 4);
-                        continue;
-                    }
-                    if (packed) {
-                        fetch(packed->key_address, packed->key_bytes);
-                        fetch(packed->address, packed->bytes, Source::color_plane);
-                    } else fetch(plain->address, plain->size);
+                    sampled_tiles(*image);
                 }
             }
         }
@@ -760,7 +838,7 @@ class Snapshotter {
             if (count && state.draw_base && state.draw_base <= UINT64_MAX - p[1])
                 fetch(state.draw_base + p[1], size + Address(count - 1) * (multi ? p[8] : 0));
             if (indexed) indices(state, state.index_base, 0, state.index_count);
-            bindings(state, false);
+            bindings(state, false, 0, indexed);
             break;
         }
         case 0x16:

@@ -1,0 +1,79 @@
+#pragma once
+
+#include "gpu/commands.hpp"
+
+namespace ps5::gpu {
+struct IndexedPixelLayout {
+    Word pointer, words; // User SGPR pair index and extended user-data size in dwords.
+    std::vector<Word> buffers, images, samplers; // Dword offsets within extended user data.
+    std::vector<Word> direct_buffers{}, direct_images{}, direct_samplers{}; // Pixel SGPR indices.
+};
+
+// AnyPS5 7251c7a8 SceShaders.hpp ShaderUserData/ShaderSharp and
+// ShaderConstants.hpp PtrExtendedUserData. The caller supplies the exact
+// registered, relocated pixel header. Never follow a guest pointer here.
+inline std::optional<IndexedPixelLayout> indexed_pixel_layout(Address header, std::span<const uint8_t> h) {
+    constexpr Address limit = Address{1} << 48;
+    if (!header || header % 8 || h.size() < 96 || h.size() > 65536 ||
+        header > limit - h.size() || h[90] != 1) return {};
+    auto read = [&](size_t at, unsigned bytes) {
+        Address value = 0;
+        for (unsigned i = 0; i < bytes; ++i) value |= Address(h[at+i]) << (8*i);
+        return value;
+    };
+    // The user record, direct offsets and four Sharp tables are disjoint
+    // sections. An empty array may be null or point one past the header.
+    std::array<std::pair<size_t,size_t>,6> sections{};
+    size_t used = 0;
+    auto section = [&](size_t field, size_t bytes, size_t alignment) -> std::optional<size_t> {
+        const auto address = read(field,8);
+        if (!address && !bytes) return 0;
+        if (address < header + 96 || address % alignment || address > header + h.size()) return {};
+        const auto at = size_t(address - header);
+        if (bytes > h.size() - at) return {};
+        if (bytes) {
+            for (size_t i = 0; i < used; ++i)
+                if (at < sections[i].second && sections[i].first < at + bytes) return {};
+            sections[used++] = {at,at + bytes};
+        }
+        return at;
+    };
+    const auto user = section(8,56,8);
+    if (!user || read(*user+42,2) || read(*user+44,2) != 11) return {};
+    const Word words = Word(read(*user+40,2));
+    const auto direct = section(*user,22,2);
+    if (!words || words > 128 || !direct) return {};
+    const Word pointer = Word(read(*direct+5*2,2));
+    if (pointer >= 31) return {};
+    IndexedPixelLayout result{pointer,words,{},{},{}};
+    std::array<bool,32+128> occupied{};
+    occupied[pointer] = occupied[pointer+1] = true;
+    for (size_t kind = 0; kind < 4; ++kind) {
+        const auto count = read(*user+46+kind*2,2);
+        const auto table = section(*user+8+kind*8,count*2,2);
+        if (!table || (kind == 1 && count)) return {}; // No read-write bindings.
+        for (size_t i = 0; i < count; ++i) {
+            const Word sharp = Word(read(*table+2*i,2));
+            const bool buffer = sharp & 0x8000;
+            if (kind == 3 && !buffer) return {}; // Constant buffers only.
+            const Word offset = sharp & 0x7fff;
+            const Word width = kind == 2 || buffer ? 4 : 8;
+            if (offset + width > 32 + words) return {};
+            for (Word j = offset; j < offset + width; ++j) {
+                if (occupied[j]) return {};
+                occupied[j] = true;
+            }
+            if (offset < 32) {
+                if (offset + width > 32) return {};
+                if (kind == 2) result.direct_samplers.push_back(offset);
+                else (buffer ? result.direct_buffers : result.direct_images).push_back(offset);
+                continue;
+            }
+            const Word relative = offset - 32;
+            if (kind == 2) result.samplers.push_back(relative);
+            else (buffer ? result.buffers : result.images).push_back(relative);
+        }
+    }
+    return result;
+}
+}

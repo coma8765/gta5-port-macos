@@ -1,4 +1,6 @@
 #include "scoped_resources.hpp"
+#include "gpu/indexed_user_data.hpp"
+#include <cstring>
 #include <iostream>
 
 using namespace ps5;
@@ -559,6 +561,170 @@ int main() try {
     check(clear.missing.empty() && second.resources.size() == 2);
     verify(large, 65536, 63);
     verify(cmask, 4096, 107);
+
+    // Relocated pixel header with a direct SGPR pair pointing at 28
+    // extended words. Two images and three buffers exactly fill the EUD.
+    {
+        constexpr gpu::Address address = 0x123400000000ull;
+        constexpr size_t user = 96, direct = user+56, images = direct+22, buffers = images+4;
+        std::array<uint8_t, buffers+6> h{};
+        auto put = [](auto& out, size_t at, auto value) {
+            std::memcpy(out.data()+at, &value, sizeof(value));
+        };
+        h[90] = 1;
+        put(h, 8, address+user);
+        put(h, user, address+direct);
+        put(h, user+8, address+images);
+        put(h, user+32, address+buffers);
+        put(h, user+40, uint16_t{28});
+        put(h, user+44, uint16_t{11});
+        put(h, user+46, uint16_t{2});
+        put(h, user+52, uint16_t{3});
+        put(h, direct+10, uint16_t{28});
+        put(h, images, uint16_t{32});
+        put(h, images+2, uint16_t{40});
+        put(h, buffers, uint16_t{0x8030});
+        put(h, buffers+2, uint16_t{0x8034});
+        put(h, buffers+4, uint16_t{0x8038});
+        const auto layout = gpu::indexed_pixel_layout(address,h);
+        check(layout && layout->pointer == 28 && layout->words == 28);
+        check(layout->images == std::vector<gpu::Word>{0,8});
+        check(layout->buffers == std::vector<gpu::Word>{16,20,24});
+        auto mixed = h;
+        put(mixed, images, uint16_t{4});
+        put(mixed, buffers, uint16_t{0x8000});
+        const auto split = gpu::indexed_pixel_layout(address,mixed);
+        check(split && split->direct_images == std::vector<gpu::Word>{4} &&
+              split->direct_buffers == std::vector<gpu::Word>{0} &&
+              split->images == std::vector<gpu::Word>{8} &&
+              split->buffers == std::vector<gpu::Word>{20,24});
+
+        auto reject = [&](size_t at, auto value) {
+            auto bad = h;
+            put(bad, at, value);
+            check(!gpu::indexed_pixel_layout(address,bad));
+        };
+        check(!gpu::indexed_pixel_layout(0,h));
+        check(!gpu::indexed_pixel_layout(address+1,h));
+        check(!gpu::indexed_pixel_layout(address,std::span(h).first(95)));
+        reject(90, uint8_t{2});
+        reject(8, address-8);
+        reject(8, address+user+1);
+        reject(user, address+h.size()-20);
+        reject(user+8, address+h.size()-2);
+        reject(user+32, address+buffers+2);
+        reject(user+8, address+direct); // Overlapping sections.
+        reject(user+42, uint16_t{1});
+        reject(user+44, uint16_t{10});
+        reject(direct+10, uint16_t{31}); // No room for both pointer words.
+        reject(user+40, uint16_t{27});    // Final buffer exceeds the EUD.
+        reject(images+2, uint16_t{56});  // Last eight-word image exceeds it too.
+        reject(images, uint16_t{28});    // Direct image straddles the EUD boundary.
+        reject(buffers, uint16_t{48});   // Constant buffer marker is required.
+        reject(images+2, uint16_t{36});  // Images overlap in extended storage.
+        reject(buffers, uint16_t{0x801c}); // Direct buffer overlaps the pointer.
+        reject(buffers, uint16_t{0x8024}); // Buffer overlaps the first extended image.
+
+        // Register a fresh relative header through the actual relocation path.
+        // Its EUD has one T# followed by one three-record float4 descriptor.
+        constexpr uint32_t ph = slot+8192, pc = base+0x700000, eud = pc+256;
+        constexpr uint32_t cb = pc+512, tex = pc+1024, index = pc+2048;
+        constexpr size_t pairs = 184;
+        std::array<uint8_t,pairs+16> shader{};
+        put(shader, 0, 0x34333231u);
+        put(shader, 4, 0x18u);
+        put(shader, 8, uint64_t(user-8));
+        put(shader, 32, uint64_t(pairs-32));
+        put(shader, 64, uint32_t(shader.size()));
+        put(shader, 68, 16u);
+        shader[90] = 1;
+        shader[92] = 2;
+        put(shader, user, uint64_t(direct-user));
+        put(shader, user+8, uint64_t(images-(user+8)));
+        put(shader, user+32, uint64_t(buffers-(user+32)));
+        put(shader, user+40, uint16_t{12});
+        put(shader, user+44, uint16_t{11});
+        put(shader, user+46, uint16_t{1});
+        put(shader, user+52, uint16_t{1});
+        put(shader, direct+10, uint16_t{28});
+        put(shader, images, uint16_t{32});
+        put(shader, buffers, uint16_t{0x8028});
+        put(shader, pairs, 8u);
+        put(shader, pairs+8, 9u);
+        write(ph,shader);
+        write(pc,std::array<uint32_t,4>{0xbf810000});
+        services::ScopedShader registry;
+        check(!registry.create(engine->memory(),slot+32,ph,pc,[](auto...) { return true; }));
+        std::array<uint32_t,12> extended{
+            tex>>8,56u<<20,0,0x90100fac,0,0x700000,0,0, cb,16u<<16,3,0x4dfac};
+        const std::array<uint32_t,12> records{1,2,3,4,5,6,7,8,9,10,11,12};
+        std::array<uint8_t,256> tile{};
+        tile.fill(0x69);
+        write(eud,extended);
+        write(cb,records);
+        write(tex,tile);
+        write(index,std::array<uint16_t,3>{0,1,2});
+        auto observe = [&](uint32_t hi, uint32_t rsrc, uint32_t pointer_hi) {
+            // Stale words 30 and 31 would turn a pointer into a spurious V#.
+            second = make({0xc0047600,8,pc>>8,hi,0,rsrc,
+                           0xc0047600,0x28,eud,pointer_hi,1,0x4dfac,
+                           0xc0002f00,1, 0xc0012600,index,0, 0xc0001300,3,
+                           0xc0017a00,0x20000243,0x400, 0xc0033500,3,0,3,0});
+            auto ranges = capture_resources(*engine,mappings,second,registry);
+            check(ranges.overflow.empty());
+            return ranges.missing;
+        };
+        auto present = [&](uint32_t at) {
+            return std::ranges::find(second.resources,at,&gpu::Resource::address) != second.resources.end();
+        };
+        auto exact = [&](uint32_t at, const auto& expected) {
+            auto it = std::ranges::find(second.resources,at,&gpu::Resource::address);
+            check(it != second.resources.end() && it->bytes.size() == sizeof(expected) &&
+                  !std::memcmp(it->bytes.data(),expected.data(),sizeof(expected)));
+        };
+        check(observe(0,30u<<1,0).empty());
+        check(present(ph) && present(pc) && present(index));
+        exact(eud,extended);
+        exact(cb,records);
+        exact(tex,tile);
+        extended[1] = 130u<<20;
+        extended[3] = 0x90100f2e;
+        write(eud,extended);
+        check(observe(0,30u<<1,0).empty());
+        exact(eud,extended);
+        exact(tex,tile);
+        extended[1] = 56u<<20;
+        extended[3] = 0x90100fac;
+        write(eud,extended);
+        constexpr auto args = index+32;
+        write(args,std::array<uint32_t,5>{3,1,0,0,0});
+        second = make({0xc0047600,8,pc>>8,0,0,30u<<1,
+                       0xc0047600,0x28,eud,0,1,0x4dfac,
+                       0xc0021100,1,args,0, 0xc0012600,index,0, 0xc0001300,3, 0xc0002a00,0,
+                       0xc0032500,0,0,1,0});
+        const auto indirect = capture_resources(*engine,mappings,second,registry);
+        check(indirect.missing.empty() && indirect.overflow.empty() && present(args));
+        exact(eud,extended);
+        exact(tex,tile);
+        check(observe(0x100,30u<<1,0).empty()); // Same address, stale program HI flags.
+        check(!present(eud) && !present(cb) && !present(tex));
+        check(observe(0,29u<<1,0).empty());
+        check(!present(eud) && !present(cb) && !present(tex));
+        // Even when all 32 words are live, the pointer cannot double as a V#.
+        for (auto rsrc : {30u<<1, 1u<<27}) {
+            const auto invalid = observe(0,rsrc,16u<<16);
+            check(invalid.size() == 1 && invalid.front().address == ((uint64_t{16}<<48)|eud) &&
+                  invalid.front().bytes == sizeof(extended));
+            check(!present(eud) && !present(cb) && !present(tex));
+        }
+        extended[8] = cb+1;
+        write(eud,extended);
+        const auto invalid = observe(0,30u<<1,0);
+        check(invalid.size() == 1 && invalid.front().address == cb+1 && invalid.front().bytes == 4);
+        check(!present(cb) && !present(cb+1));
+        exact(eud,extended);
+        exact(tex,tile);
+    }
     std::array<uint8_t, 8> actual{};
     engine->read(label, actual);
     check(std::bit_cast<uint64_t>(actual) == 77 && !engine->began_execution());
