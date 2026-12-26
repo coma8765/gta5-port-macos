@@ -87,6 +87,22 @@ class IndexedPack(unittest.TestCase):
                 if self.fault == "draw" and stage == "fragment":
                     meta["draw"]["index_count"] = 4
                 (pair / (stage + ".json")).write_text(json.dumps(meta))
+        elif cmd[1] == "--indexed-stream-grid":
+            _, _, snapshot, ranges, ordinal, grid = cmd
+            self.assertEqual(snapshot.parent, cwd)
+            self.assertEqual(ranges.parent, cwd)
+            self.assertEqual(grid.name, "grid" + ordinal)
+            grid.mkdir()
+            data = ("compute" + ordinal).encode()
+            (grid / "compute.spv").write_bytes(data)
+            dispatch = dict(segment_address=0x100000004, packet_word_offset=5,
+                            ordinal=int(ordinal), groups=[4, 4, 4], local=[8, 8, 1])
+            dispatch.update(getattr(self, "bad_grid", {}))
+            module = dict(stage="compute", dispatch=dispatch, capture_sha256=self.sha,
+                          spirv_sha256=hashlib.sha256(data).hexdigest())
+            if self.fault in ("capture_sha256", "spirv_sha256"):
+                module[self.fault] = "0" * 64
+            (grid / "compute.json").write_text(json.dumps(module))
         elif cmd[1] == "--target-env":
             _, _, target, spv = cmd
             self.assertEqual(target, "vulkan1.1")
@@ -96,6 +112,12 @@ class IndexedPack(unittest.TestCase):
         else:
             _, spv, stage, metal, abi, *flags = cmd
             self.calls.append("translate " + stage)
+            if stage == "compute":
+                self.assertEqual(flags, [])
+                metal.write_text(stage)
+                abi.write_text(json.dumps(dict(entry_point="compute_main", resources=[],
+                                               local=[] if self.fault == "local" else [32, 1, 1])))
+                return
             extra = ["--simd32-vertex"] if stage == "vertex" else []
             if stage == "fragment" and self.expect_array:
                 extra.append("--indexed-array-image")
@@ -116,6 +138,31 @@ class IndexedPack(unittest.TestCase):
                 path = self.snapshots[self.fault]
                 path.chmod(0o600)
                 path.write_bytes(bytes(path.stat().st_size))
+
+    def test_mixed_stream(self):
+        self.stream()
+        indexed_pack.main(self.argv + ["--grid-count", "2"])
+        self.assertEqual({p.name for p in self.output.iterdir()}, {"grid0", "grid1", "pair0", "pair1"})
+        for ordinal in range(2):
+            grid = self.output / f"grid{ordinal}"
+            manifest = json.loads((grid / "manifest.json").read_bytes())
+            self.assertEqual(set(manifest), {"compute.json", "compute.spv", "compute.metal", "compute.abi.json"})
+            for name, sha in manifest.items():
+                self.assertEqual(indexed_pack.digest(grid / name), sha)
+
+    def test_grid_rollback(self):
+        self.failed(self.argv + ["--grid-count", "1"])
+        self.stream()
+        self.failed(self.argv + ["--grid-count", "-1"])
+        self.assertEqual(self.calls, [])
+        argv = self.argv + ["--grid-count", "1"]
+        for key, value in (("ordinal", False), ("segment_address", 3), ("packet_word_offset", -1),
+                           ("groups", [0, 1, 1]), ("local", [True, 2, 3])):
+            self.bad_grid = {key: value}
+            self.failed(argv)
+        self.bad_grid = {}
+        for self.fault in ("capture_sha256", "spirv_sha256", "local"):
+            self.failed(argv)
 
     def test_stream_success(self):
         self.stream()

@@ -82,6 +82,12 @@ When a set and binding repeats, bind the same buffers in the same order
 at every reflected Metal slot range, supplying byte sizes for each view
 that requests them. Compilation alone cannot authorize execution or writeback.
 
+To package a mixed stream, pass `--grid-count N` alongside the draw
+`--count` and `--ranges`. Grid and draw ordinals are independent.
+Each `gridN` directory has a separate hash manifest. A failed grid
+prevents publication of the whole pack. Preserve queue order from the
+capture when consuming the files.
+
 For indexed pairs pass `--ranges ranges.bin` to `indexed_pack.py`. The
 `--sha256` value is the SHA-256 of the five ASCII bytes `PS5I1`, then
 the frame and the ranges file, each preceded by its unsigned 64-bit

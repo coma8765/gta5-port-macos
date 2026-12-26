@@ -1,4 +1,4 @@
-"""Compile an explicit prefix of indexed draws from one verified PS5S capture."""
+"""Compile indexed draws and optional compute grids from one verified PS5S capture."""
 
 import argparse
 import hashlib
@@ -142,14 +142,53 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
                 array_image(stage, reflection.get("resources", []), abi=True) != array):
             raise ValueError(f"pair{ordinal} {stage} ABI mismatch")
 
-    if {p.name for p in pair.iterdir()} != ARTIFACTS:
-        raise ValueError(f"pair{ordinal} unexpected output files")
-    manifest = {name: digest(artifact(pair / name)) for name in sorted(ARTIFACTS)}
-    (pair / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="ascii")
+    seal(pair, ARTIFACTS)
+
+
+def seal(directory, expected):
+    if {p.name for p in directory.iterdir()} != expected:
+        raise ValueError(f"{directory.name} unexpected output files")
+    manifest = {name: digest(artifact(directory / name)) for name in sorted(expected)}
+    (directory / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="ascii")
+
+
+def grid_size(values):
+    return (isinstance(values, list) and len(values) == 3 and
+            all(type(v) is int and 0 < v <= 0xffffffff for v in values))
+
+
+def build_grid(run, args, snapshot, grid, ordinal, ranges):
+    run(args.first_draw, "--indexed-stream-grid", snapshot, ranges, str(ordinal), grid)
+    if grid.is_symlink() or not grid.is_dir():
+        raise ValueError("invalid grid compiler output directory")
+    spv = artifact(grid / "compute.spv")
+    module = json.loads(artifact(grid / "compute.json").read_bytes())
+    if (not isinstance(module, dict) or module.get("stage") != "compute" or
+            module.get("capture_sha256") != args.sha256 or module.get("spirv_sha256") != digest(spv) or
+            not isinstance(module.get("dispatch"), dict)):
+        raise ValueError("grid metadata mismatch")
+    dispatch = module["dispatch"]
+    address = dispatch.get("segment_address")
+    offset = dispatch.get("packet_word_offset")
+    if (type(address) is not int or not 0 < address < 1 << 48 or address % 4 or
+            type(offset) is not int or not 0 <= offset <= 0xffffffff or
+            type(dispatch.get("ordinal")) is not int or dispatch["ordinal"] != ordinal or
+            not grid_size(dispatch.get("groups")) or not grid_size(dispatch.get("local"))):
+        raise ValueError("grid dispatch mismatch")
+    run(args.spirv_val, "--target-env", "vulkan1.1", spv)
+    abi = grid / "compute.abi.json"
+    run(args.translate_stage, spv, "compute", grid / "compute.metal", abi)
+    reflection = json.loads(artifact(abi).read_bytes())
+    if (not isinstance(reflection, dict) or reflection.get("entry_point") != "compute_main" or
+            not grid_size(reflection.get("local")) or not isinstance(reflection.get("resources"), list)):
+        raise ValueError("grid ABI mismatch")
+    seal(grid, {"compute.json", "compute.spv", "compute.metal", "compute.abi.json"})
 
 
 def pack(args):
-    if args.count <= 0 or not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+    if args.grid_count < 0 or (args.grid_count and args.ranges is None):
+        raise ValueError("grid compilation requires a stream and nonnegative grid count")
+    if args.count < 0 or not (args.count or args.grid_count) or not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
         raise ValueError("expected positive count and lowercase SHA-256")
     for tool in (args.first_draw, args.spirv_val, args.translate_stage):
         if not tool.is_absolute() or not tool.is_file() or not os.access(tool, os.X_OK):
@@ -184,6 +223,8 @@ def pack(args):
 
         for ordinal in range(args.count):
             build_pair(run, args, snapshot, result / f"pair{ordinal}", ordinal, ranges)
+        for ordinal in range(args.grid_count):
+            build_grid(run, args, snapshot, result / f"grid{ordinal}", ordinal, ranges)
         if capture_digest(snapshot, ranges) != args.sha256:
             raise ValueError("capture SHA-256 mismatch after compilation")
         if os.path.lexists(dest):
@@ -200,6 +241,7 @@ def main(argv=None):
                         help="frame SHA-256 or, with --ranges, SHA-256 of PS5I1 followed by "
                              "the frame and ranges, each prefixed by its LE64 byte length")
     parser.add_argument("--count", required=True, type=int)
+    parser.add_argument("--grid-count", type=int, default=0, help="compute dispatch prefix length")
     for flag in ("--first-draw", "--spirv-val", "--translate-stage"):
         parser.add_argument(flag, required=True, type=Path, help="absolute path to trusted host tool")
     args = parser.parse_args(argv)
