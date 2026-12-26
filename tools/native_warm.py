@@ -30,14 +30,18 @@ class StartupText:
         return True
 
     def fallthroughs(self, blocks, lower):
-        # Only a compiled conditional branch may seed new code. A matching
-        # publication bounds the byte interval but supplies no instruction
-        # count, retirement credit, entry permission or branch decision.
+        # A matching publication bounds the byte interval but supplies no
+        # instruction count, retirement credit or proof of control flow.
         rows = []
         for seq in blocks.values():
-            last, _, _, cc = seq[-1]
+            last, _, edges, cc = seq[-1]
             pc = last.address + last.size
-            if cc is None or pc not in self.complete_ends or pc not in self.extents:
+            # Only direct CALL lowering supplies [callee, return PC].
+            # RET still reads and validates the actual guest target.
+            direct_return = last.mnemonic == 'call' and len(edges) == 2 and edges[1] == pc
+            if cc is None and not direct_return:
+                continue
+            if pc not in self.complete_ends or pc not in self.extents:
                 continue
             end = pc + self.extents[pc]
             if pc in self.occupied or end in self.occupied:

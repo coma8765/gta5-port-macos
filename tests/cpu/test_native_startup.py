@@ -208,6 +208,65 @@ class Startup(unittest.TestCase):
         self.assertEqual(self.cli(*extension), after)
         self.assertEqual(self.cli(*self.extended), before)
 
+    def test_static_call_return(self):
+        # CALL targets the existing RET. Only the separately re-decoded
+        # return span may be added, never the trailing NOP in the image.
+        raw = self.root / 'text'
+        call, tail = 'e8fb0f0000', '488b0790'
+        raw.write_bytes(bytes.fromhex(call + tail + '90'))
+        self.evidence([(4096, 1, call), (4101, 3, tail), (8192, 1, 'c3')])
+        before = self.cli(*self.extended)
+        self.assertEqual(entries(before), {4096, 8192})
+        after = self.cli(*self.extended, '--startup-text', '4096', raw)
+        self.assertEqual(entries(after), entries(before) | {4101, 4104})
+        self.assertEqual(spans(after), {**spans(before), 4101: bytes.fromhex(tail)})
+        self.assertIn('m.commit(0x2000ULL, budget - 1)', after)
+        self.assertIn('m.refuse(0x1005ULL, budget - 0)', after)
+        self.assertIn('m.commit(0x1009ULL, budget - 2)', after)
+        self.assertEqual(self.cli(*self.extended), before)
+
+    def test_static_call_requires_return_edge(self):
+        # Corrupt just the lowered edge list while keeping all byte and
+        # boundary proofs valid. A guessed return PC must never suffice.
+        raw = self.root / 'text'
+        raw.write_bytes(bytes.fromhex('e8fb0f000090'))
+        rows = self.evidence([(4096, 1, 'e8fb0f0000'), (4101, 2, '90')])
+        text = native_warm.StartupText('4096', raw)
+        native_warm.hints(self.path, rows, startup=[], text=text)
+        blocks, _, _ = arm_native.inventory(rows, 1)
+        insn, body, edges, cc = blocks[4096][-1]
+        self.assertEqual(edges, [8192, 4101])
+        self.assertEqual(text.fallthroughs(blocks, arm_native.lower),
+                         [dict(pc=4101, hex='90', insns=1, retired=0)])
+        for invalid in ([], [4101], [8192, 4102], [8192, 4101, 4102]):
+            with self.subTest(edges=invalid):
+                blocks[4096][-1] = (insn, body, invalid, cc)
+                self.assertEqual(text.fallthroughs(blocks, arm_native.lower), [])
+
+    def test_static_call_rejections(self):
+        raw = self.root / 'text'
+        extension = [*self.extended, '--startup-text', '4096', raw]
+        call = 'e8fb0f0000'
+        for head, count, tail in [('ffd0', 1, '90'), ('ff10', 1, '90'),
+                                  (call, 2, '90'), (call, 1, '9048'),
+                                  (call, 1, '900f0b'), (call, 1, '90c3')]:
+            with self.subTest(head=head, count=count, tail=tail):
+                raw.write_bytes(bytes.fromhex(head + tail))
+                self.evidence([(4096, count, head), (4096 + len(head)//2, 3, tail)])
+                self.cli(*extension, error=True)
+
+        self.evidence([(4096, 1, call), (4101, 3, '9090')])
+        for data in ('e8fa0f00009090', call + '9091', call + '90'):
+            with self.subTest(data=data):
+                raw.write_bytes(bytes.fromhex(data))
+                self.cli(*extension, error=True)
+
+        raw.write_bytes(bytes.fromhex(call + '909090'))
+        for occupied in (4101, 4102, 4103):
+            with self.subTest(occupied=occupied):
+                self.evidence([(4096, 1, call), (4101, 3, '9090'), (occupied, 1, '90')])
+                self.cli(*extension, error=True)
+
     def test_static_evidence(self):
         raw = self.root / 'text'
         extension = [*self.extended, '--startup-text', '4096', raw]
