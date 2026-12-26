@@ -19,6 +19,11 @@ class InterruptedCommit final : public cpu::Engine {
         cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
             return guest.read(address,bytes);
         }
+        std::optional<bool> compare_snapshot(uint64_t address, std::span<const uint8_t> expected) override {
+            std::vector<uint8_t> live(expected.size());
+            if (read(address,live) != cpu::CopyResult::ok) return std::nullopt;
+            return std::ranges::equal(live,expected);
+        }
         cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
             if (++calls != 3) return guest.write(address,bytes);
             check(guest.write(address,bytes.first(bytes.size()/2)) == cpu::CopyResult::ok);
@@ -256,6 +261,85 @@ int main() try {
         }
         throw std::runtime_error("accepted_invalid_attachment");
     };
+    // A verified zero base may avoid materializing the first triangle.
+    // A full transparent overwrite cancels it, a partial clear must not.
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        InterruptedCommit observed(*engine);
+        ScopedWriteSet journal(observed,mappings,capture,descriptor);
+        ScopedChainState state;
+        auto& target = state.images[image];
+        target.surface = gpu::rgba_tiles(image,129,3);
+        const auto n = target.surface.size;
+        check(n == 2*tile);
+        const std::array<uint8_t,1> changed{0x5a};
+        if (mode == 4) engine->write(image+n-1,changed); // nonzero padding on capture
+        target.original = journal.capture_chain_surface(image,n,&target.zero_base);
+        check(target.zero_base == (mode != 4));
+        ScopedChainTriangle tri{{{{-1,1,0,1},{-1,-3,0,1},{3,1,0,1}}},0xff000000};
+        target.triangle(tri);
+        check(target.deferred.has_value() == (mode != 4));
+        auto guest = [](uint64_t,size_t) -> std::span<const uint8_t> {
+            throw std::logic_error("unexpected_texture_read");
+        };
+        if (mode == 1) {
+            const auto src = state.read(image+n,image,n,guest);
+            check(src[3] == 255 && !target.deferred && !src.back());
+        }
+        std::array<scoped_detail::ScopedEffectVertex,3> corners{};
+        for (unsigned i=0; i<3; ++i) {
+            const float u=i==2, v=i!=0;
+            corners[i]={{2*u-1,1-2*v,mode==2 ? v*2 : 0,1},{0,0,0,0},{u,v}};
+        }
+        std::map<uint32_t,uint32_t> regs{{0x205,0x100024a},{0x204,0x80000},{0x1e0,0x20010001}};
+        scoped_detail::raster_effect_to(corners,{},regs,guest,target.surface,
+            [&](bool clear) { return target.writable(clear); });
+        const auto view = state.read(image+n,image,n,guest);
+        check(!view[3] && view[gpu::guest_surface_offset(target.surface,128,2)+3] == (mode==2 ? 255 : 0));
+        check(view.back() == (mode==4 ? 0x5a : 0));
+        const std::vector<uint8_t> result(view.begin(),view.end());
+        if (mode == 3) journal.stage(label,block.first(8));
+        state.stage(journal);
+        if (mode == 3) {
+            engine->write(image+n-1,changed);
+            fails("stale_scoped_write_target",[&] { journal.commit(); });
+            check(!observed.calls());
+        } else {
+            check(journal.size()==1 && journal.bytes()==n);
+            journal.commit();
+            std::vector<uint8_t> actual(n);
+            engine->read(image,actual);
+            check(actual==result && observed.calls()==(mode==0 ? 0u : 1u));
+        }
+        engine->write(image,std::vector<uint8_t>(n));
+    }
+    {
+        InterruptedCommit observed(*engine);
+        ScopedWriteSet journal(observed,mappings,capture,descriptor);
+        bool zero{};
+        journal.capture_chain_surface(image,tile,&zero);
+        check(zero);
+        journal.stage_unchanged_zero(image);
+        fails("scoped_write_input_alias",[&] { journal.stage(image+4,block.first(4)); });
+    }
+    {
+        // A skipped write must not be rolled back. A real publication
+        // from a compressed zero base must restore every byte on failure.
+        InterruptedCommit observed(*engine);
+        ScopedWriteSet journal(observed,mappings,capture,descriptor);
+        bool zero{};
+        journal.capture_chain_surface(image,tile,&zero);
+        check(zero);
+        journal.stage_unchanged_zero(image);
+        journal.stage(label,block.first(8));
+        journal.stage(label+8,block.first(8));
+        journal.capture_chain_surface(image+tile,tile,&zero);
+        check(zero);
+        journal.stage_owned_chain_surface(image+tile,std::vector<uint8_t>(tile,0xfe));
+        fails("scoped_write_failed",[&] { journal.commit(); });
+        std::vector<uint8_t> restored(2*tile);
+        engine->read(image,restored);
+        check(observed.calls()==6 && std::ranges::all_of(restored,[](auto b){return !b;}));
+    }
     // Chained draws share a budget across all distinct tiled attachments.
     {
         ScopedWriteSet journal(*engine, mappings, capture, descriptor);

@@ -46,7 +46,30 @@ class ScopedWriteSet {
     std::map<uint64_t, CapturedSurface> captured;
     size_t captured_bytes{};
 
+    // Read-only storage shared by forwarded zero images and rollback.
+    static std::span<const uint8_t> zero_surface(size_t n) {
+        if (n > (64u << 20)) throw std::runtime_error("invalid_scoped_attachment");
+        static const auto zeros = std::make_unique<uint8_t[]>(64u << 20);
+        return {zeros.get(), n};
+    }
+    // A null owned snapshot denotes an exact all-zero comparison including
+    // padding. Use a small hot prefix for the engine's checked comparisons.
+    bool matches_zero(uint64_t address, size_t n) const {
+        static const auto zeros = std::make_unique<uint8_t[]>(1u << 20);
+        const std::span<const uint8_t> block{zeros.get(), 1u << 20};
+        while (n) {
+            const auto part = block.first(std::min(n, block.size()));
+            if (!engine.memory().compare_snapshot(address, part).value_or(false)) return false;
+            address += part.size();
+            n -= part.size();
+        }
+        return true;
+    }
+    bool unchanged(const Write& w) const {
+        return w.owned && surfaces[w.offset].pending.empty();
+    }
     std::span<const uint8_t> snapshot(const Write& w) const {
+        if (w.owned && !surfaces[w.offset].original) return zero_surface(w.size);
         if (w.owned) return {surfaces[w.offset].original.get(), w.size};
         return std::span(original).subspan(w.offset, w.size);
     }
@@ -266,20 +289,37 @@ public:
     // Retain the first checked read as the immutable stale/rollback image.
     // The renderer borrows it only to initialize the private output. All
     // alias checks still run when the finished surface is staged.
-    std::span<const uint8_t> capture_chain_surface(uint64_t address, size_t n) {
+    std::span<const uint8_t> capture_chain_surface(uint64_t address, size_t n, bool* zero = nullptr) {
         begin();
         if (!n || n > (64u << 20) - attachment_bytes - captured_bytes ||
             address % 65536 || n % 65536 || captured.contains(address))
             throw std::runtime_error("invalid_scoped_attachment");
         check_target(address, n);
-        auto data = std::make_unique_for_overwrite<uint8_t[]>(n);
-        if (engine.memory().read(address, {data.get(), n}) != cpu::CopyResult::ok)
-            throw std::runtime_error("unreadable_scoped_write_target");
-        std::span<const uint8_t> result{data.get(), n};
+        std::unique_ptr<uint8_t[]> data;
+        std::span<const uint8_t> result;
+        if (zero) *zero = matches_zero(address, n);
+        if (zero && *zero) result = zero_surface(n);
+        else {
+            data = std::make_unique_for_overwrite<uint8_t[]>(n);
+            if (engine.memory().read(address, {data.get(), n}) != cpu::CopyResult::ok)
+                throw std::runtime_error("unreadable_scoped_write_target");
+            result = {data.get(), n};
+        }
         captured.emplace(address, CapturedSurface{n, std::move(data)});
         captured_bytes += n;
         closed = false;
         return result;
+    }
+    // Retain command, alias, and budget checks even when publication is
+    // redundant. An empty owned output is legal only for this exact case.
+    void stage_unchanged_zero(uint64_t address) {
+        const auto it = captured.find(address);
+        if (it == captured.end() || it->second.data) {
+            closed = true;
+            throw std::runtime_error("invalid_scoped_attachment");
+        }
+        std::vector<uint8_t> empty;
+        stage_surface(address, zero_surface(it->second.bytes), &empty);
     }
     // Multiple offscreen passes may share the same aggregate image budget.
     // Each distinct allocation is published just once after forwarding.
@@ -326,6 +366,10 @@ public:
             check_target(w.address, w.size);
             // Stream the stale-image check through bounded scratch. No
             // write is attempted until every snapshot has compared equal.
+            if (unchanged(w)) {
+                if (!matches_zero(w.address, w.size)) throw std::runtime_error("stale_scoped_write_target");
+                continue;
+            }
             const auto before = snapshot(w);
             if (w.owned) {
                 if (const auto match = memory.compare_snapshot(w.address, before)) {
@@ -345,6 +389,7 @@ public:
         try {
             for (const auto& w : writes) {
                 ++attempted;
+                if (unchanged(w)) continue;
                 if (memory.write(w.address, output(w)) != cpu::CopyResult::ok)
                     throw std::runtime_error("scoped_write_failed");
             }
@@ -352,6 +397,7 @@ public:
             bool restored = true;
             while (attempted) {
                 const auto& w = writes[--attempted];
+                if (unchanged(w)) continue;
                 try {
                     if (memory.write(w.address, snapshot(w)) != cpu::CopyResult::ok)
                         restored = false;

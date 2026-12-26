@@ -8,8 +8,15 @@
 #include "services/scoped_shader.hpp"
 #include <cmath>
 #include <map>
+#include <optional>
 
 namespace ps5::runtime::live_profile {
+inline void validate_scoped_triangle(const ScopedChainTriangle& triangle) {
+    for (const auto& p : triangle.position)
+        if (!(p[3] == 1 && p[2] >= 0 && p[2] <= 1 && std::abs(p[0]) <= 16 && std::abs(p[1]) <= 16))
+            throw std::runtime_error("unsupported_scoped_triangle_clip");
+}
+
 // One triangle, one sample, flat color, no blending or depth. Use the
 // viewport's pixel centers and the top-left fill rule in fixed point.
 // The original tiled padding and uncovered texels must survive the draw.
@@ -19,12 +26,11 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
     if (surface != gpu::rgba_tiles(surface.address, surface.width, surface.height) ||
         (first ? (!pixels.empty() || original.size() != surface.size) : pixels.size() != surface.size))
         throw std::runtime_error("invalid_scoped_triangle_surface");
+    validate_scoped_triangle(triangle);
     struct Point { int64_t x, y; };
     Point v[3];
     for (unsigned i = 0; i < 3; ++i) {
         const auto& p = triangle.position[i];
-        if (!(p[3] == 1 && p[2] >= 0 && p[2] <= 1 && std::abs(p[0]) <= 16 && std::abs(p[1]) <= 16))
-            throw std::runtime_error("unsupported_scoped_triangle_clip");
         v[i] = {std::llround((1.0 + p[0]) * surface.width * 128),
                 std::llround((1.0 - p[1]) * surface.height * 128)};
     }
@@ -126,26 +132,67 @@ struct ScopedChainState {
     uint32_t render_handle{}, render_index{};
     size_t remaining = gpu::max_submission_bytes;
     size_t tables{};
-    struct Image { gpu::TiledSurface surface; std::vector<uint8_t> pixels; };
+    struct Image {
+        gpu::TiledSurface surface{};
+        std::vector<uint8_t> pixels;
+        std::span<const uint8_t> original;
+        bool zero_base{};
+        std::optional<ScopedChainTriangle> deferred;
+
+        // A first flat primitive can be overwritten before anyone samples
+        // it. A read, blend or partial overwrite must see its exact pixels.
+        void materialize() {
+            if (!deferred) return;
+            raster_scoped_triangle(*deferred, surface, pixels, original);
+            deferred.reset();
+        }
+        void triangle(const ScopedChainTriangle& value) {
+            if (pixels.empty() && !deferred && zero_base) {
+                validate_scoped_triangle(value);
+                if (value.rgba) deferred = value;
+                return;
+            }
+            materialize();
+            raster_scoped_triangle(value, surface, pixels, pixels.empty() ? original : std::span<const uint8_t>{});
+        }
+        std::span<uint8_t> writable(bool clear) {
+            if (clear && pixels.empty() && zero_base) {
+                deferred.reset();
+                return {};
+            }
+            materialize();
+            if (pixels.empty()) pixels.assign(original.begin(), original.end());
+            return pixels;
+        }
+    };
     std::map<uint64_t, Image> images;
     size_t bytes{};
     // A consumer can sample a prior pass, never a partially forwarded
     // range or the allocation it is rendering into.
-    auto read(uint64_t target, uint64_t at, size_t n, auto&& guest) const {
+    auto read(uint64_t target, uint64_t at, size_t n, auto&& guest) {
         if (!at || !n || at > UINT64_MAX - n)
             throw std::runtime_error("invalid_scoped_chain_input");
-        for (const auto& [base, prior] : images) {
-            if (at >= base + prior.pixels.size() || at + n <= base) continue;
-            if (target == base || at < base || n > prior.pixels.size() - (at-base))
+        for (auto& [base, prior] : images) {
+            const auto size = prior.pixels.empty() ? prior.original.size() : prior.pixels.size();
+            if (at >= base + size || at + n <= base) continue;
+            if (target == base || at < base || n > size - (at-base))
                 throw std::runtime_error("scoped_chain_input_alias");
-            const auto begin = prior.pixels.begin() + (at-base);
+            prior.materialize();
+            const auto source = prior.pixels.empty() ? prior.original : std::span<const uint8_t>(prior.pixels);
+            const auto begin = source.begin() + (at-base);
             return decltype(guest(at, n))(begin, begin + n);
         }
         return guest(at, n);
     }
     void stage(ScopedWriteSet& journal) {
-        for (auto& [address,image] : images)
-            journal.stage_owned_chain_surface(address, std::move(image.pixels));
+        for (auto& [address,image] : images) {
+            image.materialize();
+            if (image.pixels.empty() && image.zero_base) journal.stage_unchanged_zero(address);
+            else {
+                if (image.pixels.empty()) image.pixels.assign(image.original.begin(), image.original.end());
+                journal.stage_owned_chain_surface(address, std::move(image.pixels));
+            }
+        }
         bytes = 0;
         images.clear();
     }
@@ -236,12 +283,11 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     const auto vs = program(0xc8), ps = program(8);
     auto& image = state.images[address];
-    std::span<const uint8_t> original;
-    if (image.pixels.empty()) {
+    if (image.original.empty()) {
         require(surface.size <= (64u << 20) - state.bytes);
         state.bytes += surface.size;
         image.surface = surface;
-        original = journal.capture_chain_surface(address, surface.size);
+        image.original = journal.capture_chain_surface(address, surface.size, &image.zero_base);
     }
     require(image.surface == surface);
     if (get(sh,0x8b) == 0x30004) {
@@ -250,9 +296,8 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
                 get(sh,0xb) == 4 && get(sh,0x8c) == get(sh,0xc) && get(sh,0x8d) == get(sh,0xd));
         const auto base = (uint64_t(get(sh,0x8c)) << 4) | (uint64_t(get(sh,0x8d) & 0xfff) << 36);
         const auto data = input(base, uint64_t(get(sh,0x8d) >> 12) << 4);
-        raster_scoped_triangle(run_scoped_chain_shader(vs, ps, data, base), surface, image.pixels, original);
+        image.triangle(run_scoped_chain_shader(vs, ps, data, base));
     } else {
-        if (!original.empty()) image.pixels.assign(original.begin(), original.end());
         // Each shader load consumes its input before the next one.
         // Borrow prior private tile data until the draw finishes. Guest
         // reads retain their checked copy until the next guest load.
@@ -264,7 +309,7 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         auto read = [&](uint64_t at, size_t bytes) {
             return state.read(address, at, bytes, guest);
         };
-        stage_chain_effect(cx, sh, uc, vs, ps, read, surface, image.pixels);
+        stage_chain_effect(cx, sh, uc, vs, ps, read, surface, [&](bool clear) { return image.writable(clear); });
     }
     state.last_target = address;
 }
