@@ -329,6 +329,74 @@ void scalar_paths() {
     }
 }
 
+void fixed_reads() {
+    constexpr auto slot = data+8184;
+    for (bool alias : {false,true}) for (uint64_t input : {0x1234567887654321ull,0x8877665544332211ull}) {
+        auto s = seed(12);
+        put(s,slot,input);
+        s.r[7] = alias ? slot : data+1024;
+        s.r[8] = ~input;
+        // Read the old value, store through RDI, then read both halves again.
+        auto expected = s;
+        expected.r[0] = input;
+        put(expected,s.r[7],s.r[8]);
+        expected.r[2] = word(expected,slot+4,4);
+        expected.lo[8][0] = word(expected,slot,4);
+        expected.lo[8][1] = 0;
+        expected.modified = 1u<<8;
+        put(expected,s.r[6],expected.lo[8][0]);
+        expected.r[9] = word(expected,data+4093);
+        expected.pc += 128;
+        expected.retired = 11;
+        expected.blocks = 4;
+        for (unsigned cut = 0; cut <= 11; ++cut) compare(offset,s,{.budget=cut});
+        for (unsigned n = 1; n <= 4; ++n) compare(offset,s,{.cancel_at=n});
+        for (Run cfg : {Run{.stop=s.pc+64},Run{.service=s.pc+32},Run{.mutate=true},
+                        Run{.fence=data+8},Run{.fence=data+4100},Run{.protect=true},Run{}})
+            compare(offset,s,cfg);
+        auto changed = s;
+        offset(changed,{.protect=true});
+        if (alias) {
+            require(changed.pc==s.pc+39 && changed.retired==3 && changed.r[0]==input &&
+                    changed.page==s.page && changed.lo[8][0]==word(s,data+4088) &&
+                    !changed.lo[8][1] && changed.modified==0x100,"protected store lost fixed read");
+        } else {
+            require(changed==expected,"mixed readable pages rejected fixed load");
+        }
+        changed = s;
+        offset(changed,{.fence=data+4100});
+        require(changed.pc==s.pc+32 && changed.retired==2 && changed.r[0]==s.r[0] &&
+                changed.modified==0x100 && changed.lo[8][0]==word(s,data+4088),
+                "fenced fixed load lost pending scalar");
+        changed = s;
+        const auto stats = offset(changed,{});
+        require(changed==expected && stats.regions==1 && stats.steps==11 && stats.blocks==4,
+                "fixed reads missed alias or permission restoration");
+    }
+
+    const auto s = seed(13);
+    auto crossing = s;
+    compare(offset,s,{.fence=data+4100});
+    offset(crossing,{.fence=data+4100});
+    require(crossing.pc==s.pc+32 && crossing.retired==2 && crossing.r[9]==s.r[9],
+            "crossing read bypassed second-page fence");
+    // Reuse the same address after rollback with a new backing and rights.
+    unsigned iteration = 0;
+    for (unsigned permissions : {6u,0u,5u,2u,4u,6u,6u}) {
+        Run cfg{.extra_permissions=permissions,.extra_value=0xfedcba9876543200ull + ++iteration};
+        if (iteration==6) cfg.fence = data+8193;
+        compare(offset,s,cfg);
+        auto result = s;
+        offset(result,cfg);
+        const bool readable = !cfg.fence && (permissions==4 || permissions==6);
+        require(result.pc==s.pc+(readable ? 128 : 96) && result.retired==(readable ? 8 : 6) &&
+                result.r[3]==(readable ? cfg.extra_value : s.r[3]) &&
+                result.r[1]==word(s,data+4092,4) && result.r[9]==word(s,data+4094) &&
+                result.lo[8][0]==word(s,slot) && result.modified==0x100 && result.page==s.page,
+                "fixed read used a stale, executable or denied mapping");
+    }
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -379,6 +447,7 @@ int main() try {
     exercise(offset);
     offset_paths();
     scalar_paths();
+    fixed_reads();
     std::printf("%u ordinary/graph comparisons\n",checks);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_graph %s\n",e.what());

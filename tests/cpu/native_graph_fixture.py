@@ -9,6 +9,14 @@ from native_graph import Graph, Block
 
 
 BASE = 0x100000
+DATA = 0x200000
+
+
+def rip(slot, offset, opcode, target):
+    end = BASE + slot*256 + offset + len(bytes.fromhex(opcode)) + 4
+    return opcode + (target-end).to_bytes(4, 'little', signed=True).hex()
+
+
 # Each fixture occupies one 256-byte slot. Gaps are unmapped in the block table.
 PROGRAMS = [
     # CALL a diamond, spilling via RBP. The [rsi] write may alias either
@@ -87,6 +95,18 @@ PROGRAMS = [
      (128, 'c5ba58d3 f7c201000000 7414 c57b1003 c57a114710 eb29'),
      (160, 'ffc0 eb1c'),
      (192, 'c578134708 eb19')],
+    # RDI can overwrite a fixed operand. Keep the first XMM8 value
+    # pending until a later VMOVSS supersedes it or a check declines.
+    [(0, rip(12, 0, 'c57b1005', DATA+4088) + ' eb16'),
+     (32, rip(12, 32, '488b05', DATA+8184) + ' 4c8907 eb14'),
+     (64, rip(12, 64, '8b15', DATA+8188) + rip(12, 70, 'c57a1005', DATA+8184) + ' eb10'),
+     (96, 'c5791306 ' + rip(12, 100, '4c8b0d', DATA+4093) + ' eb13')],
+    # A crossing read needs both pages. The final operand uses a
+    # separate mapping that can be revoked or replaced between runs.
+    [(0, rip(13, 0, '8b0d', DATA+4092) + ' eb18'),
+     (32, rip(13, 32, '4c8b0d', DATA+4094) + ' eb17'),
+     (64, rip(13, 64, 'c57b1005', DATA+8184) + ' eb16'),
+     (96, rip(13, 96, '488b1d', DATA+8192) + ' eb17')],
 ]
 
 
@@ -154,8 +174,13 @@ def generate(folder):
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
                 raise ValueError('missing scalar forwarding in graph fixture')
-        elif marker in output:
-            raise ValueError('scalar forwarding in control dispatcher')
+            for j, targets in [(12, [4088, 8184, 8188, 8184]), (13, [4092, 8184, 8192])]:
+                body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+                if (body.count('m.fixed_read(') != len(targets) or
+                        any(body.count(f'm.fixed_read(0x{DATA+t:x}ULL)') != targets.count(t) for t in targets)):
+                    raise ValueError('unexpected fixed read selection')
+        elif marker in output or 'm.fixed_read(' in output:
+            raise ValueError('offset optimization in control dispatcher')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(
             '#define PS5_ARM_OFFSET_STATS 1\n'
