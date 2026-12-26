@@ -591,6 +591,8 @@ void indexed_buffer_acquire() {
         words.insert(words.begin()+20, context.begin(), context.end());
         words[20] = header;
         reject(words);
+        words[24] = 0; // An empty SH/UC list cannot restore context either.
+        reject(words);
     }
     auto empty_gap = stream;
     empty_gap.insert(empty_gap.begin()+22, empty.begin(), empty.end());

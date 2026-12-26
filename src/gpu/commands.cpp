@@ -130,9 +130,10 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables) try {
         if ((cx_or_sh || p.opcode == 0x64) && (input.words[p.offset] & 0xff))
             throw Error{"unsupported_table", p.offset};
         // AnyPS5 Pm4::Validate and ReadIndirectRegisters allow an aligned
-        // backing address with zero pairs. The allocator can leave an empty
-        // CX list between passes. It references no bytes, even at nonzero VA.
-        if (tables == RegisterTables::indexed && input.words[p.offset] == 0xc0039f00 &&
+        // backing address with zero pairs in all three banks. Such lists
+        // reference no bytes and cannot establish a new shader binding.
+        if (tables == RegisterTables::indexed && (cx_or_sh || p.opcode == 0x64) &&
+            p.payload.size() == 4 &&
             !(p.payload[0] & 3) && p.payload[2] == 0x80000000 && !p.payload[3]) continue;
         validate(p, memory, budget);
     }
@@ -451,10 +452,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 pending.reset();
                 continue;
             }
-            if (header == 0xc0039f00 && p.pairs.empty()) {
-                // Consume the same single context-restore slot as a populated
-                // CX list. Never bridge a second restore or a flush/acquire gap.
-                if (previous == BufferLaunch::grid) launch = BufferLaunch::context;
+            if ((header == 0xc0039f00 || header == 0xc0036300 || header == 0xc0036400) &&
+                p.pairs.empty()) {
+                // Only CX consumes a context-restore slot. Empty SH/UC lists
+                // cannot bridge a grid/flush gap or arm a shader launch.
+                if (header == 0xc0039f00 && previous == BufferLaunch::grid) launch = BufferLaunch::context;
                 continue;
             }
             if (p.opcode != 0x76 && p.pairs.empty()) throw Error{"unsupported_operation", p.offset};
