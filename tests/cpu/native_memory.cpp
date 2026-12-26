@@ -48,6 +48,37 @@ void boundaries() {
     }
 }
 
+// Instantiate the same constant widths the generated program uses. Exercise
+// a single-page grant, a clipped grant and a stale grant at identical offsets.
+template<unsigned Width>
+void fixed_width() {
+    constexpr auto limit = uint64_t{1} << 47;
+    constexpr auto last = limit - page;
+    FexMemory m;
+    FexMemory::Window w;
+    auto* bytes = m.map(last, 2 * page, 6);
+    auto test = [&](uint64_t a, uint8_t* want) {
+        check(w.access<false>(m, a, Width) == want, "constant read extent");
+        check(w.access<true>(m, a, Width) == want, "constant write extent");
+    };
+    check(w.access<true>(m, last, 1) == bytes, "clipped grant");
+    test(last - 1, nullptr);
+    test(UINT64_MAX, nullptr);
+    test(limit, nullptr);
+    if constexpr (Width && Width <= page) {
+        test(limit - Width, bytes + (page - Width));
+        test(limit - Width + 1, nullptr);
+        m.protect(last, page, 4);
+        check(!w.access<true>(m, last, Width), "stale constant write");
+        check(w.access<false>(m, last, Width) == bytes, "constant read after protection");
+        m.fence_gpu_pages(std::array<GpuWriteRange, 1>{{{limit - 1, 1}}});
+        test(last, nullptr);
+        m.release_gpu_pages();
+    } else {
+        test(last, nullptr);
+    }
+}
+
 void revocation() {
     FexMemory m;
     FexMemory::Window a, b;
@@ -235,6 +266,15 @@ void measure_index(const char* label, unsigned stride) {
 
 int main(int argc, char** argv) {
     boundaries();
+    fixed_width<0>();
+    fixed_width<1>();
+    fixed_width<4>();
+    fixed_width<8>();
+    fixed_width<16>();
+    fixed_width<32>();
+    fixed_width<page>();
+    fixed_width<page + 1>();
+    fixed_width<UINT32_MAX>();
     revocation();
     differential();
     indexed_windows();

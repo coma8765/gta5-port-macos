@@ -90,11 +90,20 @@ public:
         uint8_t* host{};
         uint64_t grant{}; // The high bit narrows this grant to reads.
         uint8_t* refill(FexMemory&, uint64_t, unsigned, bool);
+        [[gnu::always_inline]] bool fits(unsigned width) const {
+#ifdef PS5_ARM_PAGE_EXTENT
+            // Only after an epoch match. Every refill grants complete 4 KiB
+            // pages, even for a partial access ending at the guest limit.
+            // Keep the original comparison for widths unknown to the compiler.
+            if (__builtin_constant_p(width) && width <= page) return true;
+#endif
+            return width <= size;
+        }
         template<bool Write>
         [[gnu::always_inline]] uint8_t* hit(const FexMemory& memory, uint64_t address, unsigned width) const {
             const auto offset = address - start;
             if ((Write ? grant : grant & ~read_only) == memory.data_epoch &&
-                width && width <= size && offset <= size - width)
+                width && fits(width) && offset <= size - width)
                 return host + offset;
             return nullptr;
         }
