@@ -16,6 +16,7 @@
 #include "gpu/indexed_unorm_array.hpp"
 #include "gpu/indexed_small_texture.hpp"
 #include "gpu/indexed_data_image.hpp"
+#include "gpu/indexed_r16_mip.hpp"
 #include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_user_data.hpp"
@@ -583,6 +584,16 @@ class Snapshotter {
         }
     }
 
+    void compute_image_input(std::span<const Word,8> d, bool writable) {
+        if (((d[1]>>20)&511) == 13 && gpu::indexed_r16_mip_control(d[3])) {
+            gpu::IndexedR16Mip layout;
+            try { layout = gpu::indexed_r16_mip(d); }
+            catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
+            fetch(layout.address,layout.bytes,Source::color_plane);
+        } else if (!writable) compute_sample(d);
+        else if (d[3]==0xd1b003ac || d[3]==0x9000022c) capture_destination(d);
+    }
+
     void sampled_input(std::span<const Word,8> d, Word bank) {
         if (bank != 0x240 && gpu::indexed_small_texture_control(d[3])) {
             gpu::IndexedUnormArrayLayout layout;
@@ -634,11 +645,8 @@ class Snapshotter {
         }
         for (auto offset : layout.images) {
             const auto d = Words(table).subspan(offset,8);
-            if (bank==0x240) {
-                if (std::ranges::find(layout.rw_images,offset)==layout.rw_images.end())
-                    compute_sample(d.first<8>());
-                else if (d[3]==0xd1b003ac || d[3]==0x9000022c) capture_destination(d.first<8>());
-            }
+            if (bank==0x240)
+                compute_image_input(d.first<8>(),std::ranges::find(layout.rw_images,offset)!=layout.rw_images.end());
             sampled_input(d.first<8>(), bank);
         }
     }
@@ -779,8 +787,7 @@ class Snapshotter {
                         const auto& rw = it->second.direct_rw_images;
                         if (slot+8>compute_words) continue;
                         if (auto d=at<8>(state.sh,0x240+slot)) {
-                            if (std::ranges::find(rw,slot)==rw.end()) compute_sample(*d);
-                            else if ((*d)[3]==0xd1b003ac || (*d)[3]==0x9000022c) capture_destination(*d);
+                            compute_image_input(*d,std::ranges::find(rw,slot)!=rw.end());
                         }
                     }
                 }
