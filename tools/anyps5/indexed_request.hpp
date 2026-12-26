@@ -216,7 +216,7 @@ std::optional<GridActivity> fragment_activity(const ResourceCapture& resources,
 
     // resolve_indexed_stage_resources walks images by ABI slot, even
     // when the compiler reflects the bindings in a different order.
-    std::array<std::span<const Word>,3> groups{};
+    std::array<std::span<const Word>,4> groups{};
     size_t offset = 0;
     bool sampler = false;
     for (const auto& b : result.bindings) {
@@ -225,7 +225,7 @@ std::optional<GridActivity> fragment_activity(const ResourceCapture& resources,
             sampler = true;
         }
         if (b.role != DescriptorRole::GuestImages) continue;
-        const size_t group = b.binding == 68 ? 0 : b.binding == 69 ? 1 : b.binding == 72 ? 2 : 3;
+        const size_t group = b.binding == 68 ? 0 : b.binding == 69 ? 1 : b.binding == 72 ? 2 : b.binding == 75 ? 3 : 4;
         if (b.descriptorSet || !b.count || group >= groups.size() || !groups[group].empty()) return {};
         groups[group] = std::span(proof->images).subspan(offset,b.count);
         offset += b.count;

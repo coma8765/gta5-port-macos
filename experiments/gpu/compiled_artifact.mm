@@ -2853,6 +2853,7 @@ struct IndexedStage {
     // assigns independent Metal texture and sampler slot namespaces.
     std::vector<Word> texture_slots;
     std::vector<uint64_t> sampler_masks;
+    std::vector<bool> unsigned_textures;
     Word sampler_base{};
     bool sampled_only{};
     id<MTLFunction> function;
@@ -2971,8 +2972,8 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             fail("indexed_translation_abi");
         std::set<Word> consumed;
         std::array<bool,128> used_textures{};
-        std::array<Word,3> image_base{};
-        auto image_group = [](Word slot) { return slot == 72 ? 2 : slot == 69 ? 1 : 0; };
+        std::array<Word,4> image_base{};
+        auto image_group = [](Word slot) { return slot == 75 ? 3 : slot == 72 ? 2 : slot == 69 ? 1 : 0; };
         for (id item in array(abi[@"resources"],16)) {
             auto b = object(item);
             const auto slot = word(b[@"binding"]);
@@ -2991,7 +2992,8 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                     fail("indexed_translation_slot");
             } else if (it->kind == CompiledBindingKind::sampled_image) {
                 NSString* shape = slot == 72 ? @"3d" : slot == 69 ? @"2d_array" : @"2d";
-                if (![shape isEqual:b[@"shape"]] || ![@"float" isEqual:b[@"sample_scalar"]] ||
+                NSString* scalar = slot == 75 ? @"uint" : @"float";
+                if (![shape isEqual:b[@"shape"]] || ![scalar isEqual:b[@"sample_scalar"]] ||
                     index >= used_textures.size() || it->count > used_textures.size()-index)
                     fail("indexed_texture_slot");
                 for (Word i=0; i<it->count; ++i)
@@ -3002,12 +3004,13 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                 result.sampler_base = index;
             }
         }
-        for (Word slot : {68u,69u,72u}) {
+        for (Word slot : {68u,69u,72u,75u}) {
             auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
             if (it == module.bindings.end()) continue;
             for (Word i=0; i<it->count; ++i) {
                 result.texture_slots.push_back(image_base[image_group(slot)]+i);
                 result.sampler_masks.push_back(it->image_samplers[i]);
+                result.unsigned_textures.push_back(slot == 75);
             }
         }
     }
@@ -3054,6 +3057,7 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     case IndexedSurfaceFormat::rgba32_float: format = MTLPixelFormatRGBA32Float; break;
     case IndexedSurfaceFormat::r8_unorm: format = MTLPixelFormatR8Unorm; break;
     case IndexedSurfaceFormat::r32_float: format = MTLPixelFormatR32Float; break;
+    case IndexedSurfaceFormat::rg16_unorm: format = MTLPixelFormatRG16Unorm; break;
     case IndexedSurfaceFormat::rg16_float: format = MTLPixelFormatRG16Float; break;
     }
     auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:s.width height:s.height mipmapped:NO];
@@ -3315,7 +3319,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 }
                 const auto& d = ps.resources.images[i];
                 auto texture = indexed_sampled_uma(device,d,memory,mipmapped);
-                if (!texture || texture.pixelFormat == MTLPixelFormatR8Uint || (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
+                if (!texture || (texture.pixelFormat == MTLPixelFormatR8Uint) != ps.unsigned_textures[i] ||
+                    (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
                     fail("indexed_texture_shape");
                 textures.push_back(texture);
                 for (size_t j=0; j<ps.resources.samplers.size(); ++j) {
@@ -3443,9 +3448,11 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         const uint64_t mask = target.format == IndexedSurfaceFormat::r8_unorm ? UINT8_MAX :
             target.format == IndexedSurfaceFormat::rgba32_float ? UINT64_MAX :
             target.format == IndexedSurfaceFormat::rgba16_float ? 0xffffffffffffull :
-            (target.format == IndexedSurfaceFormat::rg16_float ||
+            (target.format == IndexedSurfaceFormat::rg16_unorm ||
+             target.format == IndexedSurfaceFormat::rg16_float ||
              target.format == IndexedSurfaceFormat::rg11b10_float) ? UINT32_MAX :
-            target.format == IndexedSurfaceFormat::bgra8_unorm ? 0xffffff : 0x3fffffff;
+            (target.format == IndexedSurfaceFormat::bgra8_unorm ||
+             target.format == IndexedSurfaceFormat::bgra8_srgb) ? 0xffffff : 0x3fffffff;
         for (size_t i=0; i<pixels.size() && colors.size()<256; i+=stride) {
             std::array<uint64_t,2> value{};
             std::memcpy(value.data(),pixels.data()+i,stride);
