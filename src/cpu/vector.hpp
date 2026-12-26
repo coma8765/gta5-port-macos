@@ -327,7 +327,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool float_convert = map == 1 && wide && opcode == 0x5b && (pp == 0 || pp == 2);
     const bool float_binary = map == 1 && !pp &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || (wide && (opcode == 0x5f || opcode == 0xc2)));
-    const bool float_and_not = map == 1 && pp <= 1 && opcode == 0x55;
+    const bool packed_and_not = map == 1 &&
+        ((pp == 1 && opcode == 0xdf) || (pp <= 1 && opcode == 0x55));
     const bool float_xor = map == 1 && pp <= 1 && opcode == 0x57;
     const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;
     const bool aligned_integer_move = map == 1 && pp == 1 && (opcode == 0x6f || opcode == 0x7f);
@@ -421,13 +422,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool broadcast_half = map == 2 && (opcode == 0x1a || opcode == 0x5a);
     if (broadcast_half && (pp != 1 || w || !wide || direct || lhs)) return {};
     const bool reciprocal = map == 1 && !pp && opcode == 0x53;
-    // VPMASKMOVD shares VMASKMOVPS per-dword fault suppression.
-    const bool mask_move = map == 2 && pp == 1 &&
-        (opcode == 0x2c || opcode == 0x2e || (!w && (opcode == 0x8c || opcode == 0x8e)));
-    if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
+    // VMASKMOVPS/PD encode lane width in the opcode, VPMASKMOVD/Q in W.
+    const bool mask_float = map == 2 && pp == 1 && opcode >= 0x2c && opcode <= 0x2f;
+    const bool mask_move = mask_float || (map == 2 && pp == 1 && (opcode == 0x8c || opcode == 0x8e));
+    if ((reciprocal && lhs) || (mask_move && direct) || (mask_float && w)) return {};
     if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !truncate_sd && !scoped_convert &&
-        !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
+        !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
         !minmax && !multiply_low && !horizontal_add && !unpack_low_ps && !variable_shift && !shared_shift &&
@@ -642,7 +643,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::xor_bits; // VXORPS/VXORPD register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
     } else if (equal_dwords) {
         kind = Kind::equal;
-    } else if (float_and_not || (map == 1 && pp == 1 && opcode == 0xdf && !wide && direct)) {
+    } else if (packed_and_not) {
         kind = Kind::and_not;
     } else if (shared_shift) {
         kind = opcode == 0xf2 ? Kind::shift_left : Kind::shift_right;
@@ -781,17 +782,19 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             return {0, address, aligned_integer_move ? "unaligned_vmovdqa" : "unaligned_vmovaps"};
         if (mask_move) {
             Vector mask{};
-            const bool store = opcode == 0x2e || opcode == 0x8e;
+            const bool store = opcode & 2;
+            const unsigned stride = (w || (opcode & 1)) ? 8 : 4;
+            auto enabled = [&](unsigned offset) { return mask[(offset + stride) / 4 - 1] >> 31; };
             if (!read(UC_X86_REG_YMM0 + lhs, mask) ||
                 (store && !read(UC_X86_REG_YMM0 + reg, value))) return {};
             // Never touch disabled lanes. Preflight every enabled store
             // before publishing any byte, including on write-only pages.
             auto bytes = std::span(reinterpret_cast<uint8_t*>(value.data()), length);
-            for (unsigned i = 0; i < length / 4; ++i) {
-                if (!(mask[i] >> 31)) continue;
-                const auto lane = address + i * 4;
+            for (unsigned offset = 0; offset < length; offset += stride) {
+                if (!enabled(offset)) continue;
+                const auto lane = address + offset;
                 const auto status = lane < address ? CopyResult::overflow :
-                    store ? memory.probe_write(lane, 4) : memory.read(lane, bytes.subspan(i * 4, 4));
+                    store ? memory.probe_write(lane, stride) : memory.read(lane, bytes.subspan(offset, stride));
                 if (status != CopyResult::ok) {
                     const bool denied = status == CopyResult::protected_access;
                     return {0, lane, store ? (denied ? "write_protected" : "write_unmapped") :
@@ -799,8 +802,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 }
             }
             if (store) {
-                for (unsigned i = 0; i < length / 4; ++i)
-                    if ((mask[i] >> 31) && memory.write(address + i * 4, bytes.subspan(i * 4, 4)) != CopyResult::ok)
+                for (unsigned offset = 0; offset < length; offset += stride)
+                    if (enabled(offset) && memory.write(address + offset, bytes.subspan(offset, stride)) != CopyResult::ok)
                         return {};
             } else if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
             return {next};

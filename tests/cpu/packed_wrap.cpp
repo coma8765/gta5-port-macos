@@ -14,7 +14,7 @@ using namespace ps5::cpu;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t code = 0x190000, data = code + 8192, end = data + 4096;
+constexpr uint64_t code = 0x190000, data = code + 12288, end = data + 4096;
 using Bytes = std::array<uint8_t, 32>;
 enum class Source { reg, memory, crossing };
 
@@ -97,10 +97,11 @@ void dword_products(Engine& cpu, uint64_t& pc, bool wide, Source form) {
     using Dwords = std::array<uint32_t, 8>;
     constexpr Dwords left{UINT32_MAX,2,0x80000000,4,5,6,7,8};
     constexpr Dwords right{UINT32_MAX,3,5,7,11,13,17,19};
-    Dwords low{}, sums{};
+    Dwords low{}, sums{}, and_not{};
     std::array<uint64_t, 4> even{};
     for (unsigned i = 0; i < (wide ? 8 : 4); ++i) {
         low[i] = left[i] * right[i];
+        and_not[i] = ~left[i] & right[i];
         if (!(i & 1)) even[i / 2] = uint64_t(left[i]) * right[i];
         // VPHADDD packs adjacent sums independently in each 128-bit half.
         const auto& source = i & 2 ? right : left;
@@ -115,6 +116,7 @@ void dword_products(Engine& cpu, uint64_t& pc, bool wide, Source form) {
     run(0x40, low);
     run(0xf4, even);
     run(0x02, sums);
+    run(0xdf, and_not);
 
     // VPMULDQ sign-extends only even dwords. Include results outside int32_t.
     using Signed = std::array<int32_t, 8>;
@@ -163,6 +165,60 @@ void compare(Engine& cpu, uint64_t pc, bool wide, Source form) {
           std::bit_cast<Bytes>(gt));
 }
 
+enum class MaskCase { partial, disabled, unmapped, split };
+
+void masked_qwords(Engine& cpu, uint64_t& pc, bool wide, bool integer, bool store, MaskCase mode) {
+    using Lanes = std::array<uint64_t, 4>;
+    constexpr Lanes input{0x1234567800000001, 2, 0xabcdef0100000003, 4};
+    constexpr Lanes prior{11, 22, 33, 44};
+    constexpr uint64_t sign = 1ull << 63;
+    const unsigned count = wide ? 4 : 2;
+    const bool fault = mode == MaskCase::unmapped || mode == MaskCase::split;
+    const auto bad = end - (mode == MaskCase::split ? 4 : 0);
+    const auto address = mode == MaskCase::disabled ? end : bad - 8 * (count - 1);
+    Lanes mask{}, loaded{}, backing = prior;
+    // The low dword's sign is deliberately opposite to the qword's sign.
+    mask.fill(0x7fffffff80000000ull);
+    if (!wide) mask[2] = sign;
+    if (mode != MaskCase::disabled) {
+        for (unsigned i = 0; i < count - 1; i += 2) {
+            mask[i] = sign;
+            const auto index = 5 - count + i;
+            loaded[i] = prior[index];
+            if (store && !fault) backing[index] = input[i];
+        }
+        if (fault) mask[count - 1] = sign;
+    }
+    const uint8_t control = (integer ? 0xe9 : 0x69) | (wide ? 4 : 0);
+    const uint8_t opcode = (integer ? 0x8c : 0x2d) + (store ? 2 : 0);
+    const uint8_t bytes[]{
+        0xc5, 0xfe, 0x6f, 0x17,        // vmovdqu ymm2, [rdi]
+        0xc5, 0xfe, 0x6f, 0x5f, 32,    // vmovdqu ymm3, [rdi+32]
+        0xc4, 0xe2, control, opcode, uint8_t(store ? 0x1c : 0x14), 0x10, // [rax+rdx], mask2
+        0xc5, 0xfe, 0x7f, 0x57, 64, 0xcc
+    };
+    cpu.write(pc, bytes);
+    cpu.write(data, std::bit_cast<Bytes>(mask));
+    cpu.write(data + 32, std::bit_cast<Bytes>(input));
+    cpu.write(end - 32, std::bit_cast<Bytes>(prior));
+    const auto id = cpu.create({.rip=pc, .rax=address - 3, .rdi=data, .rdx=3});
+    const auto result = cpu.run(id, 8, std::chrono::steady_clock::now() + 3s);
+    Bytes memory{}, output{};
+    cpu.read(end - 32, memory);
+    cpu.read(data + 64, output);
+    const bool ok = fault
+        ? result.reason == Reason::fault && result.state.rip == pc + 9 && result.fault_address == bad &&
+          result.detail == (store ? "write_unmapped" : "read_unmapped")
+        : result.reason == Reason::service && result.trap_pc == pc + sizeof(bytes) - 1 &&
+          std::bit_cast<Lanes>(output) == (store ? mask : loaded);
+    if (!ok || std::bit_cast<Lanes>(memory) != backing) {
+        std::fprintf(stderr, "masked op=%x wide=%d mode=%d %s rip=%llx\n",
+                     opcode, wide, int(mode), result.detail.c_str(), result.state.rip);
+        throw std::runtime_error("masked qword access");
+    }
+    pc += 32;
+}
+
 void pack_mask(Engine& cpu) {
     using Dwords = std::array<int32_t, 8>;
     constexpr uint8_t program[]{
@@ -191,6 +247,10 @@ int main(int argc, char** argv) try {
     pack_mask(*cpu);
     auto pc = code + 64;
     for (bool wide : {true, false}) {
+        for (bool integer : {true, false})
+            for (bool store : {false, true})
+                for (auto mode : {MaskCase::partial, MaskCase::disabled, MaskCase::unmapped, MaskCase::split})
+                    masked_qwords(*cpu, pc, wide, integer, store, mode);
         for (auto form : {Source::reg, Source::memory, Source::crossing}) {
             compare(*cpu, pc, wide, form);
             pc += 144;
