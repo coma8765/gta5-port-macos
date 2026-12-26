@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 import native_graph
+import native_graph_emit
 
 BASE = 0x100000
 
@@ -60,6 +61,21 @@ class GraphTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 list(arm.emit(blocks, spans, set(), graphs=[unsafe]))
+
+    def test_sparse_graph_bank(self):
+        # CALL and RET touch RSP. The callee reads a high-register SIB,
+        # writes EBP by reference and divides EDX:EAX by R9D. Include
+        # the continuation's partial-register source and destination.
+        blocks, spans = inventory([(0, 'e80b000000 0fb6cf c3'),
+                                   (16, '4f8b7cc200 c5fa2cec 41f7f1 c3')])
+        graph, = choose(blocks, spans, [0, 16, 5, None]*4)
+        used = {0, 1, 2, 3, 4, 5, 8, 9, 10, 15}
+        for mode in ({}, {'stack': True}, {'offsets': {}}):
+            lines = list(native_graph_emit.emit(graph, blocks, arm.bind, arm.lower, arm.fuse, **mode))
+            for r in range(16):
+                self.assertEqual(lines.count(f'  regs[{r}] = m.r[{r}];'), int(r in used))
+                self.assertEqual(lines.count(f'    m.r[{r}] = regs[{r}];'), int(r in used))
+        self.assertEqual(list(native_graph_emit._registers(['write(regs, i);'])), list(range(16)))
 
     def test_branch(self):
         blocks, spans = inventory([(0, '7502 eb02 eb00 ffe0')])

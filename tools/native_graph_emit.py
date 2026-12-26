@@ -1,6 +1,19 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
 from fex_regions_aot import literal
-from native_region import local
+from native_region import GPR, local
+
+
+def _registers(lines):
+    # Inspect the final lowered graph, including fused guards, stack
+    # refreshes, implicit outputs and helper references. Any nonliteral
+    # access or escape of the local bank requires the full snapshot.
+    text = '\n'.join(lines)
+    used = sorted(set(map(int, GPR.findall(text))))
+    if any(r >= 16 for r in used):
+        raise ValueError('invalid graph register')
+    if 'regs' in GPR.sub('', text):
+        return range(16)
+    return used
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
@@ -41,14 +54,20 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
         yield f'    if (m.pc == {literal(pc)}) {{ {ordinary(pc)} }}'
     yield '    return;'
     yield '  }'
-    # Every ingress initializes the same local bank. A join can see
-    # different dirty registers on each predecessor, including back edges.
-    yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
+    # Every root, join and side exit shares the union of referenced GPRs.
+    # Include read-only uses so writes through references need no special case.
+    body = list(_body(graph, blocks, bind, lower, fuse, ordinary, stack, offsets, slots, ranges, carry))
+    used = _registers(body)
+    yield '  [[maybe_unused]] uint64_t regs[16];'
+    for r in used:
+        yield f'  regs[{r}] = m.r[{r}];'
     yield '  uint32_t flags = m.flags;'
     yield '  uint16_t loaded = 0;'
     yield '  uint64_t left = m.left, count = 0;'
     yield '  auto save = [&](uint64_t pc, bool fault=false) __attribute__((always_inline)) {'
-    yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
+    for r in used:
+        yield f'    m.r[{r}] = regs[{r}];'
+    yield '    m.flags = flags;'
     yield '    m.modified |= loaded;'
     yield '    if (m.links && count) {'
     yield '      ++m.links->regions; m.links->region_blocks += count;'
@@ -57,6 +76,16 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     yield '    m.blocks += count;'
     yield '    if (fault) m.refuse(pc, left); else m.commit(pc, left);'
     yield '  };'
+    yield from body
+    yield '}'
+    for pc in roots:
+        yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{ [[clang::musttail]] return {name}(m); }}'
+
+
+def _body(graph, blocks, bind, lower, fuse, ordinary, stack, offsets, slots, ranges, carry):
+    nodes = graph.nodes
+    if stack or offsets is not None:
+        import graph_grants
     # The checked pointer is live only between compatible nodes. Every
     # external ingress and incompatible internal edge goes through P.
     refresh = set(graph.roots)
@@ -150,6 +179,3 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                     yield '    '+jump(out[0])
             yield '  }'
         yield '}'
-    yield '}'
-    for pc in roots:
-        yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{ [[clang::musttail]] return {name}(m); }}'
