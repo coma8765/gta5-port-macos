@@ -63,7 +63,7 @@ CompiledModule module_for(const Words& users, Word count, bool vertex) {
 }
 
 void reject(const CompiledModule& module, const IndexedDrawStep& draw, std::span<const Snapshot> memory,
-            std::string_view reason, const IndexedPixelLayout* layout = nullptr,
+            std::string_view reason, const IndexedDescriptorLayout* layout = nullptr,
             std::span<const std::array<Word,4>> derived = {},
             const std::vector<bool>& image_active = {}, const std::vector<bool>& sampler_active = {}) {
     try {
@@ -116,6 +116,120 @@ void storage() {
     invalid([](auto&,auto& b){ b.guest_descriptor[4] = 0; }, "indexed_descriptor_mismatch");
     invalid([](auto&,auto& b){ b.guest_descriptor[7] ^= 1; }, "indexed_descriptor_mismatch");
     invalid([](auto& m,auto& b){ auto other = b; m.bindings.push_back(other); }, "invalid_indexed_storage_layout");
+}
+
+void vertex_table() {
+    // Generated stage with array fetches, an extended V# group and two
+    // trailing fetch pointers. Header indices are relative to the user bank.
+    constexpr Address table = base + 4096;
+    constexpr Word count = 9;
+    Words users;
+    for (Word i = 0; i < 3; ++i)
+        users.insert(users.end(), {0x61000 + i*256, 7u<<20, 0, 0xd0900204, 0, 0x700000, 0, 0});
+    users.insert(users.end(), {Word(table), Word(table>>32)});
+    auto m = module_for(users, 0, true);
+    users.insert(users.end(), {0x1000, 1, 0x2000, 1});
+    const auto draw = draw_for(users, true);
+    Words eud{0x65000, 7u<<20, 0, 0xd0900204, 0, 0x700000, 0, 0};
+    IndexedDescriptorLayout layout{24, 8+count*4, {}, {0}, {}, {}, {0,8,16}, {}};
+    for (Word i = 0; i < count; ++i) {
+        layout.buffers.push_back(Word(eud.size()));
+        eud.insert(eud.end(), {32*i, high, 2, 0x4dfac});
+    }
+    auto& storage = m.bindings.front();
+    storage.count = count;
+    storage.guest_descriptor.assign(eud.begin()+8,eud.end());
+    storage.guest_descriptor[3] = 0; // Reflected scalar load.
+    storage.buffer_extent.assign(count,16);
+    storage.buffer_read_bound.resize(count);
+    storage.buffer_written.resize(count);
+    storage.buffer_atomic.resize(count);
+    m.shader_data_dwords += (count+3)/4;
+    m.push_constants.resize(m.shader_data_dwords*4);
+    auto& images = m.bindings.emplace_back();
+    images.binding = 4;
+    images.role = CompiledBindingRole::guest_images;
+    images.kind = CompiledBindingKind::sampled_image;
+    images.image_shape = 2;
+    images.count = 4;
+    images.image_samplers.assign(4,0);
+    images.guest_descriptor.assign(eud.begin(),eud.begin()+8);
+    images.guest_descriptor.insert(images.guest_descriptor.end(),users.begin(),users.begin()+24);
+    std::array<uint8_t, count*32> bytes{};
+    const std::array memory{Snapshot{table,{reinterpret_cast<const uint8_t*>(eud.data()),eud.size()*4}},
+                            Snapshot{base,bytes}};
+    const auto resolved = resolve_indexed_stage_resources(m,draw,memory,&layout);
+    check(resolved.buffers.size() == count && resolved.images.size() == 4 && resolved.samplers.empty());
+    for (Word i = 0; i < count; ++i)
+        check(resolved.buffers[i].bytes.data() == bytes.data()+32*i && resolved.buffers[i].bytes.size() == 32);
+    for (Word i = 0; i < 4; ++i)
+        check(resolved.images[i][0] == (i ? users[(i-1)*8] : eud[0]));
+
+    // Reflection may list array bindings before 2D. Preserve the stage ABI
+    // order regardless of reflection order and consume each Sharp only once.
+    auto mixed = m;
+    mixed.bindings.back().count = 3;
+    mixed.bindings.back().image_samplers.pop_back();
+    mixed.bindings.back().guest_descriptor.erase(mixed.bindings.back().guest_descriptor.begin(),
+                                                  mixed.bindings.back().guest_descriptor.begin()+8);
+    auto& image = mixed.bindings.emplace_back();
+    image.binding = 3;
+    image.role = CompiledBindingRole::guest_images;
+    image.kind = CompiledBindingKind::sampled_image;
+    image.image_shape = image.count = 1;
+    image.image_samplers = {0};
+    eud[3] = 0x90900204;
+    image.guest_descriptor.assign(eud.begin(),eud.begin()+8);
+    const auto ordered = resolve_indexed_stage_resources(mixed,draw,memory,&layout);
+    check(ordered.images.size() == 4 && ordered.images[0][0] == eud[0] && ordered.images[1][0] == users[0]);
+    reject(m,draw,memory,"indexed_descriptor_mismatch",&layout);
+    eud[3] = 0xd0900204;
+    reject(m,draw,memory,"invalid_indexed_binding_count");
+    reject(m,draw,memory,"invalid_indexed_stage_activity",&layout,{},{true,true,true,true},{});
+    auto bad = layout;
+    bad.pointer = 23;
+    reject(m,draw,memory,"invalid_indexed_vertex_layout",&bad);
+    bad = layout;
+    bad.rw_buffers.push_back(8);
+    reject(m,draw,memory,"invalid_indexed_vertex_layout",&bad);
+    bad = layout;
+    bad.direct_images.back() = 17; // aliases the EUD pointer
+    reject(m,draw,memory,"invalid_indexed_vertex_layout",&bad);
+    bad = layout;
+    bad.images.clear();
+    reject(m,draw,memory,"indexed_descriptor_mismatch",&bad);
+    bad = layout;
+    bad.pointer = 26; // fetch words are absent from the reflected payload
+    reject(m,draw,memory,"invalid_indexed_vertex_layout",&bad);
+    auto short_table = memory;
+    short_table[0].data = memory[0].data.first(memory[0].data.size()-1);
+    reject(m,draw,short_table,"missing_range",&layout);
+    auto broken = m;
+    broken.bindings.back().binding = 7;
+    broken.bindings.back().image_shape = 4;
+    reject(broken,draw,memory,"invalid_indexed_image_layout",&layout);
+    broken = m;
+    broken.bindings.back().binding = 69;
+    reject(broken,draw,memory,"invalid_indexed_image_layout",&layout);
+    broken = m;
+    broken.bindings.front().buffer_atomic.back() = true;
+    reject(broken,draw,memory,"indexed_storage_write",&layout);
+    broken = m;
+    broken.bindings.front().guest_descriptor[4] = 0;
+    reject(broken,draw,memory,"indexed_descriptor_mismatch",&layout);
+    broken = m;
+    broken.bindings.back().image_samplers[0] = 1;
+    reject(broken,draw,memory,"missing_indexed_sampling_pair",&layout);
+    auto& sampler = broken.bindings.emplace_back();
+    sampler.binding = 57;
+    sampler.role = CompiledBindingRole::guest_samplers;
+    sampler.kind = CompiledBindingKind::sampler;
+    sampler.count = 1;
+    const std::array<Word,4> constant{0x92,0xfff000,0x05000000,0};
+    sampler.guest_descriptor.assign(constant.begin(),constant.end());
+    reject(broken,draw,memory,"indexed_descriptor_mismatch",&layout);
+    const auto sampled = resolve_indexed_stage_resources(broken,draw,memory,&layout,{&constant,1});
+    check(sampled.samplers.size() == 1 && sampled.samplers.front() == constant);
 }
 
 void sampling() {
@@ -745,6 +859,7 @@ void extended_sampling() {
 
 int main() {
     storage();
+    vertex_table();
     sampling();
     unsigned_fetch();
     volume_binding();

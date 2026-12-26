@@ -28,11 +28,11 @@ struct IndexedStageResources {
 };
 
 // The caller verifies the compiled module against its captured program and
-// reflected Metal ABI. Optional pixel metadata must belong to that registered
+// reflected Metal ABI. Optional descriptor metadata must belong to that registered
 // program. Derived samplers require separate proof from the bound shader.
 inline IndexedStageResources resolve_indexed_stage_resources(
         const CompiledModule& module, const IndexedDrawStep& draw, std::span<const Snapshot> snapshots,
-        const IndexedPixelLayout* layout = nullptr,
+        const IndexedDescriptorLayout* layout = nullptr,
         std::span<const std::array<Word,4>> derived_samplers = {},
         const std::vector<bool>& image_active = {}, const std::vector<bool>& sampler_active = {}) {
     const auto at = draw.indices.draw_offset;
@@ -56,24 +56,35 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             "indexed_stage_entry_mismatch");
 
     const auto users = graphics_users(draw, vertex);
-    require(!vertex || (!layout && derived_samplers.empty()), "unsupported_indexed_stage_abi");
+    // RuntimeAbi::BindingNumber: Main starts at 0, Fragment at 65.
+    // Only a caller-verified vertex header can authorize extended resources.
+    const Word group = vertex ? 0 : 65;
+    const bool vertex_eud = vertex && layout;
+    require(!vertex || vertex_eud || derived_samplers.empty(), "unsupported_indexed_stage_abi");
+    if (vertex_eud)
+        require(users.first_sgpr == 8 && !(layout->pointer % 2) &&
+                layout->rw_buffers.empty() && layout->direct_rw_buffers.empty() &&
+                layout->rw_images.empty() && layout->direct_rw_images.empty(), "invalid_indexed_vertex_layout");
     const CompiledBinding *storage = nullptr, *images = nullptr, *array_image = nullptr, *samplers = nullptr;
     const CompiledBinding *volume_images = nullptr, *uint_images = nullptr, *shader_data = nullptr;
     for (const auto& b : module.bindings) {
         size_t limit = layout ? 8 : users.words.size() / 4;
+        // Slot zero is the push block. Slot 25 is the Metal size table.
+        if (vertex_eud && b.role == CompiledBindingRole::guest_buffers)
+            limit = std::min<size_t>(24, layout->buffers.size() + layout->direct_buffers.size());
         if (layout && b.role == CompiledBindingRole::guest_images) limit = indexed_image_limit;
         if (layout && b.role == CompiledBindingRole::guest_samplers) limit = indexed_sampler_limit;
         require(!b.descriptor_set && b.count && b.count <= limit,
                 "invalid_indexed_binding_count");
         if (b.role == CompiledBindingRole::guest_buffers) {
             require(!storage && b.kind == CompiledBindingKind::storage_buffer &&
-                    b.binding == (vertex ? 0u : 65u) && b.guest_descriptor.size() == b.count * 4 &&
+                    b.binding == group && b.guest_descriptor.size() == b.count * 4 &&
                     b.buffer_extent.size() == b.count && b.buffer_read_bound.size() == b.count &&
                     b.buffer_written.size() == b.count && b.buffer_atomic.size() == b.count &&
                     !b.image_shape && b.image_samplers.empty(), "invalid_indexed_storage_layout");
             storage = &b;
         } else {
-            require(!vertex && b.buffer_extent.empty() && b.buffer_read_bound.empty() &&
+            require((!vertex || vertex_eud) && b.buffer_extent.empty() && b.buffer_read_bound.empty() &&
                     b.buffer_written.empty() && b.buffer_atomic.empty(), "unsupported_indexed_binding");
             if (b.role == CompiledBindingRole::shader_data) {
                 require(mesh_pixel && !shader_data && b.binding == 127 && b.count == 1 &&
@@ -81,21 +92,21 @@ inline IndexedStageResources resolve_indexed_stage_resources(
                         b.image_samplers.empty(), "invalid_indexed_shader_data");
                 shader_data = &b;
             } else if (b.role == CompiledBindingRole::guest_images) {
-                const bool array = b.binding == 69;
-                const bool volume = b.binding == 72;
+                const bool array = b.binding == group + 4;
+                const bool volume = !vertex && b.binding == 72;
                 // AnyPS5 7251c7a8 RuntimeAbi::BindingNumber + DescriptorBindingForImage:
-                // fragment stage 65 + sampled uint 8 + 2D dimension 2.
-                const bool unsigned_2d = b.binding == 75;
+                // stage base + sampled uint 8 + 2D dimension 2.
+                const bool unsigned_2d = !vertex && b.binding == 75;
                 auto& binding = unsigned_2d ? uint_images : volume ? volume_images : array ? array_image : images;
                 require(!binding && b.kind == CompiledBindingKind::sampled_image &&
                         (volume ? b.image_shape == 4 : array ? (layout || b.count == 1) && b.image_shape == 2 :
-                         (b.binding == 68 || unsigned_2d) && b.image_shape == 1) &&
+                         (b.binding == group + 3 || unsigned_2d) && b.image_shape == 1) &&
                         b.guest_descriptor.size() == b.count * 8 &&
                         b.image_samplers.size() == b.count, "invalid_indexed_image_layout");
                 binding = &b;
             } else {
                 require(!samplers && b.role == CompiledBindingRole::guest_samplers &&
-                        b.kind == CompiledBindingKind::sampler && b.binding == 122 &&
+                        b.kind == CompiledBindingKind::sampler && b.binding == group + 57 &&
                         b.guest_descriptor.size() == b.count * 4 && !b.image_shape &&
                         b.image_samplers.empty(), "invalid_indexed_sampler_layout");
                 samplers = &b;
@@ -104,7 +115,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     }
     require(!samplers || images || array_image || volume_images, "missing_indexed_sampling_pair");
     // The caller authenticates both fragment activity arrays. Absent proof
-    // keeps every slot active. Image indices follow binding order 68,69,72,75.
+    // keeps every slot active. Image indices follow stage-relative binding order 3,4,7,10.
     const std::array image_bindings{images, array_image, volume_images, uint_images};
     const bool activity = !image_active.empty() || !sampler_active.empty();
     uint64_t inactive_samplers = 0;
@@ -164,19 +175,22 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     std::ranges::copy(users.words,words.begin());
     std::array<std::optional<Role>,32+indexed_pixel_eud_words> declared{};
     if (layout) {
+        // DescriptorBindingBuilder subtracts userDataBase from reflected
+        // registers. Sharp offsets and the pointer already index words[0].
+        const char* invalid = vertex ? "invalid_indexed_vertex_layout" : "invalid_indexed_pixel_layout";
         const auto p = layout->pointer;
         require(p < 31 && p+2 <= users.words.size() && available[p] && available[p+1] &&
-                layout->words && layout->words <= indexed_pixel_eud_words, "invalid_indexed_pixel_layout");
+                layout->words && layout->words <= indexed_pixel_eud_words, invalid);
         std::array<bool,32+indexed_pixel_eud_words> occupied{};
         occupied[p] = occupied[p+1] = true;
         auto mark = [&](const auto& offsets, Role role, bool extended) {
             const size_t count = extended ? layout->words : users.words.size();
             const size_t width = role == Role::guest_images ? 8 : 4;
             for (Word offset : offsets) {
-                require(offset <= count && width <= count-offset, "invalid_indexed_pixel_layout");
+                require(offset <= count && width <= count-offset, invalid);
                 const size_t first = (extended ? 32 : 0) + offset;
                 for (size_t i = first; i < first+width; ++i)
-                    require(!std::exchange(occupied[i],true), "invalid_indexed_pixel_layout");
+                    require(!std::exchange(occupied[i],true), invalid);
                 declared[first] = role;
             }
         };
@@ -187,7 +201,8 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         mark(layout->buffers,Role::guest_buffers,true);
         mark(layout->samplers,Role::guest_samplers,true);
         const Address address = words[p] | (Address(words[p+1]) << 32);
-        require(address && !(address % 4), "invalid_indexed_pixel_pointer");
+        require(address && !(address % 4),
+                vertex ? "invalid_indexed_vertex_pointer" : "invalid_indexed_pixel_pointer");
         try {
             const auto bytes = resource_range(address, layout->words*4, snapshots);
             std::memcpy(words.data()+32, bytes.data(), bytes.size());
@@ -229,14 +244,14 @@ inline IndexedStageResources resolve_indexed_stage_resources(
 
     IndexedStageResources result;
     // AnyPS5 DescriptorBindingBuilder::Prepare emits one sampler mask for
-    // each image. A declared fetch-only 2D image consumes no sampler.
+    // each image. Fetch-only vertex array loads consume no sampler.
     for (const auto* binding : image_bindings) {
         if (!binding) continue;
         for (Word i = 0; i < binding->count; ++i) {
             const auto mask = binding->image_samplers[i];
             require(samplers || !mask, "missing_indexed_sampling_pair");
             require(mask ? binding != uint_images && !(mask >> samplers->count) :
-                    (layout && binding == images) || binding == uint_images,
+                    (layout && binding == images) || (vertex_eud && binding == array_image) || binding == uint_images,
                     "invalid_indexed_image_sampler");
             if (activity && !image_active[result.images.size()]) {
                 const auto first = binding->guest_descriptor.begin() + 8*i;
@@ -270,7 +285,11 @@ inline IndexedStageResources resolve_indexed_stage_resources(
                 require(std::all_of(first, first+4, [](Word x) { return !x; }),
                         "invalid_indexed_stage_activity");
                 result.samplers.emplace_back();
-            } else result.samplers.push_back(descriptor.template operator()<4>(*samplers, i));
+            } else {
+                const auto sampler = descriptor.template operator()<4>(*samplers, i);
+                require(!vertex || sampler != std::array<Word,4>{}, "invalid_indexed_sampler_layout");
+                result.samplers.push_back(sampler);
+            }
         }
     }
     size_t remaining = max_compiled_draw_bytes;
