@@ -1,5 +1,6 @@
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_small_texture.hpp"
+#include "gpu/indexed_r16_mip.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -21,6 +22,51 @@ constexpr Address base = 0x12000040000;
 Descriptor image(Word width, Word height, Word format, Word control) {
     return {Word(base>>8),Word(base>>40)|(format<<20)|((width-1)<<30),
             ((height-1)<<14)|((width-1)>>2),control,0,0x700000,0,0};
+}
+
+void r16_mip_views() {
+    auto d = image(2048,2048,13,0x90900204);
+    d[5] = 0x7000a0;
+    // Independent byte positions from TextureTiling.cpp's thin 64 KiB
+    // two-byte tail origins and TextureDetile.comp's address bit equations.
+    constexpr size_t starts[]{0x2b0000,0xb0000,0x30000,0x10000,0x8000,0x4000,
+                              0x2000,0x1000,0x800,0x600,0x500};
+    constexpr size_t bytes = 0xab0000;
+    std::vector<bool> occupied(bytes/128);
+    for (Word level=0; level<=10; ++level) {
+        d[3] = 0x90900204u | (level*0x11000);
+        const auto mip = indexed_r16_mip(d);
+        const Word side = 2048u >> level;
+        check(mip.address==base && mip.bytes==bytes && mip.level==level &&
+              mip.width==side && mip.height==side && mip.offset(0,0)==starts[level]);
+        check(indexed_r16_mip(base,level).offset(0,0)==starts[level]);
+        // Every 8x8 cell has one aligned 128-byte slot, even in the tail.
+        for (Word y=0; y<side; y+=8)
+            for (Word x=0; x<side; x+=8) {
+                const auto begin = mip.offset(x,y);
+                check(begin%128==0 && begin<bytes && !occupied[begin/128]);
+                occupied[begin/128] = true;
+                const Word last = std::min(7u,side-1);
+                check(mip.offset(x+last,y+last)==begin+last*18);
+            }
+        reject("invalid_indexed_r16_mip_coordinates",[&]{ mip.offset(side,0); });
+        reject("invalid_indexed_r16_mip_coordinates",[&]{ mip.offset(0,side); });
+    }
+    const auto full = indexed_r16_mip(base,0);
+    check(full.offset(255,127)==starts[0]+65534 && full.offset(256,0)==starts[0]+65536 &&
+          full.offset(0,128)==starts[0]+8*65536 && full.offset(2047,2047)==bytes-2);
+    for (auto [i,bits] : std::array<std::pair<Word,Word>,10>{{
+             {1,1u<<20},{2,1},{3,1},{3,1u<<12},{3,1u<<16},{3,0x11000},
+             {4,1},{5,16},{6,1},{7,1}}}) {
+        auto invalid = d;
+        invalid[i] ^= bits;
+        reject("unsupported_indexed_r16_mip",[&]{ indexed_r16_mip(invalid); });
+    }
+    reject("unsupported_indexed_r16_mip",[&]{ indexed_r16_mip(std::span(d).first(7)); });
+    reject("invalid_indexed_r16_mip",[&]{ indexed_r16_mip(base+256,0); });
+    reject("invalid_indexed_r16_mip",[&]{ indexed_r16_mip(0,0); });
+    reject("invalid_indexed_r16_mip",[&]{ indexed_r16_mip(base,11); });
+    reject("buffer_overflow",[&]{ indexed_r16_mip((Address{1}<<48)-65536,10); });
 }
 
 void small_r8() {
@@ -105,6 +151,7 @@ void exercise(Descriptor d, IndexedDataFormat format, Word pixel, size_t size) {
 }
 
 int main() {
+    r16_mip_views();
     small_r8();
     const auto half = image(257,129,7,0x90900204);
     exercise(half,IndexedDataFormat::r16_unorm,2,4*65536);
