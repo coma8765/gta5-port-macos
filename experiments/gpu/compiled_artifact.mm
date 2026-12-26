@@ -3123,8 +3123,10 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
     };
     if (indexed_unorm_array_control(d[3])) {
         const auto a = indexed_unorm_array(d,memory);
-        return sampled(a.rg ? MTLPixelFormatRG8Unorm : MTLPixelFormatR16Unorm,
-                       a.width,a.height,a.layers,a.width*2,size_t(a.width)*a.height*2,a.linear);
+        const auto format = a.texel_bytes == 1 ? MTLPixelFormatR8Unorm :
+            a.rg ? MTLPixelFormatRG8Unorm : MTLPixelFormatR16Unorm;
+        const size_t row = size_t(a.width)*a.texel_bytes;
+        return sampled(format,a.width,a.height,a.layers,row,row*a.height,a.linear);
     }
     if (d[3] == 0xd0900fac) {
         if (!device.supportsBCTextureCompression) fail("unsupported_indexed_bc7_device");
