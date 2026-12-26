@@ -1,5 +1,6 @@
 #include "services/scoped_map.hpp"
 #include "services/scoped_query.hpp"
+#include "services/batch1.hpp"
 
 using namespace ps5;
 
@@ -16,9 +17,79 @@ struct MapImage {
 void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_map_test_failed");
 }
+
+void memory_types(cpu::Engine& engine) {
+    using namespace services;
+    constexpr auto page = ScopedDirect::page, base = ScopedVm::base, mid = base + page;
+    constexpr uint64_t slot = 0x100000, output = slot + 64;
+    constexpr uint32_t invalid = 0x80020016, denied = 0x8002000d, exhausted = 0x8002000c;
+    engine.map(slot, page, 6);
+    auto& memory = engine.memory();
+    ScopedVm vm;
+    ScopedMap mappings;
+    ScopedDirect direct;
+    engine.write(slot, std::bit_cast<std::array<uint8_t, 8>>(base));
+    check(!vm.reserve(memory, slot, 6*page, 0x10, page));
+    check(!direct.dispatch(scoped_direct_nids[1], memory, {.rdi=6*page, .rdx=3, .rcx=slot}));
+    engine.write(slot, std::bit_cast<std::array<uint8_t, 8>>(base));
+    check(!mappings.map(engine, {.rdi=slot, .rsi=5*page, .rdx=0x32, .rcx=0x10, .r8=page},
+                         [&](auto a, auto n) { return vm.contains(a,n); },
+                         [&](auto a, auto n) { return direct.contains(a,n); }));
+    auto change = [&](uint64_t at, uint64_t size, uint32_t type, uint32_t prot) {
+        return Batch1::mtypeprotect(engine, mappings, direct, {.rdi=at,.rsi=size,.rdx=type,.rcx=prot});
+    };
+    auto verify = [&](uint64_t at, uint64_t size, uint32_t type, uint32_t prot) {
+        using Info = std::array<uint64_t, 9>;
+        const Info expected{at, at+size, page+(at-base), (uint64_t(type)<<32)|prot, 0x12};
+        check(!scoped_virtual_query(memory, {.rdi=at+size-1,.rdx=output,.rcx=sizeof(Info)},
+                                    vm, mappings, direct));
+        std::array<uint8_t, sizeof(Info)> bytes{};
+        engine.read(output, bytes);
+        check(std::bit_cast<Info>(bytes) == expected);
+    };
+    check(!change(UINT64_MAX,0,10,0));
+    check(change(mid,page,10,0x12) == denied);
+    check(change(mid,page,UINT32_MAX,0x12) == invalid && change(mid,page,127,0x12) == invalid);
+    check(change(mid,page,11,0x16) == invalid); // executable protection is never granted
+    check(change(mid,5*page,11,0x12) == exhausted); // unbacked final page
+    auto empty = cpu::unicorn();
+    bool failed = false;
+    try { mappings.mtypeprotect(*empty, direct, mid, 3*page, 11, 0x12); }
+    catch (const std::invalid_argument& e) { failed = std::string_view(e.what()) == "invalid_data_range"; }
+    check(failed && engine.gpu_writable(base,5*page));
+    verify(base,5*page,3,0x33);
+
+    // Round both ends out to pages. The CPU can still write 0x12 memory,
+    // while the GPU can only read it. The adjacent pages keep both writes.
+    check(!change(mid+1,3*page-2,11,0x12));
+    verify(base,page,3,0x33);
+    verify(mid,3*page,11,0x13);
+    verify(mid+3*page,page,3,0x33);
+    check(mappings.mapped_bytes() == 5*page && engine.gpu_readable(base,5*page) &&
+          engine.gpu_writable(base,page) && !engine.gpu_writable(mid,3*page) &&
+          !engine.gpu_writable(mid-1,2) && engine.gpu_writable(mid+3*page,page));
+    std::array<uint8_t,1> byte{42};
+    check(memory.write(mid,byte) == cpu::CopyResult::ok);
+    check(!change(mid,3*page,11,0x11));
+    verify(mid,3*page,11,0x11);
+    byte[0] = 0;
+    check(memory.write(mid,byte) == cpu::CopyResult::protected_access &&
+          memory.read(mid,byte) == cpu::CopyResult::ok && byte[0] == 42 &&
+          engine.gpu_readable(mid,3*page) && !engine.gpu_writable(mid,page));
+    check(!change(mid,3*page,11,0x32) && engine.gpu_writable(mid,3*page));
+    check(!change(mid,3*page,11,0x13) && !engine.gpu_writable(mid,page) &&
+          memory.write(mid,byte) == cpu::CopyResult::ok);
+    check(!mappings.release_direct(engine,direct,3*page,page));
+    check(mappings.mapped_bytes() == 4*page && !engine.gpu_readable(mid+page,page));
+    check(change(mid,3*page,11,0x32) == exhausted && !engine.gpu_writable(mid,page));
+    verify(mid,page,11,0x13);
+    verify(mid+2*page,page,11,0x13);
+}
 }
 
 int main() try {
+    memory_types(*cpu::unicorn());
+    if (cpu::fexcore_primary_available()) memory_types(*cpu::fexcore());
     constexpr uint64_t page = 0x4000, slot = 0x100000, base = 0x9000000000;
     constexpr uint32_t fault = 0x8002000e, invalid = 0x80020016, exhausted = 0x8002000c;
     auto engine = cpu::unicorn();

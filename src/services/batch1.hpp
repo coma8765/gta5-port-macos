@@ -3,6 +3,7 @@
 #include "services/counter.hpp"
 #include "services/fallback_rtc.hpp"
 #include "services/scoped_posix.hpp"
+#include "services/scoped_map.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -28,6 +29,11 @@ struct Batch1 {
     // This profile emulates base PS5 hardware, as in agc.hpp and batch4.hpp.
     static constexpr Id pro_hardware_nid = "yu17wG8L5FI";
     static constexpr bool pro_hardware = false;
+    static constexpr Id mtypeprotect_nid = "9bfdLIyuwCY";
+    static uint32_t mtypeprotect(cpu::Engine& engine, ScopedMap& mappings, const ScopedDirect& direct,
+                                 const Regs& r) {
+        return mappings.mtypeprotect(engine, direct, r.rdi, r.rsi, uint32_t(r.rdx), uint32_t(r.rcx));
+    }
 
     static bool accepts(Id module, Id library, Id nid) noexcept {
         if (module == "libSceRandom.prx" && library == "libSceRandom") {
@@ -92,7 +98,7 @@ struct Batch1 {
                 "W0Hpm2X0uPE", // scePthreadSetprio
                 "1tKyG7RlMJo", // scePthreadGetprio
                 "9lvj5DjHZiA", // sceKernelPollEventFlag
-                "9bfdLIyuwCY", // sceKernelMtypeprotect
+                mtypeprotect_nid, // sceKernelMtypeprotect
                 "Ou3iL1abvng", // __stack_chk_fail
                 "ejekcaNQNq0", // sceKernelGettimeofday
                 "BmMjYxmew1w", // scePthreadCondTimedwait
@@ -325,10 +331,9 @@ struct Batch1 {
             debug.swap(copy);
             return r.rax;
         }
-        if (id == "9bfdLIyuwCY") {
-            if (!r.rsi) return 0;
-            if (int32_t(r.rdx) == 10) return base+13;
-            if (int32_t(r.rdx) < 0 || int32_t(r.rdx) == 127) return invalid;
+        if (id == mtypeprotect_nid) {
+            // The standalone dispatcher has no virtual mapping owner.
+            if (auto error = ScopedMap::mtype_error(r.rsi, uint32_t(r.rdx), uint32_t(r.rcx))) return *error;
             throw std::runtime_error("unsupported_guest_memory_type_change");
         }
         // All scoped input descriptors are read-only. Never proxy positioned writes.
