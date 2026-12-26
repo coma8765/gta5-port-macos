@@ -1,4 +1,9 @@
 #include "gpu/dcc.hpp"
+#include "gpu/indexed_packed_volume.hpp"
+#ifdef CHECK_ANYPS5
+#include "TextureSwizzleEquations.hpp"
+#include <bit>
+#endif
 #include "gpu/indexed_float_planes.hpp"
 #include "gpu/indexed_r8_dcc.hpp"
 #include "gpu/indexed_copy_views.hpp"
@@ -355,6 +360,62 @@ void r8_pixels() {
     reject("unsupported_r8_dcc_target",[&]{ indexed_r8_dcc_target(get); });
 }
 
+void packed_volume() {
+    constexpr Word slot=1, stride=15;
+    std::map<Word,Word> cx{
+        {0x318+stride,Word(color>>8)}, {0x390+slot,Word(color>>40)},
+        {0x31b+stride,32u<<13}, {0x31c+stride,0x10008024}, {0x31d+stride,0},
+        {0x31e + stride,0x180028}, {0x3b0+slot,(31u<<14)|31},
+        {0x3b8+slot,0x4ec6c01f}, {0x325+stride,Word(metadata>>8)}, {0x3a8+slot,Word(metadata>>40)}
+    };
+    const auto get = [&](Word reg) -> std::optional<Word> {
+        if (auto it = cx.find(reg); it != cx.end()) return it->second;
+        return {};
+    };
+    const std::array<Word,8> d{Word(color>>8), Word(color>>40) | (50u<<20) | (3u<<30),
+        7u | (31u<<14),0xa1b00fac,31,0x700000,0x6b0000 | (Word(metadata>>8)<<24),Word(metadata>>16)};
+    auto target = [&] { return indexed_packed_volume_target(get,slot); };
+    const auto v = indexed_packed_volume(d);
+    const auto t = target();
+    for (auto layout : {v,t}) {
+        check(layout.slice.width==32 && layout.slice.height==32 && layout.depth==32);
+        check(layout.ranges.address==color && layout.ranges.bytes==32*65536 &&
+              layout.ranges.key_address==metadata && layout.ranges.key_bytes==8192);
+    }
+    check(v.offset(0,0,1)==65536+2048 && v.offset(0,0,16)==16*65536);
+#ifdef CHECK_ANYPS5
+    const auto eq = AgcDriver::Graphics::FindTextureSwizzleEquation(27,4);
+    check(eq);
+    for (Word z=0; z<32; ++z) for (Word y=0; y<32; ++y) for (Word x=0; x<32; ++x) {
+        Word ref = 0;
+        for (Word bit=0; bit<16; ++bit)
+            ref |= (std::popcount(eq->bits[bit] & (x | (y<<12) | (z<<24))) & 1u)<<bit;
+        check(v.offset(x,y,z)==z*65536+ref);
+    }
+#endif
+    reject("invalid_packed_volume_coordinates",[&]{ v.offset(0,0,32); });
+    reject("unsupported_packed_dcc_image",[&]{ dcc_sampled_layout(d); });
+    reject("unsupported_packed_dcc_target",[&]{ dcc_target_layout_from_cx(get,slot); });
+    for (auto [index,mask] : std::array<std::pair<int,Word>,6>{{
+             {1,1u<<20},{2,1u<<12},{3,1u<<12},{4,1u<<13},{5,16},{6,1u<<22}}}) {
+        auto bad=d;
+        bad[index] ^= mask;
+        reject("unsupported_packed_volume",[&]{ indexed_packed_volume(bad); });
+    }
+    cx[0x31b+stride] = 31u<<13;
+    check(target().ranges.bytes==v.ranges.bytes);
+    for (Word view : {30u<<13,(31u<<13)|1,(31u<<13)|(1u<<26)}) {
+        cx[0x31b+stride]=view;
+        reject("unsupported_packed_volume",target);
+    }
+    cx[0x31b+stride]=32u<<13;
+    cx[0x325+stride]=Word((color+65536)>>8);
+    cx[0x3a8+slot]=Word(color>>40);
+    reject("invalid_dcc_range",target);
+    cx.erase(0x390+slot);
+    reject("missing_dcc_register",target);
+}
+
 void target() {
     constexpr Word slot = 2, stride = 15 * slot;
     std::map<Word,Word> cx{
@@ -506,6 +567,7 @@ int main() {
     sampling();
     rgba16_capture();
     materialization();
+    packed_volume();
     r8_pixels();
     target();
 }

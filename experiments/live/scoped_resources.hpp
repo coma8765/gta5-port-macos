@@ -20,6 +20,7 @@
 #include "gpu/indexed_r16_mip.hpp"
 #include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
+#include "gpu/indexed_packed_volume.hpp"
 #include "gpu/indexed_user_data.hpp"
 #include "gpu/indexed_mip.hpp"
 #include "gpu/indexed_float_planes.hpp"
@@ -371,9 +372,13 @@ class Snapshotter {
     // AnyPS5 TextureTiling.cpp, DescribeSurface and ComputeThickLayout.
     // Only the byte extent is inferred. Selectors do not change allocation
     // size, and capturing a view does not imply renderer format support.
-    void float_planes(std::span<const Word,8> image) {
+    void dcc_image_planes(std::span<const Word,8> image) {
         gpu::DccCaptureRanges ranges;
-        try { ranges = ((image[1] >> 20) & 511) == 77 ? gpu::rgba32_dcc_sample_ranges(image) : gpu::rgba16_dcc_sample_ranges(image); }
+        const auto format = (image[1]>>20)&511;
+        try {
+            ranges = format == 50 ? gpu::indexed_packed_volume(image).ranges :
+                format == 77 ? gpu::rgba32_dcc_sample_ranges(image) : gpu::rgba16_dcc_sample_ranges(image);
+        }
         catch (const gpu::Error&) { return missing((pointer(image)<<8) & 0xffffffffffffull,4); }
         fetch(ranges.key_address,ranges.key_bytes);
         fetch(ranges.address,ranges.bytes,Source::color_plane);
@@ -407,7 +412,7 @@ class Snapshotter {
             return;
         }
         if (image[3] == 0xa1b00fac && (image[6] || image[7]))
-            return float_planes(image.first<8>());
+            return dcc_image_planes(image.first<8>());
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
         const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
         const Word height = 1 + ((image[2] >> 14) & 0x3fff);
@@ -507,7 +512,7 @@ class Snapshotter {
     void sampled_tiles(std::span<const Word,8> image, Word bank) {
         const auto format = (image[1] >> 20) & 511;
         if ((format == 71 || format == 77) && (image[6] || image[7]))
-            return float_planes(image);
+            return dcc_image_planes(image);
         if ((format==23 && image[3]==0x91b0022c) || (format==1 && image[3]==0x91b00204)) {
             gpu::DccCaptureRanges planes;
             try { planes = format==23 ? gpu::rg16_dcc_sample_ranges(image) : gpu::r8_dcc_sample_ranges(image); }
@@ -852,7 +857,8 @@ class Snapshotter {
                 // Require the full declared image before resolving either plane.
                 // Registers outside the live bank and EUD pointers are not descriptors.
                 if ((d[3] == 0xa1b00fac || d[3] == 0x91b00fac) &&
-                    ((d[1] >> 20) & 511) == 71 && i+8 <= bound && !overlaps_pointer(8) &&
+                    (((d[1] >> 20) & 511) == 71 || (d[3] == 0xa1b00fac && ((d[1] >> 20) & 511) == 50)) &&
+                    i+8 <= bound && !overlaps_pointer(8) &&
                     !image_words()) {
                     missing((pointer(d) << 8) & 0xffffffffffffull,4);
                     continue;
@@ -968,7 +974,10 @@ class Snapshotter {
             };
             if (base && info && info->front() && mode && (mode->front() & ~0x1fffu) == 0x4ec6c000) {
                 gpu::DccCaptureRanges ranges;
-                try { ranges = gpu::rgba16_dcc_volume_ranges(read_cx,i); }
+                try {
+                    ranges = info->front() == 0x10008024 ? gpu::indexed_packed_volume_target(read_cx,i).ranges :
+                        gpu::rgba16_dcc_volume_ranges(read_cx,i);
+                }
                 catch (const gpu::Error&) {
                     missing((Address(base->front()) << 8) | (hi ? Address(hi->front() & 255) << 40 : 0),4);
                     continue;

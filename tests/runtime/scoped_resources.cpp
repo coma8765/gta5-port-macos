@@ -523,6 +523,29 @@ int main() try {
 
         }
 
+        {
+            constexpr uint32_t in = base+(1u<<20), out = base+(4u<<20);
+            auto volume = make({0xc0087600,0xc,in>>8,0xc3200000,0x7c007,0xa1b00fac,31,0x700000,
+                                0x6b0000,source_keys>>16, 0xc0016900,0x318,out>>8,
+                                0xc0046900,0x31b,32u<<13,0x10008024,0,0x180028,
+                                0xc0016900,0x325,target_keys>>8,0xc0016900,0x390,0,
+                                0xc0016900,0x3a8,0,0xc0016900,0x3b0,0x7c01f,0xc0016900,0x3b8,0x4ec6c01f,
+                                0xc0012d00,3,2});
+            const auto result = capture_resources(*engine,mappings,volume,shaders);
+            // The two full volumes plus keys exceed the base PS5S limit.
+            check(result.missing.empty() && result.overflow.size()==1 && volume.resources.size()==3);
+            check(result.overflow[0].address==out && result.overflow[0].bytes.size()==32*65536);
+            for (auto [at,size] : std::array<std::pair<uint32_t,size_t>,3>{{
+                     {in,32*65536},{source_keys,8192},{target_keys,8192}}}) {
+                auto it = std::ranges::find(volume.resources,at,&gpu::Resource::address);
+                check(it != volume.resources.end() && it->bytes.size()==size);
+            }
+            auto partial = make({0xc0047600,0xc,in>>8,0xc3200000,0x7c007,0xa1b00fac,
+                                 0xc0012d00,3,2});
+            auto absent = capture_resources(*engine,mappings,partial,shaders);
+            check(absent.missing.size()==1 && absent.missing.front().address==in);
+        }
+
         // The tiled extent can cross a remap boundary. A gap or a
         // non-visible mapping still fails the whole observation.
         constexpr uint32_t split = base + (8u << 20);
