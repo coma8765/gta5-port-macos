@@ -566,12 +566,14 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         if (live_progression) {
             if (limits.fast_live_service_ret) session.enable_fast_service_ret();
             if (limits.profile_live_cpu) session.measure_engine_time(engine_time);
-            // Only extend verified post-submit slices. Startup and scripted runs
-            // retain their original budgets.
+            // Renew only after a verified submission. Whole-launch mode must
+            // already have been admitted by the owner of the startup deadline.
             const auto slice = limits.interactive_loading ? loading_slice :
                 FrameCpuSlice{limits.max_dispatches, limits.timeout};
-            const auto* option = std::getenv("PS5_EXPERIMENT_ARM_CLOCKLESS");
-            const bool clockless = option && std::string_view(option) == "1" && cpu::arm_native_active(engine);
+            const auto* raw = std::getenv("PS5_EXPERIMENT_ARM_CLOCKLESS");
+            const std::string_view option = raw ? raw : "";
+            const bool clockless = (option == "1" || (option == "all" && deadline == Clock::time_point::max())) &&
+                                   cpu::arm_native_active(engine);
             session.set_frame_budget(slice.dispatches, slice.timeout, limits.extended_cpu_after_submission, clockless);
             if (limits.headless_audio) session.enable_headless_audio();
             else if (limits.audio_sink) session.bind_audio(limits.audio_sink);
@@ -754,7 +756,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
     result.stage = "ready";
     auto interrupted = [&] {
         if (limits.cancel.stop_requested()) result.reason = "cancelled";
-        else if (Clock::now() >= deadline)
+        else if (deadline != Clock::time_point::max() && Clock::now() >= deadline)
             result.reason = handoff && !result.in_initializer ? "startup_deadline" : "deadline";
         else if (result.dispatches >= limits.max_dispatches) result.reason = "dispatch_limit";
         else return false;

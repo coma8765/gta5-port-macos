@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ps5::runtime {
@@ -1287,7 +1288,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         result.reason = "prepared";
         return;
     }
-    run_prepared(*engine, startup, result, prep.limits, prep.deadline);
+    const auto* clockless_mode = std::getenv("PS5_EXPERIMENT_ARM_CLOCKLESS");
+    const bool clockless = clockless_mode &&
+        clockless_live_launch(clockless_mode, mode, prep.limits, cpu::arm_native_active(*engine));
+    run_prepared(*engine, startup, result, prep.limits, clockless ? Clock::time_point::max() : prep.deadline);
     if (through == Through::launch)
         report.texture_source_released = result.verified_releases == 1 &&
             engine->gpu_readable(texture_address, texture_size);

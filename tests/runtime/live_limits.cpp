@@ -15,6 +15,53 @@
 
 using namespace ps5::runtime;
 
+void clockless_launch_limits() {
+    using namespace std::chrono_literals;
+    std::stop_source source;
+    Limits ready;
+    ready.timeout = 8s;
+    ready.max_dispatches = 1;
+    ready.cancel = source.get_token();
+    ready.dynamic_agc = ready.upload_slices = ready.preserve_join_time = true;
+    ready.continue_submission = [](const Result&, ps5::cpu::Engine&, std::stop_token) {
+        return SubmissionDisposition::resume;
+    };
+    for (auto mode : live_profile::ordered_modes)
+        if (clockless_live_launch("all", mode, ready, true) != (mode == LiveMode::launch))
+            throw std::logic_error("wrong clockless launch mode");
+    for (auto option : {"", "0", "1", "ALL", "all ", "true"})
+        if (clockless_live_launch(option, LiveMode::launch, ready, true))
+            throw std::logic_error("removed startup deadline without explicit all");
+    if (clockless_live_launch("all", LiveMode::launch, ready, false))
+        throw std::logic_error("removed startup deadline without active ARM execution");
+
+    auto reject = [](const Limits& limits) {
+        if (clockless_live_launch("all", LiveMode::launch, limits, true))
+            throw std::logic_error("accepted incomplete clockless launch limits");
+    };
+    for (auto flag : {&Limits::dynamic_agc, &Limits::upload_slices, &Limits::preserve_join_time}) {
+        auto off = ready;
+        off.*flag = false;
+        reject(off);
+    }
+    for (auto timeout : {7999ms, 8001ms}) {
+        auto off = ready;
+        off.timeout = timeout;
+        reject(off);
+    }
+    auto off = ready;
+    off.max_dispatches = 0;
+    reject(off);
+    off = ready;
+    off.continue_submission = {};
+    reject(off);
+    off = ready;
+    off.cancel = {};
+    reject(off);
+    source.request_stop();
+    reject(ready);
+}
+
 void stepped_frame_limits() {
     using namespace std::chrono_literals;
     constexpr FrameCpuSlice regular{65536, 8s};
@@ -44,6 +91,29 @@ void upload_slices() {
     slices.released(1, 11, {}, end, deadline, start + 1s);
     if (slices.count != 1 || end != 10 || deadline != start + 5s)
         throw std::logic_error("renewed cancelled, expired or skipped release");
+
+    // The second release is one dispatch short of half a slice. Only a
+    // finite slice may renew early on elapsed time, and only before expiry.
+    for (auto lag : {1s, 4s, 5s, 8s, 20s}) {
+        UploadSlices unlimited{100, 8s};
+        unlimited.live_progression = unlimited.preserve_join_time = true;
+        auto timed = unlimited;
+        auto until = Clock::time_point::max(), finite = start + 8s;
+        unsigned limit = 100, bound = 100;
+        unlimited.released(1, 1, {}, limit, until, start);
+        timed.released(1, 1, {}, bound, finite, start);
+        unlimited.released(2, 50, {}, limit, until, start + lag);
+        timed.released(2, 50, {}, bound, finite, start + lag);
+        const bool renew = lag >= 4s && lag < 8s;
+        if (timed.count != (renew ? 3u : 2u) || timed.releases != (lag < 8s ? 2u : 1u) ||
+            bound != (renew ? 150u : 101u) || finite != (renew ? start + lag + 8s : start + 8s))
+            throw std::logic_error("wrong finite upload renewal threshold");
+        if (unlimited.count != 2 || unlimited.releases != 2 || limit != 101 || until != Clock::time_point::max())
+            throw std::logic_error("wall time affected clockless release");
+        unlimited.joined(1, 51, {}, limit, until, start + lag);
+        if (unlimited.count != 3 || limit != 151 || until != Clock::time_point::max())
+            throw std::logic_error("clockless join missed dispatch threshold");
+    }
 
     {
         auto until = Clock::time_point::max();
@@ -581,6 +651,7 @@ int main() {
     gpu_selection();
     cpu_gpu_selection();
     primary_fex_defaults();
+    clockless_launch_limits();
     stepped_frame_limits();
     using namespace ps5::runtime::live_profile;
     PadHold hold;
