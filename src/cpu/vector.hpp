@@ -355,7 +355,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x47 || opcode == 0x45 || (!w && opcode == 0x46));
     const bool shared_shift = map == 1 && pp == 1 && wide && (opcode == 0xd2 || opcode == 0xf2);
     const bool wide_dwords = map == 1 && pp == 1 && wide &&
-        (opcode == 0xfe || opcode == 0xfa || opcode == 0x70);
+        (opcode == 0xfe || opcode == 0xfa);
+    const bool packed_shuffle = map == 1 && opcode == 0x70;
+    if (packed_shuffle && (!pp || lhs)) return {};
+    const bool pack_signed = map == 1 && pp == 1 && (opcode == 0x6b || opcode == 0x63);
     const bool pack_unsigned = map == 1 && pp == 1 && opcode == 0x67;
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
     // VEXTRACTF128 and VEXTRACTI128 copy the same 128 bits without conversion.
@@ -399,7 +402,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VBLENDVPS and VBLENDVPD both consume a full register or m128/m256
     // operand, even when no element is selected by the mask.
     const bool blend_variable = map == 3 && pp == 1 && !w && (opcode == 0x4a || opcode == 0x4b);
-    const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
+    // VBROADCASTF128 and VBROADCASTI128 duplicate the same checked m128 bits.
+    const bool broadcast_half = map == 2 && (opcode == 0x1a || opcode == 0x5a);
+    if (broadcast_half && (pp != 1 || w || !wide || direct || lhs)) return {};
     const bool reciprocal = map == 1 && !pp && opcode == 0x53;
     // VPMASKMOVD shares VMASKMOVPS per-dword fault suppression.
     const bool mask_move = map == 2 && pp == 1 &&
@@ -409,9 +414,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
-        !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
+        !pack_signed && !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
         !add_qwords && !subtract_qwords && !unpack_low_ps && !variable_shift && !shared_shift &&
-        !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
+        !wide_dwords && !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_bytes && !expand_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
@@ -535,15 +540,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::permute_qwords;
     } else if (map == 2 && pp == 1 && wide && direct && opcode == 0x3b) {
         kind = Kind::minimum;
-    } else if (map == 1 && pp == 1 && direct && (opcode == 0x6b || opcode == 0x63)) {
+    } else if (pack_signed) {
         kind = opcode == 0x6b ? Kind::pack_dwords : Kind::pack_words;
     } else if (map == 1 && pp == 1 && direct &&
                ((opcode == 0x71 && ((reg & 7) == 6 || (reg & 7) == 2 || (!wide && (reg & 7) == 4))) ||
                 (opcode == 0x72 && (reg & 7) == 4) ||
                 ((opcode == 0x72 || opcode == 0x73) && ((reg & 7) == 6 || (reg & 7) == 2)))) {
         kind = Kind::shift_words; // Packed immediate shifts: VEX.vvvv is the destination.
-    } else if (broadcast_ps) {
-        kind = Kind::broadcast_lane; // VBROADCASTF128 ymm, m128
+    } else if (broadcast_half) {
+        kind = Kind::broadcast_lane;
         length = 16;
     } else if (broadcast_scalar) {
         if (lhs) return {};
@@ -597,10 +602,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::duplicate_float;
     } else if (blend_dwords) {
         kind = Kind::blend_immediate;
-    } else if (shuffle_ps) {
-        kind = Kind::shuffle; // VPERMILPS immediate, independent 128-bit lanes
-    } else if (map == 1 && pp == 1 && opcode == 0x70 && (wide || direct)) {
-        if (lhs) return {};
+    } else if (shuffle_ps || packed_shuffle) {
         kind = Kind::shuffle;
     } else if (packed_and) {
         kind = Kind::bit_and;
@@ -1209,6 +1211,17 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
         for (unsigned i = 0; i < length / 4; ++i)
             value[i] = (selector & (1u << i)) ? rhs[i] : left[i];
+    } else if (packed_shuffle && pp >= 2) {
+        // VPSHUFHW/LW reorder one half of each lane and copy the other half unchanged.
+        const auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);
+        std::array<uint16_t, 16> result{};
+        const unsigned half = pp == 2 ? 4 : 0;
+        for (unsigned lane = 0; lane < length / 2; lane += 8) {
+            std::copy_n(words.begin() + lane, 8, result.begin() + lane);
+            for (unsigned i = 0; i < 4; ++i)
+                result[lane + half + i] = words[lane + half + ((selector >> (i * 2)) & 3)];
+        }
+        value = std::bit_cast<Vector>(result);
     } else if (kind == Kind::shuffle) {
         for (unsigned lane = 0; lane < length / 4; lane += 4)
             for (unsigned i = 0; i < 4; ++i)
