@@ -332,7 +332,12 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     }
     if (f.scalar) {
         if (!engine || &engine->memory() != &memory) throw std::runtime_error("missing_fallback_context");
-        engine->set_scalar_result(thread, services::fallback_math(f.nid, engine->scalar_args(thread)[0]));
+        uint32_t error{};
+        const auto result = services::fallback_math(f.nid, engine->scalar_args(thread)[0], &error);
+        if (error && (!errno_address || errno_address > UINT64_MAX - 3 ||
+            memory.write(errno_address, std::bit_cast<std::array<uint8_t, 4>>(error)) != cpu::CopyResult::ok))
+            throw std::runtime_error("scoped_errno_write_denied");
+        engine->set_scalar_result(thread, result);
         return regs.rax;
     }
     if (f.file) {
