@@ -104,7 +104,8 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     for (const auto& b : module.bindings) {
         size_t limit = layout ? 8 : users.words.size() / 4;
         // Slot zero is the push block. Slot 25 is the Metal size table.
-        if (mesh_pixel && !buffer_active.empty() && b.role == CompiledBindingRole::guest_buffers)
+        if (mesh_pixel && b.count >= 25 && !buffer_active.empty() &&
+            b.role == CompiledBindingRole::guest_buffers)
             limit = 29;
         if (vertex_eud && b.role == CompiledBindingRole::guest_buffers)
             limit = std::min<size_t>(24, layout->buffers.size() + layout->direct_buffers.size());

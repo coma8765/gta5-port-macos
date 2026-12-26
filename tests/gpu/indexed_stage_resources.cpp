@@ -271,8 +271,10 @@ void wide_mesh_fragment() {
     b.buffer_atomic.back() = true;
     invalid("indexed_storage_write");
     b.buffer_atomic.back() = false;
-    b.count = 30;
-    invalid("invalid_indexed_binding_count");
+    for (Word count : {9,24,30}) {
+        b.count = count;
+        invalid("invalid_indexed_binding_count");
+    }
 }
 
 void inactive_buffer() {
