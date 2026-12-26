@@ -1020,6 +1020,28 @@ int main() try {
         check(!present(eud) && !present(cb) && !present(tex));
         dispatch(0x100,8);
         check(!present(eud) && !present(cb) && !present(tex));
+
+        // A registered compute program can combine an extended T# and a
+        // constant V#. Capture the table independently of write permission.
+        put(shader,user+40,uint16_t{12});
+        put(shader,images,uint16_t{32});
+        put(shader,buffers,uint16_t{0x8028});
+        write(ph,shader);
+        write(eud,original_extended);
+        services::ScopedShader mixed_registry;
+        check(!mixed_registry.create(engine->memory(),slot+32,ph,pc,[](auto...) { return true; }));
+        for (unsigned n : {5u,6u}) {
+            second = make({0xc0027602,0x20c,pc>>8,0, 0xc0017602,0x213,n<<1,
+                           0xc0027602,0x244,eud,0, 0xc0031502,1,1,1,0x41});
+            const auto result = capture_resources(*engine,mappings,second,mixed_registry);
+            check(result.missing.empty() && result.overflow.empty());
+            if (n==5) check(!present(eud) && !present(cb) && !present(tex));
+            else {
+                exact(eud,original_extended);
+                exact(cb,records);
+                exact(tex,tile);
+            }
+        }
     }
     std::array<uint8_t, 8> actual{};
     engine->read(label, actual);

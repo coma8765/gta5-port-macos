@@ -218,7 +218,7 @@ class Snapshotter {
             auto descriptors = !indexed_inputs && slot == 8
                 ? gpu::indexed_pixel_layout(r.header, header) : std::nullopt;
             if (!indexed_inputs && slot == 0x20c)
-                descriptors = gpu::indexed_compute_layout(r.header, header);
+                descriptors = gpu::captured_compute_layout(r.header, header);
             if (descriptors && !gpu::program_detail::relocated_program(
                     {r.header, {header.begin(),header.end()}}, slot, (*pair)[0], (*pair)[1],
                     gpu::program_detail::Sections::indexed))

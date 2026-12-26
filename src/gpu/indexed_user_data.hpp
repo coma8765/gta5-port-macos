@@ -9,7 +9,7 @@ struct IndexedDescriptorLayout {
     std::vector<Word> direct_buffers{}, direct_images{}, direct_samplers{}; // Stage SGPR indices.
     // Subsets of buffers/direct_buffers declared in the compute RW Sharp table.
     std::vector<Word> rw_buffers{}, direct_rw_buffers{};
-    std::vector<Word> direct_rw_images{};
+    std::vector<Word> direct_rw_images{}, rw_images{};
 };
 
 using IndexedPixelLayout = IndexedDescriptorLayout;
@@ -18,7 +18,7 @@ using IndexedPixelLayout = IndexedDescriptorLayout;
 // ShaderConstants.hpp PtrExtendedUserData. The caller supplies the exact
 // registered, relocated stage header. Never follow a guest pointer here.
 inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
-        Address header, std::span<const uint8_t> h, bool compute) {
+        Address header, std::span<const uint8_t> h, bool compute, bool capture_images = false) {
     constexpr Address limit = Address{1} << 48;
     if (!header || header % 8 || h.size() < 96 || h.size() > 65536 ||
         header > limit - h.size() || h[90] != (compute ? 0 : 1)) return {};
@@ -58,13 +58,14 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     for (size_t kind = 0; kind < 4; ++kind) {
         const auto count = read(*user+46+kind*2,2);
         const auto table = section(*user+8+kind*8,count*2,2);
-        // Compute tables contain buffers. Direct-only compute layouts may
-        // also declare storage images. This grants no write permission.
-        if (!table || (count && kind == (compute ? 2u : 1u))) return {};
+        // Capture may follow mixed image/sampler tables. Execution still
+        // requires its own proof of each read and write.
+        const bool mixed = compute && capture_images && words;
+        if (!table || (count && !mixed && kind == (compute ? 2u : 1u))) return {};
         for (size_t i = 0; i < count; ++i) {
             const Word sharp = Word(read(*table+2*i,2));
             const bool buffer = sharp & 0x8000;
-            if (!buffer && (kind == 3 || (compute && (kind != 1 || words)))) return {};
+            if (!buffer && (kind == 3 || (compute && !mixed && (kind != 1 || words)))) return {};
             const Word offset = sharp & 0x7fff;
             const Word width = kind == 2 || buffer ? 4 : 8;
             if (offset + width > 32 + words) return {};
@@ -80,7 +81,7 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
                 continue;
             }
             const Word relative = offset - 32;
-            if (kind == 1) result.rw_buffers.push_back(relative);
+            if (kind == 1) (buffer ? result.rw_buffers : result.rw_images).push_back(relative);
             if (kind == 2) result.samplers.push_back(relative);
             else (buffer ? result.buffers : result.images).push_back(relative);
         }
@@ -90,6 +91,10 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
 
 inline auto indexed_pixel_layout(Address header, std::span<const uint8_t> h) {
     return indexed_descriptor_layout(header,h,false);
+}
+
+inline auto captured_compute_layout(Address header, std::span<const uint8_t> h) {
+    return indexed_descriptor_layout(header,h,true,true);
 }
 
 inline auto indexed_compute_layout(Address header, std::span<const uint8_t> h) {

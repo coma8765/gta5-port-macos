@@ -101,6 +101,26 @@ int main() {
     put16(196,2);
     check(!indexed_compute_layout(header,h));
 
+    // Capturing a mixed table does not authorize storage image execution.
+    put16(152,16); put16(178,12);
+    put16(192,0); put16(196,32); put16(200,0x802c);
+    put16(164,1); put16(162,1);
+    const Address samplers = header + 202;
+    std::memcpy(h.data()+136,&samplers,8);
+    put16(202,0x8028);
+    const auto mixed = captured_compute_layout(header,h);
+    check(mixed && mixed->direct_images == std::vector<Word>{0} &&
+          mixed->rw_images == std::vector<Word>{0} && mixed->rw_buffers.empty() &&
+          mixed->samplers == std::vector<Word>{8} && mixed->buffers == std::vector<Word>{12});
+    check(!indexed_compute_layout(header,h));
+    put16(202,0x8026);
+    check(!captured_compute_layout(header,h)); // overlaps storage image
+    put16(202,0x8028);
+    put16(152,15);
+    check(!captured_compute_layout(header,h)); // truncated final buffer
+    put16(152,16); put16(178,4);
+    check(!captured_compute_layout(header,h)); // EUD pointer overlaps direct image
+
     Fixture shared;
     auto& table = shared.data(eud);
     auto& lane = shared.accesses[2].descriptor;
