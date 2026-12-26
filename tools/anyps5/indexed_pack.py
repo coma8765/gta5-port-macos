@@ -215,6 +215,47 @@ def check_grid_activity(dispatch, bindings):
             raise ValueError("grid normalization mismatch")
 
 
+def check_grid_images(bindings, resources):
+    # Metal shares one texture namespace across sampled and writable views.
+    kinds = {4: "sampled_image", 5: "storage_image"}
+    shapes = {1: "2d", 2: "2d_array", 4: "3d"}
+    declared = {}
+    for b in bindings:
+        if type(b.get("kind")) is not int:
+            raise ValueError("invalid compute binding kind")
+        if b["kind"] not in kinds:
+            continue
+        key = b.get("binding")
+        count = b.get("count")
+        shape = b.get("image_shape")
+        if (type(key) is not int or not 0 <= key <= 0xffffffff or key in declared or
+                type(count) is not int or
+                not 1 <= count <= 128 or type(shape) is not int or shape not in shapes or
+                b.get("set") != 0 or type(b.get("set")) is not int):
+            raise ValueError("invalid compute image declaration")
+        declared[key] = (kinds[b["kind"]], shapes[shape], count)
+    occupied = set()
+    for r in resources:
+        if not isinstance(r, dict):
+            raise ValueError("invalid compute resource")
+        if r.get("type") not in kinds.values():
+            continue
+        key, count, start = r.get("binding"), r.get("count"), r.get("metal_index")
+        if (type(key) is not int or type(count) is not int or type(start) is not int or
+                r.get("set") != 0 or type(r.get("set")) is not int or
+                declared.pop(key, None) != (r["type"], r.get("shape"), count) or
+                start < 0 or start + count > 128 or not occupied.isdisjoint(range(start, start + count))):
+            raise ValueError("compute image reflection mismatch")
+        if r.get("needs_byte_size") is not False:
+            raise ValueError("unexpected compute image size requirement")
+        if r["type"] == "sampled_image" and r["shape"] in ("2d_array", "3d"):
+            if key != {"2d_array": 4, "3d": 7}[r["shape"]] or r.get("sample_scalar") != "float":
+                raise ValueError("invalid compute sampled image view")
+        occupied.update(range(start, start + count))
+    if declared:
+        raise ValueError("missing compute image reflection")
+
+
 def build_grid(run, args, snapshot, grid, ordinal, ranges):
     run(args.first_draw, "--indexed-stream-grid", snapshot, ranges, str(ordinal), grid)
     if grid.is_symlink() or not grid.is_dir():
@@ -241,6 +282,7 @@ def build_grid(run, args, snapshot, grid, ordinal, ranges):
     if (not isinstance(reflection, dict) or reflection.get("entry_point") != "compute_main" or
             not grid_size(reflection.get("local")) or not isinstance(reflection.get("resources"), list)):
         raise ValueError("grid ABI mismatch")
+    check_grid_images(module["bindings"], reflection["resources"])
     seal(grid, {"compute.json", "compute.spv", "compute.metal", "compute.abi.json"})
 
 

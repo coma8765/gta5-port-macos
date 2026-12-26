@@ -192,15 +192,19 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
             if (type == "sampled_image") {
                 const auto& image = shader_type.image;
                 const auto& component = compiler.get_type(image.type);
-                const bool volume = stage == "fragment" && image.dim == spv::Dim3D &&
-                    !image.arrayed && !image.depth && image.sampled == 1 &&
+                const auto binding = compiler.get_decoration(b.id, spv::DecorationBinding);
+                const bool float_view = !image.depth && image.sampled == 1 &&
                     compiler.get_decoration(b.id, spv::DecorationDescriptorSet) == 0 &&
-                    compiler.get_decoration(b.id, spv::DecorationBinding) == 72 &&
                     component.basetype == SPIRType::Float && component.width == 32 &&
                     component.vecsize == 1 && component.columns == 1;
+                const bool volume = image.dim == spv::Dim3D && !image.arrayed && float_view &&
+                    ((compute && binding == 7) || (stage == "fragment" && binding == 72));
                 if ((image.dim != spv::Dim2D && !volume) || image.ms)
                     throw std::runtime_error("unsupported_metal_image_shape");
-                if (image.arrayed) {
+                if (image.arrayed && compute) {
+                    if (!float_view || binding != 4)
+                        throw std::runtime_error("unsupported_compute_sampled_array");
+                } else if (image.arrayed) {
                     // The indexed producer declares one texture with array layers,
                     // independently of the number of plain 2D descriptors.
                     if (!indexed_array_image || found_array || image.depth || image.sampled != 1 ||

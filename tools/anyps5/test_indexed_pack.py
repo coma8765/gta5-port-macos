@@ -177,6 +177,27 @@ class IndexedPack(unittest.TestCase):
             for name, sha in manifest.items():
                 self.assertEqual(indexed_pack.digest(grid / name), sha)
 
+    def test_grid_image_namespace(self):
+        declarations = [dict(kind=4, binding=4, set=0, image_shape=2, count=2),
+                        dict(kind=4, binding=7, set=0, image_shape=4, count=3),
+                        dict(kind=5, binding=42, set=0, image_shape=4, count=1)]
+        resources = [dict(type="sampled_image", binding=4, set=0, shape="2d_array", count=2, metal_index=0),
+                     dict(type="sampled_image", binding=7, set=0, shape="3d", count=3, metal_index=2),
+                     dict(type="storage_image", binding=42, set=0, shape="3d", count=1, metal_index=5)]
+        for view in resources:
+            view.update(needs_byte_size=False, sample_scalar="uint" if view["type"] == "storage_image" else "float")
+        indexed_pack.check_grid_images(declarations, resources[::-1])
+        for change in (dict(binding=-1), dict(binding=1 << 32), dict(kind=4.0)):
+            with self.assertRaises(ValueError):
+                indexed_pack.check_grid_images([declarations[0] | change] + declarations[1:], resources)
+        with self.assertRaises(ValueError):
+            indexed_pack.check_grid_images(declarations, [resources[0] | {"sample_scalar":"uint"}] + resources[1:])
+        for change in (dict(metal_index=4), dict(shape="2d"), dict(count=2), dict(type="sampled_image")):
+            with self.assertRaises(ValueError):
+                indexed_pack.check_grid_images(declarations, resources[:2] + [resources[2] | change])
+        with self.assertRaises(ValueError):
+            indexed_pack.check_grid_images(declarations, resources[1:])
+
     def test_grid_activity(self):
         raw = [256, 16 << 16, 3, 0x4dfac] + [0]*4
         dispatch = dict(original_descriptors=raw, buffer_active=[True, False])
