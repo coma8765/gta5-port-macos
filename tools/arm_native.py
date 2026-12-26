@@ -70,7 +70,7 @@ def lower(i, operand=None):
         return floating(i, operand)
 
 
-def inventory(rows, count):
+def inventory(rows, count, *, allow_empty=False):
     # Use the union of the hottest observed shapes. A missing instruction
     # creates an exact side exit. Do not infer bytes across profile gaps.
     code, starts, stream, observed = {}, set(), {}, set()
@@ -94,7 +94,7 @@ def inventory(rows, count):
             if edges != [i.address+i.size] or i.mnemonic == 'jmp':
                 starts.update(edges)
                 starts.add(i.address+i.size)
-    if not code:
+    if not code and not allow_empty:
         raise ValueError('no compilable entries')
     blocks = {}
     spans = []
@@ -381,6 +381,8 @@ def main():
     cli.add_argument('--blocks', type=int, default=1000)
     cli.add_argument('--warm-sites', type=Path,
                      help='optional full n0-sites.tsv for private fallback precompilation')
+    cli.add_argument('--include-startup', action='store_true',
+                     help='append verified N0 shapes after the selected gameplay rows')
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
@@ -392,6 +394,8 @@ def main():
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if args.include_startup and not (args.profile and args.warm_sites):
+        cli.error('--include-startup requires --profile and --warm-sites')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
@@ -404,13 +408,29 @@ def main():
         with (args.profile/'blocks.jsonl').open() as f:
             rows = [json.loads(line) for line in f]
     warm = []
+    startup = [] if args.include_startup else None
     if args.warm_sites:
         if not args.profile:
             cli.error('--warm-sites requires --profile')
         import native_warm
-        warm = native_warm.hints(args.warm_sites, rows)
+        warm = native_warm.hints(args.warm_sites, rows, startup=startup)
         print('embedded fallback hints', len(warm))
-    blocks, spans, observed = inventory(rows, args.blocks)
+    # A sparse gameplay cut can be entirely unsupported while valid
+    # startup code still exists. Only the preliminary pass may be empty.
+    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup))
+    if startup is not None:
+        print('additional startup shapes', len(startup))
+    if startup:
+        # Filling gaps can join old blocks or move their 64-instruction
+        # cuts. Preserve all prior public starts and interior resume PCs.
+        retained = set(blocks)
+        for seq in blocks.values():
+            if any(i.address in observed for i, *_ in seq[1:]):
+                retained.update(i.address for i, *_ in seq[1:])
+        del blocks, spans
+        selected = sorted(rows, key=lambda r: -r['retired'])[:args.blocks] + startup
+        blocks, spans, observed = inventory(selected, len(selected))
+        observed.update(retained)
     regions = {}
     graphs = []
     weights = {} if args.graph_offsets else None
