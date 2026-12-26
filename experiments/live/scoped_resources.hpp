@@ -3,6 +3,7 @@
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
 #include "scoped_extra_inputs.hpp"
+#include "scoped_mesh_reads.hpp"
 #include "scoped_shader_key.hpp"
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
@@ -89,6 +90,7 @@ class Snapshotter {
     std::set<std::array<Word,2>> verified_copies;
     std::map<std::array<Word,2>, gpu::IndexedFetchLayout> layouts;
     std::map<std::array<Word,2>, gpu::IndexedDescriptorLayout> pixel_layouts, compute_layouts;
+    std::map<std::array<Word,2>, std::vector<Word>> mesh_entries;
     size_t index_budget = gpu::generic_vertex_budget;
     size_t read_budget = 128ull << 20;
     size_t table_budget = 1ull << 20;
@@ -242,6 +244,12 @@ class Snapshotter {
                 return;
             }
             verified_primitives.insert(*pair);
+            if (!indexed_inputs && slot == 0xc8 && r.type == 2 && n%4 == 0 && r.code%4 == 0) {
+                const auto bytes = code.subspan(entry-r.code);
+                auto& prefix = mesh_entries[*pair];
+                prefix.resize(std::min<size_t>(128,bytes.size()/4));
+                if (!prefix.empty()) std::memcpy(prefix.data(),bytes.data(),prefix.size()*4);
+            }
             if (layout) layouts.emplace(*pair, std::move(*layout));
         });
         if (!found) missing(entry, 4);
@@ -819,14 +827,30 @@ class Snapshotter {
         if (!primitive || !resource || !topology || !offset ||
             (topology->front() != 4 && topology->front() != 6) ||
             (instance_base && instance_base->front()) || offset->front() > INT32_MAX) return;
-        const auto layout = layouts.find(*primitive);
-        if (layout == layouts.end()) return;
         const Word r = resource->front();
         const Word words = ((r >> 1) & 31) | ((r >> 22) & 32);
+        const auto stages = at<1>(state.cx,0x2d5);
+        const auto layout = layouts.find(*primitive);
+        const auto entry = mesh_entries.find(*primitive);
+        const bool mesh = entry != mesh_entries.end() && stages &&
+            (stages->front() & 0x20) && !(stages->front() & ~0x0047ec30u) && !(r>>28);
+        if (!mesh && layout == layouts.end()) return;
         const auto vertices = uint64_t(count) * state.instances;
         if (!vertices || vertices > index_budget) throw gpu::Error{"capture_index_limit",0};
         index_budget -= vertices;
         if (words > 32 || !gpu::generic_draw_range(count,offset->front())) return;
+        if (mesh) {
+            std::array<Word,32> users{};
+            for (Word i=0; i<words; ++i) {
+                const auto it = state.sh.find(0x8c+i);
+                if (it == state.sh.end()) return;
+                users[i] = it->second;
+            }
+            mesh_scalar_reads(entry->second,Words(users).first(words),[&](Address a,size_t n) {
+                return fetch(a,n);
+            });
+        }
+        if (layout == layouts.end()) return;
         const std::array<Word,2> endpoints{offset->front(),offset->front()+count-1};
         declared_fetch(state,layout->second,words,Words(endpoints).first(count == 1 ? 1 : 2));
     }

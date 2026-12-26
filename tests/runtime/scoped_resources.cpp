@@ -12,7 +12,49 @@ void check(bool value, int line = __builtin_LINE()) {
 }
 }
 
+void scalar_mesh_inputs() {
+    using Word = uint32_t;
+    using Access = std::pair<uint64_t,size_t>;
+    constexpr uint64_t table = 0x200030000ull, selectors = 0x300040000ull;
+    const std::array<Word,4> users{Word(table),2,Word(selectors),3};
+    const std::array<Word,12> loads{
+        0xf4040405,0xfa000000, // s[16:17] from s[10:11]
+        0xbf8cc07f,
+        0x87149f11,0x8f158414,0xf4080604,21u<<25,
+        0x87169f10,0x8f178416,0xf4080704,23u<<25,0xbf810000};
+    auto observe = [&](auto code, size_t words) {
+        std::vector<Access> trace;
+        const std::array<Word,4> values{0x102,0x305,0,0};
+        resource_detail::mesh_scalar_reads(code,std::span(users).first(words),
+            [&](uint64_t a,size_t n) {
+                trace.emplace_back(a,n);
+                return std::span(reinterpret_cast<const uint8_t*>(values.data()),n);
+            });
+        return trace;
+    };
+    const std::vector<Access> expected{{selectors,8},{table+80,16},{table+32,16}};
+    check(observe(loads,4)==expected);
+    check(observe(loads,3).empty());
+    for (Word unsupported : {0xc7000000u, 0x7c0000f9u}) {
+        std::vector<Word> wide{unsupported};
+        if (unsupported==0x7c0000f9u) wide.push_back(0);
+        wide.insert(wide.end(),loads.begin(),loads.end());
+        check(observe(wide,4).empty());
+    }
+    auto broken = loads;
+    broken[2]=0xbf800000; // no wait
+    check(observe(broken,4)==std::vector<Access>{{selectors,8}});
+    broken = loads;
+    broken[2]=0xbf810000; // no search past termination
+    check(observe(broken,4)==std::vector<Access>{{selectors,8}});
+    broken = loads;
+    broken[3]=0x87089f11; // overwrite original table base
+    broken[4]=0x8f158408;
+    check(observe(broken,4)==std::vector<Access>{{selectors,8}});
+}
+
 int main() try {
+    scalar_mesh_inputs();
     constexpr uint32_t slot = 0x100000, base = 0x40000000, code = base + 4096;
     constexpr uint32_t label = base + 64, indices = base + 128, table = base + 192;
     constexpr uint32_t vdesc = base + 256, vertices = base + 512, texture = base + 65536;
@@ -113,6 +155,24 @@ int main() try {
         extent(base+2176,16);
         extent(base+2240,32);
         extent(texture,65536);
+        {
+            // Only the automatic GS route observes the registered entry.
+            constexpr uint32_t src = base+3200;
+            write(src,std::array<uint32_t,2>{7,9});
+            write(vc,std::array<uint32_t,4>{0xf4040404,0xfa000000,0xbf810000,0});
+            std::vector<uint32_t> mesh{0xc0027600,0xc8,vc>>8,0,
+                0xc0037600,0x8b,4,src,0,0xc0016900,0x2d5,0x2030,
+                0xc0017900,0x242,6,0xc0017900,0x24a,0,
+                0xc0002f00,1,0xc0017a00,0x20000243,0x400,0xc0012d00,4,2};
+            inputs=make(mesh);
+            capture_resources(*engine,mappings,inputs,registry);
+            extent(src,8);
+            mesh[11]=0x2010;
+            inputs=make(mesh);
+            capture_resources(*engine,mappings,inputs,registry);
+            check(std::ranges::find(inputs.resources,src,&gpu::Resource::address)==inputs.resources.end());
+            write(vc,std::array<uint32_t,4>{});
+        }
         {
             // Independent per-vertex and per-instance streams. The vertex
             // base selects records 1..4 while instance IDs start at zero.
