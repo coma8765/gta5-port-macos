@@ -299,6 +299,38 @@ void target() {
         if (auto it = cx.find(reg); it != cx.end()) return it->second;
         return {};
     };
+    cx[0x31c+stride] = 0x10008004;
+    const auto r8 = [&](Word width, Word height, std::size_t tiles) {
+        cx[0x3b0+slot] = ((width-1)<<14) | (height-1);
+        const std::array<Word,8> image{Word(color>>8), Word(color>>40) | (1u<<20) | ((width-1)<<30),
+            ((width-1)>>2) | ((height-1)<<14),0x91b00204,0,0x700000,
+            0x2b0000 | (Word(metadata>>8)<<24),Word(metadata>>16)};
+        for (auto r : {dcc_capture_ranges(get,slot),r8_dcc_sample_ranges(image)})
+            check(r.address == color && r.key_address == metadata &&
+                  r.bytes == tiles*65536 && r.key_bytes == tiles*256);
+        return image;
+    };
+    r8(256,256,1);
+    r8(257,255,2);
+    r8(257,257,4);
+    const auto image = r8(3840,2160,135);
+    for (auto [index,mask] : std::array<std::pair<int,Word>,6>{{
+             {1,4u<<20},{2,1u<<12},{3,1u<<12},{4,1},{5,16},{6,1u<<22}}}) {
+        auto bad = image;
+        bad[index] ^= mask;
+        reject("unsupported_r8_dcc_sample",[&]{ r8_dcc_sample_ranges(bad); });
+    }
+    auto alias = image;
+    alias[6] = 0x2b0000 | (Word(color>>8)<<24);
+    alias[7] = Word(color>>16);
+    reject("invalid_dcc_range",[&]{ r8_dcc_sample_ranges(alias); });
+    reject("invalid_dcc_range",[&]{ r8_dcc_planes(color+256,metadata,1,1); });
+    reject("buffer_overflow",[&]{ r8_dcc_planes((Address{1}<<48)-65536,metadata,257,1); });
+    reject("buffer_overflow",[&]{ r8_dcc_planes(color,(Address{1}<<48)-256,257,1); });
+    reject("unsupported_packed_dcc_target",[&]{ dcc_target_layout_from_cx(get,slot); });
+    cx[0x3b0+slot] |= 1u<<28;
+    reject("unsupported_dcc_capture",[&]{ dcc_capture_ranges(get,slot); });
+    cx[0x3b0+slot] = (127u<<14) | 255u;
     for (Word info : {0x10040730u,0x10008828u,0x10008e28u,0x10008014u}) {
         cx[0x31c+stride] = info;
         const auto ranges = dcc_capture_ranges(get, slot);

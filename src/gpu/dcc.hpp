@@ -67,6 +67,31 @@ struct DccCaptureRanges {
     std::size_t key_bytes;
 };
 
+// AnyPS5 7251c7a8 TextureTiling.cpp kLog2BlockThin64KB[0] and
+// DccMetadata.cpp DccKeyCount. R8 has 256-square R64KBX blocks;
+// only four-byte formats apply the extra 512-square metadata padding.
+inline DccCaptureRanges r8_dcc_planes(Address base, Address keys, Word width, Word height) {
+    if (!width || !height || width > 16384 || height > 16384)
+        throw Error{"tiled_dimensions",0,base,0,"resource"};
+    const auto bytes = std::size_t((width+255)/256) * ((height+255)/256) * 65536;
+    const auto key_bytes = bytes/256;
+    check_resource_range(base,bytes);
+    check_resource_range(keys,key_bytes);
+    if (!base || base%65536 || !keys || keys%256 ||
+        (keys < base+bytes && base < keys+key_bytes))
+        throw Error{"invalid_dcc_range",0,keys,key_bytes,"resource"};
+    return {base,bytes,keys,key_bytes};
+}
+
+inline DccCaptureRanges r8_dcc_sample_ranges(std::span<const Word,8> d) {
+    if ((d[1] & ~0xc00000ffu) != (1u<<20) || (d[2] & ~0x0fffcfffu) ||
+        d[3] != 0x91b00204 || d[4] || d[5] != 0x700000 || (d[6] & 0xffffff) != 0x2b0000)
+        throw Error{"unsupported_r8_dcc_sample",0};
+    return r8_dcc_planes((Address(d[0])<<8) | (Address(d[1]&255)<<40),
+        (Address(d[7])<<16) | (Address(d[6]>>24)<<8),
+        1 + (d[1]>>30) + ((d[2]&4095)<<2),1 + (d[2]>>14));
+}
+
 // AnyPS5 TextureTiling.cpp ComputeMipLayout and DccMetadata.cpp:
 // single-level R64KBX volumes use independent thin slices. These ranges
 // authorize neither a 2D reinterpretation nor compressed writeback.
@@ -161,11 +186,13 @@ inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
         read(0x31d + stride) || read(0x31e + stride) != 0x180028 || read(0x3b8 + slot) != 0x4dc6c000)
         throw Error{"unsupported_dcc_capture", 0};
     if (!packed && info != 0x10040730 && info != 0x10040738 &&
-        info != 0x10008828 && info != 0x10008e28 && info != 0x10008014)
+        info != 0x10008828 && info != 0x10008e28 && info != 0x10008014 && info != 0x10008004)
         throw Error{"unsupported_dcc_capture", 0};
     const auto address = (Address(hi) << 40) | (Address(read(0x318 + stride)) << 8);
     const auto keys = (Address(key_hi) << 40) | (Address(read(0x325 + stride)) << 8);
     if (packed) return packed_mip_planes(address,keys,1);
+    if (info == 0x10008004)
+        return r8_dcc_planes(address,keys,1 + (dims >> 14),1 + (dims & 16383));
     const auto surface = color_tiles(address, 1 + (dims >> 14), 1 + (dims & 16383),
         info == 0x10040738 ? TiledPixelFormat::rgba32_float :
         info == 0x10040730 ? TiledPixelFormat::rgba16_float : TiledPixelFormat::rgba8_unorm);
