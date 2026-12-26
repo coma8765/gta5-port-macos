@@ -74,7 +74,8 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
     std::vector<draw_detail::FillWrite> geometry_writes;
     const auto* frame = paused_frame && *paused_frame ? &**paused_frame : nullptr;
     const auto plan = reuse_geometry_plan
-        ? draw_detail::plan_geometry_capture(capture, geometry_writes, true, paused_frame)
+        ? draw_detail::plan_geometry_capture(capture, geometry_writes, true, paused_frame,
+                                             cpu::arm_native_active(engine))
         : geometry_only ? draw_detail::collect_geometry(capture)
                         : draw_detail::collect(capture, [](const CommandEvent&) {}, policy, frame);
     for (std::size_t i = 0; i < plan.ranges.size(); ++i) {
@@ -126,7 +127,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
     if (policy == gpu::FramePolicy::generic) {
         if (!reuse_geometry_plan && !reuse_full_plan)
             geometry_writes = gpu::draw_detail::collect_geometry_fill_writes(
-                capture, paused_frame != nullptr, paused_frame);
+                capture, paused_frame != nullptr, paused_frame, cpu::arm_native_active(engine));
         auto check_fill_alias = [&](gpu::Address address, std::size_t bytes) {
             const gpu::BufferExtent input{address, 1, 1, bytes};
             for (const auto& write : geometry_writes)
