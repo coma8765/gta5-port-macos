@@ -286,6 +286,29 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_moves_test)
             add_test(NAME cpu.native_moves COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/native_moves.py" "$<TARGET_FILE:native_moves_test>")
+            set(graph_sources "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.cpp")
+            add_custom_command(OUTPUT ${graph_sources}
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"
+                        "${CMAKE_CURRENT_BINARY_DIR}"
+                DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
+                        tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py
+                        tools/native_region.py tools/native_frame.py tools/native_packed.py
+                        tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)
+            add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})
+            target_include_directories(native_graph_test PRIVATE include src/cpu tests/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+            ps5_sign_cpu(native_graph_test)
+            add_test(NAME cpu.native_graph COMMAND native_graph_test)
+            set_tests_properties(cpu.native_graph PROPERTIES TIMEOUT 30)
+            add_test(NAME cpu.native_graph_plan COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_graph.py")
+            add_test(NAME cpu.native_graph_grants COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_grants.py")
             set(group_header "${CMAKE_CURRENT_BINARY_DIR}/native_grouped.hpp")
             set(group_image "${CMAKE_CURRENT_BINARY_DIR}/native_grouped_image.hpp")
             add_custom_command(OUTPUT "${group_header}" "${group_image}"

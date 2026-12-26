@@ -54,6 +54,16 @@ A region can keep scalar state local until the first divergent edge, declined in
 
 Detailed timing logs include cumulative `ARM_REGIONS` with sequence, nonempty region entries, block attempts and actual guest charges in regions. Divide charge deltas by guest charges over the same frames to measure live execution. These counts exclude paths declined before entry. `ARM_LINKS` only counts ordinary return predictions. Compare against a separate FEX control and the previous generated version.
 
+### Connected graphs
+
+With the same private trace and profile, replace the region arguments with `--graph-trace "$PRIVATE/entries.bin"` for a separate experimental build. Keep `PS5_EXPERIMENT_ARM_NATIVE=1` for the replay. Omit both trace options for ordinary code. This is an offline compilation choice. No trace is read during gameplay.
+
+The planner merges adjacent blocks by observed edge count into at most 12 disjoint graphs, each with up to 64 blocks and eight external entries. It retains edges seen at least twice. It validates block bytes, instruction boundaries, direct edges and up to four possible continuations per return against the decoded inventory. Each return still reads and compares the current guest stack word. Unknown destinations use the ordinary executable check. The planner never links an indirect call or jump.
+
+Each graph keeps scalar state local across joins and loops. Ordinary paths handle short budgets and any entry whose address range could contain the stop or service. Each block checks cancellation. An exit publishes the precise PC, flags, register bank and remaining budget. Stack operands can share a checked host range only where all incoming paths agree on the displacement from an entry register. Conflicting facts become unknown. Every guest store remains observable through aliases, and failure to acquire a range declines the graph before its first instruction.
+
+`ARM_REGIONS` reports live graph entries, block attempts and instruction charges when using this mode. An increase in those counts does not imply a reduction in frame time. Compare a counters-only gameplay launch to both the FEX control and the linear region build. Keep the independent reference and the same workload for all runs.
+
 ## Synthetic verification
 
 Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.
