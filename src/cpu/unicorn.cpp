@@ -526,8 +526,7 @@ private:
                 if ((op[prefix - 1] & 7) == 3) return true; // VADDSD/VMULSD
                 [[fallthrough]];
             case 0x5e:
-                if ((op[prefix - 1] & 7) == 3) return true; // VDIVSD
-                return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
+                return (op[prefix - 1] & 7) == 3 || (op[prefix - 1] & 7) == 2; // VDIVSD/SS
             case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x28: case 0x29:
             case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:
             case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:

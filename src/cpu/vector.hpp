@@ -1,6 +1,7 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include "vector_neon.hpp"
+#include "vector_divide.hpp"
 #include <unicorn/unicorn.h>
 #if __has_include(<unicorn/x86-resident-dispatch.h>)
 #include <unicorn/x86-resident-dispatch.h>
@@ -319,7 +320,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool scalar_double = map == 1 && pp == 3 && !wide &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e || scalar_extrema);
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
-        (opcode == 0x5c || scalar_extrema ||
+        (opcode == 0x5c || scalar_extrema || (scoped_vdivss && opcode == 0x5e) ||
          ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
     const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
         (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
@@ -809,6 +810,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, mxcsr)) return {};
         const auto original = mxcsr;
         if (scalar_extrema) return extremum(value, rhs[0], mxcsr, "unsupported_scoped_ss_mxcsr");
+        if (opcode == 0x5e) {
+            if (!scoped_ss_controls(mxcsr)) return {0, {}, "unsupported_vdivss"};
+            value[0] = scoped_divide_bits(value[0], rhs[0], mxcsr);
+            if (!commit_scalar(value.data(), mxcsr, original)) return {};
+            return {next};
+        }
         const bool modes = prepare_scoped_ss(scoped_vdivss, mxcsr, value[0], rhs[0]);
         if (modes && (mxcsr & ~63u) != 0x1f80) return {0, {}, "unsupported_scoped_ss_mxcsr"};
         if (opcode == 0x59) {

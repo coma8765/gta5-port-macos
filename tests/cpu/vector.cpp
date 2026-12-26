@@ -1412,6 +1412,79 @@ void scoped_divide(bool guarded) {
     }
 }
 
+void scoped_divide_operands(bool guarded) {
+    constexpr uint32_t one = 0x3f800000, two = 0x40000000, snan = 0xff812345;
+    constexpr auto edge = data + page - 4;
+    // The divisor aliases the destination, while vvvv names a different high XMM.
+    {
+        auto cpu = program({
+            0xc5,0x7e,0x6f,0x07,       // vmovdqu ymm8, [rdi]
+            0xc5,0x7e,0x6f,0x4f,32,    // vmovdqu ymm9, [rdi+32]
+            0x0f,0xae,0x57,64,
+            0xc4,0x41,0x32,0x5e,0xc0, // vdivss xmm8, xmm9, xmm8
+            0xc5,0x7e,0x7f,0x07,
+            0xc5,0x7e,0x7f,0x4f,32,0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        enable_scoped_vdivss(*cpu);
+        const Words lhs{one, snan, 12, 13, 14, 15, 16, 17};
+        cpu->write(data, std::bit_cast<Ymm>(Words{two, 21, 22, 23, 24, 25, 26, 27}));
+        cpu->write(data+32, std::bit_cast<Ymm>(lhs));
+        cpu->write(data+64, std::bit_cast<Ymm>(Words{0x1f84}));
+        const auto id = cpu->create({.rip=code, .rdi=data});
+        const auto step = run(*cpu,id,4);
+        check(step.reason == Reason::budget && step.state.rip == code+18 &&
+              run(*cpu,id).reason == Reason::service && cpu->jump_state(id).mxcsr == 0x1f84 &&
+              read(*cpu,data) == std::bit_cast<Ymm>(Words{0x3f000000, snan, 12, 13}) &&
+              read(*cpu,data+32) == std::bit_cast<Ymm>(lhs), "VDIVSS VEX3 high register RHS alias");
+    }
+    for (bool indexed : {false, true}) {
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07,
+            0xc5,0xfe,0x6f,0x4f,32,
+            0x0f,0xae,0x57,64,
+            0xc4,0xe1,0x7a,0x5e,0x4c,0x96,0xf8, // vdivss xmm1, xmm0, [rsi+rdx*4-8]
+            0xc5,0xfe,0x7f,0x4f,32,0xcc,
+        });
+        if (!indexed) cpu->write(code+13, std::array<uint8_t,10>{
+            0xc5,0xfa,0x5e,0x0e, // vdivss xmm1, xmm0, [rsi]
+            0xc5,0xfe,0x7f,0x4f,32,0xcc});
+        if (guarded) enable_native_instruction_guard(*cpu);
+        enable_scoped_vdivss(*cpu);
+        auto trial = [&](uint32_t lhs, uint32_t rhs, uint32_t mode, uint32_t expected,
+                         uint32_t flags, bool reject = false, bool cross = false) {
+            const Words old{two, 21, 22, 23, 24, 25, 26, 27};
+            cpu->write(data, std::bit_cast<Ymm>(Words{lhs, snan, 12, 13, 14, 15, 16, 17}));
+            cpu->write(data+32, std::bit_cast<Ymm>(old));
+            cpu->write(data+64, std::bit_cast<Ymm>(Words{mode}));
+            cpu->write(edge, std::bit_cast<std::array<uint8_t,4>>(rhs));
+            const auto at = edge + cross;
+            const auto id = cpu->create({.rip=code, .rdi=data, .rsi=at-(indexed ? 4 : 0), .rdx=3});
+            const auto step = run(*cpu,id);
+            if (cross || reject) {
+                check(step.reason == Reason::fault && step.state.rip == code+13 &&
+                      (cross ? step.detail == "read_unmapped" && step.fault_address == at
+                             : step.detail == "unsupported_vdivss") &&
+                      cpu->jump_state(id).mxcsr == mode &&
+                      std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == lhs &&
+                      std::bit_cast<uint32_t>(cpu->scalar_args(id)[1]) == old[0] &&
+                      read(*cpu,data+32) == std::bit_cast<Ymm>(old), "VDIVSS m32 fault or control rejection");
+                return;
+            }
+            check(step.reason == Reason::service && cpu->jump_state(id).mxcsr == (mode | flags) &&
+                  read(*cpu,data+32) == std::bit_cast<Ymm>(Words{expected, snan, 12, 13}),
+                  "VDIVSS m32 page edge, merged lanes and MXCSR");
+        };
+        trial(one, 0x40400000, 0x1f84, 0x3eaaaaab, 0x20);
+        trial(one, snan, 0x1f80, 0xffc12345, 1);
+        trial(one, 0x80000001, 0x1fc0, 0xff800000, 4);
+        trial(0x80800000, two, 0x9f80, 0x80000000, 0x30);
+        trial(one, 0, 0x1d80, 0, 0, true);
+        trial(one, two, 0x3f80, 0, 0, true);
+        trial(one, two, 0x1f80, 0, 0, false, true);
+    }
+}
+
 void scalar_multiply_indexed(bool guarded) {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
@@ -4270,6 +4343,7 @@ int main(int argc, char** argv) try {
         scalar_double_divisor_alias(guarded);
         scalar_double_rhs_alias(guarded);
         scoped_divide(guarded);
+        scoped_divide_operands(guarded);
         scoped_scalar_modes(guarded);
         scoped_double_modes(guarded);
         vector_and_alias(guarded);
