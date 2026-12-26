@@ -1749,7 +1749,28 @@ void scalar_fma_memory(bool guarded) {
     }
 }
 
+void vector_and_alias(bool guarded) {
+    for (uint8_t vex : {0xf8, 0xf9}) {
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07,        // ymm0 = signed bits
+            0xc5,0xfe,0x6f,0x57,0x20,   // ymm2 = sign masks
+            0xc5,vex,0x54,0xd2,         // xmm2 = xmm0 & xmm2
+            0xc5,0xfe,0x7f,0x57,0x40,0xcc});
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(Words{0xbf800000,0,0x80000000,0x3f800000}));
+        Words masks{};
+        masks.fill(0x7fffffff);
+        cpu->write(data + 32, std::bit_cast<Ymm>(masks));
+        auto id = cpu->create({.rip=code, .rdi=data});
+        check(run(*cpu,id).reason == Reason::service &&
+              read(*cpu,data+64) == std::bit_cast<Ymm>(Words{0x3f800000,0,0,0x3f800000}),
+              "VANDPS/PD destination aliases mask");
+    }
+}
+
 void integer_lanes() {
+    arithmetic({0xc5,0xf8,0x54,0xd1}, {0,1,32,1}, "VANDPS independent destination");
+    arithmetic({0xc5,0xf9,0x54,0x15,0x0a,0x10,0,0}, {0,1,32,1}, "VANDPD relative");
     // RIP-relative operands point at data+32. Every destination starts dirty.
     const Words sum{UINT32_MAX, 0x80000020, 64, 44};
     arithmetic({0xc5, 0xf9, 0xfe, 0xd1}, sum, "VPADDD register");
@@ -3939,6 +3960,7 @@ int main(int argc, char** argv) try {
         scoped_divide(guarded);
         scoped_scalar_modes(guarded);
         scoped_double_modes(guarded);
+        vector_and_alias(guarded);
         scoped_packed_modes(guarded);
         reciprocal_estimates(guarded);
         masked_float_memory(guarded);

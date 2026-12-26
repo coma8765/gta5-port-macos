@@ -341,7 +341,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool permute64 = map == 3 && pp == 1 && w && wide && (opcode == 0 || opcode == 1);
     // VPAND and VANDPS/PD operate on bits without FP exceptions or conversion.
     const bool packed_and = map == 1 &&
-        ((pp == 1 && opcode == 0xdb) || (wide && pp <= 1 && opcode == 0x54));
+        ((pp == 1 && opcode == 0xdb) || (pp <= 1 && opcode == 0x54));
     const bool load_dword = map == 1 && pp == 1 && !w && !wide && opcode == 0x6e;
     const bool insert_dword = map == 3 && pp == 1 && !w && !wide && opcode == 0x22;
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;

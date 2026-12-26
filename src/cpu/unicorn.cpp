@@ -499,7 +499,7 @@ private:
             case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBQ
             case 0x55: return (op[prefix - 1] & 7) == 4; // VANDNPS YMM
             case 0x54:
-                return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM
+                return (op[prefix - 1] & 3) <= 1; // VANDPS/PD XMM/YMM
             case 0xe6: return (op[prefix - 1] & 3) == 2;
             case 0x5a: return (op[prefix - 1] & 3) == 1;
             case 0x5c:
