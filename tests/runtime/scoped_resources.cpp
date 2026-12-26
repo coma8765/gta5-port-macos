@@ -269,10 +269,47 @@ int main() try {
         sampled(56,0x91b00f2e,true);
         sampled(130,0x91b00f2e,true);
         {
-            // Direct R8_UNORM uses only the first eight pixel users.
+            // A linear BGRA8 sample can span mappings only on full 64 KiB
+            // boundaries. The same cached bytes cannot authorize a split WAIT.
+            constexpr uint32_t image = base + (12u << 20), mid = image + 32768;
+            for (uint32_t offset : {0u,32768u,65536u}) {
+                write(slot,uint64_t(image+offset));
+                check(!mappings.map(*engine,{.rdi=slot,.rsi=32768,.rdx=0x32,.rcx=0x10,
+                    .r8=(20u<<20)+offset},all,all));
+            }
+            write(slot,uint64_t(base));
+            write(mid-4,uint32_t(0x11223344));
+            write(mid,uint32_t(0x55667788));
+            auto sample = [&](uint32_t address, uint32_t height, bool wait) {
+                auto packet = typed;
+                packet[3] = address >> 8;
+                packet[5] = ((height-1)<<14) | 63; // 256 pixels wide
+                packet[6] = 0x90000f2e;
+                if (wait) packet.insert(packet.end(),{0xc0079300,0x10,mid-4,0,0,0,0,0,0});
+                inputs = make(packet);
+                const auto out = capture_resources(*engine,mappings,inputs,registry);
+                check(out.overflow.empty());
+                return out.missing;
+            };
+            check(sample(image,64,false).empty());
+            extent(image,65536);
+            const auto missing = sample(image,64,true);
+            check(missing.size() == 1 && missing[0].address == mid-4 && missing[0].bytes == 8);
+            extent(image,65536);
+            const auto it = std::ranges::find(inputs.resources,image,&gpu::Resource::address);
+            check(it->bytes[32767] == 0x11 && it->bytes[32768] == 0x88);
+            for (auto [address,height] : {std::pair{image+256,64u},std::pair{image,63u}}) {
+                check(mappings.covers_virtual(address,height*1024) && !mappings.owns_virtual(address,height*1024));
+                const auto rejected = sample(address,height,false);
+                check(rejected.size() == 1 && rejected[0].address == address && rejected[0].bytes == height*1024);
+                check(std::ranges::find(inputs.resources,address,&gpu::Resource::address) == inputs.resources.end());
+            }
+        }
+        // Direct R8_UNORM and R32_FLOAT use only the first eight pixel users.
+        for (auto format : {1u,22u}) {
             auto packet = typed;
             packet[2] = 16u << 1;
-            packet[4] = 0xc0100000;
+            packet[4] = 0xc0000000 | (format<<20);
             packet[5] = 0x7fc07f;
             packet[6] = 0x90000204;
             auto observe = [&](const auto& commands) {
@@ -282,7 +319,7 @@ int main() try {
                 return out.missing;
             };
             check(observe(packet).empty());
-            extent(texture,512*512);
+            extent(texture,512*512*(format == 1 ? 1 : 4));
             auto malformed = packet;
             malformed[9] = 1; // No metadata allowed.
             const auto rejected = observe(malformed);
