@@ -73,6 +73,11 @@ struct Model : State {
 struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect; };
 #include "native_differential.hpp"
 static_assert(std::size(ops)*32 <= 32768);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
+constexpr bool has_aes = true;
+#else
+constexpr bool has_aes = false;
+#endif
 
 void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirect,
           bool bit_ops = false, bool truncate64 = false) {
@@ -186,9 +191,21 @@ int main() try {
                                  std::strncmp(op.name,"bt ",3) == 0;
             const bool truncate64 = std::strncmp(op.name,"vcvttss2si ",11) == 0 &&
                                     op.bytes[0] == 0xc4 && (op.bytes[2] & 0x80);
+            const bool vaes = std::strncmp(op.name,"vaesdec",7) == 0;
+            const unsigned dst = ((op.bytes[4] >> 3) & 7) | ((~op.bytes[1] & 128) >> 4);
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
                 seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
+                if (vaes) {
+                    // A single nonzero byte anywhere in the destination's
+                    // high bank must refuse without changing guest state.
+                    uint64_t v[4]{m.lo[dst][0], m.lo[dst][1]};
+                    if (k < 16) v[2+k/8] = 1ULL << (8*(k%8));
+                    if (k == 16 || k == 17) v[0] = v[1] = k == 16 ? 0 : UINT64_MAX;
+                    std::memcpy(m.lo[dst],v,16);
+                    std::memcpy(m.hi[dst],v+2,16);
+                    check(uc_reg_write(u,UC_X86_REG_YMM0+dst,v));
+                }
                 // The binary32 grid alone often produces arbitrary exponents
                 // in a double. Exercise exact binary64 boundaries as well.
                 if (k < 48 && (std::strncmp(op.name,"vcvtsd2ss ",10) == 0 ||
@@ -211,6 +228,10 @@ int main() try {
                 }
                 const State before = m;
                 op.run(m);
+                if (vaes && (m.ok != (has_aes && k >= 16) ||
+                             (m.ok && (m.modified != (1u << dst) || m.hi[dst][0] || m.hi[dst][1] ||
+                                       m.flags != before.flags || m.mxcsr != before.mxcsr))))
+                    throw std::runtime_error("incorrect VEX register result or refusal");
                 if ((op.indirect && k < 3 && m.ok) ||
                     !(m.ok ? verify(m,before,mem,pc,op.length) : before == m)) {
                     std::fprintf(stderr,"Mismatch %s seed=%u case=%u accepted=%d\n",
@@ -234,7 +255,7 @@ int main() try {
                     ++accepted;
                 }
             }
-            if (start == accepted) throw std::runtime_error(op.name);
+            if (start == accepted && !(vaes && !has_aes)) throw std::runtime_error(op.name);
         }
     }
     check(uc_close(u));

@@ -71,6 +71,12 @@ PROGRAMS = [
      (32, 'c5fb104e08 eb19'),
      (64, 'c5ba58d3 eb1a'),
      (96, 'c5fa1117 c5f9134f08 ffc9 7593')],
+    # Load XMM8, jump, copy RDX to RAX, then refuse VAESDEC at +35
+    # when YMM0's upper half is nonzero. The later store must not run.
+    [(0, 'c57a1006 eb1a'),
+     (32, '4889d0 c4c279dec0 eb16'),
+     (64, '488907 eb1b'),
+     (96, 'ffc1 eb1c')],
 ]
 
 
