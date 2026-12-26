@@ -16,6 +16,7 @@
 #include "gpu/dcc.hpp"
 #include "gpu/linear_color.hpp"
 #include <string_view>
+#include "gpu/scoped_volume_layout.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/vertex_range.hpp"
 #include "services/scoped_map.hpp"
@@ -313,8 +314,10 @@ class Snapshotter {
         // AnyPS5 TextureFormat and TextureTiling: single-level 64 KiB
         // blocks. A volume has depth blocks, an array has independent slices.
         if (!(base % 65536) && image[3] == 0xa0900004 && format == 11) {
-            // R16_UINT standard 3D, 32 x 32 x 32 texels per block.
-            fetch(base, Address((width+31)/32)*((height+31)/32)*((layers+31)/32)*65536, Source::color_plane);
+            std::optional<gpu::ScopedVolumeLayout> volume;
+            try { volume = gpu::scoped_volume_layout(image); }
+            catch (const gpu::Error&) { return missing(base,4); }
+            fetch(volume->address, volume->bytes, Source::color_plane);
             return;
         }
         if (!(base % 65536) && image[3] == 0xd0900fac && format == 181) {
@@ -543,7 +546,7 @@ class Snapshotter {
         if (compute) {
             const auto pair = at<2>(state.sh, 0x20c);
             const auto it = pair ? compute_layouts.find(*pair) : compute_layouts.end();
-            if (it != compute_layouts.end()) {
+            if (it != compute_layouts.end() && it->second.words) {
                 extended_pointer = it->second.pointer;
                 if (compute_rsrc && *extended_pointer + 2 <= compute_words)
                     extended_inputs(state, it->second, 0x240);

@@ -7,6 +7,9 @@ struct IndexedDescriptorLayout {
     Word pointer, words; // User SGPR pair index and extended user-data size in dwords.
     std::vector<Word> buffers, images, samplers; // Dword offsets within extended user data.
     std::vector<Word> direct_buffers{}, direct_images{}, direct_samplers{}; // Stage SGPR indices.
+    // Subsets of buffers/direct_buffers declared in the compute RW Sharp table.
+    std::vector<Word> rw_buffers{}, direct_rw_buffers{};
+    std::vector<Word> direct_rw_images{};
 };
 
 using IndexedPixelLayout = IndexedDescriptorLayout;
@@ -45,22 +48,23 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     if (!user || read(*user+42,2) || read(*user+44,2) != 11) return {};
     const Word words = Word(read(*user+40,2));
     const auto direct = section(*user,22,2);
-    if (!words || words > 128 || !direct) return {};
+    if ((!compute && !words) || words > 128 || !direct) return {};
     const Word pointer = Word(read(*direct+5*2,2));
-    if (pointer >= 31 || (compute && pointer % 2)) return {};
+    // Direct-only compute headers declare no EUD and mark its SGPR absent.
+    if (words ? (pointer >= 31 || (compute && pointer % 2)) : pointer != 0xffff) return {};
     IndexedDescriptorLayout result{pointer,words,{},{},{}};
     std::array<bool,32+128> occupied{};
-    occupied[pointer] = occupied[pointer+1] = true;
+    if (words) occupied[pointer] = occupied[pointer+1] = true;
     for (size_t kind = 0; kind < 4; ++kind) {
         const auto count = read(*user+46+kind*2,2);
         const auto table = section(*user+8+kind*8,count*2,2);
-        // Compute accepts buffer views only, including immutable snapshots
-        // of read-write descriptors. This grants no write permission.
+        // Compute tables contain buffers. Direct-only compute layouts may
+        // also declare storage images. This grants no write permission.
         if (!table || (count && kind == (compute ? 2u : 1u))) return {};
         for (size_t i = 0; i < count; ++i) {
             const Word sharp = Word(read(*table+2*i,2));
             const bool buffer = sharp & 0x8000;
-            if ((compute || kind == 3) && !buffer) return {};
+            if (!buffer && (kind == 3 || (compute && (kind != 1 || words)))) return {};
             const Word offset = sharp & 0x7fff;
             const Word width = kind == 2 || buffer ? 4 : 8;
             if (offset + width > 32 + words) return {};
@@ -69,12 +73,14 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
                 occupied[j] = true;
             }
             if (offset < 32) {
-                if (offset + width > 32) return {};
+                if (offset + width > 32 || (compute && offset % 4)) return {};
+                if (kind == 1) (buffer ? result.direct_rw_buffers : result.direct_rw_images).push_back(offset);
                 if (kind == 2) result.direct_samplers.push_back(offset);
                 else (buffer ? result.direct_buffers : result.direct_images).push_back(offset);
                 continue;
             }
             const Word relative = offset - 32;
+            if (kind == 1) result.rw_buffers.push_back(relative);
             if (kind == 2) result.samplers.push_back(relative);
             else (buffer ? result.buffers : result.images).push_back(relative);
         }
