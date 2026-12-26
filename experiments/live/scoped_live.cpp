@@ -1218,7 +1218,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services32-thread-exit/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services33-apr-write-address/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

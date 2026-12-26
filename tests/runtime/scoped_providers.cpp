@@ -1310,15 +1310,21 @@ int main() try {
     check(apr_call("fzyMKs9kim0", {.rdi=handle, .rsi=event, .rdx=1, .rcx=eq+8, .r8=eq+12}) ==
           0x8002003c && !load<uint32_t>(*engine, eq+8), "spurious graphics completion");
     engine->write(dest, std::array<uint8_t,4>{9,9,9,9});
-    check(!ampr_call("N-FSPA4S3nI", {.rdi=obj, .rsi=batch, .rdx=60}) &&
+    constexpr auto fence = dest + 8;
+    engine->write(fence, std::array<uint8_t,8>{});
+    check(!ampr_call("N-FSPA4S3nI", {.rdi=obj, .rsi=batch, .rdx=92}) &&
           !ampr_call("mQ16-QdKv7k", {.rsp=ticket+8, .rdi=obj, .rcx=load<uint32_t>(*engine,ticket+4),
                                      .r8=dest, .r9=4}) &&
+          !services::Batch4::record(services::Batch4::WriteAddress, engine->memory(),
+                                    {.rdi=obj, .rsi=fence, .rdx=4}) &&
+          !load<uint64_t>(*engine, fence) &&
           !ampr_call("o67gODLFpls", {.rdi=obj, .rsi=handle, .rdx=42, .rcx=77}), "record completion");
     check(!apr_call("eE4Szl8sil8", {.rdi=obj}) &&
+          load<uint64_t>(*engine, fence)==4 &&
           !apr_call("fzyMKs9kim0", {.rdi=handle, .rsi=event, .rdx=1, .rcx=eq+8}) &&
           load<uint32_t>(*engine,eq+8)==1 && load<uint32_t>(*engine,dest)==0x807 &&
           load<uint64_t>(*engine,event)==42 && load<uint64_t>(*engine,event+16)==77 &&
-          load<uint64_t>(*engine,event+24)==99, "read then deliver completion");
+          load<uint64_t>(*engine,event+24)==99, "read, write fence and deliver completion");
     // Three distinct graphics IDs and one AMPR registration already occupy slots.
     for (unsigned i = 0; i < 1020; ++i)
         check(!add_graphics(handle, 100 + i), "graphics queue filled early");
