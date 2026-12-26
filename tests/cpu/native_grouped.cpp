@@ -185,6 +185,30 @@ int main() try {
     frame(stack+16);
     check(run(16,0,code+81) == 11 && pc == code+81 && r[4] == stack-24 &&
           flags == 0x16, "frame service");
+    // The entry RBP is intentionally invalid. Only the new frame
+    // pointer and SP can authorize the stores in this nested call.
+    auto nested = [&] {
+        frame(0);
+        r[5] = UINT64_MAX;
+        constexpr uint64_t pair = 0x400000003f800000ULL;
+        std::memcpy(lo, &pair, 8);
+        pc = code+160;
+    };
+    for (unsigned cut = 0; cut <= 25; ++cut) {
+        nested();
+        check(run(cut) == cut, "nested cut");
+        if (cut < 25) check(run(25-cut) == 25-cut, "nested resume");
+        check(pc == last && r[4] == stack+8 && r[5] == UINT64_MAX &&
+              word(stack-32) == 0x4000000040400000ULL, "nested result");
+        check(word(stack-48) == code+196 && word(stack-80) == code+81 &&
+              word(stack-8) == UINT64_MAX, "nested spills");
+    }
+    nested();
+    check(run(25,0,code+96) == 13 && pc == code+96 && r[4] == stack-80,
+          "nested service");
+    nested();
+    check(run(25,code+85) == 20 && pc == code+81 && r[4] == stack-72,
+          "nested stop");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());
