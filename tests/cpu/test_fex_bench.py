@@ -32,6 +32,31 @@ def sample(seq, a, b=None):
     return f"FEX_FALLBACK {seq} " + json.dumps(buckets)
 
 
+class StaticTests(unittest.TestCase):
+    rows = ["FEX_STATIC 1 shadow 1 1024 2 1 1 0 1 80",
+            "FEX_STATIC 2 shadow 3 1124 4 4 3 1 2 100",
+            "FEX_STATIC_TOTAL 3 1124 3"]
+
+    def test_static_deltas(self):
+        report = bench.static_report(self.rows, 1, 2, "shadow")
+        self.assertEqual((report["charges"], report["checks"], report["partials"]), (100, 2, 1))
+        zero = [f"FEX_STATIC {i} native 0 0 0 0 0 0 0 0" for i in (1, 2)]
+        report = bench.static_report(zero + ["FEX_STATIC_TOTAL 0 0 0"], 1, 2, "native", True)
+        self.assertFalse(report["exercised"])
+        self.assertIsNone(bench.static_report([], 1, 2, "0"))
+
+    def test_static_reject(self):
+        for rows in (self.rows[:-1], self.rows[1:], self.rows * 2, self.rows[::-1],
+                     [self.rows[0], self.rows[1].replace("1124", "3100"), "FEX_STATIC_TOTAL 3 3100 3"],
+                     [self.rows[0], self.rows[1].replace("3 1 2", "2 1 2"), "FEX_STATIC_TOTAL 3 1124 2"],
+                     [self.rows[0], self.rows[1].replace("4 4", "101 109"), self.rows[2]]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                bench.static_report(rows, 1, 2, "shadow")
+        for mode, counters in (("native", False), ("shadow", True), (None, False)):
+            with self.assertRaises(ValueError):
+                bench.static_report(self.rows, 1, 2, mode, counters)
+
+
 class InversionTests(unittest.TestCase):
     rows = ["FEX_INVERT 1 shadow 2 4 60 4 3 1 2 0 0",
             "FEX_INVERT 2 shadow 3 4 64 6 5 3 3 1 0",

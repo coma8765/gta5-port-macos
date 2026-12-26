@@ -43,7 +43,8 @@ def compare(oracle, runs):
     output = []
     for run in runs:
         require(identity(run) == expected, f'replay mismatch in {run.name}')
-        reports = [run / name for name in ('gameplay.json', 'counters-only.json', 'invert-shadow.json')
+        reports = [run / name for name in ('gameplay.json', 'counters-only.json', 'invert-shadow.json',
+                                                     'static-shadow.json')
                    if (run / name).is_file()]
         require(len(reports) == 1, 'missing or conflicting scores')
         report = read(reports[0])
@@ -55,16 +56,25 @@ def compare(oracle, runs):
             baseline = signature
         require(signature == baseline, 'FEX binary or guest work changed')
         inv = report.get('inversion')
-        mode = inv['mode'] if inv else None
+        static = report.get('static_regions')
+        require(not (inv and static), 'mixed experiments')
+        experiment = static or inv
+        mode = experiment['mode'] if experiment else None
         counters = reports[0].name == 'counters-only.json'
         lines = (run / 'stderr.log').read_text().splitlines()
-        require(bench.invert_report(lines, first - 1, last, mode, counters) == inv,
+        require(bench.invert_report(lines, first - 1, last, mode if inv else None, counters) == inv,
                 'inversion score disagrees with log')
+        require(bench.static_report(lines, first - 1, last, mode if static else None, counters) == static,
+                'static score disagrees with log')
         row = dict(run=run.name, mode=mode or 'off', frames=len(rows))
-        if inv:
-            row.update(exercised=inv['exercised'], charges=inv['charges'], checks=inv['checks'])
+        if experiment:
+            row.update(exercised=experiment['exercised'], charges=experiment['charges'],
+                       checks=experiment['checks'])
+        if static:
+            row.update(chunks=static['chunks'], linked_calls=static['calls'], linked_returns=static['returns'])
         if mode == 'shadow':
-            require(reports[0].name == 'invert-shadow.json' and report['timing_eligible'] is False,
+            shadow_file = 'static-shadow.json' if static else 'invert-shadow.json'
+            require(reports[0].name == shadow_file and report['timing_eligible'] is False,
                     'scored shadow run')
         else:
             require(report['backend'] == 'fexcore' and counters == bool(report.get('counters_only')),

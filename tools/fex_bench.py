@@ -364,6 +364,35 @@ def check_monitor(samples, load_ns, first_retire_ns, *, exit_sample=None):
     return (first_retire_ns - first) / 1e9
 
 
+def static_report(lines, warmup, last, requested, counters_only=False):
+    keys = ("chunks", "charges", "calls", "returns", "checks", "partials", "declines", "ticks_ns")
+    rows = [line.split()[1:] for line in lines if line.startswith("FEX_STATIC ")]
+    terminal = [line.split()[1:] for line in lines if line.startswith("FEX_STATIC_TOTAL ")]
+    if requested in (None, "", "0"):
+        require(not rows and not terminal, "unexpected static regions")
+        return None
+    require(requested in ("shadow", "native") and len(rows) == last and 0 < warmup < last,
+            "missing static samples")
+    prev = [0] * len(keys)
+    for seq, (index, mode, *values) in enumerate(rows, 1):
+        require(int(index) == seq and mode == requested and len(values) == len(keys),
+                "invalid static frame")
+        current = list(map(int, values))
+        delta = [a - b for a, b in zip(current, prev)]
+        chunks, work, calls, returns, checks, partials, _, ns = delta
+        require(min(delta) >= 0 and chunks <= work <= chunks * 1024 and calls + returns <= work,
+                "invalid static counts")
+        require(checks == (chunks if mode == "shadow" else 0) and partials <= checks,
+                "missing static checks")
+        require(not counters_only or not ns, "unexpected static timer")
+        if seq == warmup:
+            before = current
+        prev = current
+    require(terminal == [[str(prev[k]) for k in (0, 1, 4)]], "inconsistent static totals")
+    result = dict(zip(keys, (a-b for a, b in zip(prev, before))))
+    return dict(result, mode=requested, exercised=bool(result["charges"]))
+
+
 def invert_report(lines, warmup, last, requested, counters_only=False):
     """Validate cumulative checked-loop counters over the requested steady window."""
     keys = ("chunks", "iterations", "charges", "bridge_ns", "region_calls",
@@ -472,6 +501,13 @@ def score(args, rss, *, exit_sample=None):
     inversion = invert_report(lines, args.warmup, args.frames, os.environ.get("PS5_FEX_EXPERIMENT_INVERT"),
                               counters_only)
     n0 = any(line.startswith("FEX_N0 ") for line in lines)
+    regions = static_report(lines, args.warmup, args.frames, os.environ.get("PS5_FEX_EXPERIMENT_REGIONS"),
+                            counters_only)
+    if regions:
+        require(args.backend == "fexcore" and args.reference and not n0 and not inversion,
+                "need isolated static run")
+        require(regions["charges"] <= sum(row["native"] for row in per_frame.values()), "static charge overflow")
+        report["static_regions"] = regions
     if inversion:
         require(args.backend == "fexcore" and args.reference and not n0, "need isolated inversion run")
         report["inversion"] = inversion
@@ -485,6 +521,10 @@ def score(args, rss, *, exit_sample=None):
                 "N0 requires a referenced timed JIT diagnostic")
         report = dict(diagnostic="N0", timing_eligible=False, first=warm["first"], last=warm["last"])
         bench.save(run / "n0.json", report)
+    elif regions and regions["mode"] == "shadow":
+        report = dict(diagnostic="static-shadow", timing_eligible=False, first=warm["first"],
+                      last=warm["last"], static_regions=regions)
+        bench.save(run / "static-shadow.json", report)
     elif inversion and inversion["mode"] == "shadow":
         report = dict(diagnostic="invert-shadow", timing_eligible=False, first=warm["first"],
                       last=warm["last"], inversion=inversion)
@@ -655,6 +695,11 @@ def main():
         os.environ.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_COVERAGE="1",
                           PS5_FEX_COVERAGE_AFTER=str(args.warmup))
     invert = os.environ.get("PS5_FEX_EXPERIMENT_INVERT")
+    static = os.environ.get("PS5_FEX_EXPERIMENT_REGIONS")
+    if static not in (None, "", "0"):
+        if (static not in ("shadow", "native") or args.backend != "fexcore" or
+                args.coverage_only or os.environ.get("PS5_FEX_N0") == "1" or invert not in (None, "", "0")):
+            parser.error("require an isolated FEX static region experiment")
     if invert not in (None, "", "0"):
         if (invert not in ("profile", "shadow", "native") or args.backend != "fexcore" or
                 args.coverage_only or os.environ.get("PS5_FEX_N0") == "1"):
