@@ -10,6 +10,7 @@ class ScopedQsort : private ScopedComparator {
         uint64_t sp, fs, caller, stub, compare, original_rax;
         services::ScopedSort state{};
     };
+    services::ScopedSort::Limit limit;
     std::unordered_map<unsigned, Sort> pending;
     static void compare(cpu::Engine& engine, unsigned thread, const Sort& s) {
         const auto [lhs, rhs] = s.state.operands();
@@ -17,6 +18,8 @@ class ScopedQsort : private ScopedComparator {
     }
 
   public:
+    explicit ScopedQsort(bool large_mappings = false)
+        : limit(large_mappings ? services::ScopedSort::Limit::live : services::ScopedSort::Limit::standard) {}
     using ScopedComparator::stop;
     static void install(cpu::Engine& engine, uint64_t stub) {
         ScopedComparator::install(engine, stub, "invalid_qsort_stub");
@@ -36,7 +39,7 @@ class ScopedQsort : private ScopedComparator {
             read(engine.memory(), r.rsp, "invalid_qsort_stack") != caller)
             throw std::runtime_error("invalid_qsort_entry");
         Sort s{&engine, r.rsp, r.fs, caller, stub, r.rcx, r.rax};
-        s.state.begin(engine.memory(), r);
+        s.state.begin(engine.memory(), r, limit);
         // The guest array may be on the caller's stack, above our return address.
         if (r.rdi < r.rsp + 8 && r.rdi + (r.rsi * r.rdx - 1) >= r.rsp - 32)
             throw std::runtime_error("invalid_qsort_entry");
