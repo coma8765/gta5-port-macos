@@ -4,7 +4,14 @@
 
 namespace ps5::cpu::arm_native {
 struct Machine;
-using Block = void (*)(Machine&);
+// Internal register convention for generated blocks only. Every direct
+// edge, resume wrapper and indirect function pointer must agree.
+#if defined(__aarch64__) && defined(__clang__) && __has_attribute(preserve_none)
+#define PS5_ARM_BLOCK __attribute__((preserve_none))
+#else
+#define PS5_ARM_BLOCK
+#endif
+using Block = void (PS5_ARM_BLOCK *)(Machine&);
 struct Entry { uint64_t pc; Block run; };
 
 // No generated program can select a host pointer. A guest target must match
@@ -15,7 +22,7 @@ class Dispatcher {
     std::vector<Entry> table;
     FexMemory::Window windows[8];
     bool validate(FexMemory&);
-    struct Residual { uint64_t calls{}, retired{}; };
+    struct Residual { uint64_t calls{}, retired{}, empty{}; };
     std::unordered_map<uint64_t, Residual> residuals;
 public:
     uint64_t probes{}, entries{}, charges{}, blocks{}, validations{}, rejected{}, ticks{};

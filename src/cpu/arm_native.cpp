@@ -135,6 +135,7 @@ void Dispatcher::fallback(uint64_t pc, uint64_t retired) {
     auto& r = residuals[pc];
     ++r.calls;
     r.retired += retired;
+    r.empty += !retired;
 }
 
 void Dispatcher::report_fallbacks(uint64_t frame) {
@@ -149,6 +150,18 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
         const auto& [pc, cost] = top[j];
         std::fprintf(stderr, "ARM_RESIDUAL %llu %llu %llu %llu %d\n",
                      frame, pc, cost.calls, cost.retired, int(lookup(pc) != nullptr));
+    }
+    // A single costly side exit and frequent short transitions are different
+    // priorities. Include zero-progress calls such as refills in the latter.
+    const auto count = std::min<size_t>(32, top.size());
+    std::partial_sort(top.begin(), top.begin()+count, top.end(), [](const auto& a, const auto& b) {
+        if (a.second.calls != b.second.calls) return a.second.calls > b.second.calls;
+        return a.first < b.first;
+    });
+    for (size_t j = 0; j < count; ++j) {
+        const auto& [pc, cost] = top[j];
+        std::fprintf(stderr, "ARM_CALLSITE %llu %llu %llu %llu %llu %d\n",
+                     frame, pc, cost.calls, cost.empty, cost.retired, int(lookup(pc) != nullptr));
     }
     residuals.clear();
 }

@@ -8,6 +8,7 @@ from fex_regions_aot import (decoder, REG, LIMIT, literal, Unsupported, require,
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
 from native_fp import lower as floating
+import native_packed
 
 
 def vector_move(i, operand=None):
@@ -58,6 +59,8 @@ def vector_move(i, operand=None):
 def lower(i, operand=None):
     if not i.mnemonic.startswith('v'):
         return integer(i, operand)
+    if i.mnemonic in native_packed.OPS:
+        return native_packed.lower(i, operand)
     try:
         return vector_move(i, operand)
     except Unsupported:
@@ -184,10 +187,10 @@ def bind(seq, resume):
         lo, reg, write = g['start'], g['base'], int(g['write'])
         # Guest arithmetic is modulo 2^64. A successful full-width RAM
         # check proves each nonnegative offset fits in that same object.
-        addr = f'm.r[{reg}] + {literal(disp + lo - pos)}'
+        addr = f'regs[{reg}] + {literal(disp + lo - pos)}'
         guards[j] = name, f"m.ram<{write}>({addr}, {g['end'] - lo})"
         for k, d, p, width in g['uses']:
-            addr = f'm.r[{reg}] + {literal(d)}'
+            addr = f'regs[{reg}] + {literal(d)}'
             operands[k] = f'm.operand<{resume}>({addr}, {name}, {p-lo}, {width}, {write})'
     return guards, operands
 
@@ -201,7 +204,7 @@ def emit(blocks, spans, observed):
         yield f'  {{{literal(pc)}, bytes_{j}}},'
     yield '};'
     for pc in blocks:
-        yield f'static void b{pc}(Machine&);'
+        yield f'static PS5_ARM_BLOCK void b{pc}(Machine&);'
 
     def go(target):
         if target in blocks:
@@ -219,9 +222,14 @@ def emit(blocks, spans, observed):
         resume = 'Resume' if interior else 'false'
         guards, operands = bind(seq, resume)
         entrypoints[pc] = f'b{pc}'
+        # Machine::r is fixed for the dispatch. Snapshot only the host
+        # pointer, never the guest registers. A guest store or helper call
+        # cannot rebind it. Guest memory operands remain free to alias.
+        bank = '  [[maybe_unused]] auto* const regs = m.r;'
         if interior:
             yield 'template<bool Resume>'
-            yield f'static inline __attribute__((always_inline)) void code{pc}(Machine& m) {{'
+            yield f'static inline __attribute__((always_inline)) PS5_ARM_BLOCK void code{pc}(Machine& m) {{'
+            yield bank
             yield '  auto budget = m.left;'
             for name, _ in guards.values():
                 yield f'  uint8_t* {name} = nullptr;'
@@ -237,7 +245,8 @@ def emit(blocks, spans, observed):
             yield '    }'
             yield '  }'
         else:
-            yield f'static void b{pc}(Machine& m) {{'
+            yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{'
+            yield bank
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
                 yield f'  uint8_t* {name} = nullptr;'
@@ -258,7 +267,7 @@ def emit(blocks, spans, observed):
             for line in body:
                 # Materialize PC and remaining budget only at an edge or a
                 # guard failure. A resume path includes only its own prefix.
-                yield '    '+line.replace('return;', exit_at)
+                yield '    '+line.replace('m.r[', 'regs[').replace('return;', exit_at)
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'
                 options = shortcuts.get(i.address, ())
@@ -275,8 +284,8 @@ def emit(blocks, spans, observed):
             yield '  }'
         yield '}'
         if interior:
-            yield f'static void b{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
-            yield f'static void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
+            yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
+            yield f'static PS5_ARM_BLOCK void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
     yield 'static constexpr Entry entries[] = {'
     for pc, target in entrypoints.items():
         yield f'  {{{literal(pc)}, {target}}},'

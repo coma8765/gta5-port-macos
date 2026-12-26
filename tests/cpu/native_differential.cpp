@@ -183,6 +183,25 @@ int main() try {
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
                 seed(m,u,rng,k,op.indirect,bit_ops);
+                // The binary32 grid alone often produces arbitrary exponents
+                // in a double. Exercise exact binary64 boundaries as well.
+                if (k < 48 && (std::strncmp(op.name,"vcvtsd2ss ",10) == 0 ||
+                               std::strncmp(op.name,"vcvttsd2si ",11) == 0 ||
+                               std::strncmp(op.name,"vroundsd ",9) == 0 ||
+                               std::strncmp(op.name,"vfmadd213sd ",12) == 0)) {
+                    constexpr uint64_t d[] = {0,0x8000000000000000,1,0x8000000000000001,
+                        0x0010000000000000,0x380fffffffffffff,0x3810000000000000,0x3fe0000000000000,
+                        0x3ff8000000000000,0xc004000000000000,0x41dfffffffffffff,0x41e0000000000000,
+                        0x43dfffffffffffff,0x43e0000000000000,0xc3e0000000000000,0x47efffffe0000000,
+                        0x47effffff0000000,0x7fefffffffffffff,0x7ff0000000000000,0xfff0000000000000,
+                        0x7ff8000000012345,0xfff0000000023456,0x3ff0000010000000,0x3ff0000030000000};
+                    for (unsigned x = 0; x < 3; ++x) {
+                        m.lo[x][0] = d[(k/2+x) % std::size(d)];
+                        check(uc_reg_write(u,UC_X86_REG_XMM0+x,m.lo[x]));
+                    }
+                    std::memcpy(m.bytes.data()+36,&m.lo[2][0],8);
+                    check(uc_mem_write(u,data+36,&m.lo[2][0],8));
+                }
                 const State before = m;
                 op.run(m);
                 if ((op.indirect && k < 3 && m.ok) ||

@@ -6,6 +6,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import decoder, lower
 
 
+def packed_forms():
+    # Split AVX banks, overlapping sources, unaligned loads and extended SIB.
+    for op, prefixes in (('db', ('f1', 'f5')), ('ef', ('f1', 'f5')), ('55', ('f0', 'f4'))):
+        for prefix in prefixes:
+            for rm in ('c0', 'c1', 'c2', '4701'):
+                yield 'c5' + prefix + op + rm
+            yield f'c4a1{int(prefix, 16) & 0x7f:02x}{op}444701'
+    yield from ('c5f9efc0', 'c5fdefc0', 'c4412ddbd3', 'c4412855d3', 'c4412c55d3')
+    for prefix in ('79', '7d'):
+        for rm in ('c0', 'c2', '4701'):
+            yield 'c4e2' + prefix + '58' + rm
+        yield 'c4a2' + prefix + '58444701'
+    # The high six bits of the lane selector are ignored.
+    for imm in ('00', '01', '02', '03', 'fc', 'ff'):
+        for src in ('e37122c2', 'e379224701', '432922d3', 'a37122444701'):
+            yield 'c4' + src + imm
+
+
 def forms():
     # VEX2/VEX3, destination alias, register and unaligned memory sources.
     for op in ('58', '5c', '59', '5e', '51'):
@@ -35,6 +53,18 @@ def forms():
     for prefix in ('c5f8', 'c5f9', 'c4e178', 'c4e179'):
         for rm in ('c0', 'c2'):
             yield prefix + '5b' + rm
+
+    # 64-bit integer sources, destructive scalar conversions, min/max and
+    # corrected double-precision FMA with aliases and unaligned memory.
+    for opcode in ('c4e1f22a', 'c4e1f32a', 'c5f32a', 'c5fb2c', 'c4e1fb2c',
+                   'c5f25d', 'c5f25f', 'c4e2f1a9'):
+        for rm in ('c0', 'c2', '07', '4701'):
+            yield opcode + rm
+    for rm in ('c0', 'c1', 'c2'):
+        yield from ('c5f25a'+rm, 'c5f35a'+rm, 'c5f2c2'+rm+'01')
+        for op in ('0a', '0b'):
+            for mode in (0, 1, 2, 3, 4, 9, 15):
+                yield f'c4e371{op}{rm}{mode:02x}'
 
     # IMUL, partial registers, INC/DEC, sign extension, IDIV, all SET/CMOV
     # conditions, shifts with masked counts, count one and CL.
@@ -85,6 +115,8 @@ def forms():
             for n in (0, 1, 2, 31, 32, 63, 64, 255):
                 yield f'{rex}c1{rm}{n:02x}'
             yield from (f'{rex}d1{rm}', f'{rex}d3{rm}')
+
+    yield from packed_forms()
 
 
 def generate():
