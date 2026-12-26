@@ -3079,8 +3079,11 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         const auto volume = indexed_sampled_volume(d,memory);
         auto desc = [MTLTextureDescriptor new];
         desc.textureType = MTLTextureType3D;
-        desc.pixelFormat = volume.format == IndexedSampledVolume::Format::r16_float
-            ? MTLPixelFormatR16Float : MTLPixelFormatRGBA16Float;
+        switch (volume.format) {
+        case IndexedSampledVolume::Format::r16_float: desc.pixelFormat = MTLPixelFormatR16Float; break;
+        case IndexedSampledVolume::Format::rgba16_float: desc.pixelFormat = MTLPixelFormatRGBA16Float; break;
+        case IndexedSampledVolume::Format::rgba8_unorm: desc.pixelFormat = MTLPixelFormatRGBA8Unorm; break;
+        }
         desc.width = volume.width;
         desc.height = volume.height;
         desc.depth = volume.depth;
