@@ -19,7 +19,7 @@ namespace indexed_raster_detail {
 // Single-sample triangles. The reducer must start at
 // queue initialization or carry all previous writes. Optional CX defaults
 // follow AnyPS5 7251c7a8 QueueState.hpp BuildInitialContextRegisters.
-template<bool Mesh, bool Dual = false>
+template<bool Mesh, bool Dual = false, bool PostDepth = false>
 inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height) {
     const auto at = draw.indices.draw_offset;
     const auto read = [&](Word reg) { return register_value(draw.registers, reg); };
@@ -48,7 +48,10 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
         throw Error{"unsupported_topology", at};
     // Indexed offsets select index bytes, not a consecutive vertex range.
     // The vertex base is applied independently by effective_indices().
-    if (require(0xa200) || require(0xa203) != 0x10)
+    // The postprocess entry separately validates DB planes, operations,
+    // aliases and dimensions. Never infer depth-free from a color mask.
+    static_assert(!PostDepth || (!Mesh && !Dual));
+    if (bool(require(0xa200)) != PostDepth || require(0xa203) != 0x10)
         throw Error{"unsupported_depth_stencil", at};
     expect(0xa000, 0, "unsupported_depth_stencil");
     if (require(0xa2f8)) throw Error{"unsupported_multisampling", at};
@@ -77,6 +80,17 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
     } else if constexpr (Mesh) {
         if ((mask != 15 && mask != 255) || require(0xa08f) != mask)
             throw Error{"unsupported_mesh_color_mask", at};
+    } else if constexpr (PostDepth) {
+        const auto control = require(0xa200);
+        if (control == 0x701) {
+            if (mask || require(0xa08f) != 15 || require(0xa1c5) != 4)
+                throw Error{"unsupported_color_mask",at};
+        } else if (control == 0x763) {
+            if (mask != 15 || require(0xa08f) != 0xffff || require(0xa1c5) != 0x4444)
+                throw Error{"unsupported_color_mask",at};
+        } else if (mask != (control == 0x16 ? 15u : 12u) ||
+                   require(0xa08f) != 15 || require(0xa1c5) != 4)
+            throw Error{"unsupported_color_mask",at};
     } else if ((!partial && !rgb_only && mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
         throw Error{"unsupported_color_mask", at};
     const auto blend = decode_blend_equations(require(0xa1e0), at);
@@ -106,7 +120,15 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
         ((mask == 7 && blend.color == multiply && blend.alpha == BlendEquation{}) ||
          (mask == 15 && blend.color == weighted && blend.alpha == attenuate));
     const bool coverage = !Mesh && blend.color == rgb && (blend.alpha == alpha || blend.alpha == over);
-    if (blend.enabled && (partial || !(additive || composite || postprocess || coverage)))
+    if constexpr (PostDepth) {
+        // RGB accumulation or straight alpha. Both attenuate the existing
+        // alpha by (1-As), without adding any source alpha.
+        constexpr BlendEquation fade{BlendFactor::zero,BlendFactor::one_minus_source_alpha,BlendOperation::add};
+        if (require(0xa200) == 0x763 ?
+            (!blend.enabled || (blend.color != sum && blend.color != rgb) || blend.alpha != fade) :
+            blend.enabled)
+            throw Error{"unsupported_blend",at};
+    } else if (blend.enabled && (partial || !(additive || composite || postprocess || coverage)))
         throw Error{"unsupported_blend", at};
 
     // State.cpp DecodeState: filled faces, first provoking vertex, no

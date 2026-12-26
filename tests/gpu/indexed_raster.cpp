@@ -1,4 +1,5 @@
 #include "gpu/indexed_raster.hpp"
+#include "gpu/indexed_post_depth.hpp"
 #include "gpu/indexed_mesh.hpp"
 #include "gpu/indexed_mesh_resources.hpp"
 
@@ -445,6 +446,112 @@ void dual_raster() {
     reject_pair(cx,targets,"missing_indexed_register");
 }
 
+void post_depth() {
+    auto make = [](Word control) {
+        auto cx = context(64,false);
+        const bool d16 = control == 0x16 || control == 0x46;
+        const bool strip = control == 0x701;
+        cx[2] = 0;
+        cx[7] = 63 | (63<<16);
+        cx[0x10] = d16 ? 0x80000181 : 0xa0000183;
+        cx[0x11] = d16 ? 0x20000180 : 0x20000181;
+        cx[0x12] = cx[0x14] = 0x500;
+        cx[0x13] = cx[0x15] = 0x600;
+        cx[0x1a] = cx[0x1b] = cx[0x1c] = cx[0x1d] = 0;
+        cx[5] = 0x700;
+        cx[0x1e] = 0;
+        cx[0x200] = control;
+        cx[0x2d5] = 0x02002000;
+        cx[0x10b] = strip ? 0x333 : 0x30;
+        cx[0x10c] = strip ? 0x01ffff00 : 0x01f0ff80;
+        cx[0x318] = 0x1000;
+        cx[0x390] = 0;
+        cx[0x31b] = 0;
+        cx[0x31c] = d16 ? 0x40730 : 0x10040730;
+        cx[0x31d] = 0;
+        cx[0x31e] = d16 ? 0x48 : 0x180028;
+        cx[0x323] = cx[0x324] = 0;
+        cx[0x325] = 0x2000;
+        cx[0x3a8] = 0;
+        cx[0x3b0] = (63<<14)|63;
+        cx[0x3b8] = 0x4dc6c000;
+        cx[0x8e] = strip ? 0 : control == 0x46 ? 12 : 15;
+        cx[0x8f] = control == 0x763 ? 0xffff : 15;
+        cx[0x1c5] = control == 0x763 ? 0x4444 : 4;
+        if (control == 0x763) cx[0x1e0] = 0x65000101;
+        return cx;
+    };
+    auto step = [](const Bank& cx) {
+        if (cx.at(0x200) != 0x701) return draw(cx);
+        auto d = draw(cx,6);
+        d.indices = {.draw_offset=20,.next_offset=23,.count=4,.automatic=true};
+        return d;
+    };
+    auto bad = [&](const Bank& cx,std::string_view why) {
+        try { (void)indexed_post_depth_raster(step(cx),64,64); }
+        catch (const Error& e) { check(why == e.reason && e.offset == 20); return; }
+        throw std::runtime_error("invalid post depth accepted");
+    };
+    std::vector<uint8_t> depth(65536,0x45), stencil(65536,0x3b), htile(32768);
+    const Word expanded = 0xfffc000f;
+    for (size_t i=0; i<htile.size(); i+=4) std::memcpy(htile.data()+i,&expanded,4);
+    const std::array memory{Snapshot{0x50000,depth},Snapshot{0x60000,stencil},Snapshot{0x70000,htile}};
+    for (Word control : {0x701,0x763,0x16,0x46}) {
+        const auto cx = make(control);
+        const auto d = step(cx);
+        reject(d,"unsupported_depth_stencil");
+        check(indexed_post_depth_route(d));
+        const auto layout = indexed_post_depth_layout(d);
+        const auto raster = indexed_post_depth_raster(d,64,64);
+        check(raster.write_mask == cx.at(0x8e));
+        const auto planes = indexed_post_depth_writes(d);
+        check(planes.size()==1 && planes[0].bytes==65536);
+        const auto src = indexed_post_depth_snapshot(d,memory);
+        auto rows = indexed_depth_decode(layout,src);
+        if (control == 0x701 || control == 0x763) {
+            check(!layout.write_depth && layout.write_stencil && planes.front().address == 0x60000);
+            const auto pass = indexed_depth_test(layout,true,1,0,0x3b);
+            check(pass.passed && !pass.write_depth && pass.stencil == (control == 0x701 ? 0 : 0x8b));
+            if (control == 0x763) {
+                const auto fail = indexed_depth_test(layout,true,0,1,0x3b);
+                check(!fail.passed && fail.stencil==0x3b);
+            }
+            rows.stencil.front() = pass.stencil;
+            auto out = indexed_depth_writeback(layout,src,{},rows.stencil);
+            check(out.depth.empty() && out.htile.empty() && out.stencil.front()==pass.stencil &&
+                  out.stencil.back()==0x3b);
+        } else {
+            check(layout.element==2 && layout.write_depth && !layout.write_stencil &&
+                  planes.front().address == 0x50000);
+            check(indexed_depth_test(layout,true,0,1,0).write_depth == (control==0x16));
+            rows.depth.front() = 0;
+            auto out = indexed_depth_writeback(layout,src,rows.depth,{});
+            check(out.depth.front()==0 && out.depth.back()==0x45 && out.htile.empty() && out.stencil.empty());
+        }
+        auto other = cx;
+        other[0x3b0] += 1;
+        bad(other,"indexed_geometry_dimensions");
+        other = cx;
+        other[0x318] = 0x500;
+        bad(other,"indexed_geometry_alias");
+        other = cx;
+        other[0x8e] = 1;
+        bad(other,"unsupported_color_mask");
+    }
+    auto cx = make(0x763);
+    cx[0x1e0] = 0x65000504;
+    cx[0x10c] = 0x01f0ff00;
+    check(indexed_post_depth_raster(step(cx),64,64).raster.blend_equations->color.source == BlendFactor::source_alpha);
+    cx[0x10c] ^= 1;
+    bad(cx,"unsupported_post_stencil");
+    cx = make(0x763);
+    cx[0x10] = 0x80000180;
+    bad(cx,"unsupported_indexed_depth_layout");
+    cx = make(0x16);
+    cx[0x12] = cx[0x14] = 0x400;
+    bad(cx,"indexed_index_alias");
+}
+
 void postprocess() {
     auto cx = context(256,false);
     cx[0x1c5] = 4;
@@ -551,6 +658,7 @@ void rg16_mask() {
 
 int main() {
     postprocess();
+    post_depth();
     mesh_groups();
     dual_raster();
     r8_mask();
