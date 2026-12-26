@@ -53,9 +53,62 @@ void rejects(std::string_view reason, F call) {
     }
     throw std::runtime_error("missing direct rejection");
 }
+
+void large_allocations() {
+    static_assert(ScopedDirect::max_blocks == 4096);
+    constexpr uint64_t block = 4 * page, count = 8192;
+    auto fill = [&](Session& s) {
+        // Range and main allocations share one physical namespace and limit.
+        for (unsigned i = 0; i < 4; ++i)
+            check(!s.pool.allocate_range(s.memory, {.rsi=capacity, .rdx=block, .rcx=block, .r8=11, .r9=slot}) &&
+                  s.memory.value == i * block);
+        for (unsigned i = 4; i < 4096; ++i)
+            check(!s.allocate(block, block) && s.memory.value == i * block);
+    };
+    Session normal;
+    fill(normal);
+    check(normal.allocate(block, block) == no_memory && normal.memory.writes == 4096);
+
+    Session large{ScopedDirect::large(), {}};
+    fill(large);
+    auto unexpected = [](auto&...) { throw std::logic_error("unexpected large checkpoint"); };
+    rejects("checkpoint_large_mappings", [&] { large.pool.checkpoint(unexpected); });
+    large.memory.writable = false;
+    check(large.allocate(block, block) == fault && large.memory.writes == 4096 &&
+          !large.pool.contains(4096 * block, block));
+    large.memory.writable = true;
+    for (unsigned i = 4096; i < count; ++i)
+        check(!large.allocate(block, block) && large.memory.value == i * block);
+    check(!large.pool.contains(4095 * block, 2 * block)); // adjacent allocations keep distinct owners
+
+    // Split an allocation above the original limit. The aligned allocator
+    // must skip the two-page hole, then a smaller request must reuse it.
+    constexpr auto cut = 6000 * block;
+    check(!large.release(cut + page, 2 * page));
+    check(large.pool.contains(cut, page) && large.pool.contains(cut + 3 * page, page) &&
+          !large.pool.contains(cut + page, page));
+    check(!large.allocate(block, block) && large.memory.value == count * block);
+    check(!large.allocate(2 * page, page, slot, 7) && large.memory.value == cut + page);
+    uint32_t type{};
+    check(large.pool.query_type(cut + page, 2 * page, type) && type == 7);
+    check(large.pool.query_type(cut + 3 * page, page, type) && type == 3);
+    check(!large.release(cut, 3 * block) && !large.allocate(3 * block, block) &&
+          large.memory.value == cut);
+    check(!large.allocate(capacity - (count + 1) * block) && large.memory.value == (count + 1) * block);
+    check(large.allocate(page) == exhausted);
+
+    // Pinning tracks guest offsets only. No backing pages are allocated here.
+    for (unsigned i = 0; i <= 4096; ++i)
+        large.pool.map(i * block, block, [i](uint32_t value) { check(value == (i < 4 ? 11 : 3)); });
+    check(large.release(4096 * block, 2 * block) == busy && large.pool.contains(4097 * block, block));
+    rejects("overlapping_direct_mapping", [&] { large.pool.map(4096 * block, page, [](uint32_t) {}); });
+    check(!large.release(4097 * block, block) && !large.allocate(block, block) &&
+          large.memory.value == 4097 * block);
+}
 }
 
 int main() {
+    large_allocations();
     Session s;
     auto& m = s.memory;
     check(s.pool.dispatch("pO96TwzOm5E", m, {}) == capacity);
