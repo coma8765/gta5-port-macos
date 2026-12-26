@@ -1,9 +1,13 @@
 #include "scoped_release.hpp"
 #include "scoped_history.hpp"
 
+#include <cerrno>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -35,6 +39,85 @@ struct File {
         return std::vector<char>(std::istreambuf_iterator<char>(in), {});
     }
 };
+
+void seeded_archive() {
+    constexpr size_t block = 128*1024;
+    using Bytes = std::vector<uint8_t>;
+    auto payload = [](size_t size) {
+        Bytes data(size);
+        for (size_t i=0; i<size; ++i) data[i] = uint8_t(i*37 + (i>>9));
+        return data;
+    };
+    auto original = payload(block+65536+73);
+    File seed;
+    checkpoint::Archive{}.save(seed.path,{},[&](auto& ar) { ar.bytes(original.data(),original.size()); });
+    const auto pristine = seed.bytes();
+    bool available = false;
+#ifdef __APPLE__
+    File probe;
+    const int fd = open(seed.path,O_RDONLY);
+    struct stat info{};
+    check(fd >= 0 && !fstat(fd,&info));
+    char attr[sizeof("com.apple.provenance")];
+    const auto n = flistxattr(fd,attr,sizeof(attr),0);
+    available = (info.st_mode & 07777) == 0600 && !info.st_flags &&
+        (!n || (n == sizeof(attr) && !std::memcmp(attr,"com.apple.provenance",sizeof(attr)))) &&
+        !fclonefileat(fd,AT_FDCWD,probe.path,CLONE_NOOWNERCOPY);
+    close(fd);
+#endif
+    // Split the body differently from the seed, including a write spanning
+    // the first 128 KiB boundary after the 32-byte archive identity.
+    auto split = [](auto& ar, Bytes& data) {
+        constexpr size_t first = block-35;
+        ar.bytes(data.data(),first);
+        ar.bytes(data.data()+first,7);
+        ar.bytes(data.data()+first+7,data.size()-first-7);
+    };
+    std::array<Bytes,4> cases{original,original,payload(block+11),payload(block*2+31)};
+    std::array<File,4> outputs;
+    for (size_t i=0; i<cases.size(); ++i) {
+        auto& data = cases[i];
+        if (i) {
+            data[block-33] ^= 0xa5;
+            data[block-32] ^= 0x3c;
+            data.back() ^= 0x17;
+        }
+        File ordinary;
+        auto visit = [&](auto& ar) { split(ar,data); };
+        checkpoint::Archive{}.save(ordinary.path,{},visit);
+        const bool cloned = checkpoint::Archive{}.save(outputs[i].path,{},visit,seed.path);
+        check(!available || cloned);
+        check(outputs[i].bytes() == ordinary.bytes() && seed.bytes() == pristine);
+    }
+    File failed;
+    try {
+        checkpoint::Archive{}.save(failed.path,{},[&](auto& ar) {
+            split(ar,cases.back());
+            throw std::runtime_error("visitor_failed");
+        },seed.path);
+        check(false);
+    } catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "visitor_failed"); }
+    check(access(failed.path,F_OK) == -1 && errno == ENOENT);
+    auto changed = [&](auto& ar) { split(ar,cases.back()); };
+    try {
+        checkpoint::Archive{}.save(outputs.front().path,{},changed,seed.path);
+        check(false);
+    } catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "checkpoint_publish"); }
+    check(outputs.front().bytes() == pristine && seed.bytes() == pristine);
+    File restricted;
+    check(chmod(seed.path,0400) == 0);
+    check(!checkpoint::Archive{}.save(restricted.path,{},changed,seed.path));
+    check(restricted.bytes() == outputs.back().bytes() && seed.bytes() == pristine);
+    check(unlink(seed.path) == 0);
+    File fallback;
+    check(!checkpoint::Archive{}.save(fallback.path,{},changed,seed.path));
+    check(fallback.bytes() == outputs.back().bytes());
+    for (size_t i=0; i<cases.size(); ++i) {
+        Bytes restored(cases[i].size());
+        checkpoint::Archive{}.load(outputs[i].path,{},[&](auto& ar) { ar.bytes(restored.data(),restored.size()); });
+        check(restored == cases[i]);
+    }
+}
 
 void save(File& f, ScopedRegisterHistory& history, uint32_t serial, uint64_t count, bool store = true) {
     checkpoint::Archive{}.save(f.path, {}, [&](auto& ar) { history.checkpoint(ar, store, serial, count); });
@@ -266,6 +349,7 @@ void malformed() {
 }
 
 int main() try {
+    seeded_archive();
     for (uint8_t tag : {3, 4}) { // Truncated async banks and unknown version.
         File bad;
         ScopedQueueRegisters regs;

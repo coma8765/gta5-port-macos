@@ -318,7 +318,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         auto start = std::chrono::steady_clock::now();
         checkpoint::Archive archive(options.extended_mappings);
         if (load) archive.load(options.load, identity, state);
-        else archive.save(options.save, identity, state);
+        else {
+            const bool cloned = archive.save(options.save, identity, state, options.load);
+            std::cerr << "checkpoint_clone=" << cloned << '\n';
+        }
         std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")
                   << std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - start).count()

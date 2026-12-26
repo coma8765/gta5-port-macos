@@ -21,10 +21,19 @@ Load alone continues through the ordinary dispatcher and returns its usual
 status, including 1 for a runtime failure. A run that stops before a requested
 trigger reports the real stop. A file that already exists is never replaced.
 
+When loading and saving on the same APFS volume, the writer tries to clone
+the private source checkpoint. It compares each 64 KiB block with the new
+serialized bytes and writes changes to the clone. The result is a complete
+independent checkpoint with the usual digest. `checkpoint_clone=1` on
+stderr confirms that the writer used a clone. If cloning is unavailable,
+the writer creates a fresh file. Allow space for a full save if the guest
+memory layout changes.
+
 ## Selecting the boundary
 
-Specify exactly one trigger with `--checkpoint-save`. Counts are positive,
-absolute and include work before a restore.
+Use one trigger with `--checkpoint-save`. The export limit can also be paired
+with the varied flip trigger. Counts are positive and cumulative across
+restores except for the per-run export limit.
 
 | Trigger | Boundary |
 | --- | --- |
@@ -32,6 +41,8 @@ absolute and include work before a restore.
 | `--checkpoint-after-calls N` | Immediately after the scoped service counter reaches N, before the next scheduler selection. |
 | `--checkpoint-before-import NID` | Next matching 11-character NID. The scheduler has already selected the thread. The pending INT3 event is included, and the provider has yet to run. |
 | `--checkpoint-after-submission N` | After N successful synchronous retirements. A rejected submission or capture-only stop does not retire. |
+| `--checkpoint-after-exports N` | After N new shader exports retire in this invocation. Requires a shader request directory and store. |
+| `--checkpoint-on-varied-flip` | First committed indexed flip with multiple active RGB colors in this invocation. |
 | `--checkpoint-before-event N` | Before dispatch N, counting callback returns, retries and worker exits. Use the failure event printed on stderr by a prior checkpoint run. |
 | `--checkpoint-before-failure` | Discover the failing event, then automatically repeat from the original input checkpoint or startup and stop one dispatch before it. |
 

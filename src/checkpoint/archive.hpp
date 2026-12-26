@@ -1,5 +1,6 @@
 #pragma once
 
+#include "output.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
@@ -54,7 +55,7 @@ consteval size_t fields(std::index_sequence<I...>) {
 class Archive {
     using Clock = std::chrono::steady_clock;
     Clock::time_point epoch = Clock::now();
-    FILE* out{};
+    std::unique_ptr<Output> out;
     Hash hash;
     std::vector<uint8_t> input;
     size_t cursor{};
@@ -177,7 +178,7 @@ public:
             require(n <= file_limit() - 32 - written);
             written += n;
             hash.add(data, n);
-            if (fwrite(data, 1, n, out) != n) throw std::runtime_error("checkpoint_write");
+            out->write(data,n);
         }
     }
     // Verify a private, immutable copy before decoding even the first length.
@@ -198,21 +199,20 @@ public:
         visit(*this);
         require(cursor == input.size());
     }
-    template<class Visit> void save(const char* path, Digest identity, Visit visit) {
-        std::string temp = std::string(path) + ".XXXXXX";
-        int fd = mkstemp(temp.data());
-        if (fd < 0) throw std::runtime_error("checkpoint_create");
+    template<class Visit> bool save(const char* path, Digest identity, Visit visit,
+                                    const char* seed = nullptr) {
+        out.reset(new Output(path,seed,file_limit()));
         try {
-            std::unique_ptr<FILE, decltype(&fclose)> file(fdopen(fd, "wb"), fclose);
-            if (!file) { close(fd); throw std::runtime_error("checkpoint_create"); }
-            out = file.get();
             item(identity);
             visit(*this);
             auto digest = hash.finish();
-            if (fwrite(digest.data(), 1, 32, out) != 32 || fflush(out) || fsync(fd) ||
-                link(temp.c_str(), path)) throw std::runtime_error("checkpoint_publish");
-        } catch (...) { unlink(temp.c_str()); throw; }
-        unlink(temp.c_str());
+            out->write(digest.data(),digest.size());
+            auto file = std::move(out);
+            return file->publish(path);
+        } catch (...) {
+            out.reset();
+            throw;
+        }
     }
 };
 }
