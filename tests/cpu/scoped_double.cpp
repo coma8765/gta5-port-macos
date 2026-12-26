@@ -25,7 +25,7 @@ struct Cases {
 
     void probe(std::vector<uint8_t> op, Lanes a, Lanes b, uint32_t mode,
                Lanes expected, uint32_t flags, uint64_t rax = UINT64_MAX, uint64_t rcx = 0,
-               std::string_view fault = {}, unsigned indexed_width = 0) {
+               std::string_view fault = {}, unsigned indexed_width = 0, bool fault_at_base = false) {
         const auto pc = next;
         next += 64;
         const auto width = indexed_width ? indexed_width : 8;
@@ -52,7 +52,7 @@ struct Cases {
         const bool ok = fault.empty()
             ? result.reason == Reason::service && result.trap_pc == pc + bytes.size() - 1
             : result.reason == Reason::fault && result.detail == fault && result.state.rip == entry &&
-              (fault != "read_unmapped" || result.fault_address == (indexed_width ? end : address));
+              (fault != "read_unmapped" || result.fault_address == (indexed_width && !fault_at_base ? end : address));
         if (ok && std::bit_cast<Lanes>(output) == expected && mxcsr == (mode | flags) &&
             result.state.rax == rax && result.state.rcx == rcx) return;
         std::fprintf(stderr, "case=%llu %s rip=%llx mxcsr=%x rax=%llx rcx=%llx\n",
@@ -223,6 +223,35 @@ struct Cases {
         probe(test,a,b,scoped,{all},0,UINT64_MAX-255,1);
     }
 
+    void blend_double() {
+        constexpr Lanes a{sign, 2, 3, 4}, b{5, 0x7ff0000000000001, 7, 8};
+        for (bool wide : {false,true}) {
+            const uint8_t vex = wide ? 0x7d : 0x79;
+            const auto width = wide ? 32u : 16u;
+            // High mask bits are ignored. Signaling NaNs move as raw bits.
+            const Lanes expected{sign,b[1],wide ? 7u : 0u,wide ? 4u : 0u};
+            probe({0xc4,0xe3,vex,0x0d,0xc1,0xf6},a,b,scoped,expected,0);
+            const std::vector<uint8_t> mem{0xc4,0xe3,vex,0x0d,0x44,0x0a,108,0xf6};
+            probe(mem,a,b,scoped,expected,0,UINT64_MAX,3,{},width);
+            probe(mem,a,b,scoped,a,0,UINT64_MAX,3,"read_unmapped",width,true);
+        }
+        constexpr Lanes left{bits(4),bits(5),bits(6),bits(7)};
+        constexpr Lanes right{bits(1),bits(2),bits(3),bits(8)};
+        probe({0xc5,0xfb,0x10,0x47,8,0xc5,0xf9,0x16,0x47,16},left,right,scoped,
+              {bits(5),bits(6)},0);
+        const auto packed = std::bit_cast<Lanes>(std::array<float,8>{1,2,6,4});
+        probe({
+            0xc5,0xfd,0x6f,0xd0,           // vmovdqa ymm2, ymm0
+            0xc4,0xe3,0x75,0x0d,0xca,4,   // vblendpd ymm1, ymm1, ymm2, 4
+            0xc4,0xe2,0x7d,0x19,0x17,     // vbroadcastsd ymm2, [rdi]
+            0xc4,0xe3,0x75,0x0d,0xca,8,   // vblendpd ymm1, ymm1, ymm2, 8
+            0xc5,0xfb,0x10,0x47,8,         // vmovsd xmm0, [rdi+8]
+            0xc5,0xf9,0x16,0x47,16,        // vmovhpd xmm0, xmm0, [rdi+16]
+            0xc5,0xfd,0x5a,0xc9,           // vcvtpd2ps xmm1, ymm1
+            0xc5,0xfd,0x6f,0xc1,           // vmovdqa ymm0, ymm1
+        },left,right,scoped,packed,0);
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -259,6 +288,7 @@ int main(int argc, char** argv) try {
     cases.round_packed();
     cases.fused_double();
     cases.compare_packed();
+    cases.blend_double();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());
