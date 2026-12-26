@@ -22,14 +22,76 @@ struct Machine;
 using Block = void (PS5_ARM_BLOCK *)(Machine&);
 struct Entry { uint64_t pc; Block run; };
 
-// Index by guest page for both data and stack misses. A slot is only
-// a hint. Window::access still checks the full range, epoch and rights.
+// A page selects a candidate, never an unchecked address.
+template<class Slot = FexMemory::Window>
 class WindowCache {
-    std::array<FexMemory::Window, 128> slots;
+    std::array<Slot, 128> slots;
 public:
-    FexMemory::Window& select(uint64_t address) {
+    Slot& select(uint64_t address) {
         return slots[(address >> 12) % slots.size()];
     }
+    void clear() { slots.fill({}); }
+};
+
+// Epochs change only between exclusive native dispatches. A grant has
+// room for 16 bytes at every offset below its limit. Zero denies access.
+class DispatchCache {
+    struct Grant {
+        uint64_t start{}, read16{}, write16{};
+        uint8_t* host{};
+    };
+    static_assert(sizeof(Grant) == sizeof(FexMemory::Window));
+    WindowCache<Grant> slots;
+    uint64_t epoch{};
+
+    template<bool Write>
+    [[gnu::noinline]] uint8_t* slow(FexMemory& memory, uint64_t address, unsigned width) {
+        auto& slot = slots.select(address);
+        const auto bound = Write ? slot.write16 : slot.read16;
+        const auto offset = address - slot.start;
+        // Retain exact-width hits for wider groups and the last 15 bytes.
+        if (bound && width && width <= bound + 15 && offset <= bound + 15 - width)
+            return slot.host + offset;
+        FexMemory::Window w;
+        auto* p = w.access<Write>(memory, address, width);
+        if (p) {
+            // Install only a checked extent of this owner. In particular a
+            // read across mixed pages cannot authorize a later store.
+            const auto limit = w.size >= 16 ? w.size - 15 : 0;
+            slot = {w.start, limit, w.grant == epoch ? limit : 0, w.host};
+        }
+        return p;
+    }
+public:
+    // One Machine owns this view. No mapping change, service or GPU
+    // callback can run until the dispatch returns and destroys the view.
+    class View {
+        FexMemory& memory;
+        DispatchCache& cache;
+    public:
+        View(FexMemory& m, DispatchCache& c) : memory(m), cache(c) {
+            if (cache.epoch != m.window_epoch()) {
+                cache.slots.clear();
+                cache.epoch = m.window_epoch();
+            }
+        }
+        View(const View&) = delete;
+        template<bool Write>
+        [[nodiscard]] uint8_t* access(uint64_t address, unsigned width) const {
+            if (width && width <= 16) {
+                const auto& slot = cache.slots.select(address);
+                const auto offset = address - slot.start;
+                if (offset < (Write ? slot.write16 : slot.read16)) return slot.host + offset;
+            }
+            return cache.slow<Write>(memory, address, width);
+        }
+        template<class Visitor>
+        void borrow_writable(uint64_t address, Visitor visit) const {
+            const auto& slot = cache.slots.select(address);
+            if (slot.write16 && address - slot.start < slot.write16 + 15)
+                visit(slot.start, slot.write16 + 15, slot.host);
+        }
+    };
 };
 
 // No generated program can select a host pointer. A guest target must match
@@ -38,7 +100,7 @@ class Dispatcher {
     uint64_t generation{};
     bool valid{};
     std::vector<Entry> table;
-    WindowCache windows;
+    DispatchCache windows;
     // Keep the layout independent of private build definitions.
     std::unique_ptr<class PrivateTrace> trace;
     bool validate(FexMemory&);

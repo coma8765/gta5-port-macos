@@ -6,6 +6,7 @@
 #include <vector>
 
 namespace ps5::cpu {
+namespace arm_native { class DispatchCache; }
 
 // Owned by one engine thread. Guest addresses are never host addresses.
 // All native accesses must first check their full width and ELF permissions.
@@ -55,6 +56,7 @@ public:
     // changes the epoch at paused-engine boundaries, so a retained window
     // can survive a call to a service but cannot retain stale permissions.
     class Window {
+        friend class arm_native::DispatchCache;
         uint64_t start{}, size{};
         uint8_t* host{};
         uint64_t grant{}; // The high bit narrows this grant to reads.
@@ -76,6 +78,7 @@ public:
             return refill(memory, address, width, Write);
         }
     };
+    uint64_t window_epoch() const { return data_epoch; }
     uint64_t text_epoch() const { return code_epoch; }
     void bump_text_epoch() { code_epoch = next_epoch(); }
 

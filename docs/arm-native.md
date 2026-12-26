@@ -60,6 +60,12 @@ Host reads under the ARM experiment synchronize pending GPU writes before consul
 
 A direct service call can reuse its verified immutable CALL and PLT bytes for the current image epoch. The slot, stub, frame, binding and return checks remain live. While paused at a service trap, the ARM adapter can copy a two-byte stub or an eight-byte slot or return address from one readable shared page. It checks pending GPU writes and publication failures first. Every decline follows the original read path, including cross-page reads, hooked tails and GPU synchronization. No mutable service value or host pointer survives the read. The next guest quantum or checked return clears the pause state. The source SMEM planner may also borrow shader bytes for the duration of its synchronous walk. The first FEX fallback after a generated prefix receives a one-instruction budget so it can return to an available native successor quickly.
 
+### Memory grants within one dispatch
+
+The ARM dispatcher owns 128 page-indexed grants. Each execution checks the memory owner's generation once on entry. A change clears the entire bank, including read-only grants. The engine must remain the exclusive owner throughout execution. A service, a mapping change or a GPU fence transition must return control to the owner before these grants can be reused.
+
+For widths from 1 through 16, independent read and write limits prove that all 16 bytes fit. Zero denies access. A wider operand or an access in the final 15 bytes uses an exact-width check, then a checked window refill on a miss. Adjacent allocations never form a single grant. Run `native_memory_test --benchmark` to compare stable and alternating memory owners.
+
 ## Measurement
 
 `ARM_NATIVE` reports cumulative probes, productive entries, generated instruction charges, block attempts, text validations and rejects, FEX retirements and detailed nanoseconds after the sequence. Use frame deltas. Divide actual generated charges and FEX retirements separately by total guest charges. The remainder includes service traps and reference work. The legacy native counter pools multiple engines. Measure FEX call share as FEX entries divided by FEX entries plus productive native entries. Call share and instruction share have different denominators. Neither estimates elapsed time.

@@ -10,6 +10,7 @@
 #include <string_view>
 
 using ps5::cpu::arm_native::WindowCache;
+using ps5::cpu::arm_native::DispatchCache;
 using ps5::cpu::FexMemory;
 using ps5::cpu::GpuWriteRange;
 
@@ -87,6 +88,72 @@ void revocation() {
     check(!a.access<true>(*engine, base, 1), "owner replacement");
 }
 
+// Re-enter between probes to exercise invalidation and owner replacement.
+struct Reentered {
+    DispatchCache bank;
+    template<bool Write>
+    uint8_t* probe(FexMemory& memory, uint64_t address, unsigned width) {
+        return DispatchCache::View(memory, bank).access<Write>(address, width);
+    }
+};
+
+void dispatch_windows() {
+    using View = DispatchCache::View;
+    FexMemory m;
+    Reentered w;
+    auto* bytes = m.map(base, 2 * page, 6);
+    constexpr auto mid = base + page, end = mid + page, alias = base + 128 * page;
+    auto* other = m.map(alias, page, 4);
+    m.map(end, page, 6);
+    {
+        View v(m, w.bank);
+        check(v.access<true>(base, 8) == bytes, "warm write");
+        check(v.access<false>(base, 16) == bytes, "fast read");
+        check(v.access<true>(mid - 1, 16) == bytes + page - 1, "crossing");
+        check(!v.access<false>(base, 0) && !v.access<true>(base, UINT32_MAX), "invalid width");
+        check(!v.access<true>(base-1, 2) && !v.access<false>(UINT64_MAX, 2), "offset underflow");
+        for (unsigned width = 1; width <= 32; ++width) {
+            check(v.access<true>(end - width, width) == bytes + 2*page - width, "exact end");
+            check(!v.access<false>(end - width, width+1), "adjacent allocation");
+        }
+        check(v.access<false>(alias, 8) == other && !v.access<true>(alias, 1), "read-only collision");
+        check(v.access<true>(base, 16) == bytes, "writable collision");
+        bool borrowed = false;
+        v.borrow_writable(base, [&](uint64_t at, uint64_t size, uint8_t* host) {
+            borrowed = at == base && size == 2*page && host == bytes;
+        });
+        check(borrowed, "stack borrowing");
+    }
+    bytes[0] = 42;
+    const auto* shared = w.probe<false>(m, base, 1);
+    check(shared && *shared == 42, "cached a value");
+    m.protect(mid, page, 4);
+    check(!w.probe<true>(m, mid, 1), "stale permission");
+    check(w.probe<false>(m, mid-4, 8) && !w.probe<true>(m, mid, 1), "mixed read upgraded");
+    check(w.probe<true>(m, mid-1, 1) && !w.probe<true>(m, mid-1, 2), "mixed boundary");
+    m.protect(mid, page, 6);
+    check(w.probe<true>(m, mid, 1), "upgrade");
+    m.fence_gpu_pages(std::array<GpuWriteRange, 1>{{{mid+8, 8, 1}}});
+    check(!w.probe<false>(m, mid, 1) && !w.probe<true>(m, mid-1, 2), "GPU fence");
+    m.release_gpu_pages();
+    check(w.probe<true>(m, mid, 8), "GPU release");
+    m.discard_unpublished(base, 2 * page);
+    check(!w.probe<false>(m, mid, 1), "rollback");
+    for (unsigned elf = 0; elf < 8; ++elf) {
+        auto* remap = m.map(base, page, elf);
+        check(w.probe<false>(m, base, 16) == ((elf == 4 || elf == 6) ? remap : nullptr), "ELF read");
+        check(w.probe<true>(m, base, 4) == (elf == 6 ? remap : nullptr), "ELF write");
+        m.discard_unpublished(base, page);
+    }
+    std::optional<FexMemory> owner(std::in_place);
+    constexpr auto limit = uint64_t{1} << 47;
+    auto* high = owner->map(limit-page, 2 * page, 6);
+    check(w.probe<true>(*owner, limit-16, 16) == high + page - 16 &&
+          !w.probe<false>(*owner, limit, 1) && !w.probe<true>(*owner, limit-1, 2), "noncanonical");
+    owner.emplace();
+    check(!w.probe<false>(*owner, limit-16, 1), "replaced engine");
+}
+
 void indexed_windows() {
     FexMemory m;
     WindowCache cache;
@@ -113,9 +180,40 @@ void indexed_windows() {
     check(!read(base) && !read(base+page) && read(conflict) == b, "stale cache");
 }
 
+void all_slots() {
+    FexMemory m;
+    DispatchCache bank;
+    constexpr auto bytes = 128 * page;
+    auto* data = m.map(0, bytes, 6);
+    auto* other = m.map(bytes, bytes, 4);
+    {
+        DispatchCache::View view(m, bank);
+        for (uint64_t at = 0; at < bytes; at += page)
+            check(view.access<true>(at, 16) == data+at, "warm all slots");
+        for (uint64_t at = 0; at < bytes; at += page)
+            check(view.access<false>(at+bytes, 8) == other+at &&
+                  !view.access<true>(at+bytes, 8) &&
+                  view.access<true>(at, 1) == data+at, "full alias cycle");
+    }
+    m.protect(0, bytes, 4);
+    {
+        DispatchCache::View view(m, bank);
+        for (uint64_t at = 0; at < bytes; at += page) {
+            check(!view.access<true>(at, 8) && view.access<false>(at, 8) == data+at,
+                  "all slots revoked");
+            view.borrow_writable(at, [](auto...) { throw std::runtime_error("stale borrow"); });
+        }
+    }
+    m.protect(0, bytes, 6);
+    DispatchCache::View view(m, bank);
+    for (uint64_t at = 0; at < bytes; at += page)
+        check(view.access<true>(at, 16) == data+at, "all slots restored");
+}
+
 void differential() {
     FexMemory m;
     FexMemory::Window w;
+    DispatchCache bank;
     constexpr unsigned count = 64;
     auto* raw = m.map(base, count * page, 6);
     std::mt19937 random(7351);
@@ -125,10 +223,13 @@ void differential() {
         if (step % 401 == 0) m.protect(addr - addr % page, page, (random() & 1) ? 4 : 6);
         if (step % 733 == 0) m.fence_gpu_pages(std::array<GpuWriteRange, 1>{{{addr, 1}}});
         if (step % 911 == 0) m.release_gpu_pages();
+        DispatchCache::View view(m, bank);
         const auto* read = w.access<false>(m, addr, width);
         check(read == m.ordinary_read(addr, width), "read differs from checked memory");
+        check(read == view.access<false>(addr, width), "dispatch read");
         auto* write = w.access<true>(m, addr, width);
         check(write == m.lookup(addr, width, 6), "write differs from checked memory");
+        check(write == view.access<true>(addr, width), "dispatch write");
         if (write) {
             std::memset(write, 0xab, width);
             check(raw[addr - base + width - 1] == 0xab, "last byte");
@@ -231,9 +332,73 @@ void measure_index(const char* label, unsigned stride) {
     std::printf("%s median ns/dependent load, old %.3f, page %.3f, folded %.3f\n",
                 label, samples[0][4], samples[1][4], samples[2][4]);
 }
+
+// Use the same 128 guest pages, allocation layout and permissions in
+// both owners. Their backing words differ to detect a missed reset.
+struct LegacyView {
+    FexMemory& memory;
+    WindowCache<>& cache;
+    template<bool Write> uint8_t* access(uint64_t address, unsigned width) {
+        return cache.select(address).access<Write>(memory, address, width);
+    }
+};
+
+template<class View, class Cache>
+[[gnu::noinline]] uint64_t part(Cache& cache, FexMemory& m, uint64_t addr, unsigned loads) {
+    View view{m, cache};
+    for (unsigned i = 0; i < loads; ++i) {
+        auto* p = view.template access<false>(addr, 8);
+        check(p != nullptr, "dispatch chase");
+        std::memcpy(&addr, p, 8);
+    }
+    return addr;
+}
+
+void measure_dispatch() {
+    FexMemory owners[2];
+    std::array<uint64_t,128> order{};
+    for (unsigned j = 0; j < order.size(); ++j) order[j] = base + j*page;
+    std::shuffle(order.begin(), order.end(), std::mt19937(968));
+    for (unsigned k = 0; k < 2; ++k) {
+        for (unsigned j = 0; j < order.size(); ++j) {
+            auto* p = owners[k].map(order[j], page, 6);
+            std::memcpy(p, &order[(j+1+k)%order.size()], 8);
+        }
+    }
+    using Clock = std::chrono::steady_clock;
+    constexpr unsigned count = 8191;
+    // Zero loads isolates the view setup and clearing work. One and 63
+    // also include dependent reads and any compulsory refills.
+    for (bool reset : {false,true}) for (unsigned loads : {0u, 1u, 63u}) {
+        WindowCache<> old;
+        DispatchCache bank;
+        std::array<std::array<double,9>,2> samples;
+        for (unsigned round = 0; round < 10; ++round) {
+            for (unsigned k = 0; k < 2; ++k) {
+                const auto mode = (round + k) % 2;
+                auto addr = order[round];
+                const auto begin = Clock::now();
+                for (unsigned j = 0; j < count; ++j) {
+                    auto& owner = owners[reset ? j%2 : 0];
+                    addr = mode ? part<DispatchCache::View>(bank, owner, addr, loads)
+                                : part<LegacyView>(old, owner, addr, loads);
+                }
+                const auto ns = std::chrono::duration<double, std::nano>(Clock::now()-begin);
+                const auto steps = loads * (count + (reset ? count/2 : 0));
+                check(addr == order[(round+steps)%order.size()], "dispatch owner mismatch");
+                if (round) samples[mode][round-1] = ns.count()/count;
+            }
+        }
+        for (auto& row : samples) std::sort(row.begin(), row.end());
+        std::printf("128 pages, %s, %u loads, median ns/dispatch, page %.3f, proof %.3f\n",
+                    reset ? "alternate owners" : "stable owner", loads, samples[0][4], samples[1][4]);
+    }
+}
 }
 
 int main(int argc, char** argv) {
+    dispatch_windows();
+    all_slots();
     boundaries();
     revocation();
     differential();
@@ -245,5 +410,6 @@ int main(int argc, char** argv) {
         measure_index("adjacent pages", 1);
         measure_index("page conflict", 256);
         measure_index("fold conflict", 257);
+        measure_dispatch();
     }
 }

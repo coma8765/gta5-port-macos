@@ -16,7 +16,7 @@ using integer::mask;
 using integer::sext;
 struct Machine {
     FexMemory& memory;
-    WindowCache& windows;
+    DispatchCache::View windows;
     uint64_t* r;
     uint8_t* xmm;
     uint8_t* high;
@@ -88,7 +88,7 @@ struct Machine {
 
     template<bool Write>
     uint8_t* ram(uint64_t addr, unsigned size) const {
-        return windows.select(addr).access<Write>(memory, addr, size);
+        return windows.access<Write>(addr, size);
     }
     // Borrow one RW extent per base register, scoped to this Machine.
     // Use separate slots because RBP need not point into the stack.
@@ -100,9 +100,8 @@ struct Machine {
     } stack[2]{};
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
-        auto& window = windows.select(addr);
-        auto* p = window.access<Write>(memory, addr, size);
-        if (p) window.borrow_writable(memory, [&](uint64_t base, uint64_t bytes, uint8_t* host) {
+        auto* p = windows.access<Write>(addr, size);
+        if (p) windows.borrow_writable(addr, [&](uint64_t base, uint64_t bytes, uint8_t* host) {
             stack[BP] = {base, bytes, host};
         });
         return p;
@@ -310,7 +309,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                              uint64_t service, uint8_t& cancel) {
     if (!validate_generation(memory)) return 0;
-    Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
+    Machine m{memory, {memory, windows}, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
     if (trace_links) m.links = &links;
 #ifdef PS5_ARM_TRACE_FRAME
