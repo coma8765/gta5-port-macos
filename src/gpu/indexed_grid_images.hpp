@@ -18,6 +18,13 @@ struct IndexedGridViews {
 // shape and metadata bits. The compiler expands the alpha select of packed
 // 11:11:10 integer views when it lowers those views to a single uint.
 inline bool grid_image_matches(std::array<Word,8> raw, const IndexedGridImage& view) {
+    // Typed R16_FLOAT 2D sampling keeps R001. Only uint storage reflection
+    // expands the selectors. Never normalize the guest's mip selection.
+    if ((raw[1]&0x1ff00000u)==(13u<<20) && raw[3]>>28==9) {
+        if (view.binding!=(view.storage ? 38u : 3u) || !indexed_r16_mip_control(raw[3]))
+            return false;
+        if (view.storage) raw[3]=(raw[3]&~0xfffu)|0xfac;
+    }
     // The R16_FLOAT volume write packs a single half in the shader. Only
     // the binding-42 storage view expands the guest R001 selectors to RGBA.
     if (view.storage && (raw[1]&0x1ff00000u)==(13u<<20) && raw[3]>>28==0xa) {
@@ -122,6 +129,28 @@ inline IndexedGridViews resolve_grid_views(const SubmissionCapture& capture, con
             result.writes.push_back(r);
         } else result.reads.push_back(r);
     };
+    // Selected subresources must be disjoint, even in the shared tile
+    // tail. No other image type may participate in this exception.
+    struct MipAccess {
+        BufferRange range;
+        Word levels{};
+        bool read{}, write{};
+    };
+    std::vector<MipAccess> mips;
+    auto mip = [&](BufferRange range, Word level, bool storage) {
+        auto it = std::ranges::find_if(mips,[&](const auto& m) {
+            return m.range.address == range.address && m.range.bytes == range.bytes;
+        });
+        if (it == mips.end()) {
+            mips.push_back({range});
+            it = mips.end()-1;
+        }
+        const Word bit = 1u << level; // bounded by indexed_r16_mip
+        require(!(it->levels & bit),"indexed_compute_image_alias");
+        it->levels |= bit;
+        if (storage) it->write = true;
+        else it->read = true;
+    };
     std::array<bool,160> used{};
     for (const auto& view : requests) {
         const auto& d = view.descriptor;
@@ -146,9 +175,19 @@ inline IndexedGridViews resolve_grid_views(const SubmissionCapture& capture, con
         require(matched,"unverified_indexed_compute_image");
         if (view.storage) {
             auto image = indexed_storage_view(d,current);
-            plane(image.range,true);
-            plane(image.keys,true);
+            if (image.layout == IndexedComputeImage::Layout::tiled_r16_mip)
+                mip(image.range,image.level,true);
+            else {
+                plane(image.range,true);
+                plane(image.keys,true);
+            }
             result.outputs.push_back(image);
+        } else if ((d[1]&0x1ff00000u)==(13u<<20) && d[3]>>28==9) {
+            const auto v = indexed_r16_mip(d);
+            const auto bytes = resource_range(v.address,v.bytes,current);
+            auto it = std::ranges::find(current,v.address,&Snapshot::address);
+            require(it!=current.end() && it->data.size()==bytes.size(),"missing_grid_sample");
+            mip({v.address,v.bytes},v.level,false);
         } else {
             // Track the whole captured range covering each plane, including
             // its padding. The sampler independently checks the typed extent.
@@ -162,6 +201,12 @@ inline IndexedGridViews resolve_grid_views(const SubmissionCapture& capture, con
             read((Address(d[0])<<8)|(Address(d[1]&255)<<40));
             if (d[6]&0xffffff) read((Address(d[7])<<16)|(Address(d[6]>>24)<<8));
         }
+    }
+    // Check the complete allocation against every other binding, regardless
+    // of reflection order. Only the journal entry is shared between levels.
+    for (const auto& m : mips) {
+        plane(m.range,m.write);
+        if (m.write && m.read) result.reads.push_back(m.range);
     }
     require(!result.outputs.empty() &&
             result.outputs.size()==layout->direct_rw_images.size()+layout->rw_images.size(),

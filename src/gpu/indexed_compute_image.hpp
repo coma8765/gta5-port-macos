@@ -4,6 +4,7 @@
 #include "gpu/indexed_compute_buffers.hpp"
 #include "gpu/indexed_copy_views.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
+#include "gpu/indexed_r16_mip.hpp"
 #include "gpu/indexed_r16_volume.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/scoped_storage_array.hpp"
@@ -18,15 +19,16 @@ struct IndexedComputeImage {
     BufferRange keys{};
     std::span<const uint8_t> metadata{};
     enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d, linear_rg16_2d,
-                        tiled_r16_volume };
+                        tiled_r16_volume, tiled_r16_mip };
     Layout layout{};
+    Word level{};
 
     bool dense() const {
         return layout == Layout::linear_rg16_array || layout == Layout::linear_r8_2d ||
                layout == Layout::linear_rg16_2d;
     }
     bool two_dimensional() const {
-        return layout == Layout::tiled_rg16_2d || layout == Layout::linear_r8_2d ||
+        return layout == Layout::tiled_r16_mip || layout == Layout::tiled_rg16_2d || layout == Layout::linear_r8_2d ||
                layout == Layout::linear_rg16_2d;
     }
 
@@ -36,6 +38,8 @@ struct IndexedComputeImage {
         if (layout != Layout::standard) {
             if (x >= width || y >= height || z)
                 throw Error{"scoped_storage_coordinates",0,range.address,range.bytes,"resource"};
+            if (layout == Layout::tiled_r16_mip)
+                return IndexedR16Mip{range.address,range.bytes,width,height,level}.offset(x,y);
             if (dense()) return (size_t(y)*width+x)*texel_bytes;
             return guest_surface_offset({range.address,width,height,range.bytes},x,y);
         }
@@ -91,7 +95,17 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
                                    std::span<const Snapshot> memory, bool sampled) {
     IndexedComputeImage image{};
     if (sampled && d[3] != 0x91b00fac) throw Error{"unsupported_indexed_array_layout",0};
-    if (d[3] == 0xa1b00fac && (d[1]&0x1ff00000u) == (13u<<20)) {
+    if ((d[1]&0x1ff00000u) == (13u<<20) && d[3]>>28 == 9) {
+        // The uint storage binding reflects expanded RGBA selectors. The
+        // physical format and selected subresource stay those of the raw T#.
+        if ((d[3]&0xfffu) != 0xfac) throw Error{"unsupported_indexed_r16_storage",0};
+        auto raw = d;
+        raw[3] = (d[3]&~0xfffu) | 0x204;
+        const auto v = indexed_r16_mip(raw);
+        image = {{v.address,v.bytes},{},v.width,v.height,1,2,false};
+        image.layout = IndexedComputeImage::Layout::tiled_r16_mip;
+        image.level = v.level;
+    } else if (d[3] == 0xa1b00fac && (d[1]&0x1ff00000u) == (13u<<20)) {
         const auto v = indexed_r16_volume(d,true);
         image = {{v.address,v.bytes},{},v.width,v.height,v.depth,2,true};
         image.layout = IndexedComputeImage::Layout::tiled_r16_volume;
@@ -156,12 +170,14 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
 
 inline size_t linear_size(const IndexedComputeImage& image) {
     const auto limit = image.volume ? 2048u : 16384u;
+    using Layout = IndexedComputeImage::Layout;
     const bool supported = image.keys.bytes
         ? (image.volume ? image.texel_bytes == 8 :
            image.width == 256 && image.height == 256 && (image.depth == 6 || image.depth == 1) &&
            image.texel_bytes == 4 && image.range.bytes == image.depth*6*65536)
         : (image.volume ? image.texel_bytes == 2 :
-           image.depth == 1 && (image.texel_bytes == 1 || image.texel_bytes == 4));
+           image.depth == 1 && (image.texel_bytes == 1 || image.texel_bytes == 4 ||
+               (image.layout == Layout::tiled_r16_mip && image.texel_bytes == 2)));
     if (!supported || !image.width || image.width > limit || !image.height || image.height > limit ||
         !image.depth || image.depth > 2048 || image.bytes.size() != image.range.bytes ||
         !image.range.address || image.range.bytes > indexed_range_payload_limit ||
@@ -169,8 +185,15 @@ inline size_t linear_size(const IndexedComputeImage& image) {
         (image.keys.bytes && (image.range.bytes%256 || image.keys.bytes != image.range.bytes/256)))
         throw Error{"invalid_indexed_compute_texture_extent",0};
     check_resource_range(image.range.address,image.range.bytes);
-    using Layout = IndexedComputeImage::Layout;
-    if (image.layout == Layout::tiled_r16_volume) {
+    if (image.layout != Layout::tiled_r16_mip && image.level)
+        throw Error{"invalid_indexed_compute_texture_extent",0};
+    if (image.layout == Layout::tiled_r16_mip) {
+        const auto v = indexed_r16_mip(image.range.address,image.level);
+        if (image.volume || image.depth != 1 || image.texel_bytes != 2 || image.keys.bytes ||
+            image.keys.address || v.width != image.width || v.height != image.height ||
+            v.bytes != image.range.bytes)
+            throw Error{"invalid_indexed_compute_texture_extent",0};
+    } else if (image.layout == Layout::tiled_r16_volume) {
         if (!image.volume || image.texel_bytes != 2 || image.keys.bytes || image.keys.address ||
             image.range.bytes != indexed_r16_volume(image.range.address,image.width,image.height,image.depth).bytes)
             throw Error{"invalid_indexed_compute_texture_extent",0};
@@ -246,6 +269,19 @@ inline std::vector<uint8_t> indexed_storage_linear(const IndexedComputeImage& im
         std::memcpy(linear.data()+dst,image.bytes.data()+src,n);
     });
     return linear;
+}
+
+// Multiple disjoint mip views retire into one journal entry. The caller
+// seeds it from the acquired backing exactly once before applying overlays.
+inline void indexed_storage_overlay(const IndexedComputeImage& image, std::span<const uint8_t> linear,
+                                    std::span<uint8_t> backing) {
+    using namespace indexed_storage_detail;
+    if (image.layout != IndexedComputeImage::Layout::tiled_r16_mip ||
+        backing.size() != image.range.bytes || linear.size() != linear_size(image))
+        throw Error{"invalid_indexed_compute_texture_result",0};
+    active_texels(image,[&](size_t src, size_t dst, size_t n) {
+        std::memcpy(backing.data()+dst,linear.data()+src,n);
+    });
 }
 
 inline std::vector<Resource> indexed_storage_results(const IndexedComputeImage& image,

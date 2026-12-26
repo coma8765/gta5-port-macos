@@ -68,6 +68,108 @@ void fails(std::string_view why, auto operation) {
     throw std::runtime_error("invalid storage image accepted");
 }
 
+void tiled_r16_mips() {
+    constexpr Word eud = 0x31000;
+    auto raw = [](Word level) {
+        return Image{base>>8,0xc0d00000,0x1ffc1ff,0x90900204u | level*0x11000,
+                     0,0x7000a0,0,0};
+    };
+    auto storage = [&](Word level) {
+        IndexedGridImage view{38,raw(level),true};
+        view.descriptor[3] = (view.descriptor[3]&~0xfffu)|0xfac;
+        return view;
+    };
+    const IndexedGridImage sample{3,raw(7),false};
+    auto out = storage(8);
+    check(grid_image_matches(raw(7),sample) && grid_image_matches(raw(8),out));
+    check(!grid_image_matches(raw(7),out) && !grid_image_matches(out.descriptor,out));
+    check(!grid_image_matches(raw(8),{38,raw(8),true}));
+    check(!grid_image_matches(raw(8),{39,out.descriptor,true}));
+    check(!grid_image_matches(raw(7),{10,raw(7),false}));
+    for (size_t i=0; i<8; ++i) {
+        auto d = raw(8);
+        d[i] ^= 1;
+        check(!grid_image_matches(d,out));
+    }
+
+    // One registered direct buffer, an EUD with a sampled level followed
+    // by three storage levels. The mip tail shares the same 64 KiB tile.
+    Fixture f;
+    auto& h = f.c.resources.front().bytes;
+    auto put = [&](size_t pos,uint16_t value) { std::memcpy(h.data()+pos,&value,2); };
+    put(152,32); put(178,4);
+    put(158,2); put(194,32);
+    put(160,3); put(196,40); put(198,48); put(200,56);
+    constexpr size_t extent = 0xab0000;
+    f.c.resources.back().bytes.assign(extent,0xa5);
+    f.c.resources.push_back({eud,std::vector<uint8_t>(128)});
+    auto slot = [&](Word index, Image d) {
+        std::memcpy(f.c.resources.back().bytes.data()+32*index,d.data(),sizeof(d));
+    };
+    for (Word i=0; i<4; ++i) slot(i,raw(7+i));
+    auto& words = f.c.commands.words;
+    words.resize(13);
+    words[6] = 6u<<1;
+    words[7] = 0xc0067600;
+    words.insert(words.end(),{eud,0,0xc0031500,1,1,1,0x41});
+    std::vector<Snapshot> memory;
+    for (const auto& r : f.c.resources) memory.push_back({r.address,r.bytes});
+    const auto queue = CommandReducer{}.reduce_indexed({words,memory},f.c.commands.address);
+    const auto& grid = std::get<GridStep>(queue.steps.front());
+    const IndexedComputeAccess access{{input,4u<<16,8,0x14204},true,false};
+    auto buffers = resolve_indexed_compute_buffers(f.c,grid,memory,std::span(&access,1),true);
+    std::array views{sample,out,storage(9),storage(10)};
+    auto resolve = [&] { return resolve_grid_views(f.c,grid,memory,buffers,views); };
+    const auto resolved = resolve();
+    check(resolved.outputs.size()==3 && resolved.writes.size()==1 && resolved.reads.size()==1);
+    for (auto r : {resolved.writes.front(),resolved.reads.front()})
+        check(r.address==base && r.bytes==extent);
+    auto backing = f.c.resources[3].bytes;
+    size_t changed = 0;
+    for (const auto& image : resolved.outputs) {
+        const auto level = image.level;
+        check(image.layout==IndexedComputeImage::Layout::tiled_r16_mip &&
+              image.two_dimensional() && !image.dense() && !image.volume &&
+              level>=8 && level<=10 && image.width==(2048u>>level) && image.height==image.width &&
+              image.depth==1 && image.texel_bytes==2 && image.bytes.size()==extent &&
+              image.range.address==base && image.range.bytes==extent);
+        auto pixels = indexed_storage_linear(image);
+        check(pixels.size()==image.width*image.height*2 && pixels.front()==0xa5);
+        std::ranges::fill(pixels,uint8_t(level));
+        indexed_storage_overlay(image,pixels,backing);
+        changed += pixels.size();
+        fails("scoped_storage_coordinates",[&] { image.offset(0,0,1); });
+        auto forged = image;
+        forged.width *= 2;
+        fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(forged); });
+        fails("invalid_indexed_compute_texture_result",[&] {
+            indexed_storage_overlay(image,pixels,std::span(backing).first(65536));
+        });
+    }
+    check(size_t(std::ranges::count(backing,0xa5)) == extent-changed);
+    for (auto image : resolved.outputs) {
+        image.bytes = backing;
+        check(std::ranges::all_of(indexed_storage_linear(image),[&](auto v){return v==image.level;}));
+    }
+    std::ranges::reverse(views);
+    check(resolve().writes.size()==1);
+    slot(0,raw(8));
+    views.back().descriptor = raw(8);
+    fails("indexed_compute_image_alias",resolve);
+    slot(0,raw(7));
+    views.back() = sample;
+    buffers.reads.push_back({base+extent-4,4});
+    fails("indexed_compute_image_alias",resolve);
+    buffers.reads.pop_back();
+    slot(3,raw(9));
+    views.front() = storage(9);
+    fails("ambiguous_indexed_compute_image",resolve);
+    slot(3,raw(10));
+    views.front() = storage(10);
+    memory[3].data = memory[3].data.first(extent-1);
+    fails("indexed_write_extent_mismatch",resolve);
+}
+
 void thin_r16_volume() {
     // 32x16x2 R16_FLOAT: each thin slice has a full 64 KiB tile. The
     // registered EUD holds the guest swizzle, not the reflected selectors.
@@ -378,6 +480,7 @@ void storage_array() {
 }
 
 int main() {
+    tiled_r16_mips();
     thin_r16_volume();
     storage_r8();
     storage_linear_rg16_2d();
