@@ -360,11 +360,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool extract_small = pp == 1 && !wide && !lhs &&
         ((map == 3 && !w && (opcode == 0x14 || opcode == 0x15)) ||
          (map == 1 && direct && opcode == 0xc5));
-    const bool signed_bytes = map == 2 && pp == 1 && wide && (opcode == 0x20 || opcode == 0x21);
+    const bool signed_widen = map == 2 && pp == 1 && opcode >= 0x20 && opcode <= 0x25;
     const bool broadcast_scalar = map == 2 && pp == 1 && !w &&
         (opcode == 0x18 || opcode == 0x58 || opcode == 0x78 || opcode == 0x79);
     const bool broadcast_q = map == 2 && pp == 1 && !w && !lhs && (opcode == 0x59 || (wide && opcode == 0x19));
-    const bool unpack_q = map == 1 && pp == 1 && opcode == 0x6c;
+    // VPUNPCKLQDQ and VUNPCKLPD interleave the same 64-bit lanes.
+    const bool unpack_q = map == 1 && pp == 1 && (opcode == 0x6c || opcode == 0x14);
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
     const bool widen_bytes = map == 2 && pp == 1 && wide && opcode == 0x30;
     const bool expand_bytes = map == 2 && pp == 1 && opcode == 0x31;
@@ -396,7 +397,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool mask_move = map == 2 && pp == 1 && (opcode == 0x2c || opcode == 0x2e);
     if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
     if ((sib || extended_index) && !reciprocal && !mask_move &&
-        !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
+        !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_widen && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !subtract_qwords && !unpack_low_ps && !variable_shift && !shared_shift &&
@@ -507,10 +508,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::multiply_even_unsigned;
     } else if (pack_unsigned) {
         kind = Kind::pack_unsigned_bytes;
-    } else if (signed_bytes) {
+    } else if (signed_widen) {
         if (lhs) return {};
-        kind = Kind::sign_extend; // VPMOVSXBW / VPMOVSXBD
-        length = opcode == 0x20 ? 16 : 8;
+        kind = Kind::sign_extend;
+        // VPMOVSX BW, BD, BQ, WD, WQ, DQ. Read only the narrow operand.
+        constexpr unsigned ratios[] = {2,4,8,2,4,2};
+        length /= ratios[opcode - 0x20];
     } else if (permute64) {
         if (lhs) return {};
         kind = Kind::permute_qwords;
@@ -897,13 +900,20 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         std::copy_n(rhs.begin(), 4, value.begin());
         std::copy_n(rhs.begin(), 4, value.begin() + 4);
     } else if (kind == Kind::sign_extend) {
-        const auto bytes = std::bit_cast<std::array<int8_t, 32>>(rhs);
-        if (opcode == 0x20) {
-            std::array<int16_t, 16> words{};
-            std::copy_n(bytes.begin(), words.size(), words.begin());
-            value = std::bit_cast<Vector>(words);
-        } else {
-            for (unsigned i = 0; i < 8; ++i) value[i] = static_cast<uint32_t>(bytes[i]);
+        auto extend = [&]<class From, class To>() {
+            const auto source = std::bit_cast<std::array<From, sizeof(Vector)/sizeof(From)>>(rhs);
+            std::array<To, sizeof(Vector)/sizeof(To)> result{};
+            std::copy_n(source.begin(),length / sizeof(From),result.begin());
+            return std::bit_cast<Vector>(result);
+        };
+        switch (opcode) {
+        case 0x20: value = extend.template operator()<int8_t, int16_t>(); break;
+        case 0x21: value = extend.template operator()<int8_t, int32_t>(); break;
+        case 0x22: value = extend.template operator()<int8_t, int64_t>(); break;
+        case 0x23: value = extend.template operator()<int16_t, int32_t>(); break;
+        case 0x24: value = extend.template operator()<int16_t, int64_t>(); break;
+        case 0x25: value = extend.template operator()<int32_t, int64_t>(); break;
+        default: return {};
         }
     } else if (kind == Kind::multiply_even_unsigned) {
         // VPMULUDQ (VEX.66.0F.WIG F4) widens only the even dwords.

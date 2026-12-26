@@ -1095,6 +1095,42 @@ void subtract_unpack(bool guarded) {
     }
 }
 
+void unpack_low_pd(bool guarded) {
+    using Quads = std::array<uint64_t, 4>;
+    constexpr Quads lhs{0x7ff0000000000123, 11, 0x8000000000000000, 13};
+    constexpr Quads rhs{0xfff8000012345678, 21, 1, 23};
+    for (bool wide : {false, true}) {
+        const uint8_t control = wide ? 0xfd : 0xf9;
+        const size_t width = wide ? 32 : 16;
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07,              // ymm0 = lhs
+            0xc5,0xfe,0x6f,0x57,32,           // ymm2 = rhs
+            0xc5,control,0x14,0xc2,           // vunpcklpd dst0, src0, src2
+            0xc5,0xfe,0x7f,0x47,64,
+            0xc5,0xfe,0x6f,0x07,
+            0xc5,control,0x14,0xd2,           // vunpcklpd dst2, src0, src2
+            0xc5,0xfe,0x7f,0x57,96,
+            0xc4,0xe1,control,0x14,0x04,0x0f, // vunpcklpd dst0, src0, [rdi+rcx] (W=1)
+            0xc5,0xfe,0x7f,0x87,128,0,0,0, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data, std::bit_cast<Ymm>(lhs));
+        cpu->write(data+32, std::bit_cast<Ymm>(rhs));
+        const auto operand = std::bit_cast<Ymm>(rhs);
+        cpu->write(data+page-width, {operand.data(), width});
+        const auto id = cpu->create({.rip=code, .rdi=data, .rcx=page-width});
+        const auto expected = std::bit_cast<Ymm>(Quads{lhs[0], rhs[0], wide ? lhs[2] : 0, wide ? rhs[2] : 0});
+        check(run(*cpu,id).reason == Reason::service &&
+              read(*cpu,data+64) == expected && read(*cpu,data+96) == expected &&
+              read(*cpu,data+128) == expected, "VUNPCKLPD raw bits, aliases, lane order and upper clear");
+        const auto partial = cpu->create({.rip=code, .rdi=data, .rcx=page-width+1});
+        const auto fault = run(*cpu,partial);
+        check(fault.reason == Reason::fault && fault.state.rip == code+31 &&
+              fault.detail == "read_unmapped" && fault.fault_address == data+page-width+1,
+              "VUNPCKLPD short indexed operand");
+    }
+}
+
 void reciprocal_estimates(bool guarded) {
     auto verify = [&](Words input, Words expected) {
         auto cpu = program({
@@ -2636,6 +2672,42 @@ void bytes_to_dwords(bool guarded) {
     }
 }
 
+template<class Source, class Dest>
+void widen_signed(bool guarded, uint8_t opcode) {
+    std::array<Source, 32 / sizeof(Source)> input{
+        std::numeric_limits<Source>::min(), std::numeric_limits<Source>::max(), -1, 0, -9, 42, -77, 1};
+    std::fill(input.begin()+8, input.end(), -23);
+    const auto bytes = std::bit_cast<Ymm>(input);
+    for (bool wide : {false, true}) {
+        const uint8_t vex = wide ? 0x7d : 0x79;
+        const size_t lanes = (wide ? 32 : 16) / sizeof(Dest);
+        const size_t width = lanes * sizeof(Source);
+        const auto edge = data + page - width;
+        auto cpu = program({
+            0xc4,0xe2,vex,opcode,0x87,0,1,0,0,       // vpmovsx* dst0, [rdi+256]
+            0xc5,0xfe,0x7f,0x06,                     // store ymm0
+            0xc5,0xfe,0x6f,0x46,64,                  // seed upper lanes too
+            0xc4,0xe2,uint8_t(vex|0x80),opcode,0xc0, // vpmovsx* dst0, xmm0 (W=1)
+            0xc5,0xfe,0x7f,0x46,32, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        cpu->write(data+64, bytes);
+        cpu->write(edge, std::span(bytes).first(width));
+        std::array<Dest, 32 / sizeof(Dest)> expected{};
+        std::copy_n(input.begin(), lanes, expected.begin());
+        const auto id = cpu->create({.rip=code, .rdi=edge-256, .rsi=data});
+        check(run(*cpu,id).reason == Reason::service &&
+              read(*cpu,data) == std::bit_cast<Ymm>(expected) &&
+              read(*cpu,data+32) == std::bit_cast<Ymm>(expected),
+              "VPMOVSX signed lanes, memory width, alias and upper clear");
+        const auto partial = cpu->create({.rip=code, .rdi=edge-255, .rsi=data});
+        const auto fault = run(*cpu,partial);
+        check(fault.reason == Reason::fault && fault.state.rip == code &&
+              fault.detail == "read_unmapped" && fault.fault_address == edge+1,
+              "VPMOVSX short memory operand");
+    }
+}
+
 void widen_unsigned_bytes(bool guarded) {
     auto cpu = program({
         0x48, 0x89, 0xfb,                      // mov rbx, rdi
@@ -3753,6 +3825,7 @@ int main(int argc, char** argv) try {
         scalar_register_merge(guarded);
         extract_ps(guarded);
         subtract_unpack(guarded);
+        unpack_low_pd(guarded);
         scalar_multiply_indexed(guarded);
         scalar_subtract_alias(guarded);
         scalar_binary_page_edge(guarded);
@@ -3773,6 +3846,12 @@ int main(int argc, char** argv) try {
         duplicate_registers(guarded);
         permute_dwords(guarded);
         widen_unsigned_bytes(guarded);
+        widen_signed<int8_t, int16_t>(guarded, 0x20);
+        widen_signed<int8_t, int32_t>(guarded, 0x21);
+        widen_signed<int8_t, int64_t>(guarded, 0x22);
+        widen_signed<int16_t, int32_t>(guarded, 0x23);
+        widen_signed<int16_t, int64_t>(guarded, 0x24);
+        widen_signed<int32_t, int64_t>(guarded, 0x25);
         bytes_to_dwords(guarded);
         blend_dwords(guarded);
         extract_float_half(guarded);
