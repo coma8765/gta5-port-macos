@@ -1,5 +1,8 @@
 #include "runtime/smem_plan.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
+#ifdef PS5_ARM_CAPTURE_COSTS
+#include "runtime/arm_capture_costs.hpp"
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -9,6 +12,11 @@ namespace ps5::runtime::smem {
 Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
                    const gpu::SubmissionCapture& capture, const DynamicAgcState& state,
                    const DynamicVertexAuthority& authority, std::size_t prefix) {
+#ifdef PS5_ARM_CAPTURE_COSTS
+    const auto* costs = cpu::arm_native_service_timing(engine)
+        ? std::getenv("PS5_EXPERIMENT_ARM_CAPTURE_COSTS") : nullptr;
+    CaptureCosts timer(costs && std::string_view(costs) == "1");
+#endif
     first_draw_capture_detail::validate_authority(engine, direct, capture, state, authority);
     gpu::fragment_resource::validate_capture(capture);
 
@@ -30,8 +38,14 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     memory.reserve(prefix);
     for (std::size_t i = 0; i < prefix; ++i)
         memory.push_back({capture.resources[i].address, capture.resources[i].bytes});
+#ifdef PS5_ARM_CAPTURE_COSTS
+    timer.through(CaptureCosts::provenance);
+#endif
     const auto frame = gpu::CommandReducer{}.reduce_frame({capture.commands.words, memory},
         capture.commands.address, gpu::FramePolicy::generic);
+#ifdef PS5_ARM_CAPTURE_COSTS
+    timer.through(CaptureCosts::reduction);
+#endif
     // A direct load can supply the descriptor for a scalar buffer read.
     // Prove those bytes first, then re-stage from the original submission
     // so the final layout and budgets cover the entire plan in one pass.
@@ -45,9 +59,21 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     const auto* option = borrow ? std::getenv("PS5_EXPERIMENT_ARM_SMEM_SCRATCH") : nullptr;
     const bool reuse = option && std::string_view(option) == "1";
     ProgramCopies copies;
+#ifdef PS5_ARM_CAPTURE_COSTS
+    timer.through(CaptureCosts::registration);
+#endif
     const auto direct_reads = borrow ? plan_borrowed(registered, frame, true, copies, reuse) : roots(registered, frame);
+#ifdef PS5_ARM_CAPTURE_COSTS
+    timer.through(CaptureCosts::roots);
+#endif
     const auto descriptors = materialize(engine, direct, capture, state, authority, prefix, frame, direct_reads);
+#ifdef PS5_ARM_CAPTURE_COSTS
+    timer.through(CaptureCosts::descriptors);
+#endif
     const auto ranges = borrow ? plan_borrowed(descriptors, frame, false, copies, reuse) : plan(descriptors, frame);
+#ifdef PS5_ARM_CAPTURE_COSTS
+    timer.through(CaptureCosts::plan);
+#endif
     if (ranges.size() > 4096) throw gpu::Error{"smem_range_budget", 0};
     std::size_t next = 0;
     for (const auto& r : ranges) {
@@ -58,6 +84,9 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     if (next != direct_reads.size()) throw gpu::Error{"smem_root_plan_changed", 0};
     auto staged = materialize(engine, direct, capture, state, authority, prefix, frame, ranges);
 
+#ifdef PS5_ARM_CAPTURE_COSTS
+    timer.through(CaptureCosts::materialize);
+#endif
     // Publish only a complete snapshot. Coalescing can change resource
     // boundaries but must preserve all prior bytes and every planned view.
     gpu::validate_submission(staged);
@@ -81,6 +110,9 @@ Collection collect(cpu::Engine& engine, const services::DirectMemory& direct,
     }
     for (const auto& r : ranges)
         (void)gpu::resource_range(r.address, r.bytes, memory);
+#ifdef PS5_ARM_CAPTURE_COSTS
+    timer.report(unsigned(capture.sequence));
+#endif
     if (borrow && cpu::arm_native_service_timing(engine))
         std::fprintf(stderr, "ARM_CAPTURE frame=%u program_copies_avoided=%zu bytes_avoided=%zu\n",
                      unsigned(capture.sequence), copies.avoided, copies.bytes);

@@ -1,6 +1,13 @@
 #include "gpu/submission.hpp"
 #include "gpu/alias.hpp"
 
+#ifdef PS5_ARM_CAPTURE_COSTS
+#include "gpu/submission_probe.hpp"
+#include <algorithm>
+#include <chrono>
+#include <new>
+#endif
+
 #include <limits>
 #include <zlib.h>
 
@@ -51,8 +58,51 @@ struct Reader {
 };
 }
 
+#ifdef PS5_ARM_CAPTURE_COSTS
+thread_local SubmissionProbe* SubmissionProbe::active = nullptr;
+
+SubmissionProbe::SubmissionProbe(bool enable) noexcept
+    : records(enable ? new (std::nothrow) Record[capacity] : nullptr), previous(active) {
+    active = enable ? this : nullptr;
+}
+
+SubmissionProbe::~SubmissionProbe() { active = previous; }
+
+// Only Layout::disjoint reaches this table. Preserve empty word slots and
+// resource order. No payload contents or borrowed pointers survive the call.
+bool SubmissionProbe::match(BufferRange commands, BufferRange vertex, BufferRange fragment,
+                            std::span<const BufferRange> resources) noexcept {
+    auto same = [](BufferRange a, BufferRange b) {
+        return a.address == b.address && a.bytes == b.bytes;
+    };
+    for (std::size_t i = 0; i < used; ++i) {
+        const auto& r = records[i];
+        if (r.count == resources.size() && same(r.commands, commands) && same(r.vertex, vertex) &&
+            same(r.fragment, fragment) &&
+            std::equal(resources.begin(), resources.end(), r.resources.begin(), same))
+            return true;
+    }
+    if (!records || used == capacity) {
+        ++overflow;
+        return false;
+    }
+    auto& r = records[used++];
+    r.commands = commands;
+    r.vertex = vertex;
+    r.fragment = fragment;
+    r.count = resources.size();
+    std::copy(resources.begin(), resources.end(), r.resources.begin());
+    return false;
+}
+#endif
+
 void validate_ranges(BufferRange commands, BufferRange vertex, BufferRange fragment,
                      std::span<const BufferRange> resources, Layout layout) {
+#ifdef PS5_ARM_CAPTURE_COSTS
+    using Clock = std::chrono::steady_clock;
+    auto* const probe = SubmissionProbe::active;
+    const auto validation_start = probe ? Clock::now() : Clock::time_point{};
+#endif
     check_count(resources.size());
     std::array<BufferRange, 3 + max_submission_resources> seen;
     std::size_t count = 0, offset = header_bytes;
@@ -85,6 +135,29 @@ void validate_ranges(BufferRange commands, BufferRange vertex, BufferRange fragm
     add(vertex, true, true);
     add(fragment, true, true);
     for (auto range : resources) add(range, false, false);
+#ifdef PS5_ARM_CAPTURE_COSTS
+    if (probe) {
+        using std::chrono::nanoseconds;
+        const auto end = Clock::now();
+        const auto elapsed = std::chrono::duration_cast<nanoseconds>(end - validation_start).count();
+        ++probe->calls;
+        probe->validation_ns += elapsed;
+        probe->ranges += resources.size() + 1 + (vertex.bytes != 0) + (fragment.bytes != 0);
+        // On success every retained range was compared with every earlier
+        // one. Generated word buffers precede resources and never enter seen.
+        if (count) probe->comparisons += count * (count - 1) / 2;
+        if (layout == Layout::generated_draw) ++probe->generated;
+        if (layout == Layout::disjoint) {
+            const auto before = Clock::now();
+            const bool repeat = probe->match(commands, vertex, fragment, resources);
+            probe->matching_ns += std::chrono::duration_cast<nanoseconds>(Clock::now() - before).count();
+            if (repeat) {
+                ++probe->repeats;
+                probe->repeated_ns += elapsed;
+            }
+        }
+    }
+#endif
 }
 
 void validate_submission(const SubmissionCapture& capture, Layout layout) {

@@ -310,6 +310,36 @@ ctest --test-dir "$TEST_BUILD" --output-on-failure -R '^cpu\.(arm_native|arm_war
 
 The fixtures exercise checked versus generated state, both halves of vector registers, flags, memory, invalidation, returns, exact budget cuts, GPU fences, worker lifecycle, and cold plans. A second check compares the full replay, terminal state and sparse images against the independent reference. Agreement on one title does not establish general compatibility or the requested performance targets.
 
+## Source collector timing
+
+Build with a generated ARM header or fixture and enable both
+`PS5_SOURCE_SMEM_COLLECTOR` and `PS5_ARM_CAPTURE_COSTS`. In a detailed
+native launch set `PS5_EXPERIMENT_ARM_CAPTURE_COSTS=1`. All switches are
+off by default. Each successful collection emits one `ARM_CAPTURE_COSTS`
+row with the submission sequence. Disabled and counters-only runs emit none.
+
+The eight stage times partition collection from authority checks through
+final snapshot verification. They include any nested validation and matching.
+Initial probe allocation, final reporting and destruction are outside the
+stage timer. The outer descriptor timer includes that overhead.
+
+* `checks` counts successful range validations. `comparisons` counts pairs
+  examined for overlap. `ranges` includes all nonempty buffers.
+* `generated` counts generated-draw validations. These always retain their
+  separate alias checks and never qualify for repeat matching.
+* `repeats` counts successful disjoint validations whose command, vertex,
+  fragment and ordered resource addresses and sizes match an earlier
+  validation within this synchronous collection. The probe remembers at
+  most 16 layouts. `overflow` counts unmatched layouts it could not retain.
+* `repeated_ns` is a subset of `validation_ns`. `matching_ns` measures the
+  extra comparison and recording work. For command reduction alone subtract
+  `reduction_checks_ns` and `reduction_match_ns` from `reduction_ns`.
+
+A layout match establishes no equality of resource data, permissions,
+shader inputs or command results. Every validation and payload read still
+runs. Report coverage separately from time and measure final frame
+performance without instrumentation.
+
 ## Draw production diagnostic
 
 Set `PS5_EXPERIMENT_DRAW_TIMELINE=1` only for a diagnostic live launch. A
