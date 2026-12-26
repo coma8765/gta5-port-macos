@@ -87,6 +87,8 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     for (const auto& b : module.bindings) {
         size_t limit = layout ? 8 : users.words.size() / 4;
         // Slot zero is the push block. Slot 25 is the Metal size table.
+        if (mesh_pixel && !buffer_active.empty() && b.role == CompiledBindingRole::guest_buffers)
+            limit = 29;
         if (vertex_eud && b.role == CompiledBindingRole::guest_buffers)
             limit = std::min<size_t>(24, layout->buffers.size() + layout->direct_buffers.size());
         if (layout && b.role == CompiledBindingRole::guest_images) limit = indexed_image_limit;
@@ -211,10 +213,12 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         // registers. Sharp offsets and the pointer already index words[0].
         const char* invalid = vertex ? "invalid_indexed_vertex_layout" : "invalid_indexed_pixel_layout";
         const auto p = layout->pointer;
-        require(p < 31 && p+2 <= users.words.size() && available[p] && available[p+1] &&
-                layout->words && layout->words <= indexed_pixel_eud_words, invalid);
+        const bool direct_pixel = !vertex && !layout->words && p == 0xffff &&
+                                  !layout->direct_images.empty();
+        require(direct_pixel || (p < 31 && p+2 <= users.words.size() && available[p] && available[p+1] &&
+                layout->words && layout->words <= indexed_pixel_eud_words), invalid);
         std::array<bool,32+indexed_pixel_eud_words> occupied{};
-        occupied[p] = occupied[p+1] = true;
+        if (!direct_pixel) occupied[p] = occupied[p+1] = true;
         auto mark = [&](const auto& offsets, Role role, bool extended) {
             const size_t count = extended ? layout->words : users.words.size();
             const size_t width = role == Role::guest_images ? 8 : 4;
@@ -232,17 +236,19 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         mark(layout->images,Role::guest_images,true);
         mark(layout->buffers,Role::guest_buffers,true);
         mark(layout->samplers,Role::guest_samplers,true);
-        const Address address = words[p] | (Address(words[p+1]) << 32);
-        require(address && !(address % 4),
-                vertex ? "invalid_indexed_vertex_pointer" : "invalid_indexed_pixel_pointer");
-        try {
-            const auto bytes = resource_range(address, layout->words*4, snapshots);
-            std::memcpy(words.data()+32, bytes.data(), bytes.size());
-        } catch (Error& error) {
-            error.offset = at;
-            throw;
+        if (!direct_pixel) {
+            const Address address = words[p] | (Address(words[p+1]) << 32);
+            require(address && !(address % 4),
+                    vertex ? "invalid_indexed_vertex_pointer" : "invalid_indexed_pixel_pointer");
+            try {
+                const auto bytes = resource_range(address, layout->words*4, snapshots);
+                std::memcpy(words.data()+32, bytes.data(), bytes.size());
+            } catch (Error& error) {
+                error.offset = at;
+                throw;
+            }
+            std::fill_n(available.begin()+32,layout->words,true);
         }
-        std::fill_n(available.begin()+32,layout->words,true);
     }
 
     // Never search unrelated captured bytes or the other stage's bank for

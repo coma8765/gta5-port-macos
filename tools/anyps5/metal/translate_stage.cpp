@@ -183,7 +183,13 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
     CompilerMSL::Options options;
     if (mesh) options.set_msl_version(3, 0);
     else options.set_msl_version(2, 3);
-    if (compute || mesh) options.buffer_size_buffer_index = 30;
+    // Storage arrays occupy consecutive slots after the push block.
+    // Keep the usual ABI unless a fragment array reaches slot 25.
+    bool wide_fragment = false;
+    if (stage == "fragment")
+        for (const auto& b : resources.storage_buffers)
+            if (count(compiler.get_type(b.type_id)) >= 25) wide_fragment = true;
+    if (compute || mesh || wide_fragment) options.buffer_size_buffer_index = 30;
     compiler.set_msl_options(options);
     compiler.rename_entry_point("main", entry, model);
     compiler.set_entry_point(entry, model);

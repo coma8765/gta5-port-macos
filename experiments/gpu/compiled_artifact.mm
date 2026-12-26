@@ -218,7 +218,14 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     if (![digest(code) isEqual:fields[@"spirv_sha256"]]) fail("compiled_module_hash_mismatch");
     const auto draw = object(grid_fields ? fields[@"dispatch"] : fields[@"draw"]);
     StageInput input{};
-    if (fields[@"buffer_active"] || fields[@"flat_active"]) {
+    if (fields[@"buffer_active"] && expected != CompiledStage::mesh) {
+        if (!indexed || !reflection_hash || fields[@"flat_active"] ||
+            (expected != CompiledStage::vertex && expected != CompiledStage::fragment))
+            fail("invalid_indexed_buffer_activity");
+        input.buffer_active = flags(fields[@"buffer_active"]);
+        if (input.buffer_active.empty() || std::ranges::find(input.buffer_active,false) == input.buffer_active.end())
+            fail("invalid_indexed_buffer_activity");
+    } else if (fields[@"buffer_active"] || fields[@"flat_active"]) {
         if (!indexed || expected != CompiledStage::mesh || !reflection_hash ||
             !fields[@"buffer_active"] || !fields[@"flat_active"])
             fail("invalid_mesh_activity");
@@ -349,6 +356,7 @@ template<size_t Count> struct StageBindings {
     std::span<const Word> shader_data;
     Word storage_base = 1;
     Word shader_data_index = 1;
+    Word size_table = 25;
 };
 
 using StageResources = StageBindings<2>;
@@ -475,10 +483,14 @@ void bind_stage(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
         if (!data.buffer) throw Error{"compiled_metal_shader_data_allocation", offset, 0, 0, "renderer"};
         [encoder setFragmentBuffer:data.buffer offset:data.offset atIndex:resources.shader_data_index];
     }
-    bytes(resources.sizes, 25);
+    bytes(resources.sizes, resources.size_table);
     for (size_t i = 0; i < resources.buffer_count; ++i) {
         const auto payload = resources.buffers[i];
-        const auto [buffer, buffer_offset] = upload(payload);
+        // A disabled resource has logical length zero. Bind inert storage
+        // so Metal receives a valid argument even for an untaken branch.
+        const std::array<uint8_t,16> inactive{};
+        const auto [buffer, buffer_offset] = upload(payload.empty() ?
+            std::span<const uint8_t>(inactive) : payload);
         const auto index = resources.storage_base + i;
         if (!buffer || resources.sizes[index] != payload.size())
             throw Error{"compiled_metal_storage_allocation", offset, 0, 0, "renderer"};
@@ -2865,7 +2877,7 @@ namespace {
 // Explicit host-provided shader packs only. Guest bytes never supply MSL.
 struct IndexedStage {
     StageInput input;
-    StageBindings<24> bindings{};
+    StageBindings<29> bindings{};
     Word flattened_index{};
     IndexedStageResources resources;
     IndexedMeshResources mesh{};
@@ -2934,9 +2946,17 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                 if (!std::ranges::equal(resource_range(base,size,initial),resource_range(base,size,memory)))
                     fail(vertex ? "changed_indexed_vertex_table" : "changed_indexed_pixel_table");
                 constants = indexed_sampler_constants(program.instructions());
+            } else if (!vertex && position && std::ranges::any_of(module.bindings, [](const auto& b) {
+                return b.role == CompiledBindingRole::guest_images && b.binding == 68 &&
+                       std::ranges::find(b.image_samplers, 0) != b.image_samplers.end();
+            })) {
+                layout = captured_pixel_layout(program.header_address,program.header);
+                if (!layout || layout->words) fail("invalid_indexed_pixel_layout");
             } else if (vertex && position && !draw.indices.automatic) {
                 const auto fetch = indexed_fetch_layout(program.header_address,program.header);
-                if (fetch && fetch->semantics.empty()) {
+                if (fetch && !fetch->semantics.empty()) {
+                    layout = indexed_vertex_layout(program.header_address,program.header);
+                } else if (fetch) {
                     layout = indexed_vertex_layout(program.header_address,program.header);
                     if (!layout || layout->words || !module.vertex_attributes.empty())
                         fail("invalid_indexed_vertex_layout");
@@ -2956,7 +2976,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         result.mesh = indexed_mesh_resources(module,draw,isa,memory,input.buffer_active,input.flat_active);
     }
     else result.resources = resolve_indexed_stage_resources(module,draw,memory,layout ? &*layout : nullptr,
-        constants,input.image_active,input.sampler_active);
+        constants,input.image_active,input.sampler_active,input.buffer_active);
     const auto abi_data = read(file(".abi.json").c_str());
     const auto source = read(file(".metal").c_str());
     if (![digest(module.spirv) isEqual:expected(".spv")] ||
@@ -2977,9 +2997,10 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         // The stage resolver proved the user payload and layer specialization.
         // ShaderData replaces push slot zero, so storage begins at index zero.
         auto& slots = result.bindings;
+        if (!vertex && result.resources.buffers.size() >= 25) slots.size_table = 30;
         const auto data = std::ranges::find(module.bindings,CompiledBindingRole::shader_data,&CompiledBinding::role);
         if (data != module.bindings.end()) {
-            if (vertex || abi[@"push_constant"] != NSNull.null || word(abi[@"buffer_size_table_index"]) != 25 ||
+            if (vertex || abi[@"push_constant"] != NSNull.null || word(abi[@"buffer_size_table_index"]) != slots.size_table ||
                 data->guest_descriptor.empty()) fail("indexed_shader_data_abi");
             slots.shader_data = data->guest_descriptor;
             slots.storage_base = 0;
@@ -2998,7 +3019,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
                 fail("indexed_empty_stage_abi");
         } else {
             const auto push = object(abi[@"push_constant"]);
-            if (word(abi[@"buffer_size_table_index"]) != 25 ||
+            if (word(abi[@"buffer_size_table_index"]) != slots.size_table ||
                 word(push[@"metal_index"]) || word(push[@"declared_bytes"]) != 128)
                 fail("indexed_translation_abi");
         }
