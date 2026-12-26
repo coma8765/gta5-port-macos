@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include "fex_fp.hpp"
+#include "fex_fp_helper.hpp"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -140,7 +140,7 @@ inline void insert(auto& m, unsigned d, unsigned l, uint32_t rhs, unsigned sel) 
 template<unsigned Op>
 inline bool binary(auto& m, unsigned d, unsigned l, uint32_t rhs) {
     if (!enabled(m)) return false;
-    constexpr bool fma = Op == 0xa9;
+    constexpr bool fma = Op == 0xa9 || Op == 0xad;
     constexpr int lo = fma ? -40 : Op == 0x59 ? -63 : Op == 0x5e ? -62 : -103;
     constexpr int hi = fma ? 63 : Op == 0x59 || Op == 0x5e ? 64 : 127;
     auto fits = [](uint32_t v) {
@@ -151,8 +151,10 @@ inline bool binary(auto& m, unsigned d, unsigned l, uint32_t rhs) {
         (!fma || fits(word(m, d)))) {
         const auto x = std::bit_cast<float>(lhs), y = std::bit_cast<float>(rhs);
         float result;
-        if constexpr (fma) result = std::fma(std::bit_cast<float>(word(m, d)), x, y);
-        else if constexpr (Op == 0x58) result = x + y;
+        if constexpr (fma) {
+            const float a = std::bit_cast<float>(word(m, d));
+            result = std::fma(Op == 0xad ? -a : a, x, y);
+        } else if constexpr (Op == 0x58) result = x + y;
         else if constexpr (Op == 0x5c) result = x - y;
         else if constexpr (Op == 0x59) result = x * y;
         else if constexpr (Op == 0x5e) result = x / y;
@@ -178,8 +180,10 @@ inline void legacy_write(auto& m, unsigned d, uint32_t bits) {
 }
 inline bool legacy_div(auto& m, unsigned d, uint32_t rhs) {
     if (!enabled(m)) return false;
-    const FexFloat divide{.length=1, .dest=d, .opcode=0x5e};
-    if (!divide.legacy_scalar(reinterpret_cast<uint64_t (*)[2]>(m.xmm), rhs)) return false;
+    // Delegate only lane zero, using the same integer exceptional-case
+    // selection and ordinary hardware divide as the pinned SSE fallback.
+    // The dispatch owns the FP environment, so FPSR need not be saved here.
+    FexFPHelper::divide_ss_memory(m.xmm + 16*d, &rhs);
     m.modified |= 1u << d;
     return true;
 }

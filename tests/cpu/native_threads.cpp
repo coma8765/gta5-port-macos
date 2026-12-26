@@ -52,6 +52,7 @@ static void run(bool enabled) {
     auto cpu = fexcore();
     const auto* timing = std::getenv("PS5_FEX_TIMING");
     const bool detailed = !timing || std::string_view(timing) != "0";
+    require(arm_native_active(*cpu) == enabled, "native execution gate");
     require(arm_native_service_timing(*cpu) == (enabled && detailed), "native timing gate");
     enable_native_instruction_guard(*cpu);
     constexpr uint64_t code = 0x302000, data = 0x310000;
@@ -140,6 +141,7 @@ int main() try {
     setenv("PS5_FEX_CONTINUOUS", "1", 1);
     handoff();
     setenv("PS5_EXPERIMENT_ARM_NATIVE", "1", 1);
+    require(!arm_native_active(*unicorn()), "non-native execution leakage");
     require(!arm_native_service_timing(*unicorn()), "non-native timing leakage");
     run(false);
     run(true);

@@ -1155,6 +1155,7 @@ struct FexExecutor::Impl {
         // checked refills. A fresh Unicorn handoff invalidates that residency.
         FexFPHelper fp;
 #ifdef PS5_ARM_NATIVE_HEADER
+        bool resume_native = false;
         bool fp_checked = false;
         bool fp_enabled = false;
 #endif
@@ -1306,9 +1307,10 @@ struct FexExecutor::Impl {
                     auto current = ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0);
                     // Native code carries its own guest budget across direct
                     // links. Only an external expiry request limits this run.
-                    const auto until_poll = (r.remaining - 1) % deadline_interval;
+                    constexpr auto poll_span = WideDeadline ? deadline_interval : dispatch_limit;
+                    const auto until_poll = (r.remaining - 1) % poll_span;
                     const auto available = r.deadline == std::chrono::steady_clock::time_point::max()
-                        ? r.remaining : std::min(r.remaining, until_poll ? until_poll : deadline_interval);
+                        ? r.remaining : std::min(r.remaining, until_poll ? until_poll : poll_span);
                     if (!fp_checked) {
                         uint64_t fpcr{};
                         asm volatile("mrs %0, fpcr" : "=r"(fpcr));
@@ -1333,8 +1335,16 @@ struct FexExecutor::Impl {
                     }
                 }
                 if (detailed_timing) arm->ticks += mach_absolute_time() - start_ticks;
-                if (n) continue;
+                if (n) {
+                    resume_native = true;
+                    continue;
+                }
             }
+            // An unsupported operation can sit between two native blocks.
+            // Give FEX one instruction to bridge that gap, including any
+            // necessary refills. After progress, restore normal FEX slices
+            // if there is no compiled continuation.
+            if (resume_native) limit = 1;
 #endif
 #ifdef PS5_FEX_STATIC_HEADER
             if (regions && !retries && !r.gpu_pending && !(flags & 0x40100)) {
@@ -1455,6 +1465,9 @@ struct FexExecutor::Impl {
 #ifdef PS5_ARM_NATIVE_HEADER
             if (arm) {
                 fex_retired += retired;
+#ifdef FEXCORE_CHECKED_VEX_V1
+                if (retired) resume_native = false;
+#endif
                 if (detailed_timing) arm->fallback(r.pc, retired);
             }
 #endif

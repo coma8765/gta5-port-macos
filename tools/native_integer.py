@@ -84,6 +84,25 @@ def lower(i, operand=None):
             emit(f'if (!m.write({slot}, 8, {value})) return;')
             emit('m.r[4] -= 8;')
         return out, [end] if op == 'push' else [], None
+    if a.type == X86_OP_MEM and op in ('add', 'sub', 'and', 'or', 'xor'):
+        # Only unprefixed or operand-size-prefixed forms. LOCK, segments,
+        # and address-size overrides were declined before reaching here.
+        require(len(args) == 2 and args[1].type in (X86_OP_REG, X86_OP_IMM))
+        rhs = read(args[1])
+        emit(f'auto* p = m.ram<true>({address(a)}, {a.size}); if (!p) return;')
+        emit(f'uint64_t value = 0; std::memcpy(&value, p, {a.size});')
+        if op in ('add', 'sub'):
+            emit(f'value = m.add(value, {rhs}, {bits}, {int(op == "sub")});')
+        else:
+            sym = {'and': '&', 'or': '|', 'xor': '^'}[op]
+            emit(f'value = m.logic(value {sym} {rhs}, {bits});')
+        emit(f'std::memcpy(p, &value, {a.size});')
+        return out, [end], None
+    if op in ('not', 'neg'):
+        require(len(args) == 1 and a.type == X86_OP_REG)
+        value = read(a)
+        write(a, f'~{value}' if op == 'not' else f'm.add(0, {value}, {bits}, true)')
+        return out, [end], None
     if op in ('mov', 'movzx', 'movsx', 'cmp', 'add', 'sub', 'test', 'and', 'or', 'xor'):
         require(len(args) == 2 and any(x.size == 2 for x in args))
         b = args[1]

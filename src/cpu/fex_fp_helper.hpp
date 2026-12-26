@@ -120,7 +120,8 @@ struct FexFPHelper {
         return length;
     }
 
-private:
+    // Destructive SSE divide, shared with the experimental split-AVX path.
+    // Requires default FPCR and a host FP environment saved by the caller.
     static void divide_ss_memory(void* dest, const void* source) {
 #pragma STDC FENV_ACCESS ON
         constexpr uint32_t sign = 0x80000000, infinity = 0x7f800000, quiet = 0x00400000;
@@ -147,6 +148,7 @@ private:
         std::memcpy(dest, &result, sizeof(result));
     }
 
+private:
     // The pinned SSE helper writes only d = op(d, s), even for VEX.
     // Exceptions go to its private SoftFloat status, leaving guest MXCSR
     // unchanged. The enclosing dispatch restores the host FP environment.

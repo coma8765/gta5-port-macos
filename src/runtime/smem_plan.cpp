@@ -40,8 +40,21 @@ struct Provenance {
     }
 };
 
+// The planner checks alignment, allocation size, each instruction and
+// extension index before reading. Use the existing little-endian reader
+// directly on the immutable resource, without aliasing bytes as Word*.
+struct RegisteredWords {
+    const gpu::Resource& resource;
+    std::size_t size() const { return resource.bytes.size() / 4; }
+    Word operator[](std::size_t i) const {
+        return Word(gpu::fragment_resource::read(resource, i * 4, 4));
+    }
+};
+
+template<class Code = std::span<const Word>>
 struct Planner {
-    std::span<const Word> code, users;
+    Code code;
+    std::span<const Word> users;
     Budget& budget;
     Plan& out;
     bool storage;
@@ -257,12 +270,12 @@ struct Planner {
 Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const Word> users) {
     Budget budget;
     Plan out;
-    Planner{code, users, budget, out, false}.walk(entry);
+    Planner<>{code, users, budget, out, false}.walk(entry);
     return out;
 }
 
 static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                       bool direct_only) {
+                       bool direct_only, ProgramCopies* copies = nullptr) {
     using namespace gpu::fragment_resource;
     validate_capture(capture);
     std::vector<gpu::Snapshot> snapshots;
@@ -290,12 +303,24 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
         if ((start | resource.bytes.size()) % 4) throw Error{"unaligned_code", draw->offset};
         const auto words = resource.bytes.size() / 4;
         if (words > max_words || words > budget.words) throw Error{"planner_code_budget", draw->offset};
-        std::vector<Word> code(words);
-        for (std::size_t i = 0; i < words; ++i) code[i] = Word(read(resource, i*4, 4));
-        Planner{code, std::span(users).first(count), budget, out, true, direct_only, snapshots}.walk(start/4);
+        if (copies) {
+            Planner<RegisteredWords>{{resource}, std::span(users).first(count), budget, out,
+                                     true, direct_only, snapshots}.walk(start/4);
+            ++copies->avoided;
+            copies->bytes += resource.bytes.size();
+        } else {
+            std::vector<Word> code(words);
+            for (std::size_t i = 0; i < words; ++i) code[i] = Word(read(resource, i*4, 4));
+            Planner<>{code, std::span(users).first(count), budget, out, true, direct_only, snapshots}.walk(start/4);
+        }
     }
     if (!draws) throw Error{"missing_draw", 0};
     return out;
+}
+
+Plan plan_borrowed(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
+                   bool direct_only, ProgramCopies& copies) {
+    return frame_plan(capture, frame, direct_only, &copies);
 }
 
 Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {

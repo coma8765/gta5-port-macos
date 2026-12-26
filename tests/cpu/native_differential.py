@@ -12,7 +12,9 @@ def forms():
         for prefix in ('c5f2', 'c5fa', 'c4e172'):
             for rm in ('c0', 'c2', '07'):
                 yield prefix + op + rm
-    for op in ('c4e271a9', 'c5f82e', 'c5f22a', 'c5fa2c', 'c5f96e', 'c5f97e'):
+    # Same-destination divide with disp32 and aliasing FMA addends.
+    yield from ('c5fa5e8504000000', 'c4e271adc1', 'c4e271ad4701')
+    for op in ('c4e271a9', 'c4e271ad', 'c5f82e', 'c5f22a', 'c5fa2c', 'c5f96e', 'c5f97e'):
         for rm in ('c0', 'c2', '07'):
             yield op + rm
     yield from '''c5f057c2 c5f057c1 c5f057c0 c5f857c0 c4e37121c252 c4e3712107f0
@@ -48,6 +50,9 @@ def forms():
         ffe0 ffd0 ff27 ff17 ff2424 ff1424 ff5424f8 c3'''.split()
     # RIP-relative target slots use the synthetic data buffer's offset 36.
     yield from ('ff25', 'ff15', 'ff35')
+    # Non-atomic RMW with register and sign-extended immediate sources.
+    yield from """010f 66010f 48010f 290f 48290f 2007 0807 3007 800f80
+        8307ff 486307 f7d0 f7d8 48f7d0 48f7d8 66f7d0 66f7d8 f6d0 f6d8""".split()
     for cc in range(16):
         yield from (f'0f{144+cc:02x}c0', f'0f{144+cc:02x}07', f'410f{64+cc:02x}c1',
                     f'480f{64+cc:02x}07', f'660f{64+cc:02x}07')

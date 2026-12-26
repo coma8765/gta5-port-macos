@@ -6,6 +6,7 @@
 #include "fexcore.hpp"
 #ifdef PS5_ARM_NATIVE_HEADER
 #include "native_threads.hpp"
+#include "native_service_text.hpp"
 #include <climits>
 #endif
 #endif
@@ -106,7 +107,7 @@ public:
                (it->second.flags == 6 || (!writable && it->second.flags == 4));
     }
 
-#ifdef PS5_NATIVE_CHECKED_RET
+#if defined(PS5_NATIVE_CHECKED_RET) || defined(PS5_ARM_NATIVE_HEADER)
     bool immutable_exec_range(uint64_t pc, uint64_t bytes) const {
         const auto it = mappings.upper_bound(pc);
         return it != mappings.end() && it->second.start <= pc &&
@@ -1617,6 +1618,13 @@ public:
 protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
     bool worker_gpu_pending() const { return bool(retire); }
+    // Loader writes before the first context skip executor invalidation.
+    // A checked read under this predicate cannot retire a GPU callback.
+    bool service_text_ready() const { return !threads.empty() && !retire && !gpu_failure; }
+    bool checked_service_text(uint64_t pc, std::span<uint8_t> bytes) {
+        return service_text_ready() && checked.immutable_exec_range(pc, bytes.size()) &&
+               checked.read(pc, bytes) == CopyResult::ok;
+    }
 #endif
     void unmap_unicorn_data(uint64_t address, uint64_t size) {
         finish_gpu_writes();
@@ -1666,7 +1674,11 @@ struct Backing { FexMemory pages; };
 #ifdef PS5_FEX_REPLAY
 #include "fex_replay.hpp"
 #endif
-class FexEngine final : private Backing, public CheckedEngine {
+class FexEngine final : private Backing, public CheckedEngine
+#ifdef PS5_ARM_NATIVE_HEADER
+                      , public NativeServiceText
+#endif
+{
     FexExecutor native;
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{};
@@ -1712,7 +1724,15 @@ public:
         return id;
     }
     arm_native::Stats thread_stats() const { return stats; }
+    bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
+    NativeServiceText* service_text() { return use_hosts ? this : nullptr; }
+    uint64_t service_text_epoch() const override {
+        return use_hosts && service_text_ready() ? pages.text_epoch() : 0;
+    }
+    bool read_service_text(uint64_t pc, std::span<uint8_t> bytes) override {
+        return use_hosts && checked_service_text(pc, bytes);
+    }
     void release_host(unsigned thread) {
         auto it = hosts.find(thread);
         if (it == hosts.end() || !it->second) return;
@@ -1782,6 +1802,22 @@ void release_guest_host(Engine& engine, unsigned thread) {
     (void)thread;
 #endif
 }
+
+bool arm_native_active(const Engine& engine) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (const auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->arm_active();
+#else
+    (void)engine;
+#endif
+    return false;
+}
+
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+NativeServiceText* native_service_text(Engine& engine) {
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) return fex->service_text();
+    return nullptr;
+}
+#endif
 
 bool arm_native_service_timing(const Engine& engine) {
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)

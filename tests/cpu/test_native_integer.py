@@ -26,9 +26,9 @@ class NativeInteger(unittest.TestCase):
             self.assertEqual(native_integer.lower(insn), aot.lower(insn))
 
     def test_refuse_unsupported(self):
-        # Memory RMW, segment base, high byte, segmented indirect, 128-bit vector,
+        # Locked memory RMW, segment base, high byte, segmented indirect, 128-bit vector,
         # RIP-relative two-operand IMUL (different reference RIP base).
-        for code in ('66010f', 'ff07', '48d327', '640fb707', '0f94c4', '64ff10',
+        for code in ('f066010f', 'ff07', '48d327', '640fb707', '0f94c4', '64ff10',
                      '0f28c1', '480faf0500000000', '670fb707', 'f0ff07'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))

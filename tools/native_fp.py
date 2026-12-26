@@ -11,7 +11,7 @@ def lower(i, operand=None):
     require(not wide or op in ('vmovups', 'vmovdqu'))
     require(not (vex3 and ctrl & 128))
     if vex3:
-        require((i.bytes[1] & 31) == {'vfmadd213ss': 2, 'vinsertps': 3}.get(op, 1))
+        require((i.bytes[1] & 31) == {'vfmadd213ss': 2, 'vfnmadd213ss': 2, 'vinsertps': 3}.get(op, 1))
         require(i.bytes[1] & 64 or any(a.type == X86_OP_MEM for a in args))
     end = i.address + i.size
     body = []
@@ -79,11 +79,11 @@ def lower(i, operand=None):
         require(len(args) == 2)
         convert = int(op == 'vcvtps2dq')
         statement = f'if (!fp::convert_ps<{convert}>(m, {xmm(args[0])}, {xmm(args[1])})) return;'
-    elif op in ('vaddss', 'vsubss', 'vmulss', 'vdivss', 'vfmadd213ss'):
+    elif op in ('vaddss', 'vsubss', 'vmulss', 'vdivss', 'vfmadd213ss', 'vfnmadd213ss'):
         require(len(args) == 3)
         dst, lhs, rhs = xmm(args[0]), xmm(args[1]), word(args[2])
         opcode = {'vaddss': 0x58, 'vsubss': 0x5c, 'vmulss': 0x59,
-                  'vdivss': 0x5e, 'vfmadd213ss': 0xa9}[op]
+                  'vdivss': 0x5e, 'vfmadd213ss': 0xa9, 'vfnmadd213ss': 0xad}[op]
         # The project corrects only distinct-destination C5 register divides.
         legacy = op == 'vdivss' and (vex3 or args[2].type == X86_OP_MEM or dst == lhs)
         if legacy:

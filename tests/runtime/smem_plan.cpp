@@ -159,7 +159,24 @@ Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
     for (auto& r : capture.resources) memory.push_back({r.address, r.bytes});
     const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
                                                      capture.commands.address, FramePolicy::generic);
-    return roots_only ? roots(capture, frame) : plan(capture, frame);
+    ProgramCopies copies;
+    Plan expected;
+    try {
+        expected = roots_only ? roots(capture, frame) : plan(capture, frame);
+    } catch (const Error& baseline) {
+        try {
+            (void)plan_borrowed(capture, frame, roots_only, copies);
+            throw std::runtime_error("borrowed planner accepted invalid capture");
+        } catch (const Error& actual) {
+            check(std::string_view(actual.reason) == baseline.reason && actual.offset == baseline.offset &&
+                  actual.address == baseline.address && actual.bytes == baseline.bytes,
+                  "borrowed planner changed error");
+        }
+        throw;
+    }
+    check(plan_borrowed(capture, frame, roots_only, copies) == expected, "borrowed plan mismatch");
+    check(copies.avoided && copies.bytes >= copies.avoided * 8, "missing shader copy accounting");
+    return expected;
 }
 
 void dependent_loads() {

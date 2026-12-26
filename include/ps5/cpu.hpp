@@ -109,6 +109,7 @@ struct Engine {
 unsigned create_constructor(Engine&, Registers);
 // Called by the paused owner only. The saved guest context remains valid.
 void release_guest_host(Engine&, unsigned thread);
+bool arm_native_active(const Engine&);
 bool arm_native_service_timing(const Engine&);
 std::unique_ptr<Engine> unicorn();
 std::unique_ptr<Engine> fexcore(bool aot = false);

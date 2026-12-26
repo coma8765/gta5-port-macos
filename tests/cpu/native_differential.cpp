@@ -155,6 +155,12 @@ int main() try {
     check(uc_mem_map(u,data,4096,3));
     Memory mem{u};
     unsigned accepted = 0, declined = 0;
+    // Cross product, including opposite NaN signs, unequal quiet/signaling
+    // payloads, 0/0, Inf/Inf, gradual underflow and overflow. Every valid
+    // masked memory divide must complete without falling back.
+    constexpr uint32_t lanes[] = {0,0x80000000,1,0x80000001,0x007fffff,0x00800000,
+        0x3f800000,0xbf800000,0x40400000,0x7f7fffff,0x7f800000,0xff800000,
+        0x7fc12345,0xffc12345,0x7f801234,0xff801234,0x7fc12346,0x7fffffff};
     for (auto seed_value : {0x2024u,0xfef01u}) {
         std::mt19937_64 rng(seed_value);
         for (unsigned i = 0; i < std::size(ops); ++i) {
@@ -174,6 +180,21 @@ int main() try {
                     return 1;
                 }
                 ++(m.ok ? accepted : declined);
+            }
+            if (std::memcmp(op.bytes,"\xc5\xfa\x5e\x85",4) == 0) {
+                for (auto left : lanes) for (auto right : lanes) {
+                    Model m;
+                    seed(m,u,rng,seed_value & 1,false);
+                    std::memcpy(m.lo[0],&left,4);
+                    check(uc_reg_write(u,UC_X86_REG_XMM0,m.lo[0]));
+                    std::memcpy(m.bytes.data()+40,&right,4);
+                    check(uc_mem_write(u,data+40,&right,4));
+                    const State before = m;
+                    op.run(m);
+                    if (!m.ok || !verify(m,before,mem,pc,op.length))
+                        throw std::runtime_error("destructive divide edge case");
+                    ++accepted;
+                }
             }
             if (start == accepted) throw std::runtime_error(op.name);
         }
