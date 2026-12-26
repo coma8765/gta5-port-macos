@@ -32,18 +32,20 @@ inline bool ascending_float_comparator(std::span<const uint8_t,scalar_compare_si
            byte(0x0f) && byte(0x43) && byte(modrm(0,flag)) && byte(0xc3);
 }
 
-inline uint64_t scoped_sort(cpu::GuestMemory& memory, const cpu::Registers& args, auto&& executable) {
-    // qsort is void. Empty and singleton arrays need no memory access.
-    if (args.rsi < 2) return args.rax;
-    if (!args.rdi || args.rsi > 4096 || args.rdx != 4 || args.rdi > UINT64_MAX-4*args.rsi)
-        throw std::runtime_error("invalid_sort_extent");
-    std::array<uint8_t,scalar_compare_size> code{};
-    if (!args.rcx || !executable(args.rcx,std::span(code)) || !ascending_float_comparator(code))
-        throw std::runtime_error("unsupported_sort_comparator");
-    static_assert(std::endian::native == std::endian::little);
-    std::vector<uint32_t> values(args.rsi);
-    std::span bytes(reinterpret_cast<uint8_t*>(values.data()),values.size()*4);
-    if (memory.read(args.rdi,bytes) != cpu::CopyResult::ok) throw std::runtime_error("sort_read_denied");
+inline void sort_difference(std::vector<uint32_t>& values) {
+    // SUB returns the signed low 32 bits of the difference. Project around
+    // one input so wrap through zero is allowed. Only a span strictly below
+    // half the modulus guarantees the same sign for every pair.
+    auto key = [origin=values.front()](uint32_t value) {
+        return std::bit_cast<int32_t>(value - origin);
+    };
+    const auto [low, high] = std::ranges::minmax_element(values, {}, key);
+    if (int64_t(key(*high)) - key(*low) > INT32_MAX)
+        throw std::runtime_error("ambiguous_sort_difference");
+    std::ranges::sort(values, {}, key);
+}
+
+inline void sort_finite_float(std::vector<uint32_t>& values) {
     // Unordered comparisons cannot provide a strict weak ordering. Keep
     // signed zeroes equivalent and preserve their original representations.
     for (auto v : values) {
@@ -63,6 +65,29 @@ inline uint64_t scoped_sort(cpu::GuestMemory& memory, const cpu::Registers& args
         if (difference && difference < 0x1p-126)
             throw std::runtime_error("unsupported_sort_float");
     }
+}
+
+inline uint64_t scoped_sort(cpu::GuestMemory& memory, const cpu::Registers& args, auto&& executable) {
+    // qsort is void. Empty and singleton arrays need no memory access.
+    if (args.rsi < 2) return args.rax;
+    if (!args.rdi || args.rsi > 4096 || args.rdx != 4 || args.rdi > UINT64_MAX-4*args.rsi)
+        throw std::runtime_error("invalid_sort_extent");
+    std::array<uint8_t,scalar_compare_size> code{};
+    // MOV EAX,[RDI]; SUB EAX,[RSI]; RET. Read only the short leaf when
+    // it ends at the text boundary. Longer leaves require full validation.
+    constexpr std::array<uint8_t,5> subtract{0x8b,0x07,0x2b,0x06,0xc3};
+    auto prefix = std::span(code).first(subtract.size());
+    if (!args.rcx || !executable(args.rcx,prefix))
+        throw std::runtime_error("unsupported_sort_comparator");
+    const bool difference = std::ranges::equal(prefix,subtract);
+    if (!difference && (!executable(args.rcx,std::span(code)) || !ascending_float_comparator(code)))
+        throw std::runtime_error("unsupported_sort_comparator");
+    static_assert(std::endian::native == std::endian::little);
+    std::vector<uint32_t> values(args.rsi);
+    std::span bytes(reinterpret_cast<uint8_t*>(values.data()),values.size()*4);
+    if (memory.read(args.rdi,bytes) != cpu::CopyResult::ok) throw std::runtime_error("sort_read_denied");
+    if (difference) sort_difference(values);
+    else sort_finite_float(values);
     if (memory.write(args.rdi,bytes) != cpu::CopyResult::ok) throw std::runtime_error("sort_write_denied");
     return args.rax;
 }

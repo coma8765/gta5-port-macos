@@ -83,10 +83,11 @@ int main() {
     }
     cpu::Registers args{};
     args.rax = 0x1122334455667788;
+    size_t available = sort.code.size();
     auto run = [&](bool allow = true) {
         return scoped_sort(sort,args,[&](auto at, auto out) {
-            if (!allow || at != 128 || out.size() != sort.code.size()) return false;
-            std::ranges::copy(sort.code,out.begin());
+            if (!allow || at != 128 || out.size() > available) return false;
+            std::copy_n(sort.code.begin(),out.size(),out.begin());
             return true;
         });
     };
@@ -129,6 +130,25 @@ int main() {
     require(run() == args.rax &&
             sort.values == std::array<uint32_t,5>{0xbf800000,0x80000000,0,0x3f800000,0x40000000},
             "finite signed float order");
+    sort.code = {0x8b,0x07,0x2b,0x06,0xc3};
+    available = 4;
+    sort_reject("unsupported_sort_comparator");
+    available = 5;
+    sort.values = {0,1,UINT32_MAX,1,UINT32_MAX-1};
+    for (size_t i=0; i<available; ++i) {
+        sort.code[i] ^= 1;
+        sort_reject("unsupported_sort_comparator");
+        sort.code[i] ^= 1;
+    }
+    require(run() == args.rax &&
+            sort.values == std::array<uint32_t,5>{UINT32_MAX-1,UINT32_MAX,0,1,1},
+            "difference order across zero");
+    sort.values = {0,0x80000000u,0,0,0};
+    sort_reject("ambiguous_sort_difference");
+    sort.values = {0,0x70000000u,0xe0000000u,0,0};
+    sort_reject("ambiguous_sort_difference");
+    sort.values = {0x80000000u,0x7fffffffu,0x7fffffffu,0x80000001u,0x80000000u};
+    require(run() == args.rax && std::ranges::is_sorted(sort.values), "difference across sign bit");
     sort.values = Sort{}.values;
     sort.deny = false;
     sort_u32(sort, 8, 5);
