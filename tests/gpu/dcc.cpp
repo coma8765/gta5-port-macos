@@ -1,4 +1,5 @@
 #include "gpu/dcc.hpp"
+#include "gpu/indexed_float_planes.hpp"
 #include "gpu/indexed_copy_views.hpp"
 #include "gpu/linear_color.hpp"
 
@@ -340,7 +341,34 @@ void target() {
         reject("unsupported_packed_dcc_target", [&] { dcc_target_layout_from_cx(get, slot); });
     }
     cx[0x31c+stride] = 0x10040718;
+    // A single-level 32-bit R_X surface has one key page per
+    // 512 x 512 metadata block. The sample and target must agree.
+    for (auto [w,h,tiles,pages] : std::array<std::array<Word,4>,4>{{
+            {3840,2160,510,40},{1920,1080,135,12},{240,135,4,1},{60,34,1,1}}}) {
+        cx[0x3b0+slot] = ((w-1)<<14) | (h-1);
+        const auto target = indexed_rgb11_target_ranges(get,slot);
+        std::array<Word,8> d{Word(color>>8),Word(color>>40)|0xc2400000,
+            ((h-1)<<14)|((w-1)>>2),0x91b003ac,0,0x700000,Word((metadata>>8)<<24)|0x6b0000,Word(metadata>>16)};
+        const auto sample = indexed_float_sample_ranges(d);
+        for (auto p : {target,sample})
+            check(p.address==color && p.bytes==65536*tiles && p.key_address==metadata && p.key_bytes==4096*pages);
+        d[5]=0x700080;
+        reject("unsupported_indexed_float_sample",[&]{ indexed_float_sample_ranges(d); });
+        d[5]=0x700000;
+        d[6]=0x6b0000;
+        d[7]=Word(color>>16);
+        reject("invalid_dcc_range",[&]{ indexed_float_sample_ranges(d); });
+    }
+    std::array<Word,8> half{Word(color>>8),Word(color>>40)|0xc4700000,0x21bc3bf,0x90900fac,0,0x700000,0,0};
+    const auto rgba = indexed_float_sample_ranges(half);
+    check(rgba.address==color && rgba.bytes==1020*65536 && !rgba.key_address && !rgba.key_bytes);
+    for (auto i : {1,2,3,4,5,6,7}) {
+        auto invalid=half;
+        invalid[i] ^= i==1 ? 1u<<20 : i==2 ? 1u<<12 : 1u;
+        reject("unsupported_indexed_float_sample",[&]{ indexed_float_sample_ranges(invalid); });
+    }
     cx[0x3b0+slot] = (8u<<28) | (255u<<14) | 255u;
+    reject("unsupported_dcc_capture",[&]{ indexed_rgb11_target_ranges(get,slot); });
     const auto packed = dcc_capture_ranges(get,slot);
     reject("unsupported_packed_dcc_target", [&] { dcc_target_layout_from_cx(get,slot); });
     reject("unsupported_rgba16_dcc_target", [&] { rgba16_dcc_target_from_cx(get,slot); });

@@ -21,6 +21,7 @@
 #include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_user_data.hpp"
 #include "gpu/indexed_mip.hpp"
+#include "gpu/indexed_float_planes.hpp"
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/dcc.hpp"
 #include "gpu/linear_color.hpp"
@@ -595,6 +596,13 @@ class Snapshotter {
     }
 
     void sampled_input(std::span<const Word,8> d, Word bank) {
+        if (bank == 0xc && gpu::indexed_float_sample_control(d)) {
+            gpu::DccCaptureRanges planes;
+            try { planes = gpu::indexed_float_sample_ranges(d); }
+            catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
+            if (planes.key_bytes) fetch(planes.key_address,planes.key_bytes);
+            return sampled_plane(planes.address,planes.bytes);
+        }
         if (bank != 0x240 && gpu::indexed_small_texture_control(d[3])) {
             gpu::IndexedUnormArrayLayout layout;
             try { layout = gpu::indexed_small_texture_layout(d); }
@@ -698,7 +706,7 @@ class Snapshotter {
                         if (at_word+8 > pixel_words) continue;
                         const auto d = at<8>(state.sh,0xc+at_word);
                         if (d && gpu::indexed_bgra_volume_control((*d)[3])) sampled_bgra_volume_slots |= 1u << at_word;
-                        else if (d && (gpu::indexed_mip_control((*d)[3]) ||
+                        else if (d && (gpu::indexed_float_sample_control(*d) || gpu::indexed_mip_control((*d)[3]) ||
                                        gpu::indexed_small_texture_control((*d)[3]))) sampled_input(*d,0xc);
                         else if (d && gpu::indexed_unorm_array_control((*d)[3])) storage_image(*d);
                         else if (d && data_control((*d)[3])) data_image(*d);
@@ -989,7 +997,11 @@ class Snapshotter {
             }
             if (info->front() & (1u << 28)) {
                 std::optional<gpu::DccCaptureRanges> layout;
-                try { layout.emplace(gpu::dcc_capture_ranges(read_cx, i)); }
+                try {
+                    if (info->front()==0x10040718 && !(dims->front()>>28))
+                        layout.emplace(gpu::indexed_rgb11_target_ranges(read_cx,i));
+                    else layout.emplace(gpu::dcc_capture_ranges(read_cx,i));
+                }
                 catch (const gpu::Error&) { missing(target, 4); continue; }
                 fetch(layout->key_address, layout->key_bytes);
                 fetch(layout->address, layout->bytes, Source::color_plane);

@@ -617,6 +617,14 @@ int main() try {
         };
         plane(large,6*65536,63);
         plane(target,1536,62);
+        // Same channel layout but no extra mips. The key page must
+        // follow DccKeyCount, with no offset into a shared tail.
+        capture.resources.clear();
+        *std::ranges::find(capture.commands.words,0x803fc0ffu) = (239u<<14)|134u;
+        const auto single = capture_resources(*engine,mappings,capture,shaders);
+        check(single.missing.empty() && single.overflow.empty() && capture.resources.size()==2);
+        plane(large,4*65536,63);
+        plane(target,4096,62);
     }
     // A banked GE_INDEX_TYPE controls both offset and byte extent.
     for (auto [type, width] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{0, 2}, {1, 4}, {2, 1}}}) {
@@ -1433,6 +1441,24 @@ int main() try {
             check(missing.size() == 1 && missing[0].address == texture && missing[0].bytes == 4);
             check(!present(texture) && !present(eud_keys));
         };
+        observe_image(36,0x91b003ac,true);
+        for (bool packed : {false,true}) {
+            for (uint32_t count : {11u,12u}) {
+                second = make({0xc0047600,8,pc>>8,0,0,count<<1,
+                               0xc0087600,0x10,texture>>8,packed ? 0xc2400000u : 0xc4700000u,
+                               0x1fc01f,packed ? 0x91b003acu : 0x90900facu,0,0x700000,
+                               packed ? 0x6b0000u : 0u,packed ? eud_keys>>16 : 0u,
+                               0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                               0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                const auto out = capture_resources(*engine,mappings,second,registry);
+                check(out.missing.empty() && out.overflow.empty());
+                check(present(texture)==(count==12) && present(eud_keys)==(packed && count==12));
+                if (count==12) {
+                    const auto it = std::ranges::find(second.resources,texture,&gpu::Resource::address);
+                    check(it->bytes.size()==(packed ? 65536u : 131072u));
+                }
+            }
+        }
         observe_image(7,0x90900204,false);
         observe_image(56,0x90000f2e,false);
         observe_image(22,0x91800204,false);
