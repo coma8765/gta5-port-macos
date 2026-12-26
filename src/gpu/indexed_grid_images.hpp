@@ -18,6 +18,13 @@ struct IndexedGridViews {
 // shape and metadata bits. The compiler expands the alpha select of packed
 // 11:11:10 integer views when it lowers those views to a single uint.
 inline bool grid_image_matches(std::array<Word,8> raw, const IndexedGridImage& view) {
+    // The Standard64KB storage program packs RGB11 into X and half4
+    // into four uint channels. Only RGB11 expands RGB1 to RGBA.
+    const Word format = (raw[1]>>20)&511;
+    if (view.storage && (format==36 || format==71) && (raw[3]>>20)==0x909) {
+        if (view.binding!=38 || raw[3]!=(format==36 ? 0x909003acu : 0x90900facu)) return false;
+        raw[3] = 0x90900fac;
+    }
     // Typed R16_FLOAT 2D sampling keeps R001. Only uint storage reflection
     // expands the selectors. Never normalize the guest's mip selection.
     if ((raw[1]&0x1ff00000u)==(13u<<20) && raw[3]>>28==9) {

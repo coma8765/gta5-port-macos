@@ -3,7 +3,9 @@
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_compute_buffers.hpp"
 #include "gpu/indexed_copy_views.hpp"
+#include "gpu/indexed_float_planes.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
+#include "gpu/indexed_mip.hpp"
 #include "gpu/indexed_r16_mip.hpp"
 #include "gpu/indexed_r16_volume.hpp"
 #include "gpu/linear_color.hpp"
@@ -19,7 +21,7 @@ struct IndexedComputeImage {
     BufferRange keys{};
     std::span<const uint8_t> metadata{};
     enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d, linear_rg16_2d,
-                        tiled_r16_volume, tiled_r16_mip };
+                        tiled_r16_volume, tiled_r16_mip, standard_rgb11, standard_half4 };
     Layout layout{};
     Word level{};
 
@@ -28,7 +30,8 @@ struct IndexedComputeImage {
                layout == Layout::linear_rg16_2d;
     }
     bool two_dimensional() const {
-        return layout == Layout::tiled_r16_mip || layout == Layout::tiled_rg16_2d || layout == Layout::linear_r8_2d ||
+        return layout == Layout::standard_rgb11 || layout == Layout::standard_half4 ||
+               layout == Layout::tiled_r16_mip || layout == Layout::tiled_rg16_2d || layout == Layout::linear_r8_2d ||
                layout == Layout::linear_rg16_2d;
     }
 
@@ -40,6 +43,12 @@ struct IndexedComputeImage {
                 throw Error{"scoped_storage_coordinates",0,range.address,range.bytes,"resource"};
             if (layout == Layout::tiled_r16_mip)
                 return IndexedR16Mip{range.address,range.bytes,width,height,level}.offset(x,y);
+            // TextureDetile.comp standardOffset and standard64Extra use
+            // thin 128x128 or 128x64 blocks, without the R_X pipe XOR.
+            if (layout == Layout::standard_rgb11) return standard_texel_offset<128>(width,x,y);
+            if (layout == Layout::standard_half4)
+                return (size_t(y/64)*((width+127)/128)+x/128)*65536 +
+                       indexed_mip_detail::bc1_offset(x%128,y%64);
             if (dense()) return (size_t(y)*width+x)*texel_bytes;
             return guest_surface_offset({range.address,width,height,range.bytes},x,y);
         }
@@ -105,6 +114,15 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
         image = {{v.address,v.bytes},{},v.width,v.height,1,2,false};
         image.layout = IndexedComputeImage::Layout::tiled_r16_mip;
         image.level = v.level;
+    } else if (d[3] == 0x90900fac) {
+        auto raw = d;
+        const bool rgb11 = ((d[1]>>20)&511)==36;
+        if (rgb11) raw[3] = 0x909003ac;
+        const auto v = indexed_float_sample_ranges(raw);
+        const Word w = 1+(d[1]>>30)+((d[2]&4095)<<2), h = 1+(d[2]>>14);
+        image = {{v.address,v.bytes},{},w,h,1,rgb11 ? 4u : 8u,false};
+        image.layout = rgb11 ? IndexedComputeImage::Layout::standard_rgb11 :
+                               IndexedComputeImage::Layout::standard_half4;
     } else if (d[3] == 0xa1b00fac && (d[1]&0x1ff00000u) == (13u<<20)) {
         const auto v = indexed_r16_volume(d,true);
         image = {{v.address,v.bytes},{},v.width,v.height,v.depth,2,true};
@@ -177,6 +195,7 @@ inline size_t linear_size(const IndexedComputeImage& image) {
            image.texel_bytes == 4 && image.range.bytes == image.depth*6*65536)
         : (image.volume ? image.texel_bytes == 2 :
            image.depth == 1 && (image.texel_bytes == 1 || image.texel_bytes == 4 ||
+               (image.layout == Layout::standard_half4 && image.texel_bytes == 8) ||
                (image.layout == Layout::tiled_r16_mip && image.texel_bytes == 2)));
     if (!supported || !image.width || image.width > limit || !image.height || image.height > limit ||
         !image.depth || image.depth > 2048 || image.bytes.size() != image.range.bytes ||
@@ -192,6 +211,14 @@ inline size_t linear_size(const IndexedComputeImage& image) {
         if (image.volume || image.depth != 1 || image.texel_bytes != 2 || image.keys.bytes ||
             image.keys.address || v.width != image.width || v.height != image.height ||
             v.bytes != image.range.bytes)
+            throw Error{"invalid_indexed_compute_texture_extent",0};
+    } else if (image.layout == Layout::standard_rgb11 || image.layout == Layout::standard_half4) {
+        const bool rgb11 = image.layout == Layout::standard_rgb11;
+        const Word rows = rgb11 ? 128 : 64;
+        const size_t padded = size_t((image.width+127)/128)*((image.height+rows-1)/rows)*65536;
+        if (image.volume || image.depth != 1 || image.texel_bytes != (rgb11 ? 4u : 8u) ||
+            image.keys.bytes || image.keys.address || image.range.address%65536 ||
+            image.range.bytes != padded)
             throw Error{"invalid_indexed_compute_texture_extent",0};
     } else if (image.layout == Layout::tiled_r16_volume) {
         if (!image.volume || image.texel_bytes != 2 || image.keys.bytes || image.keys.address ||

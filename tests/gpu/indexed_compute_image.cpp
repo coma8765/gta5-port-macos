@@ -68,6 +68,59 @@ void fails(std::string_view why, auto operation) {
     throw std::runtime_error("invalid storage image accepted");
 }
 
+void standard_float_storage() {
+    for (bool rgb11 : {false,true}) {
+        const Word rows = rgb11 ? 128 : 64, stride = rgb11 ? 4 : 8;
+        // One complete tile and three partial tiles, including a
+        // one-texel corner. Sentinel bytes must survive in every gap.
+        const Image raw{base>>8,(rgb11 ? 36u : 71u)<<20,(rows<<14)|32,
+                        rgb11 ? 0x909003acu : 0x90900facu,0,0x700000,0,0};
+        auto d = raw;
+        d[3] = 0x90900fac;
+        const IndexedGridImage output{38,d,true};
+        check(grid_image_matches(raw,output));
+        check(!grid_image_matches(raw,{39,d,true}));
+        auto wrong = raw;
+        wrong[3] ^= 0xc00;
+        check(!grid_image_matches(wrong,output));
+        wrong = raw;
+        wrong[0] ^= 0x100;
+        check(!grid_image_matches(wrong,output));
+
+        std::vector<uint8_t> backing(4*65536,0xa5);
+        backing[65536-stride] = 0x1c;
+        const std::array memory{Snapshot{base,backing}};
+        const auto view = indexed_storage_view(d,memory);
+        check(view.width==129 && view.height==rows+1 && view.texel_bytes==stride &&
+              !view.keys.bytes && !view.dense() && view.two_dimensional() && view.depth==1);
+        check(view.offset(1,1,0)==16+stride && view.offset(127,rows-1,0)==65536-stride);
+        check(view.offset(128,0,0)==65536 && view.offset(0,rows,0)==131072 &&
+              view.offset(128,rows,0)==196608);
+        fails("scoped_storage_coordinates",[&] { view.offset(0,0,1); });
+        auto linear = indexed_storage_linear(view);
+        check(linear.size()==size_t(129)*(rows+1)*stride &&
+              linear[((rows-1)*129+127)*stride]==0x1c);
+        if (!rgb11) check(linear==indexed_half4_linear(129,rows+1,backing));
+        for (size_t i=0;i<linear.size();++i) linear[i]=uint8_t(i%151);
+        const auto writes = indexed_storage_results(view,linear);
+        check(writes.size()==1 && writes[0].address==base && writes[0].bytes.size()==backing.size());
+        check(size_t(std::ranges::count(writes[0].bytes,0xa5))==backing.size()-linear.size());
+        check(writes[0].bytes[196608+stride]==0xa5 && backing[65536-stride]==0x1c);
+        const std::array updated{Snapshot{base,writes[0].bytes}};
+        check(indexed_storage_linear(indexed_storage_view(d,updated))==linear);
+        auto malformed = view;
+        malformed.texel_bytes = rgb11 ? 8 : 4;
+        fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(malformed); });
+        const std::array short_memory{Snapshot{base,std::span(backing).first(backing.size()-1)}};
+        fails("indexed_write_extent_mismatch",[&] { indexed_storage_view(d,short_memory); });
+        for (Word i : {1u,2u,4u,5u,6u,7u}) {
+            auto bad = d;
+            bad[i] ^= i==1 ? 0x100u : i==2 ? 0x1000u : 1u;
+            fails("unsupported_indexed_float_sample",[&] { indexed_storage_view(bad,memory); });
+        }
+    }
+}
+
 void tiled_r16_mips() {
     constexpr Word eud = 0x31000;
     auto raw = [](Word level) {
@@ -480,6 +533,7 @@ void storage_array() {
 }
 
 int main() {
+    standard_float_storage();
     tiled_r16_mips();
     thin_r16_volume();
     storage_r8();
