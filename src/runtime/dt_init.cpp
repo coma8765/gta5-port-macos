@@ -1,3 +1,6 @@
+#ifdef PS5_ARM_COPY_TIMING
+#include "cpu/arm_copy_timing.hpp"
+#endif
 #include "runtime/service_index.hpp"
 #ifdef PS5_ARM_SERVICE_PROBE
 #include "runtime/arm_service_probe.hpp"
@@ -614,6 +617,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     };
     ServiceProfile profile(engine, measured_engine_time && cpu::arm_native_service_timing(engine)
                                        ? measured_engine_time : nullptr);
+#ifdef PS5_ARM_COPY_TIMING
+    cpu::ArmCopyTiming copy_timing(measured_engine_time && cpu::arm_native_service_timing(engine) &&
+                                   service_option("PS5_EXPERIMENT_ARM_COPY_TIMING"));
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     auto* const probe_source = measured_engine_time && service_option("PS5_EXPERIMENT_ARM_SERVICE_PROBE") &&
                                cpu::arm_native_service_timing(engine) ? cpu::native_service_text(engine) : nullptr;
@@ -864,9 +871,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         case Service::copy:
             return run([&](const auto& args) {
-                if (dynamic_scratch.copy(engine, args)) return args.rdi;
+#ifdef PS5_ARM_COPY_TIMING
+                cpu::ArmCopyTiming::Body body(copy_timing);
+#endif
+                if (dynamic_scratch.copy(engine, args)) {
+#ifdef PS5_ARM_COPY_TIMING
+                    body.resolved(cpu::ArmCopyTiming::Path::scratch);
+#endif
+                    return args.rdi;
+                }
                 if (!dynamic_agc_state.copy(engine, args))
                     return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+#ifdef PS5_ARM_COPY_TIMING
+                body.resolved(cpu::ArmCopyTiming::Path::list);
+#endif
                 return args.rdi;
             });
         case Service::fill:
@@ -1599,6 +1617,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (draw_timeline) draw_timeline->submit();
                 submitted_counter = counter.read(started);
                 profile.frame(returned_dcbs + 1);
+#ifdef PS5_ARM_COPY_TIMING
+                copy_timing.frame(returned_dcbs + 1);
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
                 service_probe.frame(returned_dcbs + 1);
                 service_shadow.frame(returned_dcbs + 1);

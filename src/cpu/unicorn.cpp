@@ -1,4 +1,11 @@
 #include "ps5/cpu.hpp"
+#ifdef PS5_ARM_COPY_TIMING
+#include "arm_copy_timing.hpp"
+#endif
+#if defined(PS5_ARM_DIRECT_COPY) && defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+#include <thread>
+#define PS5_CHECKED_ARM_DIRECT_COPY 1
+#endif
 #include "../checkpoint/archive.hpp"
 #include <cstring>
 #ifdef PS5_FEXCORE
@@ -87,6 +94,10 @@ class CheckedMemory final : public GuestMemory {
 
 public:
     explicit CheckedMemory(Engine& owner) : engine(owner) { invalidate_text(); }
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+    bool try_direct_copy(uint64_t dst, uint64_t src, uint64_t length) override;
+    uint64_t direct_copy_hits() const override;
+#endif
 
     // No aligned page can have this tag. Bytes are used only after a full read.
     void invalidate_text() { text_bases.fill(UINT64_MAX); }
@@ -281,6 +292,16 @@ protected:
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{}, worker_fences{};
     arm_native::Worker* fence_host{};
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+    friend class CheckedMemory;
+    struct DirectCopy {
+        bool enabled{}, profile{};
+        unsigned owner{UINT_MAX};
+        std::thread::id host{};
+        unsigned long long observed{}, observed_bytes{}, accepted{}, accepted_bytes{};
+        unsigned long long sizes[4]{};
+    } copies;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     uint64_t service_mutations{};
 #endif
@@ -363,6 +384,9 @@ private:
     }
 
     void spill_resident() {
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+        copies.owner = UINT_MAX;
+#endif
         if (!resident) return;
 #ifdef PS5_FEXCORE
         if (lazy) lazy->materialize(engine.get());
@@ -1094,6 +1118,13 @@ public:
 
 private:
     void retire_gpu_writes() {
+#ifdef PS5_ARM_COPY_TIMING
+        ArmCopyTiming::Retirement timer;
+#endif
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+        // Retirement callbacks may use GuestMemory on the paused owner.
+        copies.owner = UINT_MAX;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
@@ -1816,6 +1847,52 @@ public:
 
 #include "unicorn_checkpoint.inc"
 
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+uint64_t CheckedMemory::direct_copy_hits() const {
+    return static_cast<const CheckedEngine&>(engine).copies.accepted;
+}
+
+bool CheckedMemory::try_direct_copy(uint64_t dst, uint64_t src, uint64_t length) {
+    auto& cpu = static_cast<CheckedEngine&>(engine);
+    auto& c = cpu.copies;
+    constexpr uint64_t limit = uint64_t{1} << 47;
+    if (!src || !dst || !length || length > 1024 * 1024 ||
+        (dst > src ? dst - src : src - dst) < length) return false;
+    if (c.profile) {
+        ++c.observed;
+        c.observed_bytes += length;
+        ++c.sizes[length <= 64 ? 0 : length <= 256 ? 1 : length <= 4096 ? 2 : 3];
+    }
+    if (!c.enabled || c.owner >= cpu.threads.size() || c.host != std::this_thread::get_id() ||
+        cpu.resident != cpu.threads[c.owner].saved.get() || cpu.fence_host || cpu.gpu_failure ||
+        src > limit - length || dst > limit - length ||
+        validate(src, length, 4) != CopyResult::ok || probe_write(dst, length) != CopyResult::ok) return false;
+    // Never synchronize during preflight. A destination fence may change
+    // the source, so the ordinary read must still precede any publication.
+    if (cpu.retire && (!cpu.checked_gpu_pages || !cpu.shared_memory->has_gpu_fences() ||
+        cpu.pending_access(src, length) || cpu.pending_access(dst, length))) return false;
+    // Re-protection can split a single backing into several checked
+    // mappings. Independently require complete, ordinary backing on both
+    // sides, excluding partial tails, code, write-only storage and aliases.
+    const auto* from = cpu.shared_memory->copy_operand(src, length, false);
+    auto* to = cpu.shared_memory->copy_operand(dst, length, true);
+    if (!from || !to) return false;
+    const auto a = reinterpret_cast<uintptr_t>(from), b = reinterpret_cast<uintptr_t>(to);
+    if ((a > b ? a - b : b - a) < length) return false;
+
+    // Both grants are ordinary data. No context switch, callback, mapping
+    // change or retained pointer between validation and this single write.
+#ifdef PS5_ARM_SERVICE_PROBE
+    ++cpu.service_mutations;
+#endif
+    invalidate_write(dst, length);
+    std::memcpy(to, from, length);
+    ++c.accepted;
+    if (c.profile) c.accepted_bytes += length;
+    return true;
+}
+#endif
+
 class Unicorn final : public CheckedEngine {
 public:
     using CheckedEngine::CheckedEngine;
@@ -1914,6 +1991,11 @@ public:
 #ifdef PS5_ARM_NATIVE_HEADER
         const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+        const auto* copy = std::getenv("PS5_EXPERIMENT_ARM_DIRECT_COPY");
+        copies.enabled = use_hosts && copy && std::string_view(copy) == "1";
+        copies.profile = use_hosts && native.detailed_timing();
+#endif
         const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
         worker_fences = use_hosts && fences && std::string_view(fences) == "1";
 #endif
@@ -2040,6 +2122,16 @@ public:
         --stats.active_workers;
     }
     ~FexEngine() override {
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+        if (copies.profile)
+            std::fprintf(stderr, "ARM_DIRECT_COPY enabled=%u observed=%llu observed_bytes=%llu "
+                         "accepted=%llu accepted_bytes=%llu le64=%llu le256=%llu le4096=%llu gt4096=%llu\n",
+                         unsigned(copies.enabled), copies.observed, copies.observed_bytes, copies.accepted,
+                         copies.accepted_bytes, copies.sizes[0], copies.sizes[1], copies.sizes[2], copies.sizes[3]);
+        else if (use_hosts)
+            std::fprintf(stderr, "ARM_COPY_HITS enabled=%u accepted=%llu\n",
+                         unsigned(copies.enabled), copies.accepted);
+#endif
         if (use_hosts) std::fprintf(stderr, "ARM_NATIVE_THREADS workers=%u handoffs=%llu gpu_owner_runs=%llu\n",
                                     stats.workers, stats.handoffs, stats.gpu_owner_runs);
     }
@@ -2047,6 +2139,9 @@ public:
     std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
                                                 uint64_t stop, const Exit& trap) override {
         if (fence_host) return std::nullopt;
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+        copies.owner = UINT_MAX;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         auto& o = observation;
         const bool observed = o.phase == Observation::ready && paused_at_service && thread == o.thread &&
@@ -2070,6 +2165,9 @@ public:
 #ifdef PS5_ARM_NATIVE_HEADER
         reject_fence_reentry();
         paused_at_service = false;
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+        copies.owner = UINT_MAX;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         observation.phase = Observation::idle;
 #endif
@@ -2116,6 +2214,12 @@ private:
         native.end(budget - unspent(), result.reason == Reason::budget);
 #ifdef PS5_ARM_NATIVE_HEADER
         paused_at_service = result.reason == Reason::service && result.detail == "int3";
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+        if (copies.enabled && paused_at_service && thread < first_child) {
+            copies.owner = thread;
+            copies.host = std::this_thread::get_id();
+        }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         if (paused_at_service) observation.paused = result.state;
 #endif

@@ -37,6 +37,12 @@ struct GuestMemory {
     virtual ~GuestMemory() = default;
     [[nodiscard]] virtual CopyResult read(uint64_t address, std::span<uint8_t>) = 0;
     [[nodiscard]] virtual CopyResult write(uint64_t address, std::span<const uint8_t>) = 0;
+#ifdef PS5_ARM_DIRECT_COPY
+    // Nonoverlapping memcpy only. False leaves both ranges untouched and
+    // requires the original snapshot/read/write path, including faults.
+    [[nodiscard]] virtual bool try_direct_copy(uint64_t, uint64_t, uint64_t) { return false; }
+    [[nodiscard]] virtual uint64_t direct_copy_hits() const { return 0; }
+#endif
 };
 struct GpuWriteRange {
     uint64_t address, size;

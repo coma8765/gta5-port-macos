@@ -149,6 +149,38 @@ Compare a full replay with a control, including per-frame service counts,
 terminal state and rendered outputs. Matching this observation leaves
 arithmetic accuracy and the safety of any future scheduling change open.
 
+### Check direct guest copies
+
+Build with a private native header or fixture and `-DPS5_ARM_DIRECT_COPY=ON`.
+Activate the ARM experiment and set `PS5_EXPERIMENT_ARM_DIRECT_COPY=1` for
+the treatment. Use `0` with the same binary for the control. Both switches
+default off. Rebuild all users of `GuestMemory` with matching definitions.
+The experimental build adds two virtual methods. CMake propagates the
+definition through `ps5_cpu`.
+
+Only the host that paused the resident main guest at a service can use this
+path. Each nonempty, disjoint memcpy still requires two full permission
+checks, two single-allocation backing checks, disjoint host spans and no
+conflicting GPU fence. No pointer escapes the call. A declined copy uses
+the existing source snapshot before any destination synchronization. This
+preserves fault order even when a publication callback changes the source.
+Moves and bulk operations keep their ordinary implementation.
+
+Detailed native runs report `ARM_DIRECT_COPY` at teardown. The four size
+bins partition observed requests. The accepted count and bytes describe
+the fast path. With `PS5_FEX_TIMING=0`, `ARM_COPY_HITS` reports only the
+switch and the accepted count. Compare these counts across modes.
+
+For attribution add `-DPS5_ARM_COPY_TIMING=ON` and set
+`PS5_EXPERIMENT_ARM_COPY_TIMING=1` in a detailed native launch.
+`ARM_COPY_TIME` covers only the dynamic copy handler on the calling host.
+It splits bodies into scratch, list and ordinary cases. Transfer time
+includes allocation and copying on the snapshot path. Subtract
+`nested_ns` from `transfer_ns` to exclude synchronous GPU retirement.
+Charge `retirement_ns` once. The remaining body time includes validation
+and bookkeeping outside transfers. The engine totals can include other
+callers. Rebuild without timing probes for frame comparisons.
+
 ## What runs where
 
 * Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. When the profile contains an interior entry, a separate cold path handles every instruction boundary of that block. A short budget enters that path with individual access checks and exits exactly at the cut. A guard failure publishes only the completed prefix.

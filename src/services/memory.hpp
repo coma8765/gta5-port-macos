@@ -3,6 +3,9 @@
 #include "ps5/cpu.hpp"
 #include "services/heap.hpp"
 #include "services/libc_binding.hpp"
+#ifdef PS5_ARM_COPY_TIMING
+#include "cpu/arm_copy_timing.hpp"
+#endif
 
 #include <vector>
 
@@ -36,6 +39,17 @@ inline uint64_t transfer(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, u
     // Check overlap without forming a potentially wrapping end address.
     if (copy && (dst > src ? dst - src : src - dst) < length)
         throw std::runtime_error("memcpy_overlap");
+#ifdef PS5_ARM_COPY_TIMING
+    cpu::ArmCopyTiming::Transfer timer(length);
+#endif
+#ifdef PS5_ARM_DIRECT_COPY
+    if (operation == Transfer::copy && src && dst && memory.try_direct_copy(dst, src, length)) {
+#ifdef PS5_ARM_COPY_TIMING
+        timer.direct();
+#endif
+        return dst;
+    }
+#endif
 
     // Snapshot first for both directions of overlap. GuestMemory validates
     // the entire destination before its single write, including page tails.

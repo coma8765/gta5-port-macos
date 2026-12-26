@@ -160,6 +160,10 @@ public:
     }
     bool has_gpu_fences() const { return !gpu_ranges.empty(); }
     bool gpu_page(uint64_t address) const;
+#ifdef PS5_ARM_DIRECT_COPY
+    // Owner-only inspection. No TLB fill on a speculative copy operand.
+    [[nodiscard]] uint8_t* copy_operand(uint64_t address, uint64_t size, bool write) const;
+#endif
     [[nodiscard]] uint8_t* lookup(uint64_t address, uint64_t size, unsigned elf) const {
         // Executable writes must take the invalidating backend path.
         if ((elf & 3) == 3) return nullptr;

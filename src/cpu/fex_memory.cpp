@@ -183,6 +183,25 @@ void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
         if (entry.tag && gpu_page(entry.tag)) entry = {};
 }
 
+#ifdef PS5_ARM_DIRECT_COPY
+uint8_t* FexMemory::copy_operand(uint64_t address, uint64_t size, bool write) const {
+    if (!size || size > UINT64_MAX - address) return nullptr;
+    // A protect operation can coalesce adjacent allocations in the checked
+    // permission table. The backing still has to be one contiguous object.
+    const auto it = regions.upper_bound(address);
+    if (it == regions.end() || it->second.start > address || size > it->first - address) return nullptr;
+    const auto& region = it->second;
+    const auto offset = address - region.start;
+    const auto last = (offset + size - 1) / page;
+    for (auto i = offset / page; i <= last; ++i) {
+        const auto flags = region.permissions[i];
+        if (flags != 6 && (write || flags != 4)) return nullptr;
+        if (!gpu_ranges.empty() && gpu_page(region.start + i * page)) return nullptr;
+    }
+    return region.bytes + offset;
+}
+#endif
+
 uint8_t* FexMemory::fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
 #ifdef PS5_ARM_MEMORY_STATS
     if (native_stats) ++native_stats->fills;
