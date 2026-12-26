@@ -24,6 +24,12 @@ inline constexpr std::array<std::string_view, 8> scoped_driver_nids{
     "+TN0oRTBxJQ", "Ddwk4gLT5j0", "5CdQTZIQPxM", "DL2RXaXOy88",
     "Zw7uUVPulbw", "SAfhzJPcjuk", "FOwvmNlFLjM", "Xq5WmbwPTnQ"};
 
+// Preserve the timeout copied at wait entry across scheduling and restore.
+struct EqueueWait : std::runtime_error {
+    uint32_t micros;
+    explicit EqueueWait(uint32_t us) : std::runtime_error("equeue_would_block"), micros(us) {}
+};
+
 // AnyPS5 7251c7a8 libkernel/Equeue/Equeue.cpp:314,528,732-848,869,943.
 // Serialized session. No host descriptors, wall-clock waits or implicit completions.
 class ScopedEqueue {
@@ -58,7 +64,7 @@ class ScopedEqueue {
         return std::find_if(q.begin(), q.end(), [&](const auto& e) { return e.id == id && e.filter == filter; });
     }
 
-    uint32_t wait(cpu::GuestMemory& m, const cpu::Registers& r) {
+    uint32_t wait(cpu::GuestMemory& m, const cpu::Registers& r, bool timed_resume) {
         auto fail = [&](uint32_t status) {
             if (r.rcx) store(m, r.rcx, uint32_t{0});
             return status;
@@ -69,7 +75,7 @@ class ScopedEqueue {
         if (!r.rsi) return fail(fault);
         if (!r.rcx) return invalid;
         std::array<uint8_t, 4> timeout{};
-        if (r.r8 && (r.r8 > UINT64_MAX - 3 || m.read(r.r8, timeout) != cpu::CopyResult::ok))
+        if (!timed_resume && r.r8 && (r.r8 > UINT64_MAX - 3 || m.read(r.r8, timeout) != cpu::CopyResult::ok))
             return fail(fault);
         const auto cap = std::min<uint32_t>(uint32_t(r.rdx), 1024);
         auto& queue = it->second;
@@ -95,7 +101,8 @@ class ScopedEqueue {
         }
         queue.splice(queue.end(), requeued);
         if (events.empty()) {
-            if (!r.r8 || std::bit_cast<uint32_t>(timeout)) throw std::runtime_error("equeue_would_block");
+            const auto micros = std::bit_cast<uint32_t>(timeout);
+            if (!r.r8 || micros) throw EqueueWait(micros);
             return store(m, r.rcx, uint32_t{0}) ? error + 60 : fault;
         }
         const size_t bytes = events.size() * sizeof(Event);
@@ -140,7 +147,8 @@ public:
         return 0;
     }
 
-    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r) {
+    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r,
+                      bool timed_resume = false) {
         const auto& [create, destroy, add_ampr, add_user, trigger, get_id, get_data, wait_id] = scoped_equeue_nids;
         if (nid == create) {
             if (!r.rdi || !r.rsi) return invalid;
@@ -162,7 +170,7 @@ public:
             return 0;
         }
         if (nid == destroy) return queues.erase(r.rdi) ? 0 : bad;
-        if (nid == wait_id) return wait(m, r);
+        if (nid == wait_id) return wait(m, r, timed_resume);
         if (nid == get_id || nid == get_data) {
             const uint64_t at = nid == get_id ? 0 : 16;
             std::array<uint8_t, 8> bytes;

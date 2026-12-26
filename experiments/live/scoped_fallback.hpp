@@ -204,6 +204,8 @@ inline constexpr auto fallback_offers = [] {
 }();
 inline constexpr uint64_t submit_acb_trap = fallback_base + 2 *
     (std::ranges::find(fallback_offers, submit_acb_nid, &FallbackOffer::nid) - fallback_offers.begin());
+inline constexpr uint64_t equeue_wait_trap = fallback_base + 2 *
+    (std::ranges::find(fallback_offers, services::scoped_equeue_nids.back(), &FallbackOffer::nid) - fallback_offers.begin());
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
 inline constexpr uint64_t locale_first_trap = fallback_base + 2 *
     (std::ranges::find(fallback_offers, locale_nids.front(), &FallbackOffer::nid) - fallback_offers.begin());
@@ -256,14 +258,15 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
                                   services::Random* random = nullptr, uint64_t stdout_address = 0,
                                   services::ScopedThreadAttrs* attrs = nullptr,
                                   services::ScopedApr* apr = nullptr, services::ScopedEqueue* queues = nullptr,
-                                  uint64_t errno_address = scoped_errno_address) {
+                                  uint64_t errno_address = scoped_errno_address,
+                                  bool timed_resume = false) {
     using namespace loader;
     const auto& f = checked_fallback_offer(pc, b);
     if (f.library == "libSceSystemService") return scoped_system(f.nid, memory, regs);
     if (f.nid == services::scoped_agc_add_eq_event_nid || std::ranges::count(services::scoped_driver_nids, f.nid) ||
         std::ranges::count(services::scoped_equeue_nids, f.nid)) {
         if (!queues) throw std::runtime_error("missing_fallback_context");
-        return queues->dispatch(f.nid, memory, regs);
+        return queues->dispatch(f.nid, memory, regs, timed_resume);
     }
     if (f.nid == scoped_errno_nid) return errno_address;
     if (std::ranges::count(services::scoped_apr_nids, f.nid) ||

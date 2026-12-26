@@ -60,9 +60,21 @@ int main() {
     for (uint64_t address : {uint64_t{0}, timeout}) {
         bool stopped = false;
         try { call(wait, handle, events, 1, count, address); }
-        catch (const std::runtime_error& ex) { stopped = std::string_view(ex.what()) == "equeue_would_block"; }
+        catch (const services::EqueueWait& ex) { stopped = ex.micros == (address ? 1u : 0u); }
         check(stopped);
     }
+    // A resumed wait has already sampled the timeout. Neither an invalid
+    // nor a changed pointer can restart a wait or consume an event twice.
+    auto resume = [&](uint64_t out) {
+        return q.dispatch(wait, m, {.rdi = handle, .rsi = events, .rdx = 1, .rcx = out, .r8 = base - 1}, true);
+    };
+    m.bytes[44] = 9;
+    check(resume(count) == err + 60 && m.get<uint32_t>(count) == 0);
+    check(resume(base - 1) == err + 14);
+    check(!q.trigger_ampr(handle, 7, 91));
+    check(!resume(count) && m.get<uint32_t>(count) == 1 && call(get_data, events) == 91);
+    check(resume(count) == err + 60 && m.get<uint32_t>(count) == 0);
+    check(m.get<uint32_t>(timeout) == 1);
     m.bytes[40] = 0;
     check(!q.can_resume(handle));
     constexpr uint64_t token = 0xfedcba9876543210ull;

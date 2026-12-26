@@ -433,7 +433,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.events;
         }
         bool presented = false;
-        auto event = pending ? std::move(*pending) : schedule.next(allowed, window ? &closed : &interrupted);
+        auto event = pending ? std::move(*pending) : schedule.next(
+            allowed, window ? &closed : &interrupted, &queues, equeue_wait_trap);
         pending.reset();
         // Guest CPU instructions may signal the label on the way to this
         // trap. Keep the trap pending until retirement and checkpointing.
@@ -1059,7 +1060,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 } else if (nid == scoped_setjmp_nid) {
                     checked_fallback_offer(pc, b);
                     value = scoped_setjmp(engine, thread, regs, progress.caller);
-                } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
+                } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs,
+                    &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot,
+                    pc == equeue_wait_trap && regs.r8 && schedule.resuming());
                 // Both AMPR completions and user events originate in the fallback providers.
                 schedule.notify_queues(queues);
                 ++progress.fallback_calls;
@@ -1185,20 +1188,23 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
             else throw std::runtime_error("unsupported_scoped_service");
+        } catch (const services::EqueueWait& wait) {
+            if (wait.micros)
+                schedule.sleep_until_ready(event, progress.caller,
+                    std::chrono::steady_clock::now() + std::chrono::microseconds(wait.micros));
+            else schedule.sleep_on_queue(event, progress.caller);
+            continue;
         } catch (const std::runtime_error& error) {
             const std::string_view reason(error.what());
             if (reason == "scoped_cond_release") schedule.wake();
             else if (reason == "event_flag_wait" && nid == services::scoped_event_flag_nids[3]) {
                 schedule.sleep_until_ready(event, progress.caller, flags.deadline(regs.fs));
                 continue;
-            } else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
-                reason != "equeue_would_block") throw;
+            } else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait") throw;
             if (reason == "scoped_cond_release" &&
                 (services::scoped_posix::operation(nid) == services::scoped_posix::cond_wait ||
                  nid == services::scoped_posix::cond_timedwait))
                 schedule.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
-            else if (reason == "equeue_would_block" && !regs.r8)
-                schedule.sleep_on_queue(event, progress.caller);
             else schedule.park(event, progress.caller);
             continue;
         }

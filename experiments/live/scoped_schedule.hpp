@@ -143,14 +143,22 @@ public:
             return matches(p.event.exit.trap_pc);
         });
     }
-    Event next(std::span<const Trap> traps, const std::atomic_bool* interrupted = nullptr) {
+    bool resuming() const { return saved_caller.has_value(); }
+    Event next(std::span<const Trap> traps, const std::atomic_bool* interrupted = nullptr,
+               const services::ScopedEqueue* queues = nullptr, uint64_t wait_pc = 0) {
         saved_caller.reset();
         while (!timers.empty()) {
             if (interrupted && *interrupted) throw std::runtime_error("cancelled");
             const auto now = Clock::now();
             if (now >= session.current_deadline()) throw std::runtime_error("deadline");
-            const auto first = timers.begin();
-            if (first->first <= now) {
+            // Select only one ready waiter. Other waiters on the same queue
+            // keep their original deadlines if this one consumes the event.
+            const auto first = std::find_if(timers.begin(), timers.end(), [&](const auto& item) {
+                const auto& exit = item.second.event.exit;
+                return item.first <= now || (queues && exit.trap_pc == wait_pc &&
+                    queues->can_resume(exit.state.rdi));
+            });
+            if (first != timers.end()) {
                 auto pending = std::move(first->second);
                 timers.erase(first);
                 session.enqueue(pending.event.thread);
@@ -158,7 +166,7 @@ public:
                 return std::move(pending.event);
             }
             if (retries || session.has_runnable()) break;
-            std::this_thread::sleep_until(std::min({first->first, session.current_deadline(),
+            std::this_thread::sleep_until(std::min({timers.begin()->first, session.current_deadline(),
                                                     now + std::chrono::milliseconds(10)}));
         }
         if (!retries) {
