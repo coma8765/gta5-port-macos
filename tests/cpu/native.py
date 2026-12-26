@@ -6,7 +6,35 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
-from plan import assemble, library
+from plan import assemble
+
+
+def stub_libraries(llvm):
+    # All dependencies use the same assembly and link options. Only their
+    # SONAMEs differ. Keep immutable bytes local to this toolchain and run.
+    linker = Path(llvm).resolve() / "ld.lld"
+    obj = None
+    images = {}
+
+    def write(root, names):
+        nonlocal obj
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            work = Path(scratch)
+            if obj is None:
+                subprocess.run(["/usr/bin/clang", "-target", "x86_64-unknown-none-elf",
+                                "-x", "assembler", "-c", "-", "-o", "stub.o"],
+                               cwd=work, input=b".text\nret", check=True)
+                obj = (work / "stub.o").read_bytes()
+            else:
+                (work / "stub.o").write_bytes(obj)
+            for name in names:
+                if name not in images:
+                    subprocess.run([linker, "-o", name, "stub.o", "-shared", "-soname", name],
+                                   cwd=work, check=True)
+                    images[name] = (work / name).read_bytes()
+                (root / name).write_bytes(images[name])
+
+    return write
 
 
 def native_imports(data, intent, video, user, pad):
@@ -188,7 +216,7 @@ def shader_mapping(site, index, label, output, source, size):
 
 
 def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False,
-                pad=False, return_probe=None):
+                pad=False, return_probe=None, *, stubs=None):
     flags = []
     if libc or return_probe:
         deps = ("libc.prx", "libc", "spare")
@@ -210,8 +238,9 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
                      "libSceAgc.prx", "libSceAgc", "spare12",
                      "libSceAgcDriver.prx", "libSceAgcDriver", "spare13",
                      "libSceSystemService.prx", "libSceSystemService", "spare14")
-        for dep in deps:
-            library(root, llvm, dep, ".text\nret")
+        if stubs is None:
+            stubs = stub_libraries(llvm)
+        stubs(root, deps)
         flags = ["--no-as-needed", *deps]
     assemble(root, llvm, "eboot.bin", f"""
         .text
@@ -1809,29 +1838,29 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch)
+        llvm = Path(sys.argv[2]).resolve()
+        stubs = stub_libraries(llvm)
+
+        def run(*args, **options):
+            # Never use a previous sample's files as linker inputs.
+            with tempfile.TemporaryDirectory(dir=scratch) as sample:
+                root = Path(sample)
+                make_native(root, llvm, stubs=stubs, **options)
+                return subprocess.call([sys.argv[1], root / "eboot.bin", *args])
+
         libc = sys.argv[3:] == ["--libc"]
-        make_native(root, Path(sys.argv[2]), libc)
-        command = [sys.argv[1], root / "eboot.bin"]
-        status = subprocess.call(command)
+        status = run(libc=libc)
         for text in (0x2000, 0x9000):
             if status == 0 and not libc:
-                make_native(root, Path(sys.argv[2]), return_probe=text)
-                status = subprocess.call([*command, hex(text)])
+                status = run(hex(text), return_probe=text)
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True)
-            status = subprocess.call([*command, "--constructors"])
+            status = run("--constructors", libc=True, constructors=True)
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True)
-            status = subprocess.call([*command, "--intent"])
+            status = run("--intent", libc=True, constructors=True, intent=True)
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True, video=True)
-            status = subprocess.call([*command, "--video"])
+            status = run("--video", libc=True, constructors=True, intent=True, video=True)
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True, video=True, user=True)
-            status = subprocess.call([*command, "--user"])
+            status = run("--user", libc=True, constructors=True, intent=True, video=True, user=True)
         if status == 0 and libc:
-            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True,
-                        video=True, user=True, pad=True)
-            status = subprocess.call([*command, "--pad"])
+            status = run("--pad", libc=True, constructors=True, intent=True, video=True, user=True, pad=True)
         sys.exit(status)
