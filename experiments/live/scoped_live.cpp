@@ -258,6 +258,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // Only the loader and immutable callback targets are rebuilt. All mutable
     // scoped providers live here, including the state behind file_stat.
     ScopedRegisterHistory history(options.shader_store || options.observe, true, options.observe != 0);
+    const auto owned_shader = [&](uint64_t at, uint64_t bytes, bool code) {
+        return owns_shader_range(engine,mappings,heap,plan,at,bytes,code) ||
+               (shaders.owns_fused(at,bytes,code) && engine.gpu_readable(at,bytes));
+    };
+    std::optional<ScopedVolumeJob> waiting;
     auto state = [&](checkpoint::Archive& ar) {
         engine.checkpoint_state(ar);
         ar.resume_clock();
@@ -265,11 +270,27 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
-        history.checkpoint(ar, options.shader_store != nullptr, progress.serials[0], progress.retired_submissions);
+        history.checkpoint(ar, options.shader_store != nullptr, progress.serials[0],
+                           progress.retired_submissions, waiting.has_value(), [&] {
+            if (options.gpu_directory)
+                throw std::runtime_error("checkpoint_pending_compute_stream");
+            auto saved = ar.loading() ? ScopedPendingCompute{} : waiting->snapshot();
+            saved.checkpoint(ar, submit_acb_trap, progress.serials);
+            // Rebind against the paused engine and registry on both save and load.
+            auto packet = saved.capture;
+            packet.resources.clear();
+            ScopedVolumeJob rebuilt(engine,mappings,shaders,std::move(packet),saved.descriptor,owned_shader);
+            rebuilt.verify_checkpoint(engine,mappings,saved);
+            if (ar.loading()) waiting.emplace(std::move(rebuilt));
+        });
+        if (!scoped_queue_totals(progress.serials, progress.retired_submissions,
+                                 progress.suspend_points, waiting.has_value()))
+            throw std::runtime_error("checkpoint_invalid_queue_totals");
+        if (ar.loading() && waiting && progress.guest_queue == waiting->queue())
+            progress.submission = "compute_wait";
     };
-    std::optional<ScopedVolumeJob> waiting;
     auto transfer = [&](bool load) {
-        if (!load && waiting) throw std::runtime_error("checkpoint_pending_compute");
+        if (!load && waiting && !options.shader_store) throw std::runtime_error("checkpoint_pending_compute");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
         checkpoint::Archive archive(options.extended_mappings);
@@ -287,10 +308,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
-    const auto owned_shader = [&](uint64_t at, uint64_t bytes, bool code) {
-        return owns_shader_range(engine,mappings,heap,plan,at,bytes,code) ||
-               (shaders.owns_fused(at,bytes,code) && engine.gpu_readable(at,bytes));
-    };
     const auto clock_ticks = [&] {
         const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
         const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);

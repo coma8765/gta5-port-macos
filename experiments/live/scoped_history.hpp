@@ -4,6 +4,7 @@
 #include "checkpoint/archive.hpp"
 #include "gpu/indexed_queue.hpp"
 #include <cstdio>
+#include <functional>
 
 namespace ps5::runtime::live_profile {
 // Gate queue-initial assumptions against earlier retired submissions.
@@ -91,8 +92,12 @@ public:
     // Last visitor in the archive. Its existing SHA-256 covers the entire
     // trailer, including the binding to the graphics queue serial (suspends
     // consume serials too) and the global number of successful submissions.
-    void checkpoint(checkpoint::Archive& ar, bool shader_store, Word serial, uint64_t submissions) {
-        if (!ar.loading() && !shader_store) return;
+    void checkpoint(checkpoint::Archive& ar, bool shader_store, Word serial, uint64_t submissions,
+                    bool waiting = false, const std::function<void()>& visit_wait = {}) {
+        if (!ar.loading() && !shader_store) {
+            require(!waiting);
+            return;
+        }
         require(!pending);
         if (ar.load_at_end()) {
             retired.reset();
@@ -101,10 +106,11 @@ public:
         }
         if (!ar.loading()) require(enabled);
         constexpr Word tag = 0x48524753; // SGRH
-        Word marker = tag, version = 1, position = serial;
+        Word marker = tag, version = waiting ? 2 : 1, position = serial;
         uint64_t completed = submissions;
         ar(marker, version, position, completed);
-        require(marker == tag && version == 1 && position == serial && completed == submissions);
+        require(marker == tag && (version == 1 || (version == 2 && shader_store && visit_wait)) &&
+                position == serial && completed == submissions);
         ScopedResourceState staged;
         auto& paths = !ar.loading() && retired ? retired->paths : staged.paths;
         Word count = Word(paths.size());
@@ -127,6 +133,7 @@ public:
             }
         }
         if (!serial || !submissions) require(count == 1 && paths.front() == Registers{});
+        if (version == 2) visit_wait();
         if (ar.loading()) {
             require(ar.load_at_end());
             for (auto it = paths.begin(); it != paths.end(); ++it)

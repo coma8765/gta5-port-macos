@@ -311,6 +311,25 @@ int main() try {
         check(regs.vertex_present[31] && regs.vertex[31] == 88 &&
               regs.pixel_present[31] && !regs.pixel[31]);
     }
+    {
+        ScopedRegisterHistory history(true,true);
+        File file;
+        uint32_t payload = 47;
+        auto visit = [&](auto& ar) {
+            history.checkpoint(ar, true, 0, 0, !ar.loading(), [&] { ar(payload); });
+        };
+        checkpoint::Archive{}.save(file.path, {}, visit);
+        rejected([&] { load(file,history,0,0); });
+        rejected([&] { load(file,history,0,0,false); });
+        payload = 0;
+        checkpoint::Archive{}.load(file.path, {}, visit);
+        check(payload == 47);
+        File legacy;
+        save(legacy,history,0,0);
+        payload = 99;
+        checkpoint::Archive{}.load(legacy.path, {}, visit);
+        check(payload == 99);
+    }
     malformed();
     Fixture fixture;
     legacy(fixture);

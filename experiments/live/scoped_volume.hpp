@@ -3,7 +3,7 @@
 #include "scoped_capture.hpp"
 #include "scoped_offscreen_programs.hpp"
 #include "scoped_video.hpp"
-#include "scoped_volume_plan.hpp"
+#include "scoped_pending_compute.hpp"
 #include "scoped_write_set.hpp"
 #include "../gpu/offline_display.hpp"
 
@@ -39,6 +39,17 @@ public:
         // The closed launch grammar has no inherited group offsets.
         table = gpu::volume_clear_table(words,user,reg(0x12),reg(0x13),
             {reg(7),reg(8),reg(9)},std::span(capture.commands.words).subspan(grid.offset,5));
+    }
+
+    ScopedPendingCompute snapshot() const { return {descriptor,capture}; }
+
+    void verify_checkpoint(cpu::Engine& engine, const services::ScopedMap& mappings,
+                           const ScopedPendingCompute& saved) const {
+        if (descriptor != saved.descriptor || capture != saved.capture)
+            throw std::runtime_error("checkpoint_stale_compute_binding");
+        // Empty journal checks the original command bytes without issuing any writes.
+        ScopedWriteSet(engine,mappings,capture,descriptor).commit();
+        (void)ready(engine,mappings);
     }
 
     uint32_t queue() const { return capture.queue_id-1; }

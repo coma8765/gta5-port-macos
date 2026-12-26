@@ -256,9 +256,17 @@ can it advance the video slot. A committed flip can still be uniform.
 A tagged compute wait can leave one validated volume clear pending. Its
 queue serial and preceding timestamps have been issued, but retirement,
 image stores and completion writes require a matching guest label. Other
-queues may progress independently. Saving while the wait is outstanding
-fails with `checkpoint_pending_compute`. Use an earlier checkpoint and
-choose a later retirement boundary. A second submission on the blocked
+queues may progress independently. With a shader store, an outstanding
+volume clear uses a version 2 register history trailer. It holds the submit
+descriptor address, command words and exact registered shader snapshots.
+Save and restore verify the queue serial, trap, live commands and program
+bindings. Restore resumes at the wait. The engine image already contains
+the first two timestamps. Indirect targets are read only after the signal.
+Checkpoints without a pending job retain the version 1 history format.
+
+Use a checkpoint before the job for GPU stream capture. A pending job
+requires a shader store and cannot cross a stream boundary. A second
+submission on the blocked
 queue cannot overtake it. Stream captures record `defer` and `resume`
 explicitly. The synchronous offline reader rejects those records.
 

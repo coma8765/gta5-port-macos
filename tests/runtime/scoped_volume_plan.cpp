@@ -1,4 +1,6 @@
 #include "scoped_volume_plan.hpp"
+#include "scoped_pending_compute.hpp"
+#include <cstdlib>
 #include <string>
 
 using namespace ps5;
@@ -47,6 +49,64 @@ gpu::SubmissionCapture fixture() {
     release(5, true);
     release(6, false, reference + 2);
     return capture;
+}
+
+void pending_checkpoint() {
+    struct File {
+        char path[32] = "scoped-volume-XXXXXX";
+        File() {
+            const int fd = mkstemp(path);
+            check(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+        }
+        ~File() { std::remove(path); }
+    } file;
+    ScopedPendingCompute pending{0x700000, fixture()};
+    constexpr Address code = (Address{3} << 40) | 0x800000;
+    pending.capture.resources = {{code - 0x1000, std::vector<uint8_t>(96, 0x23)},
+                                 {code, {0, 0, 0x81, 0xbf}}};
+    const auto pc = pending.capture.submit_pc;
+    std::array<uint32_t, compute_end> serials{};
+    serials[compute_begin] = pending.capture.sequence;
+    auto save = [&](const File& out) {
+        checkpoint::Archive{}.save(out.path, {}, [&](auto& ar) { pending.checkpoint(ar, pc, serials); });
+    };
+    ScopedPendingCompute restored{};
+    auto load = [&](uint64_t expected_pc) {
+        checkpoint::Archive{}.load(file.path, {}, [&](auto& ar) {
+            restored.checkpoint(ar, expected_pc, serials);
+        });
+    };
+    auto rejected = [](auto&& action) {
+        try { action(); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "checkpoint_invalid_pending_compute");
+            return;
+        }
+        throw std::runtime_error("invalid pending compute accepted");
+    };
+    save(file);
+    rejected([&] { load(pc + 2); });
+    ++serials[compute_begin];
+    rejected([&] { load(pc); });
+    --serials[compute_begin];
+    check(!restored.descriptor && restored.capture == gpu::SubmissionCapture{});
+    load(pc);
+    check(restored.descriptor == pending.descriptor && restored.capture == pending.capture);
+
+    serials[0] = 3;
+    check(scoped_queue_totals(serials, 3, 1, true));
+    check(scoped_queue_totals(serials, 4, 1, false));
+    check(!scoped_queue_totals(serials, 4, 1, true));
+    check(!scoped_queue_totals(serials, 3, 1, false));
+    check(!scoped_queue_totals(serials, UINT64_MAX, 1, true));
+    check(!scoped_queue_totals(serials, 1, 4, false));
+    pending.capture.fragment = {0x900000, {1}};
+    File extra;
+    rejected([&] { save(extra); });
+    pending.capture.fragment = {};
+    pending.capture.commands.words[21] ^= 1; // Corrupt the wait comparison.
+    File invalid;
+    rejected([&] { save(invalid); });
 }
 
 void ordered_plan() {
@@ -126,6 +186,7 @@ void malformed() {
 }
 
 int main() {
+    pending_checkpoint();
     ordered_plan();
     malformed();
 }
