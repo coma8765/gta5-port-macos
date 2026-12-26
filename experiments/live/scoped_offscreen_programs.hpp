@@ -8,10 +8,11 @@
 namespace ps5::runtime::live_profile {
 // The queue is reduced from capture while guest execution remains paused.
 // Repeated bindings may share this proof only within the same submission.
-inline void verify_scoped_offscreen_programs(cpu::Engine& engine, const services::ScopedShader& shaders,
+inline std::set<gpu::Address> verify_scoped_offscreen_programs(cpu::Engine& engine, const services::ScopedShader& shaders,
                                              const gpu::SubmissionCapture& capture,
                                              const gpu::IndexedQueue& queue, auto&& owned) {
     using Stage = gpu::IndexedProgramStage;
+    std::set<gpu::Address> allocations;
     std::set<services::Shader::ProgramPair> verified;
     auto verify = [&](const auto& registers, Stage stage, size_t offset) {
         const auto reg = gpu::indexed_program_register(stage);
@@ -38,6 +39,8 @@ inline void verify_scoped_offscreen_programs(cpu::Engine& engine, const services
         };
         compare(bound.header_address, bound.header);
         compare(bound.code_address, bound.code);
+        allocations.insert(bound.header_address);
+        allocations.insert(bound.code_address);
     };
     for (const auto& step : queue.steps) {
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
@@ -47,5 +50,6 @@ inline void verify_scoped_offscreen_programs(cpu::Engine& engine, const services
             verify(grid->registers, Stage::compute, grid->offset);
         }
     }
+    return allocations;
 }
 }

@@ -898,6 +898,35 @@ int main() try {
         verify(image, linear);
         verify(keys, key_data);
         verify(slab, block);
+        // A complete resolved mip chain and its keys publish atomically
+        // across the split color reservation and the single metadata map.
+        const std::vector<uint8_t> chain(36*tile,0x65);
+        std::vector<uint8_t> codes(chain.size()/256,0xff);
+        {
+            ScopedWriteSet bad(*engine,mappings,capture,desc,&combined);
+            codes.back() = 0x10;
+            rejected("invalid_scoped_mip_array", [&] { bad.stage_mip_array(slab,chain,keys,codes); });
+            rejected("closed_scoped_write_set", [&] { bad.commit(); });
+            codes.back() = 0xff;
+        }
+        {
+            ScopedWriteSet alias(*engine,mappings,capture,desc,&combined);
+            rejected("scoped_write_input_alias", [&] { alias.stage_mip_array(slab,chain,slab,codes); });
+            rejected("closed_scoped_write_set", [&] { alias.commit(); });
+        }
+        {
+            ScopedWriteSet stale(*engine,mappings,capture,desc,&combined);
+            stale.stage_mip_array(slab,chain,keys,codes);
+            store(keys+codes.size()-4,0u);
+            rejected("stale_scoped_write_target", [&] { stale.commit(); });
+            verify(slab,block);
+        }
+        ScopedWriteSet arrays(*engine,mappings,capture,desc,&combined);
+        arrays.stage_mip_array(slab,chain,keys,codes);
+        check(arrays.bytes() == chain.size()+codes.size());
+        arrays.commit();
+        verify(slab,chain);
+        verify(keys,codes);
     }
     check(!engine->began_execution());
     return 0;

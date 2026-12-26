@@ -70,8 +70,22 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
         if (auto grid = std::get_if<GridStep>(&step)) {
             if (pending) throw Error{"missing_indexed_acquire",grid->offset};
-            stage(indexed_grid(input,*grid,memory),grid->offset);
-            ++out.grids;
+            if (const auto* peer = indexed_fill_peer(queue,i,*grid)) {
+                auto results = indexed_fills(input,*grid,*peer,memory);
+                stage(std::move(results[0]),grid->offset);
+                stage(std::move(results[1]),peer->offset);
+                ++i;
+                out.grids += 2;
+#ifdef __APPLE__
+            } else if (indexed_array_grid(*grid)) {
+                for (auto& r : indexed_array_copy(input,*grid,memory))
+                    stage(std::move(r),grid->offset);
+                ++out.grids;
+#endif
+            } else {
+                stage(indexed_grid(input,*grid,memory),grid->offset);
+                ++out.grids;
+            }
         } else {
             const auto& draw = std::get<IndexedDrawStep>(step);
             const auto offset = draw.indices.draw_offset;

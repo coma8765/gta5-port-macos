@@ -75,8 +75,9 @@ int main() try {
     const auto queue = gpu::CommandReducer{}.reduce_indexed({w, memory}, base);
     std::array writes{gpu::Resource{image, std::vector<uint8_t>(size, 0x78)}};
     ScopedQueueRegisters regs;
+    std::set<gpu::Address> programs;
     auto commit = [&](const auto& source, const auto& steps) {
-        return commit_scoped_offscreen(*engine, mappings, vm, regs, source, steps, writes, descriptor,
+        return commit_scoped_offscreen(*engine, mappings, vm, regs, source, steps, writes, programs, descriptor,
                                        [] { return uint64_t{0x1122334455667788}; });
     };
     auto snapshot = [&] {
@@ -96,6 +97,11 @@ int main() try {
         throw std::runtime_error("offscreen_commit_accepted");
     };
     constexpr auto invalid = "invalid_scoped_offscreen_submission";
+    programs.insert(image);
+    reject(c,queue,invalid);
+    programs = {label};
+    reject(c,queue,invalid);
+    programs.clear();
     auto bad = queue;
     std::get<gpu::IndexedDrawStep>(bad.steps.front()).indices.instances = 2;
     reject(c,bad,invalid);

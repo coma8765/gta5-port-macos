@@ -13,7 +13,8 @@ namespace ps5::runtime::live_profile {
 inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedVm& vm, ScopedQueueRegisters& registers,
         const gpu::SubmissionCapture& capture, const gpu::IndexedQueue& queue,
-        std::span<const gpu::Resource> writes, uint64_t descriptor, auto&& clock_ticks) {
+        std::span<const gpu::Resource> writes, const std::set<gpu::Address>& programs,
+        uint64_t descriptor, auto&& clock_ticks) {
     using gpu::Address;
     using gpu::Word;
     auto require = [](bool ok) {
@@ -53,6 +54,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     ScopedIndexedPlan plan;
     std::set<Address> labels;
     std::set<Address> single_mapping;
+    std::map<Address,Address> mip_arrays;
+    std::set<Address> mip_keys;
     std::map<Address,size_t> outputs;
     auto output = [&](Address address, size_t bytes) {
         auto [it, inserted] = outputs.emplace(address, bytes);
@@ -70,6 +73,12 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     };
     auto packet_fields = [](const gpu::IndexedPacket& p) {
         return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes,p.instances);
+    };
+    auto verify_grid = [&](const gpu::GridStep& grid, size_t index) {
+        const auto* other = std::get_if<gpu::GridStep>(&queue.steps[index]);
+        require(other && std::tie(grid.offset,grid.x,grid.y,grid.z,grid.control) ==
+                std::tie(other->offset,other->x,other->y,other->z,other->control));
+        same_state(other->registers, grid.registers);
     };
     bool pending = false, drawn = false;
     for (size_t i = 0; i < checked.steps.size(); ++i) {
@@ -113,17 +122,38 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             drawn = true;
         } else {
             const auto& grid = std::get<gpu::GridStep>(step);
-            const auto& other = std::get<gpu::GridStep>(supplied);
-            require(std::tie(grid.offset,grid.x,grid.y,grid.z,grid.control) ==
-                    std::tie(other.offset,other.x,other.y,other.z,other.control));
-            same_state(other.registers, grid.registers);
+            verify_grid(grid,i);
+            if (const auto* peer = gpu::indexed_fill_peer(checked,i,grid)) {
+                verify_grid(*peer,++i);
+                for (const auto& range : gpu::indexed_fill_extents(capture,grid,*peer,memory)) {
+                    output(range.address,range.bytes);
+                    single_mapping.insert(range.address);
+                }
+                continue;
+            }
+#ifdef __APPLE__
+            if (gpu::indexed_array_grid(grid)) {
+                const auto layout = gpu::indexed_array_copy_extent(capture,grid,memory);
+                output(layout.color.address,layout.color.bytes);
+                output(layout.keys.address,layout.keys.bytes);
+                auto [it, inserted] = mip_arrays.emplace(layout.color.address,layout.keys.address);
+                if (inserted) require(mip_keys.insert(layout.keys.address).second);
+                else require(it->second == layout.keys.address);
+                continue;
+            }
+#endif
             const auto shape = gpu::indexed_grid_extent(capture,grid,memory);
             output(shape.address, shape.bytes);
-            if (gpu::register_value(grid.registers,0x2e13) == 0xa0)
+            if (gpu::register_value(grid.registers,0x2e13) == 0xa0 ||
+                shape.address % 65536 || shape.bytes % 65536)
                 single_mapping.insert(shape.address);
         }
     }
     require(drawn && writes.size() == outputs.size());
+    // Registration is proven against whole, disjoint resources. Keep
+    // each allocation immutable even after its shader's last dispatch.
+    for (const auto address : programs)
+        require(extents.contains(address) && !labels.contains(address) && !outputs.contains(address));
     // Never turn a bound table or an index interval into a mutable label.
     auto immutable = [&](Address a, size_t n) {
         const auto end = extents.upper_bound(a);
@@ -162,6 +192,13 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(it != outputs.end() && it->second == write.bytes.size());
         gpu::resource_range(write.address, write.bytes.size(), memory);
         outputs.erase(it);
+        if (mip_keys.contains(write.address)) continue; // paired with the color plane
+        if (auto array = mip_arrays.find(write.address); array != mip_arrays.end()) {
+            auto keys = std::ranges::find(writes,array->second,&gpu::Resource::address);
+            require(keys != writes.end());
+            journal.stage_mip_array(write.address,write.bytes,keys->address,keys->bytes);
+            continue;
+        }
         // Structured data and dense RG16 rows can end between tiles.
         // Require a single owned mapping and use the ordinary write budget.
         if (single_mapping.contains(write.address)) journal.stage(write.address,write.bytes);

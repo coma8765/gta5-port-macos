@@ -84,11 +84,11 @@ inline ScopedSyncResult execute_scoped_indexed_stream(cpu::Engine& engine, const
     if (plan.segments.size() != 1) throw std::runtime_error("unsupported_indexed_offscreen_chain");
     const auto& queue = plan.segments.front().queue;
     history.check_defaults(queue);
-    verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned);
+    const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned);
     const auto path = std::filesystem::path(store) / scoped_shader_key(original);
     if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");
     auto result = gpu::replay_indexed_passes(capture,queue,original,path,extended);
-    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,descriptor,clock_ticks);
+    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks);
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);
 }

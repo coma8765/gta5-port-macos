@@ -19,11 +19,19 @@ inline bool overlaps(BufferRange a, BufferRange b) {
         b.address - a.address < a.bytes : a.address - b.address < b.bytes);
 }
 
-// Both paths copy raw unsigned components. The RG16_UINT operation changes
-// layout only; a later sample may view the same bits as RG16_FLOAT.
-inline Views views(std::span<const Word,14> user, std::array<Word,3> groups,
-                   std::span<const Snapshot> original, std::span<const Snapshot> current,
-                   std::span<const BufferRange> reserved) {
+inline void protect(BufferRange r, std::span<const BufferRange> reserved) {
+    for (auto other : reserved)
+        if (overlaps(r,other)) throw Error{"indexed_copy_alias",0,r.address,r.bytes};
+}
+
+struct Parameters {
+    BufferRange constants, table;
+    std::array<Word,12> args;
+    std::array<Word,8> dst;
+};
+
+inline Parameters parameters(std::span<const Word,14> user, std::span<const Snapshot> original,
+                             std::span<const Snapshot> current, std::span<const BufferRange> reserved) {
     const Float4Buffer cb(user.subspan<8,4>(),3);
     const BufferRange constants{cb.address(),cb.size_bytes()};
     const BufferRange table{user[12] | (Address(user[13]) << 32),32};
@@ -34,12 +42,8 @@ inline Views views(std::span<const Word,14> user, std::array<Word,3> groups,
     // A packed T# can begin there. Both loads must see identical storage.
     if (overlaps(constants,table) && table.address != constants.address+44)
         throw Error{"indexed_copy_alias",0,table.address,table.bytes};
-    auto protect = [&](BufferRange r) {
-        for (auto other : reserved)
-            if (overlaps(r,other)) throw Error{"indexed_copy_alias",0,r.address,r.bytes};
-    };
     auto immutable = [&](BufferRange r, auto& words) {
-        protect(r);
+        protect(r,reserved);
         const auto bytes = resource_range(r.address,r.bytes,current);
         if (!std::ranges::equal(bytes,resource_range(r.address,r.bytes,original)))
             throw Error{"changed_indexed_copy_input",0,r.address,r.bytes};
@@ -49,6 +53,15 @@ inline Views views(std::span<const Word,14> user, std::array<Word,3> groups,
     std::array<Word,8> dst;
     immutable(constants,args);
     immutable(table,dst);
+    return {constants,table,args,dst};
+}
+
+// Both paths copy raw unsigned components. The RG16_UINT operation changes
+// layout only; a later sample may view the same bits as RG16_FLOAT.
+inline Views views(std::span<const Word,14> user, std::array<Word,3> groups,
+                   std::span<const Snapshot> original, std::span<const Snapshot> current,
+                   std::span<const BufferRange> reserved) {
+    const auto [constants,table,args,dst] = parameters(user,original,current,reserved);
     const auto output = indexed_copy_destination(dst);
     if (!output || output->keys.bytes || output->color.bytes > max_submission_bytes)
         throw Error{"unsupported_indexed_copy_output",0};
@@ -59,7 +72,7 @@ inline Views views(std::span<const Word,14> user, std::array<Word,3> groups,
     check_resource_range(input.address,input.bytes);
     if (overlaps(input,target)) throw Error{"indexed_copy_alias",0,target.address,target.bytes};
     for (auto plane : {input,target}) {
-        protect(plane);
+        protect(plane,reserved);
         if (overlaps(plane,table) || overlaps(plane,constants))
             throw Error{"indexed_copy_alias",0,plane.address,plane.bytes};
     }
@@ -89,8 +102,8 @@ inline Views views(std::span<const Word,14> user, std::array<Word,3> groups,
     return {target,resource_range(input.address,input.bytes,current),tiles};
 }
 
-inline Views resolve(const SubmissionCapture& capture, const GridStep& grid,
-                     std::span<const Snapshot> current) try {
+inline auto resolve_program(const SubmissionCapture& capture, const GridStep& grid,
+                            std::span<const Snapshot> current, bool array, auto decode) try {
     namespace live = ps5::runtime::live_profile;
     const auto& words = capture.commands.words;
     const auto at = grid.offset;
@@ -116,8 +129,8 @@ inline Views resolve(const SubmissionCapture& capture, const GridStep& grid,
     };
     verify(program.header_address,program.header);
     verify(program.code_address,program.code);
-    if (program.entry != program.code_address || program.code.size() != 336 ||
-        live::scoped_shader_key(program.code) != live::scoped_copy_2d_key)
+    if (program.entry != program.code_address || program.code.size() != (array ? 384u : 336u) ||
+        live::scoped_shader_key(program.code) != (array ? live::scoped_copy_array_key : live::scoped_copy_2d_key))
         throw Error{"unsupported_indexed_copy_kernel",at};
     std::array<Word,14> user;
     for (Word i = 0; i < user.size(); ++i) user[i] = sh(0x240+i);
@@ -130,10 +143,14 @@ inline Views resolve(const SubmissionCapture& capture, const GridStep& grid,
         {capture.fragment.address,capture.fragment.words.size()*4},
         {program.header_address,program.header.size()},
         {program.code_address,program.code.size()}}};
-    return views(user,{grid.x,grid.y,grid.z},original,current,reserved);
+    return decode(user,{grid.x,grid.y,grid.z},original,current,reserved);
 } catch (Error& e) {
     e.offset = grid.offset;
     throw;
+}
+
+inline Views resolve(const SubmissionCapture& capture, const GridStep& grid, std::span<const Snapshot> current) {
+    return resolve_program(capture,grid,current,false,views);
 }
 
 inline Resource materialize(const Views& v) {

@@ -33,7 +33,7 @@ class ScopedWriteSet {
     std::map<uint64_t, size_t> spans;
     std::vector<bool> scratch_nops;
     bool closed{};
-    size_t attachment_bytes{}, dense_bytes{};
+    size_t attachment_bytes{}, dense_bytes{}, mip_bytes{};
 
     static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
         return n && m && (a >= b ? a - b < m : b - a < n);
@@ -94,7 +94,7 @@ class ScopedWriteSet {
     }
     void append(uint64_t address, std::span<const uint8_t> data, bool scratch, bool dense = false) {
         const auto n = data.size();
-        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes - pending.size())
+        if (n > gpu::max_submission_bytes + attachment_bytes + dense_bytes + mip_bytes - pending.size())
             throw std::runtime_error("scoped_write_budget");
         check_target(address, n);
         if (!scratch && overlaps(address, n, commands.address, command_bytes()))
@@ -228,6 +228,27 @@ public:
             dense_bytes += chunk;
             append(address + off, data.subspan(off, chunk), false, true);
         }
+    }
+    // The indexed array validator proves a complete six-layer R64KBX
+    // chain. Stage its resolved color and uncompressed keys together.
+    // This allowance is separate from ordinary writes and display planes.
+    void stage_mip_array(uint64_t address, std::span<const uint8_t> data,
+                         uint64_t keys, std::span<const uint8_t> codes) {
+        begin();
+        constexpr size_t chain = 6 * 6 * 65536;
+        if (data.size() != chain || address % 65536 || codes.size() != chain/256 ||
+            keys % 4096 || !std::ranges::all_of(codes, [](uint8_t v){ return v == 0xff; }) ||
+            chain + codes.size() > (8u << 20) - mip_bytes)
+            throw std::runtime_error("invalid_scoped_mip_array");
+        const auto chunk = offscreen_chunk(address, chain);
+        for (size_t off = 0; off < chain; off += chunk) {
+            if (off) begin();
+            mip_bytes += chunk;
+            append(address + off, data.subspan(off, chunk), false, true);
+        }
+        begin();
+        mip_bytes += codes.size();
+        append(keys, codes, false, true);
     }
     // Permit one checked display attachment in addition to the ordinary
     // packet budget. Keep the same alias checks and atomic rollback.

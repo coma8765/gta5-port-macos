@@ -1,11 +1,18 @@
 #pragma once
 #include "indexed_clear.hpp"
+#include "indexed_fills.hpp"
 #ifdef __APPLE__
-#include "indexed_copy.hpp"
+#include "indexed_array_copy.hpp"
 #include "indexed_scatter.hpp"
 #endif
 
 namespace ps5::gpu {
+#ifdef __APPLE__
+inline bool indexed_array_grid(const GridStep& grid) {
+    return register_value(grid.registers,0x2e13) == 0xb9c &&
+           register_value(grid.registers,0x2e43) == 0x91b003ac;
+}
+#endif
 // The register layout selects a validator. That validator must still
 // authenticate the complete bound program and every referenced view.
 inline Resource indexed_grid(const SubmissionCapture& capture, const GridStep& grid,

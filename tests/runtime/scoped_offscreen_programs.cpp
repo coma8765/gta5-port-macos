@@ -56,7 +56,7 @@ int main() try {
     auto reduce = [&] { return gpu::CommandReducer{}.reduce_indexed({w,{}},0x400000); };
     const auto queue = reduce();
     const auto draw = std::get<gpu::IndexedDrawStep>(queue.steps.front()).indices.draw_offset;
-    auto verify = [&] { verify_scoped_offscreen_programs(*engine,registry,capture,queue,owned); };
+    auto verify = [&] { return verify_scoped_offscreen_programs(*engine,registry,capture,queue,owned); };
     auto reject = [&](auto run, std::string_view reason, size_t offset) {
         try { run(); }
         catch (const gpu::Error& e) {
@@ -68,8 +68,10 @@ int main() try {
     // Ownership alone is insufficient without GPU visibility of code.
     reject(verify,"unverified_offscreen_program",draw);
     engine->protect_data(code,page,6);
-    verify();
+    const auto programs = verify();
+    check(programs.size() == capture.resources.size());
     for (const auto& r : capture.resources) {
+        check(programs.contains(r.address));
         const bool executable = r.address >= code;
         const auto offset = r.address == code || r.address == header ? grid : draw;
         reject([&] {
