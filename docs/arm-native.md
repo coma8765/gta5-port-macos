@@ -126,6 +126,23 @@ A direct service call can reuse its verified immutable CALL and PLT bytes for th
 
 With the source SMEM collector and an active native ARM dispatcher, set `PS5_EXPERIMENT_ARM_SMEM_SCRATCH=1` to reuse planner storage between draws within each pass. Each shader starts with empty reachability and payload flags. The planner computes fresh register state on first reach and charges all code and work budgets as usual. Omit the switch for ordinary per-draw allocation.
 
+`PS5_EXPERIMENT_ARM_SMEM_REGISTRATIONS=1` independently enables reuse of up to
+16 unique pixel registrations per immutable source SMEM pass on native ARM.
+The default performs the full lookup for every draw. Both binding words must
+match, including HI flags. Each draw still validates its own packet, user
+registers, code and descriptors. Enrichment can introduce an ambiguous header,
+so the second pass starts empty. Detailed service diagnostics report
+`ARM_SMEM_REGISTRATIONS` with total requests and hits across both passes.
+
+With `PS5_SOURCE_SMEM_COLLECTOR=ON`, the `runtime.smem_registrations` test
+checks both plans and error locations on synthetic submissions. Run
+`smem_registrations_test --bench-ab` and `smem_registrations_test --bench-ba`
+separately for paired timing. Each CSV row reports total nanoseconds per arm
+for the indicated number of repetitions. One repetition includes both planner
+passes. Divide control minus cache nanoseconds by repetitions for the saving
+per synthetic frame. Shader bytes and hits are per repetition. The test
+excludes command reduction, guest reads, materialization and rendering.
+
 ### Entering services and fallback code
 
 With the ARM experiment enabled, a continuous dispatch starts with the compact guest flags. Generated blocks pass this word to one another. If only generated blocks retire, the adapter exports CF, PF, AF, ZF, SF and OF from the word and preserves the other guest flags. Before the first handoff to checked code it materializes the FEX state. FEX then owns the arithmetic flags for the remainder of that dispatch, including retries. A failed attempt that retires nothing does not publish its speculative changes.

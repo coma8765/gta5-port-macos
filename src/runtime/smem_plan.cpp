@@ -302,9 +302,30 @@ Plan plan_program(std::span<const Word> code, std::size_t entry, std::span<const
 }
 
 static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr) {
+                       bool direct_only, ProgramCopies* copies = nullptr, Scratch* scratch = nullptr,
+                       bool reuse_registrations = false) {
     using namespace gpu::fragment_resource;
     validate_capture(capture);
+    // Only this immutable pass has proved registration uniqueness. Even the
+    // next pass on the same frame may see an additional matching header.
+    struct Registration { Word lo, hi; std::size_t index; };
+    std::array<Registration, 16> checked;
+    std::size_t used = 0;
+    auto resolve = [&](const gpu::CommandEvent& draw) -> RegisteredEntry {
+        const auto binding = reduced_draw_binding(capture, draw, false);
+        if (!copies || !reuse_registrations) return lookup(capture, binding, false, true);
+        for (std::size_t i = 0; i < used; ++i) {
+            if (checked[i].lo == binding.lo && checked[i].hi == binding.hi) {
+                ++copies->registration_hits;
+                return {binding, capture.resources[checked[i].index], false};
+            }
+        }
+        const auto program = lookup(capture, binding, false, true);
+        if (used < checked.size())
+            checked[used++] = {binding.lo, binding.hi,
+                static_cast<std::size_t>(&program.resource - capture.resources.data())};
+        return program;
+    };
     std::vector<gpu::Snapshot> snapshots;
     for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
     Plan out;
@@ -314,7 +335,7 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
         const auto* draw = std::get_if<gpu::CommandEvent>(&event);
         if (!draw || draw->kind != gpu::CommandKind::draw) continue;
         if (++draws > gpu::max_generic_audit_draws) throw Error{"draw_audit_limit", draw->offset};
-        const auto program = lookup(capture, reduced_draw_binding(capture, *draw, false), false, true);
+        const auto program = resolve(*draw);
         const auto config = draw->get(0x2c0b);
         if (!config) throw Error{"missing_fragment_user_count", draw->offset};
         const Word count = ((*config >> 1) & 31) | (((*config >> 27) & 1) << 5);
@@ -346,9 +367,10 @@ static Plan frame_plan(const gpu::SubmissionCapture& capture, const gpu::FrameCo
 }
 
 Plan plan_borrowed(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                   bool direct_only, ProgramCopies& copies, bool reuse_scratch) {
+                   bool direct_only, ProgramCopies& copies, bool reuse_scratch, bool reuse_registrations) {
     Scratch scratch;
-    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr);
+    return frame_plan(capture, frame, direct_only, &copies, reuse_scratch ? &scratch : nullptr,
+                      reuse_registrations);
 }
 
 Plan roots(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {
