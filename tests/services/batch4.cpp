@@ -126,16 +126,33 @@ struct Fixture {
         stop(1,{.rdi=ctx,.rsi=list,.rdx=257},"audio_context_attribute_limit");
         check(run(2, {.rdi = 255}) == 0x80268001 && !run(2, {.rdi = 255, .rsi = 2}) && h.latency[1] == 2);
         check(run(3, {.rdi = 32}) == 392);
+        check(run(3, {.rdi = 2, .rdx = 1}) == 392);
         stop(3, {.rdi = 33}, "invalid_speaker_count");
         m.put(256, std::array<uint64_t, 5>{320, 2, 512, 392, 0});
-        m.put(320, 0xdeadbeefull);
-        m.deny = 400;
-        stop(4, {.rdi = 400, .rsi = 256}, "speaker_handle_unwritable");
-        m.deny = 0;
-        stop(4, {.rdi = 516, .rsi = 256}, "invalid_speaker_array_params");
-        check(!run(4, {.rdi = 400, .rsi = 256}) && m.get(400) == 512 && m.get(520) == 0xdeadbeef);
-        check(!run(5, {.rdi = 512}) && !m.get<uint32_t>(512));
-        stop(5, {.rdi = 512}, "invalid_speaker_array");
+        const std::array<uint64_t,3> directions{0xdeadbeefull,0x123456789abcdef0ull,0x98765432ull};
+        m.put(320,directions);
+        std::array<uint8_t,392> expected{};
+        const uint64_t header=(uint64_t{2}<<32)|0x53504b41;
+        std::memcpy(expected.data(),&header,sizeof(header));
+        std::memcpy(expected.data()+8,directions.data(),sizeof(directions));
+        // Speaker-array creation consumes the VBAP parameters only. Even an
+        // unmapped third argument must produce the same zero-padded array.
+        for (auto opaque : std::array<uint64_t,3>{0,224,UINT64_MAX}) {
+            const R params{.rdi=400,.rsi=256,.rdx=opaque};
+            m.put(400,UINT64_MAX);
+            std::fill_n(m.data.begin()+511,394,0xa5);
+            m.deny=400;
+            stop(4,params,"speaker_handle_unwritable");
+            m.deny=512;
+            stop(4,params,"speaker_array_unwritable");
+            m.deny=0;
+            stop(4,{.rdi=516,.rsi=256,.rdx=opaque},"invalid_speaker_array_params");
+            check(!run(4,params) && m.get(400)==512);
+            check(m.get<std::array<uint8_t,392>>(512)==expected);
+            check(m.data[511]==0xa5 && m.data[904]==0xa5);
+            check(!run(5,{.rdi=512}) && !m.get<uint32_t>(512));
+            stop(5,{.rdi=512},"invalid_speaker_array");
+        }
         check(run(6) == 0x80268006);
         check(!audio.dispatch(scoped_audio2_nids[0], m, {}));
         check(run(6, {.rdi = UINT64_MAX}) == 0x8026800c);

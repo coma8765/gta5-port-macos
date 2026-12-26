@@ -275,7 +275,9 @@ struct Batch4 {
         } p{};
         static_assert(sizeof(p) == 40);
         SpeakerArray before{}, array{};
-        if (r.rdx) throw std::runtime_error("unsupported_ambisonic_speaker_params");
+        // AnyPS5 7251c7a8 SpeakerArrayCreate uses the VBAP layout for
+        // either mode. The optional ambi_params (rdx) is opaque: creation
+        // neither reads nor retains it. Only the directions are copied.
         if (!read(m, r.rsi, p) || !p.count || p.count > 32 || p.data % 4 || p.size < sizeof(array) ||
             !read(m, p.data, before) || !ampr_detail::valid(r.rdi, 8) ||
             overlap(p.data, sizeof(array), r.rdi, 8) || !ampr_detail::valid(p.positions, p.count * 12) ||
