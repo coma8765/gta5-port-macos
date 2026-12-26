@@ -423,8 +423,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         ((pp == 2 && opcode == 0x16) || (pp >= 2 && opcode == 0x12 && !wide));
     const bool move_qword = map == 1 && ((pp == 2 && opcode == 0x7e) ||
         (pp == 1 && (opcode == 0xd6 || (w && (opcode == 0x6e || opcode == 0x7e)))));
-    // VPBLENDD and VBLENDPS select identical 32-bit lanes without conversion.
-    const bool blend_dwords = map == 3 && pp == 1 && !w && (opcode == 0x02 || opcode == 0x0c);
+    // VPBLENDD and VBLENDPS use one immediate bit per dword, VBLENDPD
+    // one per qword. The mask spans both 128-bit halves without repeating.
+    const bool blend_immediate = map == 3 && pp == 1 && !w &&
+        (opcode == 0x02 || opcode == 0x0c || opcode == 0x0d);
     // VBLENDVPS and VBLENDVPD both consume a full register or m128/m256
     // operand, even when no element is selected by the mask.
     const bool blend_variable = map == 3 && pp == 1 && !w && (opcode == 0x4a || opcode == 0x4b);
@@ -440,7 +442,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !truncate_sd && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even &&
-        !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
+        !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
         !minmax && !multiply_low && !horizontal_add && !unpack_low_ps && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
@@ -640,7 +642,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (duplicate_float) {
         kind = Kind::duplicate_float;
         if (pp == 3) length = 8; // VMOVDDUP xmm,m64 reads just one qword.
-    } else if (blend_dwords) {
+    } else if (blend_immediate) {
         kind = Kind::blend_immediate;
     } else if (shuffle_ps || packed_shuffle) {
         kind = Kind::shuffle;
@@ -1405,7 +1407,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
         for (unsigned i = 0; i < length / 4; ++i)
-            value[i] = (selector & (1u << i)) ? rhs[i] : left[i];
+            value[i] = (selector & (1u << (opcode == 0x0d ? i / 2 : i))) ? rhs[i] : left[i];
     } else if (packed_shuffle && pp >= 2) {
         // VPSHUFHW/LW reorder one half of each lane and copy the other half unchanged.
         const auto words = std::bit_cast<std::array<uint16_t, 16>>(rhs);
