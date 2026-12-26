@@ -1,4 +1,7 @@
 #include "runtime/service_index.hpp"
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "runtime/outer_clock.hpp"
+#endif
 #include "runtime/session.hpp"
 #include "runtime/generated_startup.hpp"
 #include "services/init_env.hpp"
@@ -209,6 +212,9 @@ void Session::retire(unsigned thread) {
 
 Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
                         ServiceIndex* index) {
+#ifdef PS5_ARM_OUTER_CLOCK
+    OuterClock::Scope dispatch_scope(OuterClock::dispatch);
+#endif
     if (index && !allowed.empty()) throw std::invalid_argument("multiple_service_allowlists");
     using cpu::Reason;
     if (runnable.empty()) throw std::logic_error("no_runnable_threads");
@@ -226,16 +232,30 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
         previous = thread;
         next = (next + 1) % runnable.size();
         const auto started = measured_engine_time ? Clock::now() : Clock::time_point{};
+#ifdef PS5_ARM_OUTER_CLOCK
+        OuterClock::Scope engine_scope(OuterClock::engine, OuterClock::ns(started));
+#endif
         std::optional<cpu::Exit> fast;
         if (checked_return && fast_service_ret && runnable.size() == 1 &&
             checked_return->thread == thread)
             fast = engine.try_checked_service_ret(thread, quantum, deadline, stop, checked_return->exit);
         checked_return = nullptr;
         auto exit = fast ? std::move(*fast) : engine.run(thread, quantum, deadline, stop);
-        if (measured_engine_time) *measured_engine_time += Clock::now() - started;
+        if (measured_engine_time) {
+            const auto finished = Clock::now();
+            *measured_engine_time += finished - started;
+#ifdef PS5_ARM_OUTER_CLOCK
+            engine_scope.finish(OuterClock::ns(finished));
+#endif
+        }
         last_state = exit.state;
         if (fast) ++fast_service_returns;
-        if (exit.reason == Reason::budget) continue;
+        if (exit.reason == Reason::budget) {
+#ifdef PS5_ARM_OUTER_CLOCK
+            OuterClock::retry();
+#endif
+            continue;
+        }
         if (exit.reason == Reason::service) {
             const Trap* trap = nullptr;
             if (index) {

@@ -1,4 +1,7 @@
 #include "realtime_launch.hpp"
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "runtime/outer_clock.hpp"
+#endif
 #ifdef PS5_ARM_PC_SAMPLE
 #include "arm_pc_sample.hpp"
 #endif
@@ -429,6 +432,9 @@ struct RunTiming {
 
     bool returned(gpu::Word sequence, unsigned limit) {
         checked_return = monotonic_ns();
+#ifdef PS5_ARM_OUTER_CLOCK
+        if (!window) OuterClock::report(sequence, resume_ns, checked_return);
+#endif
 #ifdef PS5_ARM_PC_SAMPLE
         const auto boundary = checked_return;
 #endif

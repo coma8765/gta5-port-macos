@@ -1,4 +1,7 @@
 #include "runtime/service_index.hpp"
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "runtime/outer_clock.hpp"
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
 #include "runtime/arm_service_probe.hpp"
 #include "runtime/arm_service_shadow.hpp"
@@ -567,7 +570,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             event = dispatch({}, ret);
             return false;
         }
-        constructor_services.invoke(engine, event.thread, binding, regs, pc);
+        {
+#ifdef PS5_ARM_OUTER_CLOCK
+            OuterClock::Scope service(OuterClock::handler);
+#endif
+            constructor_services.invoke(engine, event.thread, binding, regs, pc);
+        }
         event = dispatch({}, ret);
         if (event.exit.reason != cpu::Reason::stopped) return false;
         if (event.exit.state.rip != ret || event.exit.state.rsp != regs.rsp + 8 ||
@@ -665,7 +673,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             !service_guard::slot_and_stub(engine.memory(), binding.target, site.trap_pc))
             throw std::runtime_error(bad_call);
         return platform_budget(site.return_pc) &&
+#ifdef PS5_ARM_OUTER_CLOCK
+               finish_platform_call(site.return_pc, before, OuterClock::payload(invoke, before), bad_return);
+#else
                finish_platform_call(site.return_pc, before, invoke(before), bad_return);
+#endif
     };
     auto run_scalar = [&](Service service, uint64_t operation, auto& scalar_io, auto run) -> std::optional<bool> {
         switch (service) {
@@ -797,7 +809,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!platform_budget(ret)) return false;
             profile.validated(service);
             const auto complete_scalar = [&](auto, auto invoke) {
+#ifdef PS5_ARM_OUTER_CLOCK
+                const auto ok = finish_platform_call(ret, before, OuterClock::payload(invoke, before), "invalid_live_scalar_return");
+#else
                 const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
+#endif
                 if (ok) ++continued_calls;
                 return ok;
             };
@@ -830,7 +846,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         profile.validated(service);
         auto run = [&](auto invoke) {
             return platform_budget(ret) &&
+#ifdef PS5_ARM_OUTER_CLOCK
+                   finish_platform_call(ret, before, OuterClock::payload(invoke, before), "invalid_dynamic_agc_return");
+#else
                    finish_platform_call(ret, before, invoke(before), "invalid_dynamic_agc_return");
+#endif
         };
         switch (service) {
         case Service::cx_indirect:

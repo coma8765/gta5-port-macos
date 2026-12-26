@@ -472,6 +472,50 @@ between buffers, concurrent CPU work, readback and publication remain charged.
 Invalid calibration gives zero credit and invalidates the measurement. Keep
 the unadjusted intervals to assess instrumentation overhead.
 
+### Outer dispatch and service timing
+
+For an unscored headless native diagnostic, add `-DPS5_ARM_OUTER_CLOCK=ON`
+to a separate checked FEX build with a native program and tests enabled.
+Use the same signed live launch and `PS5_EXPERIMENT_ARM_HOST_TIMING=1` as
+above. The option defaults off. It adds no clocks to the default build.
+
+```sh
+cmake --build "$build" --target arm_outer_clock_test ps5_live
+ctest --test-dir "$build" -R '^runtime\.arm_outer_clock(_report)?$' --output-on-failure
+python3 -IB tools/arm_outer_clock.py "$PRIVATE/stderr.log" --first "$FIRST" --last "$LAST" --rows
+```
+
+Each `ARM_OUTER` record partitions owner-thread wall time from `resume_ns`
+through the current checked submission return. Only the innermost active
+scope accrues time. The checker validates the entire drained sequence,
+including dispatch counts and the verified GPU exclusion, before selecting
+the requested window.
+
+* `engine` reuses the quantum timestamps. `dispatch` measures the rest of
+  `Session::dispatch`, including scheduling, budget retries and exit checks.
+  `calls + retries == quanta`. The older `RT_FRAME` engine and dispatch
+  counters end before capture and its checked return. They can also include
+  publication inside an engine call.
+* `handler` measures constructor, platform and dynamic import callback bodies,
+  including their internal checks. The outer service guards, result handling,
+  post-return checks and unclassified work remain in `other`. Frame one has
+  a separate `prefix` for startup before the live session clock began.
+* `capture` covers submission capture and handoff. `publication` covers
+  completion checks, guest writes and observers, even during an engine or
+  service callback. `wait` measures the nested renderer join. `wait_host`
+  subtracts the same verified device credit as `host`, exactly once.
+  Concurrent worker execution adds no separate charge.
+
+For the guest CPU runtime excluding service bodies and graphics work,
+`cpu_lower` sums engine and dispatch. `cpu_upper` also includes every
+unclassified interval and startup prefix. `cpu_with_handlers` adds the
+measured handler bodies. Adding capture, publication and `wait_host` to that
+last figure reproduces `host`. These are elapsed-time bounds for the measured
+paths. They include descheduling and instrumentation. Service work remains
+required. The threshold counts describe this diagnostic only. Per-dispatch
+and per-handler clock reads and logging affect the result. Repeat performance
+measurements with the option off.
+
 ### Sampled non-stack window replay
 
 Use a separate Release evaluation directory with the usual checked FEX and
