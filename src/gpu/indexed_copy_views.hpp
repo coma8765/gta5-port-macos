@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/submission.hpp"
+#include "gpu/linear_color.hpp"
 #include "gpu/tiled.hpp"
 #include <optional>
 
@@ -21,6 +22,11 @@ indexed_copy_destination(std::span<const Word,8> d) try {
     const Word format = d[1] & ~0xc00000ffu;
 
     // AnyPS5 7251c7a8 GuestTextureResource.cpp and TextureTiling.cpp.
+    // Linear RG16 shares the sampler's descriptor checks across PERF_MOD values.
+    if (d[3] == 0x9000022c) {
+        const auto image = linear_data_image(d);
+        return IndexedCopyDestination{{image.address, image.bytes}, {}};
+    }
     // Single-level non-array views, PERF_MOD=7 and no metadata.
     if (!d[4] && d[5] == 0x700000 && !d[6] && !d[7]) {
         if (format == (27u << 20) && d[3] == 0x91b0022c) {

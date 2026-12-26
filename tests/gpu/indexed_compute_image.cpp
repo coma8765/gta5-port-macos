@@ -117,6 +117,55 @@ void storage_r8() {
     fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(forged); });
 }
 
+void storage_linear_rg16_2d() {
+    using Layout = IndexedComputeImage::Layout;
+    // Linear RG16_UINT with a 256-byte pitch and no tile padding.
+    constexpr Address address = (Address{1} << 40) | (base+256);
+    constexpr Image d{Word(address>>8),0xc1b00001,(2u<<14)|15,0x9000022c,0,0x700000,0,0};
+    std::vector<uint8_t> bytes(64*3*4);
+    for (size_t i=0; i<bytes.size(); ++i) bytes[i] = uint8_t(i*13+i/256);
+    const auto initial = bytes;
+    const std::array memory{Snapshot{address,bytes}};
+    const auto view = indexed_storage_view(d,memory);
+    check(view.layout == Layout::linear_rg16_2d && view.dense() && view.two_dimensional());
+    check(!view.volume && !view.keys.bytes && !view.keys.address && view.metadata.empty());
+    check(view.width == 64 && view.height == 3 && view.depth == 1 && view.texel_bytes == 4);
+    check(view.range.address == address && view.range.bytes == bytes.size());
+    check(view.offset(63,0,0) == 252 && view.offset(0,1,0) == 256 && view.offset(63,2,0) == 764);
+    fails("scoped_storage_coordinates",[&] { view.offset(64,0,0); });
+    fails("scoped_storage_coordinates",[&] { view.offset(0,3,0); });
+    fails("scoped_storage_coordinates",[&] { view.offset(0,0,1); });
+    auto pixels = indexed_storage_linear(view);
+    check(pixels == initial);
+    pixels[254] = 0x34;
+    pixels[255] = 0x12;
+    pixels[256] = 0xcd;
+    pixels[257] = 0xab;
+    const auto writes = indexed_storage_results(view,pixels);
+    check(writes.size() == 1 && writes.front().address == address &&
+          writes.front().bytes == pixels && bytes == initial);
+    for (size_t size : {767u,769u}) {
+        const std::vector<uint8_t> other(size);
+        const std::array wrong{Snapshot{address,other}};
+        fails("indexed_write_extent_mismatch",[&] { indexed_storage_view(d,wrong); });
+        fails("invalid_indexed_compute_texture_result",[&] { indexed_storage_results(view,other); });
+    }
+    fails("unsupported_scoped_storage_array",[&] { scoped_storage_array(d); });
+    auto bad = d;
+    bad[2] = (5u<<14)|7; // Same byte extent, but 128-byte rows.
+    fails("invalid_linear_data_extent",[&] { indexed_storage_view(bad,memory); });
+    bad = d;
+    bad[2] = 0xfffcfff;
+    fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_view(bad,memory); });
+    for (unsigned i : {1u,2u,3u,4u,5u,6u,7u}) {
+        bad = d;
+        if (i == 1) bad[1] = 0xc1d00001; // RG16_FLOAT cannot masquerade as RG16_UINT.
+        else bad[i] ^= i == 2 ? 0x1000u : 1u;
+        fails(i == 3 ? "unsupported_scoped_storage_array" : "unsupported_linear_data_image",
+              [&] { indexed_storage_view(bad,memory); });
+    }
+}
+
 void storage_rg16() {
     using Layout = IndexedComputeImage::Layout;
     constexpr Image direct{base>>8,0xc1d00000,0x1fc01f,0xd000022c,0,0x700000,0,0};
@@ -261,6 +310,7 @@ void storage_array() {
 
 int main() {
     storage_r8();
+    storage_linear_rg16_2d();
     storage_rg16();
     storage_volume();
     storage_array();

@@ -457,7 +457,8 @@ class Snapshotter {
 
     void capture_destination(std::span<const Word,8> descriptor) {
         if (const auto view = gpu::indexed_copy_destination(descriptor)) {
-            const auto source = descriptor[3] == 0x90000204 ? Source::mapping : Source::color_plane;
+            const auto source = descriptor[3] == 0x90000204 || descriptor[3] == 0x9000022c
+                              ? Source::mapping : Source::color_plane;
             fetch(view->color.address, view->color.bytes, source);
             if (view->keys.bytes) fetch(view->keys.address, view->keys.bytes);
         }
@@ -524,7 +525,7 @@ class Snapshotter {
             if (bank==0x240) {
                 if (std::ranges::find(layout.rw_images,offset)==layout.rw_images.end())
                     compute_sample(d.first<8>());
-                else if (d[3]==0xd1b003ac) capture_destination(d.first<8>());
+                else if (d[3]==0xd1b003ac || d[3]==0x9000022c) capture_destination(d.first<8>());
             }
             if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
             else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
@@ -648,7 +649,7 @@ class Snapshotter {
                         if (slot+8>compute_words) continue;
                         if (auto d=at<8>(state.sh,0x240+slot)) {
                             if (std::ranges::find(rw,slot)==rw.end()) compute_sample(*d);
-                            else if ((*d)[3]==0xd1b003ac) capture_destination(*d);
+                            else if ((*d)[3]==0xd1b003ac || (*d)[3]==0x9000022c) capture_destination(*d);
                         }
                     }
                 }

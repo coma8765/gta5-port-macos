@@ -1122,6 +1122,33 @@ int main() try {
                 exact(tex,tile);
             }
         }
+
+        // A writable dense RG16_UINT T# can be the only reference to
+        // the destination. Do not rely on a prior render target snapshot.
+        auto dense = original_extended;
+        dense[1] = 0xc1b00000;
+        dense[2] = 15; // 64 x 1, one complete 256-byte row
+        dense[3] = 0x9000022c;
+        write(eud,dense);
+        auto observe_dense = [&](const auto& registry, unsigned count, bool direct_slot) {
+            second = make({0xc0027602,0x20c,pc>>8,0, 0xc0017602,0x213,count<<1,
+                           0xc0027602,0x244,eud,0, 0xc0087602,0x248,
+                           tex>>8,0xc1b00000,15,0x9000022c,0,0x700000,0,0,
+                           0xc0031502,1,1,1,0x41});
+            const auto result = capture_resources(*engine,mappings,second,registry);
+            check(result.missing.empty() && result.overflow.empty());
+            if (count < (direct_slot ? 16u : 6u)) check(!present(tex));
+            else exact(tex,tile);
+        };
+        observe_dense(mixed_registry,5,false);
+        observe_dense(mixed_registry,6,false);
+        put(shader,images,uint16_t{8});
+        write(ph,shader);
+        write(eud,original_extended);
+        services::ScopedShader direct_registry;
+        check(!direct_registry.create(engine->memory(),slot+32,ph,pc,[](auto...) { return true; }));
+        observe_dense(direct_registry,15,true);
+        observe_dense(direct_registry,16,true);
     }
     std::array<uint8_t, 8> actual{};
     engine->read(label, actual);

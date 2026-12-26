@@ -47,6 +47,15 @@ void copy_destinations() {
     constexpr Address end = Address{1} << 48;
     const auto rg = image(color, 128, 128, 27, 0x91b0022c);
     const auto r8 = image(color, 512, 512, 5, 0x90000204);
+    const auto dense_rg = image(color, 128, 128, 27, 0x9000022c);
+    single(dense_rg, color, 65536);
+    auto no_hint = dense_rg;
+    no_hint[5] = 0;
+    single(no_hint, color, 65536);
+    single(image(end-256,64,1,27,0x9000022c),end-256,256);
+    invalid(image(end-256,64,2,27,0x9000022c));
+    invalid(image(color,127,128,27,0x9000022c));
+    invalid(image(color,128,128,29,0x9000022c));
     single(rg, color, 65536);
     single(image(color, 129, 129, 27, 0x91b0022c), color, 4 * 65536);
     single(r8, color, 512 * 512);
@@ -57,7 +66,7 @@ void copy_destinations() {
     invalid(image(color, 128, 128, 29, 0x91b0022c));
     invalid(image(end-65536, 129, 1, 27, 0x91b0022c));
     flip(rg, 0, 1);
-    for (const auto& d : {rg, r8}) {
+    for (const auto& d : {rg, r8, dense_rg}) {
         flip(d, 1, 1u << 8);
         flip(d, 2, 1u << 12);
         for (unsigned i : {3u,4u,5u,6u,7u}) flip(d, i, 1);

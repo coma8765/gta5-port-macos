@@ -16,14 +16,16 @@ struct IndexedComputeImage {
     bool volume;
     BufferRange keys{};
     std::span<const uint8_t> metadata{};
-    enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d };
+    enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d, linear_rg16_2d };
     Layout layout{};
 
     bool dense() const {
-        return layout == Layout::linear_rg16_array || layout == Layout::linear_r8_2d;
+        return layout == Layout::linear_rg16_array || layout == Layout::linear_r8_2d ||
+               layout == Layout::linear_rg16_2d;
     }
     bool two_dimensional() const {
-        return layout == Layout::tiled_rg16_2d || layout == Layout::linear_r8_2d;
+        return layout == Layout::tiled_rg16_2d || layout == Layout::linear_r8_2d ||
+               layout == Layout::linear_rg16_2d;
     }
 
     size_t offset(Word x, Word y, Word z) const {
@@ -68,7 +70,8 @@ inline bool linear_rg16(const std::array<Word,8>& d) {
 inline IndexedComputeImage linear_rg16_image(const std::array<Word,8>& d) {
     const auto r = linear_data_image(d);
     IndexedComputeImage image{{r.address,r.bytes},{},r.width,r.height,1,4,false};
-    image.layout = IndexedComputeImage::Layout::linear_rg16_array;
+    image.layout = d[3] == 0x9000022c ? IndexedComputeImage::Layout::linear_rg16_2d
+                                    : IndexedComputeImage::Layout::linear_rg16_array;
     return image;
 }
 
@@ -103,7 +106,10 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
         const auto r = indexed_linear_r8_uint(d);
         image = {{r.address,r.bytes},{},r.width,r.height,1,1,false};
         image.layout = IndexedComputeImage::Layout::linear_r8_2d;
-    } else if (linear_rg16(d)) {
+    } else if (linear_rg16(d) || d[3] == 0x9000022c) {
+        // A mixed dispatch can write a dense RG16_UINT 2D view. Share
+        // the sampler's full descriptor and pitch checks. The direct
+        // RW array path below still requires its own registered shape.
         image = linear_rg16_image(d);
     } else if (d[3] == 0x91b0022c) {
         // RG16_UINT, SW_64KB_R_X (equation 27), one mip and slice.
