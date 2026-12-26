@@ -97,11 +97,14 @@ inline uint64_t scoped_sscanf(cpu::GuestMemory& memory, const cpu::Registers& r)
         const char kind=format[f++];
         if (kind!='c') skip();
         if (kind=='c' || kind=='s') {
-            if (length!=4 || (kind=='s' && !width && !suppress))
-                throw std::runtime_error("unsupported_scan_string");
+            if (length!=4) throw std::runtime_error("unsupported_scan_string");
             if (pos==input.size()) { exhausted=true; break; }
             const auto begin=pos;
-            const auto end=std::min(input.size(),pos+(width ? width : kind=='c' ? 1 : limit));
+            // text() requires a NUL inside the scan limit. A widthless %s
+            // can consume at most limit-1 bytes, leaving room for its NUL
+            // in the same checked assignment. Never truncate a longer input.
+            const auto capacity=width ? width : (kind=='c' ? 1 : limit-1);
+            const auto end=std::min(input.size(),pos+capacity);
             while (pos<end && (kind=='c' || !space(input[pos]))) ++pos;
             if (!suppress) {
                 std::vector<uint8_t> bytes(input.begin()+begin,input.begin()+pos);
