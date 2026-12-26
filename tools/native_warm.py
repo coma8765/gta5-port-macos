@@ -1,7 +1,8 @@
 """Propose compile-only starts from a private N0 inventory in observation order."""
+from bisect import bisect_left
 from pathlib import Path
 
-from fex_regions_aot import LIMIT, decoder, Unsupported
+from fex_regions_aot import COND, LIMIT, decoder, Unsupported
 
 
 class StartupText:
@@ -18,6 +19,8 @@ class StartupText:
         self.extents = {}
         self.occupied = set()
         self.complete_ends = set()
+        self.complete_starts = set()
+        self.publications = []
 
     def match(self, pc, data):
         offset = pc - self.base
@@ -29,15 +32,44 @@ class StartupText:
             raise ValueError('startup text does not match inventory')
         return True
 
+    def _bridge(self, pc, blocks, lower):
+        # The decoder gets at most one instruction from the image. Its
+        # successor must already exist before any supplemental code is added.
+        start = pc - self.base
+        insn = next(decoder.disasm(self.data[start:start + 15], pc, 1), None)
+        if not insn or insn.address != pc:
+            return None
+        end = pc + insn.size
+        if end not in blocks or end not in self.complete_starts:
+            return None
+        # Disjoint publication ranges include rejected and empty records.
+        # A start exactly at end belongs to the destination, outside the gap.
+        index = bisect_left(self.publications, (end,))
+        if index and self.publications[index - 1][1] > pc:
+            return None
+        if insn.mnemonic in ('call', 'ret', 'jmp') or insn.mnemonic in COND:
+            return None
+        try:
+            _, edges, cond = lower(insn)
+        except Unsupported:
+            return None
+        if cond is not None or edges != [end]:
+            return None
+        return dict(pc=pc, hex=insn.bytes.hex(), insns=1, retired=0)
+
     def fallthroughs(self, blocks, lower):
-        # Only a compiled conditional branch may seed new code. A matching
-        # publication bounds the byte interval but supplies no instruction
-        # count, retirement credit, entry permission or branch decision.
+        # A matching publication bounds the byte interval but supplies no
+        # instruction count, retirement credit or proof of control flow.
         rows = []
         for seq in blocks.values():
-            last, _, _, cc = seq[-1]
+            last, _, edges, cc = seq[-1]
             pc = last.address + last.size
-            if cc is None or pc not in self.complete_ends or pc not in self.extents:
+            # Only direct CALL lowering supplies [callee, return PC].
+            # RET still reads and validates the actual guest target.
+            direct_return = last.mnemonic == 'call' and len(edges) == 2 and edges[1] == pc
+            if cc is None and not direct_return:
+                continue
+            if pc not in self.complete_ends or pc not in self.extents:
                 continue
             end = pc + self.extents[pc]
             if pc in self.occupied or end in self.occupied:
@@ -59,6 +91,10 @@ class StartupText:
                 chunk.append(dict(pc=pc, hex=i.bytes.hex(), insns=1, retired=0))
                 pc += i.size
             if pc == end:
+                if direct_return and cc is None and len(chunk) < 16:
+                    bridge = self._bridge(end, blocks, lower)
+                    if bridge:
+                        chunk.append(bridge)
                 rows.extend(chunk)
                 if len(rows) > 1024:
                     raise ValueError('excessive startup fallthroughs')
@@ -71,6 +107,15 @@ def _startup(shapes, rows, text=None):
     # interval covers the entire overlap with already checked bytes.
     anchor, prior = 0, b''
     for pc, _, data in sorted(shapes):
+        if text:
+            # Block all evidence bytes and every published start, even if
+            # decoding fails. Merge ranges in start order for bounded lookup.
+            end = pc + max(1, len(data))
+            if text.publications and text.publications[-1][1] >= pc:
+                begin, previous = text.publications[-1]
+                text.publications[-1] = (begin, max(previous, end))
+            else:
+                text.publications.append((pc, end))
         offset = pc - anchor
         overlap = min(len(data), len(prior) - offset)
         if overlap > 0 and data[:overlap] != prior[offset:offset + overlap]:
@@ -95,6 +140,7 @@ def _startup(shapes, rows, text=None):
             if complete:
                 text.extents[pc] = max(text.extents.get(pc, 0), len(data))
             if complete and count == n:
+                text.complete_starts.add(pc)
                 text.complete_ends.add(end)
             # Never replace a reduced row, even one below the gameplay cut.
             if (pc, n, data) in known or (complete and count == n):
