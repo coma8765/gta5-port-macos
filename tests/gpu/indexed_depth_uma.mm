@@ -105,16 +105,18 @@ void nonuniform(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 
 void depth16(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     // Sweep all UNORM codes and exercise both uniform clear and restoration.
-    std::vector<uint16_t> codes(256*256,32769);
+    std::vector<uint16_t> codes(256*256);
     const std::span bytes(reinterpret_cast<const uint8_t*>(codes.data()),codes.size()*sizeof(uint16_t));
-    for (bool varied : {false,true}) {
-        if (varied) for (size_t i=0; i<codes.size(); ++i) codes[i] = uint16_t(i);
+    for (int value : {0,1,32767,32768,32769,65534,65535,-1}) {
+        const bool clear = value == 0 || value == 65535;
+        for (size_t i=0; i<codes.size(); ++i)
+            codes[i] = value < 0 ? uint16_t(i) : uint16_t(value);
         auto commands = [queue commandBuffer];
         auto pass = [MTLRenderPassDescriptor new];
         IndexedDepthUma target;
         target.prepare(device,pass,256,256,bytes,{},commands,true);
         if (target.texture.pixelFormat != MTLPixelFormatDepth16Unorm ||
-            pass.depthAttachment.loadAction != (varied ? MTLLoadActionLoad : MTLLoadActionClear))
+            pass.depthAttachment.loadAction != (clear ? MTLLoadActionClear : MTLLoadActionLoad))
             fail("incorrect D16 preparation");
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) fail("D16 encoder failed");

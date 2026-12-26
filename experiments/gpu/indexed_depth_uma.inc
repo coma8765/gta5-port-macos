@@ -55,6 +55,13 @@ struct IndexedDepthUma {
         }
         const float clear = check_depth(width,height,rows,restore);
         if (restore && !commands) fail("nonuniform_indexed_depth");
+        // A Depth16Unorm attachment clear can truncate interior codes
+        // (e.g. 32769 to 32768) even with double-precision clearDepth.
+        // Restore these through fragment depth, as for nonuniform rows.
+        if (z16 && clear > 0 && clear < 1) {
+            if (!commands) fail("indexed_depth_restore_commands");
+            restore = true;
+        }
         if (packed) {
             if (!pass.stencilAttachment || pass.stencilAttachment.texture || pass.stencilAttachment.resolveTexture)
                 fail("invalid_indexed_stencil_pass");
