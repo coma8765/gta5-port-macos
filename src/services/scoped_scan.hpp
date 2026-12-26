@@ -112,16 +112,24 @@ inline uint64_t scoped_sscanf(cpu::GuestMemory& memory, const cpu::Registers& r)
                 assign(std::move(bytes));
             }
         } else {
-            if (std::string_view("diuoxX").find(kind)==std::string_view::npos)
+            // %p consumes hexadecimal text and stores an LP64 guest word.
+            // Keep the parsed bits as an integer, even for null or sentinel values.
+            const bool pointer=kind=='p';
+            if (pointer && length==4) length=sizeof(uint64_t);
+            else if (std::string_view("diuoxX").find(kind)==std::string_view::npos)
                 throw std::runtime_error("unsupported_scan_format");
             if (pos==input.size()) { exhausted=true; break; }
             const auto end=std::min(input.size(),pos+(width ? width : limit));
             const bool negative=input[pos]=='-';
-            if (negative || input[pos]=='+') ++pos;
-            unsigned base=kind=='o' ? 8 : kind=='x' || kind=='X' ? 16 : 10;
+            const bool sign=negative || input[pos]=='+';
+            if (sign) ++pos;
+            unsigned base=kind=='o' ? 8 : kind=='x' || kind=='X' || pointer ? 16 : 10;
             if (pos<end && input[pos]=='0' && (kind=='i' || base==16)) {
                 if (pos+1<end && (input[pos+1]=='x' || input[pos+1]=='X')) {
                     pos+=2;
+                    // AnyPS5 Formatting.cpp CheckHexPrefix: a bare prefix
+                    // exhausted by EOF or width is an input failure for %p.
+                    if (pointer && !sign && pos==end) { exhausted=true; break; }
                     base=16;
                 } else if (kind=='i') base=8;
             }

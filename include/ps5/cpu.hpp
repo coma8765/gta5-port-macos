@@ -43,6 +43,7 @@ struct GuestMemory {
         return size ? CopyResult::protected_access : CopyResult::ok;
     }
 };
+struct PrtRange { uint64_t address, size; };
 struct GpuWriteRange {
     uint64_t address, size;
     // Exact guest polls and subsequent acknowledgements may run ahead.
@@ -58,6 +59,10 @@ struct Engine {
     // While paused, grant GPU reads and set ELF data permissions (4 or 6)
     // on a nonempty 16 KiB-aligned guest range. Queries may cover subranges.
     virtual void protect_data(uint64_t, uint64_t, unsigned) {
+        throw std::runtime_error("unsupported_data_protection");
+    }
+    // CPU read/write with GPU read-only access to data pages.
+    virtual void protect_gpu_readonly(uint64_t, uint64_t) {
         throw std::runtime_error("unsupported_data_protection");
     }
     [[nodiscard]] virtual bool gpu_readable(uint64_t, uint64_t) const { return false; }
@@ -111,6 +116,11 @@ struct Engine {
     // Paused owner only. Reinitialize a retired, unscheduled worker slot.
     virtual void reset_thread(unsigned, Registers) {
         throw std::runtime_error("unsupported_thread_reset");
+    }
+    // Paused owner only. Replace the sorted, unbacked partially resident
+    // texture ranges. GPU reads see zeros without creating CPU mappings.
+    virtual void set_prt_ranges(std::span<const PrtRange>) {
+        throw std::runtime_error("unsupported_prt");
     }
 };
 // Initializers and exit handlers use fresh registers on the session owner.

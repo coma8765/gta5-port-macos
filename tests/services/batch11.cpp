@@ -1,4 +1,5 @@
 #include "services/batch11.hpp"
+#include "services/scoped_sort.hpp"
 #include "services/fallback_libc.hpp"
 #include "services/random.hpp"
 #include "services/scalar_math.hpp"
@@ -30,10 +31,72 @@ struct Memory final : cpu::GuestMemory {
         return cpu::CopyResult::ok;
     }
 };
+
+void checked_records() {
+    Memory m;
+    // Three-byte records with duplicate keys. Check the full permutation
+    // without requiring a particular ordering of records with equal keys.
+    using Row = std::array<uint8_t, 3>;
+    using Rows = std::array<Row, 5>;
+    const Rows input{{{3,1,11}, {0,2,12}, {1,3,13}, {3,4,14}, {0,5,15}}};
+    constexpr uint64_t base = 129;
+    const cpu::Registers args{.rdi=base, .rsi=input.size(), .rdx=sizeof(Row), .rcx=4096};
+    auto reject = [&](std::string_view reason, auto action) {
+        const auto original = m.data;
+        try { action(); }
+        catch (const std::runtime_error& e) { check(reason == e.what() && original == m.data); return; }
+        check(false);
+    };
+    auto invalid = [&](uint64_t at, uint64_t count, uint64_t width, uint64_t cmp, std::string_view why) {
+        services::ScopedSort pending;
+        reject(why, [&] { pending.begin(m, {.rdi=at, .rsi=count, .rdx=width, .rcx=cmp}); });
+    };
+    invalid(0,2,3,4096,"invalid_sort_extent");
+    invalid(base,2,0,4096,"invalid_sort_extent");
+    invalid(base,4097,1,8191,"invalid_sort_extent");
+    invalid(base,4096,256,1,"sort_read_denied"); // full 1 MiB is legal, but unmapped here
+    invalid(base,2,524289,1,"invalid_sort_extent");
+    invalid(base,2,UINT64_MAX,1,"invalid_sort_extent");
+    invalid(UINT64_MAX-4,2,3,4096,"invalid_sort_extent");
+    invalid(base,2,3,0,"unsupported_sort_comparator");
+    invalid(base,2,3,base+5,"unsupported_sort_comparator");
+    invalid(m.data.size()-5,2,3,4096,"sort_read_denied");
+    services::ScopedSort sort;
+    auto finish = [&] {
+        const auto snapshot = m.data;
+        for (unsigned steps=0;; ++steps) {
+            check(steps < 15 && snapshot==m.data);
+            auto [a,b] = sort.operands();
+            for (auto p : {a,b})
+                check(p>=base && p<base+sizeof(input) && (p-base)%sizeof(Row)==0);
+            if (sort.resume(m,int(m.data[a])-int(m.data[b]))) break;
+        }
+    };
+    m.data.fill(0xa5);
+    std::memcpy(m.data.data()+base,input.data(),sizeof(input));
+    sort.begin(m,args);
+    reject("invalid_sort_state", [&] { sort.begin(m,args); });
+    m.denied=base;
+    reject("sort_write_denied", finish);
+    m.denied=0;
+    sort.begin(m,args);
+    ++m.data[base+1];
+    reject("sort_input_changed", finish);
+    --m.data[base+1];
+    sort.begin(m,args);
+    finish();
+    reject("invalid_sort_state", [&] { sort.resume(m,0); });
+    Rows sorted{};
+    std::memcpy(sorted.data(),m.data.data()+base,sizeof(sorted));
+    check(std::ranges::is_permutation(input,sorted) &&
+          std::ranges::is_sorted(sorted,{},[](const Row& row) { return row[0]; }) &&
+          m.data[base-1]==0xa5 && m.data[base+sizeof(input)]==0xa5);
+}
 }
 
 int main(int argc, char**) {
     using namespace services;
+    checked_records();
     Memory m;
     auto str = [&](size_t p) { return reinterpret_cast<char*>(&m.data.at(p)); };
     auto stops = [&](std::string_view reason, auto call) {
@@ -91,6 +154,8 @@ int main(int argc, char**) {
     q.rdi=UINT64_MAX-4;
     stops("invalid_sort_extent",sort);
     q.rsi=0;
+    check(sort()==97);
+    q.rsi=1;
     check(sort()==97);
 
     ScopedLibcRuntime runtime;

@@ -54,7 +54,7 @@ void sparse_maps(cpu::Engine& engine) {
     }
 
     ScopedVm vm;
-    ScopedDirect direct;
+    auto direct = ScopedDirect::large();
     engine.map(slot, page, 6);
     auto& memory = engine.memory();
     auto reserved = [&](auto start, auto size) { return vm.contains(start, size); };

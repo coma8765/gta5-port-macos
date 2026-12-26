@@ -65,9 +65,14 @@ class CheckedEngine;
 class CheckedMemory final : public GuestMemory {
     friend class CheckedEngine;
     Engine& engine;
-    struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
+    // Values 0 and 1 retain the existing one-byte checkpoint encoding.
+    enum GpuAccess : uint8_t { gpu_none, gpu_match_cpu, gpu_read_only };
+    struct Mapping { uint64_t start; unsigned flags; GpuAccess gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
+    // Unbacked texture pages are absent from both CPU backends. The AMM
+    // service owns this table and reinstalls it after checkpoint restore.
+    std::vector<PrtRange> prt;
     uint64_t immutable_end{};
     // Engine-local, direct-mapped instruction bytes. Keep tags contiguous
     // so invalidating every slot never touches the 64 KiB of text.
@@ -235,12 +240,47 @@ public:
         mappings.emplace(address + size, Mapping{address, flags});
     }
 
+    auto next_prt(uint64_t address) const {
+        return std::upper_bound(prt.begin(), prt.end(), address, [](uint64_t pos, const PrtRange& r) {
+            return pos < r.address + r.size;
+        });
+    }
+
+    static bool gpu_allowed(const Mapping& mapping, bool writable) {
+        return writable ? mapping.gpu == gpu_match_cpu && mapping.flags == 6 : mapping.gpu != gpu_none;
+    }
+
+    // A newly backed page takes precedence while a paused AMM transaction
+    // replaces an old sparse interval. Never bridge a real permission gap.
+    bool walk_gpu(uint64_t address, uint64_t end, bool writable, auto it, auto visit) const {
+        while (address < end) {
+            const bool backed = it != mappings.end() && it->second.start <= address;
+            auto stop = end;
+            if (backed) {
+                if (!gpu_allowed(it->second, writable))
+                    return false;
+                stop = std::min(stop, it->first);
+                ++it;
+            } else {
+                if (writable || prt.empty()) return false;
+                const auto hole = next_prt(address);
+                if (hole == prt.end() || hole->address > address) return false;
+                stop = std::min(stop, hole->address + hole->size);
+                if (it != mappings.end()) stop = std::min(stop, it->second.start);
+            }
+            visit(address, stop - address, backed);
+            address = stop;
+        }
+        return true;
+    }
+
     bool gpu_readable(uint64_t address, uint64_t size, bool writable = false) const {
         if (!size || size > UINT64_MAX - address) return false;
         const auto end = address + size;
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         span_stats.probe(true);
-        if (host_spans && gpu_grant.covers(address, end, writable ? 2 : 4)) {
+        if (host_spans && gpu_grant.covers(address, end, 4) &&
+            gpu_allowed(gpu_grant.mapping, writable)) {
             span_stats.hit(true);
             return true;
         }
@@ -249,7 +289,7 @@ public:
         // Never remember a failed lookup, a hole or a composite interval.
         if (span_pages) {
             if (const auto* grant = data_grant(address, end, 4)) {
-                const bool allowed = grant->mapping.gpu && (!writable || grant->mapping.flags == 6);
+                const bool allowed = gpu_allowed(grant->mapping, writable);
                 span_stats.hit(true);
                 if (!allowed) span_stats.denied();
                 return allowed;
@@ -257,20 +297,32 @@ public:
         }
 #endif
         const auto first = mappings.upper_bound(address);
-        for (auto it = first; address < end; ++it) {
-            if (it == mappings.end() || it->second.start > address || !it->second.gpu ||
-                (writable && it->second.flags != 6)) return false;
-            address = it->first;
-        }
+        if (!walk_gpu(address, end, writable, first, [](uint64_t, uint64_t, bool) {})) return false;
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
-        if (host_spans && end <= first->first) remember(end - size, first->first, first->second);
+        // Sparse reads may succeed with no backing or across several records.
+        if (host_spans && first != mappings.end() && first->second.start <= address && end <= first->first)
+            remember(address, first->first, first->second);
 #endif
         return true;
     }
 
-    void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags) {
+    bool read_prt(uc_engine* uc, uint64_t address, std::span<uint8_t> bytes) const {
+        if (prt.empty() || address >= prt.back().address + prt.back().size ||
+            bytes.size() > UINT64_MAX - address || address + bytes.size() <= prt.front().address) return false;
+        const auto first = next_prt(address);
+        if (first == prt.end() || first->address >= address + bytes.size() ||
+            !gpu_readable(address, bytes.size())) return false;
+        return walk_gpu(address, address + bytes.size(), false, mappings.upper_bound(address),
+                        [&](uint64_t pos, uint64_t size, bool backed) {
+            auto* dst = bytes.data() + (pos - address);
+            if (backed) check(uc_mem_read(uc, pos, dst, size));
+            else std::memset(dst, 0, size);
+        });
+    }
+
+    void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags, GpuAccess gpu) {
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
-        // Even unchanged ELF flags can promote a CPU-only interval to GPU.
+        // GPU rights may change even when CPU permissions are unchanged.
         clear_grants();
 #endif
         invalidate_text();
@@ -294,7 +346,7 @@ public:
         // Preserve the original CPU and GPU state of the two outer fragments.
         decltype(mappings) replacement;
         if (first->second.start < address) replacement.emplace(address, first->second);
-        replacement.emplace(end, Mapping{address, flags, true});
+        replacement.emplace(end, Mapping{address, flags, gpu});
         const auto tail = std::prev(last);
         if (tail->first > end)
             replacement.emplace(tail->first, Mapping{end, tail->second.flags, tail->second.gpu});
@@ -651,11 +703,12 @@ private:
             case 0x2c: return (op[prefix - 1] & 3) == 3; // VCVTTSD2SI
             case 0x14: return (op[prefix - 1] & 3) == 0; // VUNPCKLPS
             case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
+            case 0xda: case 0xde: case 0xea: case 0xee: return (op[prefix - 1] & 3) == 1; // VPMIN/MAXUB/SW
             case 0xf8: case 0xf9: case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBB/W/Q
             case 0x54: case 0x55: case 0x56:
                 return (op[prefix - 1] & 3) <= 1; // VAND, VANDN and VOR PS/PD
             case 0xe6: return (op[prefix - 1] & 3) == 2;
-            case 0x5a: return (op[prefix - 1] & 3) == 1;
+            case 0x5a: return (op[prefix - 1] & 3) <= 1; // VCVTPS2PD / VCVTPD2PS
             case 0x5c:
                 if ((op[prefix - 1] & 7) == 3) return true; // VSUBSD
                 if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
@@ -682,11 +735,15 @@ private:
             }
         case 2:
             switch (opcode) {
+            case 0x28: return (op[2] & 3) == 1; // VPMULDQ
             case 0x2c: case 0x2e: return (op[2] & 3) == 1; // VMASKMOVPS
-            case 0x00: case 0x0c: case 0x0d: case 0x13: case 0x16: case 0x18: case 0x19: case 0x1a: case 0x29: case 0x2b:
+            case 0x8c: case 0x8e: return (op[2] & 0x83) == 1; // VPMASKMOVD
+            case 0x00: case 0x0c: case 0x0d: case 0x0e: case 0x0f: case 0x13: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x29: case 0x2b:
             case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
             case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
-            case 0x36: case 0x37: case 0x3b: case 0x3e: case 0x3f: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x5a: case 0x78: case 0x79:
+            case 0x02: case 0x40: // VPHADDD / VPMULLD
+            case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d: case 0x3e: case 0x3f:
+            case 0x36: case 0x37: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x5a: case 0x78: case 0x79:
             case 0x98: case 0x9a: case 0x9c: case 0x9e:
             case 0xa8: case 0xaa: case 0xac: case 0xae:
             case 0xb8: case 0xba: case 0xbc: case 0xbe:
@@ -698,7 +755,8 @@ private:
                 return false;
             }
         case 3:
-            return opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
+            return opcode == 0x06 || opcode == 0x46 || // VPERM2F128 / VPERM2I128
+                   opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
                    opcode == 0x18 || opcode == 0x19 || opcode == 0x1d || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
                    opcode == 0x17 || opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
         default:
@@ -1254,16 +1312,47 @@ private:
 #endif
     }
 
-public:
-    void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
+private:
+    void protect_pages(uint64_t address, uint64_t size, unsigned flags, CheckedMemory::GpuAccess gpu) {
         finish_gpu_writes();
-        checked.protect_data(engine.get(), address, size, flags);
+        checked.protect_data(engine.get(), address, size, flags, gpu);
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
 #ifdef PS5_FEXCORE
         if (executor) executor->invalidate_jump_pages();
         if (shared_memory) shared_memory->protect(address, size, flags);
+#endif
+    }
+
+public:
+    void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
+        protect_pages(address, size, flags, CheckedMemory::gpu_match_cpu);
+    }
+
+    void protect_gpu_readonly(uint64_t address, uint64_t size) override {
+        protect_pages(address, size, 6, CheckedMemory::gpu_read_only);
+    }
+
+    void set_prt_ranges(std::span<const PrtRange> ranges) override {
+        constexpr uint64_t limit = 0xfc00000000ULL, page = 16 * 1024;
+        if (ranges.size() > 65536) throw std::invalid_argument("invalid_prt_range");
+        uint64_t previous{};
+        for (const auto& [address, size] : ranges) {
+            const auto it = checked.mappings.upper_bound(address);
+            if (!address || !size || (address | size) % page || address < previous ||
+                address >= limit || size > limit - address ||
+                (it != checked.mappings.end() && it->second.start < address + size))
+                throw std::invalid_argument("invalid_prt_range");
+            previous = address + size;
+        }
+        std::vector<PrtRange> replacement(ranges.begin(), ranges.end());
+        checked.prt.swap(replacement);
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        checked.clear_grants();
+#endif
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
 #endif
     }
 
@@ -1319,6 +1408,7 @@ public:
     void read(uint64_t address, std::span<uint8_t> bytes) override {
         synchronize(address, bytes.size());
         if (bytes.empty() || checked.read_cached_text(address, bytes)) return;
+        if (checked.read_prt(engine.get(), address, bytes)) return;
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         // Resolve only after synchronization. Host reads, even of a virtual
         // ticket, must observe publication or the sticky retirement failure.

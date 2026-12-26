@@ -59,6 +59,34 @@ int main() {
         check(false);
     };
     stops(fixture("7 8","%u %n"),"unsupported_scan_format");
+    // A guest pointer occupies eight bytes even when its value fits in one.
+    check(scan(" 0x1234abCd56789012","%p")==1 && m.word(1120)==0x56789012 &&
+          m.word(1124)==0x1234abcd && m.data[1119]==0xa5 && m.data[1128]==0xa5);
+    check(scan("0X0/FFFFFFFFFFFFFFFF","%p/%p")==2 && !m.word(1120) && !m.word(1124) &&
+          m.word(1136)==UINT32_MAX && m.word(1140)==UINT32_MAX);
+    check(scan("  0XfEabcd","%4p%2p%c")==3 && m.word(1120)==0xfe &&
+          m.word(1136)==0xab && m.data[1152]=='c');
+    check(scan("0xAF99 1 2 3 123456789","%*4p%p%u%u%u%p")==5 &&
+          m.word(1120)==0x99 && m.word(1184)==0x23456789 && m.word(1188)==1);
+    check(scan("","%p")==UINT32_MAX && scan("!","%p")==0 && m.data[1120]==0xa5);
+    check(scan("-0x1 +a","%p%p")==2 && m.word(1120)==UINT32_MAX &&
+          m.word(1124)==UINT32_MAX && m.word(1136)==10 && !m.word(1140));
+    check(scan("0x","%p")==UINT32_MAX && scan("0X7","%2p")==UINT32_MAX);
+    check(scan("+0x","%p")==0 && scan("0xg","%p")==0 && scan("(nil)","%p")==0);
+    check(scan("1 ?","%p%p")==1 && m.word(1120)==1 && !m.word(1124) && m.data[1136]==0xa5);
+    stops(fixture("7 0x10000000000000000","%u%p"),"scan_integer_overflow");
+    stops(fixture("7 8","%p%n"),"unsupported_scan_format");
+    stops(fixture("7 8","%p%lp"),"unsupported_scan_format");
+    stops(fixture("7 8","%p%hp"),"unsupported_scan_format");
+    auto pointers=fixture("abcdef1234567890 0xf","%p%p");
+    pointers.rcx=4000;
+    stops(pointers,"scan_write_denied");
+    pointers.rcx=m.data.size()-7;
+    stops(pointers,"scan_read_denied");
+    pointers.rcx=UINT64_MAX-6;
+    stops(pointers,"scan_read_denied");
+    pointers.rcx=m.data.size()-8;
+    check(scoped_sscanf(m,pointers)==2 && m.word(pointers.rcx)==15 && !m.word(pointers.rcx+4));
     check(scan("7 hi","%u %s")==2 && m.word(1120)==7 &&
           !std::memcmp(m.data.data()+1136,"hi",3) && m.data[1139]==0xa5);
     check(scan(" \tred\r\nfox:9 rest","%*s%s%c")==2 &&

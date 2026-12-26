@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "scoped_append.hpp"
 #include <optional>
 
 namespace ps5::runtime::live_profile {
@@ -226,7 +227,7 @@ public:
 // Cb/src/Registers.cpp and Command/src/Packet.cpp WriteRegisters snapshot
 // SH pairs before writing consecutive runs. Bound the entire staged packet
 // group by the in-place allocator budget.
-inline uint64_t scoped_sh_pairs(cpu::Engine& engine, const cpu::Registers& r) {
+inline uint64_t scoped_sh_pairs(cpu::Engine& engine, const cpu::Registers& r, ScopedStackBounds stack) {
     const auto count = uint32_t(r.rdx);
     if (!count) {
         std::array<uint8_t, 8> cursor{};
@@ -252,7 +253,11 @@ inline uint64_t scoped_sh_pairs(cpu::Engine& engine, const cpu::Registers& r) {
         } while (i < count && (pairs[i * 2] & 0xffff) == first + words.size() - at - 2);
         words[at] = 0xc0007600u | (uint32_t(words.size() - at - 2) << 16);
     }
-    return append_agc_packet(engine, r.rdi, words, 0);
+    return scoped_append(engine, r, words, stack);
+}
+
+inline uint64_t scoped_sh_pairs(cpu::Engine& engine, const cpu::Registers& r) {
+    return scoped_sh_pairs(engine, r, {});
 }
 
 inline uint64_t scoped_instances(cpu::Engine& engine, const cpu::Registers& r) {

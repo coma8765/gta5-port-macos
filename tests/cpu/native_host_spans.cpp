@@ -111,6 +111,58 @@ Result trial(bool native, bool gpu_pages, const char* setting) {
     check(get(mid)==23 && mem.write(mid,Word{}) == protected_access,"privileged write granted guest");
     snapshot(base,3*unit);
 
+    // Sparse holes are GPU-readable zeroes, never CPU mappings. Start above
+    // the final mapping so the sparse lookup also has no backed successor.
+    {
+        constexpr auto at = base+8*unit, last = at+unit-8;
+        constexpr Word data{1,2,3,4,5,6,7,8};
+        auto read = [&](uint64_t addr) {
+            Word bytes{};
+            bytes.fill(0xff);
+            e->read(addr,bytes);
+            return bytes;
+        };
+        auto reject = [&](uint64_t addr) {
+            const GpuWriteRange target{addr,8};
+            check(!e->gpu_writable(addr,8) && !e->defer_gpu_writes({&target,1},[] {}),
+                  "unauthorized GPU write");
+        };
+        e->set_prt_ranges(std::array{PrtRange{at-unit,3*unit}});
+        const auto cold = hits();
+        check(e->gpu_readable(at,unit) && read(at)==Word{} && hits()==cold &&
+              !e->gpu_readable(at+2*unit-4,8),"unbacked sparse tail");
+        reject(at);
+        denied(at,unmapped);
+
+        // New backing must shadow the old sparse interval immediately.
+        e->map(at,unit,6);
+        put(at,17);
+        check(!e->gpu_readable(at,8) && !e->gpu_readable(at-4,8),"sparse CPU-only leak");
+        e->protect_data(at,unit,6);
+        repeat([&] { check(e->gpu_writable(at,unit),"missing GPU write grant"); });
+        e->protect_gpu_readonly(at,unit);
+        reject(at);
+        repeat([&] { store(true,[&] { check(mem.write(at,data)==ok,"CPU write rejected"); }); });
+        check(mem.write(last,data)==ok && e->gpu_readable(at,unit),"GPU read-only grant");
+        check(read(at)==data && read(last)==data,"warm sparse copy skipped backing");
+        cached_denial([&] { return e->gpu_writable(at,8); });
+        reject(at);
+
+        denied(at-4,unmapped);
+        denied(last+4,unmapped);
+        const auto warm = hits();
+        check(e->gpu_readable(at-4,unit+8) && read(at-4)==Word{0,0,0,0,1,2,3,4} &&
+              read(last+4)==Word{5,6,7,8} && hits()==warm,"sparse boundary or partial CPU store");
+        e->protect_data(at,unit,6);
+        check(e->gpu_writable(at,unit),"same-flags GPU promotion");
+        reject(last+4);
+        e->unmap_data(at,unit);
+        check(read(at)==Word{},"stale backing after unmap");
+        reject(at);
+        e->set_prt_ranges({});
+        check(!e->gpu_readable(at,1),"stale sparse grant");
+    }
+
     // Valid bytes in a hooked tail do not authorize the rest of its host page.
     store(false,[&] { put(tail+3,31); });
     denied(tail+4,unmapped);

@@ -75,6 +75,16 @@ int main() try {
     check(!video.record_flip(*engine, flip, {}) && !video.record_wait(*engine, flip));
     const auto handle = call(open, {.rdi = 255});
     check(handle == 1);
+    {
+        constexpr auto frame = slot + 0x8000, start = frame + 24, acb = frame + 64;
+        engine->map(frame, 0x4000, 6);
+        store(acb, std::array<uint64_t, 7>{start, start + 16, start, start + 16, 0x401000});
+        const cpu::Registers wait{.rsp=frame, .rdi=acb, .rsi=handle, .rdx=2};
+        check(video.record_wait(*engine, wait, {frame, frame + 0x4000}) == start);
+        std::array<uint8_t, 16> bytes{};
+        engine->read(start, bytes);
+        check(std::bit_cast<std::array<uint32_t, 4>>(bytes) == std::array<uint32_t, 4>{0xc0021018, 1, 2, 0});
+    }
     check(video.record_flip(*engine, flip, {}) == words && video.record_wait(*engine, flip) == words + 24);
     const std::array<uint32_t, 10> packets{0xc004105c, 1, 2, 3, 0x9abcdef0, 0x12345678,
                                            0xc0021018, 1, 2, 0};
