@@ -560,7 +560,7 @@ class Snapshotter {
         if (!base || base % 4) return missing(base, layout.words*4);
         const auto raw = fetch(base, layout.words*4);
         if (raw.empty()) return;
-        std::array<Word,128> table{};
+        std::array<Word,gpu::indexed_pixel_eud_words> table{};
         std::memcpy(table.data(), raw.data(), raw.size());
         for (auto offset : layout.buffers) {
             const auto d = Words(table).subspan(offset,4);

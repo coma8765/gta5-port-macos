@@ -142,7 +142,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             module.memory_offset_dword == slots.size() && module.shader_data_dwords == slots.size() + tail &&
             payload.size() == module.shader_data_dwords * 4 &&
             module.push_constants.size() <= (mesh_pixel ? 104u : vertex ? 124u : 128u), "invalid_indexed_push_layout");
-    std::array<bool, 32+128> available{};
+    std::array<bool, 32+indexed_pixel_eud_words> available{};
     for (size_t i = 0; i < slots.size(); ++i) {
         const auto slot = slots[i];
         require(slot < users.words.size() && (!i || slots[i-1] < slot) &&
@@ -156,14 +156,14 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     // Direct shader words and the relocated extended table occupy separate
     // banks. An extended descriptor may only start at a declared Sharp slot.
     using Role = CompiledBindingRole;
-    std::array<Word,32+128> words{};
+    std::array<Word,32+indexed_pixel_eud_words> words{};
     std::ranges::copy(users.words,words.begin());
-    std::array<std::optional<Role>,32+128> declared{};
+    std::array<std::optional<Role>,32+indexed_pixel_eud_words> declared{};
     if (layout) {
         const auto p = layout->pointer;
         require(p < 31 && p+2 <= users.words.size() && available[p] && available[p+1] &&
-                layout->words && layout->words <= 128, "invalid_indexed_pixel_layout");
-        std::array<bool,32+128> occupied{};
+                layout->words && layout->words <= indexed_pixel_eud_words, "invalid_indexed_pixel_layout");
+        std::array<bool,32+indexed_pixel_eud_words> occupied{};
         occupied[p] = occupied[p+1] = true;
         auto mark = [&](const auto& offsets, Role role, bool extended) {
             const size_t count = extended ? layout->words : users.words.size();

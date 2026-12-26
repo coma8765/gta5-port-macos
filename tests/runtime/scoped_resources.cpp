@@ -987,6 +987,15 @@ int main() try {
         check(layout && layout->pointer == 28 && layout->words == 28);
         check(layout->images == std::vector<gpu::Word>{0,8});
         check(layout->buffers == std::vector<gpu::Word>{16,20,24});
+        auto large = h;
+        put(large,user+40,uint16_t{256});
+        put(large,images+2,uint16_t{280});
+        const auto edge = gpu::indexed_pixel_layout(address,large);
+        check(edge && edge->images.back() == 248);
+        put(large,images+2,uint16_t{281});
+        check(!gpu::indexed_pixel_layout(address,large));
+        put(large,user+40,uint16_t{257});
+        check(!gpu::indexed_pixel_layout(address,large));
         auto mixed = h;
         put(mixed, images, uint16_t{4});
         put(mixed, buffers, uint16_t{0x8000});

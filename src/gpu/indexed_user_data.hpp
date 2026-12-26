@@ -3,6 +3,8 @@
 #include "gpu/commands.hpp"
 
 namespace ps5::gpu {
+// Cap the copied pixel table at one KiB. Compute has separate fixed-size scratch.
+inline constexpr Word indexed_pixel_eud_words = 256;
 struct IndexedDescriptorLayout {
     Word pointer, words; // User SGPR pair index and extended user-data size in dwords.
     std::vector<Word> buffers, images, samplers; // Dword offsets within extended user data.
@@ -48,12 +50,12 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     if (!user || read(*user+42,2) || read(*user+44,2) != 11) return {};
     const Word words = Word(read(*user+40,2));
     const auto direct = section(*user,22,2);
-    if ((!compute && !words) || words > 128 || !direct) return {};
+    if ((!compute && !words) || words > (compute ? 128u : indexed_pixel_eud_words) || !direct) return {};
     const Word pointer = Word(read(*direct+5*2,2));
     // Direct-only compute headers declare no EUD and mark its SGPR absent.
     if (words ? (pointer >= 31 || (compute && pointer % 2)) : pointer != 0xffff) return {};
     IndexedDescriptorLayout result{pointer,words,{},{},{}};
-    std::array<bool,32+128> occupied{};
+    std::array<bool,32+indexed_pixel_eud_words> occupied{};
     if (words) occupied[pointer] = occupied[pointer+1] = true;
     for (size_t kind = 0; kind < 4; ++kind) {
         const auto count = read(*user+46+kind*2,2);
