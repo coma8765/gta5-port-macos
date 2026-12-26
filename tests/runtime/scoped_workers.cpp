@@ -149,9 +149,12 @@ int main() try {
         close(fd);
         check(unlink(path) == 0, "reserve fresh checkpoint path");
         struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
-        auto visit = [&](auto& ar) { ar(schedule, workers); };
-        checkpoint::Archive{}.save(path, {}, visit);
         const auto pc = queues ? parent_pc + 1 : parent_pc;
+        auto visit = [&](auto& ar) {
+            ar(schedule, workers);
+            if (queues && ar.loading()) schedule.restore_queue_waits({}, pc);
+        };
+        checkpoint::Archive{}.save(path, {}, visit);
         const auto first_try = schedule.next(traps, nullptr, queues, pc);
         check(first_try.thread == parent && first_try.exit.trap_pc == pc, "wrong parked call");
         schedule.validate(caller);
@@ -286,24 +289,40 @@ int main() try {
         return schedule.next(traps, cancel, &queues, wait_pc);
     };
     using Clock = std::chrono::steady_clock;
+    // Legacy positive waits never owned timers. Neither a parked call
+    // nor a selected retry may be treated as a completed timed wait.
+    schedule.park(idle, 44);
+    expect([&] { schedule.restore_queue_waits({}, wait_pc); }, "checkpoint_missing_equeue_deadline");
+    schedule.wake();
+    const auto legacy = wait_next();
+    check(!schedule.resuming_queue_timer(), "generic retry treated as timeout");
+    expect([&] { schedule.restore_queue_waits(legacy, wait_pc); }, "checkpoint_missing_equeue_deadline");
     schedule.sleep_until_ready(idle, 45, Clock::now() + std::chrono::seconds(5));
     check_retry(45, &queues);
     expect([&] { wait_next(&stop); }, "cancelled");
+    std::optional<runtime::Event> selected_wait = wait_next();
+    check(schedule.resuming_queue_timer(), "selected timer lost provenance");
+    schedule.save_queue_wait(selected_wait);
+    check(!selected_wait && !session.has_runnable(), "selected timer still runnable");
+    check_retry(45, &queues);
     auto ready = wait_next();
     schedule.validate(45);
-    check(!queues.dispatch(ops[7], memory, ready.exit.state, schedule.resuming()) &&
+    check(!queues.dispatch(ops[7], memory, ready.exit.state, schedule.resuming_queue_timer()) &&
           !queues.can_resume(handle), "timed wait missed event");
     schedule.sleep_until_ready(idle, 46, Clock::now());
     check_retry(46, &queues);
+    selected_wait = wait_next();
+    schedule.save_queue_wait(selected_wait);
+    check_retry(46, &queues);
     auto expired = wait_next();
     schedule.validate(46);
-    check(queues.dispatch(ops[7], memory, expired.exit.state, schedule.resuming()) == 0x8002003cu &&
+    check(queues.dispatch(ops[7], memory, expired.exit.state, schedule.resuming_queue_timer()) == 0x8002003cu &&
           uint32_t(read(data + 456)) == 0, "timed wait did not expire");
     schedule.sleep_until_ready(idle, 47, Clock::now() + std::chrono::seconds(5));
     check(!queues.dispatch(ops[1], memory, {.rdi = handle}), "destroy queue");
     auto closed = wait_next();
     schedule.validate(47);
-    check(queues.dispatch(ops[7], memory, closed.exit.state, schedule.resuming()) == 0x80020009u,
+    check(queues.dispatch(ops[7], memory, closed.exit.state, schedule.resuming_queue_timer()) == 0x80020009u,
           "timed wait missed queue deletion");
     schedule.park(resumed, 43);
     expect([&] { schedule.next(traps); }, "scoped_workers_blocked");

@@ -52,6 +52,7 @@ class ScopedSchedule {
     std::multimap<Clock::time_point, Pending> timers;
     size_t retries{};
     std::optional<uint64_t> saved_caller;
+    bool selected_queue_timer{};
 public:
     ScopedSchedule(Session& s, services::FallbackKernel& k, ScopedWorkers::Worker main,
                    const ScopedCallbacks& initial, uint64_t error_slot) : session(s), kernel(k) {
@@ -143,10 +144,39 @@ public:
             return matches(p.event.exit.trap_pc);
         });
     }
-    bool resuming() const { return saved_caller.has_value(); }
+    bool resuming_queue_timer() const { return selected_queue_timer; }
+
+    // Older saves parked finite waits on generic retries without recording a
+    // deadline. A selected generic retry also had a saved caller. Neither
+    // case proves expiry, so require an earlier checkpoint in those cases.
+    void restore_queue_waits(const std::optional<Event>& pending, uint64_t pc) {
+        selected_queue_timer = false;
+        auto finite = [pc](const Event& e) {
+            return e.exit.trap_pc == pc && e.exit.state.r8;
+        };
+        for (const auto* queue : {&waiting, &sleeping, &queue_waits})
+            for (const auto& p : *queue)
+                if (finite(p.event)) throw std::runtime_error("checkpoint_missing_equeue_deadline");
+        if (pending && finite(*pending) && saved_caller)
+            throw std::runtime_error("checkpoint_missing_equeue_deadline");
+    }
+
+    // A before-import save can intervene between selection and dispatch.
+    // Put a selected wait first among due timers, preserving its provenance
+    // without changing the archive format or the guest's register state.
+    void save_queue_wait(std::optional<Event>& pending) {
+        if (!pending || !selected_queue_timer) return;
+        session.retire(pending->thread);
+        timers.emplace_hint(timers.begin(), Clock::time_point{}, Pending{std::move(*pending), *saved_caller});
+        pending.reset();
+        saved_caller.reset();
+        selected_queue_timer = false;
+    }
+
     Event next(std::span<const Trap> traps, const std::atomic_bool* interrupted = nullptr,
                const services::ScopedEqueue* queues = nullptr, uint64_t wait_pc = 0) {
         saved_caller.reset();
+        selected_queue_timer = false;
         while (!timers.empty()) {
             if (interrupted && *interrupted) throw std::runtime_error("cancelled");
             const auto now = Clock::now();
@@ -163,6 +193,8 @@ public:
                 timers.erase(first);
                 session.enqueue(pending.event.thread);
                 saved_caller = pending.caller;
+                selected_queue_timer = queues && pending.event.exit.trap_pc == wait_pc &&
+                    pending.event.exit.state.r8;
                 return std::move(pending.event);
             }
             if (retries || session.has_runnable()) break;

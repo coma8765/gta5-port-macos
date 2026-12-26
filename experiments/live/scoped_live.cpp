@@ -317,10 +317,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto state = [&](checkpoint::Archive& ar) {
         engine.checkpoint_state(ar);
         ar.resume_clock();
+        if (!ar.loading()) schedule.save_queue_wait(pending);
         ar(progress, pending, initialized, workers, schedule, recent, dispatch_window,
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
+        if (ar.loading()) schedule.restore_queue_waits(pending, equeue_wait_trap);
         history.checkpoint(ar, options.shader_store != nullptr, progress.serials[0],
                            progress.retired_submissions, waiting.has_value(), [&] {
             if (options.gpu_directory)
@@ -1062,7 +1064,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = scoped_setjmp(engine, thread, regs, progress.caller);
                 } else value = fallback_dispatch(kernel, engine.memory(), pc, b, regs,
                     &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot,
-                    pc == equeue_wait_trap && regs.r8 && schedule.resuming());
+                    schedule.resuming_queue_timer());
                 // Both AMPR completions and user events originate in the fallback providers.
                 schedule.notify_queues(queues);
                 ++progress.fallback_calls;
