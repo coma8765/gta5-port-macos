@@ -1,4 +1,4 @@
-#include "../../src/cpu/fex_memory.hpp"
+#include "../../src/cpu/arm_native.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string_view>
 
+using ps5::cpu::arm_native::WindowCache;
 using ps5::cpu::FexMemory;
 using ps5::cpu::GpuWriteRange;
 
@@ -86,6 +87,32 @@ void revocation() {
     check(!a.access<true>(*engine, base, 1), "owner replacement");
 }
 
+void indexed_windows() {
+    FexMemory m;
+    WindowCache cache;
+    constexpr auto conflict = base + 128*page;
+    auto* a = m.map(base, 2*page, 6);
+    auto* b = m.map(conflict, page, 4);
+    check(&cache.select(base) == &cache.select(base+page-1) &&
+          &cache.select(base) == &cache.select(conflict), "page index");
+    for (unsigned j = 1; j < 128; ++j)
+        check(&cache.select(base) != &cache.select(base+j*page), "short index period");
+    auto read = [&](uint64_t addr) { return cache.select(addr).access<false>(m, addr, 8); };
+    auto write = [&](uint64_t addr) { return cache.select(addr).access<true>(m, addr, 8); };
+    check(write(base) == a && !write(conflict) && read(conflict) == b &&
+          write(base) == a && !read(conflict+page-7), "collision or bounds");
+    check(write(base+page) == a+page && write(base+page-4) == a+page-4, "alias warmup");
+    m.protect(base+page, page, 4);
+    check(!write(base+page) && !write(base+page-4) && read(base+page-4) == a+page-4,
+          "cross-page revocation");
+    m.fence_gpu_pages(std::array<GpuWriteRange, 1>{{{base+3, 1}}});
+    check(!read(base) && read(conflict) == b && !write(base), "fenced collision");
+    m.release_gpu_pages();
+    check(write(base) == a, "released collision");
+    m.discard_unpublished(base, 2*page);
+    check(!read(base) && !read(base+page) && read(conflict) == b, "stale cache");
+}
+
 void differential() {
     FexMemory m;
     FexMemory::Window w;
@@ -155,14 +182,68 @@ void measure(unsigned size) {
     std::printf("%u KiB, median ns/dependent load, host %.3f, checked %.3f, window %.3f\n",
                 size / 1024, samples[0][4], samples[1][4], samples[2][4]);
 }
+
+// Shared data and instruction order for all three index schemes. Each
+// node lives in a separate allocation, so a collision forces a refill.
+template<unsigned Mode>
+[[gnu::noinline]] uint64_t indexed_chase(FexMemory& m, uint64_t addr, unsigned n) {
+    WindowCache page_cache;
+    std::array<FexMemory::Window, Mode == 0 ? 8 : 128> other;
+    for (unsigned j = 0; j < n; ++j) {
+        FexMemory::Window& entry = [&]() -> FexMemory::Window& {
+            if constexpr (Mode == 0) return other[(addr >> 16) & 7];
+            if constexpr (Mode == 1) return page_cache.select(addr);
+            return other[((addr >> 12) ^ (addr >> 20)) & 127];
+        }();
+        const auto* p = entry.access<false>(m, addr, 8);
+        check(p != nullptr, "index chase access");
+        std::memcpy(&addr, p, 8);
+    }
+    return addr;
+}
+
+void measure_index(const char* label, unsigned stride) {
+    // Eight distinct pages. Stride 16 is hot in all indexes. Strides
+    // 1, 256 and 257 cause old, page and folded conflicts respectively.
+    FexMemory memory;
+    std::array<uint64_t, 8> order;
+    for (unsigned j = 0; j < order.size(); ++j) order[j] = base + j*stride*page;
+    std::shuffle(order.begin(), order.end(), std::mt19937(445));
+    for (unsigned j = 0; j < order.size(); ++j) {
+        auto* p = memory.map(order[j], page, 6);
+        std::memcpy(p, &order[(j+1)%order.size()], 8);
+    }
+    constexpr std::array run{indexed_chase<0>, indexed_chase<1>, indexed_chase<2>};
+    constexpr unsigned n = 500009;
+    std::array<std::array<double, 9>, 3> samples;
+    using Clock = std::chrono::steady_clock;
+    for (unsigned round = 0; round < 10; ++round) {
+        for (unsigned k = 0; k < run.size(); ++k) {
+            const auto i = (k+round)%run.size();
+            const auto begin = Clock::now();
+            auto result = run[i](memory, order[round%order.size()], n);
+            const auto elapsed = std::chrono::duration<double, std::nano>(Clock::now()-begin);
+            check(result == order[(round+n)%order.size()], "index chase mismatch");
+            if (round) samples[i][round-1] = elapsed.count()/n;
+        }
+    }
+    for (auto& row : samples) std::sort(row.begin(), row.end());
+    std::printf("%s median ns/dependent load, old %.3f, page %.3f, folded %.3f\n",
+                label, samples[0][4], samples[1][4], samples[2][4]);
+}
 }
 
 int main(int argc, char** argv) {
     boundaries();
     revocation();
     differential();
+    indexed_windows();
     if (argc == 2 && std::string_view(argv[1]) == "--benchmark") {
         measure(32768);
         measure(4 * 1024 * 1024);
+        measure_index("locality", 16);
+        measure_index("adjacent pages", 1);
+        measure_index("page conflict", 256);
+        measure_index("fold conflict", 257);
     }
 }
