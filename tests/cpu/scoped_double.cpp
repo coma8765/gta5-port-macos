@@ -12,7 +12,7 @@ using namespace ps5::cpu;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t code = 0x190000, data = code + 8192, end = data + 4096;
+constexpr uint64_t code = 0x190000, data = code + 32768, end = data + 4096;
 using Lanes = std::array<uint64_t, 4>;
 using Bytes = std::array<uint8_t, 32>;
 constexpr auto bits(double x) { return std::bit_cast<uint64_t>(x); }
@@ -181,34 +181,38 @@ struct Cases {
         const Floats lhs{0xc0000000,neg,inf,0x7fc12345,neg,0x3f800000,neg|1,inf};
         const Floats rhs{0xbf800000,0,inf,0,0,0x40000000,neg,neg|inf};
         const auto a=std::bit_cast<Lanes>(lhs), b=std::bit_cast<Lanes>(rhs);
-        const Floats less{all,0,0,0,0,all,0,0}, equal{0,all,all,0,all,0,all,0};
+        // Predicate truth table, indexed by the low four immediate bits.
+        // Each bit represents one relation. DAZ makes lane 6 equal to -0.
+        constexpr uint8_t lt=1, eq=2, gt=4, un=8;
+        constexpr std::array<uint8_t,8> relations{lt,eq,eq,un,eq,lt,eq,gt};
+        constexpr std::array<uint8_t,16> masks{
+            eq,lt,lt|eq,un, lt|gt|un,eq|gt|un,gt|un,lt|eq|gt,
+            eq|un,lt|un,lt|eq|un,0, lt|gt,eq|gt,gt,lt|eq|gt|un};
+        auto signaling=lhs;
+        signaling[3]=0x7f800001;
         for (bool wide : {false,true}) {
             const auto vex=uint8_t(wide ? 0xfc : 0xf8);
-            auto masks=[&](Floats m) {
-                if (!wide) for (unsigned i=4;i<8;++i) m[i]=0;
-                return std::bit_cast<Lanes>(m);
-            };
-            auto le=less, unequal=equal;
-            for (size_t i=0;i<8;++i) {
-                le[i]|=equal[i];
-                unequal[i]=~equal[i];
-            }
-            // Quiet LT/LE and signaling LT/LE return the same masks. Only
-            // signaling predicates raise IE on a quiet NaN in an active lane.
-            for (uint8_t predicate : {0,1,2,4,17,18}) {
-                const auto expected=masks(predicate==0 ? equal : predicate==4 ? unequal :
-                                          predicate==1 || predicate==17 ? less : le);
-                const auto flags=predicate==1 || predicate==2 ? 1u : 0u;
+            for (uint8_t predicate=0; predicate<32; ++predicate) {
+                Floats lanes{};
+                for (size_t i=0;i<(wide ? 8u : 4u);++i)
+                    if (masks[predicate&15] & relations[i]) lanes[i]=all;
+                const auto expected=std::bit_cast<Lanes>(lanes);
+                // The second group reverses quiet vs signaling behavior.
+                const auto flags=((0x99996666u >> predicate)&1u);
                 probe({0xc5,vex,0xc2,0xc1,predicate},a,b,scoped|4,expected,flags);
                 probe({0xc5,vex,0xc2,0x06,uint8_t(predicate|0xe0)},a,b,scoped,expected,flags,
                       UINT64_MAX,3,{},wide ? 32 : 16);
+                probe({0xc5,vex,0xc2,0xc1,predicate},std::bit_cast<Lanes>(signaling),b,scoped,expected,1);
             }
-            auto signaling=lhs;
-            signaling[3]=0x7f800001;
-            probe({0xc5,vex,0xc2,0xc1,17},std::bit_cast<Lanes>(signaling),b,scoped,masks(less),1);
-            probe({0xc5,vex,0xc2,0x06,17},a,b,scoped,a,0,UINT64_MAX,0,"read_unmapped");
-            probe({0xc5,vex,0xc2,0xc1,3},a,b,scoped,a,0,UINT64_MAX,0,"unsupported_packed_float");
+            probe({0xc5,vex,0xc2,0x06,5},a,b,scoped,a,0,UINT64_MAX,3,"read_unmapped",wide ? 32 : 16,true);
         }
+        // VCMPNLTPS with RIP-relative addressing includes the final immediate in next RIP.
+        std::vector<uint8_t> nlt{0xc5,0xf8,0xc2,0x05};
+        const auto offset=std::bit_cast<std::array<uint8_t,4>>(uint32_t(data+32-(next+13+9)));
+        nlt.insert(nlt.end(),offset.begin(),offset.end());
+        nlt.push_back(5);
+        probe(nlt,a,b,scoped,std::bit_cast<Lanes>(Floats{0,all,all,all}),1);
+        const Floats less{all,0,0,0,0,all,0,0};
         auto denormal=less;
         denormal[6]=all;
         probe({0xc5,0xfc,0xc2,0xc1,17},a,b,0x1f80,std::bit_cast<Lanes>(denormal),2);
@@ -277,10 +281,21 @@ struct Cases {
 }
 
 int main(int argc, char** argv) try {
-    auto cpu = argc == 2 && std::string_view(argv[1]) == "--fex" ? fexcore() : unicorn();
+    auto make_cpu = [&] {
+        auto cpu = argc == 2 && std::string_view(argv[1]) == "--fex" ? fexcore() : unicorn();
+        cpu->map(code, data-code, 5);
+        cpu->map(data, 4096, 6);
+        return cpu;
+    };
+    {
+        auto strict = make_cpu();
+        Cases defaults{*strict};
+        for (uint8_t selector : {3,5})
+            defaults.probe({0xc5,0xfc,0xc2,0xc1,selector},{},{},0x1f80,{},0,
+                           UINT64_MAX,0,"unsupported_packed_float");
+    }
+    auto cpu = make_cpu();
     enable_scoped_vdivss(*cpu);
-    cpu->map(code, 8192, 5);
-    cpu->map(data, 4096, 6);
     Cases cases{*cpu};
     cases.arithmetic();
     cases.truncate();
