@@ -355,6 +355,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VPMOVSX* and VPMOVZX* share the low opcode nibble and exact source widths.
     const bool widen = map == 2 && pp == 1 && (opcode & 0xe0) == 0x20 && (opcode & 15) <= 5;
     const bool horizontal = map == 1 && (pp == 1 || pp == 3) && opcode == 0x7c;
+    const bool permute_halves = map == 3 && (opcode == 0x06 || opcode == 0x46);
+    if (permute_halves && (pp != 1 || w || !wide)) return {};
     const bool lane_permute = map == 2 && (opcode == 0x0c || opcode == 0x0d);
     if (lane_permute && (pp != 1 || w)) return {};
     const bool truncate_sd = scoped_vdivss && map == 1 && pp == 3 && opcode == 0x2c;
@@ -418,7 +420,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode == 0x2c || opcode == 0x2e || (!w && (opcode == 0x8c || opcode == 0x8e)));
     if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
     if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
-        !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !truncate_sd && !scoped_convert &&
+        !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !truncate_sd && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
@@ -485,7 +487,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 4;
     } else if (or_ps) {
         kind = Kind::bit_or;
-    } else if (reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute) {
+    } else if (reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
         kind = Kind::load;
     } else if (scalar_binary || scalar_double) {
         kind = Kind::float_lanes;
@@ -650,7 +652,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool immediate = to_half || (float_binary && opcode == 0xc2) || extract_small || (kind == Kind::insert && !scoped_convert) || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words ||
-                           shuffle_pd || insert_ps || insert_half || mix_ps;
+                           shuffle_pd || insert_ps || insert_half || permute_halves || mix_ps;
     const unsigned size = prefix + 2 + sib + displacement + immediate;
     // Invalid translations may first report just the prefix and opcode.
     // Let the invalid-instruction path fetch the full operand exactly once.
@@ -803,7 +805,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (scalar_memory_move || to_half || from_half || lane_permute || (horizontal && pp == 3)) {
+            if (scalar_memory_move || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -841,6 +843,21 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const auto original = status;
         value[0] = detail::dword_to_binary32(rhs[0], status);
         if (!commit_scalar(value.data(), status, original)) return {};
+        return {next};
+    }
+    if (permute_halves) {
+        // VPERM2F128 and VPERM2I128 share bitwise routing. Each nibble
+        // selects a source and half, or zeros the result via bit 3.
+        // The full m256 operand is checked even when both halves are zeroed.
+        Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        for (unsigned half = 0; half < 2; ++half) {
+            const unsigned control = selector >> (4 * half);
+            if (control & 8) continue;
+            const auto& source = (control & 2) ? rhs : left;
+            std::copy_n(source.begin() + 4 * (control & 1), 4, value.begin() + 4 * half);
+        }
+        if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
         return {next};
     }
     if (lane_permute) {
