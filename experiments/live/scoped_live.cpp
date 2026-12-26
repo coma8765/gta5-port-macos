@@ -912,12 +912,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 for (const auto& [id, pending] : growing)
                     check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
                 const ScopedStackBounds stack{context.worker.bottom, context.worker.top};
-                auto record = [&](const ScopedContextWords& words, bool fallback = false) {
+                auto record = [&](const ScopedContextWords& words, bool fallback = false, uint32_t header = 0) {
                     Growth work{};
                     work.caller = progress.caller;
                     work.nid = nid;
                     work.fallback = fallback;
-                    work.op.begin(regs.rdi, words);
+                    if (header) work.op.begin_range(engine, regs, stack, header);
+                    else work.op.begin(regs.rdi, words);
                     value = growing.contains(thread) ? work.op.record_in_callback(engine)
                                                      : advance_context(work, false);
                     if (!value) growing.emplace(thread, std::move(work));
@@ -935,7 +936,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     else if (offer.nid == acb_dma_nid) value = scoped_acb_dma(engine, regs, stack);
                     else if (offer.nid == acb_wait_nid) value = scoped_acb_wait(engine, regs, stack);
                     else if (std::ranges::count(scoped_index_nids, nid)) value = scoped_index(engine, nid, regs, stack);
-                    else if (std::ranges::count(std::span(scoped_register_nids).subspan(1), nid)) value = scoped_registers(engine, nid, regs, stack);
+                    else if (nid == scoped_register_nids[2]) {
+                        if (!record({}, true, 0xc0007900u)) continue;
+                    } else if (std::ranges::count(std::span(scoped_register_nids).subspan(1), nid)) value = scoped_registers(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_copy_nids, nid)) value = scoped_copy(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_flow_nids, nid)) value = scoped_flow(engine, nid, regs, stack);
                     else if (std::ranges::count(scoped_agc_atomic_nids, nid)) value = scoped_agc_atomic(engine, nid, regs, stack);
@@ -959,9 +962,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = scoped_sh_pairs(engine, regs);
                 else if (pc == user_trap + 170 && nid == prim_nid)
                     value = scoped_prim(engine, nid, regs, stack);
-                else if (pc == user_trap + 180 && nid == sh_direct_nid)
-                    value = scoped_registers(engine, nid, regs, stack);
-                else if (pc == user_trap + 156 && nid == set_flip_nid)
+                else if (pc == user_trap + 180 && nid == sh_direct_nid) {
+                    if (!record({}, false, 0xc0007600u)) continue;
+                } else if (pc == user_trap + 156 && nid == set_flip_nid)
                     value = video.record_flip(engine, regs, stack);
                 else if (pc == user_trap + 224 && nid == wait_safe_nid)
                     value = video.record_wait(engine, regs);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "scoped_registers.hpp"
 #include <optional>
 
 namespace ps5::runtime::live_profile {
@@ -153,11 +154,29 @@ class ScopedContextOp {
     ScopedContextWords plan_{};
     size_t group_{}, offset_{};
     uint64_t first_{};
+    std::optional<scoped_detail::RegisterRange> range_;
+    ScopedStackBounds stack_{};
+    uint64_t rsp_{};
+
+    uint64_t append_range(cpu::Engine& engine) {
+        first_ = append_agc_packet(engine, dcb, range_->words, range_->preserved);
+        offset_ = plan_.size;
+        return first_;
+    }
 
 public:
     uint64_t dcb{}, callback{}, user{};
     uint32_t requested{};
 
+    void begin_range(cpu::Engine& engine, const cpu::Registers& r, ScopedStackBounds stack, uint32_t header) {
+        auto range = scoped_detail::prepare_range(engine, r, header);
+        *this = ScopedContextOp{};
+        dcb = r.rdi;
+        stack_ = stack;
+        rsp_ = r.rsp;
+        plan_.size = plan_.groups[0] = range.size();
+        range_ = std::move(range);
+    }
     void begin(const cpu::Registers& r) {
         begin(r.rdi, scoped_context_words(uint32_t(r.rsi)));
     }
@@ -180,6 +199,7 @@ public:
     // a second callback. Never replace the thread's pending continuation.
     uint64_t record_in_callback(cpu::Engine& engine) {
         if (!plan_.size || offset_ || requested) throw std::runtime_error("invalid_agc_context_resume");
+        if (range_) return advance(engine, false, false);
         std::array<uint8_t, sizeof(plan_.words)> prior{}, packet{};
         const auto words = std::span(plan_.words).first(plan_.size);
         first_ = agc_queue_detail::append(engine, dcb, words, std::span(prior).first(words.size_bytes()),
@@ -191,7 +211,7 @@ public:
     // Command/src/Packet.cpp Reserve and Allocate. The caller checks the
     // guest callback's bool result before resuming. A callback can replace
     // the backing store, so retain the first packet address across groups.
-    uint64_t advance(cpu::Engine& engine, bool resumed) {
+    uint64_t advance(cpu::Engine& engine, bool resumed, bool allow_growth = true) {
         if (resumed != (requested != 0) || offset_ >= plan_.size)
             throw std::runtime_error("invalid_agc_context_resume");
         callback = user = requested = 0;
@@ -203,6 +223,15 @@ public:
                 engine.memory().read(dcb, bytes) != cpu::CopyResult::ok)
                 throw std::runtime_error("invalid_agc_command_buffer");
             const auto [bottom, top, up, cursor_down, grow, data, tail] = std::bit_cast<Descriptor>(bytes);
+            if (range_ && bottom >= stack_.bottom && bottom < stack_.top) {
+                if (resumed) throw std::runtime_error("invalid_agc_scratch_descriptor");
+                cpu::Registers args{};
+                args.rdi = dcb;
+                args.rsp = rsp_;
+                first_ = scoped_append(engine, args, range_->words, stack_, range_->preserved);
+                offset_ = plan_.size;
+                return first_;
+            }
             const auto down = cursor_down ? cursor_down : top;
             if (((bottom | top | up | down) & 3) || bottom > up || up > down || down > top ||
                 (!bottom && top))
@@ -213,13 +242,14 @@ public:
             if (available > UINT32_MAX) throw std::runtime_error("unsupported_agc_command_capacity");
             if (available < need) {
                 if (resumed) throw std::runtime_error("insufficient_agc_growth");
-                if (!grow || need > UINT32_MAX - reserved)
+                if (!allow_growth || !grow || need > UINT32_MAX - reserved)
                     throw std::runtime_error("unsupported_agc_command_capacity");
                 callback = grow;
                 user = data;
                 requested = need + reserved;
                 return 0;
             }
+            if (range_) return append_range(engine);
             // Context state may be recorded in guest scratch memory for
             // later copying. The submit path independently qualifies its range.
             std::array<uint8_t, 32 * sizeof(uint32_t)> prior{}, bytes_out{};

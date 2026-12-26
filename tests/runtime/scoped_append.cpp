@@ -1,4 +1,5 @@
 #include "scoped_packets.hpp"
+#include "scoped_record.hpp"
 
 #include <string_view>
 
@@ -76,6 +77,29 @@ int main() try {
         auto changed = initial;
         changed[2] = up;
         invalid(changed, args.rsp, stack, "invalid_agc_scratch_cursor");
+    }
+
+    // A null range on temporary storage must retain the actual payload
+    // without ever invoking the callback embedded in the scratch descriptor.
+    auto reserved = args;
+    reserved.rdx = 0;
+    reserved.rcx = 2;
+    constexpr std::array<uint32_t, 4> sentinel{17,18,19,20};
+    put(top - 16, sentinel);
+    for (const auto cursor : {bottom - 4, top - 12, top - 16}) {
+        auto descriptor = initial;
+        descriptor[2] = cursor;
+        put(dcb, descriptor);
+        ScopedContextOp op;
+        op.begin_range(*engine, reserved, stack, 0xc0007600);
+        if (cursor == top - 16) {
+            check(op.advance(*engine, false) == cursor);
+            check(get(cursor, sentinel) == std::array<uint32_t, 4>{0xc0027600, 0x14, 19, 20});
+            check(get(dcb + 16, uint64_t{}) == top);
+        } else {
+            reject([&] { op.advance(*engine, false); }, "invalid_agc_scratch_cursor");
+            check(!op.requested && get(dcb, Descriptor{}) == descriptor && get(top - 16, sentinel) == sentinel);
+        }
     }
 
     // Force failed cursor publication with writable storage across a page boundary.

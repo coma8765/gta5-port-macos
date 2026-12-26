@@ -1,10 +1,11 @@
 #include "scoped_registers.hpp"
+#include "scoped_record.hpp"
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
 namespace {
-constexpr uint64_t base = 0x9000000000, page = 0x4000, cursor = base + 0x100;
+constexpr uint64_t base = 0x9000000000, test_page = 0x4000, cursor = base + 0x100;
 constexpr uint64_t source = base + 0x800, upper = 0xfacebeef00000000;
 constexpr std::array<std::string_view, 9> ids{
     "n2fD4A+pb+g", "pFLArOT53+w", "MDLD5Ly94Xk", "03RZmELWWzw", "LHFXRrlTPD8",
@@ -17,18 +18,18 @@ void check(bool ok) {
 
 int main() try {
     auto engine = cpu::unicorn();
-    engine->map(base, page, 6);
-    engine->protect_data(base, page, 6);
+    engine->map(base, test_page, 6);
+    engine->protect_data(base, test_page, 6);
     auto store = [&](uint64_t address, const auto& data) {
         engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(data)>>(data));
     };
     auto snapshot = [&] {
-        std::array<uint8_t, page> bytes{};
+        std::array<uint8_t, test_page> bytes{};
         engine->read(base, bytes);
         return bytes;
     };
     auto reset = [&](uint64_t capacity = 64) {
-        store(base, std::array<uint64_t, 7>{cursor, base + page, cursor, cursor + capacity * 4});
+        store(base, std::array<uint64_t, 7>{cursor, base + test_page, cursor, cursor + capacity * 4});
         std::array<uint32_t, 64> prior{};
         prior.fill(0xcccccccc);
         store(cursor, prior);
@@ -53,6 +54,65 @@ int main() try {
         throw std::runtime_error("invalid register operation accepted");
     };
 
+    {
+        constexpr uint32_t count = 48, reserved = 3, need = count+2+reserved;
+        constexpr uint64_t moved = base+0x1000, grow = 0x401000, opaque = upper|17;
+        auto descriptor = [&](uint64_t up, uint32_t capacity) {
+            store(base,std::array<uint64_t,7>{up,base+test_page,up,up+capacity*4,grow,opaque,reserved});
+        };
+        std::array<uint32_t,count> values{};
+        for (uint32_t i=0; i<count; ++i) values[i] = 0x12340000+i;
+        auto fail = [&](auto action, std::string_view reason) {
+            const auto prior = snapshot();
+            try { action(); }
+            catch (const std::runtime_error& e) {
+                check(reason == e.what() && snapshot() == prior);
+                return;
+            }
+            check(false);
+        };
+        for (const auto header : {0xc0007600u,0xc0007900u}) {
+            const bool reserve = header == 0xc0007900u;
+            const cpu::Registers args{.rdi=base, .rsi=0x40, .rdx=reserve ? 0 : source, .rcx=count};
+            // Only the header fits at the end of the mapping. A null
+            // source must not read payload bytes here before relocation.
+            descriptor(base+test_page-8,2);
+            store(source,values);
+            const auto prior = snapshot();
+            ScopedContextOp op;
+            op.begin_range(*engine,args,{},header);
+            check(!op.advance(*engine,false) && op.requested == need && op.callback == grow &&
+                  op.user == opaque && snapshot() == prior);
+            ScopedContextOp nested;
+            nested.begin_range(*engine,args,{},header);
+            fail([&]{ nested.record_in_callback(*engine); },"unsupported_agc_command_capacity");
+            check(!nested.requested && !nested.callback && !nested.user);
+
+            // Simulate callback mutation of both source and backing store.
+            store(source,std::array<uint32_t,count>{});
+            descriptor(moved,need);
+            std::array<uint32_t,need> backing{};
+            for (uint32_t i=0; i<need; ++i) backing[i] = 0xaabb0000+i;
+            store(moved,backing);
+            auto expected = snapshot();
+            const uint64_t next = moved+(count+2)*4;
+            const std::array<uint32_t,2> prefix{header | (count<<16),0x40};
+            std::memcpy(expected.data()+16,&next,sizeof(next));
+            std::memcpy(expected.data()+(moved-base),prefix.data(),sizeof(prefix));
+            if (!reserve) std::memcpy(expected.data()+(moved-base)+8,values.data(),sizeof(values));
+            check(op.advance(*engine,true) == moved && snapshot() == expected);
+
+            descriptor(cursor,need-1);
+            op.begin_range(*engine,args,{},header);
+            check(!op.advance(*engine,false) && op.requested == need);
+            descriptor(moved,need-1);
+            store(moved,backing);
+            fail([&]{ op.advance(*engine,true); },"insufficient_agc_growth");
+            descriptor(cursor,need);
+            op.begin_range(*engine,args,{},header);
+            check(op.record_in_callback(*engine) == cursor && !op.requested && !op.callback);
+        }
+    }
     reset();
     reject("n2fD4A+pb+g#B#C", {.rdi=base}, "unsupported_scoped_register_nid");
     constexpr cpu::Registers packed{.rdi=base, .rsi=0x1234abcdfedc5678, .rdx=UINT64_MAX};
@@ -76,7 +136,7 @@ int main() try {
         reject(nid, {.rdi=base, .rsi=0x10000, .rcx=1}, "invalid_agc_register_range");
         reject(nid, {.rdi=base, .rcx=0x4000}, "invalid_agc_register_range");
         reject(nid, {.rdi=base, .rdx=UINT64_MAX-1, .rcx=1}, "unreadable_agc_register_range");
-        reject(nid, {.rdi=base, .rdx=base+page-4, .rcx=2}, "unreadable_agc_register_range");
+        reject(nid, {.rdi=base, .rdx=base+test_page-4, .rcx=2}, "unreadable_agc_register_range");
         reject(nid, {.rdi=base, .rcx=2}, "unsupported_agc_command_capacity");
     }
 
@@ -88,7 +148,7 @@ int main() try {
     reset(9);
     reject(ids[3], list, "unsupported_agc_command_capacity");
     reject(ids[3], {.rdi=base, .rsi=source, .rdx=0x4000}, "invalid_agc_register_list");
-    reject(ids[3], {.rdi=base, .rsi=base+page-4, .rdx=1}, "unreadable_agc_register_list");
+    reject(ids[3], {.rdi=base, .rsi=base+test_page-4, .rdx=1}, "unreadable_agc_register_list");
     // First UC run writes 42 over the second pair's offset before the
     // second run reads it. SH snapshot-all behavior would instead emit 99.
     reset();
@@ -112,11 +172,11 @@ int main() try {
         reject(nid, {.rdi=cursor}, "invalid_agc_indirect_packet");
     }
 
-    constexpr auto sp = base + page + 8, desc = sp + 128, bottom = desc + 56;
-    engine->map(base + page, page, 6);
+    constexpr auto sp = base + test_page + 8, desc = sp + 128, bottom = desc + 56;
+    engine->map(base + test_page, test_page, 6);
     store(desc, std::array<uint64_t, 7>{bottom, bottom + 1024, bottom, bottom + 1024, 0x401000});
     check(scoped_registers(*engine, ids[2], {.rsp=sp, .rdi=desc, .rsi=9, .rdx=source, .rcx=2},
-                           {base + page, base + 2*page}) == bottom);
+                           {base + test_page, base + 2*test_page}) == bottom);
     std::array<uint8_t, 16> emitted{};
     engine->read(bottom, emitted);
     check(std::bit_cast<std::array<uint32_t, 4>>(emitted) ==

@@ -27,29 +27,38 @@ inline uint64_t register_cursor(cpu::Engine& engine, uint64_t buffer) {
 }
 
 // AnyPS5 7251c7a8 Cb/src/Registers.cpp and Command/src/Packet.cpp.
-// Null values reserve the payload in place. Snapshot those bytes as well
-// so scoped_append preserves them even for a stack command buffer.
-inline uint64_t register_range(cpu::Engine& engine, const cpu::Registers& r,
-                               ScopedStackBounds stack, uint32_t header) {
-    const auto count = uint32_t(r.rcx), offset = uint32_t(r.rsi);
-    if (!count)
-        return scoped_append(engine, r, std::array{header, offset & 0xffffu}, stack);
-    if (count > 0x3fff || offset > 0xffff || count > 0x10000 - offset)
+// Snapshot explicit values before Reserve can call guest code. A null
+// source reserves the payload in the eventual destination, not the old one.
+struct RegisterRange {
+    std::vector<uint32_t> words;
+    uint32_t preserved{};
+    uint32_t size() const { return uint32_t(words.size()) + preserved; }
+};
+
+inline RegisterRange prepare_range(cpu::Engine& engine, const cpu::Registers& r, uint32_t header) {
+    if (header != 0xc0007600u && header != 0xc0007900u)
         throw std::runtime_error("invalid_agc_register_range");
-    uint64_t source = r.rdx;
-    if (!source) {
-        const auto up = register_cursor(engine, r.rdi);
-        if (up > UINT64_MAX - 8) throw std::runtime_error("invalid_agc_command_cursors");
-        source = up + 8;
+    const auto count = uint32_t(r.rcx), offset = uint32_t(r.rsi);
+    if (count && (count > 0x3fff || offset > 0xffff || count > 0x10000 - offset))
+        throw std::runtime_error("invalid_agc_register_range");
+    RegisterRange range{{header | (count << 16), offset & 0xffffu}};
+    if (!count) return range;
+    if (!r.rdx) {
+        range.preserved = count;
+        return range;
     }
-    std::vector<uint32_t> words(count + 2);
-    words[0] = header | (count << 16);
-    words[1] = offset;
-    if (source > UINT64_MAX - count * 4 ||
-        engine.memory().read(source, {reinterpret_cast<uint8_t*>(words.data() + 2), count * 4})
+    range.words.resize(count + 2);
+    if (r.rdx > UINT64_MAX - count * 4 ||
+        engine.memory().read(r.rdx, {reinterpret_cast<uint8_t*>(range.words.data() + 2), count * 4})
             != cpu::CopyResult::ok)
         throw std::runtime_error("unreadable_agc_register_range");
-    return scoped_append(engine, r, words, stack);
+    return range;
+}
+
+inline uint64_t register_range(cpu::Engine& engine, const cpu::Registers& r,
+                               ScopedStackBounds stack, uint32_t header) {
+    const auto range = prepare_range(engine, r, header);
+    return scoped_append(engine, r, range.words, stack, range.preserved);
 }
 
 // WriteRegisters(..., snapshotAll=false) consumes UC pairs one run at a
