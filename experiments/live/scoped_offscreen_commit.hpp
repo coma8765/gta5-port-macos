@@ -254,8 +254,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                     (void)gpu::indexed_mesh_raster(*draw,layout.width,layout.height);
                     for (const auto& target : layout.targets) add_target(target,target.keys.bytes);
                 } else {
-                    for (const auto& target : gpu::indexed_dual_targets(*draw,bindings))
-                        add_target(target,target.rgba16_keys);
+                    const auto targets = gpu::indexed_dual_targets(*draw,bindings);
+                    (void)gpu::indexed_dual_raster(*draw,targets);
+                    for (const auto& target : targets) add_target(target,target.rgba16_keys);
                 }
                 drawn = true;
                 continue;

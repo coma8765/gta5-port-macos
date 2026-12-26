@@ -573,6 +573,108 @@ int main() try {
     chained(true,true,false);
     chained(false,false,false);
     chained(true,false,false);
+    // Reuse the mapped planes for a final two-target 2D pass. Each
+    // metadata page includes padding which must survive publication.
+    {
+        constexpr uint32_t keys = base+0x9000;
+        gpu::SubmissionCapture pass{gpu::Origin::live,1,1,0x400000,{base,{}},{},{},{}};
+        auto& words = pass.commands.words;
+        services::ScopedShader shaders;
+        auto owned = [&](uint64_t a,size_t n,bool) { return mappings.owns_virtual(a,n); };
+        auto save = [&](uint32_t a,size_t n) {
+            auto& r = pass.resources.emplace_back(gpu::Resource{a,std::vector<uint8_t>(n)});
+            engine->read(a,r.bytes);
+        };
+        auto stage = [&](uint32_t type,uint32_t reg) {
+            const auto h = base+0x4000+256*type, code = base+0x5000+256*type;
+            std::array<uint32_t,28> header{};
+            header[0]=0x34333231; header[1]=0x18; header[8]=96-32;
+            header[16]=sizeof(header); header[17]=16;
+            header[22]=type<<16; header[23]=2; header[24]=reg; header[26]=reg+1;
+            engine->write(h,std::bit_cast<std::array<uint8_t,sizeof(header)>>(header));
+            engine->write(code,std::array<uint8_t,4>{0,0,0x81,0xbf});
+            check(!shaders.create(engine->memory(),slot+32*type,h,code,owned));
+            save(h,sizeof(header));
+            save(code,16);
+            words.insert(words.end(),{0xc0027600,reg,code>>8,0});
+        };
+        stage(2,0xc8);
+        stage(1,8);
+        std::map<uint32_t,uint32_t> context{
+            {0xc,0},{0xd,0x400040},{0x8e,0xff},{0x8f,0xff},{0x94,0},{0x95,0x400040},
+            {0xb4,0},{0xb5,0x3f800000},{0x10f,0x42000000},{0x110,0x42000000},
+            {0x111,0xc2000000},{0x112,0x42000000},{0x113,0x3f800000},{0x114,0},
+            {0x1c5,0x49},{0x1e0,0x20010001},{0x1e1,0x20010001},{0x200,0},{0x203,0x10},
+            {0x204,0x1080000},{0x205,0x240},{0x207,0},{0x292,2},{0x2d5,0x02002000},{0x2f8,0}};
+        std::vector<gpu::Resource> outputs;
+        for (uint32_t i : {0u,1u}) {
+            const auto plane = i ? src : image, page = keys+i*4096, stride = 15*i;
+            context[0x318+stride] = plane>>8;
+            context[0x31b+stride] = context[0x31d+stride] = 0;
+            context[0x31c+stride] = i ? 0x10040730 : 0x10040738;
+            context[0x31e + stride] = 0x180028;
+            context[0x323+stride] = context[0x324+stride] = 0;
+            context[0x325+stride] = page>>8;
+            context[0x390+i] = context[0x3a8+i] = 0;
+            context[0x3b0+i] = (63<<14)|63;
+            context[0x3b8+i] = 0x4dc6c000;
+            engine->write(page,std::vector<uint8_t>(4096,0x55));
+            save(plane,size);
+            save(page,4096);
+            outputs.push_back({plane,std::vector<uint8_t>(size,uint8_t(i+3))});
+            outputs.push_back(pass.resources.back());
+            std::fill_n(outputs.back().bytes.begin(),256,0xff);
+        }
+        save(indices,12);
+        constexpr uint32_t uc = cx + 0x400;
+        engine->write(uc,std::bit_cast<std::array<uint8_t,8>>(std::array<uint32_t,2>{0x242,4}));
+        save(uc,8);
+        words.insert(words.end(),{0xc0039f00,cx,0,0x80000000,uint32_t(context.size()),
+                                  0xc0036400,uc,0,0x80000000,1});
+        words.insert(words.end(),w.begin()+8,w.begin()+23);
+        engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        pass.resources.push_back({cx,{}});
+        ScopedQueueRegisters state;
+        auto publish = [&] {
+            auto& bytes = pass.resources.back().bytes;
+            bytes.clear();
+            for (auto [reg,value] : context) {
+                const auto pair = std::bit_cast<std::array<uint8_t,8>>(std::array{reg,value});
+                bytes.insert(bytes.end(),pair.begin(),pair.end());
+            }
+            engine->write(cx,bytes);
+            std::vector<gpu::Snapshot> snapshots;
+            for (const auto& r : pass.resources) snapshots.push_back({r.address,r.bytes});
+            const auto steps = gpu::CommandReducer{}.reduce_indexed({words,snapshots},base);
+            const auto verified = verify_scoped_offscreen_programs(*engine,shaders,pass,steps,owned);
+            return commit_scoped_offscreen(*engine,mappings,vm,state,pass,steps,outputs,verified,
+                descriptor,[]{return uint64_t{};});
+        };
+        auto unchanged = [&] {
+            for (const auto& r : pass.resources) {
+                auto bytes = r.bytes;
+                engine->read(r.address,bytes);
+                check(bytes == r.bytes);
+            }
+        };
+        context[0x2d5] = 0;
+        try { (void)publish(); check(false); }
+        catch (const gpu::Error& e) { check(std::string_view(e.reason) == "unsupported_vertex_routing"); }
+        unchanged();
+        context[0x2d5] = 0x02002000;
+        outputs.back().bytes[256] ^= 1;
+        try { (void)publish(); check(false); }
+        catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "changed_scoped_key_padding"); }
+        unchanged();
+        outputs.back().bytes[256] ^= 1;
+        const auto result = publish();
+        check(!result.blank_flip && !result.interrupt);
+        for (const auto& r : outputs) {
+            std::vector<uint8_t> bytes(r.bytes.size());
+            engine->read(r.address,bytes);
+            check(bytes == r.bytes);
+        }
+    }
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
