@@ -552,7 +552,7 @@ private:
             switch (opcode) {
             case 0x14: return (op[prefix - 1] & 3) == 0; // VUNPCKLPS
             case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
-            case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBQ
+            case 0xf8: case 0xf9: case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBB/W/Q
             case 0x55: return (op[prefix - 1] & 7) == 4; // VANDNPS YMM
             case 0x54:
                 return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM

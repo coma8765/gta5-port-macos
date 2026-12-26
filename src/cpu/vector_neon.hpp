@@ -14,13 +14,14 @@ enum class VectorKind { load, store, float_lanes, scalar_fma, to_gpr, xor_bits, 
                       insert_half, insert_word, mask_to_gpr, mix, pack_unsigned_bytes,
                       shuffle_pairs, unpack_low_qword, widen_dwords, bit_or, greater_signed, widen_words, shuffle_bytes,
                       max_words, equal_words, extract_small, pack_unsigned_words, add_words, multiply_even_unsigned,
-                      equal_bytes };
+                      equal_bytes, add_qwords, subtract_bytes, subtract_words, subtract_qwords };
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
 inline bool packed_binary(VectorKind kind) {
     using enum VectorKind;
     switch (kind) {
     case unpack_low: case xor_bits: case equal: case equal_bytes: case add: case minimum: case maximum:
+    case add_bytes: case add_words: case add_qwords: case subtract_bytes: case subtract_words: case subtract_qwords:
     case shift_right: case shift_left: case subtract: case bit_and: case and_not:
         return true;
     default: return false;
@@ -50,6 +51,24 @@ inline bool packed_neon(VectorKind kind, Packed& dst, const Packed& left, const 
     case equal:      return apply([](auto a, auto b) { return vceqq_u32(a, b); });
     case equal_bytes: return apply([](auto a, auto b) {
         return vreinterpretq_u32_u8(vceqq_u8(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b)));
+    });
+    case add_bytes: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u8(vaddq_u8(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b)));
+    });
+    case add_words: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u16(vaddq_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b)));
+    });
+    case add_qwords: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u64(vaddq_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
+    });
+    case subtract_bytes: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u8(vsubq_u8(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b)));
+    });
+    case subtract_words: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u16(vsubq_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b)));
+    });
+    case subtract_qwords: return apply([](auto a, auto b) {
+        return vreinterpretq_u32_u64(vsubq_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
     });
     case add:        return apply([](auto a, auto b) { return vaddq_u32(a, b); });
     case minimum:    return apply([](auto a, auto b) { return vminq_u32(a, b); });

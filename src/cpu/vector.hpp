@@ -341,10 +341,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool load_dword = map == 1 && pp == 1 && !w && !wide && opcode == 0x6e;
     const bool insert_dword = map == 3 && pp == 1 && !w && !wide && opcode == 0x22;
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
-    const bool add_bytes = map == 1 && pp == 1 && opcode == 0xfc;
-    const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
-    const bool add_qwords = map == 1 && pp == 1 && wide && opcode == 0xd4;
-    const bool subtract_qwords = map == 1 && pp == 1 && opcode == 0xfb;
+    const bool wrapping = map == 1 && pp == 1 &&
+        ((opcode >= 0xf8 && opcode <= 0xfe) || opcode == 0xd4);
     const bool unpack_low_ps = map == 1 && ((!pp && opcode == 0x14) || (pp == 1 && opcode == 0x62));
     const bool or_ps = map == 1 && !pp && opcode == 0x56;
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
@@ -359,8 +357,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool variable_shift = map == 2 && pp == 1 &&
         (opcode == 0x47 || opcode == 0x45 || (!w && opcode == 0x46));
     const bool shared_shift = map == 1 && pp == 1 && wide && (opcode == 0xd2 || opcode == 0xf2);
-    const bool wide_dwords = map == 1 && pp == 1 && wide &&
-        (opcode == 0xfe || opcode == 0xfa);
     const bool packed_shuffle = map == 1 && opcode == 0x70;
     if (packed_shuffle && (!pp || lhs)) return {};
     const bool pack_signed = map == 1 && pp == 1 && (opcode == 0x6b || opcode == 0x63);
@@ -419,9 +415,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !or_ps && !sign_bytes && !test_bits && !extend_q && !horizontal && !lane_permute && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_bytes && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
-        !pack_signed && !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
-        !add_qwords && !subtract_qwords && !unpack_low_ps && !variable_shift && !shared_shift &&
-        !wide_dwords && !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
+        !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_half &&
+        !unpack_low_ps && !variable_shift && !shared_shift &&
+        !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_bytes && !expand_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
@@ -531,10 +527,18 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 16;
     } else if (pack_unsigned_words) {
         kind = Kind::pack_unsigned_words;
-    } else if (add_bytes) {
-        kind = Kind::add_bytes;
-    } else if (add_words) {
-        kind = Kind::add_words;
+    } else if (wrapping) {
+        switch (opcode) {
+        case 0xf8: kind = Kind::subtract_bytes; break;
+        case 0xf9: kind = Kind::subtract_words; break;
+        case 0xfa: kind = Kind::subtract; break;
+        case 0xfb: kind = Kind::subtract_qwords; break;
+        case 0xfc: kind = Kind::add_bytes; break;
+        case 0xfd: kind = Kind::add_words; break;
+        case 0xfe: kind = Kind::add; break;
+        case 0xd4: kind = Kind::add_qwords; break;
+        default: return {};
+        }
     } else if (multiply_even_unsigned) {
         kind = Kind::multiply_even_unsigned;
     } else if (pack_unsigned) {
@@ -614,8 +618,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::shuffle;
     } else if (packed_and) {
         kind = Kind::bit_and;
-    } else if (subtract_qwords || (map == 1 && pp == 1 && opcode == 0xfa && (wide || direct))) {
-        kind = Kind::subtract;
     } else if (map == 1 && pp == 1 && opcode == 0x7e && direct) {
         if (lhs || wide) return {};
         kind = Kind::to_gpr;
@@ -623,8 +625,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::xor_bits; // VXORPS/VXORPD register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
     } else if (map == 1 && pp == 1 && opcode == 0x76 && direct) {
         kind = Kind::equal;
-    } else if (add_qwords || (map == 1 && pp == 1 && opcode == 0xfe && (wide || direct || relative))) {
-        kind = Kind::add;
     } else if (float_and_not || (map == 1 && pp == 1 && opcode == 0xdf && !wide && direct)) {
         kind = Kind::and_not;
     } else if (map == 2 && pp == 1 && !wide && !w && relative && opcode == 0x3f) {
@@ -683,7 +683,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
 #if defined(__aarch64__) && defined(__ARM_NEON)
     // Snapshot both register inputs in one Unicorn call before writing even
     // when the destination aliases a source. Memory still uses checked reads.
-    if (direct && accelerated && !add_qwords && !subtract_qwords && !shared_shift && detail::packed_binary(kind)) {
+    if (direct && accelerated && !shared_shift && detail::packed_binary(kind)) {
         alignas(uint64_t) Vector x{};
         const int base = wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0;
         const int inputs[]{base + lhs, base + rm};
@@ -1068,16 +1068,23 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < length / 8; ++i)
             products[i] = uint64_t(left[2 * i]) * rhs[2 * i];
         value = std::bit_cast<Vector>(products);
-    } else if (add_qwords || subtract_qwords) {
-        // The packed fast path uses 32-bit lanes. Keep carries and borrows
-        // within each unsigned 64-bit lane, including for aliased operands.
-        using Qwords = std::array<uint64_t, 4>;
-        Qwords left{};
-        if (!read((wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0) + lhs, left)) return {};
-        const auto right = std::bit_cast<Qwords>(rhs);
-        for (unsigned i = 0; i < length / 8; ++i)
-            left[i] = add_qwords ? left[i] + right[i] : left[i] - right[i];
-        value = std::bit_cast<Vector>(left);
+    } else if (wrapping && kind != Kind::add && kind != Kind::subtract) {
+        Vector left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        // Unsigned narrowing confines wraparound to the active element width.
+        auto calculate = [&]<class T>() {
+            using Lanes = std::array<T, 32 / sizeof(T)>;
+            const auto a = std::bit_cast<Lanes>(left);
+            const auto b = std::bit_cast<Lanes>(rhs);
+            Lanes result{};
+            const bool subtract = opcode >= 0xf8 && opcode <= 0xfb;
+            for (unsigned i = 0; i < length / sizeof(T); ++i)
+                result[i] = static_cast<T>(subtract ? a[i] - b[i] : a[i] + b[i]);
+            return std::bit_cast<Vector>(result);
+        };
+        if (kind == Kind::add_bytes || kind == Kind::subtract_bytes) value = calculate.template operator()<uint8_t>();
+        else if (kind == Kind::add_words || kind == Kind::subtract_words) value = calculate.template operator()<uint16_t>();
+        else value = calculate.template operator()<uint64_t>();
     } else if (kind == Kind::permute_qwords) {
         const auto src = std::bit_cast<std::array<uint64_t, 4>>(rhs);
         std::array<uint64_t, 4> out;
@@ -1134,7 +1141,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         for (unsigned i = 0; i < length / 8; ++i)
             result[i] = left[i] > right[i] ? UINT64_MAX : 0;
         value = std::bit_cast<Vector>(result);
-    } else if (compare_words || add_words) {
+    } else if (compare_words) {
         Vector left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
         using Words = std::array<uint16_t, 16>;
@@ -1142,8 +1149,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const auto b = std::bit_cast<Words>(rhs);
         Words result{};
         for (unsigned i = 0; i < length / 2; ++i) {
-            if (add_words) result[i] = uint16_t(a[i] + b[i]);
-            else if (kind == Kind::max_words) result[i] = std::max(a[i], b[i]);
+            if (kind == Kind::max_words) result[i] = std::max(a[i], b[i]);
             else if (kind == Kind::greater_signed)
                 result[i] = std::bit_cast<int16_t>(a[i]) > std::bit_cast<int16_t>(b[i]) ? UINT16_MAX : 0;
             else result[i] = a[i] == b[i] ? UINT16_MAX : 0;
@@ -1157,39 +1163,31 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         std::array<uint8_t, 32> result{};
         for (unsigned i = 0; i < length; ++i) result[i] = a[i] > b[i] ? 255 : 0;
         value = std::bit_cast<Vector>(result);
-    } else if (kind == Kind::add_bytes || kind == Kind::pack_dwords || kind == Kind::pack_words ||
+    } else if (kind == Kind::pack_dwords || kind == Kind::pack_words ||
                kind == Kind::pack_unsigned_bytes || kind == Kind::pack_unsigned_words) {
         Vector x{};
         if (!read(UC_X86_REG_YMM0 + lhs, x)) return {};
-        if (kind == Kind::add_bytes) {
-            const auto a = std::bit_cast<std::array<uint8_t, 32>>(x);
-            const auto b = std::bit_cast<std::array<uint8_t, 32>>(rhs);
-            std::array<uint8_t, 32> result{};
-            for (unsigned i = 0; i < length; ++i) result[i] = uint8_t(a[i] + b[i]);
-            value = std::bit_cast<Vector>(result);
-        } else {
-            // Each 128-bit lane packs its own left half then right half.
-            auto pack = [&]<class In, class Out>() {
-                constexpr unsigned n = 16 / sizeof(In);
-                const auto a = std::bit_cast<std::array<In, 2 * n>>(x);
-                const auto b = std::bit_cast<std::array<In, 2 * n>>(rhs);
-                std::array<Out, 4 * n> out{};
-                auto narrow = [](In v) {
-                    return static_cast<Out>(std::clamp<In>(v, std::numeric_limits<Out>::min(),
-                                                            std::numeric_limits<Out>::max()));
-                };
-                for (unsigned lane = 0; lane < length / 16; ++lane)
-                    for (unsigned i = 0; i < n; ++i) {
-                        out[2 * lane * n + i] = narrow(a[lane * n + i]);
-                        out[2 * lane * n + n + i] = narrow(b[lane * n + i]);
-                    }
-                return std::bit_cast<Vector>(out);
+        // Each 128-bit lane packs its own left half then right half.
+        auto pack = [&]<class In, class Out>() {
+            constexpr unsigned n = 16 / sizeof(In);
+            const auto a = std::bit_cast<std::array<In, 2 * n>>(x);
+            const auto b = std::bit_cast<std::array<In, 2 * n>>(rhs);
+            std::array<Out, 4 * n> out{};
+            auto narrow = [](In v) {
+                return static_cast<Out>(std::clamp<In>(v, std::numeric_limits<Out>::min(),
+                                                        std::numeric_limits<Out>::max()));
             };
-            if (kind == Kind::pack_dwords) value = pack.template operator()<int32_t, int16_t>();
-            else if (kind == Kind::pack_unsigned_words) value = pack.template operator()<int32_t, uint16_t>();
-            else if (kind == Kind::pack_unsigned_bytes) value = pack.template operator()<int16_t, uint8_t>();
-            else value = pack.template operator()<int16_t, int8_t>();
-        }
+            for (unsigned lane = 0; lane < length / 16; ++lane)
+                for (unsigned i = 0; i < n; ++i) {
+                    out[2 * lane * n + i] = narrow(a[lane * n + i]);
+                    out[2 * lane * n + n + i] = narrow(b[lane * n + i]);
+                }
+            return std::bit_cast<Vector>(out);
+        };
+        if (kind == Kind::pack_dwords) value = pack.template operator()<int32_t, int16_t>();
+        else if (kind == Kind::pack_unsigned_words) value = pack.template operator()<int32_t, uint16_t>();
+        else if (kind == Kind::pack_unsigned_bytes) value = pack.template operator()<int16_t, uint8_t>();
+        else value = pack.template operator()<int16_t, int8_t>();
     } else if (widen_bytes) {
         const auto bytes = std::bit_cast<std::array<uint8_t, 32>>(rhs);
         std::array<uint16_t, 16> words{};
