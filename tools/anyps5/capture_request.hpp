@@ -35,7 +35,7 @@ using ps5::gpu::Resource;
 using ps5::gpu::SubmissionCapture;
 using ps5::gpu::Word;
 
-SpirvTarget Target() {
+SpirvTarget Target(bool mesh = false) {
     static constexpr std::array<std::uint32_t, 5> capabilities{
         spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses,
         spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance,
@@ -53,6 +53,20 @@ SpirvTarget Target() {
     target.maxWorkgroupSize = {1024u, 1024u, 64u};
     target.maxWorkgroupInvocations = 1024u;
     target.maxWorkgroupSharedMemoryBytes = 32768u;
+    if (mesh) {
+        // Offline compilation limits. The consuming pipeline must also check
+        // the device limits and the compiled mesh threadgroup size.
+        static constexpr std::array<std::uint32_t, 6> mesh_caps{
+            capabilities[0], capabilities[1], capabilities[2], capabilities[3], capabilities[4],
+            spv::CapabilityMeshShadingEXT};
+        static constexpr std::array<std::string_view, 3> mesh_ext{
+            extensions[0], extensions[1], "SPV_EXT_mesh_shader"};
+        target.vulkanVersion = 0x00402000u;
+        target.spirvVersion = 0x00010500u;
+        target.supportedCapabilities = mesh_caps;
+        target.supportedExtensions = mesh_ext;
+        target.mesh = MeshTargetLimits{{256, 1, 1}, 256, 32768, 256, 256, 128, 16384, 1, 1};
+    }
     return target;
 }
 

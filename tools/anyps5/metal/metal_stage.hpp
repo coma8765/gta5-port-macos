@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include "../../../experiments/gpu/native_metal_stage.hpp"
 #include "compute_views.hpp"
+#include "mesh_stage.hpp"
 #include "precise_arithmetic.hpp"
 #include "scalar_product.hpp"
 
@@ -32,13 +33,19 @@ inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_ve
     const auto entries = compiler.get_entry_points_and_stages();
     if (entries.size() != 1) throw std::runtime_error("expected one entry point");
     const auto model = entries.front().execution_model;
-    if (model != spv::ExecutionModelVertex && model != spv::ExecutionModelFragment &&
+    const bool mesh = model == spv::ExecutionModelMeshEXT;
+    if (mesh) {
+        if (capture_vertices) throw std::runtime_error("mesh_vertex_capture_unsupported");
+        reflect_mesh(compiler);
+    }
+    if (!mesh && model != spv::ExecutionModelVertex && model != spv::ExecutionModelFragment &&
         !(allow_compute && model == spv::ExecutionModelGLCompute))
         throw std::runtime_error("unsupported graphics stage");
     compiler.rename_entry_point(entries.front().name, "archive_main", model);
     compiler.set_entry_point("archive_main", model);
     spirv_cross::CompilerMSL::Options options;
     if (model == spv::ExecutionModelGLCompute) options.set_msl_version(2,3);
+    else if (mesh) options.set_msl_version(3,0);
     else options.set_msl_version(3,1);
     // Expanded storage arrays can occupy the default size-table slot (25).
     // The last Metal buffer slot leaves 0..29 for ordinary resources.
@@ -63,7 +70,7 @@ inline id<MTLFunction> compile_source(id<MTLDevice> device, spirv_cross::Compile
     const bool kernel = model == spv::ExecutionModelGLCompute ||
                         compiler.get_msl_options().vertex_for_tessellation;
     auto opts = [MTLCompileOptions new];
-    opts.languageVersion = MTLLanguageVersion3_1;
+    opts.languageVersion = model == spv::ExecutionModelMeshEXT ? MTLLanguageVersion3_0 : MTLLanguageVersion3_1;
     if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeSafe;
     else throw std::runtime_error("requires macOS 15 or later");
     NSError* error = nil;
@@ -77,6 +84,7 @@ inline id<MTLFunction> compile_source(id<MTLDevice> device, spirv_cross::Compile
         throw std::runtime_error(text.substr(0,text.find('\n')));
     }
     const auto type = kernel ? MTLFunctionTypeKernel :
+        model == spv::ExecutionModelMeshEXT ? MTLFunctionTypeMesh :
         model == spv::ExecutionModelVertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment;
     // compile_modules checks the module defaults only. Metal requires a
     // specialized function even for optional constants with SPIR-V defaults.

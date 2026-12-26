@@ -6,6 +6,7 @@
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
 #include "gpu/indexed_fetch.hpp"
+#include "gpu/indexed_mesh.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_stream.hpp"
 #include "gpu/shader/indexed_program.hpp"
@@ -266,7 +267,7 @@ void write_metadata(const char* path, const RecompileResult& result, const auto&
     const auto numbers = [&](const auto& values) {
         json_array(out, values, [&](auto value) { out << +value; });
     };
-    out << R"({"version":2,"stage":")" << (compute ? "compute" : fragment ? "fragment" : "vertex")
+    out << R"({"version":2,"stage":")" << (compute ? "compute" : fragment ? "fragment" : binary.stage == ShaderStage::Mesh ? "mesh" : "vertex")
         << R"(","entry_point":"main","spirv_words":)" << result.spirv.size()
         << R"(,"capture_sha256":")" << capture_hash
         << R"(","spirv_sha256":")" << sha256(std::as_bytes(result.spirv.Words()))
@@ -391,11 +392,11 @@ struct PairPrograms {
                        user_words(draw, 0x00cu, require_user_count(draw, 0x00bu))) {}
 
     PairPrograms(const ProgramObservation& vertex, const ProgramObservation& fragment,
-                 std::vector<Word> vs, std::vector<Word> ps)
+                 std::vector<Word> vs, std::vector<Word> ps, ShaderStage front = ShaderStage::Vertex)
         : vertex(vertex), fragment(fragment), vertex_code(words_from(*vertex.code_resource)),
           fragment_code(words_from(*fragment.code_resource)),
           vertex_users(std::move(vs)), fragment_users(std::move(ps)),
-          linked{LinkedProgram{ProgramRole::Main, shader_binary(vertex, ShaderStage::Vertex, vertex_code), 0x08cu, 8u, vertex_users},
+          linked{LinkedProgram{ProgramRole::Main, shader_binary(vertex, front, vertex_code), 0x08cu, front == ShaderStage::Mesh ? 0u : 8u, vertex_users},
                  LinkedProgram{ProgramRole::Fragment, shader_binary(fragment, ShaderStage::Fragment, fragment_code), 0x00cu, 0u, fragment_users}} {}
 };
 

@@ -28,6 +28,7 @@ class IndexedPack(unittest.TestCase):
         self.calls = []
         self.ranges = None
         self.bad_draw = {}
+        self.mesh = False
         self.fault = ""
         self.fragment_bindings = []
         self.fragment_resources = []
@@ -70,7 +71,7 @@ class IndexedPack(unittest.TestCase):
             self.assertEqual(pair.name, "pair" + ordinal)
             self.calls.append(pair.name)
             pair.mkdir()
-            for stage in ("vertex", "fragment"):
+            for stage in ("mesh" if self.mesh and ordinal == "0" else "vertex", "fragment"):
                 data = (stage + ordinal).encode()
                 (pair / (stage + ".spv")).write_bytes(data)
                 meta = dict(stage=stage, capture_sha256=self.sha, spirv_sha256=hashlib.sha256(data).hexdigest(),
@@ -106,7 +107,7 @@ class IndexedPack(unittest.TestCase):
             (grid / "compute.json").write_text(json.dumps(module))
         elif cmd[1] == "--target-env":
             _, _, target, spv = cmd
-            self.assertEqual(target, "vulkan1.1")
+            self.assertEqual(target, "vulkan1.2" if self.mesh and spv.parent.name == "pair0" else "vulkan1.1")
             self.calls.append("validate " + spv.stem)
             if self.fault == "validate" and spv.parent.name == "pair1":
                 raise subprocess.CalledProcessError(1, cmd)
@@ -122,8 +123,8 @@ class IndexedPack(unittest.TestCase):
             extra = ["--simd32-vertex"] if stage == "vertex" else []
             if stage == "fragment" and self.expect_array:
                 extra.append("--indexed-array-image")
-            self.assertEqual(flags, ["--inline-precise", "--scalar-regions"] +
-                             extra)
+            self.assertEqual(flags, ["--inline-precise"] if stage == "mesh" else
+                             ["--inline-precise", "--scalar-regions"] + extra)
             self.assertEqual(spv.stem, stage)
             if self.fault == "translate" and spv.parent.name == "pair1":
                 raise subprocess.CalledProcessError(2, cmd)
@@ -134,11 +135,36 @@ class IndexedPack(unittest.TestCase):
             elif self.fault != "missing":
                 metal.write_text(stage)
             resources = self.fragment_resources if stage == "fragment" else []
-            abi.write_text(json.dumps(dict(entry_point=stage + "_main", resources=resources)))
+            info = dict(entry_point=stage + "_main", resources=resources)
+            if stage == "mesh":
+                info.update(local=[128, 1, 1], output_vertices=90, output_primitives=30,
+                            output_topology="triangle", writes_layer=True)
+                info.update(getattr(self, "bad_mesh", {}))
+            abi.write_text(json.dumps(info))
             if self.fault in ("frame", "ranges") and spv.parent.name == "pair1" and stage == "fragment":
                 path = self.snapshots[self.fault]
                 path.chmod(0o600)
                 path.write_bytes(bytes(path.stat().st_size))
+
+    def test_mesh_and_vertex_stream(self):
+        self.stream()
+        self.mesh = True
+        indexed_pack.main(self.argv)
+        for ordinal, stage in enumerate(("mesh", "vertex")):
+            pair = self.output / f"pair{ordinal}"
+            manifest = json.loads((pair / "manifest.json").read_text())
+            self.assertEqual(set(manifest), {name.replace("vertex.", stage + ".")
+                                             for name in indexed_pack.ARTIFACTS})
+
+    def test_invalid_mesh_reflection(self):
+        self.stream()
+        self.mesh = True
+        for fault in [dict(local=[0, 1, 1]), dict(output_primitives=257), dict(writes_layer=1)]:
+            self.bad_mesh = fault
+            with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                indexed_pack.main(self.argv)
+            self.assertIn("invalid mesh reflection", errors.getvalue())
+            self.assertFalse(self.output.exists())
 
     def test_mixed_stream(self):
         self.stream()

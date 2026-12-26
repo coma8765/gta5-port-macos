@@ -32,6 +32,8 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
             programs.vertex.header_resource->bytes, true);
         if (!layout) throw std::runtime_error("invalid_automatic_vertex_layout");
         if (layout->semantics.empty()) return info;
+        if (programs.linked[0].binary.stage == ShaderStage::Mesh)
+            throw std::runtime_error("unsupported_mesh_fetch_table");
     }
     const auto tables = vertex_tables(programs.vertex, programs.vertex_users);
     auto address = [](Address base, Address bytes) {
@@ -269,21 +271,26 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
                                         ranges_path ? std::optional{segment.address} : std::nullopt, ordinal};
         // State.cpp routes GS_EN through a mesh program even when the
         // primitive header has type 2. Never emit a plain vertex pair for it.
-        if (packet.automatic && (require_context(selected,0x2d5u) & 0x20u))
-            throw std::runtime_error("unsupported_indexed_mesh_route");
-        validate_vertex_route(selected);
+        std::optional<MeshConfiguration> mesh;
+        if (packet.automatic && (require_context(selected, 0x2d5u) & 0x20u)) {
+            const auto m = ps5::gpu::indexed_mesh_plan(*draw);
+            mesh = MeshConfiguration{m.inputPrimitive, m.primitivesPerGroup, m.verticesPerGroup,
+                m.maxVertices, m.maxPrimitives, m.threadsPerGroup, m.ldsSizeDwords,
+                m.provokingVertex, m.esgsItemSize, m.outputPrimitiveSize, m.verticesPerPrimitive};
+        } else validate_vertex_route(selected);
         const auto vs = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::primitive);
         const auto ps = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::pixel);
-        const auto vs_users = ps5::gpu::graphics_users(*draw, true);
+        const auto vs_users = mesh ? ps5::gpu::merged_mesh_users(*draw) : ps5::gpu::graphics_users(*draw, true);
         const auto ps_users = ps5::gpu::graphics_users(*draw, false);
-        const PairPrograms pair(vs, ps, vs_users.words, ps_users.words);
+        const PairPrograms pair(vs, ps, vs_users.words, ps_users.words,
+                                mesh ? ShaderStage::Mesh : ShaderStage::Vertex);
         const auto vertex = indexed_vertex(capture, pair, selected, snapshots);
         auto pixel = decode_pixel_context(selected, header_input_count(*ps.header_resource));
         pixel.targetExportMapping = export_mappings(selected, true);
 
         const GraphicsDrawParameters params{packet.address, packet.count, packet.width, packet.instances};
-        const GraphicsCompileContext vg{vs_users.first_sgpr, pair.linked, std::nullopt, std::nullopt, params, std::nullopt, false};
-        const GraphicsCompileContext pg{ps_users.first_sgpr, pair.linked, std::nullopt, std::nullopt, params, std::nullopt, false};
+        const GraphicsCompileContext vg{vs_users.first_sgpr, pair.linked, mesh, std::nullopt, params, std::nullopt, false};
+        const GraphicsCompileContext pg{ps_users.first_sgpr, pair.linked, mesh, std::nullopt, params, std::nullopt, false};
         const GuestContext vc{(require_context(selected, 0x2d5u) & 0x00400000u) ? 32u : 64u,
             vs_users.first_sgpr, pair.vertex_users, std::nullopt, std::nullopt, vertex, memory,
             primitive_float_mode(*vs.header_resource, 0x08au), {}, {}};
@@ -300,12 +307,13 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
                 return result;
             } catch (const std::exception& error) {
                 std::string_view text(error.what());
-                const char* stage = request.shader.stage == ShaderStage::Vertex ? "vertex" : "fragment";
+                const char* stage = request.shader.stage == ShaderStage::Mesh ? "mesh" :
+                                    request.shader.stage == ShaderStage::Vertex ? "vertex" : "fragment";
                 throw std::runtime_error(std::string(stage) + "_compile_failed: " +
                     std::string(text.substr(0, std::min<std::size_t>(text.find("RecompileRequest:"), 512))));
             }
         };
-        const auto vertex_result = compile({pair.linked[0].binary, vc, Target(), {0u, 0u, 0u, 124u}, vg, false});
+        const auto vertex_result = compile({pair.linked[0].binary, vc, Target(bool(mesh)), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 124u}, vg, false});
         if (packet.automatic && vertex_result.vertexAttributes.size() != vertex.resourcesNum)
             throw std::runtime_error("automatic_vertex_attribute_mismatch");
         // AnyPS5 Driver::FoldDrawOffsets can change the selected records
@@ -316,12 +324,12 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             if (slot >= vs_users.words.size() || vs_users.words[slot])
                 throw std::runtime_error("unsupported_indexed_shader_offset");
         }
-        const auto pixel_result = compile({pair.linked[1].binary, pc, Target(), {0u, 0u, 0u, 128u}, pg, false});
+        const auto pixel_result = compile({pair.linked[1].binary, pc, Target(bool(mesh)), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 128u}, pg, false});
         write_module(nullptr, vertex_result);
         write_module(nullptr, pixel_result);
         if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
-        write_module((dir / "vertex.spv").c_str(), vertex_result);
-        write_metadata((dir / "vertex.json").c_str(), vertex_result, selected, capture, hash, pair.linked[0].binary);
+        write_module((dir / (mesh ? "mesh.spv" : "vertex.spv")).c_str(), vertex_result);
+        write_metadata((dir / (mesh ? "mesh.json" : "vertex.json")).c_str(), vertex_result, selected, capture, hash, pair.linked[0].binary);
         write_module((dir / "fragment.spv").c_str(), pixel_result);
         write_metadata((dir / "fragment.json").c_str(), pixel_result, selected, capture, hash, pair.linked[1].binary);
         std::printf("mode=%s ordinal=%zu packet_word_offset=%zu index_count=%u index_width=%u compile_success=1\n",

@@ -115,7 +115,11 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
     if pair.is_symlink() or not pair.is_dir():
         raise ValueError("invalid compiler output directory")
     draw = None
-    for stage in STAGES:
+    mesh = (pair / "mesh.spv").exists()
+    if mesh and ranges is None:
+        raise ValueError("mesh requires stream provenance")
+    stages = ("mesh", "fragment") if mesh else STAGES
+    for stage in stages:
         spv = artifact(pair / (stage + ".spv"))
         module = json.loads(artifact(pair / (stage + ".json")).read_bytes())
         if (not isinstance(module, dict) or module.get("stage") != stage or
@@ -130,19 +134,31 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
                     type(draw.get("ordinal")) is not int or draw["ordinal"] != ordinal):
                 raise ValueError(f"pair{ordinal} {stage} stream draw mismatch")
         array = array_image(stage, module.get("bindings", []))
-        run(args.spirv_val, "--target-env", "vulkan1.1", spv)
+        run(args.spirv_val, "--target-env", "vulkan1.2" if mesh else "vulkan1.1", spv)
         abi = pair / (stage + ".abi.json")
         extra = ["--simd32-vertex"] if stage == "vertex" else []
         if array:
             extra.append("--indexed-array-image")
+        flags = [] if stage == "mesh" else ["--scalar-regions"]
         run(args.translate_stage, spv, stage, pair / (stage + ".metal"), abi,
-            "--inline-precise", "--scalar-regions", *extra)
+            "--inline-precise", *flags, *extra)
         reflection = json.loads(artifact(abi).read_bytes())
         if (not isinstance(reflection, dict) or reflection.get("entry_point") != stage + "_main" or
                 array_image(stage, reflection.get("resources", []), abi=True) != array):
             raise ValueError(f"pair{ordinal} {stage} ABI mismatch")
 
-    seal(pair, ARTIFACTS)
+        if stage == "mesh":
+            size = reflection.get("local")
+            vertices = reflection.get("output_vertices")
+            primitives = reflection.get("output_primitives")
+            if (not grid_size(size) or size[1:] != [1, 1] or size[0] > 256 or
+                    type(vertices) is not int or not 0 < vertices <= 256 or
+                    type(primitives) is not int or not 0 < primitives <= 256 or
+                    reflection.get("output_topology") not in ("point", "line", "triangle") or
+                    type(reflection.get("writes_layer")) is not bool):
+                raise ValueError(f"pair{ordinal} invalid mesh reflection")
+
+    seal(pair, {name.replace("vertex.", "mesh.") for name in ARTIFACTS} if mesh else ARTIFACTS)
 
 
 def seal(directory, expected):

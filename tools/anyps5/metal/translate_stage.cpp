@@ -1,4 +1,5 @@
 #include "compute_views.hpp"
+#include "mesh_stage.hpp"
 #include "vertex_vote.hpp"
 #include "scalar_product.hpp"
 #include "precise_arithmetic.hpp"
@@ -9,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -61,7 +63,8 @@ const char* scalar_type(const SPIRType& type) {
 std::string identifier(std::string name, const char* fallback);
 
 template <class Resources>
-void io(std::ostream& out, const CompilerMSL& compiler, const Resources& resources) {
+void io(std::ostream& out, const CompilerMSL& compiler, const Resources& resources,
+        std::uint32_t mesh_vertices = 0) {
     const char* separator = "";
     out << '[';
     for (const auto& resource : resources) {
@@ -69,7 +72,11 @@ void io(std::ostream& out, const CompilerMSL& compiler, const Resources& resourc
             compiler.has_decoration(resource.id, spv::DecorationComponent))
             throw std::runtime_error("unsupported_stage_io_location");
         const auto& type = compiler.get_type(resource.type_id);
-        if (!type.array.empty() || type.columns != 1)
+        if (mesh_vertices && (compiler.has_decoration(resource.id, spv::DecorationPerPrimitiveEXT) ||
+                             type.array.size() != 1 || !type.array_size_literal[0] ||
+                             type.array[0] != mesh_vertices))
+            throw std::runtime_error("unsupported_mesh_varying_shape");
+        if ((!mesh_vertices && !type.array.empty()) || type.columns != 1)
             throw std::runtime_error("unsupported_stage_io_shape");
         out << separator << R"({"location":)" << compiler.get_decoration(resource.id, spv::DecorationLocation)
             << R"(,"scalar":")" << scalar_type(type) << R"(","components":)" << type.vecsize
@@ -97,13 +104,16 @@ std::string identifier(std::string name, const char* fallback) {
 void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path,
                bool inline_precise, bool scalar_regions, bool simd32_vertex, bool indexed_array_image) {
     const bool vertex = stage == "vertex";
+    const bool mesh = stage == "mesh";
     const bool compute = stage == "compute";
-    if (!compute && !vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
+    if (!compute && !vertex && !mesh && stage != "fragment") throw std::runtime_error("unsupported_stage");
+    if (mesh && scalar_regions) throw std::runtime_error("unexpected_mesh_transform");
     if (indexed_array_image && stage != "fragment") throw std::runtime_error("expected_indexed_fragment_stage");
     if (compute && (inline_precise || scalar_regions)) throw std::runtime_error("unexpected_compute_transform");
     const auto model = compute ? spv::ExecutionModelGLCompute :
+                       mesh ? spv::ExecutionModelMeshEXT :
                        vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
-    const auto entry = compute ? "compute_main" : vertex ? "vertex_main" : "fragment_main";
+    const auto entry = compute ? "compute_main" : mesh ? "mesh_main" : vertex ? "vertex_main" : "fragment_main";
     auto words = read_words(source);
     if (simd32_vertex) {
         if (!vertex) throw std::runtime_error("expected_simd32_vertex_stage");
@@ -130,9 +140,18 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
         resources.push_constant_buffers.size() > 1)
         throw std::runtime_error("unsupported_spirv_resource_class");
 
+    bridge::MeshStage mesh_info;
+    std::ostringstream mesh_outputs;
+    if (mesh) {
+        if (!resources.stage_inputs.empty()) throw std::runtime_error("unsupported_mesh_stage_inputs");
+        mesh_info = bridge::reflect_mesh(compiler);
+        mesh_outputs << std::boolalpha;
+        io(mesh_outputs, compiler, resources.stage_outputs, mesh_info.vertices);
+    }
     CompilerMSL::Options options;
-    options.set_msl_version(2, 3);
-    if (compute) options.buffer_size_buffer_index = 30;
+    if (mesh) options.set_msl_version(3, 0);
+    else options.set_msl_version(2, 3);
+    if (compute || mesh) options.buffer_size_buffer_index = 30;
     compiler.set_msl_options(options);
     compiler.rename_entry_point("main", entry, model);
     compiler.set_entry_point(entry, model);
@@ -235,10 +254,19 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
         }
         abi << ']';
     }
+    if (mesh) {
+        const auto& [x, y, z] = mesh_info.local;
+        abi << R"(,"local":[)" << x << ',' << y << ',' << z << ']'
+            << R"(,"output_vertices":)" << mesh_info.vertices
+            << R"(,"output_primitives":)" << mesh_info.primitives
+            << R"(,"output_topology":")" << mesh_info.topology << '"'
+            << R"(,"writes_layer":)" << mesh_info.writes_layer;
+    }
     abi << R"(,"inputs":)";
     io(abi, compiler, resources.stage_inputs);
     abi << R"(,"outputs":)";
-    io(abi, compiler, resources.stage_outputs);
+    if (mesh) abi << mesh_outputs.str();
+    else io(abi, compiler, resources.stage_outputs);
     abi << "}\n";
     abi.close();
     if (!abi) throw std::runtime_error("cannot_write_stage_abi");
@@ -261,7 +289,7 @@ int main(int argc, char** argv) try {
     const bool inline_precise = argc >= 6 && std::string_view(argv[5]) == "--inline-precise";
     const bool regions = inline_precise && argc == 7 && std::string_view(argv[6]) == "--scalar-regions";
     if (argc != 5 && !(argc == 6 && inline_precise) && !regions)
-        throw std::runtime_error("expected INPUT.spv vertex|fragment|compute OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex|--indexed-array-image]");
+        throw std::runtime_error("expected INPUT.spv vertex|mesh|fragment|compute OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex|--indexed-array-image]");
     translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions, simd32_vertex, indexed_array_image);
     return 0;
 } catch (const std::exception& e) {

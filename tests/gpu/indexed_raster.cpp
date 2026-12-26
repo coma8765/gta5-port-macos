@@ -1,4 +1,5 @@
 #include "gpu/indexed_raster.hpp"
+#include "gpu/indexed_mesh.hpp"
 
 #include <map>
 #include <stdexcept>
@@ -49,6 +50,92 @@ void reject(const IndexedDrawStep& step, std::string_view why) {
     throw std::runtime_error("accepted unsupported indexed state");
 }
 
+void mesh_groups() {
+    Bank cx{{0x2d5,0x2030},{0x1ff,70},{0x29b,2},{0x2ce,5},{0x2ab,7},{0x205,1u<<19}};
+    Bank uc{{0x242,6},{0x25b,(12u<<9) | 13}};
+    auto step = [&](Word pointer_slot = 0x82) {
+        auto table = [](const Bank& bank) {
+            std::vector<uint8_t> bytes;
+            for (auto [reg,value] : bank)
+                for (Word word : {reg,value})
+                    for (unsigned shift=0; shift<32; shift+=8)
+                        bytes.push_back(uint8_t(word>>shift));
+            return bytes;
+        };
+        const auto context = table(cx), user = table(uc);
+        const std::array<Snapshot,2> memory{{{0x20000,context},{0x30000,user}}};
+        const std::array<Word,27> words{
+            0xc0039f00,0x20000,0,0x80000000,Word(cx.size()),
+            0xc0036400,0x30000,0,0x80000000,Word(uc.size()),
+            0xc0027600,pointer_slot,0x10000,1,
+            0xc0037600,0x8b,(11u<<19)|4u,71,83,
+            0xc0002f00,2,0xc0017a00,0x20000243,0x400,0xc0012d00,6,2};
+        auto queue = CommandReducer{}.reduce_indexed({words,memory},0x10000);
+        return std::get<IndexedDrawStep>(queue.steps.at(0));
+    };
+    auto denied = [&](const IndexedDrawStep& draw, std::string_view why) {
+        try { (void)indexed_mesh_plan(draw); }
+        catch (const Error& e) {
+            check(e.offset == draw.indices.draw_offset && why == e.reason);
+            return;
+        }
+        throw std::runtime_error("accepted unsupported mesh plan");
+    };
+    auto change = [&](Bank& bank, Word reg, Word value, std::string_view why) {
+        const Word original = bank.at(reg);
+        bank[reg] = value;
+        denied(step(),why);
+        bank[reg] = original;
+    };
+    const auto users = merged_mesh_users(step());
+    check(users.first_sgpr == 0 && users.words == std::vector<Word>({0x10000,1,0,0,0,0,0,0,71,83}));
+    check(merged_mesh_users(step(0x80)).words[0] == 0);
+    for (Word slot : {0x81u,0x83u}) {
+        try { (void)merged_mesh_users(step(slot)); }
+        catch (const Error& e) {
+            check(std::string_view(e.reason) == "partial_mesh_pointer");
+            continue;
+        }
+        throw std::runtime_error("partial mesh pointer accepted");
+    }
+    const auto strip = indexed_mesh_plan(step());
+    check(strip.inputPrimitive == 6 && strip.primitivesPerGroup == 10 && strip.verticesPerGroup == 12 &&
+          strip.maxVertices == 70 && strip.maxPrimitives == 39 && strip.threadsPerGroup == 128 &&
+          strip.ldsSizeDwords == 1408 && strip.provokingVertex == 2 && strip.esgsItemSize == 7 &&
+          strip.outputPrimitiveSize == 3 && strip.verticesPerPrimitive == 5);
+    auto invalid = step();
+    invalid.indices.automatic = false;
+    denied(invalid,"invalid_mesh_draw");
+    invalid = step();
+    invalid.indices.instances = UINT32_MAX;
+    denied(invalid,"invalid_mesh_draw");
+    for (Word stages : {0x2010u,0x2034u,0x82030u,0x80002030u})
+        change(cx,0x2d5,stages,"unsupported_indexed_mesh_route");
+    change(uc,0x242,2,"unsupported_topology");
+    for (Word group : {3u,3u<<9,(2u<<9)|1})
+        change(uc,0x25b,group,"invalid_mesh_subgroup");
+    for (Word capacity : {0u,4u,257u}) change(cx,0x1ff,capacity,"invalid_mesh_subgroup");
+    for (Word output : {2u,257u}) change(cx,0x2ce,output,"invalid_mesh_subgroup");
+    change(cx,0x29b,0,"invalid_mesh_subgroup");
+    change(cx,0x29b,3,"invalid_mesh_subgroup");
+    for (Word item : {0u,5462u,0x40000001u}) change(cx,0x2ab,item,"invalid_mesh_subgroup");
+
+    cx.erase(0x205);
+    cx[0x2d5] |= 1u<<22;
+    uc[0x242] = 4;
+    const auto list = indexed_mesh_plan(step());
+    check(list.inputPrimitive == 4 && list.primitivesPerGroup == 4 && list.verticesPerGroup == 12 &&
+          list.threadsPerGroup == 96 && list.provokingVertex == 0);
+    cx[0x1ff] = 15;
+    check(indexed_mesh_plan(step()).primitivesPerGroup == 3);
+    uc[0x25b] = (12u<<9) | 2;
+    cx[0x29b] = 1;
+    const auto lines = indexed_mesh_plan(step());
+    check(lines.primitivesPerGroup == 2 && lines.maxPrimitives == 15 && lines.outputPrimitiveSize == 2);
+    cx.erase(0x2ce);
+    denied(step(),"missing_indexed_register");
+}
+
 void rg16_mask() {
     auto cx = context(256,false);
     cx[0x8e] = 3;
@@ -81,6 +168,7 @@ void rg16_mask() {
 }
 
 int main() {
+    mesh_groups();
     rg16_mask();
     {
         auto shape = context(256,false);
