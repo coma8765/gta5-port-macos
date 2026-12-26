@@ -9,6 +9,7 @@ from fex_regions_aot import (decoder, REG, LIMIT, literal, Unsupported, require,
 from native_integer import lower as integer
 from native_fp import lower as floating
 import native_packed
+import native_frame
 
 
 def vector_move(i, operand=None):
@@ -212,6 +213,8 @@ def emit(blocks, spans, observed):
         return 'return;'
 
     shortcuts = continuations(blocks)
+    # More than four candidates would otherwise miss the direct ladder.
+    predicted = {ret for options in shortcuts.values() if len(options) > 4 for ret in options}
     entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]
@@ -253,6 +256,12 @@ def emit(blocks, spans, observed):
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
                 yield f'  uint8_t* {name} = nullptr;'
+        fast = native_frame.trace(seq, blocks, shortcuts)
+        if fast and split:
+            yield '  if constexpr (!Resume) {'
+        yield from fast
+        if fast and split:
+            yield '  }'
         yield f'  if (!m.enter({literal(pc)}, {end-pc}, {len(seq)})) {{'
         if split:
             # Only the slow branch checks why entry failed. The cold switch
@@ -282,7 +291,11 @@ def emit(blocks, spans, observed):
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'
                 options = shortcuts.get(i.address, ())
-                if len(options) <= 4:
+                if len(options) > 4:
+                    # RET has already read the actual stack slot, checked the
+                    # executable target and advanced RSP. A miss uses lookup.
+                    yield '    if (auto next = m.recall(regs[4] - 8, target)) { [[clang::musttail]] return next(m); }'
+                else:
                     for target in sorted(options):
                         yield f'    if (target == {literal(target)}) {{ {go(target)} }}'
                 yield '    return;'
@@ -290,6 +303,8 @@ def emit(blocks, spans, observed):
                 yield f'    if (m.cond({cc})) {{ m.commit({literal(edges[0])}, budget - {j+1}); {go(edges[0])} }}'
                 yield f'    m.commit({literal(edges[1])}, budget - {j+1}); {go(edges[1])}'
             elif i is last:
+                if i.mnemonic == 'call' and len(edges) == 2 and edges[1] in predicted:
+                    yield f'    m.predict(regs[4], {literal(edges[1])}, b{edges[1]});'
                 yield f'    m.commit({literal(edges[0])}, budget - {j+1});'
                 yield '    '+go(edges[0])
             yield '  }'

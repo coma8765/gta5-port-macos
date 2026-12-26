@@ -10,7 +10,7 @@ def lower(i, operand=None):
     wide = bool(ctrl & 4)
     require(not wide or op in ('vmovups', 'vmovdqu', 'vmovupd', 'vbroadcastss'))
     w = vex3 and bool(ctrl & 128)
-    require(not w or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vmovq'))
+    require(not w or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vcvttss2si', 'vmovq'))
     if vex3:
         map_id = {'vbroadcastss': 2, 'vfmadd213ss': 2, 'vfnmadd213ss': 2, 'vfmadd213sd': 2,
                   'vinsertps': 3, 'vroundss': 3, 'vroundsd': 3}.get(op, 1)
@@ -142,6 +142,9 @@ def lower(i, operand=None):
         reserved()
         require(len(args) == 2)
         statement = f'if (!fp::compare(m, {word(args[0])}, {word(args[1])})) return;'
+    elif op == 'vmulsd':
+        require(len(args) == 3)
+        statement = f'if (!fp::multiply_sd(m, {xmm(args[0])}, {xmm(args[1])}, {qword(args[2])})) return;'
     elif op == 'vfmadd213sd':
         require(len(args) == 3 and w)
         statement = f'if (!fp::fma_sd(m, {xmm(args[0])}, {xmm(args[1])}, {qword(args[2])})) return;'
@@ -180,8 +183,9 @@ def lower(i, operand=None):
         statement = f'if (!fp::select_ss<{opcode}, {inclusive}>(m, {xmm(args[0])}, {word(args[2])})) return;'
     elif op == 'vcvttss2si':
         reserved()
-        require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == 4)
-        statement = f'if (!fp::truncate(m, {gpr(args[0].reg)}, {word(args[1])})) return;'
+        require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == (8 if w else 4))
+        fn = 'truncate_i64' if w else 'truncate'
+        statement = f'if (!fp::{fn}(m, {gpr(args[0].reg)}, {word(args[1])})) return;'
     elif op in ('vxorps', 'vxorpd'):
         require(len(args) == 3)
         statement = f'fp::xor_ps(m, {xmm(args[0])}, {xmm(args[1])}, {xmm(args[2])});'

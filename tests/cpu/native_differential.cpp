@@ -74,14 +74,18 @@ struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned le
 #include "native_differential.hpp"
 static_assert(std::size(ops)*32 <= 32768);
 
-void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirect, bool bit_ops = false) {
+void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirect,
+          bool bit_ops = false, bool truncate64 = false) {
     // Alternate clean and sticky precision states. Include signed zero, ties,
-    // min/max, subnormals, infinities, NaNs and the int32 conversion limits.
+    // min/max, subnormals, infinities, NaNs and signed conversion limits.
     constexpr uint32_t cases[] = {0,0x80000000,0x3f800000,0xbf800000,0x40000000,0x3f800001,
         0x00800000,0x7f7fffff,0x7f800000,0xff800000,1,0x7fc12345,0xff812345,0x7fff1234,
         0x40000001,0x3eaaaaab,0x3f000000,0x3fc00000,0xc0200000,0x4effffff,0xcf000000,0x4f000000};
+    constexpr uint32_t bounds[] = {0x5effffff,0x5f000000,0x5f000001,0xdeffffff,0xdf000000,0xdf000001};
     auto value = [&](unsigned pos) -> uint32_t {
         if (k < 2*std::size(cases)) return cases[(k/2+pos) % std::size(cases)];
+        if (truncate64 && k < 2*(std::size(cases)+std::size(bounds)))
+            return bounds[(k/2+pos) % std::size(bounds)];
         if (k < 56) return std::bit_cast<uint32_t>(float(int(rng()%50)-25)/3.0f);
         return rng();
     };
@@ -180,13 +184,16 @@ int main() try {
             const bool bit_ops = (op.bytes[0] == 0xc4 && (op.bytes[1] & 31) == 2 &&
                                   (op.bytes[3] == 0xf7 || op.bytes[3] == 0xf2)) ||
                                  std::strncmp(op.name,"bt ",3) == 0;
+            const bool truncate64 = std::strncmp(op.name,"vcvttss2si ",11) == 0 &&
+                                    op.bytes[0] == 0xc4 && (op.bytes[2] & 0x80);
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
-                seed(m,u,rng,k,op.indirect,bit_ops);
+                seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
                 // The binary32 grid alone often produces arbitrary exponents
                 // in a double. Exercise exact binary64 boundaries as well.
                 if (k < 48 && (std::strncmp(op.name,"vcvtsd2ss ",10) == 0 ||
                                std::strncmp(op.name,"vcvttsd2si ",11) == 0 ||
+                               std::strncmp(op.name,"vmulsd ",7) == 0 ||
                                std::strncmp(op.name,"vroundsd ",9) == 0 ||
                                std::strncmp(op.name,"vfmadd213sd ",12) == 0)) {
                     constexpr uint64_t d[] = {0,0x8000000000000000,1,0x8000000000000001,

@@ -218,6 +218,15 @@ inline uint64_t qword(const auto& m, unsigned reg) {
     return result;
 }
 
+// The checked scalar multiply merges the high qword from lhs, even
+// when the destination aliases rhs. Snapshot rhs before committing.
+inline bool multiply_sd(auto& m, unsigned d, unsigned l, uint64_t rhs) {
+    const FexFloat op{.length=1, .dest=d, .lhs=l, .opcode=0x59, .fp64=true};
+    if (!op.execute(reinterpret_cast<uint64_t (*)[2]>(m.xmm), m.mxcsr, &rhs)) return false;
+    mark(m, d);
+    return true;
+}
+
 // Corrected VFMADD213SD keeps the high qword of its destination and clears
 // YMMH. The input grid starts at exponent -440, so the product's smallest
 // spacing is 2^-984. All nonzero rounded results are normal, and a product
@@ -292,6 +301,14 @@ inline bool select_ss(auto& m, unsigned d, uint32_t rhs) {
     // Strict comparison chooses the second source on ties, including ±0.
     if constexpr (Op == 0xc2) legacy_write(m, d, (Inclusive ? x <= y : x < y) ? UINT32_MAX : 0u);
     else legacy_write(m, d, (Op == 0x5d ? x < y : x > y) ? lhs : rhs);
+    return true;
+}
+inline bool truncate_i64(auto& m, uint64_t& dst, uint32_t bits) {
+    if (!enabled(m)) return false;
+    // Guard before the C++ cast. NaNs, infinities and overflow produce
+    // integer indefinite, the same bits as an exact conversion of -2^63.
+    dst = (bits & 0x7fffffffu) >= 0x5f000000u ? (1ULL << 63) :
+        uint64_t(int64_t(std::bit_cast<float>(bits)));
     return true;
 }
 inline bool truncate(auto& m, uint64_t& dst, uint32_t rhs) {

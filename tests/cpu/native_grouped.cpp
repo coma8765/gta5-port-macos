@@ -113,6 +113,78 @@ int main() try {
     prefix(5);
     check(!run(1), "bad read committed");
     prefix(5);
+    check(!dispatch.links.frames && !dispatch.links.returns && !dispatch.links.hits, "stats disabled");
+    dispatch.trace_links = true;
+    // The prediction is advisory even for a previously observed target.
+    auto shared = [&](uint64_t replacement) {
+        reset();
+        pc = code+16;
+        r[0] = r[2] = 0;
+        r[7] = replacement;
+    };
+    shared(0);
+    check(run(64) == 26 && pc == code+43 && r[0] == 5 && r[2] == 1 &&
+          r[4] == stack && word(stack-8) == code+41, "shared returns");
+    check(dispatch.links.hits == 5 && dispatch.links.returns == 5, "return prediction inactive");
+    shared(code+41);
+    check(run(64) == 7 && pc == code+43 && r[0] == 1 && r[2] == 1 &&
+          r[4] == stack, "overwritten return");
+    for (uint64_t bad : {data, uint64_t{1} << 47}) {
+        shared(bad);
+        check(run(64) == 5 && pc == code+59 && r[4] == stack-8 &&
+              word(stack-8) == bad && !r[2], "invalid replacement");
+    }
+    shared(0);
+    check(run(1) == 1 && pc == code+48 && r[4] == stack-8, "predicted call cut");
+    const uint64_t changed = code+41;
+    std::memcpy(host+1016,&changed,8);
+    check(run(64) == 5 && pc == code+43 && r[0] == 1 && r[2] == 1 &&
+          r[4] == stack, "stale return across dispatch");
+    // Compare a full trace against every reachable split and resume.
+    auto frame = [&](uint64_t dst, uint32_t a = 42, uint32_t b = 77) {
+        std::memset(host+896, 0, 160);
+        std::memset(lo, 0xff, sizeof(lo));
+        std::memcpy(lo, &a, 4);
+        std::memcpy(lo+16, &b, 4);
+        std::memcpy(host+1024, &last, 8);
+        pc = code + 64;
+        r[4] = stack;
+        r[6] = dst;
+        dirty = 0;
+        flags = 2;
+        cancel = 0;
+    };
+    constexpr unsigned pcs[] = {64,68,72,76,96,102,108,114,118,124,129,81,85,11};
+    for (unsigned cut = 0; cut <= 13; ++cut) {
+        frame(stack+16);
+        check(run(cut) == cut && pc == code+pcs[cut], "frame budget");
+        auto previous = dirty;
+        if (cut < 13) check(run(13-cut) == 13-cut, "frame resume");
+        check(pc == last && r[4] == stack+8 && r[7] == stack+16 && flags == 0x16,
+              "frame exit");
+        check(word(stack-24) == stack+16 && word(stack-32) == code+81 &&
+              word(stack-40) == (77ull<<32)+42 && word(stack+16) == word(stack-40),
+              "frame stores");
+        check((dirty | previous) == 24 && lo[48] == 42 && lo[64] == 77 && !lo[63] && !lo[79],
+              "frame lanes");
+    }
+    check(dispatch.links.frames == 2, "frame specialization inactive");
+    frame(stack-36, code+81);
+    check(run() == 13 && word(stack-36) == ((code+81)<<32)+(code+81), "aliased spill");
+    frame(stack-32, last, 0);
+    check(run() == 11 && pc == last && r[4] == stack-24, "redirected leaf");
+    frame(stack-32, 0, 0);
+    check(run() == 10 && pc == code+129 && r[4] == stack-32, "invalid leaf target");
+    frame(data+4093);
+    check(run() == 7 && pc == code+114 && dirty == 8, "frame bounds");
+    frame(stack+16);
+    cancel = 1;
+    check(!run() && r[4] == stack, "cancel frame");
+    cancel = 0;
+    check(run(16,code+108) == 4 && pc == code+96 && !dirty, "frame interior stop");
+    frame(stack+16);
+    check(run(16,0,code+81) == 11 && pc == code+81 && r[4] == stack-24 &&
+          flags == 0x16, "frame service");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());

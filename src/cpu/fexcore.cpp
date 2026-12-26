@@ -1815,6 +1815,9 @@ struct FexExecutor::Impl {
                 // Never disable clocks used to train the retention policy.
                 const auto* timing = std::getenv("PS5_FEX_TIMING");
                 detailed_timing = !timing || std::string_view(timing) != "0";
+#ifdef PS5_ARM_NATIVE_HEADER
+                if (arm) arm->trace_links = detailed_timing;
+#endif
                 if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING counters_only\n");
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
                 hooks.run.PrecisePolls = true;
