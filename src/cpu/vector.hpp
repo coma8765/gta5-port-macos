@@ -344,11 +344,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool packed_and = map == 1 &&
         ((pp == 1 && opcode == 0xdb) || (pp <= 1 && opcode == 0x54));
     const bool load_dword = map == 1 && pp == 1 && !w && !wide && opcode == 0x6e;
-    const bool insert_dword = map == 3 && pp == 1 && !w && !wide && opcode == 0x22;
+    const bool insert_integer = map == 3 && pp == 1 && !wide && opcode == 0x22;
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool add_bytes = map == 1 && pp == 1 && opcode == 0xfc;
     const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
-    const bool add_qwords = map == 1 && pp == 1 && wide && opcode == 0xd4;
+    const bool add_qwords = map == 1 && pp == 1 && opcode == 0xd4;
     const bool subtract_qwords = map == 1 && pp == 1 && opcode == 0xfb;
     const bool unpack_low_ps = map == 1 && !pp && opcode == 0x14;
     const bool multiply_even_unsigned = map == 1 && pp == 1 && opcode == 0xf4;
@@ -408,7 +408,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((reciprocal && lhs) || (mask_move && (direct || w))) return {};
     if ((sib || extended_index) && !reciprocal && !mask_move &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !float_and_not && !float_xor && !checked_move && !signed_widen && !packed_and && !permute32 && !permute64 &&
-        !packed_xor && !load_dword && !insert_dword && !insert_byte && !multiply_even_unsigned &&
+        !packed_xor && !load_dword && !insert_integer && !insert_byte && !multiply_even_unsigned &&
         !pack_unsigned && !pack_unsigned_words && !add_bytes && !add_words && !extract_lane && !shuffle_ps && !blend_dwords && !broadcast_ps &&
         !add_qwords && !subtract_qwords && !unpack_low_ps && !variable_shift && !shared_shift &&
         !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
@@ -550,9 +550,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = wide ? 8 : 4;
     } else if (blend_variable) {
         kind = Kind::blend;
-    } else if (insert_dword || insert_byte) {
+    } else if (insert_integer || insert_byte) {
         kind = Kind::insert;
-        length = insert_byte ? 1 : 4;
+        length = insert_byte ? 1 : w ? 8 : 4;
     } else if (map == 3 && pp == 1 && !wide && direct && (opcode == 0x16 || opcode == 0x17)) {
         // VEXTRACTPS transfers the selected raw dword like VPEXTRD.
         if (lhs) return {};
@@ -706,7 +706,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (kind == Kind::insert) {
             uint64_t source{};
             if (!read(bases[rm], source)) return {};
-            rhs[0] = static_cast<uint32_t>(source);
+            std::memcpy(rhs.data(), &source, length);
         } else if (!scalar_fma && !packed_fma && !read(UC_X86_REG_YMM0 + rm, rhs)) return {};
     } else {
         uint64_t address = next;
@@ -1127,6 +1127,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!read(UC_X86_REG_XMM0 + lhs, value)) return {};
         if (insert_byte)
             reinterpret_cast<uint8_t*>(value.data())[selector & 15] = static_cast<uint8_t>(rhs[0]);
+        else if (w)
+            std::copy_n(rhs.begin(), 2, value.begin() + (selector & 1) * 2);
         else value[selector & 3] = rhs[0];
     } else if (kind == Kind::insert_word) {
         if (!read(UC_X86_REG_XMM0 + lhs, value)) return {};

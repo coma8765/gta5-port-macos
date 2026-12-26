@@ -351,6 +351,33 @@ void signed_qword_compare(bool guarded) {
           fault.detail == "read_unmapped" && fault.fault_address == tail + 1, "VPCMPGTQ SIB page fault");
 }
 
+void add_qwords_xmm() {
+    using Quads = std::array<uint64_t, 4>;
+    for (bool guarded : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x0f,     // vmovdqu (%rdi), %ymm1
+            0xc5, 0xfe, 0x6f, 0x47, 32, // vmovdqu 32(%rdi), %ymm0
+            0xc5, 0xed, 0x76, 0xd2,     // poison ymm2
+            0xc5, 0xf1, 0xd4, 0xd0,     // vpaddq %xmm0, %xmm1, %xmm2
+            0xc5, 0xfe, 0x7f, 0x57, 64,
+            0xc5, 0xed, 0x76, 0xd2,
+            0xc5, 0xf1, 0xd4, 0x16,     // vpaddq (%rsi), %xmm1, %xmm2
+            0xc5, 0xfe, 0x7f, 0x57, 96, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        constexpr auto tail = data + page - 16;
+        cpu->write(data, std::bit_cast<Ymm>(Quads{UINT32_MAX, UINT64_MAX, 3, 4}));
+        cpu->write(data + 32, std::bit_cast<Ymm>(Quads{1, 2, 5, 6}));
+        cpu->write(tail, std::bit_cast<std::array<uint8_t,16>>(std::array<uint64_t,2>{2, 1}));
+        const auto id = cpu->create({.rip = code, .rdi = data, .rsi = tail});
+        const auto result = run(*cpu, id);
+        check(result.reason == Reason::service && result.trap_pc == code + 35 &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(Quads{1ULL << 32, 1}) &&
+              read(*cpu, data + 96) == std::bit_cast<Ymm>(Quads{(1ULL << 32) + 1, 0}),
+              "VPADDQ XMM distinct operands, lane carry, wrap and upper clearing");
+    }
+}
+
 void add_qwords_relative() {
     using Quads = std::array<uint64_t, 4>;
     for (bool guarded : {false, true}) {
@@ -3955,6 +3982,7 @@ int main(int argc, char** argv) try {
 #endif
     service_stops();
     packed_differential();
+    add_qwords_xmm();
     add_qwords_relative();
     rounds_tests();
     paeth_tests();

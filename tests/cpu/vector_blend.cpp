@@ -138,6 +138,40 @@ void insert_byte(bool guarded) {
           fault.state.rip == code + 14 && fault.fault_address == edge, "VPINSRB read fault");
 }
 
+void insert_qword(bool guarded) {
+    auto cpu = program({
+        0xc5, 0x7e, 0x6f, 0x0f,             // vmovdqu (%rdi), %ymm9
+        0xc5, 0xf5, 0x76, 0xc9,             // poison every destination lane
+        0xc4, 0xc3, 0xb1, 0x22, 0xc8, 0xff, // vpinsrq $255, %r8, %xmm9, %xmm1
+        0xc5, 0xfe, 0x7f, 0x0f,
+        0xc5, 0xf5, 0x76, 0xc9,
+        0xc4, 0xe3, 0xb1, 0x22, 0x0e, 0xfe, // vpinsrq $254, (%rsi), %xmm9, %xmm1
+        0xc5, 0xfe, 0x7f, 0x4f, 0x20, 0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    constexpr Words seed{1, 2, 3, 4, 5, 6, 7, 8};
+    constexpr auto last = data + page - 8;
+    constexpr uint64_t scalar = 0x12345678abcd98ef;
+    cpu->write(last, std::bit_cast<std::array<uint8_t, 8>>(uint64_t{0xfedcba9876543210}));
+    for (bool crossing : {false, true}) {
+        cpu->write(data, std::bit_cast<Bytes>(seed));
+        const auto id = cpu->create({.rip = code, .rdi = data, .rsi = last + crossing, .r8 = scalar});
+        const auto result = run(*cpu, id, 8);
+        check(output(*cpu) == Words{1, 2, 0xabcd98ef, 0x12345678} && result.state.r8 == scalar,
+              "VPINSRQ register merge and upper clearing");
+        if (crossing) {
+            check(result.reason == Reason::fault && result.detail == "read_unmapped" &&
+                  result.state.rip == code + 22 && result.fault_address == last + 1, "VPINSRQ short m64");
+        } else {
+            Bytes bytes{};
+            cpu->read(data + 32, bytes);
+            check(result.reason == Reason::service && result.trap_pc == code + 33 &&
+                  std::bit_cast<Words>(bytes) == Words{0x76543210, 0xfedcba98, 3, 4},
+                  "VPINSRQ exact m64, source preservation and upper clearing");
+        }
+    }
+}
+
 void extract_word(bool guarded) {
     auto cpu = program({
         0xc5, 0x7e, 0x6f, 0x0f,             // vmovdqu (%rdi), %ymm9
@@ -232,6 +266,7 @@ int main() try {
     blend_register(true);
     for (bool guarded : {false, true}) {
         insert_byte(guarded);
+        insert_qword(guarded);
         extract_word(guarded);
     }
     rejected();
