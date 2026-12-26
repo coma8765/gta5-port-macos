@@ -4,7 +4,7 @@ The graph supplies legal edges. Their profile weights affect only which
 inconsistent stack adjustments require a fresh proof. Never cache values
 or propagate a pointer across a dispatch, side exit or service boundary.
 """
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 
 from fex_regions_aot import literal
@@ -16,6 +16,49 @@ class Plan:
     ranges: dict[int, tuple[int, int]]
     carry: set[tuple[int, int]]
     slots: dict[tuple[int, int], str]
+
+
+def frame_pointer(graph, blocks, fuse):
+    """Share an independent RBP grant on straight chains, never through a join."""
+    parents = Counter(v for node in graph.nodes for v in node.successors)
+    follow, groups = {}, {}
+    for k, node in enumerate(graph.nodes):
+        seq = blocks[node.pc]
+        # A partial or implicit write also ends the proof. Do not split a
+        # fused group or consume an operand already derived from entry RSP.
+        stop = next((j for j, (i, body, _, _) in enumerate(seq)
+                     if _effect(i, body)[1] != (5, 0)), len(seq))
+        groups[k] = [g for g in fuse(seq, stack_singles=True)
+                     if g['base'] == 5 and g['uses'][-1][0] < stop]
+        if stop == len(seq) and len(node.successors) == 1:
+            v = node.successors[0]
+            if v not in graph.roots and parents[v] == 1:
+                follow[k] = v
+
+    # Each head starts a disjoint chain. Any reachable cycle has an entry
+    # from outside, hence a root or multiple predecessors break the cycle.
+    probes, inherited, slots = {}, set(), {}
+    for k in sorted(set(groups) - set(follow.values())):
+        chain = [k]
+        while chain[-1] in follow:
+            chain.append(follow[chain[-1]])
+        work = [(u, g) for u in chain for g in groups[u]]
+        if len(work) < 2:
+            continue
+        lo = min(g['start'] for _, g in work)
+        hi = max(g['end'] for _, g in work)
+        if hi - lo > 256:
+            continue
+        first, last = work[0][0], work[-1][0]
+        probes[first] = lo, hi-lo
+        inherited.update(chain[chain.index(first)+1:chain.index(last)+1])
+        for u, group in work:
+            for j, disp, _, width in group['uses']:
+                if not 0 < width <= hi-lo or not lo <= disp <= hi-width:
+                    raise ValueError('invalid frame pointer offset')
+                slots[u, j] = (f'm.operand<false>(regs[5] + {literal(disp)}, '
+                               f'bp_proof, {disp-lo}, {width}, true)')
+    return probes, inherited, slots
 
 
 def _block(seq, fuse):

@@ -77,6 +77,13 @@ PROGRAMS = [
      (32, '4889d0 c4c279dec0 eb16'),
      (64, '488907 eb1b'),
      (96, 'ffc1 eb1c')],
+    # Late RBP grant. An aliasing write separates two uses of the
+    # first slot. Only the final store touches the far end of the span.
+    [(0, 'ffc0 eb1c'),
+     (32, 'ffc2 488945f8 eb18'),
+     (64, '4c8906 eb1b'),
+     (96, '4c8b4df8 eb1a'),
+     (128, '4c894d08 eb1a')],
 ]
 
 
@@ -139,6 +146,8 @@ def generate(folder):
                                     offsets={} if name == 'offset' else None))
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
+        if ('bp_proof = m.stack_ram<true, true>' in output) != (name == 'offset'):
+            raise ValueError('wrong frame pointer grant mode')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(
             '#define PS5_ARM_OFFSET_STATS 1\n'

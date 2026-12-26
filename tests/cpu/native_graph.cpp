@@ -260,6 +260,24 @@ void exercise(Runner run) {
 }
 
 void offset_paths() {
+    auto bp = seed(11);
+    bp.r[5] = data+4096;
+    bp.r[6] = bp.r[5]-8;
+    for (unsigned b = 0; b <= 11; ++b) compare(offset,bp,{.budget=b});
+    for (unsigned n = 1; n <= 5; ++n) compare(offset,bp,{.cancel_at=n});
+    for (Run cfg : {Run{},Run{.protect=true},Run{.fence=data+4100},Run{}}) {
+        auto a = bp;
+        compare(offset,a,cfg);
+        const auto counters = offset(a,cfg);
+        const bool denied = cfg.protect || cfg.fence;
+        require(a.pc == bp.pc+(denied ? 128 : 160) && a.retired == (denied ? 9 : 11) &&
+                a.r[0] == 4 && a.r[2] == 0x12345679 && a.r[9] == a.r[8] &&
+                word(a,a.r[5]+8) == (denied ? word(bp,bp.r[5]+8) : a.r[8]),
+                "RBP grant skipped an aliasing store or repeated the prefix");
+        require(counters.probes == 1 && counters.refreshes == 1 && counters.misses == denied &&
+                counters.groups == (denied ? 0 : 3) && counters.reuses == (denied ? 0 : 3) &&
+                counters.steps == (denied ? 2 : 11), "wrong RBP grant accounting");
+    }
     auto s = seed(6);
     auto stats = offset(s,{});
     require(stats.probes == 5 && stats.refreshes == 4 && stats.reuses == 15 &&

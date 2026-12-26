@@ -7,14 +7,14 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 from graph_grants import bind_node
-from graph_offsets import plan
+from graph_offsets import frame_pointer, plan
 from native_graph import Block, Graph
 
 SP = '488b0424'
 BP = '488b4500'
 
 
-def build(*nodes, roots=(0,), weights=()):
+def build(*nodes, roots=(0,), weights=(), bp=False):
     def pc(k):
         return 0x100000 + 256*k
     blocks = {}
@@ -27,11 +27,31 @@ def build(*nodes, roots=(0,), weights=()):
         vertices.append(Block(pc(k), len(seq), len(raw), '', successors))
     graph = Graph(roots, tuple(vertices))
     hits = Counter({(pc(u), pc(v)): n for u, v, n in weights})
+    if bp:
+        return frame_pointer(graph, blocks, arm.fuse)
     result = plan(graph, blocks, arm.fuse, hits) if hits else plan(graph, blocks, arm.fuse)
     return result, list(blocks.values())
 
 
 class GraphOffsetsTest(unittest.TestCase):
+    def test_rbp_chain(self):
+        probes, inherited, slots = build(('90', (1,)), (BP, (2,)), (SP, (3,)),
+                                         ('c5f82845f0', (0,)), bp=True)
+        self.assertEqual(probes, {1: (-16, 24)})
+        self.assertEqual(inherited, {2, 3})
+        self.assertEqual(set(slots), {(1, 0), (3, 0)})
+        self.assertIn('bp_proof, 16, 8, true)', slots[1, 0])
+        self.assertIn('bp_proof, 0, 16, true)', slots[3, 0])
+
+    def test_rbp_boundaries(self):
+        for op in ('40b501', '6689c5', '89c5', '4889c5', 'c5fa2ce8', '5d'):
+            with self.subTest(op=op):
+                self.assertFalse(build((BP+op, (1,)), (BP, ()), bp=True)[0])
+        self.assertFalse(build((BP, (1,)), (BP, ()), roots=(0, 1), bp=True)[0])
+        self.assertFalse(build((BP, (1, 2)), (BP, (2,)), (BP, ()), bp=True)[0])
+        self.assertFalse(build((BP, (1,)), ('488b8500010000', ()), bp=True)[0])
+        self.assertFalse(build((BP+BP, (1,)), ('90', ()), bp=True)[0])
+
     def test_call_with_multiple_entries(self):
         p, _ = build(('e800000000', (1,)), ('c3', (2,)), (SP, ()), roots=(0, 1, 2))
         self.assertEqual(p.ranges, {0: (-8, 16), 1: (0, 16), 2: (-8, 16)})

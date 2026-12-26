@@ -22,6 +22,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     yield f'  bool admit = m.stop - {literal(start)} >= {width} && m.service - {literal(start)} >= {width};'
     probes, slots = [], {}
     ranges, carry = {}, set()
+    bp_ranges, bp_inherited = {}, set()
     if stack or offsets is not None:
         import graph_grants
         if offsets is None:
@@ -32,6 +33,10 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                 raise ValueError('select only one graph stack policy')
             plan = graph_offsets.plan(graph, blocks, fuse, offsets)
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
+            bp_ranges, bp_inherited, bp_slots = graph_offsets.frame_pointer(graph, blocks, fuse)
+            if slots.keys() & bp_slots.keys():
+                raise ValueError('overlapping stack proofs')
+            slots.update(bp_slots)
     for key, expr in probes:
         yield f'  const auto entry{key[-1]} = m.r[{key[-1]}];'
         yield f'  auto* const {key} = admit ? {expr} : nullptr;'
@@ -64,6 +69,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     refresh.intersection_update(ranges)
     if ranges:
         yield '  uint64_t anchor; uint8_t* proof;'
+    if bp_ranges:
+        yield '  uint8_t* bp_proof;'
 
     def event(field):
         return f'm.offset_event<&Dispatcher::Links::offset_{field}>();'
@@ -97,8 +104,15 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
             yield f'  if (!proof) {{ {event("misses")} save({pc}); {ordinary(node.pc)} }}'
         yield f'L{k}: {{'
+        if k in bp_inherited:
+            yield '  ' + event('reuses')
         yield f'  if (left < {len(seq)}) {{ save({pc}); {ordinary(node.pc)} }}'
         yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) return save({pc});'
+        if k in bp_ranges:
+            low, width = bp_ranges[k]
+            yield f'  {event("probes")} if (count) {event("refreshes")}'
+            yield f'  bp_proof = m.stack_ram<true, true>(regs[5] + {literal(low)}, {width});'
+            yield f'  if (!bp_proof) {{ {event("misses")} save({pc}); {ordinary(node.pc)} }}'
         yield f'  m.record_entry({pc}); ++count;'
         removed = set()
         if stack or offsets is not None:
