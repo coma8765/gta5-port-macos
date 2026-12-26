@@ -416,6 +416,56 @@ void dual_raster() {
     reject_pair(cx,targets,"missing_indexed_register");
 }
 
+void postprocess() {
+    auto cx = context(256,false);
+    cx[0x1c5] = 4;
+    for (Word info : {0xa828u,0x40730u}) {
+        cx[0x31c] = info;
+        const Word mask = info == 0xa828 ? 7 : 12;
+        cx[0x8e] = mask;
+        const auto state = indexed_raster(draw(cx),256,256);
+        check(state.write_mask == mask && !state.raster.blend_equations->enabled);
+        auto bad = cx;
+        bad[0x1c5] = 9;
+        reject(draw(bad),"unsupported_color_mask");
+        bad = cx;
+        bad[0x8e] = 15-mask;
+        reject(draw(bad),"unsupported_color_mask");
+        bad = cx;
+        bad[0x1e0] = 0x65000504;
+        reject(draw(bad),"unsupported_blend");
+        bad = cx;
+        bad[0x200] = 0x46;
+        reject(draw(bad),"unsupported_depth_stencil");
+    }
+    cx[0x31c] = 0x10040730;
+    cx[0x8e] = 15;
+    cx[0x1e0] = 0x64000401;
+    const auto full = indexed_raster(draw(cx),256,256);
+    const auto& eq = *full.raster.blend_equations;
+    check(full.write_mask == 15 && eq.enabled &&
+          eq.color == BlendEquation{BlendFactor::one,BlendFactor::source_alpha,BlendOperation::add} &&
+          eq.alpha == BlendEquation{BlendFactor::zero,BlendFactor::source_alpha,BlendOperation::add});
+    cx[0x8e] = 7;
+    reject(draw(cx),"unsupported_blend");
+    cx[0x1e0] = 0x60010008;
+    cx[0x8f] = 0xffff;
+    cx[0x1c5] = 0x4444;
+    const auto rgb = indexed_raster(draw(cx),256,256);
+    const auto& mul = *rgb.raster.blend_equations;
+    check(rgb.write_mask == 7 && mul.enabled && mul.alpha == BlendEquation{} &&
+          mul.color == BlendEquation{BlendFactor::destination_color,BlendFactor::zero,BlendOperation::add});
+    auto bad = cx;
+    bad[0x1e0] = 0x60010009;
+    reject(draw(bad),"unsupported_blend");
+    bad = cx;
+    bad[0x8e] = 15;
+    reject(draw(bad),"unsupported_blend");
+    bad = cx;
+    bad[0x1c5] = 0x4449;
+    reject(draw(bad),"unsupported_blend");
+}
+
 void r8_mask() {
     auto cx = context(512,false);
     cx[0x31c] = 0x8004;
@@ -471,6 +521,7 @@ void rg16_mask() {
 }
 
 int main() {
+    postprocess();
     mesh_groups();
     dual_raster();
     r8_mask();

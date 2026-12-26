@@ -65,6 +65,11 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
     }
     const bool half_float = info == 0x10040730;
     const bool rgb_only = !Mesh && half_float && mask == 7;
+    // These partial writes use an unblended FP16_ABGR export. Preserve
+    // display alpha or the first two plain-half channels, respectively.
+    const bool partial = !Mesh && !Dual &&
+        ((info == 0xa828 && mask == 7) || (info == 0x40730 && mask == 12)) &&
+        read(0xa08f) == 15 && read(0xa1c5) == 4;
     if constexpr (Dual) {
         static_assert(!Mesh);
         if (mask != 0xff || require(0xa08f) != mask || require(0xa1c5) != 0x49)
@@ -72,7 +77,7 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
     } else if constexpr (Mesh) {
         if ((mask != 15 && mask != 255) || require(0xa08f) != mask)
             throw Error{"unsupported_mesh_color_mask", at};
-    } else if ((!rgb_only && mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
+    } else if ((!partial && !rgb_only && mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
         throw Error{"unsupported_color_mask", at};
     const auto blend = decode_blend_equations(require(0xa1e0), at);
     // Straight-alpha RGB with separate coverage accumulation. Keep both
@@ -92,7 +97,16 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
     const bool additive = (Mesh || half_float) && blend.color == sum && blend.alpha == sum;
     constexpr BlendEquation weighted{BlendFactor::one,BlendFactor::source_alpha,BlendOperation::add};
     const bool composite = rgb_only && blend.color == weighted && blend.alpha == BlendEquation{};
-    if (blend.enabled && !additive && !composite && (Mesh || blend.color != rgb || (blend.alpha != alpha && blend.alpha != over)))
+    // State.cpp blendFactor: destination-color multiplication leaves alpha
+    // masked. The full-channel pass uses source alpha for both destination
+    // terms and contributes zero source alpha.
+    constexpr BlendEquation multiply{BlendFactor::destination_color,BlendFactor::zero,BlendOperation::add};
+    constexpr BlendEquation attenuate{BlendFactor::zero,BlendFactor::source_alpha,BlendOperation::add};
+    const bool postprocess = !Mesh && !Dual && half_float && (read(0xa1c5).value_or(0) & 15) == 4 &&
+        ((mask == 7 && blend.color == multiply && blend.alpha == BlendEquation{}) ||
+         (mask == 15 && blend.color == weighted && blend.alpha == attenuate));
+    const bool coverage = !Mesh && blend.color == rgb && (blend.alpha == alpha || blend.alpha == over);
+    if (blend.enabled && (partial || !(additive || composite || postprocess || coverage)))
         throw Error{"unsupported_blend", at};
 
     // State.cpp DecodeState: filled faces, first provoking vertex, no
