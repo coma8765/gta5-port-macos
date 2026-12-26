@@ -20,6 +20,8 @@ struct Run {
     unsigned cancel_at{};
     bool mutate{}, protect{};
     uint64_t fence{};
+    unsigned extra_permissions{};
+    uint64_t extra_value{};
 };
 struct Stats {
     uint64_t regions, blocks, steps;
@@ -41,6 +43,10 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     static const bool initialized = (std::memcpy(text,image,sizeof(image)),true);
     (void)initialized;
     std::memcpy(host,s.page.data(),s.page.size());
+    if (cfg.extra_permissions) {
+        auto* extra = memory.map(data+s.page.size(),4096,cfg.extra_permissions);
+        std::memcpy(extra,&cfg.extra_value,8);
+    }
     if (cfg.mutate) { text[11] ^= 1; memory.bump_text_epoch(); }
     if (cfg.protect) memory.protect(data+4096,4096,4);
     if (cfg.fence) {
@@ -58,6 +64,8 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     s.blocks = dispatch.blocks - before;
     std::memcpy(s.page.data(),host,s.page.size());
     if (cfg.fence) memory.release_gpu_pages();
+    // This synthetic backing was never published to a second engine.
+    if (cfg.extra_permissions) memory.discard_unpublished(data+s.page.size(),4096);
     if (cfg.protect) memory.protect(data+4096,4096,6);
     if (cfg.mutate) { text[11] ^= 1; memory.bump_text_epoch(); }
     if (std::memcmp(text,image,sizeof(image))) throw std::runtime_error("text modified");

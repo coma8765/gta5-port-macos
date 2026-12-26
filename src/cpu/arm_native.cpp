@@ -90,6 +90,23 @@ struct Machine {
     uint8_t* ram(uint64_t addr, unsigned size) const {
         return windows.select(addr).access<Write>(memory, addr, size);
     }
+    // The graph knows the address, never the contents or permissions.
+    // A single-page access can use the checked translation tag directly.
+    struct FixedRead {
+        uint64_t address;
+        explicit operator uint64_t() const { return address; }
+    };
+    static FixedRead fixed_read(uint64_t addr) { return {addr}; }
+    template<bool Write>
+    const uint8_t* ram(FixedRead access, unsigned size) const {
+        static_assert(!Write);
+        constexpr uint64_t end = uint64_t{1} << 47;
+        const auto addr = access.address;
+        if (addr >= end || size > end - addr) return nullptr;
+        if ((size != 4 && size != 8) || size > 4096 - addr % 4096)
+            return ram<false>(addr, size);
+        return memory.ordinary_read(addr, size);
+    }
     // Borrow one RW extent per base register, scoped to this Machine.
     // Use separate slots because RBP need not point into the stack.
     // Neither survives a service or protection change. Treat both as

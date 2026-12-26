@@ -1,6 +1,22 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
-from fex_regions_aot import literal
+from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
 from native_region import local
+
+
+def fixed_read(i):
+    """Specialize the address operand of an already admitted move."""
+    if i.mnemonic not in ('mov', 'vmovss', 'vmovsd') or i.addr_size != 8 or len(i.operands) != 2:
+        return None
+    dst, src = i.operands
+    if dst.type != X86_OP_REG or src.type != X86_OP_MEM or src.size not in (4, 8):
+        return None
+    mem = src.mem
+    if mem.segment or mem.index or not mem.base or i.reg_name(mem.base) != 'rip':
+        return None
+    addr = i.address + i.size + mem.disp
+    if 0 <= addr <= LIMIT - src.size and addr % 4096 <= 4096 - src.size:
+        return f'm.fixed_read({literal(addr)})'
+    return None
 
 
 def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
@@ -129,6 +145,9 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             guards, operands = graph_grants.bind_node(k, seq, slots, bind, fuse)
             if offsets is not None:
                 removed = set(bind(seq, 'false')[0]) - guards.keys()
+                for j, (i, *_) in enumerate(seq):
+                    if j not in operands and (fixed := fixed_read(i)) is not None:
+                        operands[j] = fixed
         else:
             guards, operands = bind(seq, 'false')
         for j, (i, body, out, cc) in enumerate(seq):

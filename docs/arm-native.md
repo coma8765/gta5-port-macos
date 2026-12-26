@@ -131,6 +131,10 @@ A check obtains one writable, non-executable host allocation through the normal 
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
 
+### Fixed RIP-relative reads
+
+With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` can use the existing guest page translation cache when the entire operand fits in one 4 KiB page below 2⁴⁷. Only the address is constant. Each guest read checks the translation and reads the current bytes, including changes from earlier aliased stores. A cache miss checks the full range, read permission, executable exclusion and GPU fences. A denied read exits at the original instruction. Cross-page loads, stores and ordinary blocks retain their existing checks.
+
 ### Loading vector operands
 
 On ARM64 a checked scalar load reads only the requested four or eight bytes into a zeroed vector, then writes one XMM register. This keeps the upper half of YMM unchanged. The data is visible to the next guest operation immediately. Generated graphs collect the modified-register bits for loads in a local mask. All exits, including fault and short-budget paths, merge that mask with any changes made by arithmetic helpers before the dispatcher or an ordinary block resumes. Helpers in a graph may add bits, but cannot consume or clear the mask while it is incomplete. Ordinary blocks and previously generated headers continue to update the mask directly.
