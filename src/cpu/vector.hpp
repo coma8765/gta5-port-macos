@@ -365,9 +365,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VEXTRACTF128 and VEXTRACTI128 copy the same 128 bits without conversion.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && (opcode == 0x19 || opcode == 0x39);
     const bool equal_bytes = map == 1 && pp == 1 && opcode == 0x74;
+    const bool equal_dwords = map == 1 && pp == 1 && opcode == 0x76;
     const bool compare_words = pp == 1 && ((map == 2 && opcode == 0x3e) ||
-        (map == 1 && (opcode == 0x75 || (!wide && opcode == 0x65))));
-    const bool compare_qwords = map == 2 && pp == 1 && opcode == 0x37;
+        (map == 1 && (opcode == 0x75 || opcode == 0x65)));
+    const bool compare_qwords = map == 2 && pp == 1 && (opcode == 0x29 || opcode == 0x37);
     // VPEXTRW 0F C5 reverses the ModRM operands and only accepts registers.
     const bool extract_small = pp == 1 && !wide && !lhs &&
         ((map == 3 && !w && (opcode == 0x14 || opcode == 0x15)) ||
@@ -421,7 +422,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !unpack_low_ps && !variable_shift && !shared_shift &&
         !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
         !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !widen_dwords && !logic &&
-        !shuffle_bytes && !widen_bytes && !expand_bytes && !widen_words && !equal_bytes && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
+        !shuffle_bytes && !widen_bytes && !expand_bytes && !widen_words && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
@@ -525,7 +526,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (equal_bytes) {
         kind = Kind::equal_bytes;
     } else if (compare_qwords) {
-        kind = Kind::greater_signed;
+        kind = opcode == 0x29 ? Kind::equal_qwords : Kind::greater_signed;
     } else if (compare_words) {
         kind = opcode == 0x3e ? Kind::max_words : opcode == 0x65 ? Kind::greater_signed : Kind::equal_words;
     } else if (extract_small) {
@@ -634,7 +635,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::to_gpr;
     } else if (packed_xor || float_xor) {
         kind = Kind::xor_bits; // VXORPS/VXORPD register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
-    } else if (map == 1 && pp == 1 && opcode == 0x76 && direct) {
+    } else if (equal_dwords) {
         kind = Kind::equal;
     } else if (float_and_not || (map == 1 && pp == 1 && opcode == 0xdf && !wide && direct)) {
         kind = Kind::and_not;
@@ -1142,15 +1143,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         value = std::bit_cast<Vector>(words);
         if (!wide) std::fill(value.begin() + 4, value.end(), 0);
     } else if (compare_qwords) {
-        // VPCMPGTQ (VEX.66.0F38.WIG 37) compares signed lanes, including
-        // their high dwords. Unused result lanes stay clear for VEX.128.
+        // Both VPCMPEQQ and VPCMPGTQ produce a single mask per 64-bit
+        // element. Unused result lanes stay clear for VEX.128.
         using Qwords = std::array<int64_t, 4>;
         Qwords left{};
         if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
         const auto right = std::bit_cast<Qwords>(rhs);
         std::array<uint64_t, 4> result{};
         for (unsigned i = 0; i < length / 8; ++i)
-            result[i] = left[i] > right[i] ? UINT64_MAX : 0;
+            result[i] = (kind == Kind::equal_qwords ? left[i] == right[i] : left[i] > right[i]) ? UINT64_MAX : 0;
         value = std::bit_cast<Vector>(result);
     } else if (compare_words) {
         Vector left{};
