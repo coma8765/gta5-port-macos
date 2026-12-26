@@ -42,6 +42,12 @@ struct GuestMemory {
     [[nodiscard]] virtual CopyResult fill(uint64_t, uint8_t, size_t size) {
         return size ? CopyResult::protected_access : CopyResult::ok;
     }
+    // Optional bounded byte scan for paused services. Return the first NUL
+    // offset, limit if absent, or nullopt to retry via ordinary reads. Never
+    // consume a byte beyond the terminator or publish a later GPU write.
+    [[nodiscard]] virtual std::optional<size_t> scan_zero(uint64_t, size_t) {
+        return std::nullopt;
+    }
 };
 struct PrtRange { uint64_t address, size; };
 struct GpuWriteRange {

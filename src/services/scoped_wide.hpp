@@ -49,6 +49,12 @@ inline uint64_t scoped_wide(std::string_view nid, cpu::GuestMemory& memory, cons
     const uint64_t width = narrow ? 1 : 2;
     // Bound the byte scan by fallback_libc's binary budget, including NUL.
     const uint64_t limit = narrow ? (1u << 20) : 4096u;
+    if (narrow && r.rdi) {
+        if (const auto length = memory.scan_zero(r.rdi, limit)) {
+            if (*length >= limit) throw std::runtime_error("scoped_strlen_unterminated");
+            return *length;
+        }
+    }
     for (uint64_t i = 0; i < limit; ++i) {
         std::array<uint8_t, 2> unit{};
         if (!r.rdi || r.rdi > UINT64_MAX - width * i - (width - 1) ||
