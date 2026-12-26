@@ -95,6 +95,12 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
         switch (d[3]) {
         case 0x14204: components=1; break;
         case 0x1b22c: components=2; break; // TextureFormat.cpp R16G16_UINT
+        // AnyPS5 7251c7a8 VertexInput.hpp DecodeVertexFormat and
+        // VertexBufferReadSize. Strided OOB_SELECT=2 checks NUM_RECORDS.
+        // Only admit backed per-vertex half2, with last < d[2] below.
+        case 0x2001d22c:
+            require(!instance && it->format_components == 2);
+            [[fallthrough]];
         case 0x1d22c: components=2; break; // half2
         case 0x38fac: // RGBA8_UNORM
         case 0x39fac: // RGBA8_SNORM
@@ -129,7 +135,7 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
         require(prefix + size + tail <= budget);
         budget -= prefix + size + tail;
         const auto address = start + offset + prefix;
-        out.streams.push_back({semantic,d[3]>>12,stride,instance,address,prefix,
+        out.streams.push_back({semantic,(d[3]>>12)&0x7fu,stride,instance,address,prefix,
                                resource_range(address,size,memory),tail});
     }
     return out;

@@ -142,6 +142,41 @@ void reject(auto mutate, std::string_view reason = mismatch) {
     throw std::runtime_error("accepted invalid indexed stream");
 }
 
+void bounded_half2() {
+    auto configure = [](Fixture& f, Word select = 2, Word records = 5) {
+        // The attribute supplies half2 and offset, the table supplies OOB_SELECT.
+        const Word attr = 3 | (29u<<7) | (1u<<5) | (4u<<14);
+        std::memcpy(f.capture.resources[3].bytes.data(),&attr,sizeof(attr));
+        const std::array<Word,4> raw{0xfffffffc,16u<<16,records,(select<<28)|0x5204};
+        std::memcpy(f.capture.resources[5].bytes.data(),raw.data(),sizeof(raw));
+        auto& binding = f.vertex.vertex_attributes[1];
+        binding.guest_descriptor[2] = records;
+        binding.guest_descriptor[3] = (select<<28)|0x1d22c;
+        f.capture.resources[7].bytes.resize(36);
+    };
+    for (Word width : {2u,4u}) {
+        Fixture f(width);
+        configure(f);
+        const auto out = f.resolve();
+        const auto& s = out.streams.front();
+        check(s.format == 29 && s.stride == 16 && !s.instance && !s.zero_fetch &&
+              s.address == selected && s.prefix == 32 && s.bytes.size() == 36 &&
+              s.bytes.data() == f.capture.resources[7].bytes.data());
+    }
+    for (Word select : {1u,3u})
+        reject([&](Fixture& f) { configure(f,select); }, "unsupported_indexed_vertex_format");
+    for (Word records : {0u,4u})
+        reject([&](Fixture& f) { configure(f,2,records); });
+    reject([&](Fixture& f) {
+        configure(f);
+        f.vertex.vertex_attributes[1].guest_descriptor[3] = 0x1d22c;
+    });
+    reject([&](Fixture& f) {
+        configure(f);
+        f.capture.resources[7].bytes.pop_back();
+    }, "missing_range");
+}
+
 void zero_record_vertex() {
     // Keep the instance stream backed. Only the non-instance V# is empty.
     auto configure = [](Fixture& f, Word stride = 16, Address address = selected,
@@ -201,6 +236,7 @@ void zero_record_vertex() {
 int main() {
     split_identity();
     zero_record_vertex();
+    bounded_half2();
     positive(2);
     positive(4);
     for (Word format : {27u,29u,57u,60u}) {
