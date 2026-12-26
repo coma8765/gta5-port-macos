@@ -16,6 +16,7 @@
 #include "gpu/indexed_bc7.hpp"
 #include "gpu/indexed_bgra.hpp"
 #include "gpu/indexed_data_image.hpp"
+#include "gpu/indexed_unorm_array.hpp"
 #include "gpu/indexed_stage_resources.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_sampler_constants.hpp"
@@ -3116,6 +3117,11 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
                 withBytes:bytes.data()+slice*layer bytesPerRow:row bytesPerImage:slice];
         return texture;
     };
+    if (indexed_unorm_array_control(d[3])) {
+        const auto a = indexed_unorm_array(d,memory);
+        return sampled(a.rg ? MTLPixelFormatRG8Unorm : MTLPixelFormatR16Unorm,
+                       a.width,a.height,a.layers,a.width*2,size_t(a.width)*a.height*2,a.linear);
+    }
     if (d[3] == 0xd0900fac) {
         if (!device.supportsBCTextureCompression) fail("unsupported_indexed_bc7_device");
         const auto bc = indexed_bc7(d,memory);
@@ -3131,7 +3137,8 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
     if (indexed_data_control(d[3])) {
         const auto image = indexed_data_image(d);
         const auto data = image.detile(resource_range(image.address,image.bytes,memory));
-        const auto format = image.format == IndexedDataFormat::r16_unorm ? MTLPixelFormatR16Unorm :
+        const auto format = image.format == IndexedDataFormat::r8_uint ? MTLPixelFormatR8Uint :
+            image.format == IndexedDataFormat::r16_unorm ? MTLPixelFormatR16Unorm :
             image.format == IndexedDataFormat::rg16_unorm ? MTLPixelFormatRG16Unorm :
             image.format == IndexedDataFormat::r32_float ? MTLPixelFormatR32Float : MTLPixelFormatBGRA8Unorm;
         return sampled(format,image.width,image.height,1,image.width*image.texel_bytes,data.size(),data);
@@ -3308,7 +3315,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 }
                 const auto& d = ps.resources.images[i];
                 auto texture = indexed_sampled_uma(device,d,memory,mipmapped);
-                if (!texture || (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
+                if (!texture || texture.pixelFormat == MTLPixelFormatR8Uint || (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
                     fail("indexed_texture_shape");
                 textures.push_back(texture);
                 for (size_t j=0; j<ps.resources.samplers.size(); ++j) {
