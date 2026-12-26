@@ -1,4 +1,5 @@
 #include "compute_views.hpp"
+#include "data_bytes.hpp"
 #include "mesh_stage.hpp"
 #include "vertex_vote.hpp"
 #include "scalar_product.hpp"
@@ -102,7 +103,8 @@ std::string identifier(std::string name, const char* fallback) {
 }
 
 void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path,
-               bool inline_precise, bool scalar_regions, bool simd32_vertex, bool indexed_array_image) {
+               bool inline_precise, bool scalar_regions, bool simd32_vertex, bool indexed_array_image,
+               bool indexed_auxiliary) {
     const bool vertex = stage == "vertex";
     const bool mesh = stage == "mesh";
     const bool compute = stage == "compute";
@@ -127,6 +129,10 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
             }
         }
     }
+    if (indexed_auxiliary && !(simd32_vertex || stage == "fragment"))
+        throw std::runtime_error("unexpected_indexed_auxiliary_stage");
+    // Audit the same validated instruction stream passed to SPIRV-Cross.
+    const auto audit = indexed_auxiliary ? words : std::vector<uint32_t>{};
     CompilerMSL compiler(std::move(words));
     const auto entries = compiler.get_entry_points_and_stages();
     if (entries.size() != 1 || entries[0].execution_model != model || entries[0].name != "main")
@@ -165,7 +171,7 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
     std::ofstream abi(abi_path);
     abi << std::boolalpha << R"({"entry_point":")" << entry << R"(","resources":[)";
     const char* separator = "";
-    bool found_array = false;
+    bool found_array = false, found_auxiliary = false;
     const auto describe = [&](const auto& bindings, std::string_view type, bool storage) {
         for (const auto& b : bindings) {
             if (!compiler.has_decoration(b.id, spv::DecorationDescriptorSet) ||
@@ -179,6 +185,21 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
                 << R"(,"metal_index":)" << metal_index(compiler, b)
                 << R"(,"count":)" << count(shader_type)
                 << R"(,"needs_byte_size":)" << needs_size;
+            const auto slot = compiler.get_decoration(b.id, spv::DecorationBinding);
+            if (indexed_auxiliary && storage && (vertex ? slot == 61 : slot == 126 || slot == 127)) {
+                const auto& block = compiler.get_type(b.base_type_id);
+                if (found_auxiliary || needs_size || !shader_type.array.empty() ||
+                    compiler.get_decoration(b.id, spv::DecorationDescriptorSet) != 0 ||
+                    block.member_types.size() != 1 || compiler.type_struct_member_offset(block, 0) ||
+                    compiler.type_struct_member_array_stride(block, 0) != 4)
+                    throw std::runtime_error("invalid_indexed_auxiliary_buffer");
+                const auto& member = compiler.get_type(block.member_types[0]);
+                if (member.basetype != SPIRType::UInt || member.width != 32 || member.vecsize != 1 ||
+                    member.columns != 1 || member.array.size() != 1 || member.array[0] != 0)
+                    throw std::runtime_error("invalid_indexed_auxiliary_type");
+                abi << R"(,"minimum_dwords":)" << bridge::data_bytes(audit,b.id)/4;
+                found_auxiliary = true;
+            }
             if (type == "storage_image") {
                 const auto& image = shader_type.image;
                 if (image.ms || image.depth || image.sampled != 2 ||
@@ -230,6 +251,8 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
         }
     };
     describe(resources.storage_buffers, "storage_buffer", true);
+    if (indexed_auxiliary && !found_auxiliary)
+        throw std::runtime_error("missing_indexed_auxiliary_buffer");
     describe(resources.uniform_buffers, "uniform_buffer", false);
     if (compute) describe(resources.storage_images, "storage_image", false);
     describe(resources.separate_images, "sampled_image", false);
@@ -300,6 +323,8 @@ int main(int argc, char** argv) try {
         return 0;
     }
     // Only use for validated paired compiler modules targeting 32 lanes.
+    const bool indexed_auxiliary = argc >= 6 && std::string_view(argv[argc-1]) == "--indexed-auxiliary";
+    if (indexed_auxiliary) --argc;
     const bool indexed_array_image = argc >= 6 && std::string_view(argv[argc-1]) == "--indexed-array-image";
     if (indexed_array_image) --argc;
     const bool simd32_vertex = argc >= 6 && std::string_view(argv[argc-1]) == "--simd32-vertex";
@@ -307,8 +332,8 @@ int main(int argc, char** argv) try {
     const bool inline_precise = argc >= 6 && std::string_view(argv[5]) == "--inline-precise";
     const bool regions = inline_precise && argc == 7 && std::string_view(argv[6]) == "--scalar-regions";
     if (argc != 5 && !(argc == 6 && inline_precise) && !regions)
-        throw std::runtime_error("expected INPUT.spv vertex|mesh|fragment|compute OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex] [--indexed-array-image]");
-    translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions, simd32_vertex, indexed_array_image);
+        throw std::runtime_error("expected INPUT.spv vertex|mesh|fragment|compute OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex] [--indexed-array-image] [--indexed-auxiliary]");
+    translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions, simd32_vertex, indexed_array_image, indexed_auxiliary);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

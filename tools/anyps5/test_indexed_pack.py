@@ -446,6 +446,58 @@ class IndexedPack(unittest.TestCase):
                                                 shape="2d_array", sample_scalar="float",
                                                 metal_index=4, needs_byte_size=False))
 
+    def test_fragment_array_fetch(self):
+        self.image_pair(True)
+        self.fragment_bindings[2].update(count=2, image_samplers=[1, 0],
+                                         guest_descriptor=[1]*8 + [1, 0, 0, 13 << 28, 0, 0, 0, 0])
+        self.fragment_resources[2]["count"] = 2
+        self.check_success()
+
+    def test_samplerless_fragment_array(self):
+        self.image_pair(True)
+        self.fragment_bindings = self.fragment_bindings[2:]
+        self.fragment_resources = self.fragment_resources[2:]
+        self.fragment_bindings[0].update(image_samplers=[0],
+                                         guest_descriptor=[1, 0, 0, 13 << 28, 0, 0, 0, 0])
+        self.check_success()
+
+    def test_graphics_storage(self):
+        for vertex, spill in ((True, False), (False, False), (False, True)):
+            base, n = (0, 11) if vertex else (65, 6)
+            first = 0 if spill else 1
+            storage = dict(set=0, kind=1, role=0, binding=base, count=n, guest_descriptor=[1]*4*n,
+                           buffer_atomic=[False]*n, buffer_written=[False]*n)
+            aux = dict(set=0, kind=1, role=7 if spill else 6, binding=127 if spill else base+61,
+                       count=1, guest_descriptor=[3]*32 + [0, 0] if spill else [5]*12)
+            module = dict(stage="vertex" if vertex else "fragment", bindings=[storage, aux],
+                          shader_data_user_words=list(range(32)), memory_offset_dword=32,
+                          shader_data_dwords=34, push_constants=[])
+            guest = dict(set=0, type="storage_buffer", binding=base, count=n,
+                         metal_index=first, needs_byte_size=True)
+            extra = dict(set=0, type="storage_buffer", binding=aux["binding"], count=1,
+                         metal_index=first+n, needs_byte_size=False, minimum_dwords=9)
+            abi = dict(resources=[guest, extra], buffer_size_table_index=25,
+                       push_constant=None if spill else dict(metal_index=0, declared_bytes=128))
+            check = indexed_pack.check_graphics_buffers
+            check(module, abi)
+            for change in (dict(count=2), dict(guest_descriptor=[]), dict(guest_descriptor=[True]),
+                           dict(guest_descriptor=[0]*257), dict(binding=62), dict(role=0)):
+                with self.assertRaises(ValueError):
+                    check(module | dict(bindings=[storage, aux | change]), abi)
+            for change in (dict(metal_index=first), dict(needs_byte_size=True), dict(count=True),
+                           dict(minimum_dwords=0), dict(minimum_dwords=True), dict(minimum_dwords=35)):
+                with self.assertRaises(ValueError):
+                    check(module, abi | dict(resources=[guest, extra | change]))
+            with self.assertRaises(ValueError):
+                check(module, abi | dict(resources=[guest]))
+            with self.assertRaises(ValueError):
+                check(module | dict(bindings=[storage | dict(buffer_written=[True]*n), aux]), abi)
+            if spill:
+                for change in (dict(shader_data_dwords=33), dict(push_constants=[1]),
+                               dict(memory_offset_dword=31), dict(shader_data_user_words=[1]*32)):
+                    with self.assertRaises(ValueError):
+                        check(module | change, abi)
+
     def test_fragment_activity(self):
         self.image_pair(True)
         images, samplers, other = self.fragment_bindings

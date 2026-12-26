@@ -147,12 +147,24 @@ Validate each module with `spirv-val` before translation. A successful
 compile does not validate texture contents, draw ordering or presentation.
 
 For independently validated vertex modules from the paired SIMD32 target,
-append `--simd32-vertex` to `translate_stage` after the other options. It
+pass `--simd32-vertex` to `translate_stage` after `--scalar-regions`. It
 checks a masked register update whose subgroup ballot tests each lane's
 own bit. The branch can use the local predicate only when all inactive
 results match the bypass values and the body has no observable side effects.
 Unproved ballots fail translation in this mode. Omit the option for other
 targets and for fragment stages.
+
+For ordinary indexed pairs the packer then appends `--indexed-array-image`
+when needed and `--indexed-auxiliary` last for flattened SRT (61 or 126)
+or fragment ShaderData (127). Rebuild the translator alongside the packer.
+The auxiliary buffer contains one array of uint32 words. The translator
+audits constant word loads and records their required extent in
+`minimum_dwords`. The packer checks this against the supplied
+`guest_descriptor`. The runtime must still match the table to the draw.
+The size table stays at Metal buffer 25. Guest storage starts at 1 with
+push constants or 0 with spilled ShaderData. The auxiliary buffer follows
+the guest storage slots. A zero sampler mask on a binding 69 array element
+allows fetches from its declared texture and leaves that texture active.
 
 The input is the pre-submission snapshot. If an earlier operation in the
 queue writes a shader dependency, the execution path must resolve that

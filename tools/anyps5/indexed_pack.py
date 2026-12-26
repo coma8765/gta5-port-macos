@@ -79,7 +79,11 @@ def array_image(stage, items, *, abi=False, check_plain=False):
             raise ValueError("invalid indexed array image")
         slots_expected = set()
         if array:
-            slots_expected.update((68, 69, 122))
+            slots_expected.add(69)
+            # Pure texel fetches can omit the sampler binding entirely.
+            # A nonzero usage mask will then fail the range check below.
+            if 122 in slots:
+                slots_expected.update((68, 122))
         if volume:
             slots_expected.update((72, 122))
         if uint:
@@ -138,8 +142,15 @@ def array_image(stage, items, *, abi=False, check_plain=False):
                         raise ValueError("invalid vertex image dimension")
             usage = b.get("image_samplers")
             if (not isinstance(usage, list) or len(usage) != (0 if sampler else count) or
-                    (slot == 69 and not all(usage)) or (slot == 75 and any(usage))):
+                    (slot == 75 and any(usage))):
                 raise ValueError("invalid indexed sampler references")
+            # A zero sampler mask can represent a texel fetch. Require a
+            # populated 2D-array T# for each such element, never a null slot.
+            if slot == 69:
+                for i, mask in enumerate(usage):
+                    if not mask and (words[i*8+3] >> 28 != 13 or
+                                     not (words[i*8] or words[i*8+1] & 255)):
+                        raise ValueError("invalid indexed array fetch")
             masks.extend(usage)
         if ((sampler and (shape[0] in b or "sample_scalar" in b)) or
                 any(type(b.get(k)) is not type(v) or b[k] != v for k, v in expected.items())):
@@ -185,6 +196,84 @@ def check_fragment_activity(module):
     return True
 
 
+def check_graphics_buffers(module, reflection):
+    """Match ordinary indexed storage, flattened SRT and spilled shader data."""
+    vertex = module["stage"] == "vertex"
+    base = 0 if vertex else 65
+    roles = {base: 0, base + 61: 6}
+    if not vertex:
+        roles[127] = 7
+    buffers = {}
+    for b in module.get("bindings", []):
+        slot, count, role = b.get("binding"), b.get("count"), b.get("role")
+        if type(slot) is not int:
+            raise ValueError("invalid graphics binding number")
+        if b.get("kind") != 1 and role not in (0, 6, 7) and slot not in roles:
+            continue
+        words = b.get("guest_descriptor")
+        if (any(type(x) is not int for x in (slot, count, role, b.get("kind"), b.get("set"))) or
+                slot in buffers or roles.get(slot) != role or b["kind"] != 1 or b["set"] != 0 or
+                not isinstance(words, list) or not words or
+                any(type(w) is not int or not 0 <= w <= 0xffffffff for w in words) or
+                b.get("image_samplers") or "image_shape" in b):
+            raise ValueError("invalid indexed storage binding")
+        if role == 0:
+            if not 1 <= count <= (24 if vertex else 8) or len(words) != count * 4:
+                raise ValueError("invalid indexed storage count")
+            for key in ("buffer_written", "buffer_atomic"):
+                if not isinstance(b.get(key), list) or len(b[key]) != count or any(x is not False for x in b[key]):
+                    raise ValueError("writable indexed storage")
+        elif (count != 1 or len(words) > 256 or
+              any(b.get(k) for k in ("buffer_written", "buffer_atomic", "buffer_extent", "buffer_read_bound"))):
+            raise ValueError("invalid indexed auxiliary buffer")
+        buffers[slot] = b
+
+    # A spilled PS block takes the place of push constants. Buffer offsets
+    # follow the active user words, packed four per dword, with zero bias.
+    spill = buffers.get(127)
+    count = buffers[base]["count"] if base in buffers else 0
+    if spill:
+        words = spill["guest_descriptor"]
+        users = module.get("shader_data_user_words")
+        if (base + 61 in buffers or module.get("push_constants") != [] or not isinstance(users, list) or
+                type(module.get("memory_offset_dword")) is not int or type(module.get("shader_data_dwords")) is not int or
+                any(type(x) is not int or not 0 <= x < 32 for x in users) or users != sorted(set(users)) or
+                module.get("memory_offset_dword") != len(users) or module.get("shader_data_dwords") != len(words) or
+                len(words) != len(users) + (count + 3)//4 or any(words[len(users):]) or
+                reflection.get("push_constant") is not None):
+            raise ValueError("invalid indexed shader data")
+
+    # SPIRV-Cross reserves buffer 25 for the size table. The texture and
+    # sampler indices are independent of this namespace.
+    first = 0 if spill else 1
+    if buffers:
+        push = reflection.get("push_constant")
+        if not spill and (not isinstance(push, dict) or type(push.get("metal_index")) is not int or
+                          push["metal_index"] != 0 or push.get("declared_bytes") != 128):
+            raise ValueError("invalid indexed push binding")
+        if reflection.get("buffer_size_table_index") != 25:
+            raise ValueError("invalid indexed size table")
+    for r in reflection.get("resources", []):
+        slot, start, n = r.get("binding"), r.get("metal_index"), r.get("count")
+        if type(slot) is not int:
+            raise ValueError("invalid graphics reflection slot")
+        if r.get("type") != "storage_buffer" and slot not in roles:
+            continue
+        if (any(type(x) is not int for x in (slot, start, n, r.get("set"))) or
+                r.get("type") != "storage_buffer" or r["set"] != 0 or slot not in buffers or
+                n != buffers[slot]["count"] or start != (first if slot == base else first + count) or
+                start + n > 25 or
+                r.get("needs_byte_size") is not (slot == base)):
+            raise ValueError("invalid indexed storage reflection")
+        b = buffers.pop(slot)
+        if slot != base:
+            minimum = r.get("minimum_dwords")
+            if type(minimum) is not int or not 1 <= minimum <= len(b["guest_descriptor"]):
+                raise ValueError("indexed auxiliary read exceeds descriptor")
+    if buffers:
+        raise ValueError("incomplete indexed storage reflection")
+
+
 def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
     if ranges is None:
         run(args.first_draw, "--indexed-pair", snapshot, str(ordinal), pair)
@@ -218,6 +307,8 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
         extra = ["--simd32-vertex"] if stage == "vertex" else []
         if array and (4 if stage == "vertex" else 69) in array:
             extra.append("--indexed-array-image")
+        if not mesh and any(b.get("role") in (6, 7) for b in module.get("bindings", [])):
+            extra.append("--indexed-auxiliary")
         flags = [] if stage == "mesh" else ["--scalar-regions"]
         run(args.translate_stage, spv, stage, pair / (stage + ".metal"), abi,
             "--inline-precise", *flags, *extra)
@@ -226,6 +317,8 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
                 array_image(stage, reflection.get("resources", []), abi=True, check_plain=activity) != array):
             raise ValueError(f"pair{ordinal} {stage} ABI mismatch")
 
+        if not mesh:
+            check_graphics_buffers(module, reflection)
         if stage == "mesh":
             size = reflection.get("local")
             vertices = reflection.get("output_vertices")
