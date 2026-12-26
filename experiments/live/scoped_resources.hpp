@@ -803,6 +803,7 @@ class Snapshotter {
                 copy_destination(pointer(std::span(*user).last<2>()));
             }
         }
+        bool direct_vertex_float4 = false;
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
             const Word bound = compute ? compute_words : bank == 0x8c ? vertex_words : bank == 0xc ? pixel_words : 32;
@@ -902,6 +903,11 @@ class Snapshotter {
                         fetch(b.address, b.size);
                     } catch (const gpu::Error&) { missing(address, 4); }
                 } else if ((d[3] == 0x0004dfac || d[3] == 0x0004bfac) && stride == 16 && d[2]) {
+                    // A complete Float4Buffer in VS users 8..11 occupies
+                    // both legacy pointer pairs. Its stride and format put
+                    // both pairs outside PrimitiveViews' 48-bit address domain.
+                    if (bank == 0x8c && i == 8 && d[3] == 0x4dfac)
+                        direct_vertex_float4 = true;
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = image_words();
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
@@ -910,7 +916,8 @@ class Snapshotter {
             }
         }
         if (compute) return;
-        if (auto pair = at<2>(state.sh, 0x94); !declared && vertex_words >= 10 && pair && pointer(*pair)) {
+        if (auto pair = at<2>(state.sh, 0x94);
+            !declared && !direct_vertex_float4 && vertex_words >= 10 && pair && pointer(*pair)) {
             const auto address = pointer(*pair);
             auto raw = fetch(address, 32);
             if (!raw.empty()) {

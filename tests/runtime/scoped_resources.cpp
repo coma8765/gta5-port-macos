@@ -715,6 +715,24 @@ int main() try {
             auto fork = make(both);
             const auto branches = capture_resources(*engine, mappings, fork, shaders);
             check(branches.missing.empty() && fork.resources.size() == indexed.resources.size()+1);
+            // With twelve live users, a direct float4 V# in words 8..11
+            // consumes both of the legacy pointer slots. Keep the actual
+            // records and never chase the packed stride/control as addresses.
+            auto direct = prefix;
+            direct[12] = 0x30018;
+            direct[3] = 16u << 16;
+            direct[4] = 3;
+            direct[5] = 0x4dfac;
+            auto typed = make(direct);
+            const auto gathered = capture_resources(*engine, mappings, typed, shaders);
+            check(gathered.missing.empty() && gathered.overflow.empty());
+            const auto buffer = std::ranges::find(typed.resources, target, &gpu::Resource::address);
+            check(buffer != typed.resources.end() && buffer->bytes.size() == 48 && buffer->bytes[0] == 62);
+            direct[3] |= 0x10; // Unmapped 48-bit V# base with nonzero high address bits.
+            auto absent = make(direct);
+            const auto unresolved = capture_resources(*engine, mappings, absent, shaders);
+            check(unresolved.missing.size() == 1 && unresolved.missing.front().address == (uint64_t{0x10} << 32 | target) &&
+                  unresolved.missing.front().bytes == 48);
             // The same positions really are pointer pairs when declared.
             prefix[2] = vdesc;
             prefix[3] = 0;
