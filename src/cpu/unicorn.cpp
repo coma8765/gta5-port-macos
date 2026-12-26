@@ -427,6 +427,7 @@ public:
     }
 
 #ifdef PS5_FEXCORE
+    std::optional<bool> compare_snapshot(uint64_t, std::span<const uint8_t>) override;
     std::optional<size_t> scan_zero(uint64_t address, size_t limit) override;
 #endif
     CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override;
@@ -2129,6 +2130,21 @@ CopyResult CheckedMemory::prepare_guest_store(uint64_t address, size_t size) con
 #endif
 
 #ifdef PS5_FEXCORE
+std::optional<bool> CheckedMemory::compare_snapshot(uint64_t address, std::span<const uint8_t> expected) {
+    auto& owner = static_cast<CheckedEngine&>(engine);
+    const size_t n = expected.size();
+    // Only one complete shared, non-executable RW allocation. Decline
+    // before any retirement or tail hook and never cache a backing pointer.
+    if (!owner.shared_memory || owner.retire || owner.gpu_failure || owner.shared_memory->has_gpu_fences() ||
+        !n || n > UINT64_MAX - address || !ordinary_data(address, n, true) ||
+        validate(address, n, 4) != CopyResult::ok || probe_write(address, n) != CopyResult::ok ||
+        !gpu_readable(address, n, true))
+        return std::nullopt;
+    const auto* live = owner.shared_memory->lookup(address, n, 6);
+    if (!live) return std::nullopt;
+    return std::memcmp(live, expected.data(), n) == 0;
+}
+
 std::optional<size_t> CheckedMemory::scan_zero(uint64_t address, size_t limit) {
     auto& owner = static_cast<CheckedEngine&>(engine);
     // Decline before any possible fence callback. Ordinary byte reads then

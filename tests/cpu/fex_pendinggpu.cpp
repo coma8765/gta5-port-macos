@@ -30,6 +30,37 @@ auto state(const Exit& e) {
                     r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp);
 }
 
+void snapshot_edges(Engine& cpu, bool accelerated) {
+    constexpr uint64_t start = data + 32 * page, bytes = 4 * page, split = start + bytes;
+    auto& memory = cpu.memory();
+    const auto expected = std::bit_cast<Word>(fresh);
+    cpu.map(start, bytes, 6);
+    cpu.map(split, bytes, 6);
+    cpu.map(start - page, page, 5);
+    cpu.map_tail(split + bytes, 64);
+    cpu.write(split - 4, expected);
+    check(!memory.compare_snapshot(split - 8, expected), "CPU-only mapping accepted");
+    cpu.protect_data(start, bytes * 2, 6);
+    // A single checked interval covers two adjacent backing allocations.
+    check(!memory.compare_snapshot(split - 4, expected), "crossed shared backing");
+    Word observed{};
+    check(memory.read(split - 4, observed) == CopyResult::ok && observed == expected,
+          "crossing snapshot fallback failed");
+    check(!memory.compare_snapshot(start - page, expected) &&
+          !memory.compare_snapshot(split + bytes, expected) &&
+          !memory.compare_snapshot(UINT64_MAX - 3, expected) &&
+          !memory.compare_snapshot(start, {}), "invalid snapshot accepted");
+    cpu.write(split - expected.size(), expected);
+    const auto match = memory.compare_snapshot(split - expected.size(), expected);
+    auto stale = expected;
+    stale.back() ^= 1;
+    const auto mismatch = memory.compare_snapshot(split - expected.size(), stale);
+    check(accelerated ? match == true && mismatch == false : !match && !mismatch,
+          "snapshot equality or fallback mismatch");
+    cpu.protect_gpu_readonly(start, bytes);
+    check(!memory.compare_snapshot(split - expected.size(), expected), "GPU read-only accepted");
+}
+
 std::vector<Exit> exercise(Engine& cpu, bool profile) {
     cpu.map(load, page, 5);
     cpu.map(data, 4 * page, 6);
@@ -187,9 +218,13 @@ std::vector<Exit> exercise(Engine& cpu, bool profile) {
         check(cpu.memory().write(target, std::bit_cast<Word>(fresh)) == CopyResult::ok,
               "protection preceded publication");
     }) && joins == prior, "arm protection fence");
+    check(!cpu.memory().compare_snapshot(target, std::bit_cast<Word>(old)) &&
+          !cpu.memory().compare_snapshot(label, Word{}) && joins == prior,
+          "snapshot bypassed or retired GPU fence");
     cpu.protect_data(data, 4 * page, 4);
     check(joins == prior + 1 && !cpu.gpu_writable(target, 8), "protection skipped retirement");
     drain(prior + 1);
+    check(!cpu.memory().compare_snapshot(target, std::bit_cast<Word>(fresh)), "protected snapshot");
     check(run(load, target, 0).rax == fresh, "stale protected read");
     const auto writer = cpu.create({.rip=store, .rax=old, .rdi=target});
     const auto fault = cpu.run(writer, 128, std::chrono::steady_clock::now() + 3s);
@@ -215,6 +250,8 @@ std::vector<Exit> exercise(Engine& cpu, bool profile) {
         } catch (const std::runtime_error& e) {
             check(std::string_view(e.what()) == "pending_renderer_failed" && attempts == 1,
                   "GPU failure changed or retried");
+            check(!cpu.memory().compare_snapshot(target, Word{}) && attempts == 1,
+                  "snapshot bypassed sticky GPU failure");
         }
     }
     return exits;
@@ -223,6 +260,8 @@ std::vector<Exit> exercise(Engine& cpu, bool profile) {
 
 int main() try {
     auto reference = unicorn(), trial = fexcore();
+    snapshot_edges(*reference, false);
+    snapshot_edges(*trial, true);
     const auto a = exercise(*reference, false);
     const auto b = exercise(*trial, true);
     check(a.size() == b.size(), "exit count mismatch");

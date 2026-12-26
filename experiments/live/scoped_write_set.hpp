@@ -327,6 +327,12 @@ public:
             // Stream the stale-image check through bounded scratch. No
             // write is attempted until every snapshot has compared equal.
             const auto before = snapshot(w);
+            if (w.owned) {
+                if (const auto match = memory.compare_snapshot(w.address, before)) {
+                    if (!*match) throw std::runtime_error("stale_scoped_write_target");
+                    continue;
+                }
+            }
             live.resize(w.owned ? std::min<size_t>(w.size, 1u << 20) : w.size);
             for (size_t at = 0; at < w.size; at += live.size()) {
                 auto part = std::span(live).first(std::min(live.size(), w.size - at));
