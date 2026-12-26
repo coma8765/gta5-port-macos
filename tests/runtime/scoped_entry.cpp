@@ -75,7 +75,7 @@ void varied_flip_options() {
         check(options.parse(static_cast<int>(argv.size()), argv.data()) == valid,
               "unexpected varied flip parse result");
         if (valid)
-            check(options.enabled() && options.varied && options.save &&
+            check(options.enabled() && options.varied && !options.varied_capture && options.save &&
                   std::string_view(options.save) == "next", "lost varied flip trigger");
     };
     constexpr auto flip = "--checkpoint-on-varied-flip";
@@ -89,6 +89,38 @@ void varied_flip_options() {
     for (auto other : {"--checkpoint-after-calls", "--checkpoint-after-submission", "--checkpoint-before-event"})
         parse({other, "1", save, "next", flip}, false);
     parse({flip, "--checkpoint-before-import", "abcdefghijk", save, "next"}, false);
+}
+
+void varied_capture_options() {
+    auto parse = [](std::vector<const char*> flags, bool valid) {
+        flags.insert(flags.begin(), 3, nullptr);
+        Checkpoints options;
+        check(options.parse(static_cast<int>(flags.size()), flags.data()) == valid,
+              "unexpected varied capture parse result");
+        if (valid)
+            check(options.varied_capture && std::string_view(options.varied_capture) == "frame.ppm" &&
+                  !options.varied && !options.save, "lost independent varied capture");
+        return options;
+    };
+    constexpr auto capture = "--capture-varied-flip", save = "--checkpoint-save";
+    check(!parse({capture, "frame.ppm"}, true).enabled(), "capture enabled checkpoints");
+    const auto resumed = parse({"--checkpoint-load", "previous", "--shader-store", "/store",
+                                capture, "frame.ppm", "--shader-requests", "/requests", "--pad-stdin"}, true);
+    check(resumed.load && resumed.shader_store && resumed.shader_requests && resumed.pad_stdin,
+          "capture lost restore, shader or pad options");
+    parse({capture}, false);
+    parse({capture, ""}, false);
+    parse({capture, "frame.ppm", capture, "other.ppm"}, false);
+    parse({capture, "frame.ppm", save, "next"}, false);
+    parse({capture, "frame.ppm", "--gpu-capture-dir", "stream"}, false);
+    parse({"--capture-submission", "file", capture, "frame.ppm"}, false);
+    for (auto stop : {"--checkpoint-on-varied-flip", "--checkpoint-after-init", "--checkpoint-before-failure"})
+        parse({capture, "frame.ppm", save, "next", stop}, false);
+    for (auto stop : {"--checkpoint-after-calls", "--checkpoint-after-submission", "--checkpoint-before-event"})
+        parse({stop, "1", save, "next", capture, "frame.ppm"}, false);
+    parse({capture, "frame.ppm", save, "next", "--checkpoint-before-import", "abcdefghijk"}, false);
+    parse({capture, "frame.ppm", save, "next", "--checkpoint-after-exports", "1",
+           "--shader-store", "/store", "--shader-requests", "/requests"}, false);
 }
 
 void scoped_flip_interval() {
@@ -488,6 +520,7 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 int main() try {
     mapping_options();
     varied_flip_options();
+    varied_capture_options();
     scoped_flip_interval();
     scoped_defaults();
     const auto objects = backing();

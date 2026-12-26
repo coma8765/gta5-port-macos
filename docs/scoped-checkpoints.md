@@ -220,6 +220,15 @@ color. This compares active BGRA8 pixels within each flip, ignoring alpha
 and allocation padding. It starts watching after restore. A hit is a
 candidate for visual review and does not imply a recognizable scene.
 
+For an image alone, use `--capture-varied-flip NEW_PPM` with an optional
+`--checkpoint-load FILE`. After each indexed flip, the scoped runner reads
+the active registered tiled BGRA8 surface from committed guest memory.
+It skips uniform RGB, writes the first varied image as a private binary
+P6 file and exits with `varied_flip_saved`. At 3840×2160 the file takes
+about 24 MiB. The output path must be new. This mode excludes checkpoint
+saving and submission or stream capture. It can be used with pad input.
+A varied image can still be a loading screen.
+
 The scoped indexed path can retire a contiguous batch of blocking guest
 memory copies after rendering and before the wait for an existing display
 surface. Each endpoint needs an exact, disjoint snapshot in one GPU-visible

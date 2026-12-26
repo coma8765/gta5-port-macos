@@ -1,5 +1,6 @@
 #include "../../experiments/gpu/indexed_execution.hpp"
 #include "../../experiments/gpu/indexed_chain.hpp"
+#include "../../experiments/gpu/indexed_ppm.hpp"
 #include "gpu/indexed_surface.hpp"
 #include <bit>
 
@@ -323,6 +324,33 @@ void chained_passes(ChainCase test, std::string_view failure = {}) {
     check(c == original);
 }
 
+void varied_ppm() {
+    const auto layout = rgba_tiles(target,3,2);
+    Resource surface{target,std::vector<uint8_t>(layout.size,0x3d)};
+    for (Word y=0; y<2; ++y)
+        for (Word x=0; x<3; ++x) {
+            auto* pixel = surface.bytes.data() + guest_surface_offset(layout,x,y);
+            pixel[0] = 0;
+            pixel[1] = pixel[2] = 255;
+            pixel[3] = uint8_t(y*3+x);
+        }
+    // Flat yellow with varying alpha and unrelated tile padding.
+    check(indexed_varied_ppm(surface,3,2).empty());
+    surface.bytes[guest_surface_offset(layout,2,0)] = 17;
+    surface.bytes[guest_surface_offset(layout,0,1)+1] = 10;
+    surface.bytes[guest_surface_offset(layout,2,1)+2] = 128;
+    const auto before = surface;
+    const std::vector<uint8_t> expected{
+        'P','6','\n','3',' ','2','\n','2','5','5','\n',
+        255,255,0, 255,255,0, 255,255,17,
+        255,10,0, 255,255,0, 128,255,0};
+    check(indexed_varied_ppm(surface,3,2) == expected && surface == before);
+    surface.bytes.pop_back();
+    try { (void)indexed_varied_ppm(surface,3,2); }
+    catch (const Error& e) { check(std::string_view(e.reason) == "indexed_display_extent"); return; }
+    throw std::runtime_error("short indexed scanout accepted");
+}
+
 enum class DisplayCase { adjacent, changed_target, split };
 
 void root_display(DisplayCase test) {
@@ -408,6 +436,7 @@ void root_display(DisplayCase test) {
 }
 
 int main() {
+    varied_ppm();
     offscreen_chain(OffscreenCase::valid);
     offscreen_chain(OffscreenCase::draw_grid,"missing_indexed_acquire");
     offscreen_chain(OffscreenCase::grid_grid,"missing_indexed_acquire");

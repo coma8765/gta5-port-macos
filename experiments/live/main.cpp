@@ -411,7 +411,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     if (argc >= 3 && std::string_view(argv[2]) == "--execute-scoped") {
         ps5::runtime::live_profile::Checkpoints options;
         if (!options.parse(argc, argv) || (window && (options.pad_stdin || options.save))) {
-            std::cerr << "usage: ps5_live IMAGE --execute-scoped [--pad-stdin] [--extended-mappings] [--shader-store ABS_DIR [--shader-requests NEW_ABS_DIR]] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
+            std::cerr << "usage: ps5_live IMAGE --execute-scoped [--pad-stdin] [--extended-mappings] [--shader-store ABS_DIR [--shader-requests NEW_ABS_DIR]] [--capture-submission FILE | --gpu-capture-dir NEW_DIR | --capture-varied-flip NEW_PPM] "
                          "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
                          "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
                          "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "

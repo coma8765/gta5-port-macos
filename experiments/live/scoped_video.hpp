@@ -49,6 +49,8 @@ public:
         last_counter = ticks;
     }
 
+    uint32_t active_slot() const { return current_index; }
+
     // The first graphics submission starts from known empty shader state.
     // Do not assume a reset for later submissions.
     bool fresh_graphics() const { return !graphics_started; }

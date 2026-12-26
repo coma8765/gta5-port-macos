@@ -22,6 +22,7 @@
 #include "scoped_image_copy.hpp"
 #include "scoped_register_sync.hpp"
 #include "../gpu/save.hpp"
+#include "../gpu/indexed_ppm.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
 #include "services/scoped_sort.hpp"
@@ -44,6 +45,25 @@
 
 namespace ps5::runtime::live_profile {
 namespace {
+// Read the active guest allocation only after retirement. Intermediate
+// attachments and host presentation textures do not establish scanout.
+std::vector<uint8_t> read_scoped_flip(cpu::Engine& engine, const services::ScopedMap& mappings,
+                                      const ScopedVideo& video) {
+    const auto handle = video.blank_handle();
+    const auto slot = video.active_slot();
+    video.validate_surface(engine, mappings, handle, slot);
+    const auto& group = *video.registration(handle);
+    const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
+    const gpu::OfflineDisplay display{handle,attr[3],attr[4],group.addresses,attr[1],attr[5],attr[8]};
+    display.validate();
+    if (display.mode || display.format || display.allocation_size() > (64u << 20))
+        throw std::runtime_error("unsupported_indexed_display");
+    gpu::Resource source{display.addresses[slot], std::vector<uint8_t>(display.allocation_size())};
+    if (engine.memory().read(source.address, source.bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("unreadable_indexed_display");
+    return gpu::indexed_varied_ppm(source, display.width, display.height);
+}
+
 struct Progress {
     uint64_t workers_started{}, worker_create_errors{}, workers_exited{}, worker_calls{};
     uint64_t fallback_calls{}, calls{}, pc{}, trap{}, caller{}, fault{};
@@ -386,6 +406,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.previous_prefix = progress.prefix;
             ++progress.events;
         }
+        bool presented = false;
         auto event = pending ? std::move(*pending) : schedule.next(allowed, window ? &closed : &interrupted);
         pending.reset();
         // Guest CPU instructions may signal the label on the way to this
@@ -625,7 +646,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 capture, descriptor, clock_ticks, owned_shader);
                         } else if (!video.fresh_graphics()) {
                             graphics = true;
-                            bool presented = false;
                             std::optional<ScopedSyncResult> shared;
                             if (options.shader_store && (offscreen_indexed(words) || direct_indexed_display(words)))
                                 shared = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
@@ -1158,6 +1178,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (thread != main_thread) ++progress.worker_calls;
         if (!init_trap && !progress.calls) initialized = true;
         ++progress.calls;
+        if (presented && options.varied_capture) {
+            const auto ppm = read_scoped_flip(engine, mappings, video);
+            if (!ppm.empty()) {
+                gpu::save_capture(options.varied_capture, ppm);
+                progress.saved = true;
+                varied_flip = true;
+                return;
+            }
+        }
     }
     throw std::runtime_error("cancelled");
 }
@@ -1237,7 +1266,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (progress.stream) progress.stream->finish();
         progress.executed = engine->began_execution();
         if (options.observe) progress.report_trace();
-        progress.print("checkpoint_saved");
+        progress.print(options.varied_capture ? "varied_flip_saved" : "checkpoint_saved");
         return 0;
     } catch (const gpu::Error& error) {
         progress.executed = engine && engine->began_execution();
