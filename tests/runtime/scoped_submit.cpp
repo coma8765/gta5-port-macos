@@ -572,6 +572,12 @@ int main() try {
         journal.stage_scratch(2, scratch, 1);
         check(journal.size() == 4 && journal.bytes() == 24 && pages() == before);
         journal.commit();
+        static_assert(noexcept(journal.touches({labels,8})));
+        check(journal.touches({labels,8}) && journal.touches({labels+3,1}));
+        check(journal.touches({labels-4,5}) && journal.touches({labels+7,5}));
+        check(journal.touches({labels-1,10}) && journal.touches({scratch,4}));
+        check(!journal.touches({labels-8,8}) && !journal.touches({labels+8,8}));
+        check(!journal.touches({input,8}) && !journal.touches({desc,16}));
         auto expected = before;
         std::copy(second.begin(), second.end(), expected[0].begin() + (labels - base));
         expected[0][scratch - base] = 1;
@@ -1108,6 +1114,12 @@ int main() try {
         check(volume.bytes() == bytes/2 + bytes/256);
         verify(slab,block);
         volume.commit();
+        check(volume.touches(target.color) && volume.touches(target.keys));
+        check(volume.touches({keys+target.keys.bytes-1,1}));
+        check(!volume.touches({keys+target.keys.bytes,1}));
+        // Only the first half of each tile is physically cleared.
+        check(!volume.touches({slab+tile/2,tile/2}));
+        check(volume.touches({slab+tile/2-1,2}) && volume.touches({slab+tile-1,2}));
         for (size_t off = 0; off < bytes; off += tile)
             std::fill_n(block.data()+off,tile/2,0);
         verify(slab,block);
