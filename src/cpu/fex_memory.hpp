@@ -41,13 +41,17 @@ class FexMemory final {
     uint64_t data_epoch{next_epoch()};
     uint64_t code_epoch{data_epoch};
     uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
-    uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
-        if (!size || !required || required > 7) return nullptr;
+    uint8_t* translated(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
         const auto offset = address % page;
         const auto& entry = tlb[address / page % tlb.size()];
         const auto mask = ~(page - 1) | required | forbidden;
         if (size <= page - offset && (entry.tag & mask) == ((address - offset) | required))
             return entry.host + offset;
+        return nullptr;
+    }
+    uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
+        if (!size || !required || required > 7) return nullptr;
+        if (auto* p = translated(address, size, required, forbidden)) return p;
         return fill(address, size, required, forbidden);
     }
 public:
@@ -109,6 +113,27 @@ public:
         // Executable writes must take the invalidating backend path.
         if ((elf & 3) == 3) return nullptr;
         return resolve(address, size, elf, elf & 2 ? 1 : 0);
+    }
+    // Privileged Engine::read only, after GPU synchronization. Prefer an
+    // ordinary readable translation. On a miss, a cached execute-only page
+    // can supply live instruction bytes without granting data TLB access.
+    // A cold page still takes the original fill and text fallback.
+    [[nodiscard]] const uint8_t* host_read(uint64_t address, uint64_t size, bool& privileged) const {
+        privileged = false;
+        constexpr uint64_t limit = uint64_t{1} << 47;
+        if (!size || address >= limit || size > limit - address) return nullptr;
+        if (auto* p = translated(address, size, 4, 0)) return p;
+        if (size <= page - address % page) {
+            const auto* region = cache[address / page % cache.size()];
+            if (region && address >= region->start) {
+                const auto offset = address - region->start;
+                if (offset / page < region->permissions.size() && region->permissions[offset / page] == 1) {
+                    privileged = true;
+                    return region->bytes + offset;
+                }
+            }
+        }
+        return fill(address, size, 4, 0);
     }
     // Aligned pointer chasing must exclude all executable storage, including
     // readable text. Partial, hooked tails have no published backing here.

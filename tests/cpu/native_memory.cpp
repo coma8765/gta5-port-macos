@@ -48,6 +48,65 @@ void boundaries() {
     }
 }
 
+void host_inspection() {
+    FexMemory m;
+    auto read = [&](uint64_t addr, uint64_t size, const uint8_t* expected, bool inspection=false) {
+        bool privileged = !inspection;
+        check(m.host_read(addr,size,privileged) == expected && privileged == inspection,
+              "wrong host pointer or inspection privilege");
+    };
+    // Both addresses use the same region-cache index and data TLB slot.
+    constexpr auto conflict = base + 256*page;
+    auto* text = m.map(base,2*page,1);
+    auto* data = m.map(conflict,2*page,6);
+    read(conflict,8,data);
+    read(base,8,nullptr); // cold X-only miss leaves the region available
+    read(base,8,text,true);
+    read(conflict,8,data);
+    read(base+page-8,8,text+page-8,true);
+    read(base+page-7,8,nullptr);
+    read(base,0,nullptr);
+    read(base,UINT64_MAX,nullptr);
+    check(!m.lookup(base,1,4) && !m.ordinary_read(base,1) && !m.lookup(base,1,2),
+          "inspection granted guest access");
+    check(m.lookup(base,1,1)==text,"execute tag");
+    read(base,1,text,true);
+    check(!m.lookup(base,1,4),"execute tag granted data access");
+    read(conflict,8,data); // refill data and evict the cached region
+    read(base,8,nullptr);
+    read(base,8,text,true);
+    m.fence_gpu_pages(std::array<GpuWriteRange,1>{{{conflict+17,1}}});
+    read(conflict,8,nullptr);
+    read(conflict+page-1,2,nullptr);
+    check(m.text(base)==text,"reprime after fenced collision");
+    read(base,8,text,true);
+    m.release_gpu_pages();
+    read(conflict+page-1,2,data+page-1);
+
+    // Keep two owners live at one guest address, then revoke and replace
+    // the first backing. No caller may retain the old host pointer.
+    FexMemory other;
+    auto* alternate = other.map(base,page,1);
+    check(m.text(base)==text && other.text(base)==alternate,"owner setup");
+    bool privileged = false;
+    check(other.host_read(base,8,privileged)==alternate && privileged,"wrong owner");
+    read(base,8,text,true);
+    m.discard_unpublished(base,2*page);
+    read(base,8,nullptr);
+    for (unsigned rights : {3u,2u,0u,5u,7u,4u,6u,1u}) {
+        auto* p = m.map(base,page,rights);
+        const auto* readable = (rights & 4) ? p : nullptr;
+        read(base,8,readable);
+        read(base,8,rights==1 ? p : readable,rights==1);
+        check(m.lookup(base,8,4)==readable,"host inspection changed ordinary read permission");
+        m.discard_unpublished(base,page);
+    }
+    constexpr auto limit = uint64_t{1}<<47;
+    auto* high = m.map(limit,page,1);
+    check(m.text(limit)==high,"upper bound setup");
+    read(limit,1,nullptr);
+}
+
 void revocation() {
     FexMemory m;
     FexMemory::Window a, b;
@@ -235,6 +294,7 @@ void measure_index(const char* label, unsigned stride) {
 
 int main(int argc, char** argv) {
     boundaries();
+    host_inspection();
     revocation();
     differential();
     indexed_windows();

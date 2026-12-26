@@ -97,6 +97,8 @@ With the ARM experiment enabled, a continuous dispatch starts with the compact g
 
 The engine can already inspect executable text while validating a service call. After synchronizing pending writes, a privileged read wholly inside one nonwritable executable page can use the shared backing directly if the existing cache and readable mapping paths miss. A crossing or unavailable page uses the existing backend. Guest data access still requires read permission. No pointer survives the read.
 
+For a synchronized host inspection, an ordinary readable translation still takes precedence. On a translation miss the ARM path can use an existing region entry when the page has execute-only permissions, the start belongs to the region and the entire read fits in that page. It copies from the current backing. A cold inspection can still use the ordinary lookup followed by executable text lookup. This shortcut never grants guest data access or inserts a data translation. Partially mapped tails, cross-page executable inspections and pending publication failures retain their existing behavior.
+
 The fixture tests `cpu.native_service_xmm`, `cpu.native_service_calls` and `cpu.native_service_calls_no_fences` exercise these transitions. The service-call tests check the route with fixture-only counters. Normal release builds omit these counters.
 
 ## Measurement

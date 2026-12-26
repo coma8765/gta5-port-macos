@@ -9,6 +9,7 @@
 #ifdef PS5_ARM_NATIVE_READ_STATS
 namespace ps5::cpu {
 uint64_t privileged_text_reads_for_test(const Engine&);
+uint64_t cached_privileged_text_reads_for_test(const Engine&);
 }
 #endif
 
@@ -99,20 +100,30 @@ void privileged_reads(bool enabled) {
     cpu::create_constructor(*engine,{.rip=code});
     const Word first{1,2,3,4,5,6,7,8}, next{9,10,11,12,13,14,15,16};
     auto read = [&](uint64_t address, const Word& expected, [[maybe_unused]] bool eligible) {
+        // Repeat without changing mappings. The first inspection may have
+        // to populate the region cache, the second must take the shortcut.
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
 #ifdef PS5_ARM_NATIVE_READ_STATS
-        const auto before = cpu::privileged_text_reads_for_test(*engine);
+            const auto before = cpu::privileged_text_reads_for_test(*engine);
+            const auto cached = cpu::cached_privileged_text_reads_for_test(*engine);
 #endif
-        Word bytes{};
-        engine->read(address,bytes);
-        check(bytes == expected,"wrong privileged read");
+            Word bytes{};
+            engine->read(address,bytes);
+            check(bytes == expected,"wrong privileged read");
 #ifdef PS5_ARM_NATIVE_READ_STATS
-        check(cpu::privileged_text_reads_for_test(*engine) == before + (enabled && eligible),
-              "privileged text route");
+            const bool inspect = enabled && eligible;
+            check(cpu::privileged_text_reads_for_test(*engine) == before + inspect,"privileged text route");
+            if (attempt || !inspect)
+                check(cpu::cached_privileged_text_reads_for_test(*engine) == cached + inspect,
+                      "wrong cached text route");
 #endif
+        }
     };
     for (auto address : {code, code+4096-8, code+4096, code+8192-8}) {
         engine->write(address,first);
         read(address, first, true);
+        engine->write(address+2,std::array<uint8_t,2>{0xaa,0xbb});
+        read(address, Word{1,2,0xaa,0xbb,5,6,7,8}, true);
         engine->write(address,next);
         read(address, next, true);
         auto bytes = first;
@@ -188,6 +199,13 @@ void guards(bool enabled) {
     const auto trap = engine->run(id,64,deadline());
     check(trap.reason == cpu::Reason::service,"service entry");
     check(fast(rsp,8) == enabled && fast(slot,8) == enabled && fast(code,2) == enabled,"fast gate");
+    // Host inspection of an X-only page while paused at a service must
+    // never make those bytes available via the guest operand shortcut.
+    put(unreadable,42);
+    std::array<uint8_t,8> inspected{};
+    engine->read(unreadable,inspected);
+    engine->read(unreadable,inspected);
+    check(std::bit_cast<uint64_t>(inspected)==42 && !fast(unreadable,8),"inspection leaked to service");
     check(good() && ret() == code+2,"live operands");
     put(slot,code+1);
     check(!good(),"stale slot");

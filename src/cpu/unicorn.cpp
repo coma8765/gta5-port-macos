@@ -282,7 +282,7 @@ protected:
     bool use_hosts{};
     uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
 #ifdef PS5_ARM_NATIVE_READ_STATS
-    uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
+    uint64_t text_reads{}, cached_text_reads{}, deferred_text_reads{}, backend_reads{};
 #endif
 #endif
     FexExecutor* executor{};
@@ -1124,24 +1124,29 @@ public:
         // an allocation crossing or a privileged read can still need Unicorn.
         constexpr uint64_t limit = uint64_t{1} << 47;
         if (use_hosts && address < limit && bytes.size() <= limit - address) {
-            if (const auto* src = shared_memory->lookup(address, bytes.size(), 4)) {
-                std::memmove(bytes.data(), src, bytes.size());
-                return;
-            }
+            bool privileged;
+            const auto* src = shared_memory->host_read(address, bytes.size(), privileged);
+#ifdef PS5_ARM_NATIVE_READ_STATS
+            cached_text_reads += privileged;
+#endif
             // Engine::read already permits instruction inspection on execute-only
             // pages. This is not a data grant. text() checks the current page
             // for executable, nonwritable shared backing. No byte on that page
             // can belong to a deferred GPU write, which requires ordinary RW.
             // Keep every crossing on the backend and never retain a pointer.
-            if (bytes.size() <= 4096 - address % 4096) {
-                if (const auto* src = shared_memory->text(address)) {
-                    std::memmove(bytes.data(), src, bytes.size());
+            if (!src && bytes.size() <= 4096 - address % 4096) {
+                src = shared_memory->text(address);
+                privileged = true;
+            }
+            if (src) {
+                std::memmove(bytes.data(), src, bytes.size());
 #ifdef PS5_ARM_NATIVE_READ_STATS
+                if (privileged) {
                     ++text_reads;
                     deferred_text_reads += bool(retire);
-#endif
-                    return;
                 }
+#endif
+                return;
             }
         }
 #ifdef PS5_ARM_NATIVE_READ_STATS
@@ -1766,7 +1771,7 @@ public:
         if (use_hosts) {
             std::fprintf(stderr, "ARM_TEXT_READS frame=%llu hits=%llu deferred=%llu backend=%llu\n",
                          sequence, text_reads, deferred_text_reads, backend_reads);
-            text_reads = deferred_text_reads = backend_reads = 0;
+            text_reads = cached_text_reads = deferred_text_reads = backend_reads = 0;
         }
 #endif
         native.frame(sequence);
@@ -1803,6 +1808,7 @@ public:
     arm_native::Stats thread_stats() const { return stats; }
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_read_hits() const { return text_reads; }
+    uint64_t cached_text_read_hits() const { return cached_text_reads; }
 #endif
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
@@ -1915,6 +1921,10 @@ bool arm_native_active(const Engine& engine) {
 #ifdef PS5_ARM_NATIVE_READ_STATS
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
     return dynamic_cast<const FexEngine&>(engine).text_read_hits();
+}
+
+uint64_t cached_privileged_text_reads_for_test(const Engine& engine) {
+    return dynamic_cast<const FexEngine&>(engine).cached_text_read_hits();
 }
 #endif
 
