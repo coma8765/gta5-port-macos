@@ -20,13 +20,16 @@ template<Word PixelBytes, Word TileHeight>
 const auto& tile_offsets() {
     constexpr Word tile_width = 128;
     constexpr Word block_pixels = 16 / PixelBytes;
+    // Equation 27 repeats every 128 rows for both supported formats.
+    // For RGBA16 this spans two tile rows due to the Y6 pipe XOR.
+    static_assert((PixelBytes == 8 && TileHeight == 64) || (PixelBytes == 4 && TileHeight == 128));
     // The low four swizzle bits are the byte index within a 16-byte
     // block. The upper bits are identical for every pixel in the block.
     static const auto offsets = [] {
-        std::array<std::array<uint16_t, tile_width / block_pixels>, TileHeight> result{};
+        std::array<std::array<uint16_t, tile_width / block_pixels>, 128> result{};
         constexpr auto format = PixelBytes == 8 ? TiledPixelFormat::rgba16_float : TiledPixelFormat::rgba8_unorm;
         constexpr TiledSurface tile{0, tile_width, TileHeight, 65536, format};
-        for (Word y = 0; y < TileHeight; ++y)
+        for (Word y = 0; y < result.size(); ++y)
             for (Word block = 0; block < result[y].size(); ++block)
                 result[y][block] = uint16_t(guest_surface_offset(tile, block * block_pixels, y));
         return result;
@@ -50,9 +53,9 @@ void unpack_tiles(TiledSurface surface, std::span<const uint8_t> tiled, std::spa
             for (Word y = 0; y < rows; ++y) {
                 auto* row = linear.data() + size_t(top + y) * pitch + left * PixelBytes;
                 for (Word b = 0; b < columns / block; ++b)
-                    std::memcpy(row + b * 16, source + offsets[y][b], 16);
+                    std::memcpy(row + b * 16, source + offsets[(top % 128) + y][b], 16);
                 if (columns % block)
-                    std::memcpy(row + columns / block * 16, source + offsets[y][columns / block],
+                    std::memcpy(row + columns / block * 16, source + offsets[(top % 128) + y][columns / block],
                                 (columns % block) * PixelBytes);
             }
             source += 65536;
@@ -61,7 +64,7 @@ void unpack_tiles(TiledSurface surface, std::span<const uint8_t> tiled, std::spa
 }
 
 inline void unpack_attachment(TiledSurface surface, std::span<const uint8_t> tiled, std::span<uint8_t> linear) {
-    if (surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
+    if (surface.pixel_bytes() > 8 || surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
         tiled.size() != surface.size || linear.size() != size_t(surface.row_bytes()) * surface.height)
         throw Error{"invalid_initial_attachment_extent", 0, surface.address, surface.size, "resource"};
     if (surface.pixel_bytes() == 8) unpack_tiles<8,64>(surface, tiled, linear);
@@ -89,9 +92,9 @@ void tile_rows(TiledSurface surface, std::span<const uint8_t> linear, std::span<
             for (Word y = 0; y < rows; ++y) {
                 const auto* source = linear.data() + std::size_t(top + y) * pitch + left * PixelBytes;
                 for (Word block = 0; block < blocks; ++block)
-                    std::memcpy(target + offsets[y][block], source + block * block_bytes, block_bytes);
+                    std::memcpy(target + offsets[(top % 128) + y][block], source + block * block_bytes, block_bytes);
                 if (edge_bytes)
-                    std::memcpy(target + offsets[y][blocks], source + blocks * block_bytes, edge_bytes);
+                    std::memcpy(target + offsets[(top % 128) + y][blocks], source + blocks * block_bytes, edge_bytes);
             }
             target += 65536;
         }
@@ -117,7 +120,7 @@ inline void write_realtime_guest_surfaces(std::span<const RealtimeSurfaceWrite> 
                                            bool parallel_small = false) {
     size_t bytes = 0;
     for (const auto& [surface, linear, guest, padding] : writes) {
-        if (surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
+        if (surface.pixel_bytes() > 8 || surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
             guest.size() != surface.size || linear.size() != std::size_t(surface.row_bytes()) * surface.height ||
             (!padding.empty() && padding.size() != surface.size))
             throw Error{"invalid_guest_surface_write_extent", 0, surface.address, surface.size, "resource"};

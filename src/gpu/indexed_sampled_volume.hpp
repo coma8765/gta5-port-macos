@@ -19,10 +19,10 @@ struct IndexedSampledVolume {
 
 // AnyPS5 7251c7a8 TextureDetile.comp equationOffset, thin R64KBX
 // equation 27 for eight-byte texels. guest_surface_offset handles the
-// in-block XY bits. Y6 and Z0..3 additionally XOR address bits 11..8.
+// absolute XY bits. Z0..3 additionally XOR address bits 11..8.
 inline std::size_t indexed_volume_offset(TiledSurface slice, Word x, Word y, Word z) {
     const Word z_xor = ((z & 1) << 11) | ((z & 2) << 9) | ((z & 4) << 7) | ((z & 8) << 5);
-    return z*slice.size + (guest_surface_offset(slice,x,y) ^ z_xor ^ ((y & 64) << 5));
+    return z*slice.size + (guest_surface_offset(slice,x,y) ^ z_xor);
 }
 
 inline std::vector<uint8_t> indexed_volume_linear(TiledSurface slice, Word depth,

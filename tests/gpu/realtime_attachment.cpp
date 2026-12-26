@@ -32,6 +32,12 @@ int main() {
             // Independent per-pixel equation also checks preservation of padding.
             write_guest_surface(surface, linear, check);
             if (check != tiled) return 1;
+            // Exercise the block writer across odd and even tile rows,
+            // including partial blocks and padding copied from the original.
+            std::fill(check.begin(), check.end(), 0);
+            const RealtimeSurfaceWrite write{surface,linear,check,tiled};
+            write_realtime_guest_surfaces({&write,1});
+            if (check != tiled) return 5;
             const auto saved = linear;
             for (int i = 0; i < 2; ++i) {
                 try {
@@ -44,5 +50,25 @@ int main() {
                 }
             }
         }
+    }
+    // The block cache only serves four- and eight-byte formats. Never
+    // interpret RGBA32 as four-byte pixels.
+    const auto wide = color_tiles(65536, 1, 1, TiledPixelFormat::rgba32_float);
+    std::vector<uint8_t> guest(wide.size,0x5a), row(16,0x45);
+    const auto prior = guest;
+    try {
+        realtime_detail::unpack_attachment(wide,guest,row);
+        return 6;
+    } catch (const Error& error) {
+        if (std::string_view(error.reason) != "invalid_initial_attachment_extent" ||
+            row != std::vector<uint8_t>(16,0x45)) return 7;
+    }
+    try {
+        const RealtimeSurfaceWrite write{wide,row,guest,{}};
+        write_realtime_guest_surfaces({&write,1});
+        return 8;
+    } catch (const Error& error) {
+        if (std::string_view(error.reason) != "invalid_guest_surface_write_extent" || guest != prior)
+            return 9;
     }
 }

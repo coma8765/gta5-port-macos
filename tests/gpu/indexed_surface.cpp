@@ -350,11 +350,13 @@ void rgba16_dcc_roundtrip() {
     const std::array<uint8_t,8> pixel{0x00,0x3c,0x00,0x38,0x01,0x34,0x80,0x40};
     auto rendered = target.linear;
     std::memcpy(rendered.data()+8*8, pixel.data(), pixel.size());
+    std::memcpy(rendered.data()+256*64*8, pixel.data(), pixel.size());
     const auto writes = indexed_writeback(target, rendered);
     check(writes.size() == 2 && writes[0].address == dest && writes[1].address == keys);
     // Eight-byte R_X equation: x=8 sets bits 8 and 13.
     std::vector<uint8_t> expected(color.size());
     std::memcpy(expected.data()+8448, pixel.data(), pixel.size());
+    std::memcpy(expected.data()+2*65536+2048, pixel.data(), pixel.size());
     auto expected_page = page;
     std::fill_n(expected_page.begin(), 2048, 0xff);
     check(writes[0].bytes == expected && writes[1].bytes == expected_page);
@@ -412,7 +414,8 @@ void rgba16_dcc_roundtrip() {
     std::memcpy(changed.data()+changed.size()-8, pixel.data(), pixel.size());
     const auto result = indexed_writeback(partial_target, changed);
     auto padded = native;
-    std::memcpy(padded.data()+3*65536, pixel.data(), pixel.size());
+    // (128,64) starts tile three, with Y6 setting bit 11.
+    std::memcpy(padded.data()+3*65536+2048, pixel.data(), pixel.size());
     check(result.size() == 2 && result[0].bytes == padded && result[1].bytes == active);
 }
 

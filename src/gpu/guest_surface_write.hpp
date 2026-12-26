@@ -26,10 +26,10 @@ inline std::size_t guest_surface_offset(TiledSurface surface, Word x, Word y) {
     const auto wide = surface.pixel_bytes() == 16;
     const auto& masks = wide ? masks16 : surface.pixel_bytes() == 8 ? masks8 : masks4;
     const Word w = surface.tile_width(), h = surface.tile_height();
-    // TextureDetile.comp passes absolute coordinates to equationOffset.
-    // For 16-byte elements x6 and y6..8 affect XOR across tile boundaries.
-    const Word coordinate = wide ? ((x & 4095u) | ((y & 4095u) << 12))
-                                 : ((x & (w-1)) | ((y & (h-1)) << 12));
+    // TextureDetile.comp uses absolute XY for equation 27. Y6 contributes
+    // to bit 11 across 8-byte tile rows, and 16-byte tiles also need X6.
+    // For 4-byte tiles all selected XY bits already lie within the tile.
+    const Word coordinate = (x & 4095u) | ((y & 4095u) << 12);
     Word offset = 0;
     for (unsigned bit = 0; bit < masks.size(); ++bit)
         offset |= (std::popcount(coordinate & masks[bit]) & 1u) << bit;

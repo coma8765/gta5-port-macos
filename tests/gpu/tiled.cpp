@@ -72,7 +72,22 @@ static void packed_color() {
           guest[1] == 3 && guest[65539] == 0xc0 && guest[65540] == 0xa5);
 }
 
+static void cross_tile_offsets() {
+    constexpr Address base = 0x10000;
+    constexpr size_t tile = 65536;
+    const auto half = color_tiles(base,129,129,TiledPixelFormat::rgba16_float);
+    // Bit 11 is X5 XOR Y6. The second row flips the pipe, the third resets it.
+    check(guest_surface_offset(half,0,64) == 2*tile + 2048);
+    check(guest_surface_offset(half,32,64) == 2*tile);
+    check(guest_surface_offset(half,128,64) == 3*tile + 2048);
+    check(guest_surface_offset(half,0,128) == 4*tile);
+    const auto rgba = rgba_tiles(base,129,129);
+    check(guest_surface_offset(rgba,0,64) == 16384+2048);
+    check(guest_surface_offset(rgba,128,128) == 3*tile);
+}
+
 int main() {
+    cross_tile_offsets();
     packed_color();
     constexpr Address base = 0x123400010000;
     std::array<Word, 8> image{Word(base >> 8), 0xc3800012, 0x2cc04f, 0x91b00fac, 0, 0x700000};
