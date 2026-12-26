@@ -1,7 +1,8 @@
 #pragma once
+#include "runtime/agc_acquire.hpp"
 #include "runtime/agc_event.hpp"
 #include "runtime/agc_scratch.hpp"
-#include "scoped_append.hpp"
+#include "scoped_dma.hpp"
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -20,9 +21,20 @@ inline ScopedEventPacket scoped_event_packet(const cpu::Registers& args) {
     return {{0xc0004600, index | kind}, 2};
 }
 
-inline uint64_t scoped_event_write(cpu::Engine& engine, const cpu::Registers& args) {
+inline uint64_t scoped_event_write(cpu::Engine& engine, const cpu::Registers& args,
+                                   ScopedStackBounds stack = {}) {
     const auto plan = scoped_event_packet(args);
-    return append_agc_packet(engine, args.rdi, std::span(plan.words).first(plan.size), 0);
+    return scoped_append(engine, args, std::span(plan.words).first(plan.size), stack);
+}
+
+// DCB AcquireMem has six register arguments and a 32-bit poll interval
+// in the first SysV stack slot. ACB passes its poll interval in R8 instead.
+inline uint64_t scoped_acquire_mem(cpu::Engine& engine, const cpu::Registers& args,
+                                   ScopedStackBounds stack = {}) {
+    check_scoped_stack(args.rsp, 8 + sizeof(uint32_t), stack);
+    const auto poll = scoped_detail::dcb_stack<uint32_t>(engine, args.rsp, 8);
+    return scoped_append(engine, args, acquire_mem_packet(uint32_t(args.rsi), uint32_t(args.rdx),
+        uint32_t(args.rcx), args.r8, args.r9, poll), stack);
 }
 
 // AnyPS5 7251c7a8, libSceAgc/Command/src/Packet.cpp, WriteNop.
