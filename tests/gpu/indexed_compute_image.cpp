@@ -1,4 +1,5 @@
 #include "gpu/indexed_compute_image.hpp"
+#include "gpu/indexed_grid_images.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -65,6 +66,74 @@ void fails(std::string_view why, auto operation) {
     try { operation(); }
     catch (const Error& e) { check(e.reason == why); return; }
     throw std::runtime_error("invalid storage image accepted");
+}
+
+void thin_r16_volume() {
+    // 32x16x2 R16_FLOAT: each thin slice has a full 64 KiB tile. The
+    // registered EUD holds the guest swizzle, not the reflected selectors.
+    constexpr Image raw{base>>8,0xc0d00000,(15u<<14)|7,0xa1b00204,1,0x700000,0,0};
+    IndexedGridImage view{42,raw,true};
+    view.descriptor[3] = 0xa1b00fac;
+    check(grid_image_matches(raw,view));
+    check(!grid_image_matches(view.descriptor,view));
+    check(!grid_image_matches(raw,{7,view.descriptor,false}));
+    check(!grid_image_matches(raw,{39,view.descriptor,true}));
+    for (size_t i=0; i<raw.size(); ++i) {
+        auto changed = raw;
+        changed[i] ^= 1;
+        check(!grid_image_matches(changed,view));
+    }
+
+    Fixture f;
+    auto& h = f.c.resources.front().bytes;
+    auto put = [&](size_t pos,uint16_t value) { std::memcpy(h.data()+pos,&value,2); };
+    put(152,8); put(178,4); put(196,32); // EUD length, pointer user, RW image slot.
+    constexpr Word eud = 0x31000;
+    f.c.resources.back().bytes.assign(2*65536,0xa5);
+    f.c.resources.push_back({eud,std::vector<uint8_t>(sizeof(raw))});
+    std::memcpy(f.c.resources.back().bytes.data(),raw.data(),sizeof(raw));
+    auto& words = f.c.commands.words;
+    words.resize(13);
+    words[6] = 6u<<1;
+    words[7] = 0xc0067600;
+    words.insert(words.end(),{eud,0,0xc0031500,1,1,1,0x41});
+    std::vector<Snapshot> memory;
+    for (const auto& r : f.c.resources) memory.push_back({r.address,r.bytes});
+    const auto queue = CommandReducer{}.reduce_indexed({words,memory},f.c.commands.address);
+    const auto& grid = std::get<GridStep>(queue.steps.front());
+    const IndexedComputeAccess access{{input,4u<<16,8,0x14204},true,false};
+    auto buffers = resolve_indexed_compute_buffers(f.c,grid,memory,std::span(&access,1),true);
+    auto resolve = [&] { return resolve_grid_views(f.c,grid,memory,buffers,std::span(&view,1)); };
+    const auto result = resolve();
+    check(result.outputs.size() == 1 && result.writes.size() == 1 && result.writes[0].address == base &&
+          result.writes[0].bytes == 2*65536);
+    const auto& image = result.outputs.front();
+    check(image.volume && !image.dense() && !image.two_dimensional() && !image.keys.bytes &&
+          image.width == 32 && image.height == 16 && image.depth == 2 && image.texel_bytes == 2);
+    check(image.offset(0,0,1) == 65536+2048);
+    auto pixels = indexed_storage_linear(image);
+    check(pixels.size() == 2048);
+    pixels[1024] = 0; pixels[1025] = 0x3c; // FP16 1.0 packed by the shader.
+    auto expected = f.c.resources[3].bytes;
+    expected[65536+2048] = 0; expected[65536+2049] = 0x3c;
+    const auto writes = indexed_storage_results(image,pixels);
+    check(writes.size() == 1 && writes.front().address == base && writes.front().bytes == expected);
+    check(image.bytes[65536+2048] == 0xa5);
+    fails("invalid_indexed_compute_texture_result",[&] { indexed_storage_results(image,{}); });
+    auto forged = image;
+    forged.depth = 1;
+    fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(forged); });
+    auto bad = view.descriptor;
+    bad[6] = 1;
+    fails("unsupported_indexed_r16_volume",[&] { indexed_storage_view(bad,memory); });
+    view.storage = false;
+    fails("unverified_indexed_compute_image",resolve);
+    view.storage = true;
+    buffers.reads.push_back({base+65536,4});
+    fails("indexed_compute_image_alias",resolve);
+    buffers.reads.pop_back();
+    memory[3].data = memory[3].data.first(65536);
+    fails("indexed_write_extent_mismatch",resolve);
 }
 
 void storage_r8() {
@@ -309,6 +378,7 @@ void storage_array() {
 }
 
 int main() {
+    thin_r16_volume();
     storage_r8();
     storage_linear_rg16_2d();
     storage_rg16();

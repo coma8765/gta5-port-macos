@@ -25,7 +25,7 @@ inline Layout layout(const IndexedComputeImage& image) {
     const size_t row = size_t(image.width) * image.texel_bytes;
     const size_t plane = row * image.height;
     // Both RG16 shaders write raw channel bits, including the packed half pair.
-    if (image.layout != IndexedComputeImage::Layout::standard) {
+    if (!image.volume && image.layout != IndexedComputeImage::Layout::standard) {
         return {image.two_dimensional() ? MTLTextureType2D : MTLTextureType2DArray,
                 image.texel_bytes == 1 ? MTLPixelFormatR8Uint : MTLPixelFormatRG16Uint,
                 MTLRegionMake2D(0,0,image.width,image.height),row,plane,bytes};

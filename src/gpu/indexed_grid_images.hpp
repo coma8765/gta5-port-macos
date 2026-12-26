@@ -18,6 +18,12 @@ struct IndexedGridViews {
 // shape and metadata bits. The compiler expands the alpha select of packed
 // 11:11:10 integer views when it lowers those views to a single uint.
 inline bool grid_image_matches(std::array<Word,8> raw, const IndexedGridImage& view) {
+    // The R16_FLOAT volume write packs a single half in the shader. Only
+    // the binding-42 storage view expands the guest R001 selectors to RGBA.
+    if (view.storage && (raw[1]&0x1ff00000u)==(13u<<20) && raw[3]>>28==0xa) {
+        if (view.binding!=42 || raw[3]!=0xa1b00204) return false;
+        raw[3]=0xa1b00fac;
+    }
     if ((raw[1]&0x1ff00000u)==(34u<<20) &&
         ((view.binding==10 && !view.storage && raw[3]==0x91b003ac) ||
          (view.binding==39 && view.storage && raw[3]==0xd1b003ac)))

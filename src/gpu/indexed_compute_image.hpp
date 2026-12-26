@@ -4,6 +4,7 @@
 #include "gpu/indexed_compute_buffers.hpp"
 #include "gpu/indexed_copy_views.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
+#include "gpu/indexed_r16_volume.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/scoped_storage_array.hpp"
 #include "gpu/scoped_volume_layout.hpp"
@@ -16,7 +17,8 @@ struct IndexedComputeImage {
     bool volume;
     BufferRange keys{};
     std::span<const uint8_t> metadata{};
-    enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d, linear_rg16_2d };
+    enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d, linear_rg16_2d,
+                        tiled_r16_volume };
     Layout layout{};
 
     bool dense() const {
@@ -29,6 +31,8 @@ struct IndexedComputeImage {
     }
 
     size_t offset(Word x, Word y, Word z) const {
+        if (layout == Layout::tiled_r16_volume)
+            return IndexedR16Volume{range.address,range.bytes,width,height,depth}.offset(x,y,z);
         if (layout != Layout::standard) {
             if (x >= width || y >= height || z)
                 throw Error{"scoped_storage_coordinates",0,range.address,range.bytes,"resource"};
@@ -87,7 +91,11 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
                                    std::span<const Snapshot> memory, bool sampled) {
     IndexedComputeImage image{};
     if (sampled && d[3] != 0x91b00fac) throw Error{"unsupported_indexed_array_layout",0};
-    if (d[3] == 0xa1b00fac) {
+    if (d[3] == 0xa1b00fac && (d[1]&0x1ff00000u) == (13u<<20)) {
+        const auto v = indexed_r16_volume(d,true);
+        image = {{v.address,v.bytes},{},v.width,v.height,v.depth,2,true};
+        image.layout = IndexedComputeImage::Layout::tiled_r16_volume;
+    } else if (d[3] == 0xa1b00fac) {
         const auto r = rgba16_dcc_sample_ranges(d);
         const Word w = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2), h = 1 + (d[2] >> 14);
         image = {{r.address,r.bytes},{},w,h,1+d[4],8,true,{r.key_address,r.key_bytes}};
@@ -162,7 +170,11 @@ inline size_t linear_size(const IndexedComputeImage& image) {
         throw Error{"invalid_indexed_compute_texture_extent",0};
     check_resource_range(image.range.address,image.range.bytes);
     using Layout = IndexedComputeImage::Layout;
-    if (image.layout != Layout::standard) {
+    if (image.layout == Layout::tiled_r16_volume) {
+        if (!image.volume || image.texel_bytes != 2 || image.keys.bytes || image.keys.address ||
+            image.range.bytes != indexed_r16_volume(image.range.address,image.width,image.height,image.depth).bytes)
+            throw Error{"invalid_indexed_compute_texture_extent",0};
+    } else if (image.layout != Layout::standard) {
         const bool dense = image.dense();
         const Word stride = image.layout == Layout::linear_r8_2d ? 1 : 4;
         const auto expected = dense ? size_t(image.width)*image.height*stride :
