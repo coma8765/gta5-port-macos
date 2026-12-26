@@ -671,6 +671,136 @@ Context geometry_context() {
     return cx;
 }
 
+void stencil_continuation() {
+    auto cx = geometry_context();
+    for (auto [reg,value] : target(0x10040730,64,64)) cx[reg] = value;
+    cx[0x8e] = 15;
+    cx[0x8f] = 0xffff;
+    cx[0x1c5] = 0x4444;
+    cx[0x1e0] = 0x65000101;
+    cx[0x200] = 0x763;
+    cx[0x203] = 0x10;
+    cx[0x205] = 0x240;
+    cx[0x10] = 0xa0000183;
+    cx[0x10c] = 0x01f0ff80;
+
+    SubmissionCapture capture{};
+    capture.commands.address = 0x10000;
+    capture.commands.words = {0xc0036400,0x30000,0,0x80000000,1};
+    capture.resources.push_back({0x30000,{0x42,2,0,0,4,0,0,0}});
+    auto add = [&](const Context& changes, Word table) {
+        const auto at = capture.commands.words.size();
+        append(capture,changes,0x40000);
+        capture.resources.back().address = capture.commands.words[at+1] = table;
+    };
+    add(cx,0x20000);
+    add({{0x200,0},{0x205,0x242},{0x8e,7}},0x21000);
+    add({{0x200,0x763},{0x205,0x240},{0x8e,15}},0x22000);
+    const auto queue = reduce(capture);
+    const auto& post = std::get<IndexedDrawStep>(queue.steps.at(0));
+    const auto& plain = std::get<IndexedDrawStep>(queue.steps.at(1));
+    check(indexed_stencil_continuation(post,plain) && indexed_stencil_continuation(plain,post));
+    check(!same_indexed_attachment(post,plain) && !indexed_stencil_continuation(post,post));
+    auto reject_change = [&](Word reg) {
+        auto changed = cx;
+        changed[0x200] = 0;
+        changed[0x8e] = 7;
+        changed[reg] += reg >= 0x390 ? 1 : 256;
+        auto other = draw(changed);
+        check(!indexed_stencil_continuation(post,other) && !indexed_stencil_continuation(other,post));
+    };
+    for (Word reg : {0x12,0x13,0x5,0x318,0x325,0x390,0x3a8}) reject_change(reg);
+    auto query = plain;
+    query.occlusion_address = 0x90000;
+    check(!indexed_stencil_continuation(post,query));
+
+    const auto db = indexed_post_depth_layout(post);
+    const auto cb = indexed_attachment(post);
+    capture.resources.push_back({0x40000,std::vector<uint8_t>(12)});
+    for (auto range : {cb.color,cb.keys,db.depth,db.stencil,db.htile}) {
+        Resource r{range.address,std::vector<uint8_t>(range.bytes)};
+        if (range.address == db.htile.address) {
+            const Word expanded = 0xfffc000f;
+            for (size_t i=0; i<range.bytes; i+=4) std::memcpy(r.bytes.data()+i,&expanded,4);
+        }
+        if (range.address == keys) std::ranges::fill(r.bytes,0xff);
+        capture.resources.push_back(std::move(r));
+    }
+    const auto original = capture;
+    size_t calls = 0;
+    const auto result = execute_indexed_passes(capture,queue,[&](auto batch, auto memory) {
+        check(batch.size()==1 && batch.front().ordinal==calls);
+        check(resource_range(db.depth.address,db.depth.bytes,memory).front()==0);
+        const auto stencil = std::ranges::find(memory,db.stencil.address,&Snapshot::address);
+        check((stencil == memory.end()) == (calls == 1));
+        auto update = [&](BufferRange r, uint8_t before, uint8_t after) {
+            auto data = resource_range(r.address,r.bytes,memory);
+            check(data.front() == before);
+            Resource next{r.address,{data.begin(),data.end()}};
+            next.bytes.front() = after;
+            return next;
+        };
+        IndexedPassResult pass{{update(cb.color,calls,calls+1),update(cb.keys,255,255)}};
+        if (calls != 1) pass.writes.push_back(update(db.stencil,calls/2,calls/2+1));
+        ++calls;
+        return pass;
+    });
+    check(calls==3 && result.writes.size()==3 && capture==original);
+
+    // A stencil-only automatic strip retains exactly the same backing
+    // but cannot share color writeback with the indexed pass.
+    capture.resources.resize(1);
+    capture.resources.front().bytes[4] = 6;
+    capture.commands.words.resize(5);
+    cx[0x200] = 0x701;
+    cx[0x10b] = 0x333;
+    cx[0x10c] = 0x01ffff00;
+    cx[0x8e] = 0;
+    cx[0x8f] = 15;
+    cx[0x1c5] = 4;
+    cx[0x1e0] = 0x20010001;
+    add(cx,0x20000);
+    auto strip = std::get<IndexedDrawStep>(reduce(capture).steps.at(0));
+    strip.indices = {.draw_offset=20,.next_offset=23,.count=4,.automatic=true};
+    check(same_indexed_attachment(strip,strip));
+    check(!same_indexed_attachment(strip,post) && !same_indexed_attachment(post,strip));
+    check(!indexed_stencil_continuation(strip,plain) && !indexed_stencil_continuation(plain,strip));
+
+    // A D16 compare change and two nonzero write masks leave both
+    // writeback planes intact, so one encoder can run both draws.
+    capture.resources.resize(1);
+    capture.resources.front().bytes[4] = 4;
+    capture.commands.words.resize(5);
+    cx[0x200] = 0x16;
+    cx[0x8e] = 15;
+    cx[0x10] = 0x80000181;
+    cx[0x11] = 0x20000180;
+    cx[0x31c] = 0x40730;
+    cx[0x31e] = 0x48;
+    add(cx,0x20000);
+    add({{0x200,0x46},{0x8e,12}},0x21000);
+    const auto d16 = reduce(capture);
+    const auto& first = std::get<IndexedDrawStep>(d16.steps.at(0));
+    const auto& second = std::get<IndexedDrawStep>(d16.steps.at(1));
+    check(same_indexed_attachment(first,second) && same_indexed_attachment(second,first));
+    check(!indexed_stencil_continuation(first,second));
+    const auto plane = indexed_post_depth_layout(first).depth;
+    check(indexed_post_depth_layout(first).element==2);
+    capture.resources.push_back({0x40000,std::vector<uint8_t>(12)});
+    std::vector<Resource> writes;
+    for (auto range : {plane,indexed_attachment(first).color}) {
+        capture.resources.push_back({range.address,std::vector<uint8_t>(range.bytes)});
+        writes.push_back(capture.resources.back());
+    }
+    calls = 0;
+    (void)execute_indexed_passes(capture,d16,[&](auto batch, auto) {
+        check(batch.size()==2 && batch.front().ordinal==0 && batch.back().ordinal==1);
+        ++calls;
+        return IndexedPassResult{writes};
+    });
+    check(calls==1);
+}
+
 void geometry() {
     auto cx = geometry_context();
     SubmissionCapture capture{};
@@ -881,6 +1011,7 @@ int main() {
     display_tail();
     version_budget();
     geometry();
+    stencil_continuation();
     dense();
     plain_tiles();
     packed();
