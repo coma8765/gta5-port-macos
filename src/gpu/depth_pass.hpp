@@ -5,9 +5,14 @@
 #include <map>
 
 namespace ps5::gpu {
-// A structural proof of a single-sample in-place depth pass. The caller
-// must separately exclude inherited PS and nested context, and retain SH/UC.
-inline std::vector<Packet> depth_pass_packets(Submission input) {
+// Shared push-clear, indirect tables, single triangle and pop envelope.
+// Each event needs its own context proof. The caller retains SH and UC.
+struct MaintenancePass {
+    std::vector<Packet> packets;
+    std::map<Word,Word> cx;
+    size_t draw_offset;
+};
+inline MaintenancePass maintenance_pass(Submission input, Word event_id) {
     const auto child_words = input.words;
     auto packets = inspect(input);
     size_t index = 0;
@@ -52,8 +57,8 @@ inline std::vector<Packet> depth_pass_packets(Submission input) {
     context(0xc0031068, 3); // push and clear
     padding();
     const auto& event = take(0xc0004600);
-    if (event.payload[0] != 0x2c) throw Error{"unsupported_depth_event", event.offset};
-    const auto cx = table(0xc0039f00);
+    if (event.payload[0] != event_id) throw Error{"unsupported_depth_event", event.offset};
+    auto cx = table(0xc0039f00);
     const auto sh = table(0xc0036300);
     const auto uc = table(0xc0036400);
     const auto& instances = take(0xc0002f00);
@@ -67,8 +72,15 @@ inline std::vector<Packet> depth_pass_packets(Submission input) {
     if (index != packets.size())
         throw Error{"trailing_depth_packet", packets[index].offset, 0, 0, "packet"};
 
+    const auto offset = draw.offset;
+    return {std::move(packets),std::move(cx),offset};
+}
+
+// The caller must separately exclude inherited PS and nested context.
+inline std::vector<Packet> depth_pass_packets(Submission input) {
+    auto [packets,cx,offset] = maintenance_pass(input,0x2c);
     auto read = [&](Word reg) {
-        if (!cx.contains(reg)) throw Error{"missing_depth_register", draw.offset, reg, 4, "packet"};
+        if (!cx.contains(reg)) throw Error{"missing_depth_register", offset, reg, 4, "packet"};
         return cx.at(reg);
     };
     // State.cpp DecodeColorMetadataPass, DecodeDepthExpandPass and
@@ -76,24 +88,24 @@ inline std::vector<Packet> depth_pass_packets(Submission input) {
     // resummarize, clears, out-of-place expansion and multisampling.
     if (read(0x000) != 0x60 || (read(0x200) & 0xc000000f) || (read(0x202) & 0x70) ||
         read(0x002) || (read(0x010) & 0x000f11ff) != 0x183 || (read(0x011) & 0x1ff) != 0x181)
-        throw Error{"unsupported_depth_control", draw.offset, 0, 0, "packet"};
+        throw Error{"unsupported_depth_control", offset, 0, 0, "packet"};
     // AnyPS5 QueueState.hpp and State.cpp::PixelProgramSkipped. The
     // validated push-and-clear establishes zero masks/control and alpha
     // mask disabled, even when a previous submission left PS bound.
     auto cleared = [&](Word reg) { return cx.contains(reg) ? cx.at(reg) : 0u; };
     if ((cleared(0x8e) & cleared(0x8f)) || (cleared(0x203) & 0x207c7) ||
         (cleared(0x2dc) & 1))
-        throw Error{"active_depth_pixel_stage",draw.offset};
+        throw Error{"active_depth_pixel_stage",offset};
     auto plane = [&](Word lo) {
         const auto hi = read(lo + 8);
         const Address address = (Address(read(lo)) << 8) | (Address(hi) << 40);
         if (hi > 255 || !address || address % 65536)
-            throw Error{"invalid_depth_plane", draw.offset, address, 0, "resource"};
+            throw Error{"invalid_depth_plane", offset, address, 0, "resource"};
         return address;
     };
     const auto depth = plane(0x012), stencil = plane(0x013);
     if (depth == stencil || depth != plane(0x014) || stencil != plane(0x015))
-        throw Error{"unsupported_depth_destination", draw.offset, 0, 0, "packet"};
+        throw Error{"unsupported_depth_destination", offset, 0, 0, "packet"};
 
     // DepthSurface.cpp excludes single-sample drains. If a PS binding
     // survives, the caller must additionally prove primitive shader effects.

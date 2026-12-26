@@ -560,6 +560,86 @@ void indexed_uma_tail() {
     }
 }
 
+void repeated_display_wait() {
+    using Words = std::vector<Word>;
+    constexpr Word root=0x100000, child=0x110000, predicate=0x120000;
+    constexpr Word color=0x400000, mask=0x500000, cx=0x130000, sh=0x140000, uc=0x150000;
+    Words context{0x318,color>>8,0x390,0,0x31b,0,0x31c,0xa828,0x31d,0,
+                  0x31e,0x48,0x3b8,0x4dc6c000,0x3b0,(127<<14)|127,0x31f,mask>>8,
+                  0x398,0,0x323,0,0x324,0,0x202,0xcc0020,0x8e,15};
+    const Words final(context.begin(),context.end()-4);
+    const Words shader{0xc8,0x300,0xc9,0}, config{0x242,17}, taken{1,0};
+    Words pass{0xc0031068,3,0,0,0,0xc0004600,0x2e,
+               0xc0039f00,cx,0,0x80000000,14,0xc0036300,sh,0,0x80000000,2,
+               0xc0036400,uc,0,0x80000000,1,0xc0002f00,1,0xc0012d00,3,2,
+               0xc0011068,2,0};
+    const Words acquire{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0};
+    const auto draw = packet(0x200000,0x400,9,3,6);
+    Words w{0xc0021018,1,0,0};
+    w.insert(w.end(),acquire.begin(),acquire.end());
+    w.insert(w.end(),{0xc0031500,1,1,1,0x41});
+    w.insert(w.end(),acquire.begin(),acquire.end());
+    w.insert(w.end(),{0xc0039f00,cx+256,0,0x80000000,12});
+    w.insert(w.end(),draw.begin(),draw.end());
+    w.insert(w.end(),acquire.begin(),acquire.end());
+    const auto again = w.size();
+    w.insert(w.end(),{0xc0021018,1,0,0,
+                      0xc0022000,0x31100,predicate,0,0xc0023f01,child,0,
+                      0x0f200000u|Word(pass.size()),0xc0022000,0x1100,0,0,
+                      0xc004105c,1,0,1,0,0,0xc0064900,0x528,0x42000000,0x180000,0,9,0,0});
+    auto snapshot = [](Word a,const Words& words) -> Snapshot {
+        return {a,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*sizeof(Word)}};
+    };
+    const std::array memory{snapshot(child,pass),snapshot(predicate,taken),snapshot(cx,context),
+                            snapshot(cx+256,final),snapshot(sh,shader),snapshot(uc,config)};
+    auto reject = [&](const Words& words, IndexedTailPolicy tail=IndexedTailPolicy::uma) {
+        try { (void)plan_indexed_segments({words,memory},root,tail); }
+        catch (const Error&) { return; }
+        throw std::runtime_error("accepted invalid repeated wait");
+    };
+    reject(w,IndexedTailPolicy::reject);
+    const auto plan = plan_indexed_segments({w,memory},root,IndexedTailPolicy::uma);
+    check(plan.wait && plan.wait->offset == 0 && plan.repeated_wait && plan.repeated_wait->offset == again &&
+          plan.draws == 1 && !plan.existing_display && plan.before_flip && plan.before_flip->child == child &&
+          plan.display_metadata && plan.display_metadata->cmask == mask && plan.depth_entries.empty() &&
+          plan.guard_inputs.size() == 5 && register_value(plan.final_state,0x2cc8) == 0x300);
+    for (auto i : {again+1,again+2,again+3}) {
+        auto bad = w;
+        bad[i] ^= 2;
+        reject(bad);
+    }
+    auto bad = w;
+    bad.erase(bad.begin()+again-8,bad.begin()+again);
+    reject(bad);
+    bad = w;
+    bad.insert(bad.begin()+again,draw.begin(),draw.end());
+    reject(bad);
+    bad = w;
+    bad.insert(bad.begin()+again,{0xc0021018,1,0,0});
+    reject(bad);
+    for (size_t i : {1,25,27}) {
+        context[i] ^= 0x100;
+        reject(w);
+        context[i] ^= 0x100;
+    }
+    pass[6] = 0x2c;
+    reject(w);
+    const auto& target = *plan.display_metadata;
+    std::array<Resource,2> writes{{{color,std::vector<uint8_t>(target.color.size)},
+                                   {mask,std::vector<uint8_t>(target.cmask_bytes,0xff)}}};
+    validate_indexed_display_metadata(target,color,writes);
+    auto invalid = [&](Address display) {
+        try { validate_indexed_display_metadata(target,display,writes); }
+        catch (const Error&) { return; }
+        throw std::runtime_error("accepted incomplete fast-clear elimination");
+    };
+    invalid(color+65536);
+    writes[1].bytes.back() = 0;
+    invalid(color);
+    writes[1].bytes.pop_back();
+    invalid(color);
+}
+
 void chained_display_guards() {
     using Words = std::vector<Word>;
     constexpr Word base = 0x100000, child = 0x110000, depth = 0x120000;
@@ -1040,6 +1120,7 @@ int main() {
     indexed_queue();
     indexed_segments();
     chained_display_guards();
+    repeated_display_wait();
     indexed_context_policy();
     indexed_uma_tail();
     constexpr Address limit = Address{1} << 48;
