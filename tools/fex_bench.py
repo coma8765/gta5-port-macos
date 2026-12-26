@@ -431,7 +431,19 @@ def score(args, rss, *, exit_sample=None):
     if not counters_only and "fallback_reasons" in report.get("steady", {}):
         write_fallback_csv(run / "fallback.csv", report["steady"])
     write_frame_csv(run / "frames.csv", records, args.warmup, per_frame)
-    bench.save(run / ("counters-only.json" if counters_only else "gameplay.json"), report)
+    n0 = any(line.startswith("FEX_N0 ") for line in lines)
+    if os.environ.get("PS5_FEX_N0") == "1":
+        require(n0, "N0 requested but no diagnostic marker found")
+    if n0:
+        require(args.warmup == 1820 and args.frames == 1940 and (run / "n0-sites.tsv").is_file() and
+                all((run / f"n0-{seq}.{ext}").is_file() for seq in range(1821, 1941) for ext in ("bin", "ns")),
+                "incomplete N0 trace")
+        require(args.backend == "fexcore" and args.reference and not counters_only,
+                "N0 requires a referenced timed JIT diagnostic")
+        report = dict(diagnostic="N0", timing_eligible=False, first=warm["first"], last=warm["last"])
+        bench.save(run / "n0.json", report)
+    else:
+        bench.save(run / ("counters-only.json" if counters_only else "gameplay.json"), report)
     print(json.dumps(report, indent=2))
 
 

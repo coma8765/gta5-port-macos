@@ -17,6 +17,9 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#ifdef FEXCORE_N0_TRACE
+#include "fex_n0.hpp"
+#endif
 #if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VMULSD_V1)
 #error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for VMULSD support"
 #endif
@@ -94,6 +97,12 @@ struct Hooks final : HLE::SyscallHandler {
     }
 #endif
     FexMemory* guest{};
+#ifdef FEXCORE_N0_TRACE
+    std::unique_ptr<FexN0> n0;
+    uint64_t* N0Trace(uint64_t pc, uint64_t size, uint64_t count, uint64_t* id) override {
+        return n0 ? n0->site(*guest, pc, size, count, id) : nullptr;
+    }
+#endif
     HLE::CheckedRun run{};
     HLE::CheckedRun* GetCheckedRun() override { return guest ? &run : nullptr; }
     uint64_t CheckedMemoryTable() const override { return guest ? guest->checked_table() : 0; }
@@ -1287,6 +1296,9 @@ struct FexExecutor::Impl {
                 }
                 if (!limit) continue;
             }
+#ifdef FEXCORE_N0_TRACE
+            if (hooks.n0) hooks.n0->reset();
+#endif
             run.Remaining = limit;
             run.Stop = r.stop;
             run.Service = r.service;
@@ -1312,6 +1324,9 @@ struct FexExecutor::Impl {
             if (run.Entered) chained += run.Entered - 1;
             if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
             const auto retired = limit - run.Remaining;
+#ifdef FEXCORE_N0_TRACE
+            if (hooks.n0) hooks.n0->record(run.Entered, retired, ticks_to_ns(ticks));
+#endif
             if (retired && checked_plan.recording) checked_plan.observe(r.pc);
             native += retired;
             r.remaining -= retired;
@@ -1554,6 +1569,10 @@ struct FexExecutor::Impl {
 #endif
             const auto* primary = std::getenv("PS5_FEX_PRIMARY");
             primary_execution = primary && std::string_view(primary) == "1";
+#ifdef FEXCORE_N0_TRACE
+            if (const char* n = std::getenv("PS5_FEX_N0"); n && std::string_view(n) == "1" && primary_execution)
+                hooks.n0 = std::make_unique<FexN0>();
+#endif
             const auto* sums = std::getenv("PS5_FEX_BYTE_ADD");
             const auto* training = std::getenv("PS5_FEX_TRAIN_EDGES");
             byte_sums = primary_execution && sums && std::string_view(sums) == "1" &&
@@ -1877,6 +1896,9 @@ void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
 #ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
     x.hooks.edges.frame(sequence);
+#endif
+#ifdef FEXCORE_N0_TRACE
+    if (x.hooks.n0) x.hooks.n0->frame(sequence);
 #endif
     x.report(std::to_string(sequence));
     if (x.profile_refills)

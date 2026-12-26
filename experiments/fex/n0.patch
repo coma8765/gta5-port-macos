@@ -1,0 +1,28 @@
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -175,4 +175,7 @@
+ public:
+   virtual ~SyscallHandler() = default;
++#define FEXCORE_N0_TRACE 1
++  // Private diagnostic build. The owner supplies cursor + 2048 event slots.
++  virtual uint64_t* N0Trace(uint64_t, uint64_t, uint64_t, uint64_t*) { return nullptr; }
+   virtual CheckedRun* GetCheckedRun() { return nullptr; }
+   virtual const uint8_t* CheckedCodePage(uint64_t Page) { return nullptr; }
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -360,4 +360,15 @@
+   SetCurrentCodeBlock(Body);
+   StartNewBlock();
++  if (BlockEntry) {
++    uint64_t Site {};
++    if (auto* Trace = CTX->SyscallHandler->N0Trace(PC, Size, Count, &Site)) {
++      Ref Cursor = Constant(reinterpret_cast<uint64_t>(Trace));
++      Ref Index = _LoadMemGPR(Word, Cursor, Word);
++      Ref Slot = _Lshl(Word, _Bfe(Word, 11, 0, Index), Constant(3));
++      Ref Event = Add(Word, Constant(reinterpret_cast<uint64_t>(Trace + 1)), Slot);
++      _StoreMemGPR(Word, Event, Constant(Site), Word);
++      _StoreMemGPR(Word, Cursor, Add(Word, Index, Constant(1)), Word);
++    }
++  }
+   if (BlockEntry && !Precount && !Packed) {
+     Ref Counter = Constant(reinterpret_cast<uint64_t>(&Run->Entered));

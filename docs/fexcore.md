@@ -651,6 +651,8 @@ fallback run in both modes. No service timing is required to use the index.
 With profiling also enabled, `SERVICE_INDEX_ACTIVE` marks the first successful
 indexed dynamic call in the session.
 
+See the [private N0 diagnostic](fex-n0.md) for ordered block traces and function ranking.
+
 ### Profile-guided checked regions
 
 Use `PS5_FEX_BUILD_HOT_REGIONS=1 experiments/fex/build.sh "$PREFIX"` in a
