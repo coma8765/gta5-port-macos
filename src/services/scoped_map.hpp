@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -17,7 +18,13 @@ inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 class ScopedMap {
     static constexpr uint64_t page = 0x4000, limit = 1ull << 47;
     static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x8002000c;
-    struct Mapping { uint64_t address, physical, size; uint32_t protection, flags; };
+    struct Mapping {
+        uint64_t address, physical, size;
+        uint32_t protection, flags;
+        // An unmodified view inherits its allocation's type. Aliases are
+        // disallowed, so a retyped subrange has exactly one owning view.
+        uint32_t type_override = UINT32_MAX;
+    };
     std::vector<Mapping> mappings;
     uint64_t used{};
     uint64_t active_budget = budget;
@@ -43,6 +50,19 @@ public:
     ScopedMap() = default;
     explicit ScopedMap(bool extended) : active_budget(extended ? extended_budget : budget) {}
 
+    // AnyPS5 7251c7a8 DirectMemory/Export.cpp:673-678. A zero length
+    // succeeds even for invalid arguments. Type 10 is reserved.
+    static std::optional<uint32_t> mtype_error(uint64_t length, uint32_t type, uint32_t prot) {
+        if (!length) return 0;
+        if (type == 10) return 0x8002000du;
+        if (type > INT32_MAX || type == 127 || (prot & ~0x3f7u)) return invalid;
+        return std::nullopt;
+    }
+
+    static bool shared_protection(uint32_t prot) {
+        return prot == 0x11 || prot == 0x12 || prot == 0x13 || prot == 0x32 || prot == 0x33;
+    }
+
     // Keep the vector wire format (count, records, used) while checking the
     // host-selected limit before allocating any records on restore.
     template<class A> void checkpoint(A& ar) {
@@ -56,6 +76,9 @@ public:
             ar(m);
             if (!m.size || m.size % page || m.size > active_budget - total)
                 throw std::runtime_error("checkpoint_map_limit");
+            if (m.type_override != UINT32_MAX &&
+                (mtype_error(m.size, m.type_override, m.protection) || !shared_protection(m.protection)))
+                throw std::runtime_error("checkpoint_map_type");
             total += m.size;
         }
         ar(recorded);
@@ -83,6 +106,47 @@ public:
             if (lo < hi) covered += hi - lo;
         }
         return covered == size;
+    }
+
+    // DirectMemory.cpp:1916-1925,2030-2049. Round outwards to 16 KiB.
+    // Validate every physical owner and stage both possible edge splits
+    // before asking the engine to change guest data permissions once.
+    uint32_t mtypeprotect(cpu::Engine& engine, const ScopedDirect& direct, uint64_t address,
+                          uint64_t length, uint32_t type, uint32_t protection) {
+        if (const auto result = mtype_error(length, type, protection)) return *result;
+        if (!shared_protection(protection) || !address || address >= limit || length > limit - address)
+            return invalid;
+        const auto first = address & ~(page - 1);
+        const auto end = (address + length + page - 1) & ~(page - 1);
+        if (!covers_virtual(first, end - first)) return exhausted;
+        std::vector<Mapping> next;
+        try {
+            next.reserve(mappings.size() + 2);
+        } catch (const std::bad_alloc&) {
+            return exhausted;
+        }
+        for (const auto& m : mappings) {
+            const auto lo = std::max(first, m.address);
+            const auto hi = std::min(end, m.address + m.size);
+            if (lo >= hi) {
+                next.push_back(m);
+                continue;
+            }
+            if (!direct.contains(m.physical, m.size)) return exhausted;
+            if (lo > m.address)
+                next.push_back({m.address, m.physical, lo - m.address, m.protection, m.flags, m.type_override});
+            next.push_back({lo, m.physical + (lo - m.address), hi - lo, protection, m.flags, type});
+            if (hi < m.address + m.size)
+                next.push_back({hi, m.physical + (hi - m.address), m.address + m.size - hi,
+                                m.protection, m.flags, m.type_override});
+        }
+        // CPU write implies CPU read. GPU reads do not grant GPU writes.
+        if (protection == 0x12 || protection == 0x13)
+            engine.protect_gpu_readonly(first, end - first);
+        else
+            engine.protect_data(first, end - first, protection == 0x11 ? 4 : 6);
+        mappings.swap(next);
+        return 0;
     }
 
     uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
@@ -145,9 +209,9 @@ public:
             const auto left = lo - m.physical, right = hi - m.physical;
             first = m.address + left;
             removed = right - left;
-            if (left) next.push_back({m.address, m.physical, left, m.protection, m.flags});
+            if (left) next.push_back({m.address, m.physical, left, m.protection, m.flags, m.type_override});
             if (right < m.size)
-                next.push_back({m.address + right, hi, m.size - right, m.protection, m.flags});
+                next.push_back({m.address + right, hi, m.size - right, m.protection, m.flags, m.type_override});
         }
         if (!removed || removed > used) return busy;
         return direct.release_mapped(start, length, [&] {

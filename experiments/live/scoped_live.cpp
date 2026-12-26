@@ -689,6 +689,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         auto& memory = engine.memory();
                         using Provider = std::remove_cvref_t<decltype(h)>;
                         if constexpr (std::is_same_v<Provider, services::Batch1>) {
+                            if (nid == services::Batch1::mtypeprotect_nid)
+                                return h.mtypeprotect(engine, mappings, direct, r);
                             auto result = h.session(nid, memory, r, startup.entry.rdi, counter, flags, attrs, kernel,
                                                     schedule, posix, file_stat, app.path(), apr, context.error_slot);
                             if (nid == "4czppHBiriw" || nid == "R1Jvn8bSCW8")
@@ -1247,7 +1249,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services35-guest-qsort/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services36-direct-protection/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

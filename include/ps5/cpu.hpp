@@ -60,6 +60,10 @@ struct Engine {
     virtual void protect_data(uint64_t, uint64_t, unsigned) {
         throw std::runtime_error("unsupported_data_protection");
     }
+    // CPU read/write with GPU read-only access to data pages.
+    virtual void protect_gpu_readonly(uint64_t, uint64_t) {
+        throw std::runtime_error("unsupported_data_protection");
+    }
     [[nodiscard]] virtual bool gpu_readable(uint64_t, uint64_t) const { return false; }
     [[nodiscard]] virtual bool gpu_writable(uint64_t, uint64_t) const { return false; }
     // A single pending GPU submission. A successful installation fences all

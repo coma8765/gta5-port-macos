@@ -41,7 +41,8 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
         }
         ar(m.start, end, m.flags, m.gpu);
         if (m.start < previous || end <= m.start || end - m.start > budget ||
-            m.start % 4096 || (end % 4096 && end != tail) || m.flags > 7)
+            m.start % 4096 || (end % 4096 && end != tail) || m.flags > 7 ||
+            m.gpu > CheckedMemory::gpu_read_only || (m.gpu == CheckedMemory::gpu_read_only && m.flags != 6))
             throw std::runtime_error("checkpoint_mapping_range");
         previous = end;
         budget -= end - m.start;
@@ -87,7 +88,7 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
             i = j;
         }
         for (const auto& [m, end] : ranges)
-            if (m.gpu) protect_data(m.start, end - m.start, m.flags);
+            if (m.gpu) protect_pages(m.start, end - m.start, m.flags, m.gpu);
         if (layout.size() != count) throw std::runtime_error("checkpoint_layout_mismatch");
         for (const auto& [m, end] : ranges) {
             auto found = layout.find(end);

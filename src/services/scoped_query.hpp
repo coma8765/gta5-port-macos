@@ -39,6 +39,7 @@ inline uint32_t scoped_virtual_query(cpu::GuestMemory& memory, const cpu::Regist
         } else {
             if (!vm.contains(m.address, m.size) ||
                 !direct.query_type(m.physical, m.size, info.memory_type)) return denied;
+            if (m.type_override != UINT32_MAX) info.memory_type = m.type_override;
             info.start = m.address;
             info.end = m.address + m.size;
             info.offset = m.physical;

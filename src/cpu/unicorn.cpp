@@ -62,7 +62,9 @@ void check(uc_err status) {
 class CheckedMemory final : public GuestMemory {
     friend class CheckedEngine;
     Engine& engine;
-    struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
+    // Values 0 and 1 retain the existing one-byte checkpoint encoding.
+    enum GpuAccess : uint8_t { gpu_none, gpu_match_cpu, gpu_read_only };
+    struct Mapping { uint64_t start; unsigned flags; GpuAccess gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
     uint64_t immutable_end{};
@@ -171,13 +173,13 @@ public:
         const auto end = address + size;
         for (auto it = mappings.upper_bound(address); address < end; ++it) {
             if (it == mappings.end() || it->second.start > address || !it->second.gpu ||
-                (writable && it->second.flags != 6)) return false;
+                (writable && (it->second.flags != 6 || it->second.gpu != gpu_match_cpu))) return false;
             address = it->first;
         }
         return true;
     }
 
-    void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags) {
+    void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags, GpuAccess gpu) {
         invalidate_text();
         constexpr uint64_t page = 16 * 1024;
         auto data = [](unsigned f) { return f == 4 || f == 6; };
@@ -199,7 +201,7 @@ public:
         // Preserve the original CPU and GPU state of the two outer fragments.
         decltype(mappings) replacement;
         if (first->second.start < address) replacement.emplace(address, first->second);
-        replacement.emplace(end, Mapping{address, flags, true});
+        replacement.emplace(end, Mapping{address, flags, gpu});
         const auto tail = std::prev(last);
         if (tail->first > end)
             replacement.emplace(tail->first, Mapping{end, tail->second.flags, tail->second.gpu});
@@ -1150,10 +1152,10 @@ private:
         }
     }
 
-public:
-    void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
+private:
+    void protect_pages(uint64_t address, uint64_t size, unsigned flags, CheckedMemory::GpuAccess gpu) {
         finish_gpu_writes();
-        checked.protect_data(engine.get(), address, size, flags);
+        checked.protect_data(engine.get(), address, size, flags, gpu);
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
@@ -1161,6 +1163,15 @@ public:
         if (executor) executor->invalidate_jump_pages();
         if (shared_memory) shared_memory->protect(address, size, flags);
 #endif
+    }
+
+public:
+    void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
+        protect_pages(address, size, flags, CheckedMemory::gpu_match_cpu);
+    }
+
+    void protect_gpu_readonly(uint64_t address, uint64_t size) override {
+        protect_pages(address, size, 6, CheckedMemory::gpu_read_only);
     }
 
     bool gpu_readable(uint64_t address, uint64_t size) const override {
