@@ -62,7 +62,7 @@ class Archive {
     uint64_t written{};
     // Host policy only. A file cannot opt itself into larger allocations.
     const bool extended{};
-    uint64_t file_limit() const { return (extended ? 5ull : 3ull) << 30; }
+    uint64_t file_limit() const { return (extended ? 7ull : 3ull) << 30; }
     static void require(bool ok) {
         if (!ok) throw std::runtime_error("checkpoint_invalid");
     }
@@ -156,8 +156,8 @@ class Archive {
 public:
     Archive() = default;
     explicit Archive(bool extended) : extended(extended) {}
-    uint64_t mapping_limit() const { return (extended ? 4ull : 2ull) << 30; }
-    uint64_t mapping_count_limit() const { return extended ? 262144ull : 131072ull; }
+    uint64_t mapping_limit() const { return (extended ? 6ull : 2ull) << 30; }
+    uint64_t mapping_count_limit() const { return mapping_limit() / 0x4000; }
     Archive(const Archive&) = delete;
     Archive& operator=(const Archive&) = delete;
     bool loading() const { return !out; }

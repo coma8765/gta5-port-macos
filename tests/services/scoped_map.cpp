@@ -103,11 +103,19 @@ int main() try {
         check(verified && mapper.mapped_bytes() == 4 * page);
     }
     // Extended mode is local to this instance and cannot come from a checkpoint.
-    constexpr uint64_t large = 3ull << 30;
+    constexpr uint64_t large = 5ull << 30;
     services::ScopedMap extended(true);
+    regs.rsi = (4ull << 30) + page;
+    uint64_t requested = 0;
+    check(extended.map(*engine, regs, [&](auto, uint64_t length) {
+        requested = length;
+        return false;
+    }, all) == exhausted);
+    check(requested == regs.rsi && extended.mapped_bytes() == 0);
     MapImage image{1, services::ScopedMap::budget, services::ScopedMap::budget};
     extended.checkpoint(image);
-    for (uint64_t total : {services::ScopedMap::budget + page, large, large + page}) {
+    for (uint64_t total : {services::ScopedMap::budget + page, (3ull << 30) + page,
+                           (4ull << 30) + page, large, large + page}) {
         regs.rsi = total - extended.mapped_bytes();
         bool reached = false;
         check(extended.map(*engine, regs, [&](auto, auto) { reached = true; return false; }, all) == exhausted);

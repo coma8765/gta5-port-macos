@@ -111,9 +111,9 @@ int main() try {
     std::array<uint8_t, sizeof(unsigned) + sizeof(uint64_t) + 1> cpu_header;
     std::memcpy(cpu_header.data(), valid.data() + sizeof(checkpoint::Digest), cpu_header.size());
     for (bool extended : {false, true}) {
-        const uint64_t file_cap = (extended ? 5ull : 3ull) << 30;
-        const uint64_t mapping_cap = (extended ? 4ull : 2ull) << 30;
-        const uint64_t count_cap = extended ? 262144 : 131072;
+        const uint64_t file_cap = (extended ? 7ull : 3ull) << 30;
+        const uint64_t mapping_cap = (extended ? 6ull : 2ull) << 30;
+        const uint64_t count_cap = extended ? 393216 : 131072;
         auto load = [&] {
             auto target = prepare();
             checkpoint::Archive{extended}.load(trial.c_str(), {}, [&](auto& ar) { target->checkpoint_state(ar); });

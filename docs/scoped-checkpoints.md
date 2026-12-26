@@ -139,8 +139,8 @@ mapping records and a 3 GiB file. Other launch modes keep their existing
 execution paths.
 
 For larger workloads, pass `--extended-mappings` with `--execute-scoped`.
-This raises the direct mapping allowance from 1.5 GiB to 3 GiB and allows
-4 GiB of guest mappings, 262144 mapping records and a 5 GiB archive. The
+This raises the direct mapping allowance from 1.5 GiB to 5 GiB and allows
+6 GiB of guest mappings, 393216 mapping records and a 7 GiB archive. The
 host selects these limits on each launch. Earlier compatible checkpoints
 can be used to start an extended run. Supply the option again to restore
 a checkpoint exceeding any default limit. Zero-filled pages still count

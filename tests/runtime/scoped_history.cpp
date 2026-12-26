@@ -79,7 +79,7 @@ void compact_archive() {
         check(false);
     } catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "checkpoint_incompatible"); }
     check(!visited);
-    auto invalid = [&](auto mutate) {
+    auto invalid = [&](auto mutate, bool extended = false) {
         auto bytes = pristine;
         mutate(bytes);
         File bad;
@@ -87,16 +87,21 @@ void compact_archive() {
         out.write(bytes.data(),bytes.size());
         out.close();
         check(bool(out));
-        rejected([&] { checkpoint::Archive{}.load_compact(bad.path,identity,visit); });
+        rejected([&] { checkpoint::Archive{extended}.load_compact(bad.path,identity,visit); });
         check(!visited);
     };
     invalid([](auto& bytes) { bytes[bytes.size()/2] ^= 1; });
     invalid([](auto& bytes) { bytes.pop_back(); });
     invalid([](auto& bytes) { bytes.push_back(0); });
-    invalid([](auto& bytes) {
-        const uint64_t oversized = (5ull << 30) + 1;
-        std::memcpy(bytes.data()+bytes.size()-sizeof(oversized), &oversized, sizeof(oversized));
-    });
+    for (bool extended : {false, true}) {
+        checkpoint::Archive limits(extended);
+        check(limits.mapping_limit() == ((extended ? 6ull : 2ull) << 30));
+        check(limits.mapping_count_limit() == (extended ? 393216 : 131072));
+        invalid([&](auto& bytes) {
+            const uint64_t oversized = ((extended ? 7ull : 3ull) << 30) + 1;
+            std::memcpy(bytes.data()+bytes.size()-sizeof(oversized), &oversized, sizeof(oversized));
+        }, extended);
+    }
     // The block checksum alone cannot prove that the decoder consumed
     // every byte. Extend a compressed record and recompute its CRC.
     invalid([](auto& bytes) {

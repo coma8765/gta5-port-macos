@@ -28,7 +28,7 @@ class ScopedMap {
 
 public:
     static constexpr uint64_t budget = 1536ull << 20;
-    static constexpr uint64_t extended_budget = 3ull << 30;
+    static constexpr uint64_t extended_budget = 5ull << 30;
     ScopedMap() = default;
     explicit ScopedMap(bool extended) : active_budget(extended ? extended_budget : budget) {}
 
