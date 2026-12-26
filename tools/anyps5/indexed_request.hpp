@@ -229,7 +229,11 @@ std::optional<GridActivity> fragment_activity(const ResourceCapture& resources,
         if (b.descriptorSet || !b.count || group >= groups.size() || !groups[group].empty()) return {};
         groups[group] = std::span(proof->images).subspan(offset,b.count);
         offset += b.count;
-        if (group && std::ranges::find(groups[group],0u) != groups[group].end()) return {};
+        // grid_activity has already proved each inactive descriptor is
+        // zero and unreachable. Slot 69 requires a typed array argument,
+        // even when inactive. Volumes and uint images remain unsupported.
+        const bool array = b.binding == 69 && b.imageShape == DescriptorImageShape::Image2DArray;
+        if (group && !array && std::ranges::find(groups[group],0u) != groups[group].end()) return {};
     }
     GridActivity ordered;
     for (auto group : groups) ordered.images.insert(ordered.images.end(),group.begin(),group.end());
