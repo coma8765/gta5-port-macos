@@ -336,6 +336,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     packets, writes, [&](uint64_t at, uint64_t bytes, bool code) {
                         return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
                     });
+            }, [&](uint32_t handle, uint32_t index) {
+                check(!state.render_target && !state.last_target, "invalid_scoped_render_wait");
+                state.render_target = video.validate_render_wait(engine, mappings, handle, index);
+                state.render_handle = handle;
+                state.render_index = index;
             });
         state.stage(journal);
         if (flip.handle) {
@@ -343,6 +348,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             const auto& group = *video.registration(flip.handle);
             const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
             check(!attr[1] && !attr[5] && attr[8] == 0x22000000 && attr[9] == 0x80000000 &&
+                  (!state.render_target || (state.render_handle == flip.handle && state.render_index == flip.index &&
+                                            state.render_target == group.addresses[flip.index])) &&
                   state.last_target == group.addresses[flip.index] &&
                   state.cx.at(0x3b0) == (((attr[3]-1)<<14) | (attr[4]-1)), "invalid_scoped_surface_flip");
             const auto ticks = counter.read();

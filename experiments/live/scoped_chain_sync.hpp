@@ -11,8 +11,9 @@ namespace ps5::runtime::live_profile {
 // flatten discontiguous guest addresses or let labels alias a command page.
 // The caller gathers draw inputs before creating the journal, then validates
 // the flip before publishing any of the staged work.
+template<class Wait = std::nullptr_t>
 inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& capture,
-        const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw) {
+        const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw, Wait render_wait = nullptr) {
     auto require = [](bool valid) {
         if (!valid) throw std::runtime_error("unsupported_scoped_submission");
     };
@@ -97,6 +98,14 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         }
     };
     barriers();
+    if (!words.empty() && words[0] == 0xc0021018) {
+        require(words.size() >= 4 && words[1] && !words[3]);
+        if constexpr (std::is_same_v<Wait, std::nullptr_t>) require(false);
+        else render_wait(words[1], words[2]);
+        ++result.sync.waits;
+        words = words.subspan(4);
+        barriers();
+    }
     struct Draw { size_t before; std::span<const uint32_t> packets; };
     std::vector<Draw> draws;
     while (!words.empty() && words.front() != 0xc004105c && words.front() != 0xc0001000 &&

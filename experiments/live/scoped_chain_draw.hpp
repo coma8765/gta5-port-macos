@@ -104,7 +104,8 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
 struct ScopedChainState {
     std::map<uint32_t,uint32_t> cx, sh, uc;
     uint32_t instances{};
-    uint64_t last_target{};
+    uint64_t last_target{}, render_target{};
+    uint32_t render_handle{}, render_index{};
     size_t remaining = gpu::max_submission_bytes;
     size_t tables{};
     struct Image { gpu::TiledSurface surface; std::vector<uint8_t> pixels; };
@@ -192,6 +193,9 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     require(c(0x390) < 256);
     const auto address = (uint64_t(c(0x390)) << 40) | (uint64_t(c(0x318)) << 8);
     const auto surface = gpu::rgba_tiles(address, width, height);
+    // The first draw after a render wait must use the validated slot.
+    // Later draws may switch to offscreen attachments.
+    if (state.render_target && !state.last_target) require(address == state.render_target);
     require(surface.size <= (64u << 20) && mappings.owns_virtual(address, surface.size) &&
             engine.gpu_readable(address, surface.size) && engine.gpu_writable(address, surface.size));
     require(!c(0x31b) && c(0x31c) == 0x8028 && !c(0x31d) && c(0x31e) == 0x48 &&
