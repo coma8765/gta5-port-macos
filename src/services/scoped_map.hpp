@@ -16,6 +16,8 @@ inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 // and physical allocations. Mapped releases must go through release_direct.
 // No aliases, backing replacement, or executable pages.
 class ScopedMap {
+    friend class ScopedPrt;
+    std::vector<cpu::PrtRange> sparse;
     static constexpr uint64_t page = 0x4000, limit = 1ull << 47;
     static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x8002000c;
     struct Mapping {
@@ -34,6 +36,9 @@ class ScopedMap {
     }
 
 public:
+    // Internal view marker. Guest map flags cannot select this owner.
+    static constexpr uint32_t prt_flag = 0x80000000u;
+    std::span<const cpu::PrtRange> sparse_ranges() const { return sparse; }
     static constexpr uint64_t budget = 1536ull << 20;
     static constexpr uint64_t extended_budget = 3ull << 30;
     // Session-local virtual backing limit. Both macOS CPU backends map
@@ -77,7 +82,8 @@ public:
             if (!m.size || m.size % page || m.size > active_budget - total)
                 throw std::runtime_error("checkpoint_map_limit");
             if (m.type_override != UINT32_MAX &&
-                (mtype_error(m.size, m.type_override, m.protection) || !shared_protection(m.protection)))
+                (mtype_error(m.size, m.type_override, m.protection) ||
+                 (m.flags == prt_flag ? (m.protection & ~0xc1u) != 0x32 : !shared_protection(m.protection))))
                 throw std::runtime_error("checkpoint_map_type");
             total += m.size;
         }
@@ -229,6 +235,7 @@ public:
     }
 
     bool overlaps_virtual(uint64_t start, uint64_t size) const {
+        for (auto r : sparse) if (overlaps(start, size, r.address, r.size)) return true;
         return std::ranges::any_of(mappings, [&](auto m) { return overlaps(start, size, m.address, m.size); });
     }
 

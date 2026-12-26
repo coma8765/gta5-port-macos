@@ -43,6 +43,7 @@ struct GuestMemory {
         return size ? CopyResult::protected_access : CopyResult::ok;
     }
 };
+struct PrtRange { uint64_t address, size; };
 struct GpuWriteRange {
     uint64_t address, size;
     // Exact guest polls and subsequent acknowledgements may run ahead.
@@ -115,6 +116,11 @@ struct Engine {
     // Paused owner only. Reinitialize a retired, unscheduled worker slot.
     virtual void reset_thread(unsigned, Registers) {
         throw std::runtime_error("unsupported_thread_reset");
+    }
+    // Paused owner only. Replace the sorted, unbacked partially resident
+    // texture ranges. GPU reads see zeros without creating CPU mappings.
+    virtual void set_prt_ranges(std::span<const PrtRange>) {
+        throw std::runtime_error("unsupported_prt");
     }
 };
 // Initializers and exit handlers use fresh registers on the session owner.
