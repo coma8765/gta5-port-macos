@@ -96,5 +96,20 @@ public:
         }
         return false;
     }
+
+    // Call only after proving the guest compares unsigned leading dwords.
+    // Use the callback merge order for ties and copy each payload intact.
+    void finish_u32_key(cpu::GuestMemory& memory) {
+        if (!pending || width < sizeof(uint32_t)) throw std::runtime_error("invalid_sort_state");
+        const auto key = [&](size_t index) {
+            uint32_t value;
+            std::memcpy(&value, original.data() + order[index] * width, sizeof(value));
+            return value;
+        };
+        do {
+            const auto a = key(left), b = key(right);
+            if (resume(memory, (a > b) - (a < b))) return;
+        } while (true);
+    }
 };
 } // namespace ps5::services

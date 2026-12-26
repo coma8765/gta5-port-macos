@@ -2,10 +2,24 @@
 
 #include "ps5/cpu.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include "services/libc_binding.hpp"
 
 namespace ps5::services {
+// Clang x86_64 -O2 -fomit-frame-pointer for unsigned 32-bit keys:
+// mov (%rdi),%eax; cmp (%rsi),%eax; seta %al; sbb $0,%al;
+// movsbl %al,%eax; ret. CF supplies the negative case. This comparator
+// reads only the first dword of each record and has no side effects.
+inline constexpr std::array<uint8_t, 13> ascending_u32_key{
+    0x8b, 0x07, 0x3b, 0x06, 0x0f, 0x97, 0xc0, 0x1c, 0, 0x0f, 0xbe, 0xc0, 0xc3};
+
+inline bool disjoint_u32_comparator(uint64_t target, uint64_t base, uint64_t bytes) {
+    constexpr auto length = ascending_u32_key.size();
+    return target && target <= UINT64_MAX - (length - 1) &&
+           (target < base ? base - target >= length : target - base >= bytes);
+}
+
 // https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libc.txt#L1226
 inline constexpr auto strcmp_nid = "Ovb2dSJOAuE";
 

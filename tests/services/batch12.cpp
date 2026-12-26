@@ -154,6 +154,76 @@ void sort_records() {
           std::bit_cast<Table>(result) == expected);
 }
 
+enum class ComparatorCase { exact, modified, truncated, writable, disabled, no_image };
+
+template<size_t Count>
+void verified_records(ComparatorCase mode, bool execute_only = false) {
+    auto engine = cpu::unicorn();
+    auto& e = *engine;
+    const auto flags = execute_only ? 1u : 5u;
+    e.map(code, 4096, flags);
+    e.map(data, 4096, 6);
+    e.map(top, 65536, 6);
+    e.write(code, std::array<uint8_t,6>{0xe8,59,0,0,0,0xcc});
+    e.write(service, std::array<uint8_t,2>{0xcc,0xc3});
+    constexpr std::array<uint8_t,13> ascending{
+        0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3};
+    auto body = ascending;
+    // Insert a NOP before RET to test exact validation of the last byte.
+    if (mode == ComparatorCase::modified) {
+        body.back() = 0x90;
+        e.write(compare+body.size(), std::array<uint8_t,1>{0xc3});
+    }
+    e.write(compare, body);
+    loader::Mapping image{};
+    image.bias = code;
+    const auto length = body.size() + (mode == ComparatorCase::modified);
+    image.module.segments.push_back({0,compare-code,length,length,flags});
+    auto& segment = image.module.segments.front();
+    if (mode == ComparatorCase::truncated) --segment.filesz;
+    if (mode == ComparatorCase::writable) segment.flags |= 2;
+    using Record = std::array<uint32_t,2>;
+    using Table = std::array<Record,Count>;
+    using Bytes = std::array<uint8_t,sizeof(Table)>;
+    Table source{};
+    constexpr uint32_t keys[]{UINT32_MAX,1,0x80000000,0,1,0x7fffffff};
+    for (uint32_t i=0; i<source.size(); ++i)
+        source[i] = {keys[i%std::size(keys)], i};
+    auto expected = source;
+    std::stable_sort(expected.begin(), expected.end(),
+                     [](const Record& a, const Record& b) { return a.front() < b.front(); });
+    // Unaligned guest records, with 64-bit addresses and distinct duplicate payloads.
+    constexpr auto base = top + 11;
+    e.write(base, std::bit_cast<Bytes>(source));
+    ScopedQsort sort(mode != ComparatorCase::disabled);
+    sort.install(e, stub);
+    constexpr uint64_t saved = 0x123456789abcdef0;
+    const auto t = e.create({.rip=code, .rsp=top, .rax=saved, .rdi=base,
+                             .rsi=Count, .rdx=sizeof(Record), .rcx=compare});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto run = [&](uint64_t pc) {
+        auto x = e.run(t, 64, deadline);
+        check(x.reason == cpu::Reason::service && x.trap_pc == pc);
+        return x.state;
+    };
+    const auto r = run(service);
+    const auto completed = sort.begin(e,t,r,code+5,data,top,stub,
+                                      mode == ComparatorCase::no_image ? nullptr : &image);
+    check(completed == (mode == ComparatorCase::exact));
+    check(sort.active(t) == !completed);
+    for (size_t n=0; sort.active(t); ++n) {
+        check(n < Count*std::bit_width(Count-1));
+        auto reply = run(ScopedQsort::stop(stub));
+        sort.resume(e,t,reply,data,top);
+    }
+    const auto done = run(code+5);
+    if (execute_only)
+        check(e.memory().read(compare,body) == cpu::CopyResult::protected_access);
+    Bytes result{};
+    e.read(base,result);
+    check(done.rsp == top && done.rax == saved && std::bit_cast<Table>(result) == expected);
+}
+
 void live_sort_limits() {
     using Sort = services::ScopedSort;
     constexpr size_t count = 65536, width = 16;
@@ -309,6 +379,12 @@ int main() try {
     sort_records<48,4>();
     sort_records<4990,2>();
     live_sort_limits();
+    verified_records<4990>(ComparatorCase::exact);
+    verified_records<4990>(ComparatorCase::exact, true);
+    verified_records<12>(ComparatorCase::modified, true);
+    for (const auto mode : {ComparatorCase::modified, ComparatorCase::truncated, ComparatorCase::writable,
+                            ComparatorCase::disabled, ComparatorCase::no_image})
+        verified_records<12>(mode);
     large_fill();
     math();
 } catch (const std::runtime_error& e) {
