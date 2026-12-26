@@ -287,7 +287,11 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
         const auto role = static_cast<CompiledBindingRole>(word(b[@"role"]));
         if (expected == CompiledStage::mesh) {
             const auto reads = flags(b[@"buffer_read"]);
-            if (reads != std::vector<bool>(role == CompiledBindingRole::guest_buffers ? 4 : 0,true))
+            // Static shader reads include inactive table entries. The runtime
+            // activity proof is checked separately against each descriptor.
+            const auto slots = input.buffer_active.empty() ? 4u : input.buffer_active.size();
+            if (reads.size() != (role == CompiledBindingRole::guest_buffers ? slots : 0) ||
+                !std::ranges::all_of(reads,[](bool read) { return read; }))
                 fail("invalid_mesh_buffer_reads");
         }
         if (kind > CompiledBindingKind::sampler || role > CompiledBindingRole::image_storage_table)
@@ -3029,7 +3033,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             if (![type isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) != (storage && !shader_data && !flat))
                 fail("indexed_translation_slot");
             if (storage) {
-                if (flat || (shader_data && !mesh && !draw.indices.automatic)) {
+                if (flat || (shader_data && !indexed_mesh_route(draw) && !draw.indices.automatic)) {
                     const auto minimum = word(b[@"minimum_dwords"]);
                     if (!minimum || minimum > it->guest_descriptor.size()) fail("indexed_auxiliary_extent");
                 }

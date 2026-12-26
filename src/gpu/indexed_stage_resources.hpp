@@ -47,8 +47,10 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     // AnyPS5 PipelineSpecialization::MeshLayerBase. Only the zero-based
     // layer view is modeled here. The caller also validates attachment state.
     const bool mesh_pixel = module.stage == CompiledStage::fragment &&
-        module.specialization.size() == 1 && module.specialization.front().id == 8237 &&
-        module.specialization.front().value == 0 && indexed_mesh_route(draw);
+        indexed_mesh_route(draw) &&
+        ((!draw.indices.automatic && module.specialization.empty()) ||
+         (module.specialization.size() == 1 && module.specialization.front().id == 8237 &&
+          module.specialization.front().value == 0));
     require((vertex || module.stage == CompiledStage::fragment) && module.runtime_abi == 14 &&
             !module.physical_addresses && !module.physical_address_abi && !module.runtime_image_count &&
             (module.specialization.empty() || mesh_pixel), "unsupported_indexed_stage_abi");
