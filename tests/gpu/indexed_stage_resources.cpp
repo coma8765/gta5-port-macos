@@ -510,6 +510,68 @@ void sampled_thin_r16_volume() {
     invalid(memory,"unsupported_r16_volume");
 }
 
+void extended_arrays() {
+    constexpr Address table = base+4096;
+    const Words users{0x52000,56u<<20,0,0x90100fac,0,0x700000,0,0,
+                      0x92,0xfff000,0x5000000,0,Word(table),Word(table>>32)};
+    const auto draw = draw_for(users,false);
+    for (Word count : {2u,18u,32u}) {
+        const Word words = count == 18 ? 176 : count*8;
+        IndexedPixelLayout layout{12,words,{},{},{},{},{0},{8}};
+        Words eud(words);
+        auto module = module_for(users,0,false);
+        module.bindings.clear();
+        auto& arrays = module.bindings.emplace_back();
+        arrays.binding = 69;
+        arrays.kind = CompiledBindingKind::sampled_image;
+        arrays.role = CompiledBindingRole::guest_images;
+        arrays.count = count;
+        arrays.image_shape = 2;
+        arrays.image_samplers.assign(count,1);
+        for (Word i=0; i<count; ++i) {
+            const Word offset = i*8;
+            layout.images.push_back(offset);
+            const std::array<Word,8> image{0x53000+i*256,7u<<20,0,0xd0900204,0,0x700000,0,0};
+            std::copy(image.begin(),image.end(),eud.begin()+offset);
+            arrays.guest_descriptor.insert(arrays.guest_descriptor.end(),image.begin(),image.end());
+        }
+        auto& images = module.bindings.emplace_back();
+        images.binding = 68;
+        images.kind = CompiledBindingKind::sampled_image;
+        images.role = CompiledBindingRole::guest_images;
+        images.count = 1;
+        images.image_shape = 1;
+        images.image_samplers = {0};
+        images.guest_descriptor.assign(users.begin(),users.begin()+8);
+        auto& sampler = module.bindings.emplace_back();
+        sampler.binding = 122;
+        sampler.kind = CompiledBindingKind::sampler;
+        sampler.role = CompiledBindingRole::guest_samplers;
+        sampler.count = 1;
+        sampler.guest_descriptor.assign(users.begin()+8,users.begin()+12);
+        const std::array memory{Snapshot{table,{reinterpret_cast<const uint8_t*>(eud.data()),words*4}}};
+        const auto resolved = resolve_indexed_stage_resources(module,draw,memory,&layout);
+        check(resolved.images.size()==count+1 && resolved.images[0][0]==users[0]);
+        for (Word i=0; i<count; ++i) check(resolved.images[i+1][0]==eud[i*8]);
+
+        auto bad = layout;
+        bad.images.pop_back();
+        reject(module,draw,memory,"indexed_descriptor_mismatch",&bad);
+        bad.images.push_back(1);
+        reject(module,draw,memory,"invalid_indexed_pixel_layout",&bad);
+        auto broken = module;
+        auto& array = broken.bindings.front();
+        array.image_samplers.back() = 0;
+        reject(broken,draw,memory,"invalid_indexed_image_sampler",&layout);
+        array.image_samplers.back() = 1;
+        array.guest_descriptor[(count-1)*8] = eud[0];
+        reject(broken,draw,memory,"indexed_descriptor_mismatch",&layout);
+        array.count = 33;
+        reject(broken,draw,memory,"invalid_indexed_binding_count",&layout);
+        if (count == 2) reject(module,draw,memory,"invalid_indexed_image_layout");
+    }
+}
+
 void extended_sampling() {
     // Direct array, unfiltered 2D input, sampler, and a pointer above 4 GiB.
     constexpr Address table = base+4096;
@@ -692,4 +754,5 @@ int main() {
     sampled_r16_volume();
     sampled_thin_r16_volume();
     extended_sampling();
+    extended_arrays();
 }

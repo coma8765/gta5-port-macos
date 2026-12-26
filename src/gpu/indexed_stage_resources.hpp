@@ -14,6 +14,9 @@
 namespace ps5::gpu {
 // Metal permits sixteen sampler slots per stage, including EUD and shader constants.
 inline constexpr size_t indexed_sampler_limit = 16;
+// Bound each extended image group to a full table of eight-dword T#s.
+// Active entries still consume distinct declared direct or EUD slots.
+inline constexpr size_t indexed_image_limit = indexed_pixel_eud_words / 8;
 
 // Buffer views borrow the validated snapshots in descriptor-array order.
 // Texture storage, sampler interpretation and visibility across preceding
@@ -57,8 +60,9 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     const CompiledBinding *storage = nullptr, *images = nullptr, *array_image = nullptr, *samplers = nullptr;
     const CompiledBinding *volume_images = nullptr, *uint_images = nullptr, *shader_data = nullptr;
     for (const auto& b : module.bindings) {
-        const size_t limit = b.role == CompiledBindingRole::guest_samplers && layout
-            ? indexed_sampler_limit : layout ? 8 : users.words.size() / 4;
+        size_t limit = layout ? 8 : users.words.size() / 4;
+        if (layout && b.role == CompiledBindingRole::guest_images) limit = indexed_image_limit;
+        if (layout && b.role == CompiledBindingRole::guest_samplers) limit = indexed_sampler_limit;
         require(!b.descriptor_set && b.count && b.count <= limit,
                 "invalid_indexed_binding_count");
         if (b.role == CompiledBindingRole::guest_buffers) {
@@ -84,7 +88,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
                 const bool unsigned_2d = b.binding == 75;
                 auto& binding = unsigned_2d ? uint_images : volume ? volume_images : array ? array_image : images;
                 require(!binding && b.kind == CompiledBindingKind::sampled_image &&
-                        (volume ? b.image_shape == 4 : array ? b.count == 1 && b.image_shape == 2 :
+                        (volume ? b.image_shape == 4 : array ? (layout || b.count == 1) && b.image_shape == 2 :
                          (b.binding == 68 || unsigned_2d) && b.image_shape == 1) &&
                         b.guest_descriptor.size() == b.count * 8 &&
                         b.image_samplers.size() == b.count, "invalid_indexed_image_layout");
