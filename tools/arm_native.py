@@ -388,6 +388,10 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
+    cli.add_argument('--graph-prefix-study', type=int, metavar='N',
+                     help='estimate prefix coverage for 1 to 512 block copies without changing emitted code')
+    cli.add_argument('--graph-prefix-replay', type=Path, action='append', default=[], metavar='TRACE',
+                     help='replay a fixed prefix plan on an additional trace, in argument order')
     proofs = cli.add_mutually_exclusive_group()
     proofs.add_argument('--graph-offsets', action='store_true',
                         help='share checked stack ranges along compatible graph edges')
@@ -404,6 +408,11 @@ def main():
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
         cli.error('--graph-stack-ranges requires --graph-trace')
+    if args.graph_prefix_study is not None:
+        if not args.graph_offsets or not 1 <= args.graph_prefix_study <= 512:
+            cli.error('--graph-prefix-study requires --graph-offsets and a limit from 1 to 512')
+    elif args.graph_prefix_replay:
+        cli.error('--graph-prefix-replay requires --graph-prefix-study')
     if args.blocks < 1 or bool(args.raw) != (args.base is not None):
         cli.error('positive block count required, --base is for raw input only')
     if args.raw:
@@ -458,9 +467,18 @@ def main():
     weights = {} if args.graph_offsets else None
     if args.graph_trace:
         import native_graph
-        graphs = native_graph.select(blocks, spans, native_region.trace_words(args.graph_trace),
-                                     continuations(blocks), weights=weights)
+        words = native_region.trace_words(args.graph_trace)
+        graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
+        if args.graph_prefix_study is not None:
+            import graph_prefix
+            paths = graph_prefix.select(graphs, words, args.graph_prefix_study)
+            study = dict(limit=args.graph_prefix_study, copies=len(paths),
+                         training=graph_prefix.replay(graphs, words, paths))
+            # Additional traces may score the frozen plan but cannot select edges.
+            study['replays'] = [graph_prefix.replay(graphs, native_region.trace_words(p), paths)
+                                for p in args.graph_prefix_replay]
+        del words
     if args.region_trace:
         if not 1 <= args.regions <= 512:
             cli.error('--regions must be between 1 and 512')
@@ -481,6 +499,8 @@ def main():
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
+    if args.graph_prefix_study is not None:
+        print('ARM_GRAPH_PREFIX', json.dumps(study, sort_keys=True))
 
 
 if __name__ == '__main__':

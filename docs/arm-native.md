@@ -158,6 +158,21 @@ Detailed timing logs include cumulative `ARM_REGIONS` with sequence, nonempty re
 
 With the same private trace and profile, replace the region arguments with `--graph-trace "$PRIVATE/entries.bin"` for a separate experimental build. Keep `PS5_EXPERIMENT_ARM_NATIVE=1` for the replay. Omit both trace options for ordinary code. This is an offline compilation choice. No trace is read during gameplay.
 
+For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
+and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
+The study selects up to 512 copies of blocks along common paths through existing
+graphs. Only the original training trace affects selection. A dispatch boundary,
+unknown block or missing graph edge ends a path. The normal generated header
+is unchanged. No prefix runs in the application.
+
+The `ARM_GRAPH_PREFIX` JSON line contains aggregate counts for training and then
+each replay in argument order. Starts count graph entries with a selected root.
+Visits count matched block entries and steps sum their decoded lengths.
+Continuations count paths that leave a selected prefix while remaining in the
+same graph. The study never restarts a prefix inside that graph invocation.
+Traces record entry attempts. Budget, cancellation, memory checks and actual
+return targets still govern execution. Counts cannot establish time saved.
+
 The planner merges adjacent blocks by observed edge count into at most 12 disjoint graphs, each with up to 64 blocks and eight external entries. It retains edges seen at least twice. It validates block bytes, instruction boundaries, direct edges and up to four possible continuations per return against the decoded inventory. Each return still reads and compares the current guest stack word. Unknown destinations use the ordinary executable check. The planner never links an indirect call or jump.
 
 Each graph keeps scalar state local across joins and loops. Ordinary paths handle short budgets and any entry whose address range could contain the stop or service. Each block checks cancellation. An exit publishes the precise PC, flags, register bank and remaining budget. By default, stack operands retain ordinary per-block checks. For a separate comparison add `--graph-stack-ranges` at generation time. With this option, operands can share a checked host range only where all incoming paths agree on the displacement from an entry register. Conflicting facts become unknown. Every guest store remains observable through aliases, and failure to acquire a range declines the graph before its first instruction.
