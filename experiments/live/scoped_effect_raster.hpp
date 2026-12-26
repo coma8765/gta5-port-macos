@@ -3,6 +3,7 @@
 #include "scoped_effect_pixel.hpp"
 #include "scoped_texel.hpp"
 #include "../gpu/realtime_surface_write.hpp"
+#include <algorithm>
 #include <map>
 
 namespace ps5::runtime::live_profile::scoped_detail {
@@ -68,16 +69,51 @@ inline void raster_effect(const std::array<ScopedEffectVertex,3>& vertices, cons
     }
     const auto& offsets = gpu::realtime_detail::tile_offsets<4,128>();
     const auto pitch = (surface.width + 127) / 128;
-    for (uint32_t y = 0; y < surface.height; ++y) {
+    auto covered = [&](uint32_t y) {
         const double depth = top + (bottom-top) * ((y+0.5) / surface.height);
-        if (depth < 0 || depth > 1) continue;
+        return depth >= 0 && depth <= 1;
+    };
+    if (!blend && !pixel.textured) {
+        // A constant export is invariant under the tile permutation. Only
+        // fully covered 128x128 tiles may bypass swizzled addressing.
+        const std::array block{solid, solid, solid, solid};
+        const bool uniform = solid[0] == solid[1] && solid[0] == solid[2] && solid[0] == solid[3];
+        for (uint32_t y = 0; y < surface.height; y += 128) {
+            const auto rows = std::min(128u, surface.height-y);
+            std::array<bool,128> visible;
+            unsigned count = 0;
+            for (unsigned row = 0; row < rows; ++row) {
+                visible[row] = covered(y+row);
+                count += visible[row];
+            }
+            if (!count) continue;
+            auto* dst = pixels.data() + size_t(y/128)*pitch*65536;
+            for (uint32_t x = 0; x < surface.width; x += 128, dst += 65536) {
+                const auto width = std::min(128u, surface.width-x);
+                if (width == 128 && count == 128) {
+                    if (uniform) std::memset(dst, solid[0], 65536);
+                    else for (size_t i = 0; i < 65536; i += 16)
+                        std::memcpy(dst+i, block.data(), 16);
+                    continue;
+                }
+                // Four consecutive texels share one aligned 16-byte group.
+                // Leave clipped rows and any tile padding untouched.
+                for (unsigned row = 0; row < rows; ++row) {
+                    if (!visible[row]) continue;
+                    for (unsigned i = 0; i < width/4; ++i)
+                        std::memcpy(dst+offsets[row][i], block.data(), 16);
+                    if (width%4)
+                        std::memcpy(dst+offsets[row][width/4], block.data(), 4*(width%4));
+                }
+            }
+        }
+        return;
+    }
+    for (uint32_t y = 0; y < surface.height; ++y) {
+        if (!covered(y)) continue;
         for (uint32_t x = 0; x < surface.width; ++x) {
             const size_t offset = (size_t(y/128)*pitch + x/128)*65536 +
                                   offsets[y%128][(x%128)/4] + 4*(x%4);
-            if (!blend && !pixel.textured) {
-                std::memcpy(pixels.data()+offset,solid.data(),4);
-                continue;
-            }
             std::array<float,4> src{};
             for (unsigned i = 0; i < 4; ++i) {
                 const auto sampled = pixel.textured ? texture[offset+i] / 255.f : 1.f;
