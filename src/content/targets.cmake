@@ -1,5 +1,9 @@
 target_sources(ps5_content PRIVATE src/content/exfat.cpp src/content/metadata.cpp)
 if(BUILD_TESTING)
+    add_executable(content_split_test tests/content/split.cpp)
+    target_link_libraries(content_split_test PRIVATE ps5_content)
+    add_test(NAME content.split COMMAND content_split_test)
+
     add_executable(snapshot_test tests/content/snapshot.cpp)
     target_link_libraries(snapshot_test PRIVATE ps5_content)
     add_test(NAME content.snapshot COMMAND snapshot_test)

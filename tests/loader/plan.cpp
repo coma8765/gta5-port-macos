@@ -629,6 +629,26 @@ static void check_offline(const fs::path& root) {
     };
     reject("offline-now", "unsupported_native_startup");
     reject("offline-unused-call", "unsupported_native_startup");
+    // The extended catalog accepts both unreferenced and lazy-only IME.
+    // No synthetic return address is offered for an unsupported function.
+    auto extended = options;
+    ps5::runtime::live_profile::extend_scoped_dependencies(extended);
+    const auto quiet = build(files, extended);
+    check(quiet.blockers.empty() && quiet.stateless_dependencies == unused);
+    auto trial = [&](const char* name) {
+        return build({{"eboot.bin", load(root / name)}}, extended);
+    };
+    const auto lazy = trial("offline-unused-call");
+    check(lazy.blockers.empty() && lazy.stateless_dependencies == unused &&
+          std::ranges::count_if(lazy.bindings, [](const auto& b) {
+              return b.required.module == "libSceIme.prx" && b.decision == BindingDecision::deferred &&
+                     b.deferred && !b.selected && !b.value && b.reason == "unresolved_symbol";
+          }) == 1);
+    check(trial("offline-cross").blockers.at(0) == "module_mismatch");
+    check(trial("offline-wrong-version").blockers.at(0) == "version_mismatch");
+    // Ensure the new IME policy is consulted before SSL for the eager case.
+    std::ranges::reverse(extended.native_dependencies);
+    check(trial("offline-ime-now").blockers.at(0) == "unsupported_native_startup");
     reject("offline-cross", "module_mismatch");
     reject("offline-wrong-version", "version_mismatch");
     reject("offline-duplicate", "invalid_native_tags");

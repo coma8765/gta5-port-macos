@@ -278,7 +278,10 @@ def make_offline(root, llvm):
     assert struct.unpack_from("<Q", data, policy)[0] == 1
     struct.pack_into("<QQ", data, policy, 0x60000001, 0)
     (root / "offline").write_bytes(data)
-    (root / "offline-unused-call").write_bytes(data.replace(b"AnotherCall#D#A", b"AnotherCall#C#B"))
+    ime = data.replace(b"AnotherCall#D#A", b"AnotherCall#C#B")
+    (root / "offline-unused-call").write_bytes(ime)
+    struct.pack_into("<Q", ime, policy, 24)
+    (root / "offline-ime-now").write_bytes(ime)
     (root / "offline-cross").write_bytes(data.replace(b"#D#A", b"#C#A"))
     for name, pos, fmt, val in (
             ("offline-now", policy, "Q", 24),

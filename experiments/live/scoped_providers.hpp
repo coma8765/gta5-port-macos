@@ -385,6 +385,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             address += 2;
         }
     }
+    extend_scoped_dependencies(options);
     return options;
 }
 

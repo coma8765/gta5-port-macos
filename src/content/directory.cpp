@@ -84,6 +84,17 @@ int child(int dir, const std::string& name) {
 
 class Directory final : public Tree {
     Handle root;
+    std::optional<Handle> modules;
+
+    // A split install exports exactly two names from source. Never fall
+    // back to the other directory if a lookup fails.
+    static bool from_source(std::string_view path) {
+        auto name = path.substr(0, path.find('/'));
+        return name == "eboot.bin" || name == "sce_module";
+    }
+    int base(std::string_view path) const {
+        return modules && from_source(path) ? modules->fd : root.fd;
+    }
 
     std::optional<Entry> resolve(Handle& file, std::string_view path) const {
         detail::validate(path);
@@ -103,22 +114,37 @@ class Directory final : public Tree {
 
 public:
     explicit Directory(int fd) : root(dup(fd)) {}
+    Directory(int app, int source) : Directory(app) {
+        modules.emplace(dup(source));
+        for (const auto& name : names(root.fd))
+            if (from_source(detail::fold(name))) throw std::runtime_error("duplicate_name");
+        auto entry = stat("eboot.bin"), libs = stat("sce_module");
+        if (!entry || entry->directory || !libs || !libs->directory)
+            throw std::runtime_error("invalid_split_source");
+    }
     std::optional<Entry> stat(std::string_view path) const override {
-        Handle file(dup(root.fd));
+        Handle file(dup(base(path)));
         return resolve(file, path);
     }
     std::vector<Entry> list(std::string_view path) const override {
-        Handle dir(dup(root.fd));
+        Handle dir(dup(base(path)));
         if (!resolve(dir, path)) throw std::runtime_error("missing_path");
         std::vector<Entry> entries;
         for (const auto& name : names(dir.fd)) {
+            if (modules && path.empty() && from_source(detail::fold(name)))
+                throw std::runtime_error("duplicate_name");
             Handle file(child(dir.fd, name));
             entries.push_back(attributes(file.fd, name));
+        }
+        if (modules && path.empty()) {
+            for (auto name : {"eboot.bin", "sce_module"})
+                if (auto item = stat(name)) entries.push_back(*item);
+            std::ranges::sort(entries, {}, &Entry::name);
         }
         return entries;
     }
     Bytes read(std::string_view path, uint64_t at, size_t count) const override {
-        Handle file(dup(root.fd));
+        Handle file(dup(base(path)));
         auto item = resolve(file, path);
         if (!item) throw std::runtime_error("missing_path");
         if (item->directory) throw std::runtime_error("not_regular_file");
@@ -180,7 +206,15 @@ Bytes ImageFile::read(const std::function<void(const Bytes&)>& digest) const {
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path& path) {
     Handle file(open(path.c_str(), flags));
     auto item = attributes(file.fd, "");
-    if (item.directory) return std::make_shared<Directory>(file.fd);
+    if (item.directory) {
+        const auto entries = names(file.fd);
+        auto has = [&](const char* name) { return std::binary_search(entries.begin(), entries.end(), name); };
+        if (!has("eboot.bin") && !has("sce_sys") && has("app0") && has("source")) {
+            Handle app(child(file.fd, "app0")), source(child(file.fd, "source"));
+            return std::make_shared<Directory>(app.fd, source.fd);
+        }
+        return std::make_shared<Directory>(file.fd);
+    }
     return image_tree(snapshot(file.fd, item.size));
 }
 

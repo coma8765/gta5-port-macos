@@ -415,12 +415,16 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     if (argc >= 3 && std::string_view(argv[2]) == "--execute-scoped") {
         ps5::runtime::live_profile::Checkpoints options;
         if (!options.parse(argc, argv)) {
-            std::cerr << "usage: ps5_live IMAGE --execute-scoped [--validate-runtime] [--extended-mappings] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
+            std::cerr << "usage: ps5_live IMAGE --execute-scoped [--unicorn | --experimental-fexcore (no checkpoints)] [--validate-runtime] [--extended-mappings] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
                          "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
                          "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
                          "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "
                          "--checkpoint-after-submission COUNT | --checkpoint-on-varied-flip | --checkpoint-before-event NUMBER | "
                          "--checkpoint-before-failure)]\n";
+            return 2;
+        }
+        if (options.fexcore && !ps5::cpu::fexcore_primary_available()) {
+            std::cerr << "reason=checked_fexcore_unavailable\n";
             return 2;
         }
         std::signal(SIGINT, interrupt);
@@ -429,6 +433,22 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
             print(blocked);
             return 1;
+        }
+        if (options.fexcore) {
+            // Reject conflicting settings instead of silently measuring a different backend.
+            auto setting = [](const char* name, std::string_view expected) {
+                const auto* value = std::getenv(name);
+                return !value || expected == value;
+            };
+            ps5::runtime::live_profile::GpuLaunch primary{};
+            primary.fexcore = primary.automatic_fex = true;
+            if (!setting("PS5_FEX_CONTINUOUS", "1") || !setting("PS5_FEX_PRIMARY", "1") ||
+                !setting("PS5_FEX_COVERAGE", "0") || !setting("PS5_EXPERIMENT_ARM_NATIVE", "0") ||
+                !ps5::runtime::live_profile::configure_primary_fex(
+                    primary, std::getenv, [](const char* name) { return ::setenv(name, "1", 0) == 0; })) {
+                std::cerr << "reason=scoped_fex_configuration\n";
+                return 2;
+            }
         }
         return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, options);
     }
@@ -491,7 +511,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
-        std::cerr << "usage: ps5_live IMAGE --execute-scoped [--validate-runtime] [--extended-mappings] [--capture-submission NEW_FILE | --gpu-capture-dir NEW_DIR]\n       ps5_live IMAGE MODE [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE --execute-scoped [--unicorn | --experimental-fexcore (no checkpoints)] [--validate-runtime] [--extended-mappings] [--capture-submission NEW_FILE | --gpu-capture-dir NEW_DIR]\n       ps5_live IMAGE MODE [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         std::cerr << "  --execute-launch [--unicorn | --experimental-fexcore | --experimental-fexcore-aot | --experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--trace-menu NEW_DIR] [--benchmark-neutral] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--no-shader-prep] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "  --window IMAGE --execute-launch [--unicorn | --experimental-fexcore] --shader-library DIR [--headless-audio] [--shader-requests NEW_DIR --shader-exporter DIR] [--shader-store ABS_DIR | --no-shader-prep] [--trace-menu NEW_DIR] [--realtime-frames N]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";

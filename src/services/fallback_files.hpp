@@ -1,5 +1,7 @@
 #pragma once
 
+#include "services/archive_probe.hpp"
+
 #include "content/internal.hpp"
 #include "ps5/cpu.hpp"
 #include "services/scoped_file_meta.hpp"
@@ -234,6 +236,7 @@ class FallbackFiles {
             stream.failed = true;
             return 0;
         }
+        archive_probe(memory, file.path, file.position, r.rdi, std::span(data).first(consumed));
         file.position += consumed;
         stream.eof |= hit_eof;
         return nid == line ? r.rdi : consumed / r.rsi;
@@ -307,6 +310,7 @@ public:
         catch (const std::runtime_error&) { return io_error(5); }
         if (bytes.size() != count) return io_error(5);
         if (memory.write(r.rsi, bytes) != cpu::CopyResult::ok) return io_error(14);
+        archive_probe(memory, file.path, at, r.rsi, bytes);
         if (nid == read_id) file.position += count;
         return count;
     }

@@ -49,7 +49,7 @@ struct Fixture {
         put(dynamic + 8, value);
         dynamic += 16;
     }
-    Fixture() {
+    explicit Fixture(bool extra = false) {
         put(0, 0x464c457fu);
         file[4] = 2;
         file[5] = file[6] = 1;
@@ -112,6 +112,7 @@ struct Fixture {
         file[0x2040] = 'X';
         file[0x2050] = 'Y';
 
+        if (extra) symbol("VmqsS6auJzo", 0x5b00, 8);
         const auto libc = text("libc");
         tag(0x61000043, (257ull << 32) + libc);
         tag(0x61000047, (0x30001ull << 32) + libc);
@@ -144,8 +145,11 @@ void reject(auto mutate, std::string_view expected, uint64_t address = base) {
 }
 
 void verify(uint64_t address) {
-    NativeObjects objects(Fixture{}.file, address);
-    require(objects.exports().size() == 20 && objects.addresses().size() == 20, "incomplete libc objects");
+    NativeObjects original(Fixture{}.file, address);
+    NativeObjects objects(Fixture{true}.file, address);
+    require(original.exports().size() == 20 && objects.exports().size() == 21 &&
+            objects.addresses().size() == 21 && std::ranges::equal(original.addresses(),
+                std::span(objects.addresses()).first(20)), "incomplete libc objects");
     auto find = [&](std::string_view nid) {
         for (const auto& e : objects.exports())
             if (e.nid == nid && e.kind == loader::SymbolKind::data) return e.address;
@@ -179,6 +183,9 @@ void verify(uint64_t address) {
             "wrong callback stop identity");
     const std::array<uint8_t, 1> byte{42};
     auto& memory = engine->memory();
+    auto bss = find("VmqsS6auJzo");
+    require(!word(bss) && objects.contains(bss, 7) && !objects.contains(bss, 8) &&
+            memory.write(bss, byte) == cpu::CopyResult::ok && word(bss) == 42, "optional BSS object");
     require(!word(find("5PfqUBaQf4g")) && memory.write(find("5PfqUBaQf4g"), byte) == cpu::CopyResult::ok &&
             memory.write(vt, byte) == cpu::CopyResult::protected_access &&
             memory.write(pc, byte) == cpu::CopyResult::protected_access &&
@@ -192,6 +199,10 @@ void verify(uint64_t address) {
 int main() try {
     reject([](auto&) {}, "invalid_native_object_base", base + 1);
     reject([](auto&) {}, "invalid_native_object_base", (1ull << 47) - 4096);
+    reject([](auto& f) {
+        f = Fixture{true};
+        f.put(0x7400 + 21 * 24 + 16, uint64_t{4});
+    }, "invalid_native_object_export");
     reject([](auto& f) { f.file[7] = 0; }, "unsupported_native_object_module");
     reject([](auto& f) { f.file[0x801c] = 2; }, "invalid_native_object_library");
     reject([](auto& f) { f.put(0x8010, uint64_t{5}); }, "duplicate_native_object_tag");

@@ -1083,7 +1083,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
                 hash.scalar(bool(b.selected));
             }
         }
-        engine = cpu::unicorn();
+        engine = options.fexcore ? cpu::fexcore() : cpu::unicorn();
+        if (!options.fexcore) std::cerr << "CPU_BACKEND unicorn\n";
         cpu::enable_scoped_vdivss(*engine);
         const auto startup = prepare_scoped_entry(*engine, plan, *image, objects);
         services::ScopedProcess process;
