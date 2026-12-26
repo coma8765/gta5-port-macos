@@ -278,6 +278,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     unsigned dispatch_window = 0;
     std::optional<Event> pending;
     bool initialized = false;
+    // VBlank derives its phase from Counter. Keep unrelated wall-clock
+    // sleeps, POSIX timeouts, and the host cancellation deadline independent.
+    if (requests) requests->defer_counter_waits = [&](auto begin, auto end) {
+        schedule.defer_counter_waits(begin, end, [&](uint64_t pc) {
+            return video.handles(pc, scoped_video_nids[4]);
+        });
+    };
     // Only the loader and immutable callback targets are rebuilt. All mutable
     // scoped providers live here, including the state behind file_stat.
     ScopedRegisterHistory history(options.shader_store || options.observe, true, options.observe != 0);

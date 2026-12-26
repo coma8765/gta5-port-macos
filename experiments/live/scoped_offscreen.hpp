@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 
 namespace ps5::runtime::live_profile {
 // A root with no explicit flip can still transfer control to a display
@@ -81,6 +82,13 @@ struct ScopedShaderRequests {
     std::chrono::steady_clock::time_point deadline;
     services::Counter& guest_counter;
     uint64_t completed{};
+    using Time = services::Counter::Time;
+    std::function<void(Time,Time)> defer_counter_waits{};
+
+    void exclude_pause(Time begin, Time end) {
+        guest_counter.exclude_host_pause(begin,end);
+        if (defer_counter_waits) defer_counter_waits(begin,end);
+    }
 
     void prepare(const std::filesystem::path& pack, std::span<const uint8_t> identity,
                  bool extended, size_t draws, size_t grids) {
@@ -105,10 +113,23 @@ struct ScopedShaderRequests {
         gpu::wait_for_shader_export(dir,stop,deadline);
         if (!std::filesystem::is_directory(std::filesystem::symlink_status(pack)))
             throw std::runtime_error("missing_indexed_export");
-        guest_counter.exclude_host_pause(begin, services::Counter::Clock::now());
+        exclude_pause(begin, services::Counter::Clock::now());
         ++completed;
     }
 };
+
+// A requested replay runs synchronously with all guest threads stopped.
+// Measure only the host replay itself, after any export and before guest
+// timestamps or resource publication. A rejected replay earns no adjustment.
+template<class Render, class Now = decltype(&services::Counter::Clock::now)>
+auto scoped_host_replay(ScopedShaderRequests* requests, Render&& render,
+                        Now now = &services::Counter::Clock::now) {
+    if (!requests) return render();
+    const auto begin = now();
+    auto result = render();
+    requests->exclude_pause(begin, now());
+    return result;
+}
 
 // Only direct batches without a complete pack identity or a matching pack
 // may use the compatibility renderer and its independent resource checks.
@@ -188,7 +209,9 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         capture.resources.erase(it);
         const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned,&plan);
         require_pack(true);
-        auto rendered = gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
+        auto rendered = scoped_host_replay(requests, [&] {
+            return gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
+        });
         bool changed = false;
         gpu::IndexedPresentation request{address,display.width,display.height,{}};
         if (display_request || varied) {
@@ -218,8 +241,10 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         const auto address = gpu::indexed_display_address(capture,plan,display);
         require_pack(true);
         if (display_request) *display_request = {address,display.width,display.height,{}};
-        const auto rendered = gpu::execute_indexed_chain(capture,plan,address,[&](auto draws,auto current) {
-            return gpu::replay_indexed_batch(capture,original,draws,current,path.c_str(),display_request);
+        const auto rendered = scoped_host_replay(requests, [&] {
+            return gpu::execute_indexed_chain(capture,plan,address,[&](auto draws,auto current) {
+                return gpu::replay_indexed_batch(capture,original,draws,current,path.c_str(),display_request);
+            });
         });
         if (display_request && !display_request->texture)
             throw std::runtime_error("missing_indexed_display_texture");
@@ -240,7 +265,9 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     if (!plan.draws) {
         if (!gpu::standalone_indexed_grid(queue)) throw std::runtime_error("unsupported_offscreen_compute");
     } else require_pack(false);
-    auto result = gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
+    auto result = scoped_host_replay(requests, [&] {
+        return gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
+    });
     return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,&history,result.proofs);
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);

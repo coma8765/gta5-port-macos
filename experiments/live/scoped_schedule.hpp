@@ -12,6 +12,26 @@
 #include <set>
 
 namespace ps5::runtime::live_profile {
+// Adjust only waits expressed in the paused clock domain. Reinsert after
+// the scan so each deadline is shifted once, preserving equal-time order.
+template<class T, class Matches>
+void defer_scoped_timers(std::multimap<std::chrono::steady_clock::time_point,T>& timers,
+                         std::chrono::steady_clock::time_point begin,
+                         std::chrono::steady_clock::time_point end, Matches matches) {
+    if (end <= begin) return;
+    const auto elapsed = end - begin;
+    std::multimap<std::chrono::steady_clock::time_point,T> shifted;
+    for (auto it = timers.upper_bound(begin); it != timers.end();) {
+        auto current = it++;
+        if (!matches(current->second)) continue;
+        auto node = timers.extract(current);
+        const auto latest = std::chrono::steady_clock::time_point::max();
+        node.key() = node.key() > latest - elapsed ? latest : node.key() + elapsed;
+        shifted.insert(std::move(node));
+    }
+    timers.merge(shifted);
+}
+
 // A blocked service remains stopped immediately after INT3. Retry its saved
 // event only after another thread makes progress, before executing the RET.
 class ScopedSchedule {
@@ -117,6 +137,11 @@ public:
         session.retire(event.thread);
         timers.emplace(Clock::now() + std::chrono::microseconds(micros), Pending{event, caller});
         return true;
+    }
+    void defer_counter_waits(Clock::time_point begin, Clock::time_point end, auto matches) {
+        defer_scoped_timers(timers, begin, end, [&](const Pending& p) {
+            return matches(p.event.exit.trap_pc);
+        });
     }
     Event next(std::span<const Trap> traps, const std::atomic_bool* interrupted = nullptr) {
         saved_caller.reset();

@@ -15,6 +15,16 @@ void check(bool ok, const char* why) {
 }
 
 int main() try {
+    {
+        using namespace std::chrono_literals;
+        using Time = std::chrono::steady_clock::time_point;
+        using Timers = std::multimap<Time,int>;
+        const Time now{10s};
+        Timers timers{{now,1},{now+1s,2},{now+1s,3},{now+2s,4},{Time::max(),5}};
+        defer_scoped_timers(timers, now, now+5s, [](int id) { return id != 4; });
+        check(timers == Timers{{now,1},{now+2s,4},{now+6s,2},{now+6s,3},{Time::max(),5}},
+              "only pending counter timers shift once, preserving order");
+    }
     constexpr uint64_t text = 0x400000, data = text + page, slot = data + 64;
     using Word = std::array<uint8_t, 8>;
     auto engine = cpu::unicorn();

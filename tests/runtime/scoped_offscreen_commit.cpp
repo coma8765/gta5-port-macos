@@ -8,9 +8,47 @@ namespace {
 void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_offscreen_commit_mismatch");
 }
+
+void replay_clock() {
+    using namespace std::chrono_literals;
+    using services::Counter;
+    constexpr auto hz = Counter::frequency();
+    const Counter::Time start{10s};
+    Counter guest(start);
+    ScopedShaderRequests requests{{},{},start+60s,guest};
+    auto time = start+1s;
+    unsigned samples = 0, renders = 0, deferrals = 0;
+    requests.defer_counter_waits = [&](auto begin, auto end) {
+        check(begin == start+1s && end == start+6s);
+        ++deferrals;
+    };
+    auto now = [&] { ++samples; return time; };
+    const gpu::Resource expected{0x4000,{1,2,3,4}};
+    auto render = [&] { ++renders; time += 5s; return expected; };
+    check(guest.read(time) == hz);
+    check(scoped_host_replay(&requests,render,now) == expected);
+    check(samples == 2 && renders == 1 && guest.read(time) == hz);
+    time += 2s;
+    check(guest.read(time) == 3*hz);
+    check(scoped_host_replay(nullptr,render,now) == expected);
+    check(samples == 2 && renders == 2 && guest.read(time) == 8*hz);
+    bool failed = false;
+    try {
+        (void)scoped_host_replay(&requests,[&]() -> gpu::Resource {
+            ++renders;
+            time += 4s;
+            throw std::runtime_error("replay_failed");
+        },now);
+    } catch (const std::runtime_error& e) {
+        failed = std::string_view(e.what()) == "replay_failed";
+    }
+    check(failed && renders == 3 && samples == 3 && guest.read(time) == 12*hz);
+    check(requests.completed == 0 && deferrals == 1);
+}
 }
 
 int main() try {
+    replay_clock();
     for (int mode=0; mode<5; ++mode) {
         namespace fs = std::filesystem;
         using namespace std::chrono;
