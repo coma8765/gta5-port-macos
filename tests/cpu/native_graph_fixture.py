@@ -77,6 +77,16 @@ PROGRAMS = [
      (32, '4889d0 c4c279dec0 eb16'),
      (64, '488907 eb1b'),
      (96, 'ffc1 eb1c')],
+    # Both arms redefine XMM8, with different widths. A VMOVLPD store
+    # can alias the next load. Pass through an RSP proof and an FP helper,
+    # then join one pending definition and one already published value.
+    [(0, 'c57b1006 f7c101000000 7414 c57a1003 eb2e'),
+     (32, 'c57b1003 eb1a'),
+     (64, 'c5791307 4c89d4 eb17'),
+     (96, 'c57a1006 c57b114424f8 eb14'),
+     (128, 'c5ba58d3 f7c201000000 7414 c57b1003 c57a114710 eb29'),
+     (160, 'ffc0 eb1c'),
+     (192, 'c578134708 eb19')],
 ]
 
 
@@ -139,6 +149,13 @@ def generate(folder):
                                     offsets={} if name == 'offset' else None))
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
+        marker = 'm.publish_scalar(8, scalar)'
+        if name == 'offset':
+            body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+            if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
+                raise ValueError('missing scalar forwarding in graph fixture')
+        elif marker in output:
+            raise ValueError('scalar forwarding in control dispatcher')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(
             '#define PS5_ARM_OFFSET_STATS 1\n'
