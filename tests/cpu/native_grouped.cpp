@@ -227,6 +227,49 @@ int main() try {
     nested();
     check(run(25,code+85) == 20 && pc == code+81 && r[4] == stack-72,
           "nested stop");
+    // Compare to single-instruction resume through the ordinary lowering.
+    // A short budget at any entry must force the pre-existing cold path.
+    auto loop = [&](uint64_t bp) {
+        std::memset(host+896, 0, 160);
+        pc = code+256;
+        r[0] = 3;
+        r[1] = 11;
+        r[2] = 0xffffffff12345678ULL;
+        r[3] = 0;
+        r[4] = stack;
+        r[5] = bp;
+        r[7] = 0xffffffdf;
+        flags = 0x8d7;
+        cancel = 0;
+    };
+    for (unsigned cut = 0; cut <= 132; ++cut) {
+        loop(stack-16);
+        check(run(cut) == cut, "region budget");
+        uint64_t saved[16];
+        uint8_t ram[160];
+        std::memcpy(saved, r, sizeof(saved));
+        std::memcpy(ram, host+896, sizeof(ram));
+        auto next = pc;
+        auto status = flags;
+        loop(stack-16);
+        for (unsigned j = 0; j < cut; ++j) check(run(1) == 1, "ordinary step");
+        check(pc == next && flags == status && !std::memcmp(saved, r, sizeof(saved)) &&
+              !std::memcmp(ram, host+896, sizeof(ram)), "region differential");
+    }
+    check(dispatch.links.regions && dispatch.links.region_blocks >= dispatch.links.regions &&
+          dispatch.links.region_charges >= dispatch.links.region_blocks, "region path inactive");
+    loop(stack-16);
+    cancel = 1;
+    check(!run(150) && r[4] == stack, "region cancellation");
+    cancel = 0;
+    check(run(150,0,code+288) == 3 && pc == code+288 && r[4] == stack-8,
+          "region service");
+    loop(stack-16);
+    check(run(150,code+269) == 10 && pc == code+267, "region stop");
+    loop(stack);
+    check(run(150) == 9 && pc == code+304 && r[4] == stack-8, "region changed RET");
+    loop(data+4);
+    check(run(150) == 4 && pc == code+290 && r[4] == stack-8, "region memory fault");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());

@@ -35,7 +35,10 @@ class Dispatcher {
     std::unordered_map<uint64_t, Residual> residuals;
 public:
     uint64_t probes{}, entries{}, charges{}, blocks{}, validations{}, rejected{}, ticks{};
-    struct Links { uint64_t frames{}, returns{}, hits{}; } links;
+    struct Links {
+        uint64_t frames{}, returns{}, hits{};
+        uint64_t regions{}, region_blocks{}, region_charges{};
+    } links;
     bool trace_links{};
     Dispatcher();
     static std::span<const uint64_t> warm_sites();

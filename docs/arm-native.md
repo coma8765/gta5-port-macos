@@ -46,6 +46,14 @@ For a separate diagnostic build, set `-DPS5_ARM_TRACE_FRAME=N` with a positive f
 
 The binary input to `--region-trace` contains little-endian 64-bit guest PCs. Each successful block entry contributes one PC, even if a later guard refuses. Zero ends each dispatch with at least one such entry. The limit is 8,000,000 words including delimiters. At the selected frame report, the recorder publishes a complete file with mode 0600 and never replaces an existing destination. Empty, oversized or failed recordings leave guest execution running and report a diagnostic without the path or PCs.
 
+### Profile-guided regions
+
+For an optional second build, pass `--region-trace "$PRIVATE/entries.bin" --regions 64` to the generator with the same profile. Use a new output header. The trace only determines which paths to compile. The generator ranks sequences of 4, 8, 12 or 16 blocks observed at least twice with 80% confidence at the starting PC. Zero separates dispatches. It skips existing specialized frame blocks and limits each path to 128 guest instructions. The default limit is 64 regions and the maximum is 512. Omit the trace to retain ordinary block code. Timing builds should leave `PS5_ARM_TRACE_FRAME` off.
+
+A region can keep scalar state local until the first divergent edge, declined instruction or normal exit. Entry requires a sufficient instruction budget, no stop or service in any covered block and a complete proof for grouped stack slots. Otherwise ordinary dispatch applies. Cancellation stays at every block. Indirect branches and returns check the actual target. A predicted continuation never replaces the stack load. Guest writes remain visible. Every exit publishes the completed prefix, including the next PC and remaining budget. The scalar write masks must stay in sync with the instruction lowerers. Update the differential forms when adding an implicit register or flags effect.
+
+Detailed timing logs include cumulative `ARM_REGIONS` with sequence, nonempty region entries, block attempts and actual guest charges in regions. Divide charge deltas by guest charges over the same frames to measure live execution. These counts exclude paths declined before entry. `ARM_LINKS` only counts ordinary return predictions. Compare against a separate FEX control and the previous generated version.
+
 ## Synthetic verification
 
 Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.

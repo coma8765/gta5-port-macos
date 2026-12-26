@@ -55,14 +55,18 @@ struct Machine {
         return nullptr;
     }
 
+    void record_entry([[maybe_unused]] uint64_t start) {
+#ifdef PS5_ARM_TRACE_FRAME
+        if (trace) trace->record(start);
+#endif
+    }
+
     // Cold split entries can consume a short budget one instruction at
     // a time. The full stop, service and cancellation guards still apply.
     bool enter(uint64_t start, unsigned bytes, unsigned count) {
         if (left < count || stop - start < bytes || service - start < bytes ||
             std::atomic_ref(cancel).load(std::memory_order_relaxed)) return false;
-#ifdef PS5_ARM_TRACE_FRAME
-        if (trace) trace->record(start);
-#endif
+        record_entry(start);
         ++blocks;
         return true;
     }
@@ -236,6 +240,8 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
     }
     std::fprintf(stderr, "ARM_LINKS %llu %llu %llu %llu\n",
                  frame, links.frames, links.returns, links.hits);
+    std::fprintf(stderr, "ARM_REGIONS %llu %llu %llu %llu\n",
+                 frame, links.regions, links.region_blocks, links.region_charges);
     residuals.clear();
 #ifdef PS5_ARM_TRACE_FRAME
     if (trace) trace->boundary(frame);

@@ -11,6 +11,7 @@ from native_integer import lower as integer
 from native_fp import lower as floating
 import native_packed
 import native_frame
+import native_region
 
 
 def vector_move(i, operand=None):
@@ -221,7 +222,7 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed):
+def emit(blocks, spans, observed, regions=None):
     yield '// Generated private code. Do not commit.'
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
@@ -248,6 +249,15 @@ def emit(blocks, spans, observed):
             raise ValueError('unvalidated return continuation')
     # More than four candidates would otherwise miss the direct ladder.
     predicted = {ret for options in shortcuts.values() if len(options) > 4 for ret in options}
+    regions = regions or {}
+    for pc, path in regions.items():
+        if not 4 <= len(path) <= 16 or pc != path[0]:
+            raise ValueError('invalid region')
+        for target in path:
+            j = bisect_right(starts, target) - 1
+            if j < 0 or target - starts[j] >= len(spans[j][1]):
+                raise ValueError('unvalidated region entry')
+        yield from native_region.emit(path, blocks, bind, lower, fuse)
     entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]
@@ -258,6 +268,7 @@ def emit(blocks, spans, observed):
         resume = 'Resume' if split else 'false'
         guards, operands = bind(seq, resume)
         entrypoints[pc] = f'b{pc}'
+        ordinary = f'ordinary{pc}' if pc in regions else f'b{pc}'
         # Machine::r is fixed for the dispatch. Snapshot only the host
         # pointer, never the guest registers. A guest store or helper call
         # cannot rebind it. Guest memory operands remain free to alias.
@@ -284,7 +295,7 @@ def emit(blocks, spans, observed):
             yield '    }'
             yield '  }'
         else:
-            yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{'
+            yield f'static PS5_ARM_BLOCK void {ordinary}(Machine& m) {{'
             yield bank
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
@@ -342,7 +353,7 @@ def emit(blocks, spans, observed):
             yield '  }'
         yield '}'
         if split:
-            yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
+            yield f'static PS5_ARM_BLOCK void {ordinary}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
             yield f'static PS5_ARM_BLOCK void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
     yield 'static constexpr Entry entries[] = {'
     for pc, target in entrypoints.items():
@@ -360,6 +371,8 @@ def main():
     cli.add_argument('--warm-sites', type=Path,
                      help='optional full n0-sites.tsv for private fallback precompilation')
     cli.add_argument('--output', type=Path, required=True)
+    cli.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
+    cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
     if args.blocks < 1 or bool(args.raw) != (args.base is not None):
         cli.error('positive block count required, --base is for raw input only')
@@ -376,6 +389,15 @@ def main():
         warm = native_warm.hints(args.warm_sites, rows)
         print('embedded fallback hints', len(warm))
     blocks, spans, observed = inventory(rows, args.blocks)
+    regions = {}
+    if args.region_trace:
+        if not 1 <= args.regions <= 512:
+            cli.error('--regions must be between 1 and 512')
+        shortcuts = continuations(blocks)
+        eligible = {pc:seq for pc, seq in blocks.items() if not native_frame.trace(seq, blocks, shortcuts)}
+        regions = native_region.select(eligible, native_region.trace_words(args.region_trace), args.regions)
+        print('experimental regions', len(regions), 'cloned instructions',
+              sum(len(blocks[pc]) for path in regions.values() for pc in path))
     os.umask(0o077)
     with args.output.open('x') as f:
         if warm:
@@ -384,7 +406,7 @@ def main():
             for pc in warm:
                 print(f'  {literal(pc)},', file=f)
             print('};', file=f)
-        for line in emit(blocks, spans, observed):
+        for line in emit(blocks, spans, observed, regions):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
