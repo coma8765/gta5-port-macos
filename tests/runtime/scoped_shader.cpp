@@ -1,4 +1,5 @@
 #include "scoped_image_store.hpp"
+#include "checkpoint/archive.hpp"
 #include "scoped_texel.hpp"
 #include "scoped_extra_inputs.hpp"
 #include "scoped_shader_image.hpp"
@@ -344,6 +345,65 @@ Image relocated(uint64_t base) {
     return bytes;
 }
 
+void registry_limits(cpu::Engine& engine) {
+    auto& memory = engine.memory();
+    constexpr uint64_t start = 0x20000000, length = 4u << 20;
+    constexpr uint64_t program = 0x30000000, span = 16u << 20;
+    engine.map(start, length, 6);
+    engine.map(program, span, 6);
+    auto owned = [=](uint64_t addr, uint64_t bytes, bool) {
+        return (addr >= start && addr + bytes <= start + length) ||
+               (addr >= program && addr + bytes <= program + span);
+    };
+    for (bool extended : {false,true}) {
+        services::ScopedShader registry(extended);
+        for (unsigned i=0; i<4097; ++i) {
+            const auto at = start + i*sizeof(Image);
+            engine.write(at, fixture());
+            auto create = [&] { registry.create(memory, output, at, program + i*2048, owned); };
+            if (i == 4096 && !extended) rejects("shader_registration_limit", create);
+            else create();
+        }
+        check(bool(registry.lookup(start + 4096*sizeof(Image))) == extended, "shader registration limit");
+        if (!extended) continue;
+
+        char path[] = "scoped-shader-XXXXXX";
+        const int fd = mkstemp(path);
+        check(fd >= 0, "checkpoint path");
+        close(fd);
+        check(unlink(path)==0, "reserve checkpoint path");
+        struct Cleanup { const char* path; ~Cleanup() { std::remove(path); } } cleanup{path};
+        checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(registry); });
+        services::ScopedShader restored(true), ordinary;
+        rejects("checkpoint_shader_limit", [&] {
+            checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(ordinary); });
+        });
+        checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored); });
+        constexpr services::Shader::ProgramPair pair{8, (program >> 8)+1, 9, 0xcafe1200};
+        check(restored.verified_program(memory,pair,owned).has_value(), "restored program index");
+        const auto spare = start + length - sizeof(Image);
+        engine.write(spare, fixture());
+        auto create = [&](uint64_t addr, uint64_t base) {
+            return restored.create(memory, addr, spare, base, owned);
+        };
+        const auto free_code = program + span - page;
+        rejects("invalid_shader_mapping", [&] { create(program+0x700, free_code); });
+        rejects("invalid_shader_mapping", [&] { create(start+512, free_code); });
+        rejects("invalid_shader_mapping", [&] { create(output, start+256); });
+        // Intervals can start before another code range and partially overlap it.
+        // Endpoints of the old allocation remain protected after a failed rebase.
+        check(!create(output,program+256), "shared overlapping shader code");
+        rejects("shader_output_unwritable", [&] { create(denied, free_code); });
+        rejects("invalid_shader_mapping", [&] { create(program+0x7f8, free_code); });
+        check(!create(output, free_code), "shader rebase failed");
+        check(!create(program+0x7f8, free_code), "stale rebased endpoint");
+        check(!create(output, program) && !restored.verified_program(memory,pair,owned),
+              "ambiguous restored program index");
+        check(!create(output, free_code) && restored.verified_program(memory,pair,owned),
+              "shared code lost after rebase");
+    }
+}
+
 void protected_compute_image(cpu::Engine& engine) {
     constexpr uint64_t bias = 0x10000000, offset = 2 * page, begin = bias + offset;
     constexpr uint64_t meta = begin + 40, program = begin + 2 * page - 256;
@@ -421,6 +481,7 @@ int main() try {
     auto& memory = guest->memory();
     guest->map(slot, page, 6);
     guest->map(denied, page, 4);
+    registry_limits(*guest);
     protected_compute_image(*guest);
     auto store = [&](uint64_t address, uint64_t value) {
         guest->write(address, std::bit_cast<std::array<uint8_t, 8>>(value));
