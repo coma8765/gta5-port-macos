@@ -23,11 +23,30 @@ uint8_t* FexMemory::Window::refill(FexMemory& memory, uint64_t address,
     auto* p = memory.fill(address, width, write ? 6 : 4, 1);
     if (!p) return nullptr;
     const auto& region = *memory.cache[address / page % memory.cache.size()];
-    const bool whole = region.uniform && !memory.has_gpu_fences();
-    if (whole) {
-        start = region.start;
-        size = std::min<uint64_t>(end - start, region.permissions.size() * page);
-        host = region.bytes;
+    if (region.uniform) {
+        // Only the experimental ARM dispatcher uses Window. A pending GPU
+        // write excludes every page it touches, but need not shrink grants
+        // in unrelated allocations. fill already checked the entire operand.
+        auto lo = region.start;
+        auto hi = std::min<uint64_t>(end, lo + region.permissions.size() * page);
+        const auto& ranges = memory.gpu_ranges;
+        if (!ranges.empty() && ranges.front().address < hi &&
+            ranges.back().address + ranges.back().size > lo) {
+            // Sorted, coalesced byte ranges have monotonic exclusive ends.
+            // Clip to the unfenced gap containing this validated access.
+            const auto next = std::partition_point(ranges.begin(), ranges.end(), [address](const auto& r) {
+                return r.address + r.size <= address;
+            });
+            if (next != ranges.begin()) {
+                const auto& prev = next[-1];
+                const auto after = prev.address + prev.size; // <= address < 2^47
+                lo = std::max(lo, (after + page - 1) & ~(page - 1));
+            }
+            if (next != ranges.end()) hi = std::min(hi, next->address & ~(page - 1));
+        }
+        start = lo;
+        size = hi - lo;
+        host = region.bytes + (lo - region.start);
     } else {
         // Only the pages touched by fill are known to be accessible.
         // Cross-page reads may have traversed mixed R and RW permissions.
@@ -36,7 +55,7 @@ uint8_t* FexMemory::Window::refill(FexMemory& memory, uint64_t address,
         host = p - address % page;
     }
     grant = memory.data_epoch;
-    if (!write && !(whole && region.permissions.front() == 6)) grant |= read_only;
+    if (!write && !(region.uniform && region.permissions.front() == 6)) grant |= read_only;
     return p;
 }
 

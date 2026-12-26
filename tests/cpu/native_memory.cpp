@@ -86,6 +86,97 @@ void revocation() {
     check(!a.access<true>(*engine, base, 1), "owner replacement");
 }
 
+void fenced_windows() {
+    FexMemory m;
+    FexMemory::Window w;
+    auto* bytes = m.map(base, 12 * page, 6);
+    m.map(base + 12 * page, page, 6);
+    auto grant = [&](uint64_t at, unsigned width, unsigned first, unsigned last) {
+        check(w.access<false>(m, base + at, width) == bytes + at, "fenced load");
+        bool seen = false;
+        w.borrow_writable(m, [&](uint64_t start, uint64_t size, uint8_t* host) {
+            seen = true;
+            check(start == base + first * page && size == (last-first)*page &&
+                  host == bytes + first * page, "incorrect writable extent");
+        });
+        check(seen, "missing writable extent");
+    };
+    auto revoked = [&] {
+        w.borrow_writable(m, [](auto...) { check(false, "stale writable extent"); });
+    };
+    // Include two disjoint ranges sharing a page, a crossing range, an
+    // exactly aligned end, a virtual ticket and an adjacent allocation.
+    m.fence_gpu_pages(std::array{GpuWriteRange{base + 2*page + 3, 2},
+        GpuWriteRange{base + 2*page + 40, 8, 7}, GpuWriteRange{base + 6*page - 1, 2},
+        GpuWriteRange{base + 9*page - 1, 1}, GpuWriteRange{base + 12*page, 1}});
+    grant(0, 8, 0, 2);
+    grant(4*page - 4, 8, 3, 5);
+    grant(7*page, 1, 7, 8);
+    grant(12*page - 1, 1, 9, 12);
+    for (unsigned i : {2, 5, 6, 8, 12}) {
+        check(!w.access<false>(m, base + i*page, 1) &&
+              !w.access<true>(m, base + i*page - 1, 2), "fenced page escaped");
+    }
+    m.fence_gpu_pages(std::array{GpuWriteRange{base + 12 * page, 1}});
+    revoked();
+    grant(0, 1, 0, 12);
+    m.protect(base + 4 * page, page, 4);
+    revoked();
+    check(w.access<false>(m, base + 4*page - 1, 2) && !w.access<true>(m, base + 4*page, 1),
+          "mixed permissions with fences");
+    revoked();
+    m.release_gpu_pages();
+    revoked();
+}
+
+// Model page visibility independently of fill, lookup and gpu_page.
+void fence_differential(unsigned seed) {
+    constexpr unsigned pages = 32;
+    constexpr auto span = pages * page;
+    FexMemory m;
+    FexMemory::Window w;
+    auto* bytes = m.map(base, span, 6);
+    std::mt19937 rng(seed);
+    for (unsigned pass = 0; pass < 1024; ++pass) {
+        m.release_gpu_pages();
+        m.protect(base, span, 6);
+        std::array<bool, pages> blocked{}, readonly{};
+        std::vector<GpuWriteRange> ranges;
+        for (unsigned i = 0; i < pages; ++i) {
+            if (blocked[i]) continue;
+            if (rng()%5 == 0) {
+                const auto start = i*page + rng()%page;
+                const auto length = std::min<uint64_t>(span-start, 1 + rng()%(page+1));
+                ranges.push_back({base + start, length});
+                blocked[i] = blocked[(start+length-1)/page] = true;
+            } else if ((pass & 1) && rng()%8 == 0) {
+                m.protect(base+i*page, page, 4);
+                readonly[i] = true;
+            }
+        }
+        m.fence_gpu_pages(ranges);
+        for (unsigned k = 0; k < 256; ++k) {
+            const auto offset = rng()%span;
+            const unsigned width = k%4 ? 1u << (rng()%9) : 1 + rng()%(2*page);
+            bool read = width <= span-offset, write = read;
+            if (read) for (auto i = offset/page; i <= (offset+width-1)/page; ++i) {
+                read &= !blocked[i];
+                write &= !blocked[i] && !readonly[i];
+            }
+            check(w.access<false>(m, base+offset, width) == (read ? bytes+offset : nullptr),
+                  "random fenced read");
+            check(w.access<true>(m, base+offset, width) == (write ? bytes+offset : nullptr),
+                  "random fenced write");
+            w.borrow_writable(m, [&](uint64_t start, uint64_t size, uint8_t* host) {
+                check(start >= base && size && size <= span && start-base <= span-size &&
+                      host == bytes + (start-base), "random grant bounds");
+                for (auto i = (start-base)/page; i <= (start-base+size-1)/page; ++i)
+                    check(!blocked[i] && !readonly[i], "random grant permission");
+            });
+        }
+    }
+}
+
 void differential() {
     FexMemory m;
     FexMemory::Window w;
@@ -126,11 +217,24 @@ template<unsigned mode>
     return addr;
 }
 
-void measure(unsigned size) {
+enum class Layout { plain, detached, clipped, split, mixed };
+void measure(unsigned size, Layout layout = Layout::plain) {
     FexMemory m;
-    auto* bytes = m.map(base, size, 6);
+    const bool inside = layout == Layout::clipped || layout == Layout::split;
+    auto* bytes = m.map(base, size + (inside ? page : 0), 6);
+    if (layout == Layout::detached) {
+        m.map(base + size, page, 6);
+        m.fence_gpu_pages(std::array{GpuWriteRange{base + size, 8}});
+    } else if (inside) {
+        const auto at = layout == Layout::split ? size/2 : size;
+        m.fence_gpu_pages(std::array{GpuWriteRange{base + at, 1}});
+    } else if (layout == Layout::mixed) {
+        m.protect(base + size - page, page, 4);
+    }
     std::vector<uint64_t> order(size / 8);
     std::iota(order.begin(), order.end(), 0);
+    if (layout == Layout::split)
+        for (auto& slot : order) if (slot >= order.size()/2) slot += page/8;
     std::shuffle(order.begin(), order.end(), std::mt19937(445));
     for (size_t i = 0; i < order.size(); ++i) {
         uint64_t next = base + 8 * order[(i + 1) % order.size()];
@@ -152,17 +256,25 @@ void measure(unsigned size) {
         }
     }
     for (auto& data : samples) std::sort(data.begin(), data.end());
-    std::printf("%u KiB, median ns/dependent load, host %.3f, checked %.3f, window %.3f\n",
-                size / 1024, samples[0][4], samples[1][4], samples[2][4]);
+    constexpr const char* labels[]{"plain", "detached fence", "clipped fence", "split fence", "mixed permissions"};
+    std::printf("%s, %u KiB, median ns/dependent load, host %.3f, checked %.3f, window %.3f\n",
+                labels[unsigned(layout)], size / 1024, samples[0][4], samples[1][4], samples[2][4]);
 }
 }
 
 int main(int argc, char** argv) {
     boundaries();
     revocation();
+    fenced_windows();
+    fence_differential(659);
+    fence_differential(27011);
     differential();
     if (argc == 2 && std::string_view(argv[1]) == "--benchmark") {
         measure(32768);
+        measure(32768, Layout::detached);
+        measure(32768, Layout::clipped);
+        measure(32768, Layout::split);
+        measure(32768, Layout::mixed);
         measure(4 * 1024 * 1024);
     }
 }
