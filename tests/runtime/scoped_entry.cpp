@@ -46,6 +46,14 @@ void mapping_options() {
     check(!parse({store,"/store",requests,"/requests"},true).second, "shader requests enabled checkpoints");
     check(parse({requests,"/requests",store,"/store","--checkpoint-load","previous",
                  "--gpu-capture-dir","/stream"},true).second, "lost shader request restore");
+    constexpr auto limit = "--checkpoint-after-exports", save = "--checkpoint-save";
+    parse({store,"/store",requests,"/requests",limit,"3",save,"new"},true);
+    parse({store,"/store",requests,"/requests",limit,"3","--checkpoint-on-varied-flip",save,"new"},true);
+    parse({store,"/store",requests,"/requests",limit,"3","--checkpoint-after-submission","7",save,"new"},false);
+    parse({store,"/store",requests,"/requests",limit,"0",save,"new"},false);
+    parse({store,"/store",requests,"/requests",limit,"3",limit,"4",save,"new"},false);
+    parse({store,"/store",requests,"/requests",limit,"3"},false);
+    parse({store,"/store",limit,"3",save,"new"},false);
     parse({store,"/store"},true);
     parse({requests,"/requests"},false);
     parse({store,"/store",requests},false);

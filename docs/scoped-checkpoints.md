@@ -339,7 +339,15 @@ python3 tools/anyps5/indexed_export_worker.py \
 ```
 
 Supply absolute paths to trusted host tools. The worker defaults to one
-export. Choose a limit covering the expected misses before a checkpoint.
+export. To bound new compilation work, use the same positive count for the
+worker’s `--limit` and the guest’s `--checkpoint-after-exports COUNT` with
+`--checkpoint-save NEW_FILE`. This saves at the next safe boundary after the
+specified number of newly exported packs have retired. Existing store hits
+do not count. The count starts at zero on each invocation. Combine with
+`--checkpoint-on-varied-flip` to stop at either event. Check
+`retired_exports_this_run` and `varied_flip_detected` in the result. The
+latter is only measured when the varied flip trigger is enabled.
+
 An idle worker exits after the specified number of seconds. The session
 deadline still applies while the guest waits. If the worker exits early,
 a later request can wait until that deadline or cancellation.

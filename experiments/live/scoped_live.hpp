@@ -16,6 +16,7 @@ struct Checkpoints {
     uint64_t observe{}, expected_prefix{};
     bool extended_mappings{}, pad_stdin{};
     const char* shader_requests{};
+    uint64_t exports{}; // Per invocation, unlike cumulative guest submissions.
 
     bool enabled() const { return load || save || observe; }
     bool parse(int argc, const char* const* argv) {
@@ -50,6 +51,7 @@ struct Checkpoints {
                 if (result.ec != std::errc{} || result.ptr != end || !value) return false;
                 if (flag == "--checkpoint-after-calls" && !calls) calls = value;
                 else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
+                else if (flag == "--checkpoint-after-exports" && !exports) exports = value;
                 else if (flag == "--checkpoint-before-event" && !before_event) before_event = value;
                 else if (flag == "--checkpoint-observe-from" && !observe) observe = value;
                 else return false;
@@ -57,6 +59,7 @@ struct Checkpoints {
         }
         // External input cannot be serialized or replayed on a failure retry.
         if (pad_stdin && save) return false;
+        if (exports && !shader_requests) return false;
         if (shader_requests) {
             if (!shader_store || failure || capture) return false;
             auto directory = [](const char* name) {
@@ -67,7 +70,8 @@ struct Checkpoints {
             if (requests == directory(shader_store) || (gpu_directory && requests == directory(gpu_directory)))
                 return false;
         }
-        return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+        return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) ==
+            (varied || exports) + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
 };
 int run_scoped_live(const char*, const std::atomic_bool&, const Checkpoints&, services::Pad::Source, Window*);

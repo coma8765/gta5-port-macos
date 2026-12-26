@@ -44,6 +44,7 @@ int main() try {
         catch (const std::runtime_error& e) { error=e.what(); }
         worker.join();
         check(error==std::array{"","realtime_export_failed","missing_indexed_export","cancelled","realtime_export_timeout"}[mode]);
+        check(requests.completed == (mode==0 ? 1u : 0u));
         check(mode<3 || !fs::exists(request));
         fs::remove_all(root);
     }

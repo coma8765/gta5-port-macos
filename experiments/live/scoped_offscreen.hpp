@@ -78,9 +78,10 @@ struct ScopedShaderRequests {
     std::filesystem::path root;
     std::stop_token stop;
     std::chrono::steady_clock::time_point deadline;
+    uint64_t completed{};
 
     void prepare(const std::filesystem::path& pack, std::span<const uint8_t> identity,
-                 bool extended, size_t draws, size_t grids) const {
+                 bool extended, size_t draws, size_t grids) {
         auto check_active = [&] {
             if (stop.stop_requested()) throw std::runtime_error("cancelled");
             if (std::chrono::steady_clock::now() >= deadline)
@@ -99,6 +100,7 @@ struct ScopedShaderRequests {
         gpu::wait_for_shader_export(dir,stop,deadline);
         if (!std::filesystem::is_directory(std::filesystem::symlink_status(pack)))
             throw std::runtime_error("missing_indexed_export");
+        ++completed;
     }
 };
 
@@ -110,7 +112,7 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         gpu::SubmissionCapture capture, uint64_t descriptor, auto&& clock_ticks, auto&& owned,
         const services::ScopedVm& vm, const ScopedRegisterHistory& history, const char* store,
         auto&& counter, bool& presented, bool* varied, gpu::IndexedPresentation* display_request,
-        const char* capture_dir = nullptr, const ScopedShaderRequests* requests = nullptr) try {
+        const char* capture_dir = nullptr, ScopedShaderRequests* requests = nullptr) try {
     const bool direct = direct_indexed_display(capture.commands.words);
     const auto* registration = video.registration(1);
     if (!registration) throw std::runtime_error("missing_offscreen_display_bounds");

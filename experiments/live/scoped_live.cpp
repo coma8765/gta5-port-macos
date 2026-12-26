@@ -59,6 +59,8 @@ struct Progress {
     // Diagnostics for this invocation only. Restored flips do not count as
     // evidence that a pack was selected by the current launcher.
     uint64_t shared_indexed_flips_this_run{}, direct_indexed_flips_this_run{};
+    uint64_t retired_exports_this_run{};
+    bool varied_flip{};
     uint64_t retired_submissions{}, retired_releases{}, suspend_points{};
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
@@ -116,6 +118,8 @@ struct Progress {
                   << ",\"indexed_flips\":" << indexed_flips
                   << ",\"shared_indexed_flips_this_run\":" << shared_indexed_flips_this_run
                   << ",\"direct_indexed_flips_this_run\":" << direct_indexed_flips_this_run
+                  << ",\"retired_exports_this_run\":" << retired_exports_this_run
+                  << ",\"varied_flip_detected\":" << (varied_flip ? "true" : "false")
                   << ",\"release_packets\":" << release_packets << ",\"acquire_packets\":" << acquire_packets
                   << ",\"shader_calls\":" << shader_calls
                   << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
@@ -355,10 +359,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return true;
     };
     uint32_t window_sequence = 0;
-    bool varied_flip = false;
+    auto& varied_flip = progress.varied_flip;
     if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
     while (!interrupted && !closed) {
         if (options.save && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
+            (options.exports && progress.retired_exports_this_run == options.exports) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized) || options.before_event == progress.events + 1)) {
             if (options.expected_prefix && options.expected_prefix != progress.prefix)
@@ -664,6 +669,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (!deferred) {
                     ++progress.retired_submissions;
                     if (!compute) history.retire();
+                    if (requests) progress.retired_exports_this_run = requests->completed;
                     if (progress.stream) progress.stream->retire();
                     // A texture alone cannot authorize presentation. Both execution
                     // paths have now committed guest writes and retired the flip.
