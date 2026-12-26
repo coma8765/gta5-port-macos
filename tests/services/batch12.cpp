@@ -80,27 +80,35 @@ void search() {
     }
 }
 
+template<size_t Count, size_t Words>
 void sort_records() {
     auto engine = cpu::unicorn();
     auto& e = *engine;
     e.map(code, 4096, 5);
     e.map(data, 4096, 6);
+    constexpr auto records = top + 4096;
+    e.map(records, 65536, 6);
     e.write(code, std::array<uint8_t,6>{0xe8,59,0,0,0,0xcc});
     e.write(service, std::array<uint8_t,2>{0xcc,0xc3});
     // Signed guest comparison by the final dword, not the leading payload.
-    e.write(compare, std::array<uint8_t,7>{0x8b,0x47,12,0x2b,0x46,12,0xc3});
-    ScopedQsort sort;
+    constexpr uint8_t offset = (Words-1)*4;
+    e.write(compare, std::array<uint8_t,7>{0x8b,0x47,offset,0x2b,0x46,offset,0xc3});
+    ScopedQsort sort(Count > 4096);
     sort.install(e, stub);
-    using Record = std::array<int32_t,4>;
-    using Table = std::array<Record,48>;
+    using Record = std::array<int32_t,Words>;
+    using Table = std::array<Record,Count>;
     using Bytes = std::array<uint8_t,sizeof(Table)>;
     Table source{};
-    for (int i=0; i<48; ++i) source[i] = {i, -i, i*3, (i*17)%48 - 24};
+    for (int i=0; i<int(Count); ++i) {
+        for (size_t j=0; j<Words-1; ++j) source[i][j] = i * int(j+1);
+        source[i].back() = (i*17)%48 - 24;
+    }
     auto expected = source;
-    std::ranges::sort(expected, {}, [](const Record& row) { return row.back(); });
-    e.write(array, std::bit_cast<Bytes>(source));
+    std::stable_sort(expected.begin(), expected.end(),
+                     [](const Record& a, const Record& b) { return a.back() < b.back(); });
+    e.write(records, std::bit_cast<Bytes>(source));
     constexpr uint64_t saved = 0x123456789abcdef0;
-    const auto t = e.create({.rip=code, .rsp=top, .rax=saved, .rdi=array,
+    const auto t = e.create({.rip=code, .rsp=top, .rax=saved, .rdi=records,
                              .rsi=source.size(), .rdx=sizeof(Record), .rcx=compare});
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     auto run = [&](uint64_t pc) {
@@ -109,6 +117,11 @@ void sort_records() {
         return x.state;
     };
     const auto r = run(service);
+    if constexpr (Count > 4096) {
+        ScopedQsort ordinary;
+        rejects("invalid_sort_extent", [&] { ordinary.begin(e,t,r,code+5,data,top,stub); });
+        check(!ordinary.active());
+    }
     auto begin = [&](cpu::Registers regs) { sort.begin(e,t,regs,code+5,data,top,stub); };
     auto invalid = r;
     invalid.rdi = r.rsp - 32;
@@ -118,8 +131,14 @@ void sort_records() {
     begin(r);
     rejects("unsupported_nested_qsort", [&] { begin(r); });
     for (unsigned n=0;; ++n) {
-        check(n < 48*6 && sort.active(t));
+        check(n < Count*std::bit_width(Count-1) && sort.active(t));
         auto next = run(ScopedQsort::stop(stub));
+        for (const auto operand : {next.rdi, next.rsi})
+            check(operand >= records && operand < records + sizeof(Table) &&
+                  (operand - records) % sizeof(Record) == 0);
+        check(next.rdi != next.rsi && int32_t(next.rax) ==
+              source[(next.rdi-records)/sizeof(Record)].back() -
+              source[(next.rsi-records)/sizeof(Record)].back());
         if (!n) {
             auto stale = next;
             ++stale.fs;
@@ -130,9 +149,46 @@ void sort_records() {
     }
     const auto done = run(code+5);
     Bytes result{};
-    e.read(array,result);
+    e.read(records,result);
     check(!sort.active() && done.rsp == top && done.rax == saved &&
           std::bit_cast<Table>(result) == expected);
+}
+
+void live_sort_limits() {
+    using Sort = services::ScopedSort;
+    constexpr size_t count = 65536, width = 16;
+    auto engine = cpu::unicorn();
+    engine->map(data, count * width, 6);
+    auto& memory = engine->memory();
+    Sort sort;
+    cpu::Registers args{.rdi=data, .rsi=count, .rdx=width, .rcx=compare};
+    rejects("invalid_sort_extent", [&] { sort.begin(memory, args); });
+    auto begin = [&] { sort.begin(memory, args, Sort::Limit::live); };
+    args.rsi = count + 1;
+    args.rdx = 1;
+    rejects("invalid_sort_extent", begin);
+    args.rsi = count;
+    args.rdx = width + 1;
+    rejects("invalid_sort_extent", begin);
+    args.rdx = width;
+    // Reverse order forces the maximum 16-bit index to travel to the front.
+    std::vector<uint8_t> bytes(count * width);
+    for (uint32_t i=0; i<count; ++i)
+        std::memcpy(bytes.data() + i * width, &i, sizeof(i));
+    engine->write(data, bytes);
+    begin();
+    for (unsigned steps=0;; ++steps) {
+        check(steps < count * 16);
+        auto [a,b] = sort.operands();
+        check(a != b);
+        if (sort.resume(memory, a < b ? 1 : -1)) break;
+    }
+    engine->read(data, bytes);
+    for (uint32_t i=0; i<count; ++i) {
+        uint32_t id;
+        std::memcpy(&id, bytes.data() + i * width, sizeof(id));
+        check(id == count - i - 1);
+    }
 }
 
 void large_fill() {
@@ -250,7 +306,9 @@ void math() {
 } // namespace
 int main() try {
     search();
-    sort_records();
+    sort_records<48,4>();
+    sort_records<4990,2>();
+    live_sort_limits();
     large_fill();
     math();
 } catch (const std::runtime_error& e) {
