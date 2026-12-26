@@ -141,10 +141,66 @@ void reject(auto mutate, std::string_view reason = mismatch) {
     }
     throw std::runtime_error("accepted invalid indexed stream");
 }
+
+void zero_record_vertex() {
+    // Keep the instance stream backed. Only the non-instance V# is empty.
+    auto configure = [](Fixture& f, Word stride = 16, Address address = selected,
+                        Word control = 0x4dfac, bool instance = false, Word offset = 0) {
+        const Word attr = 3u | (offset<<14) | (Word(instance)<<26);
+        const std::array<Word,4> descriptor{
+            Word(address), (stride<<16) | Word(address>>32), 0, control};
+        auto& resources = f.capture.resources;
+        std::memcpy(resources[3].bytes.data(),&attr,sizeof(attr));
+        std::memcpy(resources[5].bytes.data(),descriptor.data(),sizeof(descriptor));
+        resources.erase(resources.begin()+7);
+        auto& binding = f.vertex.vertex_attributes[1];
+        binding.fetch_index = Word(instance);
+        binding.format_components = 4;
+        binding.guest_descriptor.assign(descriptor.begin(),descriptor.end());
+        binding.guest_descriptor[0] += offset;
+    };
+    for (Word stride : {16u,2052u,16380u}) {
+        Fixture f;
+        configure(f,stride);
+        const auto out = f.resolve();
+        check(out.base == 1 && out.minimum == 2 && out.maximum == 4 && out.streams.size() == 2);
+        const auto& stream = out.streams.front();
+        check(stream.zero_fetch && !stream.instance && stream.location == 2 && stream.format == 77);
+        check(stream.stride == 16 && !stream.address && !stream.prefix && !stream.tail &&
+              stream.bytes.size() == 16 &&
+              std::ranges::all_of(stream.bytes,[](uint8_t byte) { return byte == 0; }));
+        const auto& backed = out.streams.back();
+        check(!backed.zero_fetch && backed.instance && backed.address == instances &&
+              backed.bytes.size() == 4 && backed.bytes.front() == 42);
+    }
+    {
+        Fixture f;
+        configure(f,32,selected,0x4022c,false,16);
+        f.vertex.vertex_attributes[1].format_components = 2;
+        const auto result = f.resolve();
+        check(result.streams.front().zero_fetch && result.streams.front().format == 77);
+    }
+    for (Word stride : {0u,18u,16384u})
+        reject([&](Fixture& f) { configure(f,stride); });
+    reject([&](Fixture& f) { configure(f,16,0); });
+    reject([&](Fixture& f) { configure(f,16,selected+2); });
+    reject([&](Fixture& f) { configure(f,16,selected,0x4dfac,true); });
+    reject([&](Fixture& f) { configure(f,32,selected,0x4dfac,false,20); });
+    reject([&](Fixture& f) { configure(f,16,selected,0x38fac); });
+    for (size_t i=0; i<4; ++i)
+        reject([&](Fixture& f) {
+            configure(f,4096);
+            f.vertex.vertex_attributes[1].guest_descriptor[i] ^= 1;
+        });
+    for (Word select : {1u,2u,3u})
+        reject([&](Fixture& f) { configure(f,16,selected,0x4dfac | (select<<28)); },
+               "unsupported_indexed_vertex_format");
+}
 }
 
 int main() {
     split_identity();
+    zero_record_vertex();
     positive(2);
     positive(4);
     for (Word format : {29u,57u,60u}) {

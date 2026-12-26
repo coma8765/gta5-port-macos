@@ -45,7 +45,7 @@ struct Fixture {
         pointer(words-2, attributes);
     }
 
-    bool mixed = false;
+    bool mixed = false, zero_format = false;
     bool observe(const IndexedFetchLayout& layout, Word words, Address truncate = 0, Word instances = 1) {
         reads.clear();
         std::array<uint8_t,96> scratch{};
@@ -54,7 +54,7 @@ struct Fixture {
                 reads.emplace_back(at,n);
                 scratch.fill(0);
                 if (mixed && at == attributes+68) scratch[3] = 4; // Only the most recent snapshot stays valid.
-                if (at == attributes+12 || at == attributes+68) scratch[0] = 0xe2;
+                if (at == attributes+12 || at == attributes+68) { scratch[0] = 0xe2; if (zero_format) scratch[1] = 0x26; }
                 else if (at == attributes+1000) scratch[0] = 31;
                 else if (at == table+32) std::memcpy(scratch.data(), stream.data(), 16);
                 else if (at == table+496) std::memcpy(scratch.data(), other.data(), 16);
@@ -78,6 +78,19 @@ int main() {
         check(f.reads == std::vector<std::pair<Address,size_t>>{
             {attributes+12,4}, {table+32,16}, {first+48,96}, {attributes+68,4},
             {attributes+1000,4}, {table+496,16}, {second+12,24}, {attributes+12,4}});
+        {
+            Fixture empty(words);
+            empty.stream[2] = 0;
+            check(!empty.observe(*layout,words));
+            empty.zero_format = true;
+            check(empty.observe(*layout,words));
+            check(std::ranges::none_of(empty.reads,[](auto r) { return r.first == first+48; }));
+            check(std::ranges::find(empty.reads, std::pair<Address,size_t>{second+12,24}) != empty.reads.end());
+            check(indexed_zero_fetch(0x26e0, first, 32, 0, 0x5204));
+            check(indexed_zero_fetch(0x42020, first, 32, 0, 0x5204));
+            check(!indexed_zero_fetch(0x42020, first, 20, 0, 0x5204));
+            check(!indexed_zero_fetch(0x42020, limit-16, 32, 0, 0x5204));
+        }
         f.mixed = true;
         check(f.observe(*layout,words) && std::ranges::count(f.reads, std::pair<Address,size_t>{first,16}) == 1);
         check(f.observe(*layout,words,0,5) && std::ranges::count(f.reads, std::pair<Address,size_t>{first,80}) == 1);

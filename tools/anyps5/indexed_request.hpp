@@ -75,12 +75,14 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
         if (fetch && (!records || (instances > records && stride != bytes)))
             throw std::runtime_error("invalid_indexed_instance_extent");
         const Word last = fetch ? records - 1 : draw.maximum;
-        if (!base || (fields[1] >> 30) || !stride || last >= fields[2] ||
+        const bool zero = !(fields[1] >> 30) &&
+            ps5::gpu::indexed_zero_fetch(attrib,base,stride,fields[2],fields[3]);
+        if (!base || (fields[1] >> 30) || !stride || (!zero && last >= fields[2]) ||
             offset > stride || bytes > stride - offset)
             throw std::runtime_error("invalid_indexed_vertex_extent");
-        ps5::gpu::check_resource_range(base, Address(fields[2]) * stride);
+        if (!zero) ps5::gpu::check_resource_range(base, Address(fields[2]) * stride);
         const auto adjusted = base + offset;
-        ps5::gpu::resource_range(adjusted + Address(first) * stride, Address(last - first) * stride + bytes, memory);
+        if (!zero) ps5::gpu::resource_range(adjusted + Address(first) * stride, Address(last - first) * stride + bytes, memory);
         fields[0] = Word(adjusted);
         fields[1] = (fields[1] & 0xffff0000u) | Word(adjusted >> 32);
         auto& dst = info.resourcesDst[info.resourcesNum++];

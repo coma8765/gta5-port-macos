@@ -3329,8 +3329,9 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                     default: fail("indexed_stream_format");
                     }
                     layout.layouts[slot].stride = stream.stride;
-                    layout.layouts[slot].stepRate = 1;
-                    layout.layouts[slot].stepFunction = stream.instance ?
+                    layout.layouts[slot].stepRate = stream.zero_fetch ? 0 : 1;
+                    layout.layouts[slot].stepFunction = stream.zero_fetch ? MTLVertexStepFunctionConstant :
+                        stream.instance ?
                         MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
                     if (stream.tail) {
                         const auto size = stream.bytes.size() + stream.tail;

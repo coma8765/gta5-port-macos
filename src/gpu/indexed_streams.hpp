@@ -13,6 +13,7 @@ struct IndexedStream {
     size_t prefix;
     std::span<const uint8_t> bytes;
     size_t tail{};
+    bool zero_fetch{};
 
     void write_padded(std::span<uint8_t> output) const {
         if (!instance || prefix || !tail || output.size() < tail || output.size() - tail != bytes.size())
@@ -101,6 +102,16 @@ inline IndexedStreams indexed_streams(const SubmissionCapture& capture, const In
         case 0x4a3ac: components=3; element_bytes=12; break;
         case 0x4dfac: components=4; element_bytes=16; break;
         default: throw Error{"unsupported_indexed_vertex_format",p.draw_offset};
+        }
+        if (indexed_zero_fetch(attr,start,stride,d[2],d[3])) {
+            d[0] = Word(start+offset);
+            d[1] = (stride<<16) | Word((start+offset)>>32);
+            require(it->components == 4 && it->format_components && it->format_components <= components &&
+                    !it->fetch_index &&
+                    std::ranges::equal(d,it->guest_descriptor));
+            static constexpr std::array<uint8_t,16> zero{};
+            out.streams.push_back({semantic,77,16,false,0,0,zero,0,true});
+            continue;
         }
         require(start && !(start%4) && !(offset%4) && !(stride%4) && stride <= 2048 &&
                 offset+element_bytes <= stride && last < d[2]);

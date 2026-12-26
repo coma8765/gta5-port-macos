@@ -58,6 +58,19 @@ inline constexpr Word indexed_instance_records(Word instances, Word records, Wor
     return !offset && ((control >> 28) & 3) == 0 ? records : 0;
 }
 
+// AnyPS5 7251c7a8 VertexInput.hpp::VertexFetchUsesZeroBuffer.
+// Limit to non-instanced float2/float4 with OOB_SELECT=0. No
+// guest vertex bytes are addressed, even for a large encoded stride.
+inline constexpr bool indexed_zero_fetch(Word attr, Address base, Word stride, Word count, Word control) {
+    const Word format = (attr >> 5) & 511;
+    const Word offset = (attr >> 14) & 4095;
+    const bool float4 = format ? format == ((77u << 2) | 3) : control == 0x4dfac;
+    const bool float2 = format ? format == ((64u << 2) | 1) : control == 0x4022c;
+    return !count && base && !(base % 4) && !(offset % 4) && base < (Address{1} << 48) - offset &&
+           stride < 16384 && !(stride % 4) && !(attr >> 26) && !(control & ~0x7ffffu) &&
+           (float4 || float2) && offset + (float4 ? 16u : 8u) <= stride;
+}
+
 // Snapshot observation only. A V# proves the byte interval to inspect,
 // while the shader consumer must still validate attribute formats and use.
 template<class Fetch>
@@ -95,6 +108,7 @@ bool observe_indexed_fetch(const IndexedFetchLayout& layout, std::span<const Wor
         std::memcpy(d.data(), bytes.data(), 16);
         const Address base = d[0] | (Address(d[1] & 65535) << 32);
         const Address stride = d[1] >> 16;
+        if (indexed_zero_fetch(attr,base,stride,d[2],d[3])) continue;
         const auto records = indexed_instance_records(instances,d[2],d[3],(attr >> 14) & 4095);
         if (instance && !records) return false;
         const Word lo = instance ? 0 : *first, hi = instance ? records - 1 : *last;
