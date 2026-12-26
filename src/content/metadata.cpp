@@ -152,6 +152,36 @@ public:
 };
 }
 
+// Scenario metadata identifies scenarios only. It cannot establish which
+// chunks are present or supply chunk IDs missing from a package table.
+void validate_playgo_scenario(std::span<const uint8_t> bytes, uint16_t expected_count) try {
+    if (bytes.empty() || bytes.size() > (1u << 20)) invalid();
+    const auto root = Parser({reinterpret_cast<const char*>(bytes.data()), bytes.size()}).parse();
+    auto integer = [](const Value& object, std::string_view key) {
+        const auto* field = object.get(key);
+        if (!field || field->number.empty()) invalid();
+        const auto number = field->number;
+        const auto end = number.data() + number.size();
+        uint16_t value{};
+        const auto parsed = std::from_chars(number.data(), end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) invalid();
+        return value;
+    };
+    const auto count = integer(root, "scenarioCount");
+    if (!count || (expected_count && count != expected_count) ||
+        integer(root, "scenarioDefaultId") >= count) invalid();
+    const auto* scenarios = root.get("scenarios");
+    if (!scenarios || scenarios->kind != '[' || scenarios->array.size() != count) invalid();
+    std::vector<bool> seen(count);
+    for (const auto& scenario : scenarios->array) {
+        const auto id = integer(scenario, "id");
+        if (id >= count || seen[id]) invalid();
+        seen[id] = true;
+    }
+} catch (const std::runtime_error&) {
+    throw std::runtime_error("invalid_playgo_metadata");
+}
+
 Application describe(const Tree& tree) {
     constexpr std::string_view path = "sce_sys/param.json";
     auto info = tree.stat(path);

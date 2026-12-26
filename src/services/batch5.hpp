@@ -66,25 +66,26 @@ private:
     uint32_t signin{};
     bool exporting{},searching{},deleting{};
 
-    static uint32_t chunks(unsigned op,Memory& m,const Regs& r) {
+    static uint32_t chunks(unsigned op,Memory& m,const Regs& r,const ScopedPlayGo& playgo) {
         using namespace batch5_detail;
         constexpr uint32_t pointer=0x80b2000a, size=0x80b2000b;
         if (uint32_t(r.rdi)!=1) return 0x80b20009;
         const auto count=uint32_t(r.rdx);
-        // ScopedPlayGo::load rejects packages with chunk metadata. The
-        // no-metadata table has 1000 consecutive IDs, all locally available.
+        // GetChunkId limits the caller's capacity to 1000, independently
+        // of the package count. With a null list it returns the full count.
         if (op==63) {
             if (!r.rcx) return pointer;
-            if (!r.rsi) return write(m,r.rcx,1000u) ? 0 : pointer;
+            if (!r.rsi) return write(m,r.rcx,playgo.chunk_count()) ? 0 : pointer;
             if (!count || count>1000) return size;
             static constexpr auto ids=[]{
                 std::array<uint16_t,1000> values{};
                 for (uint16_t i=0;i<1000;++i) values[i]=i;
                 return std::bit_cast<std::array<uint8_t,2000>>(values);
             }();
-            const auto amount=std::bit_cast<std::array<uint8_t,4>>(count);
+            const auto written=std::min(count,playgo.chunk_count());
+            const auto amount=std::bit_cast<std::array<uint8_t,4>>(written);
             Outputs out(m);
-            return out.add(r.rsi,std::span(ids).first(count*2)) && out.add(r.rcx,amount) &&
+            return out.add(r.rsi,std::span(ids).first(written*2)) && out.add(r.rcx,amount) &&
                 out.commit() ? 0 : pointer;
         }
         if (!r.rsi) return pointer;
@@ -94,7 +95,7 @@ private:
         for (uint32_t i=0;i<count;++i) {
             uint32_t todo{};
             if (!read(m,r.rsi+4*i,todo)) return pointer;
-            if (uint16_t(todo)>=1000) return 0x80b2000c;
+            if (!playgo.known_chunk(uint16_t(todo))) return 0x80b2000c;
             const auto locus=uint8_t(todo>>16);
             if (locus!=0 && locus!=2 && locus!=3) return 0x80b20010;
         }
@@ -205,7 +206,7 @@ private:
         for (const auto& e:entries) if (e.nid==nid) { op=e.symbol; break; }
         if (op==63 || op==68) {
             if (!playgo || !playgo->load_count()) throw std::runtime_error("playgo_module_not_loaded");
-            return chunks(op,m,r);
+            return chunks(op,m,r,*playgo);
         }
         if ((op>=71 && op<=75) || op==204 || op==205 || op==257) {
             if (!app) throw std::runtime_error("missing_app_content_state");

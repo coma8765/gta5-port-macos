@@ -1,6 +1,8 @@
 #include "services/scoped_playgo.hpp"
+#include "services/batch5.hpp"
 
 #include <cstring>
+#include <tuple>
 
 using namespace ps5;
 
@@ -16,20 +18,38 @@ void rejects(auto operation, std::string_view reason) {
 
 struct Tree final : content::Tree {
     std::string file;
-    bool fail{};
+    content::Bytes header;
+    std::string scenario;
+    bool fail{}, auxiliary{};
     std::optional<content::Entry> stat(std::string_view name) const override {
         if (name == "sce_sys") return content::Entry{"sce_sys", 0, true};
-        check(name == "playgo-chunkdefs.xml");
-        if (name == file) return content::Entry{file};
+        if (name == "playgo-chunkdefs.xml" && name == file) return content::Entry{file};
+        if (name.starts_with("sce_sys/"))
+            for (const auto& entry : list("sce_sys"))
+                if (name.substr(8) == entry.name) return entry;
         return {};
     }
     std::vector<content::Entry> list(std::string_view name) const override {
         check(name == "sce_sys");
         if (fail) throw std::runtime_error("source_io");
-        return {{"param.json"}, {file}};
+        std::vector<content::Entry> entries{{"param.json"}};
+        if (!file.empty()) entries.push_back({file});
+        if (!header.empty()) entries.push_back({"playgo-chunk.dat", header.size()});
+        if (!scenario.empty()) entries.push_back({"playgo-scenario.json", scenario.size()});
+        if (auxiliary) {
+            entries.push_back({"playgo-hash-table.dat", 128});
+            entries.push_back({"playgo-ficm.dat", 64});
+        }
+        return entries;
     }
-    content::Bytes read(std::string_view, uint64_t, size_t) const override {
-        throw std::logic_error("unexpected file read");
+    content::Bytes read(std::string_view path, uint64_t at, size_t size) const override {
+        auto slice = [&](const auto& source) {
+            check(at <= source.size() && size <= source.size() - at);
+            return content::Bytes(source.begin() + at, source.begin() + at + size);
+        };
+        if (path == "sce_sys/playgo-chunk.dat") return slice(header);
+        if (path == "sce_sys/playgo-scenario.json") return slice(scenario);
+        throw std::logic_error("unexpected PlayGo file read");
     }
 };
 
@@ -57,9 +77,102 @@ struct Memory final : cpu::GuestMemory {
         return result;
     }
 };
+
+void package_metadata() {
+    Tree tree;
+    Memory memory;
+    services::ScopedPlayGo go(tree);
+    auto invalid = [&] {
+        rejects([&] { go.load(131); }, "invalid_playgo_metadata");
+        check(!go.load_count() && !go.initialized());
+    };
+    // Minimal synthetic header. Count is a little-endian uint16 at offset 10.
+    tree.header = {'p','l','g','x',0,0,0,0,0,0,3};
+    invalid();
+    tree.header.push_back(1);
+    tree.header[3] = '?';
+    invalid();
+    tree.header[3] = 'o';
+    check(!go.load(131) && go.chunk_count() == 259 && !go.unload());
+    tree.header[3] = 'x';
+    tree.header[10] = tree.header[11] = 0;
+    invalid();
+    tree.header[10] = 3;
+    tree.header.resize(16);
+    tree.header[14] = 1;
+    for (auto json : {"{", "{}", R"({"scenarioCount":1,"scenarioDefaultId":0,"scenarios":[]})",
+                      R"({"scenarioCount":1,"scenarioDefaultId":1,"scenarios":[{"id":0}]})",
+                      R"({"scenarioCount":2,"scenarioDefaultId":0,"scenarios":[{"id":0},{"id":1}]})"}) {
+        tree.scenario = json;
+        invalid();
+    }
+    tree.scenario = R"({"scenarioCount":1,"scenarioDefaultId":0,"scenarios":[{"id":0}]})";
+    tree.auxiliary = true;
+    check(!go.load(131) && go.chunk_count() == 3);
+    struct Snapshot {
+        std::tuple<uint32_t,uint32_t,bool,uint32_t,bool,bool> state;
+        bool reading{};
+        bool loading() const { return reading; }
+        void operator()(uint32_t& loads, uint32_t& speed, bool& ready,
+                        uint32_t& count, bool& packaged, bool& scenario) {
+            auto values = std::tie(loads, speed, ready, count, packaged, scenario);
+            if (reading) values = state;
+            else state = values;
+        }
+    } snapshot;
+    go.checkpoint(snapshot);
+    snapshot.reading = true;
+    services::ScopedPlayGo restored(tree);
+    restored.checkpoint(snapshot);
+    check(restored.chunk_count() == 3 && restored.load_count() == 1);
+    tree.header[10] = 4;
+    rejects([&] { restored.checkpoint(snapshot); }, "checkpoint_playgo_metadata");
+    tree.header[10] = 3;
+    services::Batch5 batch;
+    services::ScopedAppContent app;
+    services::ScopedPad pad;
+    services::ExtraSave save;
+    auto invoke = [&](std::string_view nid, cpu::Registers regs) {
+        return batch.dispatch(nid, memory, regs, go, app, pad, save);
+    };
+    constexpr auto list = "73fF1MFU8hA", todo = "gUPGiOQ1tmQ";
+    memory.bytes.fill(0xab);
+    check(!invoke(list, {.rdi=1, .rcx=64}) && memory.at<uint32_t>(64) == 3);
+    check(!invoke(list, {.rdi=1, .rsi=32, .rdx=8, .rcx=64}) && memory.at<uint32_t>(64) == 3 &&
+          memory.at<uint16_t>(32) == 0 && memory.at<uint16_t>(34) == 1 &&
+          memory.at<uint16_t>(36) == 2 && memory.bytes[38] == 0xab);
+    check(!invoke(list, {.rdi=1, .rsi=32, .rdx=2, .rcx=64}) && memory.at<uint32_t>(64) == 2);
+    check(!go.dispatch("uWIYLFkkwqk", memory, {.rdi=1, .rsi=32, .rdx=3, .rcx=72}) &&
+          memory.at<uint32_t>(72) == 0xab030303);
+    check(!go.dispatch("-RJWNMK3fC8", memory, {.rdi=1, .rsi=32, .rdx=3, .rcx=80}) &&
+          memory.at<uint64_t>(80) == 1 && memory.at<uint64_t>(88) == 1);
+    memory.bytes[38] = 3;
+    memory.bytes[39] = 0;
+    const auto before = memory.bytes;
+    check(go.dispatch("uWIYLFkkwqk", memory, {.rdi=1, .rsi=32, .rdx=4, .rcx=72}) == 0x80b2000c &&
+          memory.bytes == before);
+    check(!invoke(todo, {.rdi=1, .rsi=36, .rdx=1}));
+    memory.bytes[36] = 3;
+    check(invoke(todo, {.rdi=1, .rsi=36, .rdx=1}) == 0x80b2000c);
+    check(!go.unload());
+    tree.header.clear();
+    rejects([&] { go.load(131); }, "unsupported_playgo_metadata");
+    tree.auxiliary = false;
+    tree.scenario = R"({"scenarioCount":2,"scenarioDefaultId":0,"scenarios":[{"id":1},{"id":1}]})";
+    invalid();
+    tree.scenario = R"({"scenarioCount":1,"scenarioDefaultId":0,"scenarios":[{"id":"0"}]})";
+    invalid();
+    tree.scenario = R"({"scenarioCount":2,"scenarioDefaultId":1,"scenarios":[{"id":1},{"id":0}]})";
+    check(!go.load(131) && go.chunk_count() == 1000);
+    memory.bytes[32] = 0xe8;
+    memory.bytes[33] = 3;
+    rejects([&] { go.dispatch("uWIYLFkkwqk", memory, {.rdi=1, .rsi=32, .rdx=1, .rcx=72}); },
+            "unlisted_playgo_chunk");
+}
 }
 
 int main() {
+    package_metadata();
     constexpr uint32_t handle = 0x80b20009, pointer = 0x80b2000a, size = 0x80b2000b, chunk = 0x80b2000c;
     Tree tree;
     Memory m;
@@ -126,4 +239,10 @@ int main() {
     services::ScopedPlayGo fresh(tree);
     check(fresh.load(131) == 0 && !fresh.initialized());
     check(fresh.dispatch("rvBSfTimejE", m, {.rdi = 1, .rsi = 32}) == 0 && m.at<uint32_t>(32) == 2);
+    // Releasing a nested load retains state. The final unload resets this
+    // session only, and a later load starts with the default speed.
+    check(!call("ts6GlZOKRrE", 64) && !go.unload() && go.initialized());
+    check(!go.unload() && !go.initialized() && !go.load_count() && fresh.load_count() == 1);
+    rejects([&] { call("rvBSfTimejE"); }, "playgo_module_not_loaded");
+    check(!go.load(131) && !call("rvBSfTimejE") && m.at<uint32_t>(32) == 2);
 }
