@@ -12,7 +12,7 @@ using namespace ps5::cpu;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t code = 0x190000, data = code + 4096, end = data + 4096;
+constexpr uint64_t code = 0x190000, data = code + 8192, end = data + 4096;
 using Lanes = std::array<uint64_t, 4>;
 using Bytes = std::array<uint8_t, 32>;
 constexpr auto bits(double x) { return std::bit_cast<uint64_t>(x); }
@@ -110,6 +110,43 @@ struct Cases {
         probe({0xc5,0xf4,0x5a,0xc0}, values, {}, scoped, values, 0, UINT64_MAX, 0, "invalid_instruction");
     }
 
+    void round_packed() {
+        // Both halves contain fractional lanes. The upper half also checks
+        // negative zero, a subnormal, infinities and signaling NaN payloads.
+        auto fp32 = [](std::array<uint32_t,8> x) { return std::bit_cast<Lanes>(x); };
+        const auto source = fp32({0x40200000,0xc0600000,0x3fc00000,0xbf000000,
+                                  0x80000001,0x7f800000,0xff800000,0xff812345});
+        const auto floor = fp32({0x40000000,0xc0800000,0x3f800000,0xbf800000,
+                                 0xbf800000,0x7f800000,0xff800000,0xffc12345});
+        // Alias the destination and source, suppress precision but retain IE.
+        probe({0xc4,0xe3,0x7d,0x08,0xc0,9}, source, {}, 0x1f84, floor, 1);
+        probe({0xc4,0xe3,0xfd,0x08,0x06,1}, {}, source, 0x1f80, floor, 0x21,
+              UINT64_MAX, 3, {}, 32);
+        const Lanes inputs{bits(2.5),bits(-3.5),bits(1.5),bits(-0.5)};
+        const Lanes expected[]{
+            {bits(2),bits(-4),bits(2),sign},
+            {bits(2),bits(-4),bits(1),bits(-1)},
+            {bits(3),bits(-3),bits(2),sign},
+            {bits(2),bits(-3),bits(1),sign}};
+        for (uint8_t mode=0;mode<4;++mode) {
+            probe({0xc4,0xe3,0x7d,0x09,0xc1,mode}, {}, inputs, 0x1f80, expected[mode], 0x20);
+            probe({0xc4,0xe3,0xfd,0x09,0x06,0x0c}, {}, inputs, 0x1f80u | (mode<<13),
+                  expected[mode], 0, UINT64_MAX, 3, {}, 32);
+        }
+        const Lanes special{1,sign|1,0x7ff0000000000001,0xfff8000000001234};
+        probe({0xc4,0xe3,0x7d,0x09,0xc0,2}, special, {}, scoped,
+              {0,sign,0x7ff8000000000001,0xfff8000000001234}, 1);
+        probe({0xc4,0xe3,0x7d,0x09,0xc0,0}, inputs, {}, 0x0f80, inputs, 0,
+              UINT64_MAX, 0, "unsupported_round_mxcsr");
+        probe({0xc4,0xe3,0x7d,0x09,0xc0,8}, inputs, {}, 0x0f80, expected[0], 0);
+        for (uint8_t op : {8,9}) {
+            probe({0xc4,0xe3,0x7d,op,0x06,9}, inputs, {}, scoped, inputs, 0,
+                  UINT64_MAX, 3, "read_unmapped", 32);
+            probe({0xc4,0xe3,0x75,op,0xc0,9}, inputs, {}, scoped, inputs, 0,
+                  UINT64_MAX, 0, "invalid_instruction");
+        }
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -137,12 +174,13 @@ struct Cases {
 int main(int argc, char** argv) try {
     auto cpu = argc == 2 && std::string_view(argv[1]) == "--fex" ? fexcore() : unicorn();
     enable_scoped_vdivss(*cpu);
-    cpu->map(code, 4096, 5);
+    cpu->map(code, 8192, 5);
     cpu->map(data, 4096, 6);
     Cases cases{*cpu};
     cases.arithmetic();
     cases.truncate();
     cases.widen();
+    cases.round_packed();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());

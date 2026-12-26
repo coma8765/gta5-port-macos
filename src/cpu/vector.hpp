@@ -318,6 +318,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
     const bool scalar_fma = map == 2 && pp == 1 && !wide && ((opcode & 0xf9) == 0x99 ||
         (opcode & 0xf9) == 0xa9 || (opcode & 0xf9) == 0xb9);
+    // XMM/scalar forms already have a paired Unicorn/FEX translation.
+    const bool round_packed = map == 3 && wide && (opcode == 0x08 || opcode == 0x09);
+    if (round_packed && (pp != 1 || lhs)) return {};
     const bool to_half = map == 3 && opcode == 0x1d;
     const bool from_half = map == 2 && opcode == 0x13;
     if ((to_half || from_half) && (pp != 1 || w || lhs)) return {};
@@ -426,7 +429,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool mask_float = map == 2 && pp == 1 && opcode >= 0x2c && opcode <= 0x2f;
     const bool mask_move = mask_float || (map == 2 && pp == 1 && (opcode == 0x8c || opcode == 0x8e));
     if ((reciprocal && lhs) || (mask_move && direct) || (mask_float && w)) return {};
-    if ((sib || extended_index) && !to_half && !from_half && !reciprocal && !mask_move &&
+    if ((sib || extended_index) && !round_packed && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !truncate_sd && !scoped_convert &&
         !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !multiply_even &&
@@ -494,7 +497,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 4;
     } else if (or_ps) {
         kind = Kind::bit_or;
-    } else if (reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
+    } else if (round_packed || reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
         kind = Kind::load;
     } else if (scalar_binary || scalar_double) {
         kind = Kind::float_lanes;
@@ -657,7 +660,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const auto operand = op[prefix + 2];
     const bool no_base = sib && mod == 0 && (operand & 7) == 5;
     const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const bool immediate = to_half || (float_binary && opcode == 0xc2) || extract_small || (kind == Kind::insert && !scoped_convert) || kind == Kind::extract || kind == Kind::extract_lane128 ||
+    const bool immediate = round_packed || to_half || (float_binary && opcode == 0xc2) || extract_small || (kind == Kind::insert && !scoped_convert) || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words ||
                            shuffle_pd || insert_ps || insert_half || permute_halves || mix_ps;
@@ -815,7 +818,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
             // Report the first inaccessible page for split operands.
-            if (scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            if (round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -826,6 +829,21 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         }
         if (to_half && half_flags && !write(UC_X86_REG_MXCSR, half_status | half_flags)) return {};
         if (store) return {next};
+    }
+    if (round_packed) {
+        uint32_t status{}, flags{};
+        if (!read(UC_X86_REG_MXCSR, status)) return {};
+        const unsigned mode = (selector & 4) ? (status >> 13) & 3 : selector & 3;
+        auto apply = [&]<class Word>() {
+            auto lanes = std::bit_cast<std::array<Word, 32 / sizeof(Word)>>(rhs);
+            for (auto& lane : lanes)
+                lane = detail::round_integral(lane, mode, status & 0x40, selector & 8, flags);
+            return std::bit_cast<Vector>(lanes);
+        };
+        value = opcode == 0x08 ? apply.template operator()<uint32_t>() : apply.template operator()<uint64_t>();
+        if (flags & ~(status >> 7)) return {0, {}, "unsupported_round_mxcsr"};
+        if (!commit_scalar(value.data(), status | flags, status)) return {};
+        return {next};
     }
     if (from_half) {
         if (!read(UC_X86_REG_MXCSR, half_status)) return {};
