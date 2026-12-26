@@ -42,6 +42,12 @@ struct GuestMemory {
     [[nodiscard]] virtual CopyResult fill(uint64_t, uint8_t, size_t size) {
         return size ? CopyResult::protected_access : CopyResult::ok;
     }
+    // Optional read-only comparison for paused GPU output validation.
+    // nullopt requires a checked read. No callback, write or host pointer
+    // may escape the comparison, including on fallback.
+    [[nodiscard]] virtual std::optional<bool> compare_snapshot(uint64_t, std::span<const uint8_t>) {
+        return std::nullopt;
+    }
     // Optional bounded byte scan for paused services. Return the first NUL
     // offset, limit if absent, or nullopt to retry via ordinary reads. Never
     // consume a byte beyond the terminator or publish a later GPU write.
