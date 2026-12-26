@@ -357,6 +357,8 @@ def main():
     source.add_argument('--raw', type=Path)
     cli.add_argument('--base', type=lambda x: int(x, 0))
     cli.add_argument('--blocks', type=int, default=1000)
+    cli.add_argument('--warm-sites', type=Path,
+                     help='optional full n0-sites.tsv for private fallback precompilation')
     cli.add_argument('--output', type=Path, required=True)
     args = cli.parse_args()
     if args.blocks < 1 or bool(args.raw) != (args.base is not None):
@@ -366,9 +368,22 @@ def main():
     else:
         with (args.profile/'blocks.jsonl').open() as f:
             rows = [json.loads(line) for line in f]
+    warm = []
+    if args.warm_sites:
+        if not args.profile:
+            cli.error('--warm-sites requires --profile')
+        import native_warm
+        warm = native_warm.hints(args.warm_sites, rows)
+        print('embedded fallback hints', len(warm))
     blocks, spans, observed = inventory(rows, args.blocks)
     os.umask(0o077)
     with args.output.open('x') as f:
+        if warm:
+            print('#define PS5_ARM_WARM_SITES 1', file=f)
+            print('static constexpr uint64_t warm_sites[] = {', file=f)
+            for pc in warm:
+                print(f'  {literal(pc)},', file=f)
+            print('};', file=f)
         for line in emit(blocks, spans, observed):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),

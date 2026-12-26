@@ -227,6 +227,24 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
     residuals.clear();
 }
 
+std::span<const uint64_t> Dispatcher::warm_sites() {
+#ifdef PS5_ARM_WARM_SITES
+    static_assert(std::size(arm_native::warm_sites) <= 4096);
+    return arm_native::warm_sites;
+#else
+    return {};
+#endif
+}
+
+bool Dispatcher::validate_generation(FexMemory& memory) {
+    if (generation != memory.text_epoch()) {
+        generation = memory.text_epoch();
+        valid = validate(memory);
+        if (!valid) ++rejected;
+    }
+    return valid;
+}
+
 bool Dispatcher::validate(FexMemory& memory) {
     ++validations;
     for (auto [pc, code] : spans) {
@@ -245,12 +263,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                              uint64_t service, uint8_t& cancel) {
-    if (generation != memory.text_epoch()) {
-        generation = memory.text_epoch();
-        valid = validate(memory);
-        if (!valid) ++rejected;
-    }
-    if (!valid) return 0;
+    if (!validate_generation(memory)) return 0;
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
     if (trace_links) m.links = &links;

@@ -1,5 +1,6 @@
 #pragma once
 #include "fex_memory.hpp"
+#include <span>
 #include <unordered_map>
 
 namespace ps5::cpu::arm_native {
@@ -34,6 +35,8 @@ public:
     struct Links { uint64_t frames{}, returns{}, hits{}; } links;
     bool trace_links{};
     Dispatcher();
+    static std::span<const uint64_t> warm_sites();
+    bool validate_generation(FexMemory&);
     void fallback(uint64_t pc, uint64_t retired);
     void report_fallbacks(uint64_t frame);
     Block lookup(uint64_t pc) const;
