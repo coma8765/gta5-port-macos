@@ -46,10 +46,13 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     };
     if (chained) {
         const auto& root = plan->segments.front();
+        // Existing-display work has no rendering after the wait. The live
+        // owner withholds scanout and retires the flip after publication.
         if (&root.queue != &queue || root.address != input.commands.address ||
-            root.words != input.commands.words.size() || plan->wait || plan->flip ||
-            plan->existing_display || plan->before_flip || !plan->copies.empty() ||
-            !plan->guard_inputs.empty() || !plan->depth_entries.empty() ||
+            root.words != input.commands.words.size() ||
+            plan->wait.has_value() != plan->existing_display ||
+            plan->flip.has_value() != plan->existing_display ||
+            (plan->before_flip && !plan->existing_display) || !plan->copies.empty() ||
             plan->skipped_context_pairs || !plan->draws)
             throw Error{"unsupported_indexed_offscreen_chain",0};
         size_t consumed = 0;
@@ -59,6 +62,11 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 throw Error{"invalid_indexed_segment",s.offset};
             consumed += s.consumed;
             for (const auto& step : s.queue.steps) {
+                if (plan->wait && !std::holds_alternative<SyncStep>(step)) {
+                    const auto* draw = std::get_if<IndexedDrawStep>(&step);
+                    const auto at = s.offset + (draw ? draw->indices.draw_offset : std::get<GridStep>(step).offset);
+                    if (at >= plan->wait->offset) throw Error{"invalid_indexed_flip",at};
+                }
                 if (auto grid = std::get_if<GridStep>(&step); grid && !dispatch)
                     throw Error{"missing_indexed_grid_proof",grid->offset};
                 chain.push_back({s.address,&step});
@@ -86,9 +94,17 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     auto inspect_commands = [&](std::span<const Word> words) {
         for (const auto& p : inspect({words,memory}, RegisterTables::indexed)) {
             // Only the live queue owner can establish inherited graphics state.
-            if (p.opcode == 0x20 && (!plan || plan->segments.size() != 1 ||
-                &plan->segments.front().queue != &queue || plan->guard_inputs.empty()))
-                throw Error{"missing_indexed_guard_proof",p.offset};
+            if (p.opcode == 0x20) {
+                if (!plan || plan->segments.empty() || &plan->segments.front().queue != &queue ||
+                    plan->guard_inputs.empty() || p.payload.size() != 3)
+                    throw Error{"missing_indexed_guard_proof",p.offset};
+                // Match each enabled predicate to its own immutable range,
+                // even when an earlier segment also installed a guard.
+                const auto predicate = p.payload[1] | (Address(p.payload[2]) << 32);
+                if (p.payload[0] == 0x31100 && !std::ranges::any_of(plan->guard_inputs,[&](auto r) {
+                        return r.address == predicate && r.bytes == 8;
+                    })) throw Error{"missing_indexed_guard_proof",p.offset,predicate,8};
+            }
             if (!p.pairs.empty()) tables.push_back({p.address,p.pairs.size()*sizeof(Word)});
         }
     };

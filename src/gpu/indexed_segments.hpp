@@ -62,8 +62,10 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
     size_t before_wait = 0, call_words = 0;
     auto protect = [&](Address address, size_t size) {
         check_resource_range(address,size);
-        if (address < base ? base-address < size : address-base < input.words.size_bytes())
-            throw Error{"indexed_guard_alias",0,address,size};
+        for (const auto& segment : plan.segments)
+            if (address < segment.address ? segment.address-address < size :
+                address-segment.address < segment.words*4)
+                throw Error{"indexed_guard_alias",segment.offset,address,size};
         plan.guard_inputs.push_back({address,size});
         return resource_range(address,size,input.snapshots);
     };
@@ -216,7 +218,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                 if (words.size()-i > 12 && words[i+12] == 0xc004105c) {
                     plan.before_flip = jump;
                 } else {
-                    if (total || plan.wait || jump.count > max_submission_words-input.words.size()-call_words ||
+                    if (plan.wait || jump.count > max_submission_words-total-words.size()-call_words ||
                         plan.guard_inputs.size() >= 128)
                         throw Error{"unsupported_indexed_predicate",total+i};
                     call_words += jump.count;
@@ -241,7 +243,7 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                             if (packet.opcode == 0x63 || packet.opcode == 0x64)
                                 reducer.reduce({call.words.subspan(packet.offset,5),input.snapshots});
                         }
-                        plan.depth_entries.emplace_back(i,reducer.register_state());
+                        plan.depth_entries.emplace_back(total+i,reducer.register_state());
                     }
                 }
                 start = i += 12;
@@ -252,10 +254,11 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
                     words[i+2] != plan.wait->index || words[i+3] != 1)
                     throw Error{"invalid_indexed_flip",total+i};
                 if (plan.draws == before_wait) {
-                    if (total || std::ranges::any_of(segment.queue.steps,[&](const auto& step) {
-                        auto grid = std::get_if<GridStep>(&step);
-                        return grid && grid->offset >= plan.wait->offset;
-                    })) throw Error{"invalid_indexed_flip",total+i};
+                    for (const auto& part : plan.segments)
+                        for (const auto& step : part.queue.steps)
+                            if (const auto* grid = std::get_if<GridStep>(&step);
+                                grid && part.offset + grid->offset >= plan.wait->offset)
+                                throw Error{"invalid_indexed_flip",total+i};
                     plan.existing_display = true;
                     if (plan.before_flip) {
                         const auto predicate = protect(plan.before_flip->predicate,8);
@@ -276,8 +279,11 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             break;
         }
         total += segment.consumed;
-        if (next->words > max_submission_words-total) throw Error{"invalid_count",total};
+        if (next->words > max_submission_words-total-call_words) throw Error{"invalid_count",total};
         base = next->address;
+        for (const auto& r : plan.guard_inputs)
+            if (overlaps(base,Address(next->words)*4,r.address,r.bytes))
+                throw Error{"indexed_guard_alias",total,r.address,r.bytes};
         const auto bytes = resource_range(base,Address(next->words)*4,input.snapshots);
         child.resize(next->words);
         std::memcpy(child.data(),bytes.data(),bytes.size());
@@ -296,12 +302,12 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base,
             if (overlaps(address,size,segment.address,segment.words*4))
                 throw Error{"sync_table_alias",segment.offset,address,size};
     if (!plan.guard_inputs.empty()) {
-        if ((plan.flip && !plan.existing_display) || plan.segments.size() != 1)
+        if (plan.flip && !plan.existing_display)
             throw Error{"unsupported_indexed_predicate",0};
-        for (const auto& step : plan.segments.front().queue.steps)
+        for (const auto& part : plan.segments) for (const auto& step : part.queue.steps)
             if (auto sync = std::get_if<SyncStep>(&step);
                 sync && sync->kind == SyncStep::release && sync->address)
-                plan.check_guard_write(sync->address,8,sync->offset);
+                plan.check_guard_write(sync->address,8,part.offset+sync->offset);
     }
     plan.final_state = reducer.register_state();
     return plan;

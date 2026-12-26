@@ -315,6 +315,79 @@ void indexed_uma_tail() {
     reject(Words(words.begin(),words.begin()+wait),memory);
 }
 
+void chained_display_guards() {
+    using Words = std::vector<Word>;
+    constexpr Word base = 0x100000, child = 0x110000, depth = 0x120000;
+    constexpr Word yes = 0x130000, no = 0x140000, cx = 0x150000, sh = 0x160000, uc = 0x170000;
+    const Words context{0,0x60,0x200,0,0x202,0,2,0,0x10,0x183,0x11,0x181,
+                        0x12,0x4000,0x14,0x4000,0x13,0x6000,0x15,0x6000,
+                        0x1a,1,0x1b,1,0x1c,1,0x1d,1};
+    const Words shader{0xc8,0x300,0xc9,0}, config{0x242,17}, taken{0,1}, skipped{0,0};
+    const Words pass{0xc0031068,3,0,0,0,0xc0004600,0x2c,
+                     0xc0039f00,cx,0,0x80000000,14,0xc0036300,sh,0,0x80000000,2,
+                     0xc0036400,uc,0,0x80000000,1,0xc0002f00,1,0xc0012d00,3,2,
+                     0xc0011068,2,0};
+    auto guard = [&](Words& w, Word predicate) {
+        w.insert(w.end(),{0xc0022000,0x31100,predicate,0,0xc0023f01,depth,0,
+                          0x0f200000u|Word(pass.size()),0xc0022000,0x1100,0,0});
+    };
+    const auto draw = packet(0x200000,0x400,9,3,6);
+    const Words root(draw.begin(),draw.end());
+    const Words wait{0xc0021018,1,0,0};
+    const Words flip{0xc004105c,1,0,1,0,0,0xc0064900,0x528,0x42000000,0x180000,0,9,0,0};
+    auto plan = [&](Words parent, const Words& tail) {
+        parent.insert(parent.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,Word(tail.size()),0,0,0});
+        auto snapshot = [](Word a,const Words& w) -> Snapshot {
+            return {a,{reinterpret_cast<const uint8_t*>(w.data()),w.size()*sizeof(Word)}};
+        };
+        const std::array memory{snapshot(child,tail),snapshot(depth,pass),snapshot(yes,taken),
+                                snapshot(no,skipped),snapshot(cx,context),snapshot(sh,shader),snapshot(uc,config)};
+        return plan_indexed_segments({parent,memory},base);
+    };
+    auto reject = [&](const Words& parent, const Words& tail, std::string_view reason) {
+        try { (void)plan(parent,tail); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("accepted unsafe chained display");
+    };
+    constexpr size_t origin = 15+14;
+    Words tail = wait;
+    tail.insert(tail.end(),flip.begin(),flip.end());
+    const auto plain = plan(root,tail);
+    check(plain.existing_display && plain.draws == 1 && !plain.before_flip &&
+          plain.wait && plain.wait->offset == origin && plain.flip && plain.flip->offset == origin+4);
+
+    // The predicate observes zero in the future DCB's flip argument. The
+    // later jump still must reject that DCB as a protected input.
+    auto earlier = root;
+    guard(earlier,child+8*4);
+    reject(earlier,tail,"indexed_guard_alias");
+    Words guarded;
+    guard(guarded,yes);
+    guarded.insert(guarded.end(),draw.begin(),draw.end());
+    guarded.insert(guarded.end(),wait.begin(),wait.end());
+    guard(guarded,no);
+    guarded.insert(guarded.end(),flip.begin(),flip.end());
+    const auto display = plan(root,guarded);
+    check(display.existing_display && display.draws == 2 && display.segments.size() == 2 &&
+          display.wait && display.wait->offset == origin+27 && display.flip && display.flip->offset == origin+43 &&
+          display.before_flip && display.before_flip->predicate == no && display.guard_inputs.size() == 6);
+    check(display.depth_entries.size() == 1 && display.depth_entries.front().first == origin);
+    const auto& after = std::get<IndexedDrawStep>(display.segments.back().queue.steps.front());
+    check(after.indices.draw_offset == 22 && register_value(after.registers,0x2cc8) == 0x300 &&
+          register_value(after.registers,0xc242) == 17 && !register_value(after.registers,0xa010));
+    auto bad = guarded;
+    bad[2] = base+16;
+    reject(root,bad,"indexed_guard_alias");
+    bad = guarded;
+    bad[31+2] = yes;
+    reject(root,bad,"unsupported_indexed_predicate");
+    tail.insert(tail.begin()+4,{0xc0031500,1,1,1,0x41});
+    reject(root,tail,"invalid_indexed_flip");
+    auto before = root;
+    before.insert(before.end(),tail.begin(),tail.begin()+9);
+    reject(before,flip,"invalid_indexed_flip");
+}
+
 void indexed_segments() {
     constexpr Address base = 0x100000, child = 0x100400000ull;
     using Words = std::vector<Word>;
@@ -668,6 +741,7 @@ int main() {
     automatic_draws();
     indexed_queue();
     indexed_segments();
+    chained_display_guards();
     indexed_context_policy();
     indexed_uma_tail();
     constexpr Address limit = Address{1} << 48;

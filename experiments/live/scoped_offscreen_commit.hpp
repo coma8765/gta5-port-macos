@@ -64,7 +64,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         queue.skipped_context_pairs ? gpu::indexed_context_policy() : gpu::IndexedRegisterPolicy::strict);
     require(reduced.skipped_context_pairs == queue.skipped_context_pairs);
     const bool chained = reduced.segments.size() > 1;
-    require(scanout ? !chained && reduced.existing_display : !reduced.flip);
+    require(scanout ? reduced.existing_display : !reduced.flip);
     require((!chained || submitted_plan) && reduced.segments.front().queue.steps.size() == queue.steps.size());
     // Only the physical queue addresses and local packet offsets identify
     // dispatches. A transfer itself is neither a flush nor an acquire.
@@ -72,13 +72,26 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     std::vector<gpu::BufferRange> tables;
     if (submitted_plan) {
         const auto& submitted = *submitted_plan;
-        require(!scanout && !submitted.flip && !submitted.wait && !submitted.before_flip &&
-                !submitted.existing_display && submitted.copies.empty() && submitted.guard_inputs.empty() &&
-                submitted.depth_entries.empty() && !submitted.skipped_context_pairs &&
-                !reduced.before_flip && reduced.copies.empty() && reduced.guard_inputs.empty() &&
-                reduced.depth_entries.empty() && !reduced.skipped_context_pairs &&
+        require(submitted.existing_display == reduced.existing_display &&
+                bool(submitted.wait) == bool(reduced.wait) && bool(submitted.flip) == bool(reduced.flip) &&
+                bool(submitted.before_flip) == bool(reduced.before_flip) &&
+                submitted.copies.empty() && reduced.copies.empty() &&
+                submitted.guard_inputs.size() == reduced.guard_inputs.size() &&
+                submitted.depth_entries.size() == reduced.depth_entries.size() &&
+                !submitted.skipped_context_pairs && !reduced.skipped_context_pairs &&
                 submitted.draws == reduced.draws && submitted.segments.size() == reduced.segments.size() &&
                 &submitted.segments.front().queue == &queue);
+        auto wait = [](const auto& w) { return std::tie(w.offset,w.handle,w.index); };
+        auto flip = [](const auto& f) { return std::tie(f.offset,f.handle,f.buffer,f.mode,f.argument); };
+        auto jump = [](const auto& g) { return std::tie(g.predicate,g.child,g.count); };
+        require((!reduced.wait || wait(*reduced.wait) == wait(*submitted.wait)) &&
+                (!reduced.flip || flip(*reduced.flip) == flip(*submitted.flip)) &&
+                (!reduced.before_flip || jump(*reduced.before_flip) == jump(*submitted.before_flip)));
+        for (size_t i = 0; i < reduced.guard_inputs.size(); ++i) {
+            const auto& a = reduced.guard_inputs[i];
+            const auto& b = submitted.guard_inputs[i];
+            require(a.address == b.address && a.bytes == b.bytes);
+        }
         for (size_t j = 0; j < reduced.segments.size(); ++j) {
             const auto& segment = reduced.segments[j];
             const auto& other = submitted.segments[j];
@@ -93,6 +106,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                     mappings.owns_virtual(segment.address, bytes) && engine.gpu_readable(segment.address, bytes));
         }
     }
+    if (chained && (scanout || !reduced.guard_inputs.empty())) {
+        require(history);
+        for (const auto& segment : reduced.segments) history->check_defaults(segment.queue);
+    }
     if (!reduced.depth_entries.empty()) {
         require(history);
         check_scoped_depth_programs(capture,reduced,programs,*history);
@@ -100,7 +117,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     // Only command parsing may access child buffers. Keep the full memory
     // inventory for the final stale check, including discarded suffixes.
     auto bindings = memory;
-    std::erase_if(bindings,[&](const auto& r) { return children.contains(r.address); });
+    const auto display_address = scanout ? gpu::indexed_display_address(capture,reduced,*scanout) : Address{};
+    std::erase_if(bindings,[&](const auto& r) {
+        return children.contains(r.address) || r.address == display_address;
+    });
     for (const auto& segment : reduced.segments) {
         std::span<const Word> words = capture.commands.words;
         std::vector<Word> storage;
@@ -137,7 +157,15 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     auto packet_fields = [](const gpu::IndexedPacket& p) {
         return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes,p.instances,p.automatic);
     };
-    if (submitted_plan) same_state(reduced.final_state,submitted_plan->final_state);
+    if (submitted_plan) {
+        same_state(reduced.final_state,submitted_plan->final_state);
+        for (size_t i = 0; i < reduced.depth_entries.size(); ++i) {
+            const auto& [offset,state] = reduced.depth_entries[i];
+            const auto& [other_offset,other_state] = submitted_plan->depth_entries[i];
+            require(offset == other_offset && state && other_state);
+            same_state(state,other_state);
+        }
+    }
     auto verify_grid = [&](const gpu::GridStep& grid, const gpu::IndexedQueue& supplied, size_t index) {
         const auto* other = std::get_if<gpu::GridStep>(&supplied.steps[index]);
         require(other && std::tie(grid.offset,grid.x,grid.y,grid.z,grid.control) ==
@@ -341,7 +369,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     // Registration is proven against whole, disjoint resources. Keep
     // each allocation immutable even after its shader's last dispatch.
     for (const auto address : programs)
-        require(extents.contains(address) && !children.contains(address) && !labels.contains(address) && !outputs.contains(address) &&
+        require(extents.contains(address) && address != display_address && !children.contains(address) &&
+                !labels.contains(address) && !outputs.contains(address) &&
                 !destinations.contains(address));
     // Never turn a bound table or an index interval into a mutable label.
     auto immutable = [&](Address a, size_t n) {
@@ -353,9 +382,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 !destinations.contains(range->first));
     };
     if (scanout) {
-        const auto address = gpu::indexed_display_address(capture,reduced,*scanout);
-        immutable(address,scanout->allocation_size());
-        for (const auto& copy : reduced.copies) require(copy.source != address);
+        immutable(display_address,scanout->allocation_size());
+        for (const auto& copy : reduced.copies) require(copy.source != display_address);
     }
     for (const auto& r : reduced.guard_inputs) immutable(r.address,r.bytes);
     // Even across acquires, EUD and specialized constants used to compile
@@ -365,7 +393,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     for (const auto& segment : reduced.segments) for (const auto& step : segment.queue.steps)
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
             if (draw->indices.automatic) continue;
-            gpu::resource_range(draw->indices.address, draw->indices.bytes, memory);
+            gpu::resource_range(draw->indices.address, draw->indices.bytes, bindings);
             immutable(draw->indices.address, draw->indices.bytes);
         }
 

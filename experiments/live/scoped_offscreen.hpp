@@ -196,19 +196,28 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         }
         throw std::runtime_error(stream ? "missing_indexed_stream_pack" : "missing_indexed_shader_pack");
     };
+    const bool chained = plan.segments.size() > 1;
+    auto verify_passes = [&] {
+        if (!plan.depth_entries.empty()) history.check_depth_entry();
+        std::set<gpu::Address> programs;
+        for (const auto& segment : plan.segments) {
+            history.check_defaults(segment.queue);
+            programs.merge(verify_scoped_offscreen_programs(engine,shaders,capture,segment.queue,owned,
+                segment.offset ? nullptr : &plan));
+        }
+        return programs;
+    };
     if (plan.existing_display) {
         video.validate_surface(engine,mappings,plan.flip->handle,plan.flip->buffer);
         const auto address = gpu::indexed_display_address(capture,plan,display);
         const auto& queue = plan.segments.front().queue;
-        if (!plan.depth_entries.empty()) history.check_depth_entry();
-        history.check_defaults(queue);
         // Withhold the complete scanout from every shader and grid. Restore
         // it for independent commit-time ownership and live byte checks.
         auto it = std::ranges::find(capture.resources,address,&gpu::Resource::address);
         const auto index = it - capture.resources.begin();
         auto surface = std::move(*it);
         capture.resources.erase(it);
-        const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned,&plan);
+        const auto programs = verify_passes();
         require_pack(true);
         auto rendered = scoped_host_replay(requests, [&] {
             return gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
@@ -224,7 +233,7 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         capture.resources.insert(capture.resources.begin()+index,std::move(surface));
         const auto ticks = counter();
         const auto result = commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,
-            rendered.writes,programs,descriptor,clock_ticks,&history,rendered.proofs,&display);
+            rendered.writes,programs,descriptor,clock_ticks,&history,rendered.proofs,&display,chained ? &plan : nullptr);
         video.retire_validated_flip(plan.flip->buffer,plan.flip->argument,ticks);
         if (display_request) *display_request = std::move(request);
         if (varied) *varied = changed;
@@ -258,17 +267,11 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         return result;
     }
     for (const auto& r : capture.resources) exclude_display(r.address,r.bytes.size());
-    const bool chained = plan.segments.size() > 1;
     // Only extended packs authenticate segment addresses as well as ordinals.
-    if (chained && (!extended || !plan.draws || !plan.guard_inputs.empty() || plan.before_flip))
+    if (chained && (!extended || !plan.draws || plan.before_flip))
         throw std::runtime_error("unsupported_indexed_offscreen_chain");
     const auto& queue = plan.segments.front().queue;
-    if (!plan.depth_entries.empty()) history.check_depth_entry();
-    std::set<gpu::Address> programs;
-    for (const auto& segment : plan.segments) {
-        history.check_defaults(segment.queue);
-        programs.merge(verify_scoped_offscreen_programs(engine,shaders,capture,segment.queue,owned,&plan));
-    }
+    const auto programs = verify_passes();
     if (!plan.draws) {
         if (!gpu::standalone_indexed_grid(queue)) throw std::runtime_error("unsupported_offscreen_compute");
     } else require_pack(chained);

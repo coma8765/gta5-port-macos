@@ -107,7 +107,8 @@ void ordered_passes(bool before, bool after, bool wrong_size) {
     check(c == original);
 }
 
-enum class OffscreenCase { valid, draw_grid, grid_grid, grid_draw, no_dispatch, label_alias, table_alias };
+enum class OffscreenCase { valid, draw_grid, grid_grid, grid_draw, no_dispatch, label_alias, table_alias,
+                           scanout, guard_alias, missing_guard };
 
 void offscreen_chain(OffscreenCase test, std::string_view failure = {}) {
     constexpr Word first = 0x60000, second = 0x70000, last = 0x80000, label = 0x90000;
@@ -121,7 +122,37 @@ void offscreen_chain(OffscreenCase test, std::string_view failure = {}) {
     // Repeated local offsets distinguish physical identity from stream ordinals.
     if (test == OffscreenCase::table_alias)
         tail.insert(tail.end(),{0xc0039f00,constants,0,0x80000000,1});
-    tail.insert(tail.end(),{0xc0064900,0x528,0x40000000,
+    constexpr Word predicate = 0xa0000, depth = 0xb0000, display_guard = 0xc0000;
+    const bool scanout = test == OffscreenCase::scanout || test == OffscreenCase::guard_alias ||
+                         test == OffscreenCase::missing_guard;
+    if (scanout) {
+        auto add = [&](Word address, std::vector<Word> words) {
+            Resource r{address,std::vector<uint8_t>(words.size()*4)};
+            std::memcpy(r.bytes.data(),words.data(),r.bytes.size());
+            c.resources.push_back(std::move(r));
+        };
+        add(predicate,{0,1});
+        add(display_guard,{0,0});
+        add(0xd0000,{0,0x60, 0x200,0, 0x202,0, 2,0, 0x10,0x183, 0x11,0x181,
+                     0x12,0x4000, 0x14,0x4000, 0x13,0x6000, 0x15,0x6000,
+                     0x1a,1, 0x1b,1, 0x1c,1, 0x1d,1});
+        add(0xd1000,{0xc8,0x300,0xc9,0});
+        add(0xd2000,{0x242,17});
+        add(depth,{0xc0031068,3,0,0,0, 0xc0004600,0x2c,
+                   0xc0039f00,0xd0000,0,0x80000000,14,
+                   0xc0036300,0xd1000,0,0x80000000,2,
+                   0xc0036400,0xd2000,0,0x80000000,1,
+                   0xc0002f00,1,0xc0012d00,3,2,0xc0011068,2,0});
+        // A taken inline depth call and a separate untaken display call in
+        // the last physical segment. The submitter keeps scanout private.
+        tail.insert(tail.end(),{0xc0022000,0x31100,predicate,0,
+            0xc0023f01,depth,0,0x0f200000u | Word(c.resources.back().bytes.size()/4),
+            0xc0022000,0x1100,0,0, 0xc0021018,1,0,0,
+            0xc0022000,0x31100,test == OffscreenCase::guard_alias ? constants : display_guard,0,
+            0xc0023f01,0xe0000,0,0x0f200003, 0xc0022000,0x1100,0,0,
+            0xc004105c,1,0,1,17,0});
+    }
+    tail.insert(tail.end(),{0xc0064900,0x528,scanout ? 0x42000000u : 0x40000000u,
                             test == OffscreenCase::label_alias ? first : label,0,9,0,0});
     auto link = [&](auto& parent, Word address, const auto& child, bool acquire) {
         if (acquire) parent.insert(parent.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
@@ -140,8 +171,14 @@ void offscreen_chain(OffscreenCase test, std::string_view failure = {}) {
     const auto original = c;
     std::vector<Snapshot> initial;
     for (const auto& r : c.resources) initial.push_back({r.address,r.bytes});
-    const auto plan = plan_indexed_segments({root,initial},c.commands.address);
-    check(plan.segments.size() == 4 && plan.draws == 2 && !plan.flip);
+    auto plan = plan_indexed_segments({root,initial},c.commands.address);
+    check(plan.segments.size() == 4 && plan.draws == 2 && plan.flip.has_value() == scanout);
+    if (scanout) {
+        check(plan.existing_display && plan.wait && plan.before_flip &&
+              plan.depth_entries.size() == 1 && plan.guard_inputs.size() == 6);
+        if (test == OffscreenCase::missing_guard)
+            std::erase_if(plan.guard_inputs,[&](auto r) { return r.address == display_guard; });
+    }
     size_t draws = 0, grids = 0;
     auto hidden = [&](auto memory) {
         for (auto a : {first,second,last,label}) check(find_resource_range(a,4,memory).empty());
@@ -177,7 +214,8 @@ void offscreen_chain(OffscreenCase test, std::string_view failure = {}) {
               result.writes.back().bytes.front() == 45);
     } catch (const Error& e) {
         check(!failure.empty() && failure == e.reason);
-        if (test == OffscreenCase::no_dispatch || test == OffscreenCase::label_alias) check(!draws && !grids);
+        if (test == OffscreenCase::no_dispatch || test == OffscreenCase::label_alias ||
+            test == OffscreenCase::missing_guard) check(!draws && !grids);
         else check(draws == 1 && grids == (test == OffscreenCase::grid_grid ? 1u :
                                           test == OffscreenCase::grid_draw ? 2u : 0u));
     }
@@ -377,6 +415,9 @@ int main() {
     offscreen_chain(OffscreenCase::no_dispatch,"missing_indexed_grid_proof");
     offscreen_chain(OffscreenCase::label_alias,"indexed_label_alias");
     offscreen_chain(OffscreenCase::table_alias,"indexed_write_table_alias");
+    offscreen_chain(OffscreenCase::scanout);
+    offscreen_chain(OffscreenCase::guard_alias,"indexed_guard_alias");
+    offscreen_chain(OffscreenCase::missing_guard,"missing_indexed_guard_proof");
     root_display(DisplayCase::adjacent);
     root_display(DisplayCase::changed_target);
     root_display(DisplayCase::split);
