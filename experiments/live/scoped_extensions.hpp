@@ -6,7 +6,7 @@
 #include "services/scoped_network.hpp"
 
 namespace ps5::runtime::live_profile {
-enum class ExtendedService { network, media, json, fiber, kernel, libc };
+enum class ExtendedService { network, media, json, fiber, kernel, libc, shader_fusion };
 struct ExtendedImport {
     std::string_view module, library, nid;
     ExtendedService service;
@@ -15,7 +15,7 @@ struct ExtendedImport {
 inline constexpr auto extended_imports = [] {
     using namespace services;
     using enum ExtendedService;
-    std::array<ExtendedImport, 161> calls{};
+    std::array<ExtendedImport, 162> calls{};
     size_t i = 0;
     auto add = [&](std::string_view module, std::string_view library, const auto& ids,
                    ExtendedService service, uint32_t gate = 0) {
@@ -38,6 +38,8 @@ inline constexpr auto extended_imports = [] {
     add("libSceNpWebApi2.prx","libSceNpWebApi2",media_web_nids,media);
     add("libSceNpTrophy2.prx","libSceNpTrophy2",media_trophy_nids,media,0x110);
     add("libSceNpGameIntent.prx","libSceNpGameIntent",media_intent_nids,media);
+    // AnyPS5 Misc/src/ShaderFusion.cpp, sceAgcFuseShaderHalves_nid_postfix.
+    calls.at(i++) = {"libSceAgc.prx","libSceAgc","nApJjpKNBl4",shader_fusion,0};
     if (i != calls.size()) throw "incomplete scoped catalog";
     return calls;
 }();

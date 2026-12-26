@@ -185,8 +185,16 @@ class Snapshotter {
         bool found = false;
         shaders.for_each_shader([&](const services::Shader::Record& r, size_t n, auto image) {
             const auto& regs = services::Shader::program_registers;
-            if (r.type >= regs.size() || regs[r.type] != slot || entry < r.code || entry - r.code >= n)
-                return;
+            if (r.type >= regs.size() || entry < r.code || entry - r.code >= n) return;
+            if (regs[r.type] != slot) {
+                // A fused GS has two entry points in one registered image.
+                // Resolve the secondary pair with the same live proof as ES.
+                if (slot != 0x88 || r.type != 2 || !shaders.owns_fused(r.code,n,true)) return;
+                if (!shaders.verified_program(engine.memory(),{slot,(*pair)[0],slot+1,(*pair)[1]},
+                        [&](Address a, size_t size, bool code) {
+                            return code ? a == r.code && size == n : a == r.header && size == image.size();
+                        })) return;
+            }
             found = true;
             // Shader metadata may have been registered from the guest heap
             // or the image. Never follow pointers from a changed header.
@@ -419,6 +427,14 @@ class Snapshotter {
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
     void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false) {
+        if (!compute) {
+            const auto es = at<2>(state.sh,0xc8);
+            if (es && shaders.fused_address((*es)[0],(*es)[1])) {
+                const auto gs = at<2>(state.sh,0x88);
+                if (!gs || !shaders.fused_entries_match(engine.memory(),(*es)[0],(*es)[1],(*gs)[0],(*gs)[1]))
+                    throw gpu::Error{"invalid_fused_program_pair",0};
+            }
+        }
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
         Word pixel_words = 32;

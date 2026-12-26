@@ -41,7 +41,7 @@ class ScopedShader {
         return value;
     }
 
-    static Shader::ProgramPair relocate(Image& image, uint64_t header, uint64_t code, uint64_t previous) {
+    static Shader::ProgramPair relocate(Image& image, uint64_t header, uint64_t code, uint64_t previous, bool secondary = false) {
         auto put = [&](size_t pos, auto value) {
             std::memcpy(image.data() + pos, &value, sizeof(value));
         };
@@ -88,7 +88,7 @@ class ScopedShader {
         put(16, code);
         // GS front, HS front and fetch shaders have no program pair.
         if (type == 4 || type == 5 || type == 8) return {};
-        const auto lo = Shader::program_registers[type];
+        const auto lo = secondary ? 0x88u : Shader::program_registers[type];
         size_t pair = 0;
         for (size_t i = 0; i < image[92]; ++i) {
             const auto pos = sh + 8 * i;
@@ -113,6 +113,60 @@ class ScopedShader {
 public:
     template<class A> void checkpoint(A& ar) { ar(live, retained); }
 
+    // Read-only runtime-owned shader data lives above the loader and
+    // below worker stacks. Each program has its own page-aligned mapping.
+    // Its exact extent is recovered from the existing checkpoint registry.
+    static constexpr uint64_t fusion_base = 0x100000000ull;
+    static constexpr uint64_t fusion_limit = fusion_base + (64ull << 20);
+
+    bool owns_fused(uint64_t address, size_t bytes, bool code) const {
+        if (address < fusion_base || address >= fusion_limit || bytes > fusion_limit - address)
+            return false;
+        for (const auto& [header, item] : live) {
+            if (item.record.type != 2 || header < fusion_base || header >= fusion_limit) continue;
+            if (code ? item.record.code == address && bytes == item.code_size
+                     : header == address && bytes == item.image.size()) return true;
+        }
+        return false;
+    }
+
+    // Adopt an already relocated internal GS image. The public result is
+    // a shallow copy whose SH pointer refers to caller-owned scratch.
+    void publish_fused(cpu::Engine& engine, uint64_t header, uint64_t code,
+                       Image image, std::span<const uint8_t> program, auto&& publish) {
+        constexpr size_t page = 16384;
+        if (code < fusion_base || code >= fusion_limit || code % page ||
+            program.empty() || program.size() > max_code || program.size() % 4 ||
+            header != code + ((program.size()+7)&~size_t(7)) ||
+            image.size() < fixed || image.size() > max_header || header + image.size() > fusion_limit ||
+            image[90] != 2 || get<uint32_t>(image,0) != 0x34333231 || get<uint32_t>(image,4) != 0x18 ||
+            get<uint32_t>(image,64) != image.size() || get<uint32_t>(image,68) != program.size() ||
+            live.size() >= max_entries || retained > max_metadata - image.size())
+            throw std::runtime_error("invalid_fused_allocation");
+        Image checked = image;
+        relocate(checked,header,code,code);
+        relocate(checked,header,code,code,true);
+        if (checked != image) throw std::runtime_error("invalid_fused_relocation");
+        const auto extent = (header + image.size() - code + page-1) & ~(page-1);
+        auto [it,inserted] = live.try_emplace(header,Entry{{header,code,2},uint32_t(program.size()),std::move(image)});
+        if (!inserted) throw std::runtime_error("duplicate_fused_allocation");
+        bool mapped = false;
+        try {
+            engine.map(code,extent,6);
+            mapped = true;
+            if (engine.memory().write(code,program) != cpu::CopyResult::ok ||
+                engine.memory().write(header,it->second.image) != cpu::CopyResult::ok)
+                throw std::runtime_error("fused_shader_write_failed");
+            engine.protect_data(code,extent,4);
+            publish();
+        } catch (...) {
+            live.erase(it);
+            if (mapped) engine.unmap_data(code,extent);
+            throw;
+        }
+        retained += it->second.image.size();
+    }
+
     // A paused capture can use these bounds to locate an entry point inside
     // a registered allocation. The caller must reread and verify guest bytes.
     template<class Visitor> void for_each_shader(Visitor&& visit) const {
@@ -135,7 +189,9 @@ public:
         const Entry* match = nullptr;
         for (const auto& [header, item] : live) {
             const auto [base, code, type] = item.record;
-            if (type >= Shader::program_registers.size() || Shader::program_registers[type] != pair[0] ||
+            const bool secondary = pair[0] == 0x88 && type == 2 && code >= fusion_base &&
+                code < fusion_limit && header == code + ((item.code_size + 7ull) & ~7ull);
+            if (type >= Shader::program_registers.size() || (!secondary && Shader::program_registers[type] != pair[0]) ||
                 entry < code || entry - code >= item.code_size) continue;
             const auto& image = item.image;
             const auto size = image.size();
@@ -150,7 +206,8 @@ public:
             // rebasing or extending the checkpoint's registry representation.
             Image checked = image;
             try {
-                if (relocate(checked, header, code, code) != pair) continue;
+                const auto primary = relocate(checked,header,code,code);
+                if ((secondary ? relocate(checked,header,code,code,true) : primary) != pair) continue;
             } catch (const std::runtime_error&) {
                 return std::nullopt;
             }
@@ -163,6 +220,21 @@ public:
         if (memory.read(match->record.header, current) != cpu::CopyResult::ok || current != match->image)
             return std::nullopt;
         return Shader::Program{match->record, {current.size(), match->code_size}};
+    }
+
+    // Two valid entry points from different programs must never combine
+    // into a draw. Check both pairs even if a previous draw used this ES.
+    static bool fused_address(uint32_t low, uint32_t high) {
+        const uint64_t addr = (uint64_t(high & 255) << 40) | (uint64_t(low) << 8);
+        return addr >= fusion_base && addr < fusion_limit;
+    }
+    bool fused_entries_match(cpu::GuestMemory& memory, uint32_t es, uint32_t es_hi,
+                             uint32_t gs, uint32_t gs_hi) const {
+        auto owned = [&](uint64_t a, size_t n, bool code) { return owns_fused(a,n,code); };
+        const auto front = verified_program(memory,{0xc8,es,0xc9,es_hi},owned);
+        const auto back = verified_program(memory,{0x88,gs,0x89,gs_hi},owned);
+        return front && back && front->record.header == back->record.header &&
+               front->record.code == back->record.code;
     }
 
     uint32_t create(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,

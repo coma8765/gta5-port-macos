@@ -261,3 +261,11 @@ fails with `checkpoint_pending_compute`. Use an earlier checkpoint and
 choose a later retirement boundary. A second submission on the blocked
 queue cannot overtake it. Stream captures record `defer` and `resume`
 explicitly. The synchronous offline reader rejects those records.
+
+The scoped shader fusion provider is appended to the runtime catalog.
+Titles that previously deferred this import need a fresh startup checkpoint.
+The binding identity check enforces this automatically. Fused geometry
+programs occupy individual read-only, non-executable GPU-visible mappings
+in a reserved 64 MiB window. The engine archive holds their contents and
+the existing shader registry holds the exact program and header extents.
+Both geometry entries must select the same resident program.

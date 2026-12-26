@@ -3,6 +3,7 @@
 #include "scoped_providers.hpp"
 #include "services/protection.hpp"
 #include "services/scoped_agc.hpp"
+#include "services/scoped_shader.hpp"
 #include "loader/initializers.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/startup.hpp"
@@ -187,6 +188,11 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
         ranges.emplace_hint(next, start, end);
     };
     reserve(services::ScopedVm::base, services::ScopedVm::end);
+    if (std::ranges::any_of(plan.bindings, [](const auto& b) {
+            return !b.deferred && b.value >= web_model_end && b.value < extended_end &&
+                extended_imports[(b.value-web_model_end)/2].service == ExtendedService::shader_fusion;
+        }))
+        reserve(services::ScopedShader::fusion_base, services::ScopedShader::fusion_limit);
     reserve(scoped_fs - tls_pages, scoped_fs + page);
     reserve(guard, guard + page);
     const bool needs_locale = std::ranges::any_of(plan.bindings, [](const auto& binding) {

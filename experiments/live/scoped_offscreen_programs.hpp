@@ -20,6 +20,12 @@ inline std::set<gpu::Address> verify_scoped_offscreen_programs(cpu::Engine& engi
         const auto hi = gpu::register_value(registers, 0x2c00 + reg + 1);
         if (!lo || !hi) throw gpu::Error{"missing_indexed_program_register", offset, 0, 0, "resource"};
         const services::Shader::ProgramPair pair{reg, *lo, reg+1, *hi};
+        if (stage == Stage::primitive && shaders.fused_address(*lo,*hi)) {
+            const auto gs = gpu::register_value(registers,0x2c88);
+            const auto gs_hi = gpu::register_value(registers,0x2c89);
+            if (!gs || !gs_hi || !shaders.fused_entries_match(engine.memory(),*lo,*hi,*gs,*gs_hi))
+                throw gpu::Error{"invalid_fused_program_pair",offset};
+        }
         if (!verified.insert(pair).second) return;
 
         // The pair selects an entry, which can be inside the allocation.

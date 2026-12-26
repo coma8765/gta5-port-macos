@@ -17,6 +17,7 @@
 #include "scoped_indexed.hpp"
 #include "scoped_offscreen.hpp"
 #include "scoped_volume.hpp"
+#include "scoped_fusion.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_register_sync.hpp"
 #include "../gpu/save.hpp"
@@ -286,6 +287,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
     }
+    const auto owned_shader = [&](uint64_t at, uint64_t bytes, bool code) {
+        return owns_shader_range(engine,mappings,heap,plan,at,bytes,code) ||
+               (shaders.owns_fused(at,bytes,code) && engine.gpu_readable(at,bytes));
+    };
     const auto clock_ticks = [&] {
         const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
         const auto tick = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() / 10);
@@ -294,9 +299,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     auto advance_volume = [&](const ScopedVolumeJob& job, bool resume) {
         const bool done = job.execute(engine,mappings,vm,shaders,video,
-            [&](uint64_t at, uint64_t bytes, bool code) {
-                return owns_shader_range(engine,mappings,heap,plan,at,bytes,code);
-            },clock_ticks,resume);
+            owned_shader,clock_ticks,resume);
         progress.retired_releases += (resume ? 0 : 2) + (done ? 4 : 0);
         if (done) {
             ++progress.retired_waits;
@@ -500,9 +503,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     std::vector<ScopedDispatchState> states;
                     try {
                         capture_scoped_state(engine, mappings, shaders, compute ? regs.rsi : regs.rdi, capture,
-                            [&](uint64_t at, uint64_t bytes, bool code) {
-                                return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                            }, &states);
+                            owned_shader, &states);
                         std::cerr << "scoped_capture_resources=" << capture.resources.size() << '\n';
                     } catch (const gpu::Error& e) {
                         std::cerr << "scoped_capture_state=" << e.reason << '\n';
@@ -540,9 +541,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (compute && matches_scoped_volume(capture)) {
                     if (waiting) throw std::runtime_error("pending_compute_limit");
                     ScopedVolumeJob job(engine,mappings,shaders,std::move(capture),descriptor,
-                        [&](uint64_t at, uint64_t bytes, bool code) {
-                            return owns_shader_range(engine,mappings,heap,plan,at,bytes,code);
-                        });
+                        owned_shader);
                     if (!advance_volume(job,false)) {
                         waiting.emplace(std::move(job));
                         if (progress.stream) progress.stream->defer();
@@ -569,16 +568,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         } else if (!video.fresh_graphics() && matches_scoped_copy(capture)) {
                             graphics = true;
                             result = execute_scoped_copy(engine, mappings, shaders, queue_registers,
-                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
-                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                });
+                                capture, descriptor, clock_ticks, owned_shader);
                         } else if (!video.fresh_graphics() && options.shader_store && offscreen_indexed(words)) {
                             graphics = true;
                             bool presented = false;
                             result = execute_scoped_indexed_stream(engine, mappings, shaders, video, queue_registers,
-                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
-                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, vm, history, options.shader_store, [&] { return counter.read(); },
+                                capture, descriptor, clock_ticks, owned_shader, vm, history, options.shader_store, [&] { return counter.read(); },
                                    presented, options.varied ? &varied_flip : nullptr);
                             if (presented) {
                                 ++progress.indexed_flips;
@@ -587,18 +582,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         } else if (!video.fresh_graphics()) {
                             graphics = true;
                             result = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
-                                capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
-                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
+                                capture, descriptor, clock_ticks, owned_shader, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
                         } else {
                             const auto units = plan_scoped_graphics(words, capture.commands.address);
                             std::vector<ScopedDispatchState> states;
                             capture_scoped_state(engine, mappings, shaders, descriptor, capture,
-                                [&](uint64_t at, uint64_t bytes, bool code) {
-                                    return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
-                                }, &states);
+                                owned_shader, &states);
                             ScopedWriteSet journal(engine, mappings, capture, descriptor);
                             const auto pending_flip = stage_scoped_graphics(capture, units, states, journal, clock_ticks);
                             video.validate_first_flip(engine, mappings, pending_flip.handle, pending_flip.index);
@@ -634,6 +625,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     "extended_module_not_loaded");
                 auto& memory = engine.memory();
                 switch (ext.service) {
+                case ExtendedService::shader_fusion:
+                    check(agc.initialized(), "invalid_agc_setup");
+                    value = fuse_scoped_shader(engine,shaders,regs,owned_shader);
+                    if (!value) ++progress.shader_calls;
+                    break;
                 case ExtendedService::network:
                     if (nid == services::network_posix_nids[3] && files.owns_fd(uint32_t(regs.rdi)))
                         value = files.dispatch(services::fallback_file_nids[4], memory, regs);
