@@ -2219,6 +2219,9 @@ void FexExecutor::frame(uint64_t sequence) {
 #ifdef PS5_ARM_MEMORY_STATS
         a.report_memory(sequence);
 #endif
+#ifdef PS5_ARM_WINDOW_REPLAY
+        a.report_windows(sequence);
+#endif
         std::fprintf(stderr, "ARM_NATIVE %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
             sequence, a.probes, a.entries, a.charges, a.blocks, a.validations, a.rejected,
             x.fex_retired, ticks_to_ns(a.ticks));

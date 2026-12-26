@@ -6,6 +6,9 @@
 #include <vector>
 
 namespace ps5::cpu {
+#ifdef PS5_ARM_WINDOW_REPLAY
+namespace arm_native { class WindowReplay; }
+#endif
 
 // Owned by one engine thread. Guest addresses are never host addresses.
 // All native accesses must first check their full width and ELF permissions.
@@ -74,6 +77,17 @@ public:
         uint8_t* host{};
         uint64_t grant{}; // The high bit narrows this grant to reads.
         uint8_t* refill(FexMemory&, uint64_t, unsigned, bool);
+        template<bool Write>
+        [[gnu::always_inline]] uint8_t* hit(const FexMemory& memory, uint64_t address, unsigned width) const {
+            const auto offset = address - start;
+            if ((Write ? grant : grant & ~read_only) == memory.data_epoch &&
+                width && width <= size && offset <= size - width)
+                return host + offset;
+            return nullptr;
+        }
+#ifdef PS5_ARM_WINDOW_REPLAY
+        friend class arm_native::WindowReplay;
+#endif
     public:
         // Borrow a previously checked writable range only until the
         // current engine dispatch returns. All permission changes, GPU
@@ -84,13 +98,11 @@ public:
         // Borrow only for this operation. access<false> grants reads only.
         template<bool Write>
         [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width) {
-            const auto offset = address - start;
-            if ((Write ? grant : grant & ~read_only) == memory.data_epoch &&
-                width && width <= size && offset <= size - width) {
+            if (auto* result = hit<Write>(memory, address, width)) {
 #ifdef PS5_ARM_MEMORY_STATS
                 if (memory.native_stats) ++memory.native_stats->window_hits;
 #endif
-                return host + offset;
+                return result;
             }
             auto* p = refill(memory, address, width, Write);
 #ifdef PS5_ARM_MEMORY_STATS

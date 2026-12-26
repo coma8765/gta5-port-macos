@@ -1,4 +1,7 @@
 #include "arm_native.hpp"
+#ifdef PS5_ARM_WINDOW_REPLAY
+#include "arm_window_replay.hpp"
+#endif
 #include "arm_private_trace.hpp"
 #include "guest_integer.hpp"
 #include "arm_fp.hpp"
@@ -29,6 +32,9 @@ struct Machine {
 
     bool refused{};
     Dispatcher::Links* links{};
+#ifdef PS5_ARM_WINDOW_REPLAY
+    WindowReplay* replay{};
+#endif
 #ifdef PS5_ARM_TRACE_FRAME
     PrivateTrace* trace{};
 #endif
@@ -88,6 +94,9 @@ struct Machine {
 
     template<bool Write>
     uint8_t* ram(uint64_t addr, unsigned size) const {
+#ifdef PS5_ARM_WINDOW_REPLAY
+        if (replay) return replay->access<Write>(windows, memory, addr, size);
+#endif
         return windows.select(addr).access<Write>(memory, addr, size);
     }
     // The graph knows the address, never the contents or permissions.
@@ -101,10 +110,20 @@ struct Machine {
     const uint8_t* ram(FixedRead access, unsigned size) const {
         static_assert(!Write);
         constexpr uint64_t end = uint64_t{1} << 47;
+#ifdef PS5_ARM_WINDOW_REPLAY
+        if (replay) ++replay->stats.fixed;
+#endif
         const auto addr = access.address;
         if (addr >= end || size > end - addr) return nullptr;
-        if ((size != 4 && size != 8) || size > 4096 - addr % 4096)
+        if ((size != 4 && size != 8) || size > 4096 - addr % 4096) {
+#ifdef PS5_ARM_WINDOW_REPLAY
+            if (replay) {
+                replay->before_excluded<false>(windows, memory, addr, size);
+                return windows.select(addr).access<false>(memory, addr, size);
+            }
+#endif
             return ram<false>(addr, size);
+        }
         auto* p = memory.ordinary_read(addr, size);
 #ifdef PS5_ARM_MEMORY_STATS
         auto& stats = *memory.native_stats;
@@ -123,6 +142,9 @@ struct Machine {
     } stack[2]{};
     template<bool Write, bool BP>
     [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
+#ifdef PS5_ARM_WINDOW_REPLAY
+        if (replay) replay->before_excluded<Write>(windows, memory, addr, size);
+#endif
         auto& window = windows.select(addr);
 #ifdef PS5_ARM_MEMORY_STATS
         auto& stats = *memory.native_stats;
@@ -141,6 +163,9 @@ struct Machine {
     uint8_t* stack_ram(uint64_t addr, unsigned size) {
         // Unsigned bounds cover wraparound and partial end accesses.
         // The empty initial grant cannot authorize any byte.
+#ifdef PS5_ARM_WINDOW_REPLAY
+        if (replay) ++replay->stats.stack;
+#endif
         const auto& slot = stack[BP];
         const auto offset = addr - slot.start;
         if (size && size <= slot.size && offset <= slot.size - size) {
@@ -170,10 +195,13 @@ struct Machine {
         else return Direct{addr, base + offset, width, writable};
     }
     template<bool Write>
-#ifdef PS5_ARM_MEMORY_STATS
+#if defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_WINDOW_REPLAY)
     uint8_t* ram(Direct access, unsigned size) const {
 #else
     static uint8_t* ram(Direct access, unsigned size) {
+#endif
+#ifdef PS5_ARM_WINDOW_REPLAY
+        if (replay) ++replay->stats.direct;
 #endif
         // The emitter supplies constants here. Even a mismatched lowering
         // cannot widen the grant or turn a read into a write.
@@ -256,6 +284,9 @@ Dispatcher::Dispatcher() : table(std::bit_ceil(std::size(arm_native::entries) * 
 #ifdef PS5_ARM_TRACE_FRAME
     trace = PrivateTrace::create(PS5_ARM_TRACE_FRAME);
 #endif
+#ifdef PS5_ARM_WINDOW_REPLAY
+    if (WindowReplay::enabled()) replay = std::make_unique<WindowReplay>();
+#endif
     for (auto e : arm_native::entries) {
         size_t slot = hash_pc(e.pc) & (table.size()-1);
         while (table[slot].run) slot = (slot+1) & (table.size()-1);
@@ -264,6 +295,12 @@ Dispatcher::Dispatcher() : table(std::bit_ceil(std::size(arm_native::entries) * 
 }
 
 Dispatcher::~Dispatcher() = default;
+
+#ifdef PS5_ARM_WINDOW_REPLAY
+void Dispatcher::report_windows(uint64_t frame) {
+    if (replay) replay->report(frame);
+}
+#endif
 
 Block Dispatcher::lookup(uint64_t pc) const {
     size_t slot = hash_pc(pc) & (table.size()-1);
@@ -382,6 +419,15 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
 #endif
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
+#ifdef PS5_ARM_WINDOW_REPLAY
+    if (replay && replay->sample()) m.replay = replay.get();
+    // A throwing block or trace must never leave borrowed pointers queued
+    // across the dispatch boundary. Normal exits flush the batch below.
+    struct PendingReplay {
+        WindowReplay* owner;
+        ~PendingReplay() { if (owner) owner->reject_pending(); }
+    } pending{m.replay};
+#endif
     if (trace_links) m.links = &links;
 #ifdef PS5_ARM_TRACE_FRAME
     if (trace_links && trace && trace->active()) m.trace = trace.get();
@@ -396,6 +442,9 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     } while (b);
 #ifdef PS5_ARM_TRACE_FRAME
     if (m.trace && m.blocks) m.trace->record(0);
+#endif
+#ifdef PS5_ARM_WINDOW_REPLAY
+    if (m.replay) m.replay->flush(windows, memory);
 #endif
     blocks += m.blocks;
     pc = m.pc;
