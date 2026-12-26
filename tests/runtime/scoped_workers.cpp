@@ -297,7 +297,15 @@ int main() try {
     const auto legacy = wait_next();
     check(!schedule.resuming_queue_timer(), "generic retry treated as timeout");
     expect([&] { schedule.restore_queue_waits(legacy, wait_pc); }, "checkpoint_missing_equeue_deadline");
-    schedule.sleep_until_ready(idle, 45, Clock::now() + std::chrono::seconds(5));
+    // Register the longer wait first. The single queued event belongs to
+    // the earlier deadline, even across a save between selection and dispatch.
+    schedule.start(first, bridge, data + 320);
+    auto peer = idle;
+    peer.thread = first.thread;
+    peer.exit.state.fs = first.fs;
+    const auto now = Clock::now();
+    schedule.sleep_until_ready(peer, 48, now + std::chrono::seconds(10));
+    schedule.sleep_until_ready(idle, 45, now + std::chrono::seconds(5));
     check_retry(45, &queues);
     expect([&] { wait_next(&stop); }, "cancelled");
     std::optional<runtime::Event> selected_wait = wait_next();
@@ -309,6 +317,7 @@ int main() try {
     schedule.validate(45);
     check(!queues.dispatch(ops[7], memory, ready.exit.state, schedule.resuming_queue_timer()) &&
           !queues.can_resume(handle), "timed wait missed event");
+    // The peer must remain asleep while an independently due wait expires.
     schedule.sleep_until_ready(idle, 46, Clock::now());
     check_retry(46, &queues);
     selected_wait = wait_next();
@@ -318,6 +327,13 @@ int main() try {
     schedule.validate(46);
     check(queues.dispatch(ops[7], memory, expired.exit.state, schedule.resuming_queue_timer()) == 0x8002003cu &&
           uint32_t(read(data + 456)) == 0, "timed wait did not expire");
+    check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}), "trigger peer event");
+    const auto peer_ready = wait_next();
+    schedule.validate(48);
+    check(peer_ready.thread == first.thread && schedule.resuming_queue_timer() &&
+          !queues.dispatch(ops[7], memory, peer_ready.exit.state, schedule.resuming_queue_timer()) &&
+          !queues.can_resume(handle), "restored peer lost its timed wait");
+    schedule.finish(first.thread, 0);
     schedule.sleep_until_ready(idle, 47, Clock::now() + std::chrono::seconds(5));
     check(!queues.dispatch(ops[1], memory, {.rdi = handle}), "destroy queue");
     auto closed = wait_next();

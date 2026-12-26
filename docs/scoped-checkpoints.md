@@ -110,6 +110,12 @@ queue serials have separate logical records. Monotonic times are relative
 to a common epoch. The host watchdog restarts. Real time, external file
 changes and scheduling races remain observable.
 
+If restore reports `checkpoint_missing_equeue_deadline`, load a checkpoint
+from before the affected `sceKernelWaitEqueue` call or start from cold.
+Older saves can contain a positive timeout parked without a deadline, or
+a selected retry awaiting dispatch whose timer origin cannot be verified.
+Restoring either as an expired wait could time out the guest prematurely.
+
 When changing the runtime, update the identity in `run_scoped_live` for any
 change to the wire layout, guest ABI, configuration or semantics affecting
 the saved prefix. Give each new mutable provider a checkpoint method and add
