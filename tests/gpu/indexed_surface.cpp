@@ -130,6 +130,40 @@ void sampled_256() {
         reject("unsupported_indexed_texture", [&] { indexed_texture(bad,memory); });
 }
 
+void linear_r8_target() {
+    constexpr Word width = 512, height = 512, info = 0x8004;
+    const auto step = draw({},width,height,false,0,keys,0,info);
+    std::vector<uint8_t> dst(width*height,0x71);
+    dst[width] = 0x34;
+    const std::array memory{Snapshot{dest,dst}};
+    const auto target = indexed_target(step,memory);
+    check(target.target && target.format == IndexedSurfaceFormat::r8_unorm && !target.key_bytes);
+    check(target.pixel_bytes() == 1 && target.width == width && target.height == height);
+    check(target.address == dest && target.bytes == dst.size() && target.linear == dst);
+    auto changed = target.linear;
+    changed[width-1] = 0x99;
+    changed.back() = 0;
+    const auto writes = indexed_writeback(target,changed);
+    check(writes.size() == 1 && writes[0].address == dest && writes[0].bytes == changed);
+    check(dst[width-1] == 0x71 && dst.back() == 0x71);
+    reject("invalid_indexed_writeback", [&] { indexed_writeback(target,std::span(dst).first(dst.size()-1)); });
+    const std::array truncated{Snapshot{dest,std::span(dst).first(dst.size()-1)}};
+    reject("missing_range", [&] { indexed_target(step,truncated); });
+    reject("invalid_linear_r8_extent", [&] { indexed_target(draw({},320,1,false,0,keys,0,info),memory); });
+    reject("unsupported_linear_r8_target", [&] { indexed_target(draw({},width,height,false,0,keys,0,info,1),memory); });
+    reject("unsupported_indexed_target", [&] { indexed_target(draw({},width,height,false,info),memory); });
+    // The final byte may be at the top of the 48-bit address space.
+    Address base = (Address{1} << 48) - dst.size();
+    auto get = [&](Word reg) -> std::optional<Word> {
+        if (reg == 0x318) return Word(base >> 8);
+        if (reg == 0x390) return Word(base >> 40);
+        return register_value(step.registers,0xa000+reg);
+    };
+    check(linear_r8_target_from_cx(get) == LinearColor{base,width,height,dst.size()});
+    base += 256;
+    reject("invalid_linear_r8_extent", [&] { linear_r8_target_from_cx(get); });
+}
+
 void rg16_sampled_and_target() {
     constexpr Word width = 192, height = 11;
     const auto desc = sampled(width,height,29,0x91b0022c);
@@ -375,6 +409,7 @@ void packed_roundtrip() {
 int main() {
     standard_to_linear();
     sampled_256();
+    linear_r8_target();
     rg16_sampled_and_target();
     tiled_bgra_roundtrip();
     rgba16_dcc_roundtrip();

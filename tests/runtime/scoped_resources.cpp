@@ -730,14 +730,20 @@ int main() try {
         absent(image(unmapped,50,0xd0100fac,3,3),unmapped,256);
 
         // CX dimensions pack width above height, unlike the T#.
-        auto rg16f = [&](uint32_t address, uint32_t attr) {
-            return make({0xc0016900,0x318,address>>8, 0xc0046900,0x31b,0,0x40714,0,attr,
-                         0xc0016900,0x390,0, 0xc0016900,0x3b0,(63u<<14)|2,
+        auto linear_target = [&](uint32_t address, uint32_t info, uint32_t width,
+                                 uint32_t height, uint32_t attr = 0x48) {
+            return make({0xc0016900,0x318,address>>8, 0xc0046900,0x31b,0,info,0,attr,
+                         0xc0016900,0x390,0, 0xc0016900,0x3b0,((width-1)<<14)|(height-1),
                          0xc0016900,0x3b8,0x4dc00000, 0xc0012d00,3,2});
         };
-        snapshot(rg16f(target,0x48),target,768,62);
-        absent(rg16f(target,0x49),target,4);
-        absent(rg16f(unmapped,0x48),unmapped,768);
+        snapshot(linear_target(target,0x40714,64,3),target,768,62);
+        absent(linear_target(target,0x40714,64,3,0x49),target,4);
+        absent(linear_target(unmapped,0x40714,64,3),unmapped,768);
+        snapshot(linear_target(target,0x8004,512,512),target,512*512,62);
+        snapshot(linear_target(target,0x8004,256,3),target,768,62);
+        absent(linear_target(target,0x8004,128,3),target,4);
+        absent(linear_target(target,0x8004,256,3,0x49),target,4);
+        absent(linear_target(unmapped,0x8004,512,512),unmapped,512*512);
     }
 
     // Indexed image stores read a single float4. The output is checked

@@ -12,6 +12,7 @@ struct IndexedAttachment {
     bool linear_rg16;
     bool packed_mip{};
     size_t rgba16_keys{}; // Active keys, excluding any captured page padding.
+    bool linear_r8{};
 };
 
 // Slot zero only. Derive the output footprint without reading guest pixels.
@@ -22,7 +23,11 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c);
     IndexedAttachment out{};
-    if (info == 0x40714 || info == 0x8828) {
+    if (info == 0x8004) {
+        const auto layout = linear_r8_target_from_cx(get);
+        out = {{layout.address, layout.bytes}, {}, layout.width, layout.height, false};
+        out.linear_r8 = true;
+    } else if (info == 0x40714 || info == 0x8828) {
         const bool rg16 = info == 0x40714;
         const auto layout = rg16 ? linear_rg16_target_from_cx(get) : linear_bgra_target_from_cx(get);
         out = {{layout.address, layout.bytes}, {}, layout.width, layout.height, rg16};

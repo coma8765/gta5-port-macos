@@ -56,8 +56,14 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
     expect(0xa202, 0xcc0010, "unsupported_color_control");
     const auto mask = require(0xa08e);
     // State.cpp ColorWriteMask: exports to disabled targets cannot write.
-    const Word channels = !Mesh && read(0xa31c) == 0x40714 ? 3 : 15;
-    const bool rgb_only = !Mesh && read(0xa31c) == 0x10040730 && mask == 7;
+    const auto info = read(0xa31c);
+    Word channels = 15;
+    if constexpr (!Mesh) {
+        if (info == 0x8004) channels = 1;
+        else if (info == 0x40714) channels = 3;
+    }
+    const bool half_float = info == 0x10040730;
+    const bool rgb_only = !Mesh && half_float && mask == 7;
     if constexpr (Mesh) {
         if ((mask != 15 && mask != 255) || require(0xa08f) != mask)
             throw Error{"unsupported_mesh_color_mask", at};
@@ -78,7 +84,6 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
     // RGBA16Float supports additive accumulation on all four channels.
     // RGB-only compositing can also weight the destination by source
     // alpha. Preserve that factor and leave alpha masked off.
-    const bool half_float = read(0xa31c) == 0x10040730;
     const bool additive = (Mesh || half_float) && blend.color == sum && blend.alpha == sum;
     constexpr BlendEquation weighted{BlendFactor::one,BlendFactor::source_alpha,BlendOperation::add};
     const bool composite = rgb_only && blend.color == weighted && blend.alpha == BlendEquation{};

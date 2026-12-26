@@ -299,6 +299,29 @@ void mesh_groups() {
     denied(step(),"missing_indexed_register");
 }
 
+void r8_mask() {
+    auto cx = context(512,false);
+    cx[0x31c] = 0x8004;
+    cx[0x31e] = 0x48;
+    cx[0x3b8] = 0x4dc00000;
+    for (Word mask : {15u,1u}) {
+        cx[0x8e] = mask;
+        for (Word shader : {15u,1u}) {
+            cx[0x8f] = shader;
+            const auto state = indexed_raster(draw(cx),512,512);
+            check(state.write_mask == 1 && !state.raster.blend_equations->enabled);
+        }
+    }
+    cx[0x8f] = 14;
+    reject(draw(cx), "unsupported_color_mask");
+    cx[0x8f] = 15;
+    cx[0x8e] = 14;
+    reject(draw(cx), "unsupported_color_mask");
+    cx[0x8e] = 1;
+    cx[0x31c] = 0x8828;
+    reject(draw(cx), "unsupported_color_mask");
+}
+
 void rg16_mask() {
     auto cx = context(256,false);
     cx[0x8e] = 3;
@@ -332,6 +355,7 @@ void rg16_mask() {
 
 int main() {
     mesh_groups();
+    r8_mask();
     rg16_mask();
     {
         auto shape = context(256,false);

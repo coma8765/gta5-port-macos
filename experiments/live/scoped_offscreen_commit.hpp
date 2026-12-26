@@ -174,7 +174,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             }
             const auto shape = gpu::indexed_attachment(*draw,memory);
             output(shape.color.address,shape.color.bytes);
-            if (shape.linear_rg16) single_mapping.insert(shape.color.address);
+            if (shape.linear_rg16 || shape.linear_r8) single_mapping.insert(shape.color.address);
             if (shape.keys.bytes) output(shape.keys.address,shape.keys.bytes);
             if (shape.packed_mip) {
                 const auto [it,inserted] = mip_arrays.emplace(shape.color.address,shape.keys.address);

@@ -3043,6 +3043,7 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     case IndexedSurfaceFormat::bgra8_srgb: format = MTLPixelFormatBGRA8Unorm_sRGB; break;
     case IndexedSurfaceFormat::rg11b10_float: format = MTLPixelFormatRG11B10Float; break;
     case IndexedSurfaceFormat::rgba16_float: format = MTLPixelFormatRGBA16Float; break;
+    case IndexedSurfaceFormat::r8_unorm: format = MTLPixelFormatR8Unorm; break;
     case IndexedSurfaceFormat::rg16_float: format = MTLPixelFormatRG16Float; break;
     }
     auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:s.width height:s.height mipmapped:NO];
@@ -3302,7 +3303,9 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 desc.fragmentFunction = ps.function;
                 desc.colorAttachments[0].pixelFormat = output.pixelFormat;
                 configure_blend(desc.colorAttachments[0], *state.raster.blend_equations);
-                if (state.write_mask == 3)
+                if (state.write_mask == 1)
+                    desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
+                else if (state.write_mask == 3)
                     desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen;
                 else if (state.write_mask == 7)
                     desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
@@ -3393,7 +3396,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             changed += std::memcmp(pixels.data()+i,target.linear.data()+i,stride) != 0;
         // Distinguish an alpha-only change or clear from varied RGB.
         std::set<uint64_t> colors;
-        const uint64_t mask = target.format == IndexedSurfaceFormat::rgba16_float ? 0xffffffffffffull :
+        const uint64_t mask = target.format == IndexedSurfaceFormat::r8_unorm ? UINT8_MAX :
+            target.format == IndexedSurfaceFormat::rgba16_float ? 0xffffffffffffull :
             (target.format == IndexedSurfaceFormat::rg16_float ||
              target.format == IndexedSurfaceFormat::rg11b10_float) ? UINT32_MAX :
             target.format == IndexedSurfaceFormat::bgra8_unorm ? 0xffffff : 0x3fffffff;

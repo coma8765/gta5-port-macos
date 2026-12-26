@@ -74,6 +74,14 @@ void dense() {
     check(same_indexed_attachment(rg,draw(cx,0x50000)));
     check(same_indexed_attachment(draw(cx,color-12),draw(cx,color+1536)));
 
+    const auto red = target(0x8004,512,512);
+    const auto r8 = draw(red,color+512*512);
+    const auto single = indexed_attachment(r8);
+    check(single.linear_r8 && !single.linear_rg16 && !single.keys.bytes);
+    check(single.color.address == color && single.color.bytes == 512*512);
+    check(!same_indexed_attachment(r8,r8));
+    reject(draw(red,color+512*512-2),"indexed_index_alias");
+
     const auto bgra = draw(target(0x8828,128,3));
     const auto bytes = indexed_attachment(bgra);
     check(!bytes.linear_rg16 && bytes.color.address == color && bytes.color.bytes == 1536);

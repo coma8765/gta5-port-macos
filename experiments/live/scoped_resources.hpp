@@ -797,11 +797,12 @@ class Snapshotter {
                 continue;
             }
             if (mode && mode->front() == 0x4dc00000 &&
-                (info->front() == 0x8828 || info->front() == 0x40714)) {
+                (info->front() == 0x8004 || info->front() == 0x8828 || info->front() == 0x40714)) {
                 gpu::LinearColor layout;
                 try {
-                    layout = info->front() == 0x8828 ? gpu::linear_bgra_target_from_cx(read_cx, i)
-                                                     : gpu::linear_rg16_target_from_cx(read_cx, i);
+                    if (info->front() == 0x8004) layout = gpu::linear_r8_target_from_cx(read_cx, i);
+                    else if (info->front() == 0x8828) layout = gpu::linear_bgra_target_from_cx(read_cx, i);
+                    else layout = gpu::linear_rg16_target_from_cx(read_cx, i);
                 }
                 catch (const gpu::Error&) { missing(target, 4); continue; }
                 fetch(layout.address, layout.bytes);

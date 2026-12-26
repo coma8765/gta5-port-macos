@@ -9,7 +9,7 @@
 
 namespace ps5::gpu {
 enum class IndexedSurfaceFormat {
-    bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float, rg11b10_float
+    bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float, rg11b10_float, r8_unorm
 };
 
 struct IndexedTiledBgraTarget {
@@ -61,7 +61,10 @@ public:
     const bool arrayed = false;
     std::vector<uint8_t> linear;
 
-    Word pixel_bytes() const { return format == IndexedSurfaceFormat::rgba16_float ? 8 : 4; }
+    Word pixel_bytes() const {
+        if (format == IndexedSurfaceFormat::r8_unorm) return 1;
+        return format == IndexedSurfaceFormat::rgba16_float ? 8 : 4;
+    }
 
 private:
     // Preserve inactive texels for tiled target writeback.
@@ -200,6 +203,8 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
     if (slot >= 8) throw Error{"invalid_indexed_target_slot", 0};
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c + 15 * slot);
+    if (info == 0x8004 && get(0x3b8 + slot) == 0x4dc00000)
+        return {linear_r8_target_from_cx(get, slot), memory, IndexedSurfaceFormat::r8_unorm};
     if (info == 0x40714 && get(0x3b8 + slot) == 0x4dc00000)
         return {linear_rg16_target_from_cx(get, slot), memory, IndexedSurfaceFormat::rg16_float};
     if (info == 0x8828 && get(0x3b8 + slot) == 0x4dc00000)
