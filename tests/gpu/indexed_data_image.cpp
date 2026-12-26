@@ -73,6 +73,23 @@ int main() {
     const auto rg = indexed_data_image(pair);
     check(rg.offset(4,0)==128 && rg.offset(0,8)==256 && rg.offset(31,31)==4092);
     check(rg.offset(32,0)==4096 && rg.offset(127,31)==16380);
+    const auto byte_image = image(257,257,5,0x91800204);
+    exercise(byte_image,IndexedDataFormat::r8_uint,1,4*65536);
+    const auto r8 = indexed_data_image(byte_image);
+    // Independent one-hot positions, AnyPS5 7251c7a8 equation (24,1).
+    constexpr Word xbits[]{1,4,16,320,512,2048,9216,32768};
+    constexpr Word ybits[]{2,8,32,256,640,1024,6144,16384};
+    for (Word i = 0; i < 8; ++i) {
+        check(r8.offset(1u<<i,0) == xbits[i]);
+        check(r8.offset(0,1u<<i) == ybits[i]);
+    }
+    check(r8.offset(256,256) == 3*65536);
+    auto storage = byte_image;
+    storage[3] = 0xd1800204;
+    const auto array = scoped_storage_array(storage);
+    check(array.bytes == r8.bytes && array.offset(247,176,0) == r8.offset(247,176));
+    reject("unsupported_indexed_data_image",[&] { indexed_data_image(storage); });
+    reject("unsupported_scoped_storage_array",[&] { scoped_storage_array(byte_image); });
     const auto single = image(129,129,22,0x91800204);
     exercise(single,IndexedDataFormat::r32_float,4,4*65536);
     check(indexed_data_image(single).offset(128,0) == 65536);

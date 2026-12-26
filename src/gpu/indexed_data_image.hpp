@@ -5,7 +5,12 @@
 #include <cstring>
 
 namespace ps5::gpu {
-enum class IndexedDataFormat { r16_unorm, bgra8_unorm, r32_float, rg16_unorm };
+enum class IndexedDataFormat { r16_unorm, bgra8_unorm, r32_float, rg16_unorm, r8_uint };
+
+inline constexpr Word indexed_data_texel_bytes(IndexedDataFormat format) {
+    if (format == IndexedDataFormat::r8_uint) return 1;
+    return format == IndexedDataFormat::r16_unorm ? 2 : 4;
+}
 
 inline bool indexed_data_control(Word control) {
     return control == 0x90900204 || control == 0x90000f2e || control == 0x91800204 || control == 0x9050022c;
@@ -25,8 +30,8 @@ struct IndexedDataImage {
             return (size_t(y)*((width+63)&~63u) + x)*4;
         if (format == IndexedDataFormat::rg16_unorm)
             return standard_texel_offset<32>(width,x,y);
-        if (format == IndexedDataFormat::r32_float)
-            return ScopedStorageArray{address,bytes,width,height,1,4}.offset(x,y,0);
+        if (format == IndexedDataFormat::r32_float || format == IndexedDataFormat::r8_uint)
+            return ScopedStorageArray{address,bytes,width,height,1,texel_bytes}.offset(x,y,0);
 
         // AnyPS5 7251c7a8 TextureDetile.comp standardOffset + standard64Extra.
         // In a 256x128 two-byte block, x0..2 and y0..2 select an 8x8 cell
@@ -40,7 +45,7 @@ struct IndexedDataImage {
 
     std::vector<uint8_t> detile(std::span<const uint8_t> raw) const {
         if (raw.size() != bytes || !width || !height || width > 16384 || height > 16384 ||
-            texel_bytes != (format == IndexedDataFormat::r16_unorm ? 2u : 4u) ||
+            texel_bytes != indexed_data_texel_bytes(format) ||
             size_t(width)*height*texel_bytes > bytes)
             throw Error{"invalid_indexed_data_snapshot",0,address,bytes,"resource"};
         std::vector<uint8_t> result(size_t(width)*height*texel_bytes);
@@ -76,11 +81,16 @@ inline IndexedDataImage indexed_data_image(std::span<const Word,8> d) {
     } else if (d[3] == 0x9050022c && raw == (23u << 20) && !(base%4096)) {
         format = IndexedDataFormat::rg16_unorm;
         bytes = size_t((width+31)/32)*((height+31)/32)*4096;
+    } else if (d[3] == 0x91800204 && raw == (5u << 20) && !(base%65536)) {
+        // R8_UINT sampled through a 2D T# uses the same Z_X equation
+        // as slice zero of a single-layer writable R8_UINT array.
+        format = IndexedDataFormat::r8_uint;
+        bytes = size_t((width+255)/256)*((height+255)/256)*65536;
     } else if (d[3] == 0x91800204 && raw == (22u << 20) && !(base%65536)) {
         format = IndexedDataFormat::r32_float;
         bytes = size_t((width+127)/128)*((height+127)/128)*65536;
     } else throw Error{"unsupported_indexed_data_image",0};
     check_resource_range(base,bytes);
-    return {base,width,height,bytes,format,format == IndexedDataFormat::r16_unorm ? 2u : 4u};
+    return {base,width,height,bytes,format,indexed_data_texel_bytes(format)};
 }
 }

@@ -264,6 +264,7 @@ int main() try {
         sampled(7,0x90900204,false);
         sampled(56,0x90000f2e,false);
         sampled(22,0x91800204,false);
+        sampled(5,0x91800204,false);
         sampled(56,0x91b00f2e,false);
         sampled(130,0x91b00f2e,false);
         sampled(56,0x91b00f2e,true);
@@ -1135,6 +1136,7 @@ int main() try {
         observe_image(7,0x90900204,false);
         observe_image(56,0x90000f2e,false);
         observe_image(22,0x91800204,false);
+        observe_image(5,0x91800204,false);
         observe_image(23,0x9050022c,false);
         observe_image(56,0x91b00f2e,false);
         observe_image(130,0x91b00f2e,false);
