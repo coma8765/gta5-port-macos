@@ -10,6 +10,7 @@
 #include "gpu/indexed_raster.hpp"
 #include "gpu/indexed_mesh_resources.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
+#include "indexed_attachment.hpp"
 #include "gpu/indexed_streams.hpp"
 #include "gpu/indexed_surface.hpp"
 #include "gpu/indexed_bc7.hpp"
@@ -1035,11 +1036,16 @@ std::optional<MTLClearColor> immediate_flip_clear(const metal::OrderedFrameRepla
 }
 
 id<MTLRenderCommandEncoder> begin_compiled_render(id<MTLCommandBuffer> commands, id<MTLTexture> target,
-                                                 id<MTLBuffer> visibility, size_t offset) {
+                                                 id<MTLBuffer> visibility, size_t offset, id<MTLTexture> second = nil) {
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (second) {
+        pass.colorAttachments[1].texture = second;
+        pass.colorAttachments[1].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+    }
     pass.visibilityResultBuffer = visibility;
     auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder) throw Error{"compiled_metal_render_encoder", offset, 0, 0, "renderer"};
@@ -3196,9 +3202,19 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         const auto& firstDraw = *items.front().draw;
         const bool mesh = indexed_mesh_route(firstDraw);
         MeshAttachments layered;
-        std::optional<IndexedSurface> surface;
+        std::optional<IndexedSurface> surface, secondary;
+        const bool dual = !mesh && indexed_dual_route(firstDraw);
         if (mesh) layered.plan = indexed_mesh_targets(firstDraw,current);
-        else surface.emplace(indexed_target(firstDraw,current));
+        else {
+            if (dual) {
+                (void)indexed_dual_targets(firstDraw,current);
+                secondary.emplace(indexed_target(firstDraw,current,1));
+            }
+            surface.emplace(indexed_target(firstDraw,current));
+            if (dual && (indexed_surfaces_overlap(*surface,*secondary) ||
+                         (display && (display->selects(surface->address) || display->selects(secondary->address)))))
+                fail("invalid_dual_attachment");
+        }
         // Exclude every active color and metadata plane from sampled, buffer
         // and physical reads, including indirect references.
         std::vector<Snapshot> memory(current.begin(),current.end());
@@ -3211,15 +3227,18 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                     if (overlaps(t.color.address,t.color.bytes) || overlaps(t.keys.address,t.keys.bytes)) return true;
                 return false;
             }
-            return overlaps(surface->address,surface->bytes) || overlaps(surface->key_address,surface->key_bytes);
+            return overlaps(surface->address,surface->bytes) || overlaps(surface->key_address,surface->key_bytes) ||
+                   (secondary && (overlaps(secondary->address,secondary->bytes) ||
+                                  overlaps(secondary->key_address,secondary->key_bytes)));
         });
         const bool present = !mesh && display && display->selects(surface->address);
         auto output = mesh ? nil : indexed_texture_uma(device,*surface,present);
+        auto second = dual ? indexed_texture_uma(device,*secondary) : nil;
         auto queue = [device newCommandQueue];
         auto commands = [queue commandBuffer];
         if (!commands) fail("indexed_pipeline_setup");
         auto encoder = mesh ? layered.begin(device,commands,current) :
-            begin_compiled_render(commands,output,nil,firstDraw.indices.draw_offset);
+            begin_compiled_render(commands,output,nil,firstDraw.indices.draw_offset,second);
         struct EndPass {
             id<MTLRenderCommandEncoder> encoder;
             ~EndPass() { [encoder endEncoding]; }
@@ -3229,7 +3248,11 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             if (!item.draw || (!single_pair && !item.segment)) fail("invalid_indexed_item");
             const auto& draw = *item.draw;
             const auto& p = draw.indices;
-            if (!mesh && items.size() > 1 && surface->format == IndexedSurfaceFormat::rg16_float) {
+            if (mesh != indexed_mesh_route(draw) || (!mesh && dual != indexed_dual_route(draw)))
+                fail("indexed_attachment_change");
+            if (dual) {
+                if (!same_indexed_attachment(firstDraw,draw)) fail("indexed_attachment_change");
+            } else if (!mesh && items.size() > 1 && surface->format == IndexedSurfaceFormat::rg16_float) {
                 const auto layout = linear_rg16_target_from_cx([&](Word reg) {
                     return register_value(draw.registers,0xa000+reg);
                 });
@@ -3267,8 +3290,10 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             if (fetch.streams.size() > 16 || ps.resources.images.size() != ps.texture_slots.size() ||
                 ps.resources.samplers.size() > 8)
                 fail("indexed_resource_count");
-            auto state = mesh ? indexed_mesh_raster(draw,layered.plan.width,layered.plan.height) :
-                indexed_raster(draw,surface->width,surface->height);
+            std::optional<std::array<IndexedRaster,2>> pair_state;
+            if (dual) pair_state = indexed_dual_raster(draw,indexed_dual_targets(draw,current));
+            const auto state = mesh ? indexed_mesh_raster(draw,layered.plan.width,layered.plan.height) :
+                dual ? pair_state->front() : indexed_raster(draw,surface->width,surface->height);
             std::vector<id<MTLTexture>> textures;
             std::vector<id<MTLSamplerState>> samplers;
             std::array<std::optional<bool>,8> mip_usage{};
@@ -3307,6 +3332,10 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 desc.fragmentFunction = ps.function;
                 desc.colorAttachments[0].pixelFormat = output.pixelFormat;
                 configure_blend(desc.colorAttachments[0], *state.raster.blend_equations);
+                if (dual) {
+                    desc.colorAttachments[1].pixelFormat = second.pixelFormat;
+                    configure_blend(desc.colorAttachments[1], *pair_state->back().raster.blend_equations);
+                }
                 if (state.write_mask == 1)
                     desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
                 else if (state.write_mask == 3)
@@ -3413,6 +3442,14 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             colors.insert({value[0] & mask,value[1] & UINT32_MAX});
         }
         auto writes = indexed_writeback(target,pixels);
+        // Both color planes and their DCC keys stay local until the queue
+        // validates every output. Only the primary contributes RGB stats.
+        if (dual) {
+            std::vector<uint8_t> other(secondary->linear.size());
+            [second getBytes:other.data() bytesPerRow:secondary->width*secondary->pixel_bytes()
+                  fromRegion:MTLRegionMake2D(0,0,secondary->width,secondary->height) mipmapLevel:0];
+            for (auto& plane : indexed_writeback(*secondary,other)) writes.push_back(std::move(plane));
+        }
         if (present) retain_indexed_texture(*display,target.address,output);
         return {std::move(writes),changed,colors.size()};
     }
