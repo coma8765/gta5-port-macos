@@ -82,7 +82,17 @@ class CheckedMemory final : public GuestMemory {
     Pages text_pages;
     std::unique_ptr<Pages> plain;
 
+    // Mapping bounds only. No return address, code or backing pointer
+    // survives the access. The caller supplies a checked nonempty range.
+    struct Bounds {
+        uint64_t begin{}, end{};
+        bool contains(uint64_t address, uint64_t width) const {
+            return address >= begin && address < end && width <= end - address;
+        }
+    };
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    struct ReturnRanges { Bounds stack, target; };
+    std::unique_ptr<ReturnRanges> return_ranges;
     CheckedEngine* host_spans{};
     CopyResult prepare_guest_store(uint64_t address, size_t size) const;
     mutable HostSpanStats span_stats;
@@ -119,6 +129,7 @@ class CheckedMemory final : public GuestMemory {
         return &recent;
     }
     void clear_grants() {
+        if (return_ranges) *return_ranges = {};
         cpu_grant = {};
         gpu_grant = {};
         if (span_pages) span_pages->fill({});
@@ -171,18 +182,24 @@ public:
     }
 
     // Exclude executable pages and partial mappings with tail hooks.
-    bool ordinary_data(uint64_t address, size_t size, bool writable) const {
+    bool ordinary_data(uint64_t address, size_t size, bool writable, Bounds* read = nullptr) const {
+        if (!writable && read && read->contains(address, size)) return true;
         const auto it = mappings.upper_bound(address);
-        return it != mappings.end() && it->first % page_size == 0 &&
+        const bool valid = it != mappings.end() && it->first % page_size == 0 &&
                it->second.start <= address && size <= it->first - address &&
                (it->second.flags == 6 || (!writable && it->second.flags == 4));
+        if (valid && read) *read = {it->second.start, it->first};
+        return valid;
     }
 
 #if defined(PS5_NATIVE_CHECKED_RET) || defined(PS5_ARM_NATIVE_HEADER)
-    bool immutable_exec_range(uint64_t pc, uint64_t bytes) const {
+    bool immutable_exec_range(uint64_t pc, uint64_t bytes, Bounds* range = nullptr) const {
+        if (range && range->contains(pc, bytes)) return true;
         const auto it = mappings.upper_bound(pc);
-        return it != mappings.end() && it->second.start <= pc &&
+        const bool valid = it != mappings.end() && it->second.start <= pc &&
                bytes <= it->first - pc && (it->second.flags & 3) == 1;
+        if (valid && range) *range = {it->second.start, it->first};
+        return valid;
     }
 #endif
 
@@ -461,7 +478,7 @@ protected:
 #endif
     uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
 #ifdef PS5_ARM_NATIVE_READ_STATS
-    uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
+    uint64_t text_reads{}, deferred_text_reads{}, backend_reads{}, return_reads{};
 #endif
 #endif
     FexExecutor* executor{};
@@ -1594,14 +1611,35 @@ public:
             rsp <= (tail_end & ~uint64_t{4095}) + 4095)
             return decline_ret("tail");
         if (gpu_failure || pending_access(rsp, 8)) return decline_ret("gpu");
-        if (!checked.ordinary_data(rsp, 8, false)) return decline_ret("stack_mapping");
+        CheckedMemory::Bounds *stack = nullptr, *target = nullptr;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE) && defined(PS5_NATIVE_RESIDENT_DISPATCH)
+        if (checked.return_ranges && resident == t.saved.get() && (!retire || checked_gpu_pages)) {
+            stack = &checked.return_ranges->stack;
+            target = &checked.return_ranges->target;
+        }
+#endif
+        if (!checked.ordinary_data(rsp, 8, false, stack)) return decline_ret("stack_mapping");
         // Unicorn's next TB may translate ahead of its first stop hook.
-        if (!checked.immutable_exec_range(stop, 4096 + 15)) return decline_ret("target_mapping");
+        if (!checked.immutable_exec_range(stop, 4096 + 15, target)) return decline_ret("target_mapping");
         const auto* opcode = checked.immutable_text(engine.get(), pc);
         if (!opcode || *opcode != 0xc3) return decline_ret("opcode");
         uint64_t word{};
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
-        const bool read = resident == t.saved.get()
+        bool read = false;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        // Reread after handler writes. The unchanged checked commit below
+        // independently requires flat 64-bit mode and the exact saved RIP/RSP.
+        if (stack) {
+            if (const auto* p = shared_memory->ordinary_read(rsp, 8)) {
+                std::memcpy(&word, p, sizeof(word));
+                read = true;
+#ifdef PS5_ARM_NATIVE_READ_STATS
+                ++return_reads;
+#endif
+            }
+        }
+#endif
+        if (!read) read = resident == t.saved.get()
             ? uc_x86_read_resident_stack_word(engine.get(), rsp, &word)
             : uc_mem_read(engine.get(), rsp, &word, sizeof(word)) == UC_ERR_OK;
 #else
@@ -2016,6 +2054,11 @@ public:
 protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
     void enable_host_spans() {
+#if defined(PS5_NATIVE_CHECKED_RET) && defined(PS5_NATIVE_RESIDENT_DISPATCH)
+        const char* ret = use_hosts ? std::getenv("PS5_EXPERIMENT_ARM_CHECKED_RET") : nullptr;
+        if (ret && std::string_view(ret) == "1")
+            checked.return_ranges = std::make_unique<CheckedMemory::ReturnRanges>();
+#endif
         const auto* option = use_hosts ? std::getenv("PS5_EXPERIMENT_ARM_HOST_SPANS") : nullptr;
         const std::string_view mode = option ? option : "";
         if (mode == "pages") checked.span_pages = std::make_unique<CheckedMemory::GrantPages>();
@@ -2298,6 +2341,7 @@ public:
     arm_native::Stats thread_stats() const { return stats; }
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_read_hits() const { return text_reads; }
+    uint64_t direct_return_reads() const { return return_reads; }
     uint64_t span_hits() const { return host_span_hits(); }
     uint64_t span_writes() const { return host_span_writes(); }
 #endif
@@ -2512,6 +2556,9 @@ bool arm_native_active(const Engine& engine) {
 #ifdef PS5_ARM_NATIVE_READ_STATS
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
     return dynamic_cast<const FexEngine&>(engine).text_read_hits();
+}
+uint64_t direct_return_reads_for_test(const Engine& engine) {
+    return dynamic_cast<const FexEngine&>(engine).direct_return_reads();
 }
 
 uint64_t host_span_hits_for_test(const Engine& engine) {
