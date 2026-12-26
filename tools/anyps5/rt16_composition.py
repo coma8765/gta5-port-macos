@@ -8,6 +8,7 @@ import tempfile
 from frame_manifest import is_digest, require, sha
 from metal_pack import (METAL_STANDARD, constant_storage_address_space,
                         inline_precise_arithmetic, readonly_fragment_modules)
+from metal_regions import optimize as optimize_regions
 
 
 def checked(root, path, digest):
@@ -41,7 +42,7 @@ def checked_fragment(pack, row):
     return key, module, source, abi
 
 
-def prepare(frame):
+def prepare(frame, *, scalar_regions=False):
     pack = frame / "pack"
     manifest = json.loads((pack / "pack.json").read_bytes())
     key, module, source, abi = checked_fragment(pack, manifest["draws"][-1])
@@ -54,17 +55,32 @@ def prepare(frame):
     require(module in readonly_fragment_modules({"draws": uses}, frame / "export"),
             "composition requires read-only storage")
     source = constant_storage_address_space(inline_precise_arithmetic(source), abi)
+    if scalar_regions:
+        candidate = optimize_regions(source)
+        require(candidate != source, "no new guarded scalar region in terminal fragment")
+        require(candidate.count(".sample(") == source.count(".sample(") > 0,
+                "terminal sample count changed")
+        source = candidate
     return key, module, source
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ("frame", "tools", "output"):
         parser.add_argument(name, type=Path)
-    args = parser.parse_args()
-    key, module, source = prepare(args.frame)
+    parser.add_argument("--scalar-regions", action="store_true",
+                        help="Try the pack builder's guarded FP32 pass in a separate sidecar directory")
+    args = parser.parse_args(argv)
+    key, module, source = prepare(args.frame, scalar_regions=args.scalar_regions)
+    # Both variants use the same ABI and lookup key. Keep their roots disjoint
+    # so regenerating one cannot silently replace the other.
     args.output.mkdir(parents=True, exist_ok=True)
+    marker = args.output / ".rt16-scalar-regions"
+    if args.scalar_regions and not marker.exists():
+        require(not any(args.output.iterdir()), "scalar regions require a separate empty directory")
+        marker.touch(exist_ok=False)
     with tempfile.TemporaryDirectory(dir=args.output) as directory:
+        require(marker.exists() == args.scalar_regions, "output reserved for scalar regions")
         tmp = Path(directory)
         msl, air, lib = (tmp / ("fragment." + ext) for ext in ("metal", "air", "metallib"))
         msl.write_text(source)

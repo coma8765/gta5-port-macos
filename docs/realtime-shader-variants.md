@@ -37,6 +37,29 @@ the frame range and compare the output, GPU time, worker time and actual
 completion intervals. The 1,803-frame SSH script stops before the later
 gameplay window. Do not use opening performance as a gameplay estimate.
 
+## Guarded arithmetic on the terminal draw
+
+To compare the existing composition shader with the pack builder's guarded
+FP32 pass, generate two private libraries from the same trusted frame.
+
+```sh
+python3 tools/anyps5/rt16_composition.py "$FRAME" "$METAL_TOOLS" "$CONTROL"
+python3 tools/anyps5/rt16_composition.py "$FRAME" "$METAL_TOOLS" "$TRIAL" --scalar-regions
+```
+
+Use separate directories. The trial directory must start empty or be new.
+Keep its `.rt16-scalar-regions` marker so the generator can prevent accidental
+mixing. Both variants have identical runtime lookup keys. The generator
+rejects an unchanged shader, including an already optimized fragment.
+The guards keep the original scalar code for unsupported values and leave
+texture reads outside the guarded branches. Compiler flags stay the same.
+
+Enable `PS5_RT_RENDER_16MS=1` and `PS5_RT_COMPOSITION_OPT=1` for **both**
+runs. Set `PS5_RT_COMPOSITION_LIBRARY` to the corresponding directory and
+restart between runs. Verify equal terminal activation, full RGBA and
+attachment bytes before timing. Measure completion latency and spacing
+separately. Extra branches and code size can make the candidate slower.
+
 ## Persistent replay pipeline archives
 
 The worker and offline ordered replay reuse pipeline states per immutable Metal library and
