@@ -1110,6 +1110,33 @@ int main() try {
                 else check(!present(texture));
             }
         }
+        {
+            std::array<uint8_t,65536> volume{};
+            volume.front() = 0x21;
+            volume.back() = 0x82;
+            write(texture,volume);
+            auto table = extended;
+            const std::array<uint32_t,8> linear{texture>>8,0xc3800000,0x3c003,0xa0000f2e,15,0x700000,0,0};
+            std::ranges::copy(linear,table.begin());
+            write(eud,table);
+            check(observe(0,30u<<1,0).empty());
+            exact(texture,volume);
+            check(observe(0,29u<<1,0).empty() && !present(texture));
+            table[6] = 1;
+            write(eud,table);
+            const auto missing = observe(0,30u<<1,0);
+            check(missing.size() == 1 && missing.front().address == texture && !present(texture));
+            for (uint32_t count : {11u,12u}) {
+                second = make({0xc0047600,8,pc>>8,0,0,count<<1,
+                               0xc0087600,0x10,texture>>8,0xc3800000,0x3c003,0xa0000f2e,15,0x700000,0,0,
+                               0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                               0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                const auto result = capture_resources(*engine,mappings,second,registry);
+                check(result.missing.empty() && result.overflow.empty());
+                if (count == 12) exact(texture,volume);
+                else check(!present(texture));
+            }
+        }
         constexpr uint32_t eud_keys = base+0x60000;
         auto observe_image = [&](uint32_t format, uint32_t control, bool dcc) {
             extended[0] = texture>>8;

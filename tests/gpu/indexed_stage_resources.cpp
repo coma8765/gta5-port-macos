@@ -314,6 +314,47 @@ void sampled_unit_volume() {
     reject(shifted,memory,"invalid_unit_bgra_volume_base");
 }
 
+void sampled_linear_bgra_volume() {
+    constexpr Address address = 0x133456700100ull;
+    const std::array<Word,8> d{Word(address>>8),(3u<<30)|(56u<<20)|Word(address>>40),
+                               (15u<<14)|3,0xa0000f2e,15,0x700000,0,0};
+    std::vector<uint8_t> bytes(65536,0xcc), expected;
+    for (uint8_t z=0; z<16; ++z)
+        for (uint8_t y=0; y<16; ++y)
+            for (uint8_t x=0; x<16; ++x) {
+                const std::array<uint8_t,4> texel{x,y,z,241};
+                std::ranges::copy(texel,bytes.begin()+4096*z+256*y+4*x);
+                expected.insert(expected.end(),{z,y,x,241});
+            }
+    const std::array memory{Snapshot{address,bytes}};
+    const auto sample = indexed_sampled_volume(d,memory);
+    check(sample.width == 16 && sample.height == 16 && sample.depth == 16 &&
+          sample.format == IndexedSampledVolume::Format::rgba8_unorm &&
+          sample.row_bytes() == 64 && sample.linear == expected);
+    auto reject = [&](auto image, auto snapshots, std::string_view why) {
+        try { (void)indexed_sampled_volume(image,snapshots); }
+        catch (const Error& e) { check(e.reason == why); return; }
+        throw std::runtime_error("accepted invalid linear volume");
+    };
+    reject(d,std::array{Snapshot{address,std::span(bytes).first(65535)}},"missing_range");
+    reject(d,std::array{memory[0],Snapshot{address+4096,std::span(bytes).first(4)}},"overlapping_snapshot");
+    for (auto [index,bit] : std::array<std::pair<int,Word>,7>{{
+             {1,1u<<20},{2,1u<<12},{4,1u<<13},{5,1},{6,1},{7,1},{4,1u<<11}}}) {
+        auto bad = d;
+        bad[index] ^= bit;
+        reject(bad,memory,"unsupported_linear_bgra_volume");
+    }
+    auto big = d;
+    big[2] = (2047u<<14)|511;
+    reject(big,memory,"unsupported_linear_bgra_volume");
+    auto wide = d;
+    wide[1] &= 0x3fffffffu;
+    wide[2] = (1u<<14)|16; // 65 x 2 x 3, two 256-byte pitch units.
+    wide[4] = 2;
+    const auto view = indexed_bgra_volume(wide);
+    check(view.width == 65 && view.pitch == 512 && view.storage.bytes == 3072);
+}
+
 void sampled_r16_volume() {
     // Eight padded 32^3 blocks. Write independent coordinates from the
     // two-byte thick equation, including one active texel in the last block.
@@ -585,6 +626,7 @@ int main() {
     volume_binding();
     volume_bytes();
     sampled_unit_volume();
+    sampled_linear_bgra_volume();
     sampled_r16_volume();
     sampled_thin_r16_volume();
     extended_sampling();

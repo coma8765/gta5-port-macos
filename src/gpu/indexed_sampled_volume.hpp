@@ -32,6 +32,35 @@ inline BufferRange indexed_unit_bgra_volume(std::span<const Word,8> d) {
     return {base,4096};
 }
 
+struct IndexedBgraVolume {
+    BufferRange storage;
+    Word width, height, depth, pitch;
+};
+
+inline bool indexed_bgra_volume_control(Word control) {
+    return control == 0xa0500f2e || control == 0xa0000f2e;
+}
+
+inline IndexedBgraVolume indexed_bgra_volume(std::span<const Word,8> d) {
+    if (d[3] == 0xa0500f2e) return {indexed_unit_bgra_volume(d),1,1,1,4};
+    // AnyPS5 7251c7a8 TextureTiling.cpp ComputeThickLayout, linear branch.
+    // A single mip has 256-byte rows (rounded up) and one slice per slab.
+    if ((d[1] & ~0xc00000ffu) != (56u << 20) || (d[2] & ~0x0fffcfffu) ||
+        d[3] != 0xa0000f2e || d[4] > 0x1fff || d[5] != 0x700000 || d[6] || d[7])
+        throw Error{"unsupported_linear_bgra_volume",0};
+    const Address base = (Address(d[0]) << 8) | (Address(d[1] & 255) << 40);
+    const Word width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);
+    const Word height = 1 + (d[2] >> 14);
+    const Word depth = 1 + d[4];
+    const Word pitch = ((width + 63) / 64) * 256;
+    const auto bytes = std::size_t(pitch) * height * depth;
+    if (width > 2048 || height > 2048 || depth > 2048 || bytes > indexed_range_payload_limit)
+        throw Error{"unsupported_linear_bgra_volume",0};
+    if (!base) throw Error{"invalid_linear_bgra_volume_base",0,base,bytes,"resource"};
+    check_resource_range(base,bytes);
+    return {{base,bytes},width,height,depth,pitch};
+}
+
 // AnyPS5 7251c7a8 TextureDetile.comp equationOffset, thin R64KBX
 // equation 27 for eight-byte texels. guest_surface_offset handles the
 // absolute XY bits. Z0..3 additionally XOR address bits 11..8.
@@ -98,11 +127,23 @@ inline IndexedSampledVolume indexed_sampled_volume(std::span<const Word,8> d,
                 }
         return out;
     };
-    if (d[3] == 0xa0500f2e) {
-        const auto tile = indexed_unit_bgra_volume(d);
-        const auto bytes = resource_range(tile.address,tile.bytes,memory);
+    if (indexed_bgra_volume_control(d[3])) {
+        const auto v = indexed_bgra_volume(d);
+        const auto bytes = resource_range(v.storage.address,v.storage.bytes,memory);
+        IndexedSampledVolume out{v.width,v.height,v.depth,{},IndexedSampledVolume::Format::rgba8_unorm};
+        out.linear.resize(out.row_bytes()*v.height*v.depth);
         // Format 56 stores RGBA8_UNORM. Apply the Z,Y,X,W selectors once.
-        return {1,1,1,{bytes[2],bytes[1],bytes[0],bytes[3]},IndexedSampledVolume::Format::rgba8_unorm};
+        for (size_t row = 0; row < size_t(v.height)*v.depth; ++row) {
+            const auto* src = bytes.data()+row*v.pitch;
+            auto* dst = out.linear.data()+row*out.row_bytes();
+            for (Word x = 0; x < v.width; ++x, src += 4, dst += 4) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
+        }
+        return out;
     }
     if (d[3] == 0xa0900204) return r16(scoped_sampled_volume_layout(d));
     if (d[3] == 0xa1b00204) return r16(indexed_r16_volume(d));
