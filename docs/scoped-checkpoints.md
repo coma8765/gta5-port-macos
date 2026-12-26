@@ -380,7 +380,7 @@ A session can load a checkpoint before attaching this input. External
 input cannot be replayed during a failure retry or serialized, so the
 launcher rejects all checkpoint saves with a live channel.
 
-### One D-pad tap after restore
+### One D-pad or Cross tap after restore
 
 From the repository root, `sh tools/test_scoped_pad_tap.sh` builds the
 standalone driver and checks it against a synthetic reader. For example,
@@ -391,7 +391,7 @@ build-pad-test/scoped_pad_tap down 3 build/ps5_live "$GAME" --execute-scoped \
   --pad-stdin --checkpoint-load "$STATE/startup.ps5state"
 ```
 
-Choose `up`, `down`, `left` or `right` and a one-based press poll from 1
+Choose `up`, `down`, `left`, `right` or `confirm` (alias `cross`) and a one-based press poll from 1
 through 31. The driver preloads the shared channel before replacing itself
 with the launcher. In this example polls 1 and 2 are neutral, poll 3 is
 Down, and poll 4 and all later polls are neutral. The release must fit
@@ -416,13 +416,15 @@ done
 `--observe-pad-deliveries` requires `--pad-stdin` and explicitly enables
 private stderr diagnostics for the first 32 successful connected writes
 of this invocation. Each line gives the one-based `pad_delivery` ordinal,
-the decimal D-pad mask `directions` (Up 16, Right 32, Down 64, Left 128)
-and the cumulative `indexed_flips` at delivery. Check that delivery 3 has
+the decimal D-pad mask `directions` (Up 16, Right 32, Down 64, Left 128),
+the cumulative `indexed_flips` at delivery and the Cross bit `confirm`.
+For `confirm 3`, expect `confirm=1` on delivery 3 and `confirm=0` on delivery 4.
+For the Down example, check that delivery 3 has
 mask 64 for Down and 0 for the control, and delivery 4 has mask 0 for both.
 
 `--capture-after-pad-poll N` (1 through 32) requires `--capture-varied-flip`.
 It checks only newly retired flips after at least N successful connected
-writes and while the most recently delivered D-pad mask is zero. It also
+writes and while the most recently delivered D-pad mask and Cross bit are zero. It also
 works with the default neutral controller. It neither enables logging nor
 polls the controller itself. The usual execution limits apply even if the
 guest never polls. Compare the two captures visually for an actual selection

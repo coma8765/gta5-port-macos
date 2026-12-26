@@ -19,6 +19,7 @@ static bool prepare(int argc, char** argv, unsigned& poll, uint16_t& key) {
     else if (direction == "down") key = 0x7d;
     else if (direction == "left") key = 0x7b;
     else if (direction == "right") key = 0x7c;
+    else if (direction == "confirm" || direction == "cross") key = 0x31; // Space
     else if (direction == "neutral") key = 0;
     else return false;
     const auto end = number.data() + number.size();
@@ -31,7 +32,7 @@ int main(int argc, char** argv) {
     unsigned poll{};
     uint16_t key{};
     if (!prepare(argc, argv, poll, key)) {
-        std::fprintf(stderr, "usage: scoped_pad_tap up|down|left|right|neutral POLL(1..%zu) PATH_TO_PS5_LIVE "
+        std::fprintf(stderr, "usage: scoped_pad_tap up|down|left|right|confirm|cross|neutral POLL(1..%zu) PATH_TO_PS5_LIVE "
                      "IMAGE --execute-scoped --pad-stdin --checkpoint-load FILE [options]\n",
                      PadChannel::capacity - 3);
         return 2;

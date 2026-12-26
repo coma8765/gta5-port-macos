@@ -18,6 +18,9 @@ tap up 2 16
 tap neutral 2 0
 tap left 15 128
 tap right 31 32 <&-
+tap confirm 2 16384
+tap cross 15 16384
+tap confirm 31 16384
 reject() {
     direction=$1 poll=$2
     shift 2

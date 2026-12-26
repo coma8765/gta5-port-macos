@@ -60,13 +60,20 @@ int main(int argc, char** argv) {
         if (i % 2) assert(call(services::pad_read_nid) == 1);
         else assert(call(state) == 0);
         assert(out.buttons == (i == press ? expected : 0));
-        assert(delivery.ordinal == i && delivery.directions == out.buttons);
+        assert(delivery.ordinal == i && delivery.directions == (out.buttons & 0xf0u));
+        assert(delivery.confirm == bool(out.buttons & 0x4000u));
         assert(options.pad_capture_ready(delivery) == (i >= press + 1));
         if (i <= 32)
-            expected_trace << "pad_delivery=" << i << " directions=" << out.buttons << " indexed_flips=7\n";
+            expected_trace << "pad_delivery=" << i << " directions=" << (out.buttons & 0xf0u)
+                           << " indexed_flips=7 confirm=" << unsigned(bool(out.buttons & 0x4000u)) << '\n';
     }
     assert(trace.str() == expected_trace.str() && silent.str().empty());
     pad.bind([] { return services::Pad::Input{.buttons = 0x4040}; });
-    assert(call(state) == 0 && out.buttons == 0x4040 && delivery.directions == 0x40);
+    assert(call(state) == 0 && out.buttons == 0x4040 && delivery.directions == 0x40 && delivery.confirm);
     assert(!options.pad_capture_ready(delivery));
+    pad.bind([] { return services::Pad::Input{.buttons = 0x4000}; });
+    assert(call(state) == 0 && !delivery.directions && delivery.confirm && !options.pad_capture_ready(delivery));
+    pad.bind([] { return services::Pad::Input{}; });
+    assert(call(state) == 0 && !delivery.confirm && options.pad_capture_ready(delivery));
+    assert(trace.str() == expected_trace.str() && silent.str().empty());
 }

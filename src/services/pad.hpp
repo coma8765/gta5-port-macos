@@ -129,6 +129,7 @@ public:
     struct Delivery {
         uint64_t ordinal{};
         uint32_t directions{};
+        bool confirm{};
     };
 
     // scePadRead returns a record count. The 120-byte PadData layout
@@ -172,6 +173,7 @@ public:
         if (written && active && delivery) {
             ++delivery->ordinal;
             delivery->directions = input.buttons & 0xf0u;
+            delivery->confirm = (input.buttons & 0x4000u) != 0;
         }
         if (active && retry && source_) {
             if (written) retry->reset();
