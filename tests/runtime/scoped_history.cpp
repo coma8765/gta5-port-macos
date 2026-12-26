@@ -334,6 +334,17 @@ int main() try {
     Fixture fixture;
     legacy(fixture);
     roundtrip(fixture);
+    {
+        ScopedRegisterHistory history(true,true);
+        fixture.submit(history,1,{0xc0017600,8,0x1234,0xc0031068,3,0,0,0});
+        history.retire();
+        fixture.submit(history,2,{0xc0011068,2,0});
+        try { history.check_depth_entry(); return 1; }
+        catch (const gpu::Error& e) { check(std::string_view(e.reason) == "unproven_depth_shader_state"); }
+        history.retire();
+        fixture.submit(history,3);
+        history.check_depth_entry(); // PS alone does not imply a nested context.
+    }
     branches(fixture);
     conditional_indirect(fixture);
     for (bool pop : {true,false}) {

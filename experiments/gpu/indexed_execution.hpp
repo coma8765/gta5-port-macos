@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/indexed_segments.hpp"
 
 #include "compiled_artifact.hpp"
 #include "indexed_grid.hpp"
@@ -16,7 +17,7 @@ struct IndexedExecution {
 // submission. A new version becomes visible only after a global acquire.
 // Queue-label effects and presentation are separate submitter obligations.
 inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
-                                               auto&& render) {
+                                               auto&& render, const IndexedSegments* plan = nullptr) {
     IndexedExecution out;
     std::vector<Snapshot> memory;
     for (const auto& resource : input.resources) memory.push_back({resource.address,resource.bytes});
@@ -34,11 +35,18 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         });
     }
     const auto packets = inspect({input.commands.words,memory}, RegisterTables::indexed);
+    // Only the live queue owner can establish inherited graphics state.
+    // An offline capture alone cannot authorize an inline depth call.
+    if (std::ranges::any_of(packets, [](const auto& packet) { return packet.opcode == 0x20; }) &&
+        (!plan || plan->segments.size() != 1 || &plan->segments.front().queue != &queue ||
+         plan->guard_inputs.empty()))
+        throw Error{"missing_indexed_guard_proof",0};
     size_t budget = 128u << 20;
     auto stage = [&](Resource result, size_t offset) {
         const auto size = result.bytes.size();
         if (!size || size > budget) throw Error{"indexed_working_set_limit",offset};
         budget -= size;
+        if (plan) plan->check_guard_write(result.address,size,offset);
         // The reducer already read all tables from the initial snapshots.
         for (const auto& packet : packets) {
             if (packet.pairs.empty()) continue;
@@ -114,12 +122,13 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
 // The same queue owner and artifact identity rules apply to offline and
 // paused live execution. Legacy single pairs use no stream position.
 inline IndexedExecution replay_indexed_passes(const SubmissionCapture& input, const IndexedQueue& queue,
-        std::span<const uint8_t> identity, const std::filesystem::path& pack, bool extended) {
+        std::span<const uint8_t> identity, const std::filesystem::path& pack, bool extended,
+        const IndexedSegments* plan = nullptr) {
     return execute_indexed_passes(input, queue, [&](auto batch, auto current) {
         if (extended) return replay_indexed_batch(input,identity,batch,current,pack.c_str());
         if (batch.size() != 1) throw Error{"missing_indexed_stream_position",batch.front().draw->indices.draw_offset};
         const auto pair = pack / ("pair"+std::to_string(batch.front().ordinal));
         return replay_indexed_draw(input,identity,*batch.front().draw,current,pair.c_str());
-    });
+    },plan);
 }
 }

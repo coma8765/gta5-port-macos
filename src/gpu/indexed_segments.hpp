@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/buffer_view.hpp"
 #include "gpu/conditional_indirect.hpp"
+#include "gpu/depth_pass.hpp"
 #include "gpu/indexed_queue.hpp"
 #include "gpu/predicated_jump.hpp"
 #include "gpu/submission.hpp"
@@ -25,13 +26,31 @@ struct IndexedSegments {
     // Only permitted immediately before a flip. Execution still has to
     // sample this predicate and handle its child before presenting.
     std::optional<PredicatedJump> before_flip;
+    // Inline calls are speculative until queue history and all writes have
+    // been checked. A scratch or output alias invalidates the whole plan.
+    std::vector<BufferRange> guard_inputs;
+    std::vector<std::pair<size_t,std::shared_ptr<const RegisterFile>>> depth_entries;
+    std::shared_ptr<const RegisterFile> final_state;
+
+    void check_guard_write(Address a, size_t n, size_t offset) const {
+        for (const auto& r : guard_inputs)
+            if (a < r.address ? r.address - a < n : a - r.address < r.bytes)
+                throw Error{"indexed_guard_alias",offset,a,n};
+    }
 };
 
 inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
     IndexedSegments plan;
     CommandReducer reducer;
     size_t total = 0, expansion = max_submission_words, vertices = generic_vertex_budget;
-    size_t before_wait = 0;
+    size_t before_wait = 0, call_words = 0;
+    auto protect = [&](Address address, size_t size) {
+        check_resource_range(address,size);
+        if (address < base ? base-address < size : address-base < input.words.size_bytes())
+            throw Error{"indexed_guard_alias",0,address,size};
+        plan.guard_inputs.push_back({address,size});
+        return resource_range(address,size,input.snapshots);
+    };
     std::vector<Word> child;
     std::vector<std::pair<Address,size_t>> tables;
     auto overlaps = [](Address a, size_t n, Address b, size_t m) {
@@ -106,12 +125,41 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
                 before_wait = plan.draws;
             } else if (h == 0xc0022000) {
                 flush(i);
-                if (words.size()-i <= 12 || words[i+12] != 0xc004105c)
-                    throw Error{"unsupported_indexed_predicate",total+i};
+                if (words.size()-i < 12) throw Error{"unsupported_indexed_predicate",total+i};
+                PredicatedJump jump;
                 try {
-                    plan.before_flip = decode_predicated_jump(words.subspan(i,12));
+                    jump = decode_predicated_jump(words.subspan(i,12));
                 } catch (const std::runtime_error&) {
                     throw Error{"unsupported_indexed_predicate",total+i};
+                }
+                if (words.size()-i > 12 && words[i+12] == 0xc004105c) {
+                    plan.before_flip = jump;
+                } else {
+                    if (total || plan.wait || jump.count > max_submission_words-input.words.size()-call_words ||
+                        plan.guard_inputs.size() >= 128)
+                        throw Error{"unsupported_indexed_predicate",total+i};
+                    call_words += jump.count;
+                    const auto predicate = protect(jump.predicate,8);
+                    if (std::ranges::any_of(predicate, [](auto b) { return b != 0; })) {
+                        if (register_value(reducer.register_state(),0x2c08) ||
+                            register_value(reducer.register_state(),0x2c09))
+                            throw Error{"unproven_depth_shader_state",i};
+                        const auto bytes = protect(jump.child,jump.count*4);
+                        std::vector<Word> body(jump.count);
+                        std::memcpy(body.data(),bytes.data(),bytes.size());
+                        const Submission call{body,input.snapshots};
+                        for (const auto& packet : depth_pass_packets(call)) {
+                            if (packet.pairs.empty()) continue;
+                            if (packet.pairs.size() > expansion) throw Error{"table_limit",i};
+                            expansion -= packet.pairs.size();
+                            protect(packet.address,packet.pairs.size()*4);
+                            // CX is restored on return. NUM_INSTANCES is
+                            // explicit in every subsequent indexed packet.
+                            if (packet.opcode == 0x63 || packet.opcode == 0x64)
+                                reducer.reduce({call.words.subspan(packet.offset,5),input.snapshots});
+                        }
+                        plan.depth_entries.emplace_back(i,reducer.register_state());
+                    }
                 }
                 start = i += 12;
                 continue;
@@ -150,6 +198,15 @@ inline IndexedSegments plan_indexed_segments(Submission input, Address base) {
         for (const auto& segment : plan.segments)
             if (overlaps(address,size,segment.address,segment.words*4))
                 throw Error{"sync_table_alias",segment.offset,address,size};
+    if (!plan.guard_inputs.empty()) {
+        if (plan.wait || plan.flip || plan.segments.size() != 1)
+            throw Error{"unsupported_indexed_predicate",0};
+        for (const auto& step : plan.segments.front().queue.steps)
+            if (auto sync = std::get_if<SyncStep>(&step);
+                sync && sync->kind == SyncStep::release && sync->address)
+                plan.check_guard_write(sync->address,8,sync->offset);
+    }
+    plan.final_state = reducer.register_state();
     return plan;
 }
 }

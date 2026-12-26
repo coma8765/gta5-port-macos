@@ -1,4 +1,8 @@
 #pragma once
+#include "gpu/indexed_segments.hpp"
+#include "gpu/shader/indexed_program.hpp"
+#include "gpu/shader/depth_export.hpp"
+#include "scoped_history.hpp"
 
 #include "../gpu/indexed_attachment.hpp"
 #include "../gpu/indexed_grid.hpp"
@@ -14,7 +18,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         const services::ScopedVm& vm, ScopedQueueRegisters& registers,
         const gpu::SubmissionCapture& capture, const gpu::IndexedQueue& queue,
         std::span<const gpu::Resource> writes, const std::set<gpu::Address>& programs,
-        uint64_t descriptor, auto&& clock_ticks) {
+        uint64_t descriptor, auto&& clock_ticks, const ScopedRegisterHistory* history = nullptr) {
     using gpu::Address;
     using gpu::Word;
     auto require = [](bool ok) {
@@ -48,8 +52,19 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         memory.push_back({r.address, r.bytes});
     }
     const gpu::Submission input{capture.commands.words, memory};
-    gpu::CommandReducer reducer;
-    const auto checked = reducer.reduce_indexed(input, capture.commands.address);
+    const auto reduced = gpu::plan_indexed_segments(input, capture.commands.address);
+    require(!reduced.flip && reduced.segments.size() == 1);
+    if (!reduced.depth_entries.empty()) {
+        require(history);
+        history->check_depth_entry();
+        for (const auto& [offset,state] : reduced.depth_entries) {
+            const auto bound = gpu::bind_indexed_program(capture.resources,gpu::IndexedProgramStage::primitive,
+                *gpu::register_value(state,0x2cc8),*gpu::register_value(state,0x2cc9),offset);
+            require(programs.contains(bound.header_address) && programs.contains(bound.code_address));
+            gpu::require_depth_exports(bound.instructions(),offset);
+        }
+    }
+    const auto& checked = reduced.segments.front().queue;
     require(checked.steps.size() == queue.steps.size());
     ScopedIndexedPlan plan;
     std::set<Address> labels;
@@ -162,6 +177,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(a-range->first < range->second && n <= range->second-(a-range->first) &&
                 !labels.contains(range->first) && !outputs.contains(range->first));
     };
+    for (const auto& r : reduced.guard_inputs) immutable(r.address,r.bytes);
     for (const auto& packet : gpu::inspect(input, gpu::RegisterTables::indexed))
         if (!packet.pairs.empty()) immutable(packet.address, packet.pairs.size()*4);
     for (const auto& step : checked.steps)
@@ -214,7 +230,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 throw std::runtime_error("stale_scoped_offscreen_snapshot");
         }
     auto next = registers;
-    const auto final = reducer.register_state();
+    const auto final = reduced.final_state;
     for (Word reg = 0; reg < 0x400; ++reg)
         if (const auto value = gpu::register_value(final, 0x2c00 + reg))
             (void)next.update(reg, std::span(&*value, 1));

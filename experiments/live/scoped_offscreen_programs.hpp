@@ -1,6 +1,8 @@
 #pragma once
 
 #include "gpu/shader/indexed_program.hpp"
+#include "gpu/shader/depth_export.hpp"
+#include "gpu/indexed_segments.hpp"
 #include "services/scoped_shader.hpp"
 
 #include <set>
@@ -10,7 +12,8 @@ namespace ps5::runtime::live_profile {
 // Repeated bindings may share this proof only within the same submission.
 inline std::set<gpu::Address> verify_scoped_offscreen_programs(cpu::Engine& engine, const services::ScopedShader& shaders,
                                              const gpu::SubmissionCapture& capture,
-                                             const gpu::IndexedQueue& queue, auto&& owned) {
+                                             const gpu::IndexedQueue& queue, auto&& owned,
+                                             const gpu::IndexedSegments* plan = nullptr) {
     using Stage = gpu::IndexedProgramStage;
     std::set<gpu::Address> allocations;
     std::set<services::Shader::ProgramPair> verified;
@@ -48,6 +51,12 @@ inline std::set<gpu::Address> verify_scoped_offscreen_programs(cpu::Engine& engi
         allocations.insert(bound.header_address);
         allocations.insert(bound.code_address);
     };
+    if (plan) for (const auto& [offset,state] : plan->depth_entries) {
+        verify(state,Stage::primitive,offset);
+        const auto code = gpu::bind_indexed_program(capture.resources,Stage::primitive,
+            *gpu::register_value(state,0x2cc8),*gpu::register_value(state,0x2cc9),offset);
+        gpu::require_depth_exports(code.instructions(),offset);
+    }
     for (const auto& step : queue.steps) {
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
             verify(draw->registers, Stage::primitive, draw->indices.draw_offset);

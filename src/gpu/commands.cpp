@@ -365,7 +365,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     // The indexed buffer store permits a stronger global acquire only
     // immediately after its partial flush. Keep this proof local to one
     // reduction, even when a queue inherits registers from a prior DCB.
-    enum class BufferLaunch { none, shader, users, grid, context, flushed };
+    enum class BufferLaunch { none, shader, users, image_users, grid, context, flushed };
     auto launch = BufferLaunch::none;
     // An indexed draw or scratch sequence validates several complete
     // packets together. Skip only the interiors of those checked spans.
@@ -439,7 +439,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (header == 0xc0031500) {
                 if (!w[0] || !w[1] || !w[2] || (w[3] != 0x41 && w[3] != 0x61))
                     throw Error{"unsupported_dispatch", p.offset};
-                if (previous == BufferLaunch::users && w[1] == 1 && w[2] == 1 && w[3] == 0x41)
+                if (((previous == BufferLaunch::users && w[1] == 1) ||
+                     previous == BufferLaunch::image_users) && w[2] == 1 && w[3] == 0x41)
                     launch = BufferLaunch::grid;
                 indexed->steps.emplace_back(GridStep{p.offset, w[0], w[1], w[2], w[3], current});
                 pending.reset();
@@ -451,6 +452,10 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 launch = BufferLaunch::shader;
             else if (previous == BufferLaunch::shader && header == 0xc0087600 && w[0] == 0x240)
                 launch = BufferLaunch::users;
+            // A 2D image grid supplies a T# plus four additional user
+            // words. Image binding and write extents are execution checks.
+            else if (previous == BufferLaunch::shader && header == 0xc00c7600 && w[0] == 0x240)
+                launch = BufferLaunch::image_users;
             // One validated CX table can restore graphics context without
             // changing SH bindings or issuing work between grid and flush.
             else if (previous == BufferLaunch::grid && header == 0xc0039f00 && p.address)

@@ -160,6 +160,16 @@ public:
         }
     }
 
+    // SH may be inherited. A caller using this check must establish
+    // PixelProgramSkipped and authenticate the export-only primitive.
+    void check_depth_entry() const {
+        if (!enabled || !pending) throw std::runtime_error("missing_offscreen_queue_history");
+        if (!retired) return;
+        for (const auto& path : retired->paths)
+            if (path.saved)
+                throw gpu::Error{"unproven_depth_shader_state",0};
+    }
+
     void check_defaults(const gpu::IndexedQueue& queue) const {
         if (!enabled || !pending) throw std::runtime_error("missing_offscreen_queue_history");
         if (!retired) return;

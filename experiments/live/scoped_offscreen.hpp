@@ -124,13 +124,14 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
     for (const auto& r : capture.resources) exclude_display(r.address,r.bytes.size());
     if (plan.segments.size() != 1) throw std::runtime_error("unsupported_indexed_offscreen_chain");
     const auto& queue = plan.segments.front().queue;
+    if (!plan.depth_entries.empty()) history.check_depth_entry();
     history.check_defaults(queue);
-    const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned);
+    const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned,&plan);
     if (!plan.draws) {
         if (!gpu::standalone_indexed_grid(queue)) throw std::runtime_error("unsupported_offscreen_compute");
     } else if (!std::filesystem::is_directory(path)) throw std::runtime_error("missing_indexed_shader_pack");
-    auto result = gpu::replay_indexed_passes(capture,queue,original,path,extended);
-    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks);
+    auto result = gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
+    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,&history);
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);
 }

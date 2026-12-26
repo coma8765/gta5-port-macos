@@ -286,6 +286,19 @@ void indexed_buffer_acquire() {
         reject(words);
     };
     mutate(0,0xc0039f00); // No fresh SH table, despite inherited SH values.
+    auto image = stream;
+    image[5] = 0xc00c7600;
+    image[17] = 3;
+    image.insert(image.begin()+15,{9,10,11,12});
+    image.insert(image.begin()+24,context.begin(),context.end());
+    auto image_queue = reducer.reduce_indexed({image,memory},base);
+    check(image_queue.steps.size() == 3 && std::get<GridStep>(image_queue.steps[0]).y == 3 &&
+          std::get<SyncStep>(image_queue.steps.back()).value == 0x103e0);
+    image[22] = 2;
+    reject(image);
+    image[22] = 1;
+    image[6] = 0x241;
+    reject(image);
     mutate(6,0x241);
     mutate(17,2);
     mutate(18,2);
