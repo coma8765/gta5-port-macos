@@ -6,7 +6,7 @@ using namespace spv;
 using Words = std::vector<uint32_t>;
 enum class Case { valid, lane, other_bit, branch, leaked_mask, store, wrong_value,
                   debug_before_phi, debug_between_phis, loop, wrong_scope,
-                  retest, unrelated, split, high_escape, split_varying, uniform, varying_index, varying_branch, writable,
+                  retest, unrelated, conjunction, different_mask, split, high_escape, split_varying, uniform, varying_index, varying_branch, writable, twin, unequal, varying_operand, relaxed,
                   combined, combined_escape, helper_store, stalled_counter, reversed_loop,
                   wrong_bound, nested_call, second_wrong_value, leaked_any, imported_helper };
 
@@ -25,15 +25,16 @@ Words fixture(Case c) {
     emit(OpCapability,{CapabilityGroupNonUniformBallot});
     if (c==Case::imported_helper) emit(OpCapability,{CapabilityLinkage});
     emit(OpMemoryModel,{AddressingModelLogical,MemoryModelGLSL450});
+    emit(OpEntryPoint,{ExecutionModelVertex,20,0x6e69616d,0,7,8,60});
+    emit(OpDecorate,{60,DecorationBuiltIn,BuiltInVertexIndex});
     if (uniform) {
-        emit(OpEntryPoint,{ExecutionModelVertex,20,0x6e69616d,0,7,8,60});
-        emit(OpDecorate,{60,DecorationBuiltIn,BuiltInVertexIndex});
         emit(OpDecorate,{61,DecorationArrayStride,4});
         emit(OpDecorate,{62,DecorationBlock});
         emit(OpMemberDecorate,{62,0,DecorationOffset,0});
         emit(OpDecorate,{65,DecorationDescriptorSet,0});
         emit(OpDecorate,{65,DecorationBinding,0});
-    } else emit(OpEntryPoint,{ExecutionModelVertex,20,0x6e69616d,0,7,8});
+    }
+    if (c==Case::relaxed) emit(OpDecorate,{84,DecorationRelaxedPrecision});
     emit(OpDecorate,{7,DecorationBuiltIn,BuiltInSubgroupLocalInvocationId});
     emit(OpDecorate,{8,DecorationLocation,0});
     if (c==Case::imported_helper)
@@ -53,8 +54,9 @@ Words fixture(Case c) {
     emit(OpConstant,{2,13,ScopeSubgroup});
     emit(OpConstantTrue,{3,14});
     emit(OpTypeFunction,{15,1});
+    emit(OpVariable,{5,60,StorageClassInput});
     if (uniform) {
-        emit(OpVariable,{5,60,StorageClassInput});
+        emit(OpTypeFloat,{76,32});
         emit(OpTypeRuntimeArray,{61,2});
         emit(OpTypeStruct,{62,61});
         emit(OpTypePointer,{63,StorageClassStorageBuffer,62});
@@ -71,9 +73,11 @@ Words fixture(Case c) {
     }
     emit(OpFunction,{1,20,FunctionControlMaskNone,15});
     emit(OpLabel,{21});
+    // Exercise masked-body validation with a genuine lane-varying
+    // predicate. Constant predicates may take the uniform route.
+    emit(OpLoad,{2,66,60});
     if (uniform) {
         // Uniformly bounds-checked buffer value with a zero fallback.
-        emit(OpLoad,{2,66,60});
         emit(OpArrayLength,{2,67,65,0});
         emit(OpULessThan,{3,68,c==Case::varying_branch?66u:9u,67});
         emit(OpSelectionMerge,{71,0});
@@ -87,8 +91,24 @@ Words fixture(Case c) {
         emit(OpBranch,{71});
         emit(OpLabel,{71});
         emit(OpPhi,{2,74,73,69,9,70});
-        emit(OpULessThan,{3,22,74,10});
-    } else emit(combined?OpUGreaterThan:OpULessThan,{3,22,9,10});
+        if (c>=Case::twin && c<=Case::relaxed) {
+            emit(OpULessThan,{3,77,66,10});
+            emit(OpSelectionMerge,{80,0});
+            emit(OpBranchConditional,{77,78,79});
+            emit(OpLabel,{78});
+            emit(OpBitcast,{76,81,74});
+            emit(OpBitcast,{76,82,9});
+            emit(OpFOrdLessThan,{3,83,81,82});
+            emit(OpBranch,{80});
+            emit(OpLabel,{79});
+            emit(OpBitcast,{76,84,c==Case::varying_operand?66u:74u});
+            emit(OpBitcast,{76,85,c==Case::unequal?10u:9u});
+            emit(OpFOrdLessThan,{3,86,84,85});
+            emit(OpBranch,{80});
+            emit(OpLabel,{80});
+            emit(OpPhi,{3,22,83,78,86,79});
+        } else emit(OpULessThan,{3,22,74,10});
+    } else emit(combined?OpUGreaterThan:OpULessThan,{3,22,66,10});
     emit(OpGroupNonUniformBallot,{4,100,c==Case::wrong_scope?10u:13u,22});
     emit(OpCompositeExtract,{2,101,100,0});
     emit(OpGroupNonUniformBallot,{4,102,13,14});
@@ -136,9 +156,18 @@ Words fixture(Case c) {
         emit(OpBitwiseAnd,{2,152,c==Case::unrelated?103u:101u,151});
         test(153,152);
     }
+    const bool conjunction=c==Case::conjunction || c==Case::different_mask;
+    if (conjunction) {
+        emit(OpSelectionMerge,{171,0});
+        emit(OpSwitch,{66,170});
+        emit(OpLabel,{170});
+        emit(OpBranch,{171});
+        emit(OpLabel,{171});
+        emit(OpLogicalAnd,{3,172,c==Case::different_mask?14u:110u,14});
+    }
     const bool debug=c==Case::debug_before_phi || c==Case::debug_between_phis;
     if (combined) emit(OpFunctionCall,{2,91,40});
-    emit(OpSelect,{2,25,c==Case::branch?14u:retest?159u:110u,combined?91u:10u,(c==Case::wrong_value || debug)?10u:9u});
+    emit(OpSelect,{2,25,c==Case::branch?14u:retest?159u:conjunction?172u:110u,combined?91u:10u,(c==Case::wrong_value || debug)?10u:9u});
     emit(OpBranch,{c==Case::loop?23u:24u});
     if (uniform) {
         emit(OpLabel,{75});
@@ -147,7 +176,7 @@ Words fixture(Case c) {
     emit(OpLabel,{24});
     if (c==Case::debug_between_phis) emit(OpPhi,{2,28,9,21,9,23});
     if (debug) emit(OpNoLine,{});
-    emit(OpPhi,{2,26,uniform?10u:9u,uniform?75u:split?86u:21u,25,23});
+    emit(OpPhi,{2,26,uniform?10u:9u,uniform?75u:split?86u:21u,25,conjunction?171u:23u});
     if (combined) {
         emit(OpLogicalAnd,{3,130,110,14});
         emit(OpLogicalNot,{3,131,130});
@@ -209,6 +238,7 @@ Words fixture(Case c) {
 int main() {
     for (auto c : {Case::lane,Case::other_bit,Case::branch,Case::leaked_mask,Case::store,
                    Case::wrong_value,Case::debug_before_phi,Case::debug_between_phis,
+                   Case::unequal,Case::varying_operand,Case::relaxed,Case::different_mask,
                    Case::unrelated,Case::high_escape,Case::split_varying,Case::varying_index,Case::varying_branch,Case::writable,
                    Case::loop,Case::wrong_scope,Case::combined_escape,Case::helper_store,
                    Case::stalled_counter,Case::reversed_loop,Case::wrong_bound,Case::nested_call,
@@ -222,12 +252,16 @@ int main() {
     if (!bridge::simplify_vertex_vote(words)) throw std::runtime_error("nested mask retest rejected");
     words=fixture(Case::uniform);
     if (!bridge::simplify_vertex_vote(words)) throw std::runtime_error("uniform branch rejected");
+    words=fixture(Case::twin);
+    if (!bridge::simplify_vertex_vote(words)) throw std::runtime_error("identical predicates rejected");
+    words=fixture(Case::conjunction);
+    if (!bridge::simplify_vertex_vote(words)) throw std::runtime_error("nested conjunction rejected");
     words=fixture(Case::split);
     if (!bridge::simplify_vertex_vote(words)) throw std::runtime_error("split mask rejected");
     bool inverted=false, merged=false;
     for (size_t i=5;i<words.size();i+=words[i]>>16) {
         const auto op=Op(words[i]&65535);
-        if (op==OpLoad || op==OpGroupNonUniformBallot || op==OpNot)
+        if ((op==OpLoad && words[i+3]==7) || op==OpGroupNonUniformBallot || op==OpNot)
             throw std::runtime_error("split mask survived");
         if (op==OpLogicalNot && words[i+2]==82) inverted=words[i+1]==3 && words[i+3]==22;
         if (op==OpPhi && words[i+2]==87)
@@ -240,7 +274,7 @@ int main() {
     unsigned copies=0;
     for (size_t i=5;i<words.size();i+=words[i]>>16) {
         auto op=Op(words[i]&65535);
-        if (op==OpLoad || op==OpGroupNonUniformBallot)
+        if ((op==OpLoad && words[i+3]==7) || op==OpGroupNonUniformBallot)
             throw std::runtime_error("lane read or vote survived");
         if (op==OpCopyObject) {
             const auto dst=words[i+2],src=words[i+3];
@@ -255,7 +289,7 @@ int main() {
     bool intersection=false, own=false, first=false, second=false;
     for (size_t i=5;i<words.size();i+=words[i]>>16) {
         const auto op=Op(words[i]&65535);
-        if (op==OpLoad || op==OpGroupNonUniformBallot)
+        if ((op==OpLoad && words[i+3]==7) || op==OpGroupNonUniformBallot)
             throw std::runtime_error("combined vote survived");
         if (op==OpLogicalAnd && words[i+2]==90)
             intersection=words[i+1]==3 && words[i+3]==22 && words[i+4]==14;

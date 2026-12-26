@@ -3,8 +3,10 @@
 #include "spirv.hpp"
 #include "GLSL.std.450.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -77,6 +79,7 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
             return glsl && a.size()>=6 && a[3]==glsl &&
                 (a[4]==GLSLstd450RoundEven || a[4]==GLSLstd450FAbs || a[4]==GLSLstd450Floor ||
                  a[4]==GLSLstd450Exp2 || a[4]==GLSLstd450Log2 || a[4]==GLSLstd450Fma ||
+                 a[4]==GLSLstd450Trunc || a[4]==GLSLstd450Sin || a[4]==GLSLstd450Cos ||
                  a[4]==GLSLstd450Fract || a[4]==GLSLstd450Sqrt ||
                  a[4]==GLSLstd450InverseSqrt || a[4]==GLSLstd450UMin || a[4]==GLSLstd450FindUMsb);
         case OpLabel: case OpPhi: case OpSelect: case OpSelectionMerge: case OpAccessChain: case OpArrayLength:
@@ -84,10 +87,11 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
         case OpBitwiseAnd: case OpBitwiseOr: case OpBitwiseXor: case OpBitFieldUExtract:
         case OpShiftLeftLogical: case OpShiftRightLogical: case OpLogicalAnd: case OpLogicalOr:
         case OpIEqual: case OpINotEqual: case OpULessThan: case OpUGreaterThan:
+        case OpIAddCarry: case OpUMulExtended: case OpUGreaterThanEqual: case OpShiftRightArithmetic:
         case OpIAdd: case OpISub: case OpIMul: case OpFAdd: case OpFMul: case OpFSub:
         case OpLogicalNot: case OpVectorExtractDynamic: case OpVectorInsertDynamic:
         case OpFOrdGreaterThan: case OpFOrdGreaterThanEqual: case OpFOrdLessThan: case OpFOrdLessThanEqual:
-        case OpFOrdNotEqual: case OpFUnordNotEqual: case OpConvertFToS:
+        case OpFNegate: case OpFOrdEqual: case OpFOrdNotEqual: case OpFUnordNotEqual: case OpConvertFToS:
         case OpULessThanEqual: case OpFDiv: case OpConvertFToU:
         case OpSLessThan: case OpSNegate: case OpConvertUToF: return true;
         default: return false;
@@ -149,6 +153,10 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
         auto a=code[i];
         auto op=Op(a[0]&65535);
         if (is(a,OpCapability,2) && a[1]==CapabilityLinkage) immutable=false;
+        // Identical float comparisons must not have different precision
+        // or NaN contracts on opposite edges.
+        if (op==OpDecorate && a.size()>=3 &&
+            (a[2]==DecorationRelaxedPrecision || a[2]==DecorationFPFastMathMode)) immutable=false;
         if (is(a,OpVariable,4) && a[3]==StorageClassOutput) outputs.insert(a[2]);
         if (op==OpAccessChain && a.size()>=5 && outputs.contains(a[3])) outputs.insert(a[2]);
         if (op==OpFunction) in_function=true;
@@ -184,6 +192,24 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
         }
         return 0;
     };
+    // A divergent decision can duplicate the same uniform comparison
+    // on both edges. Intern only deterministic, typed expressions over
+    // proven uniform IDs. Loads and phi nodes keep their own identity.
+    std::map<std::array<Id,5>,Id> expressions;
+    std::unordered_map<Id,Id> equivalent;
+    auto root=[&](Id id){return equivalent.contains(id)?equivalent.at(id):id;};
+    auto remember=[&](Inst a) {
+        switch (Op(a[0]&65535)) {
+        case OpBitcast: case OpBitwiseAnd: case OpIEqual: case OpSelect:
+        case OpLogicalAnd: case OpULessThanEqual: case OpFOrdLessThan: {
+            std::array<Id,5> key{a[0],a[1]};
+            for (size_t k=3;k<a.size();++k) key[k-1]=root(a[k]);
+            equivalent.emplace(a[2],expressions.emplace(key,a[2]).first->second);
+            break;
+        }
+        default: break;
+        }
+    };
     auto track_uniform=[&](Inst a) {
         switch (Op(a[0]&65535)) {
         case OpConstant: return a.size()==4;
@@ -193,10 +219,13 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
         case OpLoad: case OpCopyObject: case OpBitcast: case OpLogicalNot:
             return a.size()==4 && uniform.contains(a[3]);
         case OpArrayLength: return a.size()==5 && uniform.contains(a[3]);
+        case OpSelect: return a.size()==6 && uniform.contains(a[3]) && uniform.contains(a[4]) && uniform.contains(a[5]);
+        case OpFOrdGreaterThanEqual: case OpLogicalAnd: case OpULessThanEqual: case OpIEqual:
         case OpBitwiseAnd: case OpShiftRightLogical: case OpIAdd: case OpULessThan: case OpFOrdLessThan:
             return a.size()==5 && uniform.contains(a[3]) && uniform.contains(a[4]);
         case OpPhi:
             if (a.size()==7 && uniform.contains(a[3]) && uniform.contains(a[5])) {
+                if (root(a[3])==root(a[5])) return true;
                 auto i=decision(a[4]);
                 return i && i==decision(a[6]);
             }
@@ -218,7 +247,8 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
             !is(p[8],OpLabel,2) || p[8][1]!=p[7][3]) return false;
         const Id active=p[-2][3], merge=p[6][1];
         if (!labels.contains(merge) || labels.at(merge)<=start+8) return false;
-        if (p[7][2]!=merge) return immutable && uniform.contains(active);
+        if (immutable && uniform.contains(active)) return true;
+        if (p[7][2]!=merge) return false;
         const size_t stop=labels.at(merge);
         // Every edge in the masked body must go forward to this merge.
         std::unordered_set<Id> targets{merge};
@@ -227,6 +257,8 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
             if (is(a,OpBranch,2)) { if (!targets.contains(a[1])) return false; }
             else if (is(a,OpBranchConditional,4)) {
                 if (!targets.contains(a[2]) || !targets.contains(a[3])) return false;
+            } else if (is(a,OpSwitch,3)) {
+                if (!targets.contains(a[2])) return false;
             } else if (is(a,OpLabel,2)) targets.insert(a[1]);
             else if ((a[0]&65535)==OpFunctionCall) {
                 if (a.size()<4 || !helper(a[3])) return false;
@@ -246,6 +278,8 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
                 subsets.insert(a[2]);
             if (i+6<stop && self(code.data()+i) && subsets.contains(code[i+2][4]))
                 disabled.insert(code[i+6][2]);
+            if (is(a,OpLogicalAnd,5) && (disabled.contains(a[3]) || disabled.contains(a[4])))
+                disabled.insert(a[2]);
             if (is(a,OpSelect,6) && disabled.contains(a[3])) inactive[a[2]]=fallback(a[5]);
             if ((a[0]&65535)==OpPhi && a.size()>=5) {
                 const auto x=fallback(a[3]);
@@ -283,7 +317,7 @@ inline bool simplify_vertex_vote(std::vector<uint32_t>& words) {
         if (op==OpFunctionEnd) main=false;
         if (is(a,OpLabel,2)) predecessor=a[1];
         if (main && op==OpLoopMerge) return false;
-        if (immutable && track_uniform(a)) uniform.insert(a[2]);
+        if (immutable && track_uniform(a)) { uniform.insert(a[2]); remember(a); }
         size_t count=0;
         if (op==OpGroupNonUniformBallot) {
             if (!main || !is(a,op,5) || !constant(a[3],ScopeSubgroup) ||
