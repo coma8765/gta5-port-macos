@@ -9,6 +9,9 @@
 #ifdef PS5_ARM_NATIVE_READ_STATS
 namespace ps5::cpu {
 uint64_t privileged_text_reads_for_test(const Engine&);
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+void during_native_dispatch_for_test(Engine&, const std::function<void()>&);
+#endif
 }
 #endif
 
@@ -72,11 +75,31 @@ void shared_reads(bool enabled) {
     check(get(ticket) == 11,"ticket warmup");
     unsigned joins = 0;
     const cpu::GpuWriteRange fence{ticket,8,12};
+#if defined(PS5_ARM_NATIVE_READ_STATS) && defined(PS5_EXPERIMENT_ARM_DISPATCH_EPOCH)
+    auto reject = [&](auto action) {
+        try { cpu::during_native_dispatch_for_test(*engine, action); }
+        catch (const std::logic_error& e) {
+            check(std::string_view(e.what()) == "active_native_dispatch", "wrong epoch failure");
+            return;
+        }
+        throw std::runtime_error("mutation during grant");
+    };
+    reject([&] { engine->protect_data(data,16384,4); });
+    check(engine->gpu_writable(data,16384), "partial protection change");
+    reject([&] { put(ticket,99); });
+    check(get(ticket) == 11,"partial host write");
+    reject([&] { engine->defer_gpu_writes({&fence,1}, [] {}); });
+#endif
     check(engine->defer_gpu_writes({&fence,1},[&] {
         ++joins;
         check(get(ticket) == 11,"provisional value inside callback");
         put(ticket,13);
     }),"virtual fence");
+#if defined(PS5_ARM_NATIVE_READ_STATS) && defined(PS5_EXPERIMENT_ARM_DISPATCH_EPOCH)
+    reject([&] { engine->finish_gpu_writes(); });
+    reject([&] { engine->protect_data(data,16384,4); });
+    check(!joins && engine->gpu_writable(data,16384), "retirement or protection during grant");
+#endif
     const auto poll = engine->run(thread,64,std::chrono::steady_clock::now()+std::chrono::seconds(3));
     check(poll.reason == cpu::Reason::service && poll.state.rax == 12 && !joins,"guest ticket poll");
     (void)get(ticket+8);

@@ -60,9 +60,14 @@ static PS5_ARM_BLOCK void callback(Machine& m) {
     rejected([&] { m.memory.bump_text_epoch(); });
     Driver nested;
     rejected([&] { nested.run(m.memory, probe); }, "nested_native_dispatch");
+    check(!nested.dispatcher.validations, "nested memory validated");
     auto& outer = *reinterpret_cast<Driver*>(m.r[4]);
     auto& other = *reinterpret_cast<FexMemory*>(m.r[5]);
+    const auto validations = outer.dispatcher.validations;
     rejected([&] { outer.run(other, probe); }, "nested_native_dispatch");
+    FexMemory invalid;
+    rejected([&] { outer.run(invalid, probe); }, "nested_native_dispatch");
+    check(outer.dispatcher.validations == validations, "replaced outer validation");
     check(m.ram<true>(base, 8), "lost outer grant");
     throw std::runtime_error("synthetic unwind");
 }

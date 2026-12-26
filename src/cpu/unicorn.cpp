@@ -274,6 +274,11 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 #endif
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
     CheckedMemory checked{*this};
+    void require_paused_memory() const {
+#if defined(PS5_FEXCORE) && defined(PS5_EXPERIMENT_ARM_DISPATCH_EPOCH)
+        if (shared_memory) shared_memory->require_paused();
+#endif
+    }
 #ifdef PS5_FEXCORE
     FexMemory* shared_memory{};
 protected:
@@ -966,6 +971,7 @@ public:
     }
 
     void map_tail(uint64_t address, uint64_t size) override {
+        require_paused_memory();
         if (tail_end || address % 4096 || address > UINT64_MAX - 4096 || !size || size >= 4096)
             throw std::invalid_argument("invalid_tail");
         tail_end = address + size;
@@ -978,6 +984,7 @@ public:
     }
 
     void map(uint64_t address, uint64_t size, unsigned flags) override {
+        require_paused_memory();
         if (!size || ((address | size) & 4095) || size > UINT64_MAX - address || flags > 7)
             throw std::invalid_argument("invalid_mapping");
         unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
@@ -1001,6 +1008,7 @@ public:
     bool defer_gpu_writes(std::span<const GpuWriteRange> ranges, std::function<void()> callback) override {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (retire || !callback || ranges.empty()) return false;
+        require_paused_memory();
         fenced.clear();
         std::optional<GpuWriteRange> next_ticket;
         for (const auto& range : ranges) {
@@ -1058,6 +1066,7 @@ public:
     void finish_gpu_writes() override {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (!retire) return;
+        require_paused_memory();
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
         if (fence_host) return fence_host->on_owner([this] { retire_gpu_writes(); });
 #endif
@@ -1093,6 +1102,7 @@ private:
 
 public:
     void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
+        require_paused_memory();
         finish_gpu_writes();
         checked.protect_data(engine.get(), address, size, flags);
 #ifdef PS5_FEXCORE
@@ -1111,6 +1121,7 @@ public:
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (bytes.empty()) return;
+        require_paused_memory();
         synchronize(address, bytes.size());
         // Host writes can replace guest read-only instructions. Unicorn may
         // retain their old translation even when the byte cache is invalid.
@@ -1821,6 +1832,9 @@ public:
     arm_native::Stats thread_stats() const { return stats; }
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_read_hits() const { return text_reads; }
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+    FexMemory& dispatch_memory_for_test() { return pages; }
+#endif
 #endif
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
@@ -1947,6 +1961,14 @@ bool arm_native_active(const Engine& engine) {
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
     return dynamic_cast<const FexEngine&>(engine).text_read_hits();
 }
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+namespace arm_native {
+void with_dispatch_for_test(FexMemory&, const std::function<void()>&);
+}
+void during_native_dispatch_for_test(Engine& engine, const std::function<void()>& callback) {
+    arm_native::with_dispatch_for_test(dynamic_cast<FexEngine&>(engine).dispatch_memory_for_test(), callback);
+}
+#endif
 #endif
 
 NativeServiceText* native_service_text(Engine& engine) {

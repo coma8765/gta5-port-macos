@@ -61,11 +61,6 @@ private:
     friend class arm_native::DispatchWindows;
     bool dispatch_active{};
 #endif
-    void require_paused() const {
-#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
-        if (dispatch_active) throw std::logic_error("active_native_dispatch");
-#endif
-    }
     uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
     uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
         if (!size || !required || required > 7) return nullptr;
@@ -80,6 +75,12 @@ private:
         return fill(address, size, required, forbidden);
     }
 public:
+    // Check before mutating either backend, including any pending GPU callback.
+    void require_paused() const {
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+        if (dispatch_active) throw std::logic_error("active_native_dispatch");
+#endif
+    }
     // Windows cache a borrowed slice of one host allocation. The owner
     // changes the epoch at paused-engine boundaries, so a retained window
     // can survive a call to a service but cannot retain stale permissions.

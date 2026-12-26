@@ -19,13 +19,19 @@ using integer::sext;
 // No callback may change the backing or rebind these slots until return.
 class DispatchWindows {
     friend class Dispatcher;
+#ifdef PS5_ARM_NATIVE_READ_STATS
+    friend void with_dispatch_for_test(FexMemory&, const std::function<void()>&);
+#endif
     WindowCache& cache;
     FexMemory& owner;
     bool& executing;
 
+    static void require_idle(const FexMemory& memory, bool active) {
+        if (active || memory.dispatch_active) throw std::logic_error("nested_native_dispatch");
+    }
+
     DispatchWindows(WindowCache& slots, FexMemory& memory, uint64_t& epoch, bool& active)
         : cache(slots), owner(memory), executing(active) {
-        if (executing || owner.dispatch_active) throw std::logic_error("nested_native_dispatch");
         // Epochs are unique even when an engine is rebuilt at the same address.
         if (epoch != owner.data_epoch) {
             cache = {};
@@ -46,6 +52,17 @@ public:
         cache.select(addr).borrow_writable(owner, visit);
     }
 };
+#ifdef PS5_ARM_NATIVE_READ_STATS
+// Exercise the real grant lifetime around host-side fixture operations.
+void with_dispatch_for_test(FexMemory& memory, const std::function<void()>& callback) {
+    WindowCache slots;
+    uint64_t epoch{};
+    bool active{};
+    DispatchWindows::require_idle(memory, active);
+    DispatchWindows scope(slots, memory, epoch, active);
+    callback();
+}
+#endif
 #endif
 
 struct Machine {
@@ -393,6 +410,10 @@ std::span<const uint64_t> Dispatcher::warm_sites() {
 }
 
 bool Dispatcher::validate_generation(FexMemory& memory) {
+#ifdef PS5_EXPERIMENT_ARM_DISPATCH_EPOCH
+    // Even invalid nested text must not replace the active validation state.
+    DispatchWindows::require_idle(memory, executing);
+#endif
     if (generation != memory.text_epoch()) {
         generation = memory.text_epoch();
         valid = validate(memory);

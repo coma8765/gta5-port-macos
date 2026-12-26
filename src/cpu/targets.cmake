@@ -276,6 +276,11 @@ if(PS5_FEXCORE)
             add_executable(native_service_calls_test tests/cpu/native_service_calls.cpp)
             target_compile_definitions(ps5_cpu PRIVATE PS5_ARM_NATIVE_READ_STATS)
             target_compile_definitions(native_service_calls_test PRIVATE PS5_ARM_NATIVE_READ_STATS)
+            if(PS5_EXPERIMENT_ARM_DISPATCH_EPOCH)
+                # Some fixtures link this engine with their own generated
+                # dispatcher. They must provide the same fixture hook.
+                target_compile_definitions(ps5_cpu INTERFACE PS5_ARM_NATIVE_READ_STATS)
+            endif()
             target_include_directories(native_service_calls_test PRIVATE src)
             target_link_libraries(native_service_calls_test PRIVATE ps5_cpu)
             ps5_sign_cpu(native_service_calls_test)
