@@ -1,6 +1,7 @@
 #include "runtime/service_index.hpp"
 #ifdef PS5_ARM_SERVICE_PROBE
 #include "runtime/arm_service_probe.hpp"
+#include "runtime/arm_service_shadow.hpp"
 #endif
 #include "runtime/session.hpp"
 #include "services/static_guard.hpp"
@@ -614,8 +615,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     ServiceProfile profile(engine, measured_engine_time && cpu::arm_native_service_timing(engine)
                                        ? measured_engine_time : nullptr);
 #ifdef PS5_ARM_SERVICE_PROBE
-    ArmServiceProbe service_probe(measured_engine_time && service_option("PS5_EXPERIMENT_ARM_SERVICE_PROBE") &&
-                                  cpu::arm_native_service_timing(engine) ? cpu::native_service_text(engine) : nullptr);
+    auto* const probe_source = measured_engine_time && service_option("PS5_EXPERIMENT_ARM_SERVICE_PROBE") &&
+                               cpu::arm_native_service_timing(engine) ? cpu::native_service_text(engine) : nullptr;
+    ArmServiceProbe service_probe(probe_source);
+    ArmServiceShadow service_shadow(probe_source && service_option("PS5_EXPERIMENT_ARM_SERVICE_SHADOW")
+                                    ? probe_source : nullptr);
+    const auto shadow_progress = [&] {
+        return ArmServiceShadow::Progress{elapsed, fast_service_returns, main_services, continued_calls};
+    };
 #endif
     auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
                                     const char* bad_return) {
@@ -660,20 +667,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return platform_budget(site.return_pc) &&
                finish_platform_call(site.return_pc, before, invoke(before), bad_return);
     };
-    auto run_scalar = [&](Service service, uint64_t operation, auto run) -> std::optional<bool> {
+    auto run_scalar = [&](Service service, uint64_t operation, auto& scalar_io, auto run) -> std::optional<bool> {
         switch (service) {
         case Service::scalar_math: {
             const auto& [op, match] = math_bindings.at(operation);
             return run(match, [&](const auto& args) {
-                const double b = op == services::MathOp::pow ? profile.double_arg(event.thread, 1) : 0;
-                profile.set_double_result(event.thread, services::guest_math(op, profile.double_arg(event.thread), b));
+                const double b = op == services::MathOp::pow ? scalar_io.double_arg(event.thread, 1) : 0;
+                scalar_io.set_double_result(event.thread, services::guest_math(op, scalar_io.double_arg(event.thread), b));
                 return args.rax;
             });
         }
         case Service::float_math: {
             const auto& import = services::float_math_imports.at(operation);
             return run(import.matches, [&](const auto& args) {
-                const auto [value, second] = profile.scalar_args(event.thread);
+                const auto [value, second] = scalar_io.scalar_args(event.thread);
                 if (import.operation == services::FloatMathOp::sincos) {
                     services::guest_sincosf(engine.memory(), value, args.rdi, args.rsi);
                     return args.rax;
@@ -681,21 +688,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto result = import.operation == services::FloatMathOp::frexp
                     ? services::guest_frexpf(engine.memory(), value, args.rdi)
                     : services::guest_float_math(import.operation, value, second, args.rdi);
-                profile.set_scalar_result(event.thread, result);
+                scalar_io.set_scalar_result(event.thread, result);
                 return args.rax;
             });
         }
         case Service::ldexp:
             return run(services::ldexp_binding, [&](const auto& args) {
-                profile.set_double_result(event.thread, services::guest_ldexp(profile.double_arg(event.thread), args.rdi));
+                scalar_io.set_double_result(event.thread, services::guest_ldexp(scalar_io.double_arg(event.thread), args.rdi));
                 return args.rax;
             });
         case Service::powf:
             return run(services::powf_binding, [&](const auto& args) {
-                const auto [base, exponent] = profile.scalar_args(event.thread);
+                const auto [base, exponent] = scalar_io.scalar_args(event.thread);
                 // Live gameplay uses libc powf semantics, including zero bases and
                 // signed integer powers. Keep the bounded constructor checks separate.
-                profile.set_scalar_result(event.thread, dynamic_agc ? std::pow(base, exponent)
+                scalar_io.set_scalar_result(event.thread, dynamic_agc ? std::pow(base, exponent)
                                                                   : services::guest_powf(base, exponent));
                 return args.rax;
             });
@@ -703,10 +710,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::cosf: {
             const bool sine = service == Service::sinf;
             return run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
-                const auto value = profile.scalar_args(event.thread)[0];
+                const auto value = scalar_io.scalar_args(event.thread)[0];
                 if (scalar_trace && sine)
                     scalar_trace(returned_dcbs + 1, stack_word(engine, event.exit.state.rsp), true, value, 0);
-                profile.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
+                scalar_io.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
                 return args.rax;
             });
         }
@@ -714,10 +721,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::remainderf: {
             const auto mod = service == Service::fmodf;
             return run(mod ? services::fmodf_binding : services::remainderf_binding, [&](const auto& args) {
-                const auto [value, divisor] = profile.scalar_args(event.thread);
+                const auto [value, divisor] = scalar_io.scalar_args(event.thread);
                 if (scalar_trace && mod)
                     scalar_trace(returned_dcbs + 1, stack_word(engine, event.exit.state.rsp), false, value, divisor);
-                profile.set_scalar_result(event.thread, mod ? services::guest_fmodf(value, divisor)
+                scalar_io.set_scalar_result(event.thread, mod ? services::guest_fmodf(value, divisor)
                                                            : services::guest_remainderf(value, divisor));
                 return args.rax;
             });
@@ -776,6 +783,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         auto service = *import.service;
         if (import.scalar) {
             if (!suspended_dcbs || !main.continuation) return std::nullopt;
+#ifdef PS5_ARM_SERVICE_PROBE
+            const bool observe = service_shadow.enter(import, service_probe.draining, bool(scalar_trace),
+                                                      event.thread, event.exit);
+#endif
             const auto ret = service_guard::stack_word(direct_calls, before.rsp);
             if (!dynamic_scalar_frame(*main.continuation, event.exit, ret)) return std::nullopt;
             if (cancel.stop_requested()) engine.cancel();
@@ -785,11 +796,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 throw std::runtime_error("invalid_live_scalar_call");
             if (!platform_budget(ret)) return false;
             profile.validated(service);
-            return run_scalar(service, import.operation, [&](auto, auto invoke) {
+            const auto complete_scalar = [&](auto, auto invoke) {
                 const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
                 if (ok) ++continued_calls;
                 return ok;
-            });
+            };
+#ifdef PS5_ARM_SERVICE_PROBE
+            if (observe) {
+                std::optional<services::MathOp> math;
+                if (service == Service::scalar_math) math = math_bindings.at(import.operation).first;
+                service_shadow.guarded(service, math, event.thread, event.exit, binding.target, ret, shadow_progress());
+                ArmServiceShadow::Access<ServiceProfile> io{profile, service_shadow};
+                const auto result = run_scalar(service, import.operation, io, complete_scalar);
+                service_shadow.finish(event.thread, event.exit, shadow_progress(), result.value_or(false));
+                return result;
+            }
+#endif
+            return run_scalar(service, import.operation, profile, complete_scalar);
         }
         if ((service == Service::random || service == Service::port_info ||
              service == Service::sampler_gain) && !suspended_dcbs) return std::nullopt;
@@ -1578,6 +1601,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 profile.frame(returned_dcbs + 1);
 #ifdef PS5_ARM_SERVICE_PROBE
                 service_probe.frame(returned_dcbs + 1);
+                service_shadow.frame(returned_dcbs + 1);
 #endif
                 if (!on_dcb(event, returned_dcbs + 1)) return event;
                 const auto completed = std::chrono::steady_clock::now();
@@ -4022,7 +4046,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::cosf:
         case Service::fmodf:
         case Service::remainderf:
-            if (!run_scalar(call.service, call.output, run).value()) return event;
+            if (!run_scalar(call.service, call.output, profile, run).value()) return event;
             break;
         case Service::language:
             if (!run(services::system_param_binding, [&](const auto& args) {
