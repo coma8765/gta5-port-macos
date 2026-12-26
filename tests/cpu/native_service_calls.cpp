@@ -250,6 +250,107 @@ void guards(bool enabled) {
     }
 }
 
+void pending_calls(bool enabled) {
+    using cpu::GpuWriteRange;
+    using runtime::service_guard::slot_and_stub;
+    using runtime::service_guard::stack_word;
+    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
+    auto engine = cpu::fexcore();
+    cpu::enable_native_instruction_guard(*engine);
+    constexpr uint64_t base = 0x584000, ret = base+0x15, plt = base+0x20, trap = base+0x200;
+    constexpr uint64_t data = base+0x4000, slot = data+64, rsp = data+128, stub = data+4096;
+    engine->map(base,4096,5);
+    engine->map(data,16384,6);
+    engine->protect_data(data,16384,6);
+    // CALL plt, then JMP [RIP+disp32] through the mutable slot.
+    static_assert(plt-ret == 11 && slot-(plt+6) == 0x401a);
+    engine->write(ret-5,std::array<uint8_t,5>{0xe8,11,0,0,0});
+    engine->write(plt,std::array<uint8_t,6>{0xff,0x25,0x1a,0x40,0,0});
+    engine->write(trap,std::array<uint8_t,2>{0xcc,0xc3});
+    auto put = [&](uint64_t addr, uint64_t value) {
+        engine->write(addr,std::bit_cast<std::array<uint8_t,8>>(value));
+    };
+    put(slot,trap);
+    put(rsp,ret);
+    const auto id = engine->create({.rip=trap,.rsp=rsp});
+    const auto exit = engine->run(id,64,std::chrono::steady_clock::now()+std::chrono::seconds(3));
+    check(exit.reason == cpu::Reason::service,"pending proof service entry");
+    runtime::DirectServiceCalls warm(*engine,base,data), cold(*engine,base,data);
+    warm.remember(ret,slot);
+    auto known = [&] { return warm.known(ret,slot); };
+    check(known() == enabled && slot_and_stub(warm,slot,trap),"pending proof setup");
+
+    // Both neighbors touch the slot's page but neither touches its bytes.
+    // Page fences may decline a fast operand read, never the proof itself.
+    const std::array neighbors{GpuWriteRange{slot+8,8},GpuWriteRange{slot-8,8}};
+    unsigned joins = 0;
+    check(engine->defer_gpu_writes(neighbors,[&] { ++joins; }),"defer neighbors");
+    cold.remember(ret,slot);
+    check(!cold.known(ret,slot) && known() == enabled && !warm.known(ret,slot+8) &&
+          !warm.known(ret+1,slot),"wrong warm or cold decision");
+    put(slot,trap+1);
+    check(known() == enabled && !slot_and_stub(warm,slot,trap),"proof cached slot value");
+    put(slot,trap);
+    check(slot_and_stub(warm,slot,trap) && stack_word(warm,rsp) == ret && !joins,
+          "unrelated guards retired work");
+    engine->finish_gpu_writes();
+    check(joins == 1 && known() == enabled && !cold.known(ret,slot),"cold proof installed while pending");
+
+    // One byte at either edge is enough to deny a warm hit. The guard,
+    // not the lookup, must publish the changed byte before using the slot.
+    for (auto range : {GpuWriteRange{slot-1,2},GpuWriteRange{slot+7,2},
+                       GpuWriteRange{slot,8},GpuWriteRange{slot,8,42}}) {
+        const auto before = joins;
+        check(engine->defer_gpu_writes({&range,1},[&] {
+            ++joins;
+            engine->write(range.address > slot ? slot+7 : slot,std::array<uint8_t,1>{1});
+        }),"defer overlapping slot");
+        check(!known() && joins == before,"overlap lookup admitted or published");
+        check(!slot_and_stub(warm,slot,trap) && joins == before+1,"slot publication bypassed");
+        engine->finish_gpu_writes();
+        check(joins == before+1 && known() == enabled,"proof lost after publication");
+        put(slot,trap);
+    }
+    const GpuWriteRange stack{rsp,8}, target{stub,2};
+    const auto before = joins;
+    check(engine->defer_gpu_writes({&stack,1},[&] { ++joins; put(rsp,ret+1); }),"defer stack");
+    check(known() == enabled && joins == before,"stack changed proof");
+    check(stack_word(warm,rsp) == ret+1 && joins == before+1,"stale stack word");
+    engine->write(stub,std::array<uint8_t,2>{0xcc,0xc3});
+    check(engine->defer_gpu_writes({&target,1},[&] {
+        ++joins;
+        engine->write(stub,std::array<uint8_t,2>{0xcc,0x90});
+    }),"defer dynamic stub");
+    check(known() == enabled && !slot_and_stub(warm,slot,stub) && joins == before+1,
+          "speculative stub access");
+    put(slot,stub);
+    check(known() == enabled && !slot_and_stub(warm,slot,stub) && joins == before+2,
+          "stale dynamic stub");
+
+    check(engine->defer_gpu_writes(neighbors,[&] { ++joins; }),"defer text rewrite");
+    engine->write(plt+1,std::array<uint8_t,1>{0x15});
+    check(!known() && joins == before+2,"stale text epoch during publication");
+    engine->write(plt+1,std::array<uint8_t,1>{0x25});
+    warm.remember(ret,slot);
+    check(!known() && joins == before+2,"reproved pending text");
+    engine->finish_gpu_writes();
+    check(!known() && joins == before+3,"restoring bytes revived a stale proof");
+    put(slot,trap);
+    warm.remember(ret,slot);
+    check(engine->defer_gpu_writes(neighbors,[&] {
+        ++joins;
+        throw std::runtime_error("publication error");
+    }),"defer failure");
+    check(known() == enabled && joins == before+3,"premature failure callback");
+    auto failed = [](auto action) {
+        try { action(); }
+        catch (const std::runtime_error& e) { return std::string_view(e.what()) == "publication error"; }
+        return false;
+    };
+    check(failed([&] { engine->finish_gpu_writes(); }) && !known() &&
+          failed([&] { slot_and_stub(warm,slot,trap); }) && joins == before+4,"hidden GPU failure");
+}
+
 void test(bool enabled) {
     setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
     auto engine = cpu::fexcore();
@@ -331,6 +432,8 @@ int main() try {
     privileged_reads(true);
     test(false);
     test(true);
+    pending_calls(false);
+    pending_calls(true);
     guards(false);
     guards(true);
 } catch (const std::exception& e) {

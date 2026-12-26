@@ -28,7 +28,7 @@ public:
     bool known(uint64_t ret, uint64_t slot) const {
         if (!text) return false;
         const auto& e = entry(ret);
-        return e.epoch && e.ret == ret && e.slot == slot && e.epoch == text->service_text_epoch();
+        return e.epoch && e.ret == ret && e.slot == slot && e.epoch == text->service_proof_epoch(slot);
     }
 
     // Called only after the ordinary service path succeeds. Prove both

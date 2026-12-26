@@ -1684,6 +1684,13 @@ protected:
     // Loader writes before the first context skip executor invalidation.
     // A checked read under this predicate cannot retire a GPU callback.
     bool service_text_ready() const { return !threads.empty() && !retire && !gpu_failure; }
+    bool service_proof_ready(uint64_t slot) const {
+        // Deferred GPU writes require RW data, disjoint from both immutable
+        // executable ranges in a warm proof. Exclude a pending slot as well.
+        // The caller still reads the live slot and stub through checked memory.
+        constexpr uint64_t limit = uint64_t{1} << 47;
+        return !threads.empty() && slot <= limit - 8 && service_read_ready(slot, 8);
+    }
     bool checked_service_text(uint64_t pc, std::span<uint8_t> bytes) {
         return service_text_ready() && checked.immutable_exec_range(pc, bytes.size()) &&
                checked.read(pc, bytes) == CopyResult::ok;
@@ -1807,6 +1814,9 @@ public:
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
     NativeServiceText* service_text() { return use_hosts ? this : nullptr; }
+    uint64_t service_proof_epoch(uint64_t slot) const override {
+        return use_hosts && service_proof_ready(slot) ? pages.text_epoch() : 0;
+    }
     uint64_t service_text_epoch() const override {
         return use_hosts && service_text_ready() ? pages.text_epoch() : 0;
     }
