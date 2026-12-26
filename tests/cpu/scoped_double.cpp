@@ -147,6 +147,34 @@ struct Cases {
         }
     }
 
+    void fused_double() {
+        // Two-source tests use the newly created context's zero xmm2 addend.
+        const std::vector<uint8_t> scalar{0xc4,0xe2,0xf1,0xa9,0xc2};
+        constexpr uint64_t inf=0x7ff0000000000000, largest=inf-1;
+        probe(scalar, {tiny,11,12,13}, {bits(.5)}, 0x1fc0, {tiny/2,11}, 0);
+        probe(scalar, {tiny,11,12,13}, {bits(.5)}, 0x9f84, {0,11}, 0x30);
+        probe(scalar, {sign|tiny,11,12,13}, {bits(.5)}, scoped, {sign,11}, 0x30);
+        probe(scalar, {1,11,12,13}, {bits(2)}, scoped, {0,11}, 0);
+        probe(scalar, {1,11,12,13}, {inf}, scoped, {0xfff8000000000000,11}, 1);
+        probe(scalar, {largest,11,12,13}, {bits(2)}, scoped, {inf,11}, 0x28);
+        for (auto mode : {0xbfc0,0x9f40})
+            probe(scalar, {bits(2)}, {bits(3)}, mode, {bits(2)}, 0, UINT64_MAX, 0, "unsupported_fma_mxcsr");
+        // Sticky underflow must not flush the next exact normal lane.
+        probe({0xc4,0xe2,0xf5,0xa8,0xc2}, {tiny,tiny,sign|tiny,bits(2)},
+              {bits(.5),bits(1),bits(.5),bits(3)}, scoped, {0,tiny,sign,bits(6)}, 0x30);
+        std::vector<uint8_t> high{
+            0xc5,0x7e,0x6f,0xc8,       // vmovdqu ymm9, ymm0
+            0xc5,0x7e,0x6f,0xc1,       // vmovdqu ymm8, ymm1
+            0xc5,0xfe,0x6f,0xd1,       // vmovdqu ymm2, ymm1
+            0xc4,0x62,0xb9,0xa9,0xca,  // vfmadd213sd xmm9, xmm8, xmm2
+            0xc4,0xc1,0x7e,0x6f,0xc1}; // vmovdqu ymm0, ymm9
+        const Lanes input{bits(1.75),11,12,13};
+        probe(high, input, {bits(2)}, 0x9fe0, {bits(5.5),11}, 0);
+        high.insert(high.end(), {0xc4,0xe3,0x79,0x0b,0xc0,9, // vroundsd xmm0,xmm0,xmm0,9
+                                 0xc4,0xe1,0xfb,0x2c,0xc0}); // vcvttsd2si rax,xmm0
+        probe(high, input, {bits(2)}, 0x9fe0, {bits(5),11}, 0, 5);
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -181,6 +209,7 @@ int main(int argc, char** argv) try {
     cases.truncate();
     cases.widen();
     cases.round_packed();
+    cases.fused_double();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());

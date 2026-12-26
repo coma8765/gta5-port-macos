@@ -986,7 +986,7 @@ void scoped_scalar_modes(bool guarded) {
     trial({0xc5,0xfa,0x58,0xc1}, one, 1, 0, 0x9f40, 0, 0, "unsupported_scoped_ss_mxcsr");
     trial({0xc5,0xfa,0x5c,0xc1}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_vsubss", false);
     trial({0xc4,0xe2,0x71,0xa8,0xc2}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_fma_mxcsr", false);
-    trial({0xc4,0xe2,0xf1,0xa9,0xc2}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_fma_mxcsr");
+    trial({0xc4,0xe2,0xf1,0xa9,0xc2}, one, 1, 0, 0x9fc0, 0, 0, "unsupported_fma_mxcsr", false);
 }
 
 void scoped_packed_modes(bool guarded) {

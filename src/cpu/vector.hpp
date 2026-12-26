@@ -1022,9 +1022,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 return "fma_state_unreadable";
             if (!direct) b = std::bit_cast<decltype(b)>(rhs);
             const auto original = mxcsr;
-            const bool modes = scoped_vdivss && !w && (mxcsr & 0x8040u);
+            // Both precisions normalize DAZ inputs before NaN/invalid
+            // classification, then restore prior sticky flags per lane.
+            const bool modes = scoped_vdivss && (mxcsr & 0x8040u);
             if ((mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80)
-                return modes && scalar_fma ? "unsupported_scoped_ss_mxcsr" : "unsupported_fma_mxcsr";
+                return modes && scalar_fma && !w ? "unsupported_scoped_ss_mxcsr" : "unsupported_fma_mxcsr";
             constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
             const Word product_sign_flip = opcode & 4 ? sign : 0;
             const Word addend_sign_flip = opcode & 2 ? sign : 0;
