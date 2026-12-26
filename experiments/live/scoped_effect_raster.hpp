@@ -11,9 +11,9 @@ namespace ps5::runtime::live_profile::scoped_detail {
 // list. Culling is disabled. Clip space z is in [0,w] with near/far
 // clipping enabled. The supported three corners have equal W, constant
 // color and a depth plane varying along Y only.
-inline void raster_effect(const std::array<ScopedEffectVertex,3>& vertices, const EffectPixel& pixel,
+inline void raster_effect_to(const std::array<ScopedEffectVertex,3>& vertices, const EffectPixel& pixel,
         const std::map<uint32_t,uint32_t>& cx, auto&& input, gpu::TiledSurface surface,
-        std::span<uint8_t> pixels) {
+        auto&& writable) {
     auto require = [](bool valid) {
         if (!valid) throw std::runtime_error("unsupported_scoped_effect_raster");
     };
@@ -22,7 +22,7 @@ inline void raster_effect(const std::array<ScopedEffectVertex,3>& vertices, cons
         return cx.at(key);
     };
     require(surface == gpu::rgba_tiles(surface.address, surface.width, surface.height) &&
-            pixels.size() == surface.size && surface.size <= (64u<<20));
+            surface.size <= (64u<<20));
     require(reg(0x204) == 0x80000 && (reg(0x205) & ~3u) == 0x1000248);
     const bool blend = reg(0x1e0) == 0x65010501;
     require(blend || reg(0x1e0) == 0x20010001);
@@ -73,6 +73,17 @@ inline void raster_effect(const std::array<ScopedEffectVertex,3>& vertices, cons
         const double depth = top + (bottom-top) * ((y+0.5) / surface.height);
         return depth >= 0 && depth <= 1;
     };
+    // Validate the texture and shader even for a fully clipped rectangle.
+    // The depth plane is affine, so testing pixel-center endpoints proves
+    // either complete coverage or rejection on one side of the interval.
+    const double first = top + (bottom-top)*(0.5 / surface.height);
+    const double last = top + (bottom-top)*((surface.height-0.5) / surface.height);
+    if (std::max(first,last) < 0 || std::min(first,last) > 1) return;
+    const bool clear = !blend && !pixel.textured && covered(0) && covered(surface.height-1) &&
+                       solid == std::array<uint8_t,4>{};
+    std::span<uint8_t> pixels = writable(clear);
+    if (clear && pixels.empty()) return;
+    require(pixels.size() == surface.size);
     if (!blend && !pixel.textured) {
         // A constant export is invariant under the tile permutation. Only
         // fully covered 128x128 tiles may bypass swizzled addressing.
@@ -126,5 +137,12 @@ inline void raster_effect(const std::array<ScopedEffectVertex,3>& vertices, cons
             }
         }
     }
+}
+
+inline void raster_effect(const std::array<ScopedEffectVertex,3>& vertices, const EffectPixel& pixel,
+        const std::map<uint32_t,uint32_t>& cx, auto&& input, gpu::TiledSurface surface,
+        std::span<uint8_t> pixels) {
+    if (pixels.size() != surface.size) throw std::runtime_error("unsupported_scoped_effect_raster");
+    raster_effect_to(vertices, pixel, cx, input, surface, [&](bool) { return pixels; });
 }
 }

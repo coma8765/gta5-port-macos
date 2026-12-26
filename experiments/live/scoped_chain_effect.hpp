@@ -11,7 +11,7 @@ namespace ps5::runtime::live_profile {
 inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
         const std::map<uint32_t,uint32_t>& sh, const std::map<uint32_t,uint32_t>& uc,
         std::span<const uint8_t> vs, std::span<const uint8_t> ps, auto&& input,
-        gpu::TiledSurface surface, std::span<uint8_t> pixels) {
+        gpu::TiledSurface surface, auto&& writable) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_chain_effect");
     };
@@ -31,6 +31,6 @@ inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
     const auto pointer = get(sh, 0xc) | (uint64_t(get(sh, 0xd)) << 32);
     const auto pixel = scoped_detail::decode_effect_pixel(ps, pointer, input);
     require(get(cx, 0x1b6) == (pixel.textured ? 2u : 1u) && (!pixel.textured || get(cx, 0x192) == 1));
-    scoped_detail::raster_effect(vertices, pixel, cx, input, surface, pixels);
+    scoped_detail::raster_effect_to(vertices, pixel, cx, input, surface, writable);
 }
 }
