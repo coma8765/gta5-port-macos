@@ -122,6 +122,14 @@ Each `gridN` directory has a separate hash manifest. A failed grid
 prevents publication of the whole pack. Preserve queue order from the
 capture when consuming the files.
 
+An indexed vertex or fragment module with inactive storage buffers carries
+a top-level `buffer_active` array in binding order. The compiler checks the
+resource plan against the captured descriptors before emitting this array.
+A disabled slot requires a zero descriptor and zero read bound. Metal binds
+inert storage with a logical length of zero. For mesh fragment arrays of
+25–29 buffers the translator moves the size table from slot 25 to slot 30.
+Regenerate packs for these layouts so the shader and ABI agree.
+
 An indexed fragment can also carry paired top-level `image_active` and
 `sampler_active` arrays. Images follow bindings 68, 69 and 72 in that
 order, then array index within each binding. Samplers follow binding 122.

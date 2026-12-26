@@ -400,7 +400,10 @@ The journal checksum and allocation layout are checked independently.
 
 The indexed probe follows bounded physical command segments. A tiled clear
 and repeated draws on one attachment may span segments. A global acquire
-separates passes. For a display chain, the registered slot, dimensions,
+makes pending writes available to shaders. Adjacent passes on the same
+color and metadata planes may temporarily disable stencil testing. The
+next attachment load retains the previous version while shader reads
+still exclude pending stencil writes. For a display chain, the registered slot, dimensions,
 CMASK and guarded call must all be supported. An inactive guarded call requires
 a captured zero predicate with no conflicting writes. A planning-only report
 has `executed=false` and returns a nonzero exit status.
