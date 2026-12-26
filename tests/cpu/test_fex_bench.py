@@ -9,9 +9,11 @@ import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import fex_bench as bench
+import fex_compare
 
 
 REGIONS = Path(sys.argv.pop()) if len(sys.argv) == 2 and Path(sys.argv[1]).is_file() else None
@@ -28,6 +30,122 @@ def sample(seq, a, b=None):
     if b is not None:
         buckets["repeat_pc.memory_gpu"] = b
     return f"FEX_FALLBACK {seq} " + json.dumps(buckets)
+
+
+class InversionTests(unittest.TestCase):
+    rows = ["FEX_INVERT 1 shadow 2 4 60 4 3 1 2 0 0",
+            "FEX_INVERT 2 shadow 3 4 64 6 5 3 3 1 0",
+            "FEX_INVERT_TOTAL 3 64 3"]
+
+    def test_partial_and_inactive(self):
+        report = bench.invert_report(self.rows, 1, 2, "shadow")
+        self.assertEqual((report["charges"], report["checks"], report["partials"]), (4, 1, 1))
+        zero = [f"FEX_INVERT {i} native 0 0 0 0 0 0 0 0 0" for i in (1, 2, 3)]
+        result = bench.invert_report(zero + ["FEX_INVERT_TOTAL 0 0 0"], 2, 3, "native", True)
+        self.assertFalse(result["exercised"])
+        self.assertIsNone(bench.invert_report([], 1, 2, None))
+
+    def test_replay_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oracle, a, b = [root / name for name in ("oracle", "a", "b")]
+            for run in (oracle, a, b):
+                run.mkdir()
+                backend = "unicorn" if run == oracle else "fexcore"
+                (run / "gameplay.json").write_text(json.dumps(dict(first=7, last=8, backend=backend)))
+                (run / "stderr.log").write_text("")
+                (run / "context.json").write_text('{"binary":"same"}')
+                (run / "frames.csv").write_text(
+                    "sequence,charged,native,services,fp_helpers,budget,runs,fallback_calls,"
+                    "fallback_instructions,direct_jumps,unicorn_us,frame_ns\n"
+                    "7,10,10,0,0,1,1,0,0,0,400,600000\n"
+                    "8,20,20,0,0,2,2,0,0,0,800,1200000\n")
+            with patch.object(fex_compare, "identity", return_value=1):
+                self.assertEqual(fex_compare.compare(oracle, [a, b])[1]["cpu_ms"], 0.6)
+                with self.assertRaisesRegex(ValueError, "repeated launch"):
+                    fex_compare.compare(oracle, [a, a])
+                csvfile = b / "frames.csv"
+                csvfile.write_text(csvfile.read_text().replace("8,20,20", "8,21,21"))
+                with self.assertRaisesRegex(ValueError, "work changed"):
+                    fex_compare.compare(oracle, [a, b])
+            with patch.object(fex_compare, "identity", side_effect=[1, 2]):
+                with self.assertRaisesRegex(ValueError, "replay mismatch"):
+                    fex_compare.compare(oracle, [a])
+
+    def test_bad_experiment(self):
+        for rows in (self.rows[:-1], self.rows[1:], self.rows * 2, self.rows[::-1],
+                     [self.rows[0], self.rows[1].replace("64", "75"), "FEX_INVERT_TOTAL 3 75 3"],
+                     [self.rows[0], self.rows[1].replace("3 1 0", "2 1 0"), "FEX_INVERT_TOTAL 3 64 2"]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                bench.invert_report(rows, 1, 2, "shadow")
+        for mode, counters in (("native", False), ("shadow", True), (None, False)):
+            with self.assertRaises(ValueError):
+                bench.invert_report(self.rows, 1, 2, mode, counters)
+
+
+class MonitorClockTests(unittest.TestCase):
+    # macOS uptime omits prior sleep, whereas the frame clock includes it.
+    start = 60_000_000_000_000
+    offset = 58_844_828_000_000
+    load = start + 4_000_000_000
+    retire = start + 500_000_000
+
+    def poll(self, stamp, contended=False):
+        return dict(clock="CLOCK_MONOTONIC_RAW", monotonic_ns=stamp,
+                    uptime_ns=stamp - self.offset, contended=contended)
+
+    def test_stamp_and_startup_across_large_sleep_offset(self):
+        clocks = {4: self.start, 8: self.start - self.offset}
+        timer = SimpleNamespace(CLOCK_MONOTONIC_RAW=4, CLOCK_UPTIME_RAW=8,
+                                clock_gettime_ns=clocks.__getitem__)
+        first = dict(contended=False)
+        with patch.object(bench, "time", timer):
+            bench.stamp_sample(first)
+        self.assertEqual(first, self.poll(self.start))
+        rows = [first, self.poll(self.load - 1, True), self.poll(self.load)]
+        self.assertEqual(bench.check_monitor(iter(rows), self.load, self.retire), 0.5)
+        with self.assertRaises(ValueError):
+            bench.check_monitor(rows, self.load, self.start - 1)
+
+    def test_contention_at_or_after_load_rejects_score(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(output=root, load=2, frames=2)
+            records = [dict(retire_ns=self.retire), dict(resume_ns=self.load)]
+            (root / "stderr.log").write_text("".join("RT_FRAME " + json.dumps(r) + "\n" for r in records))
+            for when in (self.load, self.load + 1):
+                rows = [self.poll(self.start), self.poll(when, True), self.poll(self.load + 2)]
+                (root / "load.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+                with self.subTest(when=when), self.assertRaisesRegex(ValueError, "contention"):
+                    bench.score(args, 0)
+
+    def test_monitor_rejects_unusable_or_mixed_samples(self):
+        first, last = self.poll(self.start), self.poll(self.load)
+        legacy = dict(monotonic_ns=first["uptime_ns"], contended=False)
+        for rows in ([], [first], [legacy, last], [first, dict(last, clock="CLOCK_UPTIME_RAW")],
+                     [first, dict(last, uptime_ns=None)], [first, dict(last, contended=0)],
+                     [first, last, last], [first, last, self.poll(self.load - 1)]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                bench.check_monitor(rows, self.load, self.retire)
+
+    def test_monitor_rejects_accumulated_sleep(self):
+        rows = [self.poll(self.start), self.poll(self.load), self.poll(self.load + 2_000_000_000)]
+        rows[1]["uptime_ns"] -= 10_000_000
+        self.assertEqual(bench.check_monitor(rows, self.load, self.retire), 0.5)
+        rows[2]["uptime_ns"] -= 21_000_000
+        with self.assertRaises(ValueError):
+            bench.check_monitor(rows, self.load, self.retire)
+
+    def test_exit_checks_sleep_but_does_not_count_as_a_load_poll(self):
+        rows = [self.poll(self.start), self.poll(self.load)]
+        end = self.poll(self.load + 1_000_000_000)
+        del end["contended"]
+        self.assertEqual(bench.check_monitor(rows, self.load, self.retire, exit_sample=end), 0.5)
+        with self.assertRaisesRegex(ValueError, "no monitor sample"):
+            bench.check_monitor(rows[:1], self.load, self.retire, exit_sample=end)
+        end["uptime_ns"] -= 21_000_000
+        with self.assertRaisesRegex(ValueError, "drift or sleep"):
+            bench.check_monitor(rows, self.load, self.retire, exit_sample=end)
 
 
 class GameplayLagTests(unittest.TestCase):

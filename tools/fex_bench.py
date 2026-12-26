@@ -324,7 +324,85 @@ def check_lag(records, lag):
         require(any(f.get("cross_frame") is True for f in records), "no cross-frame progress")
 
 
-def score(args, peers, rss):
+def stamp_sample(sample):
+    # Darwin libc++ steady_clock (RT_FRAME) includes sleep. Python's
+    # monotonic_ns uses mach_absolute_time, which excludes it.
+    sample["clock"] = "CLOCK_MONOTONIC_RAW"
+    sample["monotonic_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    sample["uptime_ns"] = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+
+
+def check_monitor(samples, load_ns, first_retire_ns, *, exit_sample=None):
+    """Check contention and startup against the same recorded frame clock."""
+    def check_stamp(sample):
+        require(isinstance(sample, dict) and sample.get("clock") == "CLOCK_MONOTONIC_RAW",
+                "missing or incompatible monitor clock")
+        stamp, uptime = sample.get("monotonic_ns"), sample.get("uptime_ns")
+        require(type(stamp) is int and type(uptime) is int and
+                stamp > previous and uptime > previous_uptime, "invalid monitor timestamps")
+        # Allow scheduling jitter between clock reads, but reject a change
+        # in the sleep offset across the run, including during startup.
+        if first is not None:
+            require(abs(stamp - uptime - offset) <= 20_000_000, "monitor clock drift or sleep")
+        return stamp, uptime
+
+    first = None
+    previous = previous_uptime = -1
+    for sample in samples:
+        stamp, uptime = check_stamp(sample)
+        require(type(sample.get("contended")) is bool, "missing contention status")
+        if first is None:
+            first, offset = stamp, stamp - uptime
+        require(stamp < load_ns or not sample["contended"], "contention at load or during gameplay")
+        previous, previous_uptime = stamp, uptime
+    require(first is not None and previous >= load_ns, "no monitor sample from load onward")
+    require(first <= first_retire_ns, "first retirement precedes first monitor sample")
+    # The guest may finish during the last proc.wait(). Check that interval
+    # for sleep without treating the exit clock read as a host load poll.
+    if exit_sample is not None:
+        check_stamp(exit_sample)
+    return (first_retire_ns - first) / 1e9
+
+
+def invert_report(lines, warmup, last, requested, counters_only=False):
+    """Validate cumulative checked-loop counters over the requested steady window."""
+    keys = ("chunks", "iterations", "charges", "bridge_ns", "region_calls",
+            "region_fex_ns", "checks", "partials", "declines")
+    samples = {}
+    for line in lines:
+        if not line.startswith("FEX_INVERT "):
+            continue
+        _, seq, mode, *values = line.split()
+        seq = int(seq)
+        require(mode in ("profile", "native", "shadow") and mode == requested,
+                "unexpected inversion experiment mode")
+        require(seq not in samples and len(values) == len(keys), "invalid inversion sample")
+        samples[seq] = dict(zip(keys, map(int, values)))
+    terminal = [line.split()[1:] for line in lines if line.startswith("FEX_INVERT_TOTAL ")]
+    if requested in (None, "", "0"):
+        require(not terminal, "unexpected inversion totals")
+        return None
+    require(list(samples) == list(range(1, last + 1)), "missing inversion frames")
+    prev = dict.fromkeys(keys, 0)
+    for current in samples.values():
+        delta = {k: current[k] - prev[k] for k in keys}
+        require(min(delta.values()) >= 0, "decreasing inversion count")
+        chunks, iters, charges, ns, calls, fex_ns, checks, partial, _ = delta.values()
+        require(not counters_only or ns == fex_ns == 0, "unexpected inversion timer")
+        require(checks == (chunks if requested == "shadow" else 0) and partial <= checks <= calls,
+                "missing inversion shadow checks")
+        require(chunks - partial <= iters <= 68 * chunks and
+                0 <= charges - 15 * iters <= 14 * partial, "invalid inversion retirement")
+        require(requested != "profile" or chunks == ns == 0, "native work in control")
+        prev = current
+    require(terminal == [[str(prev[k]) for k in ("chunks", "charges", "checks")]],
+            "missing or inconsistent inversion totals")
+    totals = {k: samples[last][k] - samples[warmup][k] for k in keys}
+    return dict(mode=requested, exercised=bool(totals["region_calls"] if requested == "profile"
+                                              else totals["charges"]), **totals)
+
+
+def score(args, rss, *, exit_sample=None):
     run = args.output
     log = run / "stderr.log"
     lines = log.read_text().splitlines()
@@ -335,9 +413,9 @@ def score(args, peers, rss):
     require(not any(x.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")) for x in lines), "diagnostic execution is unscored")
     records = frames(log)
     require(len(records) == args.frames, "incomplete frames")
-    # Reject any peer activity or CPU contention from loading through gameplay.
-    require(peers < records[args.load - 1]["resume_ns"],
-            "contention at load or during gameplay")
+    with (run / "load.jsonl").open() as monitor:
+        startup = check_monitor(map(json.loads, monitor), records[args.load - 1]["resume_ns"],
+                                records[0]["retire_ns"], exit_sample=exit_sample)
     require(not any(x.startswith("RT_SHADER_REQUEST") for x in lines), "cold shader request")
     counters = check_backend(lines, args.backend, counters_only=counters_only)
     result = bench.score(run, "native", args, peak_peers=None)
@@ -355,10 +433,8 @@ def score(args, peers, rss):
                   cpu_p95_ms=times[math.ceil(.95 * len(times)) - 1] / 1000,
                   cpu_p99_ms=times[math.ceil(.99 * len(times)) - 1] / 1000,
                   gpu=warm["phases"]["gpu"], fps=warm["fps"], frame_ms=warm["mean_ms"],
-                  children_peak_rss_bytes=rss, launch_fex_counters=counters)
-    with (run / "load.jsonl").open() as monitor:
-        report["first_retire_from_first_poll_s"] = (records[0]["retire_ns"] -
-            json.loads(next(monitor))["monotonic_ns"]) / 1e9
+                  children_peak_rss_bytes=rss, launch_fex_counters=counters,
+                  first_retire_from_first_poll_s=startup)
     per_frame = {}
     if counters:
         report["steady"] = steady(lines, args.warmup, args.frames, per_frame=per_frame,
@@ -393,7 +469,28 @@ def score(args, peers, rss):
     if not counters_only and "fallback_reasons" in report.get("steady", {}):
         write_fallback_csv(run / "fallback.csv", report["steady"])
     write_frame_csv(run / "frames.csv", records, args.warmup, per_frame)
-    bench.save(run / ("counters-only.json" if counters_only else "gameplay.json"), report)
+    inversion = invert_report(lines, args.warmup, args.frames, os.environ.get("PS5_FEX_EXPERIMENT_INVERT"),
+                              counters_only)
+    n0 = any(line.startswith("FEX_N0 ") for line in lines)
+    if inversion:
+        require(args.backend == "fexcore" and args.reference and not n0, "need isolated inversion run")
+        report["inversion"] = inversion
+    if os.environ.get("PS5_FEX_N0") == "1":
+        require(n0, "N0 requested but no diagnostic marker found")
+    if n0:
+        require((run / "n0-sites.tsv").is_file() and
+                all((run / f"n0-{seq}.{ext}").is_file() for seq in range(args.warmup + 1, args.frames + 1) for ext in ("bin", "ns")),
+                "incomplete N0 trace")
+        require(args.backend == "fexcore" and args.reference and not counters_only,
+                "N0 requires a referenced timed JIT diagnostic")
+        report = dict(diagnostic="N0", timing_eligible=False, first=warm["first"], last=warm["last"])
+        bench.save(run / "n0.json", report)
+    elif inversion and inversion["mode"] == "shadow":
+        report = dict(diagnostic="invert-shadow", timing_eligible=False, first=warm["first"],
+                      last=warm["last"], inversion=inversion)
+        bench.save(run / "invert-shadow.json", report)
+    else:
+        bench.save(run / ("counters-only.json" if counters_only else "gameplay.json"), report)
     print(json.dumps(report, indent=2))
 
 
@@ -557,6 +654,14 @@ def main():
             parser.error("coverage diagnostics require --backend fexcore")
         os.environ.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_COVERAGE="1",
                           PS5_FEX_COVERAGE_AFTER=str(args.warmup))
+    invert = os.environ.get("PS5_FEX_EXPERIMENT_INVERT")
+    if invert not in (None, "", "0"):
+        if (invert not in ("profile", "shadow", "native") or args.backend != "fexcore" or
+                args.coverage_only or os.environ.get("PS5_FEX_N0") == "1"):
+            parser.error("require an isolated FEX profile, shadow or native experiment")
+    if os.environ.get("PS5_FEX_N0") == "1":
+        os.environ["PS5_FEX_N0_BEGIN"] = str(args.warmup)
+        os.environ["PS5_FEX_N0_END"] = str(args.frames)
     args.within_ms = 32
     args.capture_unique = False
     args.custom_args = gameplay_options(args)
@@ -605,18 +710,15 @@ def run_locked(args, power_source, lease):
     save_inputs(args, run)
     bench.save(run / "context.json", dict(binary=bench.digest(binary), command=list(map(str, cmd)),
                power_source=power_source, interactive_peer=bool(idle), model=bench.output("sysctl", "-n", "machdep.cpu.brand_string"), power=bench.output("pmset", "-g")))
-    peers = 0
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
             (run / "load.jsonl").open("w") as load:
         with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                               pass_fds=(lease.fileno(),)) as proc:
             while proc.poll() is None:
                 sample = bench.sample_load(proc.pid)
-                sample["monotonic_ns"] = time.monotonic_ns()
                 sample["contended"] = contention(proc.pid, idle) or sample["other_cpu"] > 400
+                stamp_sample(sample)
                 print(json.dumps(sample), file=load, flush=True)
-                if sample["contended"]:
-                    peers = time.monotonic_ns()
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
@@ -625,8 +727,10 @@ def run_locked(args, power_source, lease):
     require(proc.returncode == 0, f"ps5_live exited {proc.returncode}, see {run}")
     if args.coverage_only:
         return coverage_report(args)
+    exit_sample = {}
+    stamp_sample(exit_sample)
     require(not contention(proc.pid, idle), "concurrent runner at exit")
-    score(args, peers, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    score(args, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, exit_sample=exit_sample)
 
 
 if __name__ == "__main__":

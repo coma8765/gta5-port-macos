@@ -7,6 +7,7 @@
 #include "fex_profile.hpp"
 #include "fex_edges.hpp"
 #include "fex_byte_add.hpp"
+#include "fex_invert_bridge.hpp"
 #include "fex_checked_plan.hpp"
 #include "fex_goal30.hpp"
 #include "fex_state.hpp"
@@ -17,6 +18,9 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#ifdef FEXCORE_N0_TRACE
+#include "fex_n0.hpp"
+#endif
 #if defined(FEXCORE_CHECKED_VEX_V1) && !defined(FEXCORE_CHECKED_VMULSD_V1)
 #error "Rebuild FEXCore with experiments/fex/build.sh in a fresh prefix for VMULSD support"
 #endif
@@ -94,6 +98,12 @@ struct Hooks final : HLE::SyscallHandler {
     }
 #endif
     FexMemory* guest{};
+#ifdef FEXCORE_N0_TRACE
+    std::unique_ptr<FexN0> n0;
+    uint64_t* N0Trace(uint64_t pc, uint64_t size, uint64_t count, uint64_t* id) override {
+        return n0 ? n0->site(*guest, pc, size, count, id) : nullptr;
+    }
+#endif
     HLE::CheckedRun run{};
     HLE::CheckedRun* GetCheckedRun() override { return guest ? &run : nullptr; }
     uint64_t CheckedMemoryTable() const override { return guest ? guest->checked_table() : 0; }
@@ -675,6 +685,7 @@ struct FexExecutor::Impl {
         return option && std::string_view(option) == "1";
     }();
     bool dirty_gprs{};
+    std::unique_ptr<invert::Bridge> inversion;
     bool byte_sums{};
     uint64_t sum_chunks{};
     // Advisory YMM input masks only. Even a collision or changed code can
@@ -1254,6 +1265,33 @@ struct FexExecutor::Impl {
                 imported = true;
             }
             uint64_t limit = until_slice ? until_slice : std::min(dispatch_limit, r.remaining);
+            const bool in_loop = inversion && inversion->candidate(r.pc, code);
+            if (in_loop && inversion->mode != invert::Bridge::profile && !retries &&
+                !r.gpu_pending && !(flags & 0x40100) && r.stop - inversion->head >= invert::width &&
+                r.service - inversion->head >= invert::width) {
+                auto& bridge = *inversion;
+                const auto begin = detailed_timing ? mach_absolute_time() : 0;
+                auto p = bridge.prepare(memory, code, r.pc, cpu.gregs, limit);
+                if (p.count && bridge.mode == invert::Bridge::native) {
+                    const auto result = invert::execute(p, cpu.gregs, [&] {
+                        return std::atomic_ref(r.cancelled).load(std::memory_order_relaxed);
+                    });
+                    if (result.retired >= 2)
+                        ctx->SetFlagsFromCompactedEFLAGS(thread, (flags & ~0x8d5u) | result.flags);
+                    native += result.retired;
+                    r.remaining -= result.retired;
+                    r.pc += result.advance;
+                    bridge.count(result.retired);
+                    if (detailed_timing) bridge.ticks += mach_absolute_time() - begin;
+                    if (result.cancelled) return leave(Boundary::cancelled);
+                    continue;
+                }
+                if (p.count) {
+                    bridge.begin(p, cpu, ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0));
+                    limit = p.count * invert::steps;
+                }
+                if (detailed_timing) bridge.ticks += mach_absolute_time() - begin;
+            }
             if (byte_sums && !retries && limit >= byte_add::cost && !r.gpu_pending &&
                 !(flags & 0x40100) && r.pc < (1ULL << 47)) {
                 // A poll can land anywhere in the loop. Let FEX execute
@@ -1287,6 +1325,9 @@ struct FexExecutor::Impl {
                 }
                 if (!limit) continue;
             }
+#ifdef FEXCORE_N0_TRACE
+            if (hooks.n0) hooks.n0->reset();
+#endif
             run.Remaining = limit;
             run.Stop = r.stop;
             run.Service = r.service;
@@ -1312,6 +1353,9 @@ struct FexExecutor::Impl {
             if (run.Entered) chained += run.Entered - 1;
             if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
             const auto retired = limit - run.Remaining;
+#ifdef FEXCORE_N0_TRACE
+            if (hooks.n0) hooks.n0->record(run.Entered, retired, ticks_to_ns(ticks));
+#endif
             if (retired && checked_plan.recording) checked_plan.observe(r.pc);
             native += retired;
             r.remaining -= retired;
@@ -1319,6 +1363,13 @@ struct FexExecutor::Impl {
             if (retired) retries = 0;
 
             const auto trap = frame.SynchronousFaultData.TrapNo;
+            if (in_loop) {
+                ++inversion->calls;
+                inversion->fex_ticks += ticks;
+                if (inversion->live.count)
+                    inversion->verify(cpu, ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0),
+                                      retired, trap == 14 || std::atomic_ref(r.cancelled).load());
+            }
             if (trap == 14) {
                 const auto addr = run.FaultAddress, size = run.FaultWidth;
                 const auto access = run.FaultPermission & ~8ULL;
@@ -1554,10 +1605,23 @@ struct FexExecutor::Impl {
 #endif
             const auto* primary = std::getenv("PS5_FEX_PRIMARY");
             primary_execution = primary && std::string_view(primary) == "1";
+#ifdef FEXCORE_N0_TRACE
+            if (const char* n = std::getenv("PS5_FEX_N0"); n && std::string_view(n) == "1" && primary_execution)
+                hooks.n0 = std::make_unique<FexN0>();
+#endif
             const auto* sums = std::getenv("PS5_FEX_BYTE_ADD");
             const auto* training = std::getenv("PS5_FEX_TRAIN_EDGES");
             byte_sums = primary_execution && sums && std::string_view(sums) == "1" &&
                         !(training && std::string_view(training) == "1");
+            if (const auto* mode = std::getenv("PS5_FEX_EXPERIMENT_INVERT");
+                mode && *mode && std::string_view(mode) != "0") {
+                if (!primary_execution || (training && std::string_view(training) == "1"))
+                    throw std::invalid_argument("conflicting_invert_mode");
+#ifdef FEXCORE_N0_TRACE
+                if (hooks.n0) throw std::invalid_argument("conflicting_n0_invert_mode");
+#endif
+                inversion = std::make_unique<invert::Bridge>(mode);
+            }
             const auto* transfer_mode = std::getenv("PS5_FEX_BANKS");
             banks = primary_execution && (!transfer_mode || std::string_view(transfer_mode) != "0");
             const auto* dirty = std::getenv("PS5_FEX_DIRTY_GPRS");
@@ -1694,6 +1758,8 @@ struct FexExecutor::Impl {
             std::fprintf(stderr, "FEX_CHEAP_ENTRY %llu\n", hooks.run.CheapEntrySites);
 #endif
         if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING_SKIPPED_RUNS %llu\n", dispatches);
+        if (inversion) std::fprintf(stderr, "FEX_INVERT_TOTAL %llu %llu %llu\n",
+                                    inversion->chunks, inversion->charges, inversion->checks);
         if (byte_sums) std::fprintf(stderr, "FEX_BYTE_ADD chunks=%llu\n", sum_chunks);
         const auto fex_ns = ticks_to_ns(fex_ticks);
         const auto cold_ns = ticks_to_ns(cold_ticks);
@@ -1878,6 +1944,11 @@ void FexExecutor::frame(uint64_t sequence) {
 #ifdef FEXCORE_CHECKED_HOT_REGIONS_V1
     x.hooks.edges.frame(sequence);
 #endif
+#ifdef FEXCORE_N0_TRACE
+    if (x.hooks.n0) x.hooks.n0->frame(sequence);
+#endif
+    if (x.inversion) x.inversion->report(sequence, ticks_to_ns(x.inversion->ticks),
+                                         ticks_to_ns(x.inversion->fex_ticks));
     x.report(std::to_string(sequence));
     if (x.profile_refills)
         std::fprintf(stderr, "FEX_LOOKUP %llu %llu %llu\n", sequence, x.lookup_probes, ticks_to_ns(x.lookup_ticks));
@@ -1926,6 +1997,7 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
 #ifdef FEXCORE_CHECKED_POLL_SHARE_V1
         if (x.hooks.run.SharePollAddress()) settings |= uint64_t{1} << 40;
 #endif
+        if (x.inversion) throw std::invalid_argument("invert_plan_unsupported");
         if (x.byte_sums) settings |= uint64_t{1} << 35;
 #ifdef FEXCORE_CHECKED_ENTRYPAIR30_V1
         if (x.hooks.run.ShortEntry) settings |= uint64_t{1} << 37;

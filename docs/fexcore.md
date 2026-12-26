@@ -222,6 +222,25 @@ submission interval including services. First frame time starts at the first
 process monitor sample and includes launch qualification. Cold and warm
 refer to the entry plan, not OS file caches.
 
+### Host timing and contention
+
+On macOS, `tools/fex_bench.py` stamps each completed host poll in
+`load.jsonl` with `clock=CLOCK_MONOTONIC_RAW`. Its `monotonic_ns` field
+uses the same clock as the live launcher's C++ `steady_clock`. Both
+include system sleep. The separate `uptime_ns` field excludes sleep.
+Scoring rejects a change of more than 20 ms in the difference between
+those clocks relative to the first poll. This tolerance allows for
+scheduling delays between the two reads. Live runs check the offset
+again after process exit to cover the final wait. That clock read does
+not count as a load sample.
+
+Scoring requires increasing timestamps and at least one poll at or after
+the loading frame's `resume_ns`. A contended poll at that boundary or
+later invalidates the run. Polling can miss short bursts of activity.
+The first retirement must be at or after the first poll. Older logs lack
+the clock marker and may use a different epoch for host samples. Collect
+fresh logs to score them with these checks. Input manifests are unchanged.
+
 ## Measuring checked instruction coverage
 
 Use a scored Unicorn control with the same inputs. From the comparison
@@ -632,6 +651,8 @@ fallback run in both modes. No service timing is required to use the index.
 With profiling also enabled, `SERVICE_INDEX_ACTIVE` marks the first successful
 indexed dynamic call in the session.
 
+See the [private N0 diagnostic](fex-n0.md) for ordered block traces and function ranking.
+
 ### Profile-guided checked regions
 
 Use `PS5_FEX_BUILD_HOT_REGIONS=1 experiments/fex/build.sh "$PREFIX"` in a
@@ -1039,3 +1060,5 @@ interval clock reads and omitted checks, including repeated visits to
 the same boundary. It excludes entry and fallback checks. Short runs
 need not reduce clock reads by a factor of 500. Use
 `cpu.continuous_fex_deadline500` for boundary and fallback checks.
+
+See [the native loop bridge](fex-invert.md) for opt-in execution and replay verification and [N0](fex-n0.md) for private checked-block profiling.
