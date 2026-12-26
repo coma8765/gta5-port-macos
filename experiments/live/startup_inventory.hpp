@@ -61,6 +61,21 @@ inline int startup_inventory(const char* source) {
     for (size_t i = 0; i < m.relocations.size(); ++i) {
         const auto& r = m.relocations[i];
         const auto& b = plan.bindings[i];
+        if (std::getenv("PS5_IMPORT_REPORT") && r.symbol) {
+            for (const auto& ref : imports.symbols) {
+                if (ref.symbol_index != r.symbol) continue;
+                auto& mod = imports.modules.at(ref.module);
+                auto& lib = imports.libraries.at(ref.library);
+                const bool terminal = std::ranges::any_of(scoped_calls, [&](auto c) {
+                    return c.terminal && c.pc == b.value;
+                });
+                std::cerr << "IMPORT " << r.symbol << ' ' << mod.dependency << ' ' << lib.name
+                          << ' ' << ref.nid << ' ' << unsigned(ref.type) << ' '
+                          << (b.deferred ? "deferred" : terminal ? "terminal" :
+                              b.decision == BindingDecision::bound ? "bound" : "rejected")
+                          << ' ' << mod.version << ' ' << lib.version << '\n';
+            }
+        }
         if (b.decision == BindingDecision::rejected) ++rejected;
         if (b.deferred) ++deferred;
         if (!r.symbol || r.symbol >= m.symbols.size() || m.symbols[r.symbol].section ||
