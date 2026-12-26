@@ -51,6 +51,15 @@ def generate(header, image):
         temp, _, _ = inventory([dict(pc=BASE, hex=raw.hex(), retired=1)], 1)
         if trace(temp[BASE], temp, continuations(temp)):
             raise ValueError('unsound frame input')
+    # Incomplete immutable metadata cannot authorize a return shortcut.
+    gap = [(pc, data) for pc, data in spans if not pc <= BASE+41 < pc+len(data)]
+    try:
+        list(emit(blocks, gap, observed))
+    except ValueError as error:
+        if str(error) != 'unvalidated return continuation':
+            raise
+    else:
+        raise ValueError('accepted missing continuation span')
     output = '\n'.join(emit(blocks, spans, observed))
     assert 'm.predict(' in output and 'm.recall(' in output
     header.write_text(output + '\n')
