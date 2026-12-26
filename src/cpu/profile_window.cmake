@@ -1,0 +1,17 @@
+# Optional interval in a private, unscored compiler training build.
+set(PS5_ARM_PROFILE_WINDOW "" CACHE STRING "Reset after frame AFTER and dump after END (AFTER:END)")
+if("${PS5_ARM_PROFILE_WINDOW}" STREQUAL "")
+    return()
+endif()
+if(NOT PS5_CPU_PROFILE_GENERATE OR PS5_CPU_PROFILE_USE OR PS5_CPU_AUTO_PGO OR
+   NOT PS5_FEXCORE OR NOT PS5_ARM_NATIVE_HEADER OR PS5_ARM_NATIVE_FIXTURE)
+    message(FATAL_ERROR "PS5_ARM_PROFILE_WINDOW requires manual CPU profile generation and a private ARM header")
+endif()
+if(NOT "${PS5_ARM_PROFILE_WINDOW}" MATCHES "^([1-9][0-9]*):([1-9][0-9]*)$")
+    message(FATAL_ERROR "PS5_ARM_PROFILE_WINDOW requires AFTER:END in positive decimal frames")
+endif()
+set(arm_profile_after "${CMAKE_MATCH_1}")
+set(arm_profile_end "${CMAKE_MATCH_2}")
+if(arm_profile_after GREATER_EQUAL arm_profile_end OR arm_profile_end GREATER 4294967295)
+    message(FATAL_ERROR "PS5_ARM_PROFILE_WINDOW requires 0 < AFTER < END <= 4294967295")
+endif()

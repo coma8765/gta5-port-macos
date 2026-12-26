@@ -10,6 +10,13 @@
 #include "runtime/agc_linear_upload_capture.hpp"
 #include "services/mount.hpp"
 
+#ifdef PS5_ARM_PROFILE_AFTER
+// Only the CPU adapter is instrumented. The profile interface header
+// substitutes no-ops for callers in uninstrumented translation units.
+extern "C" void __llvm_profile_reset_counters();
+extern "C" int __llvm_profile_dump();
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -575,6 +582,16 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                     session.pump_audio(limits.audio_room());
                 if (limits.profile_live_cpu) {
                     engine.profile_frame(sequence);
+#ifdef PS5_ARM_PROFILE_AFTER
+                    if (sequence == PS5_ARM_PROFILE_AFTER && cpu::arm_native_active(engine)) {
+                        __llvm_profile_reset_counters();
+                        std::fprintf(stderr, "ARM_PROFILE_RESET %u\n", unsigned(sequence));
+                    }
+                    if (sequence == PS5_ARM_PROFILE_END && cpu::arm_native_active(engine)) {
+                        const int rc = __llvm_profile_dump();
+                        std::fprintf(stderr, "ARM_PROFILE_DUMP %u %d\n", unsigned(sequence), rc);
+                    }
+#endif
                     auto& timing = result.live_cpu_timing.emplace();
                     if (prior_completion) timing.guest_and_services_us = elapsed_microseconds(Clock::now() - *prior_completion);
                     timing.unicorn_us = elapsed_microseconds(engine_time);
