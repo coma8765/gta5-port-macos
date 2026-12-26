@@ -721,8 +721,10 @@ private:
                 if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
                 if ((op[prefix - 1] & 7) == 2) return true; // VSUBSS
                 [[fallthrough]];
-            case 0x5b: case 0x5f: case 0xc2:
+            case 0x5b: case 0x5f:
                 return (op[prefix - 1] & 4) != 0;
+            case 0xc2: // VCMPPS XMM/YMM, preserve the existing wide hook.
+                return (op[prefix - 1] & 4) != 0 || (op[prefix - 1] & 3) == 0;
             case 0x58: case 0x59:
                 if ((op[prefix - 1] & 7) == 2) return true; // VADDSS/VMULSS including VEX3
                 if ((op[prefix - 1] & 3) <= 1) return true; // VADDPS/PD, VMULPS/PD XMM/YMM

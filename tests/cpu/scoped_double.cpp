@@ -175,6 +175,54 @@ struct Cases {
         probe(high, input, {bits(2)}, 0x9fe0, {bits(5),11}, 0, 5);
     }
 
+    void compare_packed() {
+        constexpr uint32_t all=UINT32_MAX, inf=0x7f800000, neg=0x80000000;
+        using Floats=std::array<uint32_t,8>;
+        const Floats lhs{0xc0000000,neg,inf,0x7fc12345,neg,0x3f800000,neg|1,inf};
+        const Floats rhs{0xbf800000,0,inf,0,0,0x40000000,neg,neg|inf};
+        const auto a=std::bit_cast<Lanes>(lhs), b=std::bit_cast<Lanes>(rhs);
+        const Floats less{all,0,0,0,0,all,0,0}, equal{0,all,all,0,all,0,all,0};
+        for (bool wide : {false,true}) {
+            const auto vex=uint8_t(wide ? 0xfc : 0xf8);
+            auto masks=[&](Floats m) {
+                if (!wide) for (unsigned i=4;i<8;++i) m[i]=0;
+                return std::bit_cast<Lanes>(m);
+            };
+            auto le=less, unequal=equal;
+            for (size_t i=0;i<8;++i) {
+                le[i]|=equal[i];
+                unequal[i]=~equal[i];
+            }
+            // Quiet LT/LE and signaling LT/LE return the same masks. Only
+            // signaling predicates raise IE on a quiet NaN in an active lane.
+            for (uint8_t predicate : {0,1,2,4,17,18}) {
+                const auto expected=masks(predicate==0 ? equal : predicate==4 ? unequal :
+                                          predicate==1 || predicate==17 ? less : le);
+                const auto flags=predicate==1 || predicate==2 ? 1u : 0u;
+                probe({0xc5,vex,0xc2,0xc1,predicate},a,b,scoped|4,expected,flags);
+                probe({0xc5,vex,0xc2,0x06,uint8_t(predicate|0xe0)},a,b,scoped,expected,flags,
+                      UINT64_MAX,3,{},wide ? 32 : 16);
+            }
+            auto signaling=lhs;
+            signaling[3]=0x7f800001;
+            probe({0xc5,vex,0xc2,0xc1,17},std::bit_cast<Lanes>(signaling),b,scoped,masks(less),1);
+            probe({0xc5,vex,0xc2,0x06,17},a,b,scoped,a,0,UINT64_MAX,0,"read_unmapped");
+            probe({0xc5,vex,0xc2,0xc1,3},a,b,scoped,a,0,UINT64_MAX,0,"unsupported_packed_float");
+        }
+        auto denormal=less;
+        denormal[6]=all;
+        probe({0xc5,0xfc,0xc2,0xc1,17},a,b,0x1f80,std::bit_cast<Lanes>(denormal),2);
+        probe({0xc5,0xfc,0xc2,0xc1,17},a,b,0x9f40,a,0,UINT64_MAX,0,"unsupported_packed_float_mxcsr");
+
+        // Feed the low XMM mask into VTESTPS with a RIP-relative operand.
+        // Lane 0 is less, while lane 1 is equal because +0 and -0 compare equal.
+        std::vector<uint8_t> test{0xc5,0xf8,0xc2,0xc1,0x11,0xc4,0xe2,0x79,0x0e,0x05};
+        const auto disp=std::bit_cast<std::array<uint8_t,4>>(uint32_t(data+32-(next+13+test.size()+4)));
+        test.insert(test.end(),disp.begin(),disp.end());
+        test.insert(test.end(),{0x0f,0x94,0xc0,0x0f,0x92,0xc1}); // setz al, setc cl
+        probe(test,a,b,scoped,{all},0,UINT64_MAX-255,1);
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -210,6 +258,7 @@ int main(int argc, char** argv) try {
     cases.widen();
     cases.round_packed();
     cases.fused_double();
+    cases.compare_packed();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());
