@@ -1,4 +1,6 @@
 #include "cpu/native_threads.hpp"
+#include "native_flags.hpp"
+#include <string_view>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -22,13 +24,17 @@ auto state(const Exit& e) {
 auto deadline() { return std::chrono::steady_clock::now() + 3s; }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     constexpr uint64_t code = 0x1700000, entry = code+64, target = code+36, after = code+128,
                        cold = code+192, data = code+16384;
     // Target is the ADD/RET entry of the generated integer fixture. Other
     // instructions exercise checked FEX, and LAHF forces a reference resume.
     std::array<uint8_t,43> image{};
     check(std::fread(image.data(),1,image.size(),stdin) == image.size(), "missing image");
+    if (argc == 2 && std::string_view(argv[1]) == "--flags") {
+        flag_fixture::run(image);
+        return 0;
+    }
     constexpr uint8_t load[]{
         0xc5,0xfe,0x6f,0x07,      // vmovdqu ymm0,[rdi]
         0xc5,0xfe,0x6f,0x4f,32,   // vmovdqu ymm1,[rdi+32]

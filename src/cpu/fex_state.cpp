@@ -66,7 +66,11 @@ bool transfer(uc_engine* uc, FEXCore::Context::Context& ctx, FEXCore::Core::Inte
     uint32_t flags = out->flags;
     if (regs.flags) {
         constexpr uint32_t arithmetic = 0x8d5; // CF PF AF ZF SF OF
-        const auto result = ctx.ReconstructCompactedEFLAGS(thread, false, nullptr, 0);
+        const auto result =
+#ifdef PS5_ARM_NATIVE_HEADER
+            out->compact ? out->compact_flags :
+#endif
+            ctx.ReconstructCompactedEFLAGS(thread, false, nullptr, 0);
         flags = (flags & ~arithmetic) | (result & arithmetic);
         // AF is architecturally undefined for logical instructions. Match Unicorn.
         if (regs.logical) flags &= ~0x10u;

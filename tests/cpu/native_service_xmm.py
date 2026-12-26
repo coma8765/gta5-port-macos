@@ -30,3 +30,15 @@ for arm, lazy, banks, timing in ((0,1,1,1), (1,0,1,1), (1,1,1,1), (1,1,0,1), (1,
         assert (writes == 3 and not missing) if banks else (writes == 2 and missing > 0)
     else:
         assert not stats
+    if arm:
+        p = subprocess.run([sys.argv[1], '--flags'], env=env, input=IMAGE, capture_output=True)
+        if p.returncode:
+            sys.stderr.buffer.write(p.stderr)
+            p.check_returncode()
+        rows = [list(map(int, l.split()[1:])) for l in p.stderr.splitlines() if l.startswith(b'ARM_NATIVE ')]
+        assert [r[0] for r in rows] == [1, 2, 3]
+        assert all(not r[6] for r in rows)
+        # Per seed the full-budget and overflow calls each retire
+        # ADD and RET. An interior stop and a short budget use FEX.
+        assert [r[3] for r in rows] == [16, 17, 23], rows
+        assert rows[2][3] == rows[1][3]+6 and rows[2][7] == rows[1][7]+3
