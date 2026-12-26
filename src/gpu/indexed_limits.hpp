@@ -6,7 +6,7 @@ namespace ps5::gpu {
 // journal keep their own independent bounds.
 inline constexpr size_t indexed_range_count_limit = 4096;
 inline constexpr size_t indexed_range_payload_limit = 128u << 20;
-inline constexpr size_t indexed_snapshot_payload_limit = 3 * indexed_range_payload_limit;
+inline constexpr size_t indexed_snapshot_payload_limit = 4 * indexed_range_payload_limit;
 inline constexpr size_t indexed_ranges_limit = indexed_snapshot_payload_limit + 16 + 32 * indexed_range_count_limit;
 
 struct IndexedSnapshotBudget {

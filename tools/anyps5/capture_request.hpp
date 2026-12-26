@@ -316,12 +316,16 @@ std::array<std::uint8_t, 8> export_mappings(const auto& draw, bool indexed = fal
                            (indexed && format == 14u && number == 7u && slot_export == 9u) ||
                            (format == 10u && number == 0u) ||
                            (format == 5u && number == 7u) ||
+                           // State.cpp DecodeColorFormatRaw case 5, native RG16 UNORM.
+                           (indexed && format == 5u && number == 0u && slot_export == 5u) ||
                            (format == 12u && number == 7u);
         // DecodeColorFormatRaw: the UNORM 10:10:10:2 and alternate
         // BGRA8 formats carry their channel order in the attachment.
         const bool indexed_identity = indexed && number == 0 &&
             ((format == 9 && swap <= 1) || (format == 10 && swap == 1));
-        if (!indexed_identity && (!known || swap != 0u)) throw std::runtime_error("unsupported_color_export_mapping");
+        // Alternate sRGB maps to BGRA8Unorm_sRGB on the attachment.
+        const bool bgra_srgb = indexed && format == 10u && number == 6u && swap == 1u && slot_export == 4u;
+        if (!bgra_srgb && !indexed_identity && (!known || swap != 0u)) throw std::runtime_error("unsupported_color_export_mapping");
         mappings[index] = 0xe4u;
     }
     return mappings;
