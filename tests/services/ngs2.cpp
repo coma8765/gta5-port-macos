@@ -373,11 +373,20 @@ void create_checks() {
         check(system.gain(0x1000) == 0.5f);
     }
     put(unity + 8, std::bit_cast<uint32_t>(1.28f));
-    fails("unsupported_ngs2_voice_command", update);
+    check(!update() && system.gain(0x1000) == 1.28f);
     check(!mixer_gain() && system.gain(0x2000) == 1.28f);
+    put(unity + 8, 0x40000000u); // Recorded sampler gain command {6, 0x100, 2.0f}.
+    check(!update() && system.gain(0x1000) == 2.0f);
+    put(unity + 8, std::bit_cast<uint32_t>(32.0f));
+    check(!update() && system.gain(0x1000) == 32.0f);
     put(unity + 8, std::bit_cast<uint32_t>(33.0f));
+    fails("unsupported_ngs2_voice_command", update);
+    check(system.gain(0x1000) == 32.0f);
     fails("unsupported_ngs2_voice_command", mixer_gain);
     check(system.gain(0x2000) == 1.28f);
+    // Restore the half-volume input used by the PCM checks below.
+    put(unity + 8, 0x3f000000u);
+    check(!update() && system.gain(0x1000) == 0.5f);
     auto pitch = [&] { return system.sampler_pitch(mem, 0x1000, unity); };
     put(unity, uint64_t{0x10000005} << 32 | 16);
     check(system.pitch(0x1000) == 1);
