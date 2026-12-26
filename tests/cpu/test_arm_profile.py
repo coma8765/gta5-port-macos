@@ -173,6 +173,15 @@ class TrainingTests(unittest.TestCase):
         self.assertNotEqual(self.invoke(), 0)
         self.assertFalse(self.merges)
 
+    def test_qualification_reports(self):
+        marker = 'ARM_NATIVE_THREADS workers=1 handoffs=0 gpu_owner_runs=0\n'
+        self.log = marker + LOG
+        self.assertNotEqual(self.invoke(), 0)
+        self.assertFalse(self.merges)
+        self.log = ('[cpu_test] ' + marker) * 100 + LOG
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(len(self.merges), 1)
+
     def test_exact_prefix(self):
         for bad in ('', frame(1), frame(2, dispatches=5), frame(2, cross_frame=0), frame(2, queue=9)):
             self.log = LOG.replace(frame(2), bad)
