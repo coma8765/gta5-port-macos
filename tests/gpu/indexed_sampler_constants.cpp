@@ -1,5 +1,7 @@
 #include "gpu/indexed_sampler_constants.hpp"
+#include "gpu/indexed_sampler_state.hpp"
 #include <stdexcept>
+#include <string_view>
 
 using namespace ps5::gpu;
 
@@ -137,6 +139,43 @@ void loop_constants() {
     check(decode(late).empty());
 }
 
+void sampler_states() {
+    auto expect = [](Word mode, Word filters, IndexedSamplerState expected) {
+        const auto s = indexed_sampler_state({mode,0xfff000,filters,0});
+        check(s.wrap == expected.wrap && s.r_wrap == expected.r_wrap &&
+              s.linear == expected.linear && s.mip_linear == expected.mip_linear &&
+              s.anisotropy == expected.anisotropy && s.bias == expected.bias);
+    };
+    expect(0x600,0x06f00000,{true,true,true,false,8,0});
+    expect(0x600,0x06f03fb4,{true,true,true,false,8,-19.f/64});
+    expect(0x692,0x06f03fb4,{false,false,true,false,8,-19.f/64});
+    expect(0x092,0x05500000,{false,false,true,false,1,0});
+    expect(0x000,0x06500000,{true,true,true,false,1,0});
+    expect(0x000,0x0a500000,{true,true,true,true,1,0});
+    expect(0x092,0x05000000,{false,false,false,false,1,0});
+    expect(0x812,0x06f00000,{false,true,true,false,16,0});
+    expect(0x600,0x06f00f00,{true,true,true,false,8,15});
+    expect(0x600,0x06f03100,{true,true,true,false,8,-15});
+    auto reject = [](std::array<Word,4> d) {
+        try { (void)indexed_sampler_state(d); }
+        catch (const Error& e) {
+            check(std::string_view(e.reason) == "unsupported_indexed_sampler");
+            return;
+        }
+        check(false);
+    };
+    for (Word filters : {0x06f00001u,0x06f03fffu,0x06f00f04u,0x06f030fcu,
+                         0x06f01000u,0x06f03000u,0x06f02000u,0x06d00000u,
+                         0x02f00000u,0x0ef00000u,0x07f00000u,0x06a00000u})
+        reject({0x600,0xfff000,filters,0});
+    for (Word bit = 14; bit < 32; ++bit)
+        if (bit < 20 || bit >= 28) reject({0x600,0xfff000,0x06f00000u | (1u<<bit),0});
+    for (Word mode : {0x001u,0x080u,0xa00u,0x1000u,0x80000000u})
+        reject({mode,0xfff000,0x06f00000,0});
+    reject({0,0xfff001,0x06500000,0});
+    reject({0,0xfff000,0x06500000,1});
+}
+
 void boundaries() {
     const auto original = block(12);
     const auto expected = decode(original);
@@ -181,6 +220,7 @@ void boundaries() {
 } // namespace
 
 int main() {
+    sampler_states();
     definitions();
     loop_constants();
     {
