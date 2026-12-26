@@ -107,6 +107,18 @@ PROGRAMS = [
      (32, rip(13, 32, '4c8b0d', DATA+4094) + ' eb17'),
      (64, rip(13, 64, 'c57b1005', DATA+8184) + ' eb16'),
      (96, rip(13, 96, '488b1d', DATA+8192) + ' eb17')],
+    # Carry one RBP proof around the loop. RSI may overwrite the spill
+    # between its store and reload. The reload is also an external root.
+    [(0, '488b45f8 eb1a'),
+     (32, '488945f0 4c8906 eb17'),
+     (64, '488b55f0 eb1a'),
+     (96, '488955f8 ffc9 7598')],
+    # Pending XMM8 spans POP RBP. A refused refresh must publish it,
+    # then run INC EAX exactly once before the checked scalar store.
+    [(0, '488b55f0 c57b1006 eb16'),
+     (32, '4c8b4df8 5d eb19'),
+     (64, 'ffc0 c57b1145f8 eb17'),
+     (96, '4c8b55f8 eb1a')],
 ]
 
 
@@ -142,7 +154,8 @@ def program():
                 possible = edges[:1]
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
-        roots = (0, pcs.index(start+11)) if not j else (0,)
+        secondary = {0: 11, 14: 64}.get(j)
+        roots = (0, pcs.index(start+secondary)) if secondary else (0,)
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -179,7 +192,14 @@ def generate(folder):
                 if (body.count('m.fixed_read(') != len(targets) or
                         any(body.count(f'm.fixed_read(0x{DATA+t:x}ULL)') != targets.count(t) for t in targets)):
                     raise ValueError('unexpected fixed read selection')
-        elif marker in output or 'm.fixed_read(' in output:
+            for j in (14, 15):
+                body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
+                if (body.count('bp_proof = m.stack_ram<true, true>') != 2 or
+                        body.count('m.operand<false>(bp_anchor + ') != 4):
+                    raise ValueError('missing RBP span or direct operands')
+                if j == 15 and not any('if (!bp_proof)' in line and marker in line for line in body.splitlines()):
+                    raise ValueError('scalar not pending at RBP refresh')
+        elif marker in output or 'm.fixed_read(' in output or 'bp_proof' in output:
             raise ValueError('offset optimization in control dispatcher')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(

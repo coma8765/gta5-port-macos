@@ -38,6 +38,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     yield f'  bool admit = m.stop - {literal(start)} >= {width} && m.service - {literal(start)} >= {width};'
     probes, slots = [], {}
     ranges, carry = {}, set()
+    bp_ranges, bp_carry = {}, set()
     scalar = None
     if stack or offsets is not None:
         import graph_grants
@@ -49,6 +50,11 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                 raise ValueError('select only one graph stack policy')
             plan = graph_offsets.plan(graph, blocks, fuse, offsets)
             ranges, carry, slots = plan.ranges, plan.carry, plan.slots
+            bp = graph_offsets.plan_bp(graph, blocks, fuse, offsets)
+            bp_ranges, bp_carry = bp.ranges, bp.carry
+            if slots.keys() & bp.slots.keys():
+                raise ValueError('overlapping graph stack proofs')
+            slots.update(bp.slots)
             import graph_scalar
             scalar = graph_scalar.plan(graph, blocks, offsets)
     for key, expr in probes:
@@ -78,13 +84,23 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     yield '    m.blocks += count;'
     yield '    if (fault) m.refuse(pc, left); else m.commit(pc, left);'
     yield '  };'
-    # The checked pointer is live only between compatible nodes. Every
-    # external ingress and incompatible internal edge goes through P.
-    refresh = set(graph.roots)
-    refresh.update(v for u, node in enumerate(nodes) for v in node.successors if (u, v) not in carry)
-    refresh.intersection_update(ranges)
+    # An edge may keep either pointer independently. External entry can
+    # never carry either proof. Emit only the refresh paths actually used.
+    def refresh(u, v):
+        sp = v in ranges and (u, v) not in carry
+        bp = v in bp_ranges and (u, v) not in bp_carry
+        return ('P' if sp else '') + ('B' if bp else '')
+
+    paths = [set() for _ in nodes]
+    for v in graph.roots:
+        paths[v].add(refresh(None, v))
+    for u, node in enumerate(nodes):
+        for v in node.successors:
+            paths[v].add(refresh(u, v))
     if ranges:
         yield '  uint64_t anchor; uint8_t* proof;'
+    if bp_ranges:
+        yield '  uint64_t bp_anchor; uint8_t* bp_proof;'
 
     def event(field):
         return f'm.offset_event<&Dispatcher::Links::offset_{field}>();'
@@ -101,12 +117,9 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
         return '{ ' + publish() + ' ' + stmt + ' }' if pending else stmt
 
     def ingress(u, v):
-        if v not in ranges:
-            stmt = f'goto L{v};'
-        elif (u, v) in carry:
-            stmt = f'{event("reuses")} goto L{v};'
-        else:
-            stmt = f'goto P{v};'
+        reused = int((u, v) in carry) + int((u, v) in bp_carry)
+        label = refresh(u, v) or 'L'
+        stmt = (event('reuses') + ' ') * reused + f'goto {label}{v};'
         if scalar and v in scalar.incoming:
             assert pending
             return stmt
@@ -129,13 +142,20 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
 
         resume = finish(f'save({pc}); {ordinary(node.pc)}')
         cancel = finish(f'return save({pc});')
-        if k in refresh:
-            low, width = ranges[k]
-            yield f'P{k}:'
-            yield f'  {event("probes")} if (count) {event("refreshes")}'
-            yield f'  anchor = regs[4] + {literal(low)};'
-            yield f'  proof = m.stack_ram<true, false>(anchor, {width});'
-            yield f'  if (!proof) {{ {event("misses")} {resume} }}'
+        labels = sorted(paths[k] - {''})
+        for label in labels:
+            yield f'{label}{k}:'
+            for kind in label:
+                is_bp = kind == 'B'
+                low, width = (bp_ranges if is_bp else ranges)[k]
+                prefix = 'bp_' if is_bp else ''
+                bank = 'true' if is_bp else 'false'
+                yield f'  {event("probes")} if (count) {event("refreshes")}'
+                yield f'  {prefix}anchor = regs[{5 if is_bp else 4}] + {literal(low)};'
+                yield f'  {prefix}proof = m.stack_ram<true, {bank}>({prefix}anchor, {width});'
+                yield f'  if (!{prefix}proof) {{ {event("misses")} {resume} }}'
+            if label != labels[-1]:
+                yield f'  goto L{k};'
         yield f'L{k}: {{'
         yield f'  if (left < {len(seq)}) {{ {resume} }}'
         yield f'  if (std::atomic_ref(m.cancel).load(std::memory_order_relaxed)) {cancel}'
@@ -198,7 +218,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                 if not out:
                     for t, z in edges.items():
                         dest = ingress(k, z)
-                        if (k, z) in carry:
+                        if (k, z) in carry or (k, z) in bp_carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
                     yield '    ' + finish('return save(target);')

@@ -1,4 +1,4 @@
-"""Share one checked RSP range across compatible edges of an ARM graph.
+"""Share checked RSP and RBP ranges across compatible edges of an ARM graph.
 
 The graph supplies legal edges. Their profile weights affect only which
 inconsistent stack adjustments require a fresh proof. Never cache values
@@ -56,19 +56,40 @@ def plan(graph, blocks, fuse, hits=None):
     check [anchor, anchor+width) for RW, anchor = live RSP + ranges[v][0]
     modulo 2**64. Failure resumes ordinary checked code at v before entry.
     """
+    return _plan(graph, blocks, fuse, hits, bp=False)
+
+
+def _bp_block(seq, fuse):
+    # Keep only complete RBP groups before the first clobber, including
+    # partial and implicit writes. A later RSP-derived group belongs to SP.
+    stop = next((j for j, (i, body, _, _) in enumerate(seq)
+                 if _effect(i, body)[1] != (5, 0)), len(seq))
+    groups = [(g['start'], g['end'], [(j, d, w) for j, d, _, w in g['uses']])
+              for g in fuse(seq, stack_singles=True)
+              if g['base'] == 5 and g['uses'][-1][0] < stop]
+    return (0 if stop == len(seq) else None), _compact(groups)
+
+
+def plan_bp(graph, blocks, fuse, hits=None):
+    """An independent span relative to live RBP, carried only if unchanged."""
+    return _plan(graph, blocks, fuse, hits, bp=True)
+
+
+def _plan(graph, blocks, fuse, hits, *, bp):
     if hits is None:
         hits = {}
     n = len(graph.nodes)
     changes, accesses, bounds = [], [], []
+    analyze = _bp_block if bp else _block
     for node in graph.nodes:
-        delta, groups = _block(blocks[node.pc], fuse)
+        delta, groups = analyze(blocks[node.pc], fuse)
         changes.append(delta)
         accesses.append(groups)
         bounds.append((min(g[0] for g in groups), max(g[1] for g in groups))
                       if groups else None)
 
-    # Weighted union with signed offsets. D[v] = RSP at v relative to
-    # its component's arbitrary origin. No measured SP is ever assumed.
+    # Weighted union with signed offsets. RBP edges always have delta 0.
+    # No measured register value is ever assumed.
     parent = list(range(n))
     distance = [0]*n
 
@@ -124,7 +145,23 @@ def plan(graph, blocks, fuse, hits=None):
                 live.add(u)
                 todo.append(u)
 
+    if bp:
+        # Start the second proof only at a use that can eliminate at least
+        # two guards, including a repeated group on a cycle. Keep transit
+        # nodes between uses, without pulling probes up to unrelated roots.
+        live = {u for u in live if len(accesses[u]) >= 2 or
+                (accesses[u] and any((u, v) in carry for v in graph.nodes[u].successors))}
+        todo = deque(live)
+        while todo:
+            u = todo.popleft()
+            for v in graph.nodes[u].successors:
+                if (u, v) in carry and v not in live:
+                    live.add(v)
+                    todo.append(v)
+        carry = {(u, v) for u, v in carry if u in live}
+
     ranges, slots = {}, {}
+    prefix = 'bp_' if bp else ''
     for u in sorted(live):
         root, shift = find(u)
         lo, hi = bounds[root]
@@ -135,6 +172,6 @@ def plan(graph, blocks, fuse, hits=None):
                 offset = disp - low
                 if not 0 < width <= hi-lo or not 0 <= offset <= hi-lo-width:
                     raise ValueError('invalid graph stack offset')
-                slots[u, j] = (f'm.operand<false>(anchor + {literal(offset)}, '
-                               f'proof, {offset}, {width}, true)')
+                slots[u, j] = (f'm.operand<false>({prefix}anchor + {literal(offset)}, '
+                               f'{prefix}proof, {offset}, {width}, true)')
     return Plan(ranges, carry, slots)

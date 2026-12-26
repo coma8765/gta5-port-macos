@@ -397,6 +397,82 @@ void fixed_reads() {
     }
 }
 
+void frame_pointer_paths() {
+    // Both roots must check the current RBP. A loop iteration reads back
+    // a spill after an aliasing RSI write. RSP is deliberately unmapped.
+    for (bool second : {false,true}) {
+        auto s = seed(14);
+        s.r[4] = 0;
+        s.r[5] = second ? data+4608 : data+600;
+        s.r[6] = s.r[5]-16;
+        if (second) {
+            s.pc += 64;
+            s.r[1] = 1;
+        }
+        for (unsigned cut = 0; cut <= 50; ++cut) compare(offset,s,{.budget=cut});
+        for (unsigned n = 1; n <= 20; ++n) compare(offset,s,{.cancel_at=n});
+        for (Run cfg : {Run{.service=s.pc+32},Run{.stop=s.pc+4},Run{.protect=true},
+                        Run{.fence=s.r[5]-16},Run{.mutate=true},Run{}}) compare(offset,s,cfg);
+        auto a = s;
+        const auto stats = offset(a,{});
+        const auto value = second ? word(s,s.r[5]-16) : s.r[8];
+        require(a.pc == code+14*256+104 && a.retired == (second ? 5 : 50) &&
+                a.blocks == (second ? 2 : 20) && !a.r[1] && a.r[2] == value &&
+                word(a,s.r[5]-8) == value && stats.regions == 1 && stats.blocks == a.blocks &&
+                stats.groups == a.blocks && stats.probes == 1 && !stats.misses &&
+                !stats.refreshes && stats.reuses+1 == a.blocks, "RBP loop or secondary entry");
+        if (second) {
+            // The RW span is denied, but the first guest read is legal.
+            a = s;
+            const auto ro = offset(a,{.protect=true});
+            require(ro.misses && a.retired == 2 && a.pc == s.pc+32 && a.r[2] == value &&
+                    a.page == s.page, "RBP read-only fallback skipped a legal read");
+        }
+    }
+    for (uint64_t base : {data+8,data+4104,data+8193,code+16,uint64_t{0},UINT64_MAX}) {
+        auto s = seed(14);
+        s.r[5] = base;
+        compare(offset,s,{});
+        compare(offset,s,{.protect=true});
+        compare(offset,s,{.fence=data+4096});
+    }
+    // POP RBP kills a live proof while a loaded scalar is pending.
+    // Failed refreshes must leave the source published before the
+    // ordinary block executes INC EAX and attempts the scalar write.
+    auto s = seed(15);
+    put(s,sp,data+4608);
+    const auto value = word(s,s.r[6]);
+    for (Run cfg : {Run{},Run{.protect=true},Run{.fence=data+4600}}) {
+        for (unsigned cut = 0; cut <= 12; ++cut) {
+            cfg.budget = cut;
+            compare(offset,s,cfg);
+        }
+        cfg.budget = 256;
+        for (unsigned n = 1; n <= 4; ++n) {
+            cfg.cancel_at = n;
+            compare(offset,s,cfg);
+        }
+        cfg.cancel_at = 0;
+        auto a = s;
+        const auto stats = offset(a,cfg);
+        require(a.r[4] == sp+8 && a.r[5] == data+4608 && a.r[0] == 4 &&
+                a.r[2] == word(s,s.r[5]-16) && a.r[9] == word(s,s.r[5]-8) &&
+                a.modified == 0x100 && a.lo[8][0] == value && !a.lo[8][1] &&
+                !std::memcmp(a.hi[8],s.hi[8],16), "POP RBP lost prefix or scalar");
+        if (cfg.protect || cfg.fence) {
+            require(stats.misses == 1 && stats.refreshes == 1 && stats.blocks == 2 &&
+                    stats.steps == 6 && a.retired == 7 && a.pc == s.pc+66 && a.page == s.page,
+                    "denied RBP refresh restarted at wrong instruction");
+        } else {
+            require(!stats.misses && stats.probes == 3 && stats.reuses == 3 &&
+                    stats.refreshes == 1 && stats.groups == 5 && stats.blocks == 4 &&
+                    a.retired == 11 && a.pc == s.pc+128 && a.r[10] == value &&
+                    word(a,data+4600) == value && word(a,s.r[5]-8) == word(s,s.r[5]-8),
+                    "POP RBP used the old span");
+        }
+    }
+}
+
 void offset_paths() {
     auto s = seed(6);
     auto stats = offset(s,{});
@@ -446,6 +522,7 @@ int main() try {
     exercise(granted);
     exercise(offset);
     offset_paths();
+    frame_pointer_paths();
     scalar_paths();
     fixed_reads();
     std::printf("%u ordinary/graph comparisons\n",checks);
