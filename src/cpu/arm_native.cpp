@@ -155,13 +155,26 @@ struct Machine {
     // Narrow SSE-delegated moves preserve YMMH in the checked reference.
     template<unsigned Width, bool Aligned>
     bool load_vec(auto addr, unsigned dst) {
+        return load_vec<Width, Aligned>(modified, addr, dst);
+    }
+    template<unsigned Width, bool Aligned>
+    bool load_vec(uint16_t& dirty, auto addr, unsigned dst) {
         if (Aligned && (uint64_t(addr) & 15)) return false;
         auto* p = ram<false>(addr, Width);
         if (!p) return false;
         auto* v = xmm + 16 * dst;
+        // A scalar load zeroes the rest of XMM, preserving YMMH. Keep
+        // the guest read narrow even at the last byte of a checked page.
+#if defined(__aarch64__)
+        static_assert(Width == 4 || Width == 8 || Width == 16);
+        uint8x16_t value{};
+        std::memcpy(&value, p, Width);
+        std::memcpy(v, &value, sizeof(value));
+#else
         std::memcpy(v, p, Width);
         if constexpr (Width < 16) std::memset(v + Width, 0, 16 - Width);
-        modified |= 1u << dst;
+#endif
+        dirty |= 1u << dst;
         return true;
     }
     template<unsigned Width, bool Aligned>

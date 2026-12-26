@@ -111,9 +111,9 @@ void independent(Runner run, unsigned k) {
     auto s = seed(k);
     const auto start = s.pc;
     const auto stats = run(s,{});
-    constexpr unsigned steps[]{68,70,75,12,7,10,65,15,14};
-    constexpr unsigned blocks[]{25,25,20,4,4,4,20,4,4};
-    constexpr unsigned exits[]{15,100,100,128,3000,128,109,160,128};
+    constexpr unsigned steps[]{68,70,75,12,7,10,65,15,14,50};
+    constexpr unsigned blocks[]{25,25,20,4,4,4,20,4,4,20};
+    constexpr unsigned exits[]{15,100,100,128,3000,128,109,160,128,109};
     require(s.pc == (k == 4 ? code : start)+exits[k] && s.retired == steps[k] &&
             s.blocks == blocks[k],"incorrect normal exit");
     require(stats.regions && stats.blocks == s.blocks && stats.steps == s.retired,"graph inactive");
@@ -135,6 +135,13 @@ void independent(Runner run, unsigned k) {
     } else if (k == 2) {
         require(s.r[4] == data+4800 && s.r[5] == data+4608 && word(s,data+4604,4) == 3 &&
                 word(s,data+4792) == 3, "stale stack base");
+    } else if (k == 9) {
+        const auto initial = seed(k);
+        require(s.modified == 0x106 && s.lo[8][0] == 0x3fc00000 && !s.lo[8][1] &&
+                s.lo[1][0] == word(initial,s.r[6]+8) && !s.lo[1][1] &&
+                !std::memcmp(s.hi[8],initial.hi[8],16) && !std::memcmp(s.hi[1],initial.hi[1],16) &&
+                !s.hi[2][0] && !s.hi[2][1] && word(s,s.r[7],4) == 0x40200000 &&
+                word(s,s.r[7]+8) == s.lo[1][0], "scalar loads and helper");
     } else if (k == 5) {
         require(s.r[5] == data+4608 && word(s,data+4604,4) == 0x12345678 &&
                 word(s,data+596,4) == 3,"implicit RBP update");
@@ -142,7 +149,7 @@ void independent(Runner run, unsigned k) {
 }
 
 void exercise(Runner run) {
-    for (unsigned k = 0; k < 9; ++k) {
+    for (unsigned k = 0; k < 10; ++k) {
         independent(run,k);
         auto normal = seed(k);
         ordinary(normal,{});
@@ -195,7 +202,16 @@ void exercise(Runner run) {
     fault(2,32,{},10,70);
     fault(3,21,{},6,64);
     fault(5,35,{},5,64);
-    auto s = seed(1,27);
+    auto s = seed(9);
+    s.r[6] = data+8188;
+    run(s,{});
+    require(s.retired == 2 && s.pc == code+9*256+32 && s.modified == 0x100,
+            "narrow last-page load");
+    s = seed(9,26);
+    run(s,{});
+    require(s.retired == 4 && s.pc == code+9*256+64 && s.modified == 0x102,
+            "dirty loads before helper refusal");
+    s = seed(1,27);
     run(s,{});
     require(s.r[0] == uint32_t(2u-0x12345678u),"FP compare false branch");
     s = seed(3,28);
