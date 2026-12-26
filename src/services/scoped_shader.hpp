@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,16 +20,63 @@ namespace ps5::services {
 // proves ownership of each extent. This does not compile or execute code.
 class ScopedShader {
     static constexpr size_t fixed = 96, max_header = 64 * 1024, max_code = 4 * 1024 * 1024;
-    static constexpr size_t max_metadata = 16 * 1024 * 1024, max_entries = 4096;
+    size_t max_metadata = 16u << 20, max_entries = 4096;
     static constexpr uint64_t end = 1ull << 48;
     using Image = std::vector<uint8_t>;
     struct Entry {
         Shader::Record record;
         uint32_t code_size;
         Image image;
+        Shader::ProgramPair pair{}; // derived, not part of the checkpoint
+        template<class A> void checkpoint(A& ar) { ar(record, code_size, image); }
     };
     std::map<uint64_t, Entry> live;
     size_t retained{};
+
+    // Headers are disjoint. Code may be shared, nested, partially
+    // overlapping or rebased. Store both endpoints per registration.
+    using Endpoint = std::pair<uint64_t,uint64_t>; // address, header
+    struct Ranges { std::set<Endpoint> starts, ends; };
+    std::array<Ranges, std::bit_width(max_code)> ranges;
+    std::set<std::pair<Shader::ProgramPair,uint64_t>> programs;
+
+    bool hits_header(uint64_t at, size_t n, uint64_t except = 0) const {
+        auto it = live.lower_bound(at);
+        if (it != live.begin()) {
+            const auto& [base, item] = *std::prev(it);
+            if (base != except && base + item.image.size() > at) return true;
+        }
+        if (it != live.end() && it->first == except) ++it;
+        return it != live.end() && it->first < at + n;
+    }
+
+    bool hits_code(uint64_t at, size_t n) const {
+        for (size_t i = 2; i < ranges.size(); ++i) {
+            const auto& [starts, ends] = ranges[i];
+            if (starts.empty() || starts.begin()->first >= at + n || ends.rbegin()->first <= at) continue;
+            // For W <= length < 2W, any start in (at-W, at+n) hits.
+            // An earlier start can hit only by ending in (at, at+W],
+            // and every such end implies a start at or before at.
+            const uint64_t width = 1ull << i;
+            auto start = starts.lower_bound({at < width ? 0 : at-width+1, 0});
+            if (start != starts.end() && start->first < at+n) return true;
+            auto stop = ends.lower_bound({at+1, 0});
+            if (stop != ends.end() && stop->first <= at+width) return true;
+        }
+        return false;
+    }
+
+    void index(const Entry& entry, bool insert) {
+        const auto [header, code, type] = entry.record;
+        auto& bucket = ranges[std::bit_width(entry.code_size)-1];
+        auto update = [&](auto& values, auto key) {
+            if (insert) values.emplace(key, header);
+            else values.erase({key, header});
+        };
+        update(bucket.starts, code);
+        update(bucket.ends, code+entry.code_size);
+        if (entry.pair[0]) update(programs, entry.pair);
+    }
 
     static bool overlaps(uint64_t a, size_t n, uint64_t b, size_t m) {
         return a < b + m && b < a + n;
@@ -110,8 +158,63 @@ class ScopedShader {
         return {lo, word(pair + 4), lo + 1, word(pair + 12)};
     }
 
+    static Shader::ProgramPair validate(uint64_t header, const Entry& item) {
+        const auto [base, code, type] = item.record;
+        const auto& image = item.image;
+        const auto size = image.size();
+        if (size < fixed || size > max_header || !item.code_size || item.code_size > max_code ||
+            item.code_size % 4 || !header || header != base || header % 8 || header > end - size ||
+            !code || code % 256 || code > end - item.code_size ||
+            overlaps(header, size, code, item.code_size) || image[90] != type ||
+            get<uint32_t>(image, 0) != 0x34333231 || get<uint32_t>(image, 4) != 0x18 ||
+            get<uint32_t>(image, 64) != size || get<uint32_t>(image, 68) != item.code_size)
+            throw std::runtime_error("invalid_shader_registration");
+        Image checked = image;
+        const auto pair = relocate(checked, header, code, code);
+        if (checked != image) throw std::runtime_error("invalid_shader_registration");
+        return pair;
+    }
+
 public:
-    template<class A> void checkpoint(A& ar) { ar(live, retained); }
+    ScopedShader() = default;
+    explicit ScopedShader(bool large_mappings) {
+        if (large_mappings) {
+            max_metadata = 64u << 20;
+            max_entries = 65536;
+        }
+    }
+
+    template<class A> void checkpoint(A& ar) {
+        if (!ar.loading()) { ar(live, retained); return; }
+        // Preserve the map wire layout. Bound counts before allocation and
+        // rebuild indexes from checked records, never from saved index data.
+        ScopedShader restored;
+        restored.max_entries = max_entries;
+        restored.max_metadata = max_metadata;
+        uint64_t count{};
+        ar(count);
+        if (count > max_entries) throw std::runtime_error("checkpoint_shader_limit");
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t header{}, size{};
+            Entry item{};
+            ar(header, item.record, item.code_size, size);
+            if (size < fixed || size > max_header || size > max_metadata - restored.retained)
+                throw std::runtime_error("checkpoint_shader_limit");
+            item.image.resize(size);
+            ar.bytes(item.image.data(), size);
+            item.pair = validate(header, item);
+            if (restored.hits_header(header,size) || restored.hits_code(header,size) ||
+                restored.hits_header(item.record.code,item.code_size))
+                throw std::runtime_error("checkpoint_shader_alias");
+            restored.index(item, true);
+            restored.live.emplace(header, std::move(item));
+            restored.retained += size;
+        }
+        size_t total{};
+        ar(total);
+        if (total != restored.retained) throw std::runtime_error("checkpoint_shader_size");
+        *this = std::move(restored);
+    }
 
     // A paused capture can use these bounds to locate an entry point inside
     // a registered allocation. The caller must reread and verify guest bytes.
@@ -131,33 +234,15 @@ public:
     std::optional<Shader::Program> verified_program(cpu::GuestMemory& memory, Shader::ProgramPair pair,
                                                      auto&& owned) const {
         if (!pair[0] || pair[2] != pair[0] + 1) return std::nullopt;
-        const auto entry = (uint64_t(pair[3] & 255) << 40) | (uint64_t(pair[1]) << 8);
-        const Entry* match = nullptr;
-        for (const auto& [header, item] : live) {
-            const auto [base, code, type] = item.record;
-            if (type >= Shader::program_registers.size() || Shader::program_registers[type] != pair[0] ||
-                entry < code || entry - code >= item.code_size) continue;
-            const auto& image = item.image;
-            const auto size = image.size();
-            if (size < fixed || size > max_header || item.code_size > max_code || item.code_size % 4 ||
-                !header || header != base || header % 8 || header > end - size ||
-                !code || code % 256 || code > end - item.code_size ||
-                overlaps(header, size, code, item.code_size) || image[90] != type ||
-                get<uint32_t>(image, 0) != 0x34333231 || get<uint32_t>(image, 4) != 0x18 ||
-                get<uint32_t>(image, 64) != size || get<uint32_t>(image, 68) != item.code_size)
-                return std::nullopt;
-            // Revalidate the stored section bounds and program offset without
-            // rebasing or extending the checkpoint's registry representation.
-            Image checked = image;
-            try {
-                if (relocate(checked, header, code, code) != pair) continue;
-            } catch (const std::runtime_error&) {
-                return std::nullopt;
-            }
-            if (checked != image || match) return std::nullopt;
-            match = &item;
-        }
-        if (!match || !owned(match->record.header, match->image.size(), false) ||
+        const auto found = programs.lower_bound({pair, 0});
+        if (found == programs.end() || found->first != pair) return std::nullopt;
+        const auto next = std::next(found);
+        if (next != programs.end() && next->first == pair) return std::nullopt;
+        const auto* match = &live.at(found->second);
+        try {
+            if (validate(found->second, *match) != pair) return std::nullopt;
+        } catch (const std::runtime_error&) { return std::nullopt; }
+        if (!owned(match->record.header, match->image.size(), false) ||
             !owned(match->record.code, match->code_size, true)) return std::nullopt;
         Image current(match->image.size());
         if (memory.read(match->record.header, current) != cpu::CopyResult::ok || current != match->image)
@@ -186,13 +271,9 @@ public:
         const auto previous = live.find(header);
         if (previous == live.end() && (live.size() >= max_entries || size > max_metadata - retained))
             throw std::runtime_error("shader_registration_limit");
-        for (const auto& [base, item] : live) {
-            if (aliases(base, item.image.size()) || aliases(item.record.code, item.code_size) ||
-                (base != header && overlaps(header, size, base, item.image.size())) ||
-                overlaps(code, bytes, base, item.image.size()) ||
-                overlaps(header, size, item.record.code, item.code_size))
-                throw std::runtime_error("invalid_shader_mapping");
-        }
+        if (hits_header(output,8) || hits_code(output,8) || hits_header(header,size,header) ||
+            hits_header(code,bytes) || hits_code(header,size))
+            throw std::runtime_error("invalid_shader_mapping");
 
         Image original(size);
         std::copy(prefix.begin(), prefix.end(), original.begin());
@@ -201,15 +282,18 @@ public:
         if (previous != live.end() && previous->second.image != original)
             throw std::runtime_error("shader_changed");
         Image staged = original;
-        relocate(staged, header, code, previous == live.end() ? 0 : previous->second.record.code);
+        const auto pair = relocate(staged, header, code, previous == live.end() ? 0 : previous->second.record.code);
+        Entry pending{{header, code, prefix[90]}, bytes, std::move(staged), pair};
 
         // Allocate before touching guest memory. Keep a prior registration
         // intact until both writes succeed, including when rebasing code.
         auto [it, inserted] = live.try_emplace(header);
+        const bool changed = inserted || it->second.record.code != code;
         bool written = false;
         try {
-            if (staged != original) {
-                if (memory.write(header, staged) != cpu::CopyResult::ok)
+            if (changed) index(pending, true);
+            if (pending.image != original) {
+                if (memory.write(header, pending.image) != cpu::CopyResult::ok)
                     throw std::runtime_error("shader_header_unwritable");
                 written = true;
             }
@@ -217,13 +301,15 @@ public:
             if (memory.write(output, pointer) != cpu::CopyResult::ok)
                 throw std::runtime_error("shader_output_unwritable");
         } catch (...) {
+            if (changed) index(pending, false);
             if (inserted) live.erase(it);
             if (written && memory.write(header, original) != cpu::CopyResult::ok)
                 throw std::runtime_error("shader_rollback_failed");
             throw;
         }
         if (inserted) retained += size;
-        it->second = {{header, code, prefix[90]}, bytes, std::move(staged)};
+        else if (changed) index(it->second, false);
+        it->second = std::move(pending);
         return 0;
     }
 };
