@@ -84,8 +84,73 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
     return info;
 }
 
+// AnyPS5 7251c7a8 Dispatch.cpp and ShaderInputState.cpp. Compilation uses
+// an immutable snapshot, never permission to execute or publish GPU writes.
+int export_grid(const SubmissionCapture& capture, const std::vector<MemoryRegion>& memory,
+                const std::string& hash, const std::filesystem::path& dir, Address segment,
+                const ps5::gpu::GridStep& grid, size_t ordinal) {
+    auto read = [&](Word reg) {
+        const auto value = ps5::gpu::register_value(grid.registers, 0x2c00 + reg);
+        if (!value) throw std::runtime_error("missing_dispatch_register");
+        return *value;
+    };
+    if (grid.control != 0x41) throw std::runtime_error("unsupported_grid_control");
+    const auto bound = ps5::gpu::bind_indexed_program(capture.resources,
+        ps5::gpu::IndexedProgramStage::compute, read(0x20c), read(0x20d), grid.offset);
+    const auto& header = find_resource(capture,bound.header_address);
+    const auto rsrc = read(0x213);
+    if (rsrc & 1) throw std::runtime_error("unsupported_compute_scratch");
+    std::vector<Word> users((rsrc >> 1) & 31);
+    for (Word i = 0; i < users.size(); ++i) users[i] = read(0x240 + i);
+    std::array<Word,3> local{};
+    const auto target = Target();
+    size_t threads = 1;
+    for (Word i = 0; i < 3; ++i) {
+        local[i] = read(0x207 + i) & 0xffff;
+        if (!local[i] || local[i] > target.maxWorkgroupSize[i] || local[i] > target.maxWorkgroupInvocations / threads)
+            throw std::runtime_error("invalid_compute_group");
+        threads *= local[i];
+    }
+    const auto shared = ps5::gpu::register_value(grid.registers,0x2e28).value_or(0) & 15;
+    const auto lds = std::min(((rsrc >> 15) & 511u) * 128u, 16384u);
+    if (lds * 4 > target.maxWorkgroupSharedMemoryBytes)
+        throw std::runtime_error("unsupported_compute_lds");
+    const ShaderComputeStageInfo info{local,lds,{bool(rsrc&128),bool(rsrc&256),bool(rsrc&512)},
+        bool(rsrc&1024),((rsrc>>11)&3u)+1u,{},0,shared ? read(0x212)&63u : 0u,shared};
+    const GuestContext context{64u,0,users,info,std::nullopt,std::nullopt,memory,
+                               primitive_float_mode(header,0x212),{},{}};
+    const auto bytes = bound.instructions();
+    if (bytes.empty() || bytes.size()%4) throw std::runtime_error("invalid_grid_program");
+    std::vector<Word> code(bytes.size()/4);
+    std::memcpy(code.data(),bytes.data(),bytes.size());
+    const ShaderBinary shader{ShaderStage::Compute,bound.entry,code,bound.header_address,
+                              std::as_bytes(bound.header)};
+    RequestMemoryView bounded(memory);
+    const auto runtime = bounded.MakeRuntime(users,bound.entry);
+    if (!runtime.readMemory || !runtime.accessible) throw std::runtime_error("bounded_runtime_callbacks_missing");
+    const auto result = [&] {
+        try {
+            return Recompile(RecompileRequest{shader,context,target,{0,0,0,128},std::nullopt,false});
+        } catch (const std::exception& e) {
+            // Upstream diagnostics may append the full serialized request.
+            const std::string_view what(e.what());
+            throw std::runtime_error(what.find("descriptor source") != std::string_view::npos
+                ? "unresolved_compute_descriptor" : "compute_compile_failed");
+        }
+    }();
+    if (result.poisonedSrtReads || result.imageTableFaults)
+        throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+    write_module(nullptr,result);
+    if (!std::filesystem::create_directory(dir)) throw std::runtime_error("cannot_create_grid_directory");
+    write_module((dir/"compute.spv").c_str(),result);
+    write_metadata((dir/"compute.json").c_str(),result,GridSelection{grid,segment,ordinal,local},
+                   capture,hash,shader);
+    std::printf("mode=indexed_stream_grid ordinal=%zu compile_success=1\n",ordinal);
+    return 0;
+}
+
 int run_indexed_pair(const char* path, std::string_view selection, const char* pair_dir,
-                     const char* ranges_path = nullptr) {
+                     const char* ranges_path = nullptr, bool compute = false) {
     std::size_t ordinal{};
     const auto end = selection.data() + selection.size();
     const auto parsed = std::from_chars(selection.data(), end, ordinal);
@@ -127,6 +192,11 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
     // Ordinals span the chain, but packet offsets stay local to their physical segment.
     std::size_t n = 0;
     for (const auto& segment : plan.segments) for (const auto& event : segment.queue.steps) {
+        if (compute) {
+            const auto* grid = std::get_if<ps5::gpu::GridStep>(&event);
+            if (!grid || n++ != ordinal) continue;
+            return export_grid(capture, memory, hash, dir, segment.address, *grid, ordinal);
+        }
         const auto* draw = std::get_if<ps5::gpu::IndexedDrawStep>(&event);
         if (!draw || n++ != ordinal) continue;
         const auto& packet = draw->indices;
@@ -195,6 +265,6 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
                     ordinal, packet.draw_offset, packet.count, packet.width);
         return 0;
     }
-    throw std::runtime_error("indexed_draw_ordinal_out_of_range");
+    throw std::runtime_error(compute ? "grid_ordinal_out_of_range" : "indexed_draw_ordinal_out_of_range");
 }
 }

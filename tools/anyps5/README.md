@@ -68,7 +68,18 @@ order. Each stage records the segment address, local packet offset and
 global ordinal. Missing ranges, ambiguous aliases and truncated inputs
 are rejected before compilation.
 
-For this mode pass `--ranges ranges.bin` to `indexed_pack.py`. The
+For a compute dispatch in the same stream use
+`first_draw --indexed-stream-grid FRAME.ps5s ranges.bin GRID_ORDINAL NEW_DIRECTORY`.
+The zero-based ordinal counts dispatches only. The adapter requires direct
+group counts, complete declared user data and a registered compute image.
+It emits `compute.spv` and `compute.json`. Validate the module with
+`spirv-val --target-env vulkan1.1` and use `translate_stage` with stage
+`compute` to produce Metal source and binding metadata. The dispatch
+record describes the guest group shape. The Metal ABI records the lowered
+local size, which can differ when the compiler maps two guest lanes onto
+one host lane. Compilation alone cannot authorize execution or writeback.
+
+For indexed pairs pass `--ranges ranges.bin` to `indexed_pack.py`. The
 `--sha256` value is the SHA-256 of the five ASCII bytes `PS5I1`, then
 the frame and the ranges file, each preceded by its unsigned 64-bit
 little-endian byte length. Regenerate older packs for extended captures.

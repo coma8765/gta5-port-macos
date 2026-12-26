@@ -28,11 +28,12 @@ inline std::vector<uint32_t> load_module(const char* file) {
 }
 
 inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_vertices = false,
-                             bool optimize_products = true) {
+                             bool optimize_products = true, bool allow_compute = false) {
     const auto entries = compiler.get_entry_points_and_stages();
     if (entries.size() != 1) throw std::runtime_error("expected one entry point");
     const auto model = entries.front().execution_model;
-    if (model != spv::ExecutionModelVertex && model != spv::ExecutionModelFragment)
+    if (model != spv::ExecutionModelVertex && model != spv::ExecutionModelFragment &&
+        !(allow_compute && model == spv::ExecutionModelGLCompute))
         throw std::runtime_error("unsupported graphics stage");
     compiler.rename_entry_point(entries.front().name, "archive_main", model);
     compiler.set_entry_point("archive_main", model);
@@ -57,7 +58,8 @@ inline std::string translate(spirv_cross::CompilerMSL& compiler, bool capture_ve
 inline id<MTLFunction> compile_source(id<MTLDevice> device, spirv_cross::CompilerMSL& compiler,
                                       const std::string& source) {
     const auto model = compiler.get_execution_model();
-    const bool kernel = compiler.get_msl_options().vertex_for_tessellation;
+    const bool kernel = model == spv::ExecutionModelGLCompute ||
+                        compiler.get_msl_options().vertex_for_tessellation;
     auto opts = [MTLCompileOptions new];
     opts.languageVersion = MTLLanguageVersion3_1;
     if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeSafe;
@@ -74,6 +76,16 @@ inline id<MTLFunction> compile_source(id<MTLDevice> device, spirv_cross::Compile
     }
     const auto type = kernel ? MTLFunctionTypeKernel :
         model == spv::ExecutionModelVertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment;
+    // compile_modules checks the module defaults only. Metal requires a
+    // specialized function even for optional constants with SPIR-V defaults.
+    // Live dispatch must apply the specific request's specialization.
+    if (model == spv::ExecutionModelGLCompute) {
+        auto values = [MTLFunctionConstantValues new];
+        auto function = [library newFunctionWithName:@"archive_main" constantValues:values error:&error];
+        if (!function || function.device != device || function.functionType != type)
+            throw std::runtime_error("compute function specialization failed");
+        return function;
+    }
     auto fn = ps5::gpu::native_metal::resolve(device, library, @"archive_main", type);
     if (!fn) throw std::runtime_error("missing Metal stage entry");
     return fn;

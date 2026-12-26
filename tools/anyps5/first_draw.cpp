@@ -180,7 +180,7 @@ std::optional<ShaderFloatMode> primitive_float_mode(const Resource& header, Word
         const auto position = static_cast<std::size_t>(table - header.address) + i * 8u;
         if (read(position) != reg) continue;
         const auto value = read(position + 4u);
-        return ShaderFloatMode{(value >> 12u) & 0xffu, ((value >> 21u) & 1u) != 0u, ((value >> 23u) & 1u) != 0u, ((value >> 31u) & 1u) != 0u};
+        return ShaderFloatMode{(value >> 12u) & 0xffu, ((value >> 21u) & 1u) != 0u, ((value >> 23u) & 1u) != 0u, ((value >> (reg == 0x212u ? 26u : 31u)) & 1u) != 0u};
     }
     return std::nullopt;
 }
@@ -225,6 +225,21 @@ void write_draw(std::ostream& out, const CommandEvent& draw) {
         << R"(,"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count;
 }
 
+struct GridSelection {
+    const ps5::gpu::GridStep& grid;
+    Address segment;
+    size_t ordinal;
+    std::array<Word,3> local;
+};
+
+void write_draw(std::ostream& out, const GridSelection& selection) {
+    const auto& g = selection.grid;
+    out << R"(,"packet_word_offset":)" << g.offset << R"(,"segment_address":)" << selection.segment
+        << R"(,"ordinal":)" << selection.ordinal << R"(,"control":)" << g.control
+        << R"(,"groups":[)" << g.x << ',' << g.y << ',' << g.z << R"(],"local":[)"
+        << selection.local[0] << ',' << selection.local[1] << ',' << selection.local[2] << ']';
+}
+
 void write_draw(std::ostream& out, const IndexedSelection& draw) {
     const auto& packet = draw.step.indices;
     out << R"(,"packet_word_offset":)" << packet.draw_offset
@@ -240,19 +255,26 @@ void write_metadata(const char* path, const RecompileResult& result, const auto&
                     const SubmissionCapture& capture, std::string_view capture_hash,
                     const ShaderBinary& binary) {
     const bool fragment = binary.stage == ShaderStage::Fragment;
+    const bool compute = binary.stage == ShaderStage::Compute;
     std::ofstream out(path, std::ios::trunc);
     const auto numbers = [&](const auto& values) {
         json_array(out, values, [&](auto value) { out << +value; });
     };
-    out << R"({"version":2,"stage":")" << (fragment ? "fragment" : "vertex")
+    out << R"({"version":2,"stage":")" << (compute ? "compute" : fragment ? "fragment" : "vertex")
         << R"(","entry_point":"main","spirv_words":)" << result.spirv.size()
         << R"(,"capture_sha256":")" << capture_hash
         << R"(","spirv_sha256":")" << sha256(std::as_bytes(result.spirv.Words()))
         << R"(","guest_entry":)" << binary.codeAddress
         << R"(,"push_constant_offset_bytes":0)"
-        << R"(,"draw":{"queue":)" << capture.queue_id
+        << (compute ? R"(,"dispatch":{"queue":)" : R"(,"draw":{"queue":)") << capture.queue_id
         << R"(,"sequence":)" << capture.sequence;
     write_draw(out, draw);
+    if (compute) {
+        out << R"(,"group_multiplier":)" << result.groupMultiplier
+            << R"(,"host_subgroup_size":)" << result.hostSubgroupSize
+            << R"(,"full_subgroups":)" << std::boolalpha << result.fullSubgroups
+            << R"(,"thread_limit":)" << result.dispatchThreadLimit;
+    }
     out << R"(},"runtime_abi_version":)" << result.runtimeAbiVersion
         << R"(,"bda_abi_version":)" << result.bdaAbiVersion
         << R"(,"runtime_image_count":)" << result.runtimeImageCount
@@ -725,17 +747,18 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 
 int main(int argc, char** argv) {
     const bool indexed_mode = argc == 5 && std::string_view(argv[1]) == "--indexed-pair";
+    const bool grid_mode = argc == 6 && std::string_view(argv[1]) == "--indexed-stream-grid";
     const bool stream_mode = argc == 6 && std::string_view(argv[1]) == "--indexed-stream-pair";
     const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
-    const char* path = compile_mode || frame_mode || indexed_mode || stream_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
+    const char* path = compile_mode || frame_mode || indexed_mode || stream_mode || grid_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s DRAW_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-pair CAPTURE.ps5s RANGES.bin DRAW_ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
+        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s DRAW_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-pair CAPTURE.ps5s RANGES.bin DRAW_ORDINAL NEW_DIRECTORY | first_draw --indexed-stream-grid CAPTURE.ps5s RANGES.bin GRID_ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {
-        if (stream_mode) return run_indexed_pair(path, argv[4], argv[5], argv[3]);
+        if (stream_mode || grid_mode) return run_indexed_pair(path, argv[4], argv[5], argv[3], grid_mode);
         if (indexed_mode) return run_indexed_pair(path, argv[3], argv[4]);
         if (frame_mode) return run_frame(path, argv[3]);
         return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
@@ -744,7 +767,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "capture_error=%s offset=%zu\n", error.reason, error.offset);
         return 1;
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "vertex_control_error=%s\n", error.what());
+        std::fprintf(stderr, "%s_control_error=%s\n", grid_mode ? "compute" : "vertex", error.what());
         return 1;
     }
 }

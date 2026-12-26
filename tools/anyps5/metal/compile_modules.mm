@@ -11,12 +11,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) @autoreleasepool {
         try {
             spirv_cross::CompilerMSL compiler(bridge::load_module(argv[i]));
-            auto fn = bridge::lower(device,compiler);
+            auto source = bridge::translate(compiler,false,true,true);
+            auto fn = bridge::compile_source(device,compiler,source);
             const bool kernel = fn.functionType == MTLFunctionTypeKernel;
             NSError* error = nil;
             if (kernel && ![device newComputePipelineStateWithFunction:fn error:&error])
                 throw std::runtime_error(error.localizedDescription.UTF8String);
-            std::cout << argv[i] << (kernel ? " ok vertex-kernel\n" : " ok\n");
+            std::cout << argv[i] << (compiler.get_execution_model() == spv::ExecutionModelGLCompute ?
+                " ok compute-kernel\n" : kernel ? " ok vertex-kernel\n" : " ok\n");
         } catch (const std::exception& e) {
             std::string reason(e.what());
             std::replace(reason.begin(), reason.end(), '\n', ' ');

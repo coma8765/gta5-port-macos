@@ -96,10 +96,13 @@ std::string identifier(std::string name, const char* fallback) {
 void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path,
                bool inline_precise, bool scalar_regions, bool simd32_vertex, bool indexed_array_image) {
     const bool vertex = stage == "vertex";
-    if (!vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
-    if (indexed_array_image && vertex) throw std::runtime_error("expected_indexed_fragment_stage");
-    const auto model = vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
-    const auto entry = vertex ? "vertex_main" : "fragment_main";
+    const bool compute = stage == "compute";
+    if (!compute && !vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
+    if (indexed_array_image && stage != "fragment") throw std::runtime_error("expected_indexed_fragment_stage");
+    if (compute && (inline_precise || scalar_regions)) throw std::runtime_error("unexpected_compute_transform");
+    const auto model = compute ? spv::ExecutionModelGLCompute :
+                       vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
+    const auto entry = compute ? "compute_main" : vertex ? "vertex_main" : "fragment_main";
     auto words = read_words(source);
     if (simd32_vertex) {
         if (!vertex) throw std::runtime_error("expected_simd32_vertex_stage");
@@ -119,7 +122,7 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
         throw std::runtime_error("unexpected_spirv_entry_point");
 
     const auto resources = compiler.get_shader_resources(compiler.get_active_interface_variables());
-    if (!resources.sampled_images.empty() || !resources.storage_images.empty() ||
+    if (!resources.sampled_images.empty() || (!compute && !resources.storage_images.empty()) ||
         !resources.subpass_inputs.empty() || !resources.atomic_counters.empty() ||
         !resources.acceleration_structures.empty() || !resources.tensors.empty() ||
         !resources.gl_plain_uniforms.empty() || !resources.shader_record_buffers.empty() ||
@@ -154,6 +157,16 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
                 << R"(,"metal_index":)" << metal_index(compiler, b)
                 << R"(,"count":)" << count(shader_type)
                 << R"(,"needs_byte_size":)" << needs_size;
+            if (type == "storage_image") {
+                const auto& image = shader_type.image;
+                if (image.ms || image.depth || image.sampled != 2 ||
+                    !(image.dim == spv::Dim2D || (image.dim == spv::Dim3D && !image.arrayed)))
+                    throw std::runtime_error("unsupported_storage_image_shape");
+                const auto& component = compiler.get_type(image.type);
+                const auto shape = image.dim == spv::Dim3D ? "3d" : image.arrayed ? "2d_array" : "2d";
+                abi << R"(,"shape":")" << shape << R"(","sample_scalar":")" << scalar_type(component)
+                    << R"(","format":)" << static_cast<unsigned>(image.format);
+            }
             if (type == "sampled_image") {
                 const auto& image = shader_type.image;
                 if (image.dim != spv::Dim2D || image.ms)
@@ -179,6 +192,7 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
     };
     describe(resources.storage_buffers, "storage_buffer", true);
     describe(resources.uniform_buffers, "uniform_buffer", false);
+    if (compute) describe(resources.storage_images, "storage_image", false);
     describe(resources.separate_images, "sampled_image", false);
     if (indexed_array_image && !found_array)
         throw std::runtime_error("missing_indexed_array_image");
@@ -206,6 +220,18 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
             << R"(","struct_type":")" << identifier(compiler.get_name(b.base_type_id), "BufferResource")
             << R"(","member":")" << identifier(compiler.get_member_name(b.base_type_id, 0), "_m0") << R"("})";
     }
+    if (compute) {
+        if (!compiler.get_execution_mode_bitset().get(spv::ExecutionModeLocalSize) ||
+            compiler.get_execution_mode_bitset().get(spv::ExecutionModeLocalSizeId))
+            throw std::runtime_error("unsupported_compute_local_size");
+        abi << R"(,"local":[)";
+        for (unsigned i = 0; i < 3; ++i) {
+            auto n = compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize,i);
+            if (!n) throw std::runtime_error("invalid_compute_local_size");
+            abi << (i ? "," : "") << n;
+        }
+        abi << ']';
+    }
     abi << R"(,"inputs":)";
     io(abi, compiler, resources.stage_inputs);
     abi << R"(,"outputs":)";
@@ -232,7 +258,7 @@ int main(int argc, char** argv) try {
     const bool inline_precise = argc >= 6 && std::string_view(argv[5]) == "--inline-precise";
     const bool regions = inline_precise && argc == 7 && std::string_view(argv[6]) == "--scalar-regions";
     if (argc != 5 && !(argc == 6 && inline_precise) && !regions)
-        throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex|--indexed-array-image]");
+        throw std::runtime_error("expected INPUT.spv vertex|fragment|compute OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex|--indexed-array-image]");
     translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions, simd32_vertex, indexed_array_image);
     return 0;
 } catch (const std::exception& e) {
