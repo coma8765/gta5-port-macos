@@ -175,6 +175,19 @@ public:
         dcb = descriptor;
     }
 
+    // The guest allocator can record commands itself. Reserve the entire
+    // nested operation at once so it cannot partially append before needing
+    // a second callback. Never replace the thread's pending continuation.
+    uint64_t record_in_callback(cpu::Engine& engine) {
+        if (!plan_.size || offset_ || requested) throw std::runtime_error("invalid_agc_context_resume");
+        std::array<uint8_t, sizeof(plan_.words)> prior{}, packet{};
+        const auto words = std::span(plan_.words).first(plan_.size);
+        first_ = agc_queue_detail::append(engine, dcb, words, std::span(prior).first(words.size_bytes()),
+            std::span(packet).first(words.size_bytes()), agc_queue_detail::Destination::guest_recording);
+        offset_ = plan_.size;
+        return first_;
+    }
+
     // Command/src/Packet.cpp Reserve and Allocate. The caller checks the
     // guest callback's bool result before resuming. A callback can replace
     // the backing store, so retain the first packet address across groups.

@@ -183,6 +183,16 @@ int main() try {
     store(dcb + 32, std::array<uint64_t, 3>{target, user, 3});
     ScopedContextOp partial;
     partial.begin({.rdi=dcb, .rsi=2});
+    // The same operation inside an allocator may not publish even its
+    // first group when the complete plan would consume the reserve.
+    const auto before_nested = snapshot();
+    try {
+        (void)partial.record_in_callback(*engine);
+        throw std::runtime_error("partial nested context accepted");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "unsupported_agc_command_capacity");
+    }
+    check(snapshot() == before_nested && !partial.requested);
     check(!partial.advance(*engine, false) && partial.requested == 25);
     std::array<uint8_t, 16> prefix{};
     engine->read(cursor, prefix);
@@ -336,6 +346,24 @@ int main() try {
         list.begin(args.rdi, *indirect_plan);
         store(dcb, Descriptor{0, 0, 0, 0, target, user, 1});
         check(!list.advance(*engine, false) && list.requested == 6);
+        ScopedContextOp nested;
+        nested.begin(dcb, *indirect_plan);
+        store(dcb, Descriptor{scratch, scratch + 20, scratch, 0, target, user, 1});
+        store(scratch, sentinel);
+        try {
+            (void)nested.record_in_callback(*engine);
+            throw std::runtime_error("nested allocator consumed reserve");
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "unsupported_agc_command_capacity");
+        }
+        engine->read(dcb + 16, head);
+        check(packet() == sentinel && std::bit_cast<uint64_t>(head) == scratch && !nested.requested);
+        store(dcb, Descriptor{scratch, scratch + 24, scratch, 0, target, user, 1});
+        check(nested.record_in_callback(*engine) == scratch);
+        engine->read(dcb + 16, head);
+        check(std::bit_cast<uint64_t>(head) == scratch + 20 &&
+              packet() == Packet{header, 0x56780000, 0x1234, 0x80000000, 2, 6});
+        check(list.requested == 6 && list.callback == target && list.user == user);
         store(dcb, Descriptor{scratch, scratch + 24, scratch, 0, target, user, 1});
         store(scratch, sentinel);
         check(list.advance(*engine, true) == scratch);

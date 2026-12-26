@@ -878,13 +878,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
                 const ScopedStackBounds stack{context.worker.bottom, context.worker.top};
                 auto record = [&](const ScopedContextWords& words, bool fallback = false) {
-                    check(!growing.contains(thread), "recursive_agc_growth");
                     Growth work{};
                     work.caller = progress.caller;
                     work.nid = nid;
                     work.fallback = fallback;
                     work.op.begin(regs.rdi, words);
-                    value = advance_context(work, false);
+                    value = growing.contains(thread) ? work.op.record_in_callback(engine)
+                                                     : advance_context(work, false);
                     if (!value) growing.emplace(thread, std::move(work));
                     return value != 0;
                 };
