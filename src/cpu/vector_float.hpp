@@ -186,28 +186,36 @@ inline uint32_t truncate_binary32(uint32_t bits, uint32_t& status) {
     return bits >> 31 ? 0u - integer : integer;
 }
 
-// MAXPS and CMPPS LT_OS/LE_OS signal invalid for either kind of NaN. MAXPS
-// forwards the second operand unchanged on unordered or equal inputs.
+// VCMPPS uses four mutually exclusive relations. Predicate bit 4
+// reverses quiet/signaling behavior without changing the result mask.
 inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t& status, unsigned predicate) {
     constexpr uint32_t sign = 0x80000000u;
     const auto x = a & ~sign, y = b & ~sign;
-    const bool equality = !maximum && (predicate == 0 || predicate == 4);
+    enum Relation : unsigned { less = 1, equal = 2, greater = 4, unordered = 8 };
+    constexpr unsigned truth[]{
+        equal, less, less | equal, unordered,
+        less | greater | unordered, equal | greater | unordered, greater | unordered, less | equal | greater,
+        equal | unordered, less | unordered, less | equal | unordered, 0,
+        less | greater, equal | greater, greater, less | equal | greater | unordered
+    };
+    Relation relation;
     if (x > 0x7f800000u || y > 0x7f800000u) {
-        // EQ_OQ, NEQ_UQ, LT_OQ and LE_OQ only signal invalid for sNaN.
-        const bool quiet = equality || (!maximum && (predicate == 17 || predicate == 18));
-        const auto signaling = [](uint32_t v) { return v > 0x7f800000u && v < 0x7fc00000u; };
-        if (!quiet || signaling(x) || signaling(y)) status |= 1;
-        if (equality) return predicate == 4 ? UINT32_MAX : 0;
-        return maximum ? b : 0;
+        const bool signaling = ((predicate & 3) == 1 || (predicate & 3) == 2) != bool(predicate & 16);
+        const auto snan = [](uint32_t v) { return v > 0x7f800000u && v < 0x7fc00000u; };
+        if (maximum || signaling || snan(x) || snan(y)) status |= 1;
+        relation = unordered;
+    } else {
+        if ((x && x < 0x800000u) || (y && y < 0x800000u)) status |= 2;
+        if ((!x && !y) || a == b) relation = equal;
+        else {
+            const bool negative = (a & sign) != 0;
+            const bool smaller = ((a ^ b) & sign) ? negative : (negative ? x > y : x < y);
+            relation = smaller ? less : greater;
+        }
     }
-    if ((x && x < 0x800000u) || (y && y < 0x800000u)) status |= 2;
-    const bool equal = (!x && !y) || a == b;
-    if (equality) return equal == (predicate == 0) ? UINT32_MAX : 0;
-    if (equal) return maximum ? b : (predicate == 2 || predicate == 18 ? UINT32_MAX : 0);
-    const bool negative = (a & sign) != 0;
-    const bool less = ((a ^ b) & sign) ? negative : (negative ? x > y : x < y);
-    if (maximum) return less ? b : a;
-    return less ? UINT32_MAX : 0;
+    // MAXPS forwards the second operand unchanged on unordered or equal inputs.
+    if (maximum) return relation == greater ? a : b;
+    return (truth[predicate & 15] & relation) ? UINT32_MAX : 0;
 }
 
 // Included after the scalar FMA helpers in vector.hpp. Commit the complete
@@ -219,10 +227,7 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
                                 bool wide = true, bool scoped = false) {
     if (pp != 0 && !(opcode == 0x5b && pp == 2)) return "unsupported_packed_float";
     const unsigned predicate = immediate & 31u;
-    if (opcode == 0xc2 && predicate != 1 &&
-        !(scoped && (predicate == 0 || predicate == 2 || predicate == 4 ||
-                     predicate == 17 || predicate == 18)))
-        return "unsupported_packed_float";
+    if (opcode == 0xc2 && predicate != 1 && !scoped) return "unsupported_packed_float";
     const bool modes = scoped && (mxcsr & 0x8040u);
     if ((mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80) return "unsupported_packed_float_mxcsr";
     auto status = mxcsr;

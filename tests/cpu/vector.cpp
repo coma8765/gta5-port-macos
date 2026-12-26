@@ -1227,7 +1227,7 @@ void scoped_compare_mask(bool guarded) {
     check(detail::packed_float(0xc2,0,0,a,b,out,status) &&
           detail::packed_float(0xc2,0,4,a,b,out,status) &&
           detail::packed_float(0xc2,0,2,a,b,out,status) &&
-          detail::packed_float(0xc2,0,3,a,b,out,status,false,true,true) &&
+          detail::packed_float(0xc2,0,3,a,b,out,status) &&
           out == a && status == 0x1f80, "CMPPS unsupported predicate isolation");
     check(!detail::packed_float(0xc2,0,0xe2,a,b,out,status,false,true,true) &&
           out[6] == 0 && status == 0x1f83, "VCMPLEPS gradual denormal and signaling predicate");
