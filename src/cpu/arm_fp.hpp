@@ -1,0 +1,212 @@
+#pragma once
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include "fex_fp.hpp"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+namespace ps5::cpu::arm_native::fp {
+// The caller has imported both halves of every register. A nonzero MXCSR
+// requires FPCR == 0 and a saved host FP environment around the dispatch.
+inline bool enabled(const auto& m) { return (m.mxcsr & ~63u) == 0x1f80; }
+inline uint32_t word(const auto& m, unsigned reg, unsigned lane = 0) {
+    uint32_t result;
+    std::memcpy(&result, m.xmm + 16 * reg + 4 * lane, 4);
+    return result;
+}
+inline void mark(auto& m, unsigned d) {
+    std::memset(m.high + 16*d, 0, 16);
+    m.modified |= 1u << d;
+}
+
+template<bool Wide>
+inline void store(const auto& m, uint8_t* out, unsigned s) {
+    std::memcpy(out, m.xmm + 16*s, 16);
+    if constexpr (Wide) std::memcpy(out + 16, m.high + 16*s, 16);
+}
+template<bool Wide, bool Clear>
+inline void load(auto& m, unsigned d, const uint8_t* src) {
+    std::memcpy(m.xmm + 16*d, src, 16);
+    if constexpr (Wide) std::memcpy(m.high + 16*d, src + 16, 16);
+    else if constexpr (Clear) std::memset(m.high + 16*d, 0, 16);
+    m.modified |= 1u << d;
+}
+template<bool Wide>
+inline void copy(auto& m, unsigned d, unsigned s) {
+    if (d == s) return;
+    std::memcpy(m.xmm + 16*d, m.xmm + 16*s, 16);
+    if constexpr (Wide) std::memcpy(m.high + 16*d, m.high + 16*s, 16);
+    m.modified |= 1u << d;
+}
+
+// As for scalar arithmetic, check exponent bounds only when precision is
+// already sticky. Exceptional lanes use the reference operation for all
+// four lanes so no partial destination or partial MXCSR is visible.
+template<unsigned Op>
+inline bool packed(auto& m, unsigned d, unsigned l, const uint8_t* rhs) {
+    static_assert(Op == 0x58 || Op == 0x59 || Op == 0x5c);
+    if (!enabled(m)) return false;
+    const auto* left = m.xmm + 16*l;
+    auto* out = m.xmm + 16*d;
+    uint64_t a[2], b[2], v[2];
+    std::memcpy(a, left, 16);
+    std::memcpy(b, rhs, 16);
+#if defined(__aarch64__)
+    auto outside = [](uint32x4_t bits) {
+        constexpr unsigned lo = (127 - (Op == 0x59 ? 63 : 103)) << 23;
+        constexpr unsigned hi = (127 + (Op == 0x59 ? 64 : 127)) << 23;
+        auto mag = vandq_u32(bits, vdupq_n_u32(0x7fffffff));
+        return vbicq_u32(vcgeq_u32(vsubq_u32(mag, vdupq_n_u32(lo)), vdupq_n_u32(hi-lo)),
+                         vceqzq_u32(mag));
+    };
+    auto x = vreinterpretq_u32_u64(vld1q_u64(a)), y = vreinterpretq_u32_u64(vld1q_u64(b));
+    if ((m.mxcsr & 32) && !vmaxvq_u32(vorrq_u32(outside(x), outside(y)))) {
+        auto f = vreinterpretq_f32_u32(x), g = vreinterpretq_f32_u32(y);
+        auto r = Op == 0x59 ? vmulq_f32(f,g) : Op == 0x58 ? vaddq_f32(f,g) : vsubq_f32(f,g);
+        std::memcpy(out, &r, 16);
+        mark(m, d);
+        return true;
+    }
+#endif
+    if (!FexFloat::packed_single(v, a, b, Op, m.mxcsr)) return false;
+    std::memcpy(out, v, 16);
+    mark(m, d);
+    return true;
+}
+
+// Checked XMM conversions use the delegated SSE semantics. They preserve
+// YMMH and reported MXCSR. Avoid ARM saturation, NaNs and denormals.
+template<bool ToInteger>
+inline bool convert_ps(auto& m, unsigned d, unsigned s) {
+    if (!enabled(m)) return false;
+    uint32_t raw[4];
+    std::memcpy(raw, m.xmm + 16*s, 16);
+#if defined(__aarch64__)
+    auto bits = vld1q_u32(raw);
+    if constexpr (ToInteger) {
+        auto mag = vandq_u32(bits, vdupq_n_u32(0x7fffffff));
+        auto limit = vaddq_u32(vdupq_n_u32(0x4effffff), vshrq_n_u32(bits,31));
+        auto tiny = vbicq_u32(vcltq_u32(mag,vdupq_n_u32(0x00800000)),vceqzq_u32(mag));
+        if (vmaxvq_u32(vorrq_u32(tiny,vcgtq_u32(mag,limit)))) return false;
+        bits = vreinterpretq_u32_s32(vcvtnq_s32_f32(vreinterpretq_f32_u32(bits)));
+    } else {
+        bits = vreinterpretq_u32_f32(vcvtq_f32_s32(vreinterpretq_s32_u32(bits)));
+    }
+    vst1q_u32(raw, bits);
+#else
+    for (auto& v : raw) {
+        if constexpr (ToInteger) {
+            const auto mag = v & 0x7fffffffu;
+            if ((mag && mag < 0x00800000) || mag > 0x4effffff + (v >> 31)) return false;
+            v = uint32_t(int32_t(std::nearbyint(std::bit_cast<float>(v))));
+        } else v = std::bit_cast<uint32_t>(float(int32_t(v)));
+    }
+#endif
+    std::memcpy(m.xmm + 16*d, raw, 16);
+    m.modified |= 1u << d;
+    return true;
+}
+
+inline void load_dword(auto& m, unsigned d, uint32_t value) {
+    std::memcpy(m.xmm + 16*d, &value, 4);
+    std::memset(m.xmm + 16*d + 4, 0, 12);
+    mark(m, d);
+}
+inline void xor_ps(auto& m, unsigned d, unsigned l, unsigned r) {
+    uint64_t x[2], y[2];
+    std::memcpy(x, m.xmm + 16*l, 16);
+    std::memcpy(y, m.xmm + 16*r, 16);
+    x[0] ^= y[0];
+    x[1] ^= y[1];
+    std::memcpy(m.xmm + 16*d, x, 16);
+    mark(m, d);
+}
+inline void insert(auto& m, unsigned d, unsigned l, uint32_t rhs, unsigned sel) {
+    uint32_t lanes[4];
+    std::memcpy(lanes, m.xmm + 16*l, 16);
+    lanes[(sel >> 4) & 3] = rhs;
+    for (unsigned j = 0; j < 4; ++j)
+        if (sel & (1u << j)) lanes[j] = 0;
+    std::memcpy(m.xmm + 16*d, lanes, 16);
+    mark(m, d);
+}
+
+// Bounds match the checked frontend's FP guard. For these input grids
+// only precision could change. If it is already sticky the native operation
+// needs no per-instruction FP status save, restore or rounding emulation.
+template<unsigned Op>
+inline bool binary(auto& m, unsigned d, unsigned l, uint32_t rhs) {
+    if (!enabled(m)) return false;
+    constexpr bool fma = Op == 0xa9;
+    constexpr int lo = fma ? -40 : Op == 0x59 ? -63 : Op == 0x5e ? -62 : -103;
+    constexpr int hi = fma ? 63 : Op == 0x59 || Op == 0x5e ? 64 : 127;
+    auto fits = [](uint32_t v) {
+        return !(v << 1) || ((v >> 23) & 255u) - (127 + lo) < unsigned(hi - lo);
+    };
+    const auto lhs = word(m, l);
+    if ((m.mxcsr & 32) && fits(lhs) && fits(rhs) && (Op != 0x5e || (rhs << 1)) &&
+        (!fma || fits(word(m, d)))) {
+        const auto x = std::bit_cast<float>(lhs), y = std::bit_cast<float>(rhs);
+        float result;
+        if constexpr (fma) result = std::fma(std::bit_cast<float>(word(m, d)), x, y);
+        else if constexpr (Op == 0x58) result = x + y;
+        else if constexpr (Op == 0x5c) result = x - y;
+        else if constexpr (Op == 0x59) result = x * y;
+        else if constexpr (Op == 0x5e) result = x / y;
+        else static_assert(Op == 0xa9);
+        if (!fma && d != l) std::memcpy(m.xmm + 16*d, m.xmm + 16*l, 16);
+        std::memcpy(m.xmm + 16*d, &result, 4);
+    } else {
+        // FexFloat stages the low lane and status before committing either.
+        const FexFloat operation{.length=1, .dest=d, .lhs=l, .opcode=Op};
+        const uint64_t source = rhs;
+        if (!operation.execute(reinterpret_cast<uint64_t (*)[2]>(m.xmm), m.mxcsr, &source))
+            return false;
+    }
+    mark(m, d);
+    return true;
+}
+
+// The pinned SSE paths only touch destination lane zero. Their private
+// SoftFloat exception state is separate from the reported guest MXCSR.
+inline void legacy_write(auto& m, unsigned d, uint32_t bits) {
+    std::memcpy(m.xmm + 16*d, &bits, 4);
+    m.modified |= 1u << d;
+}
+inline bool legacy_div(auto& m, unsigned d, uint32_t rhs) {
+    if (!enabled(m)) return false;
+    const FexFloat divide{.length=1, .dest=d, .opcode=0x5e};
+    if (!divide.legacy_scalar(reinterpret_cast<uint64_t (*)[2]>(m.xmm), rhs)) return false;
+    m.modified |= 1u << d;
+    return true;
+}
+inline bool root(auto& m, unsigned d, uint32_t rhs) {
+    if (!enabled(m) || ((rhs << 1) && (rhs < 0x00800000 || rhs >= 0x7f800000))) return false;
+    legacy_write(m, d, std::bit_cast<uint32_t>(std::sqrt(std::bit_cast<float>(rhs))));
+    return true;
+}
+inline bool convert(auto& m, unsigned d, uint32_t rhs) {
+    if (!enabled(m)) return false;
+    legacy_write(m, d, std::bit_cast<uint32_t>(float(int32_t(rhs))));
+    return true;
+}
+inline bool truncate(auto& m, uint64_t& dst, uint32_t rhs) {
+    if (!enabled(m)) return false;
+    uint32_t ignored{};
+    dst = detail::truncate_binary32(rhs, ignored);
+    return true;
+}
+inline bool compare(auto& m, uint32_t left, uint32_t right) {
+    auto valid = [](uint32_t v) {
+        const auto mag = v & 0x7fffffffu;
+        return !mag || (mag >= 0x00800000 && mag <= 0x7f800000);
+    };
+    if (!enabled(m) || !valid(left) || !valid(right)) return false;
+    const auto x = std::bit_cast<float>(left), y = std::bit_cast<float>(right);
+    m.flags = (m.flags & ~0x8d5u) | (x < y ? 1u : x == y ? 64u : 0u);
+    return true;
+}
+}

@@ -40,6 +40,7 @@ def compare(oracle, runs):
     first, last = control['first'], control['last']
     expected = identity(oracle)
     baseline = None
+    routing = {}
     output = []
     for run in runs:
         require(identity(run) == expected, f'replay mismatch in {run.name}')
@@ -51,13 +52,19 @@ def compare(oracle, runs):
         require((report['first'], report['last']) == (first, last), 'score window mismatch')
         with (run / 'frames.csv').open() as stream:
             rows = list(csv.DictReader(stream))
-        signature = (read(run / 'context.json')['binary'], work(rows, first, last))
+        arm = report.get('arm_native')
+        counts = work(rows, first, last)
+        # Native memory access can move instructions between FEX and the
+        # reference backend. Preserve exact routing within each mode.
+        signature = (read(run / 'context.json')['binary'],
+                     [(r[0], r[2], r[4], r[5]) for r in counts])
+        require(routing.setdefault(bool(arm), counts) == counts, 'guest work changed within a mode')
         if baseline is None:
             baseline = signature
         require(signature == baseline, 'FEX binary or guest work changed')
         inv = report.get('inversion')
         static = report.get('static_regions')
-        require(not (inv and static), 'mixed experiments')
+        require(sum(map(bool, (arm, inv, static))) <= 1, 'mixed experiments')
         experiment = static or inv
         mode = experiment['mode'] if experiment else None
         counters = reports[0].name == 'counters-only.json'
@@ -66,7 +73,12 @@ def compare(oracle, runs):
                 'inversion score disagrees with log')
         require(bench.static_report(lines, first - 1, last, mode if static else None, counters) == static,
                 'static score disagrees with log')
-        row = dict(run=run.name, mode=mode or 'off', frames=len(rows))
+        require(bench.arm_report(lines, first - 1, last, '1' if arm else None, counters) == arm,
+                'ARM score disagrees with log')
+        row = dict(run=run.name, mode='arm' if arm else mode or 'off', frames=len(rows))
+        if arm:
+            row.update(arm_fraction=arm['arm_fraction'], fex_fraction=arm['fex_fraction'],
+                       fex_call_fraction=arm['fex_call_fraction'])
         if experiment:
             row.update(exercised=experiment['exercised'], charges=experiment['charges'],
                        checks=experiment['checks'])

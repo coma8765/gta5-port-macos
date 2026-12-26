@@ -500,6 +500,7 @@ Event Session::resume_join(const Event& event) {
     const auto parent = *joining;
     if (stack_word(engine, parent.state.rsp) != parent.return_pc)
         throw std::runtime_error("invalid_join_parent");
+    cpu::release_guest_host(engine, joined_worker->thread);
     joined_worker->state.fs = 0;
     joining.reset();
     joined_worker = nullptr;
@@ -609,7 +610,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         event = dispatch({}, ret);
         return false;
     };
-    ServiceProfile profile(engine);
+    ServiceProfile profile(engine, measured_engine_time && cpu::arm_native_service_timing(engine)
+                                       ? measured_engine_time : nullptr);
     auto finish_platform_call = [&](uint64_t ret, const cpu::Registers& before, uint64_t status,
                                     const char* bad_return) {
         // Launch suspends the caller at its trap. Only _Release can
@@ -777,6 +779,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 !service_slot_and_stub(engine, binding.target, pc))
                 throw std::runtime_error("invalid_live_scalar_call");
             if (!platform_budget(ret)) return false;
+            profile.validated(service);
             return run_scalar(service, import.operation, [&](auto, auto invoke) {
                 const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
                 if (ok) ++continued_calls;
@@ -796,6 +799,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             !dynamic_service_call(engine, init, service, ret, binding.target, import.operation) ||
             !service_slot_and_stub(engine, binding.target, pc))
             throw std::runtime_error("invalid_dynamic_agc_call");
+        profile.validated(service);
         auto run = [&](auto invoke) {
             return platform_budget(ret) &&
                    finish_platform_call(ret, before, invoke(before), "invalid_dynamic_agc_return");
@@ -1555,6 +1559,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 const auto started = std::chrono::steady_clock::now();
                 submitted_counter = counter.read(started);
+                profile.frame(returned_dcbs + 1);
                 if (!on_dcb(event, returned_dcbs + 1)) return event;
                 const auto completed = std::chrono::steady_clock::now();
                 submission_backend_us += std::chrono::duration_cast<std::chrono::microseconds>(completed - started).count();

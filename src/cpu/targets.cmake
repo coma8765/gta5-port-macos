@@ -156,10 +156,37 @@ if(PS5_FEXCORE)
             DEPENDS tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
         add_custom_target(static_fixture DEPENDS "${PS5_FEX_STATIC_HEADER}")
     endif()
+    set(PS5_ARM_NATIVE_HEADER "" CACHE FILEPATH "Trusted private generated ARM64 program")
+    option(PS5_ARM_NATIVE_FIXTURE "Generate the synthetic ARM64 execution test" OFF)
+    if(PS5_ARM_NATIVE_FIXTURE)
+        if(PS5_ARM_NATIVE_HEADER OR NOT BUILD_TESTING)
+            message(FATAL_ERROR "ARM fixture needs testing and no private header")
+        endif()
+        set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/native_fixture.hpp")
+        set(native_image "${CMAKE_CURRENT_BINARY_DIR}/native_fixture.bin")
+        add_custom_command(OUTPUT "${PS5_ARM_NATIVE_HEADER}"
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/fex_regions_aot.py" --fixture "${native_image}"
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${PS5_ARM_NATIVE_HEADER}.tmp"
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py" --raw "${native_image}"
+                    --base 0x1700000 --output "${PS5_ARM_NATIVE_HEADER}.tmp"
+            COMMAND "${CMAKE_COMMAND}" -E rename "${PS5_ARM_NATIVE_HEADER}.tmp" "${PS5_ARM_NATIVE_HEADER}"
+            DEPENDS tools/arm_native.py tools/native_fp.py tools/native_integer.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
+        add_custom_target(arm_fixture DEPENDS "${PS5_ARM_NATIVE_HEADER}")
+    endif()
+    if(PS5_FEX_STATIC_HEADER AND PS5_ARM_NATIVE_HEADER)
+        message(FATAL_ERROR "Choose exactly one private compiler")
+    endif()
     foreach(adapter IN ITEMS ps5_cpu cpu_training_adapter)
         if(TARGET ${adapter})
             target_sources(${adapter} PRIVATE src/cpu/fexcore.cpp src/cpu/fex_memory.cpp src/cpu/fex_state.cpp)
             target_compile_definitions(${adapter} PRIVATE PS5_FEXCORE)
+            if(PS5_ARM_NATIVE_HEADER)
+                target_sources(${adapter} PRIVATE src/cpu/arm_native.cpp)
+                target_compile_definitions(${adapter} PRIVATE PS5_ARM_NATIVE_HEADER="${PS5_ARM_NATIVE_HEADER}")
+                if(PS5_ARM_NATIVE_FIXTURE)
+                    add_dependencies(${adapter} arm_fixture)
+                endif()
+            endif()
             if(PS5_FEX_STATIC_HEADER)
                 target_compile_definitions(${adapter} PRIVATE PS5_FEX_STATIC_HEADER="${PS5_FEX_STATIC_HEADER}")
                 if(PS5_FEX_REGIONS_FIXTURE)
@@ -189,6 +216,71 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.fex_replay COMMAND fex_replay_test)
             set_tests_properties(cpu.fex_replay PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
                 ENVIRONMENT "PS5_FEX_AOT_CACHE=" PASS_REGULAR_EXPRESSION "FEX_REPLAY status=matched")
+        endif()
+        add_executable(native_memory_test tests/cpu/native_memory.cpp)
+        target_link_libraries(native_memory_test PRIVATE ps5_cpu)
+        add_test(NAME cpu.native_memory COMMAND native_memory_test)
+        if(PS5_ARM_NATIVE_FIXTURE)
+            set(move_header "${CMAKE_CURRENT_BINARY_DIR}/native_moves.hpp")
+            set(move_image "${CMAKE_CURRENT_BINARY_DIR}/native_moves.bin")
+            add_custom_command(OUTPUT "${move_header}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_moves.py" --fixture "${move_image}"
+                COMMAND "${CMAKE_COMMAND}" -E rm -f "${move_header}.tmp"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py" --raw "${move_image}"
+                        --base 0x1620000 --output "${move_header}.tmp"
+                COMMAND "${CMAKE_COMMAND}" -E rename "${move_header}.tmp" "${move_header}"
+                DEPENDS tools/arm_native.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_moves.py VERBATIM)
+            add_executable(native_moves_test tests/cpu/native_moves.cpp src/cpu/arm_native.cpp "${move_header}")
+            target_compile_definitions(native_moves_test PRIVATE PS5_ARM_NATIVE_HEADER="${move_header}")
+            target_include_directories(native_moves_test PRIVATE src "${CPU_INCLUDE}")
+            target_link_libraries(native_moves_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(native_moves_test)
+            add_test(NAME cpu.native_moves COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/native_moves.py" "$<TARGET_FILE:native_moves_test>")
+            set(group_header "${CMAKE_CURRENT_BINARY_DIR}/native_grouped.hpp")
+            set(group_image "${CMAKE_CURRENT_BINARY_DIR}/native_grouped_image.hpp")
+            add_custom_command(OUTPUT "${group_header}" "${group_image}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_grouped.py"
+                        "${group_header}" "${group_image}"
+                DEPENDS tools/arm_native.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                        tests/cpu/native_grouped.py VERBATIM)
+            add_executable(native_grouped_test tests/cpu/native_grouped.cpp src/cpu/arm_native.cpp
+                           "${group_header}" "${group_image}")
+            target_compile_definitions(native_grouped_test PRIVATE PS5_ARM_NATIVE_HEADER="${group_header}")
+            target_include_directories(native_grouped_test PRIVATE src/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+            target_link_libraries(native_grouped_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(native_grouped_test)
+            add_test(NAME cpu.native_grouped COMMAND native_grouped_test)
+            set(diff_header "${CMAKE_CURRENT_BINARY_DIR}/native_differential.hpp")
+            add_custom_command(OUTPUT "${diff_header}"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_differential.py" "${diff_header}"
+                DEPENDS tools/arm_native.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                        tests/cpu/native_differential.py VERBATIM)
+            add_executable(native_differential_test tests/cpu/native_differential.cpp "${diff_header}")
+            target_include_directories(native_differential_test PRIVATE src/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+            target_link_libraries(native_differential_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(native_differential_test)
+            add_test(NAME cpu.native_differential COMMAND native_differential_test)
+            add_executable(arm_warm_test tests/cpu/arm_warm.cpp)
+            target_link_libraries(arm_warm_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(arm_warm_test)
+            add_test(NAME cpu.arm_warm COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/arm_warm.py" "$<TARGET_FILE:arm_warm_test>")
+            set_tests_properties(cpu.arm_warm PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+            add_executable(native_threads_test tests/cpu/native_threads.cpp)
+            target_include_directories(native_threads_test PRIVATE src)
+            target_link_libraries(native_threads_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(native_threads_test)
+            add_test(NAME cpu.native_threads COMMAND native_threads_test)
+            set_tests_properties(cpu.native_threads PROPERTIES TIMEOUT 30 ENVIRONMENT
+                "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
+            add_test(NAME cpu.native_integer COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_integer.py")
+            add_executable(arm_native_test tests/cpu/fex_regions_aot.cpp)
+            target_link_libraries(arm_native_test PRIVATE ps5_cpu)
+            ps5_sign_cpu(arm_native_test)
+            add_test(NAME cpu.arm_native COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/arm_native.py" "$<TARGET_FILE:arm_native_test>")
         endif()
         add_test(NAME cpu.fex_build COMMAND "${CMAKE_COMMAND}" "-DFEX_ROOT=${FEX_ROOT}"
             "-DPS5_FEX_BUILD_BLOCK_PROFILE=${PS5_FEX_BUILD_BLOCK_PROFILE}"

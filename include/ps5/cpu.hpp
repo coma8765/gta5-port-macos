@@ -104,6 +104,12 @@ struct Engine {
         throw std::runtime_error("unsupported_data_unmap");
     }
 };
+// Initializers and exit handlers use fresh registers on the session owner.
+// Neither creates another logical guest thread.
+unsigned create_constructor(Engine&, Registers);
+// Called by the paused owner only. The saved guest context remains valid.
+void release_guest_host(Engine&, unsigned thread);
+bool arm_native_service_timing(const Engine&);
 std::unique_ptr<Engine> unicorn();
 std::unique_ptr<Engine> fexcore(bool aot = false);
 bool fexcore_available();

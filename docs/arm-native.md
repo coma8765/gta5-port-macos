@@ -1,0 +1,46 @@
+# Experimental native ARM64 dispatcher
+
+This is a research backend for the checked CPU runtime on Apple silicon. The opt-in path runs compiled guest blocks before entering FEX. It still uses the shared register bank, checked memory, and service scheduler. Measure actual fallback before deciding whether to enable it. An ordinary build has no generated program.
+
+## Build and run
+
+Use only authorized input and a trusted compiler. The generated header is C++ source. It contains private instruction bytes, as do the resulting objects and executable. Keep the profile, header, build directory, plans and logs outside the repository. Never use a header supplied by an untrusted source.
+
+1. Prepare a checked FEX prefix and [private reduced N0 directory](fex-n0.md) with `blocks.jsonl`. The compiler uses Python 3.10+ with Capstone 5. The N0 collector is unnecessary in the execution build.
+2. Choose a new private output path and a Release build directory. For example, with the usual local dependencies configured, run the following commands.
+
+```sh
+umask 077
+python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 6000 --output "$PRIVATE/program.hpp"
+cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DFEX_ROOT="$FEX_ROOT" \
+  -DUNICORN_ROOT="$UNICORN_ROOT" -DPS5_ARM_NATIVE_HEADER="$PRIVATE/program.hpp"
+cmake --build "$BUILD" --target ps5_live
+```
+
+3. Use the usual [gameplay replay](fexcore.md) with a scored Unicorn reference and the same build and options for both FEX runs. Set `PS5_FEX_PRIMARY=1` and `PS5_FEX_CONTINUOUS=1` for both. Add `PS5_EXPERIMENT_ARM_NATIVE=1` to the experimental run only. Use `--counters-only` in both arms for timing. Use separate processes and new output directories. Compare with `python3 -B tools/fex_compare.py "$REFERENCE" "$CONTROL" "$EXPERIMENT"`.
+4. Optional prewarming uses the existing `PS5_FEX_CHECKED_PLAN` with a fresh private file. The first native run records checked compiler entries on later frames that incurred at least 12 ms of compilation. The next run precompiles at most 16,384 hints against live immutable text, bound to the binary, CPU, settings and image. The file is write-once. Mismatched or damaged hints are ignored. This cannot eliminate first-run stalls or guarantee a startup limit. The offline native build is separate.
+
+The compiler ranks profile shapes by retired instructions. It also accepts `--raw PATH --base ADDRESS` for one executable range. It rejects contradictory bytes and overlapping supported instructions. The profile helps select code and cannot grant permission to execute it. After each code generation change the dispatcher compares all compiled spans with immutable guest text. A mismatch disables the entire program until revalidation. Unsupported operations, missing blocks, declined guards and short budgets resume checked execution.
+
+## What runs where
+
+* Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. Resume points observed inside a straight-line block have a separate entry. A guard failure publishes only the completed prefix.
+* A window borrows a slice of a host allocation. The generation, access width and write permission are checked. Protection changes, GPU fences and mapping rollback invalidate grants. No arbitrary guest pointer becomes a host pointer. The engine still maps guest RAM for fallback.
+* The first guest uses the owner thread. Additional guests have persistent workers, released after join or retirement. The scheduler transfers exclusive engine ownership synchronously. Initializers and exit callbacks run on the owner. Pending GPU callbacks retain owner affinity. This does not enable simultaneous guest execution.
+* Native blocks enforce cancellation, guest stops and the caller's instruction budget. They contain no clock reads. The adapter uses the existing wide poll phase for a finite caller timeout. Session budgets and the checked fallback still apply.
+
+## Measurement
+
+`ARM_NATIVE` reports cumulative probes, productive entries, generated instruction charges, block attempts, text validations and rejects, FEX retirements and detailed nanoseconds after the sequence. Use frame deltas. Divide actual generated charges and FEX retirements separately by total guest charges. The remainder includes service traps and reference work. The legacy native counter pools multiple engines. Measure FEX call share as FEX entries divided by FEX entries plus productive native entries. Call share and instruction share have different denominators. Neither estimates elapsed time.
+
+`ARM_NATIVE_THREADS` reports worker creations, handoffs and GPU-owner exceptions. `ARM_WARM` reports startup compilation included in the first cumulative `FEX_COMPILE` sample. Only add preparation wall time less overlapping compiler time. Detailed runs also give `ARM_RESIDUAL` for the top twelve fallback sites per frame and `ARM_SERVICE` grouped by service and operation. These records are private diagnostics. Subtract nested engine time before attributing service costs. Use the outer engine interval including handoffs and transitions, then the full retirement-to-retirement frame interval, to evaluate gameplay.
+
+## Synthetic verification
+
+Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.
+
+```sh
+ctest --test-dir "$TEST_BUILD" --output-on-failure -R '^cpu\.(arm_native|arm_warm|native_.*)$'
+```
+
+The fixtures exercise checked versus generated state, both halves of vector registers, flags, memory, invalidation, returns, exact budget cuts, GPU fences, worker lifecycle, and cold plans. A second check compares the full replay, terminal state and sparse images against the independent reference. Agreement on one title does not establish general compatibility or the requested performance targets.

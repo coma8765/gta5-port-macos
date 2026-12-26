@@ -1,0 +1,128 @@
+"""Emit checked split-AVX operations for the native ARM64 dispatcher."""
+from fex_regions_aot import REG, X86_OP_IMM, X86_OP_MEM, X86_OP_REG, literal, require
+
+
+def lower(i):
+    op, args = i.mnemonic, i.operands
+    require(i.bytes[0] in (0xc4, 0xc5) and i.addr_size == 8 and not any(i.prefix))
+    vex3 = i.bytes[0] == 0xc4
+    ctrl = i.bytes[2 if vex3 else 1]
+    wide = bool(ctrl & 4)
+    require(not wide or op in ('vmovups', 'vmovdqu'))
+    require(not (vex3 and ctrl & 128))
+    if vex3:
+        require((i.bytes[1] & 31) == {'vfmadd213ss': 2, 'vinsertps': 3}.get(op, 1))
+        require(i.bytes[1] & 64 or any(a.type == X86_OP_MEM for a in args))
+    end = i.address + i.size
+    body = []
+
+    def xmm(a):
+        require(a.type == X86_OP_REG and a.size == (32 if wide else 16))
+        name = i.reg_name(a.reg)
+        require(name.startswith('ymm' if wide else 'xmm') and 0 <= int(name[3:]) < 16)
+        return int(name[3:])
+
+    def gpr(r):
+        name = i.reg_name(r)
+        require(name in REG)
+        return f'm.r[{REG[name]}]'
+
+    def mem(a, width=4):
+        x = a.mem
+        require(a.size == width and not x.segment)
+        terms = [literal(x.disp)]
+        if x.base:
+            terms.append(literal(end) if i.reg_name(x.base) == 'rip' else gpr(x.base))
+        if x.index:
+            terms.append(f'{gpr(x.index)} * {x.scale}')
+        return ' + '.join(terms)
+
+    def word(a, scalar=False, lane=0):
+        if a.type == X86_OP_MEM:
+            body.append(f'uint64_t v; if (!m.read({mem(a)}, 4, v)) return;')
+            return 'uint32_t(v)'
+        if scalar:
+            require(a.type == X86_OP_REG and a.size == 4)
+            return f'uint32_t({gpr(a.reg)})'
+        return f'fp::word(m, {xmm(a)}, {lane})'
+
+    def reserved():
+        require((ctrl & 0x78) == 0x78)
+
+    def vector_mem(a, store=False):
+        width = 32 if wide else 16
+        body.append(f'auto* p = m.ram<{int(store)}>({mem(a, width)}, {width}); if (!p) return;')
+        return 'p'
+
+    if op in ('vmovdqu', 'vmovups'):
+        reserved()
+        require(len(args) == 2 and (wide or op == 'vmovdqu'))
+        a, b = args
+        if a.type == X86_OP_MEM:
+            vector_mem(a, True)
+            statement = f'fp::store<{int(wide)}>(m, p, {xmm(b)});'
+        elif b.type == X86_OP_MEM:
+            vector_mem(b)
+            # The checked XMM SIB load clears YMMH. Plain loads are SSE-delegated.
+            clear = int((i.modrm & 7) == 4)
+            statement = f'fp::load<{int(wide)}, {clear}>(m, {xmm(a)}, p);'
+        else:
+            statement = f'fp::copy<{int(wide)}>(m, {xmm(a)}, {xmm(b)});'
+    elif op in ('vaddps', 'vsubps', 'vmulps'):
+        require(len(args) == 3)
+        dst, lhs = xmm(args[0]), xmm(args[1])
+        rhs = vector_mem(args[2]) if args[2].type == X86_OP_MEM else f'm.xmm + {16*xmm(args[2])}'
+        opcode = {'vaddps': 0x58, 'vsubps': 0x5c, 'vmulps': 0x59}[op]
+        statement = f'if (!fp::packed<{opcode}>(m, {dst}, {lhs}, {rhs})) return;'
+    elif op in ('vcvtps2dq', 'vcvtdq2ps'):
+        reserved()
+        require(len(args) == 2)
+        convert = int(op == 'vcvtps2dq')
+        statement = f'if (!fp::convert_ps<{convert}>(m, {xmm(args[0])}, {xmm(args[1])})) return;'
+    elif op in ('vaddss', 'vsubss', 'vmulss', 'vdivss', 'vfmadd213ss'):
+        require(len(args) == 3)
+        dst, lhs, rhs = xmm(args[0]), xmm(args[1]), word(args[2])
+        opcode = {'vaddss': 0x58, 'vsubss': 0x5c, 'vmulss': 0x59,
+                  'vdivss': 0x5e, 'vfmadd213ss': 0xa9}[op]
+        # The project corrects only distinct-destination C5 register divides.
+        legacy = op == 'vdivss' and (vex3 or args[2].type == X86_OP_MEM or dst == lhs)
+        if legacy:
+            statement = f'if (!fp::legacy_div(m, {dst}, {rhs})) return;'
+        else:
+            statement = f'if (!fp::binary<{opcode}>(m, {dst}, {lhs}, {rhs})) return;'
+    elif op == 'vsqrtss':
+        require(len(args) == 3)
+        xmm(args[1])  # Unused legacy merge input.
+        statement = f'if (!fp::root(m, {xmm(args[0])}, {word(args[2])})) return;'
+    elif op == 'vucomiss':
+        reserved()
+        require(len(args) == 2)
+        statement = f'if (!fp::compare(m, {word(args[0])}, {word(args[1])})) return;'
+    elif op == 'vcvtsi2ss':
+        require(len(args) == 3)
+        xmm(args[1])
+        statement = f'if (!fp::convert(m, {xmm(args[0])}, {word(args[2], True)})) return;'
+    elif op == 'vcvttss2si':
+        reserved()
+        require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == 4)
+        statement = f'if (!fp::truncate(m, {gpr(args[0].reg)}, {word(args[1])})) return;'
+    elif op == 'vxorps':
+        require(len(args) == 3)
+        statement = f'fp::xor_ps(m, {xmm(args[0])}, {xmm(args[1])}, {xmm(args[2])});'
+    elif op == 'vinsertps':
+        require(len(args) == 4 and args[3].type == X86_OP_IMM)
+        sel = args[3].imm & 255
+        rhs = word(args[2], lane=sel >> 6)
+        statement = f'fp::insert(m, {xmm(args[0])}, {xmm(args[1])}, {rhs}, {sel});'
+    else:
+        require(op == 'vmovd' and len(args) == 2)
+        reserved()
+        a, b = args
+        if a.size == 16:
+            statement = f'fp::load_dword(m, {xmm(a)}, {word(b, True)});'
+        elif a.type == X86_OP_MEM:
+            statement = f'if (!m.write({mem(a)}, 4, {word(b)})) return;'
+        else:
+            require(a.type == X86_OP_REG and a.size == 4)
+            statement = f'{gpr(a.reg)} = {word(b)};'
+    return [*body, statement], [end], None

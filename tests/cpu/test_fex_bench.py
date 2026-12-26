@@ -32,6 +32,26 @@ def sample(seq, a, b=None):
     return f"FEX_FALLBACK {seq} " + json.dumps(buckets)
 
 
+class ArmTests(unittest.TestCase):
+    rows = [frame(1), 'ARM_NATIVE 1 4 1 4 2 1 0 2 0', frame(2),
+            'ARM_NATIVE 2 9 3 7 5 1 0 5 0',
+            'ARM_NATIVE_THREADS workers=1 handoffs=10 gpu_owner_runs=0']
+
+    def test_arm(self):
+        r = bench.arm_report(self.rows, 1, 2, '1', True)
+        self.assertEqual((r['charges'], r['fex_retired'], r['guest']), (3, 3, 15))
+        self.assertEqual(r['fex_call_fraction'], 3/5)
+        self.assertIsNone(bench.arm_report([], 1, 2, None))
+
+    def test_arm_corruption(self):
+        for line in ('ARM_NATIVE 2 9 3 8 5 1 0 5 0', 'ARM_NATIVE 2 9 3 7 5 1 0 5 1',
+                     'ARM_NATIVE 1 9 3 7 5 1 0 5 0', 'ARM_NATIVE 2 9 1 4 5 1 0 8 0'):
+            with self.assertRaises(Exception):
+                bench.arm_report([*self.rows[:3], line, self.rows[4]], 1, 2, '1', True)
+        with self.assertRaises(Exception):
+            bench.arm_report(self.rows[:-1], 1, 2, '1')
+
+
 class StaticTests(unittest.TestCase):
     rows = ["FEX_STATIC 1 shadow 1 1024 2 1 1 0 1 80",
             "FEX_STATIC 2 shadow 3 1124 4 4 3 1 2 100",
