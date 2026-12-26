@@ -13,6 +13,7 @@ struct IndexedDescriptorLayout {
     std::vector<Word> rw_buffers{}, direct_rw_buffers{};
     std::vector<Word> direct_rw_images{}, rw_images{};
     bool procedural{}; // Indexed vertex stage without a fetch table or EUD.
+    bool direct_fetch{}; // Direct T# and V#s preceding the indexed fetch pointers.
 };
 
 using IndexedPixelLayout = IndexedDescriptorLayout;
@@ -58,7 +59,14 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     bool procedural = vertex && !words && !read(80,4);
     for (size_t i=0; procedural && i<11; ++i)
         procedural = read(*direct+2*i,2) == 0xffff;
-    if (!compute && !words && !capture && !procedural) return {};
+    // Type-2 stage with two input semantics and no EUD. The direct
+    // texture and one or two scalar V#s end at the fetch pointer pairs.
+    const auto scalar_count = read(*user+52,2);
+    const bool direct_fetch = vertex && !words && read(80,4)==2 &&
+        read(*user+46,2)==1 && !read(*user+48,2) && !read(*user+50,2) &&
+        (scalar_count==1 || scalar_count==2) &&
+        read(*direct+16,2)==8+4*scalar_count && read(*direct+20,2)==10+4*scalar_count;
+    if (!compute && !words && !capture && !procedural && !direct_fetch) return {};
     if (procedural && (read(*user+46,2)!=1 || read(*user+48,2) ||
                        read(*user+50,2) || read(*user+52,2)!=1)) return {};
     const Word pointer = Word(read(*direct+5*2,2));
@@ -114,16 +122,20 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     }
     if (procedural && (result.direct_images != std::vector<Word>{0} ||
                        result.direct_buffers != std::vector<Word>{8})) return {};
+    if (direct_fetch && (result.direct_images != std::vector<Word>{0} ||
+        result.direct_buffers != (scalar_count==1 ? std::vector<Word>{8} : std::vector<Word>{8,12})))
+        return {};
+    result.direct_fetch = direct_fetch;
     result.procedural = procedural;
     return result;
 }
 
 // Direct-only V#s can also be declared by a primitive with no EUD.
-// Outside the procedural pair, limit this capture path to buffer-only
+// Outside the two direct image layouts, limit this capture path to buffer-only
 // layouts. Existing direct programs continue through the direct stage ABI.
 inline auto captured_vertex_layout(Address header, std::span<const uint8_t> h) {
     auto layout = indexed_descriptor_layout(header,h,false,true,true);
-    if (layout && !layout->words && layout->procedural) return layout;
+    if (layout && !layout->words && (layout->procedural || layout->direct_fetch)) return layout;
     if (layout && !layout->words && (layout->direct_buffers.empty() ||
         !layout->direct_images.empty() || !layout->direct_samplers.empty())) layout.reset();
     return layout;

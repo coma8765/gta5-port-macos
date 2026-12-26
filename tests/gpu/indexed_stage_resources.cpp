@@ -73,9 +73,10 @@ CompiledModule module_for(const Words& users, Word count, bool vertex) {
 void reject(const CompiledModule& module, const IndexedDrawStep& draw, std::span<const Snapshot> memory,
             std::string_view reason, const IndexedDescriptorLayout* layout = nullptr,
             std::span<const std::array<Word,4>> derived = {},
-            const std::vector<bool>& image_active = {}, const std::vector<bool>& sampler_active = {}) {
+            const std::vector<bool>& image_active = {}, const std::vector<bool>& sampler_active = {},
+            const std::vector<bool>& buffer_active = {}) {
     try {
-        (void)resolve_indexed_stage_resources(module, draw, memory, layout, derived, image_active, sampler_active);
+        (void)resolve_indexed_stage_resources(module, draw, memory, layout, derived, image_active, sampler_active, buffer_active);
     } catch (const Error& e) {
         check(e.reason == reason && e.offset == draw.indices.draw_offset);
         return;
@@ -121,6 +122,72 @@ void procedural_vertex() {
     reject(m,draw,short_data,"missing_range",&layout);
     draw.indices.automatic = true;
     reject(m,draw,memory,"invalid_indexed_vertex_layout",&layout);
+}
+
+void direct_vertex_fetch() {
+    for (Word n : {1u,2u}) {
+        Words users{0x410000,77u<<20,0,0x91b00fac,0,0x700000,0,0,0,high,3,0x4dfac};
+        if (n==2) users.insert(users.end(),{48,high,1,0x4dfac});
+        auto m = module_for(users,n,true);
+        users.insert(users.end(),{0x8000,0,0xa000,0}); // Pointers omitted from the push payload.
+        m.vertex_attributes.resize(2);
+        auto& storage = m.bindings.front();
+        storage.guest_descriptor.assign(users.begin()+8,users.end()-4);
+        for (Word i=0; i<n; ++i) storage.guest_descriptor[4*i+3]=0;
+        auto& image = m.bindings.emplace_back();
+        image.binding = 3;
+        image.role = CompiledBindingRole::guest_images;
+        image.kind = CompiledBindingKind::sampled_image;
+        image.image_shape = image.count = 1;
+        image.image_samplers = {0};
+        image.guest_descriptor.assign(users.begin(),users.begin()+8);
+        IndexedDescriptorLayout layout{0xffff,0,{},{},{}};
+        layout.direct_fetch = true;
+        layout.direct_buffers = {8};
+        if (n==2) layout.direct_buffers.push_back(12);
+        layout.direct_images = {0};
+        std::array<uint8_t,64> bytes{};
+        const std::array memory{Snapshot{base,bytes}};
+        const auto draw = draw_for(users,true);
+        const auto views = resolve_indexed_stage_resources(m,draw,memory,&layout);
+        check(views.buffers.size()==n && views.buffers[0].bytes.size()==48 &&
+              views.images.size()==1 && views.images[0][3]==0x91b00fac &&
+              views.samplers.empty() && views.eud.empty());
+        reject(m,draw,memory,"unsupported_indexed_binding");
+        auto malformed = layout;
+        malformed.direct_buffers.front() = 4;
+        reject(m,draw,memory,"invalid_indexed_vertex_layout",&malformed);
+        auto other = m;
+        other.bindings[1].guest_descriptor[0]++;
+        reject(other,draw,memory,"indexed_descriptor_mismatch",&layout);
+        users[3] ^= 1;
+        reject(m,draw_for(users,true),memory,"invalid_indexed_vertex_layout",&layout);
+    }
+}
+
+void inactive_buffer() {
+    const Words users{0,high,1,0x4dfac,16,high,1,0x4dfac};
+    std::array<uint8_t,16> bytes{};
+    const std::array memory{Snapshot{base,bytes}};
+    for (bool vertex : {false,true}) {
+        auto m = module_for(users,2,vertex);
+        const auto draw = draw_for(users,vertex);
+        auto& b = m.bindings.front();
+        std::fill_n(b.guest_descriptor.begin()+4,4,0);
+        b.buffer_extent[1] = 8;
+        const std::vector<bool> active{true,false};
+        const auto views = resolve_indexed_stage_resources(m,draw,memory,nullptr,{},{},{},active);
+        check(views.buffers.size()==2 && views.buffers[0].bytes.data()==bytes.data() &&
+              views.buffers[1].bytes.empty() && !views.buffers[1].address);
+        reject(m,draw,memory,"invalid_indexed_scalar_stride");
+        reject(m,draw,memory,"invalid_indexed_stage_activity",nullptr,{},{},{},{true});
+        reject(m,draw,memory,"invalid_indexed_stage_activity",nullptr,{},{},{},{false,true});
+        b.buffer_read_bound[1] = 8;
+        reject(m,draw,memory,"invalid_indexed_stage_activity",nullptr,{},{},{},active);
+        b.buffer_read_bound[1] = 0;
+        b.buffer_written[1] = true;
+        reject(m,draw,memory,"indexed_storage_write",nullptr,{},{},{},active);
+    }
 }
 
 void storage() {
@@ -1043,6 +1110,8 @@ void extended_sampling() {
 int main() {
     storage();
     procedural_vertex();
+    direct_vertex_fetch();
+    inactive_buffer();
     vertex_table();
     fragment_payloads();
     halfword_records();

@@ -38,7 +38,8 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         const CompiledModule& module, const IndexedDrawStep& draw, std::span<const Snapshot> snapshots,
         const IndexedDescriptorLayout* layout = nullptr,
         std::span<const std::array<Word,4>> derived_samplers = {},
-        const std::vector<bool>& image_active = {}, const std::vector<bool>& sampler_active = {}) {
+        const std::vector<bool>& image_active = {}, const std::vector<bool>& sampler_active = {},
+        const std::vector<bool>& buffer_active = {}) {
     const auto at = draw.indices.draw_offset;
     auto require = [at](bool valid, const char* reason) {
         if (!valid) throw Error{reason, at, 0, 0, "resource"};
@@ -67,6 +68,22 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     const Word group = vertex ? 0 : 65;
     const bool vertex_eud = vertex && layout;
     const bool procedural = layout && layout->procedural;
+    const bool direct_fetch = layout && layout->direct_fetch;
+    if (direct_fetch) {
+        const auto& b = layout->direct_buffers;
+        require(vertex && !procedural && !draw.indices.automatic && module.vertex_attributes.size()==2 &&
+                !layout->words && layout->pointer==0xffff && layout->buffers.empty() &&
+                layout->images.empty() && layout->samplers.empty() && layout->direct_samplers.empty() &&
+                layout->direct_images==std::vector<Word>{0} && derived_samplers.empty() &&
+                (b==std::vector<Word>{8} || b==std::vector<Word>{8,12}) &&
+                users.words.size()==12+4*b.size() && (users.words[1]&~255u)==(77u<<20) &&
+                !users.words[2] && users.words[3]==0x91b00fac && !users.words[4] &&
+                users.words[5]==0x700000 && !users.words[6] && !users.words[7],
+                "invalid_indexed_vertex_layout");
+        for (auto slot : b)
+            require(users.words[slot+1]>>16==16 && users.words[slot+3]==0x4dfac,
+                    "invalid_indexed_vertex_layout");
+    }
     if (procedural) {
         require(vertex && !draw.indices.automatic && module.vertex_attributes.empty() &&
                 !layout->words && layout->pointer == 0xffff && layout->buffers.empty() &&
@@ -78,7 +95,7 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     }
     require(!vertex || vertex_eud || derived_samplers.empty(), "unsupported_indexed_stage_abi");
     if (vertex_eud)
-        require(users.first_sgpr == 8 && (procedural || !(layout->pointer % 2)) &&
+        require(users.first_sgpr == 8 && (direct_fetch || procedural || !(layout->pointer % 2)) &&
                 layout->rw_buffers.empty() && layout->direct_rw_buffers.empty() &&
                 layout->rw_images.empty() && layout->direct_rw_images.empty(), "invalid_indexed_vertex_layout");
     const CompiledBinding* flat = nullptr;
@@ -139,6 +156,9 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             }
         }
     }
+    if (direct_fetch)
+        require(module.bindings.size()==2 && storage && storage->count==layout->direct_buffers.size() &&
+                images && images->count==1 && !images->image_samplers.front(), "invalid_indexed_vertex_layout");
     if (procedural)
         require(module.bindings.size()==2 && storage && storage->count==1 && images && images->count==1 &&
                 !images->image_samplers.front() && !storage->guest_descriptor[3],
@@ -205,9 +225,9 @@ inline IndexedStageResources resolve_indexed_stage_resources(
     std::array<Word,32+indexed_pixel_eud_words> words{};
     std::ranges::copy(users.words,words.begin());
     std::array<std::optional<Role>,32+indexed_pixel_eud_words> declared{};
-    if (procedural) {
+    if (procedural || direct_fetch) {
         declared[0] = Role::guest_images;
-        declared[8] = Role::guest_buffers;
+        for (auto i : layout->direct_buffers) declared[i] = Role::guest_buffers;
     } else if (layout) {
         // DescriptorBindingBuilder subtracts userDataBase from reflected
         // registers. Sharp offsets and the pointer already index words[0].
@@ -357,9 +377,21 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             }
         }
     }
+    require(buffer_active.empty() || (storage && buffer_active.size()==storage->count),
+            "invalid_indexed_stage_activity");
     size_t remaining = max_compiled_draw_bytes;
     for (Word i = 0; storage && i < storage->count; ++i) {
         require(!storage->buffer_written[i] && !storage->buffer_atomic[i], "indexed_storage_write");
+        // ResourceMaterializer zeroes disabled descriptors. Only authenticated
+        // activity can authorize an inert argument with no guest byte view.
+        if (!buffer_active.empty() && !buffer_active[i]) {
+            const auto first = storage->guest_descriptor.begin()+4*i;
+            require(!storage->buffer_read_bound[i] &&
+                    std::all_of(first,first+4,[](Word word){ return !word; }),
+                    "invalid_indexed_stage_activity");
+            result.buffers.emplace_back();
+            continue;
+        }
         const auto v = descriptor.template operator()<4>(*storage, i);
         const Address base = v[0] | (Address(v[1] & 65535) << 32);
         const Word stride = v[1] >> 16, records = v[2];
