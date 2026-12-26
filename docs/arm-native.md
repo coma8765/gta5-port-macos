@@ -204,6 +204,42 @@ The engine can already inspect executable text while validating a service call. 
 
 The fixture tests `cpu.native_service_xmm`, `cpu.native_service_calls` and `cpu.native_service_calls_no_fences` exercise these transitions. The service-call tests check the route with fixture-only counters. Normal release builds omit these counters.
 
+### Shared host stores and service permissions
+
+Set `PS5_EXPERIMENT_ARM_HOST_SPANS=1` in a native host-thread launch to
+reuse one ordinary and one GPU-visible data mapping. This experiment is off
+by default. A record stores the address interval, permissions and visibility.
+No payload or host pointer survives an access. A reuse requires full containment
+in an ordinary data mapping and the requested permissions. Map, unmap, protection
+and publication boundaries revoke the records.
+
+CPU-writable storage can be read-only for the GPU. A cached GPU write
+requires both CPU write permission and matching GPU access. Unbacked
+sparse pages can provide zeroes to GPU reads. They never populate the
+cache. Reads crossing a sparse boundary still visit all segments, and
+replacing the sparse table invalidates cached permissions.
+
+Guest stores preflight the whole interval. After any overlapping GPU
+publication they check it again before modifying memory, including when a
+callback arms a second overlapping publication. A direct host store requires
+a current writable, readable, nonexecutable shared allocation. Hooked tails,
+cross-allocation stores, executable pages and privileged writes to read-only
+memory use the backend. Pending GPU writes still participate in the byte
+hazard check and page fences.
+
+Build with `PS5_ARM_HOST_SPAN_STATS=ON` to emit `ARM_HOST_SPANS` during
+detailed native profiling. Each row counts CPU data checks, GPU visibility
+checks, hits on the respective checks, host write attempts, direct writes and
+bytes written directly since the previous report. This includes host
+publication. A hit avoids one permission walk. The counts cannot establish
+the fraction of a frame spent in mapping or validation. Time a separate
+build with statistics off.
+
+With `PS5_ARM_NATIVE_FIXTURE=ON`, run `cpu.native_host_spans` and its
+`_no_pages` and `_no_native` variants. Build `native_host_spans_bench`
+explicitly to exercise synthetic list and scratch sequences. It checks
+contents and publication ordering and retains fixture-only counters.
+
 ## Measurement
 
 `ARM_NATIVE` reports cumulative probes, productive entries, generated instruction charges, block attempts, text validations and rejects, FEX retirements and detailed nanoseconds after the sequence. Use frame deltas. Divide actual generated charges and FEX retirements separately by total guest charges. The remainder includes service traps and reference work. The legacy native counter pools multiple engines. Measure FEX call share as FEX entries divided by FEX entries plus productive native entries. Call share and instruction share have different denominators. Neither estimates elapsed time.

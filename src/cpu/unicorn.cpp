@@ -7,6 +7,7 @@
 #ifdef PS5_ARM_NATIVE_HEADER
 #include "native_threads.hpp"
 #include "native_service_text.hpp"
+#include "arm_host_spans.hpp"
 #include <climits>
 #endif
 #endif
@@ -59,6 +60,8 @@ void check(uc_err status) {
     if (status != UC_ERR_OK) throw std::runtime_error(uc_strerror(status));
 }
 
+class CheckedEngine;
+
 class CheckedMemory final : public GuestMemory {
     friend class CheckedEngine;
     Engine& engine;
@@ -79,14 +82,59 @@ class CheckedMemory final : public GuestMemory {
     Pages text_pages;
     std::unique_ptr<Pages> plain;
 
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    CheckedEngine* host_spans{};
+    CopyResult prepare_guest_store(uint64_t address, size_t size) const;
+    mutable HostSpanStats span_stats;
+    // One ordinary and one GPU-visible data mapping, both by value. These
+    // certify permissions only. Actual accesses still synchronize and look
+    // up the current backing, including after a callback on another owner.
+    struct Grant {
+        Mapping mapping{};
+        uint64_t end{};
+        bool covers(uint64_t address, uint64_t stop, unsigned permission) const {
+            return mapping.start <= address && stop <= end && (mapping.flags & permission);
+        }
+    };
+    mutable Grant cpu_grant, gpu_grant;
+
+    // Call only with a checked, nonempty interval. Both slots contain
+    // whole-page data, so a write hit proves exactly flags 6.
+    bool data_grant(uint64_t address, uint64_t end, unsigned permission) const {
+        return cpu_grant.covers(address, end, permission) || gpu_grant.covers(address, end, permission);
+    }
+    void clear_grants() {
+        cpu_grant = {};
+        gpu_grant = {};
+    }
+    void remember(uint64_t stop, const Mapping& mapping) const {
+        if (stop % page_size || (mapping.flags != 4 && mapping.flags != 6)) return;
+        (mapping.gpu ? gpu_grant : cpu_grant) = {mapping, stop};
+    }
+#endif
+
     CopyResult validate(uint64_t address, size_t size, unsigned permission) const {
         if (size > UINT64_MAX - address) return CopyResult::overflow;
         const auto end = address + size;
-        for (auto it = mappings.upper_bound(address); address < end; ++it) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        const bool data = size && (permission == 4 || permission == 2);
+        if (data) {
+            span_stats.probe(false);
+            if (host_spans && data_grant(address, end, permission)) {
+                span_stats.hit(false);
+                return CopyResult::ok;
+            }
+        }
+#endif
+        const auto first = mappings.upper_bound(address);
+        for (auto it = first; address < end; ++it) {
             if (it == mappings.end() || it->second.start > address) return CopyResult::unmapped;
             if (!(it->second.flags & permission)) return CopyResult::protected_access;
             address = it->first;
         }
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        if (host_spans && data && end <= first->first) remember(first->first, first->second);
+#endif
         return CopyResult::ok;
     }
 
@@ -166,6 +214,9 @@ public:
     }
 
     void record(uint64_t address, uint64_t size, unsigned flags) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        clear_grants();
+#endif
         if ((flags & 3) == 1) immutable_end = std::max(immutable_end, address + size);
         invalidate_text();
         mappings.emplace(address + size, Mapping{address, flags});
@@ -177,17 +228,18 @@ public:
         });
     }
 
+    static bool gpu_allowed(const Mapping& mapping, bool writable) {
+        return writable ? mapping.gpu == gpu_match_cpu && mapping.flags == 6 : mapping.gpu != gpu_none;
+    }
+
     // A newly backed page takes precedence while a paused AMM transaction
     // replaces an old sparse interval. Never bridge a real permission gap.
-    bool walk_gpu(uint64_t address, uint64_t size, bool writable, auto visit) const {
-        if (!size || size > UINT64_MAX - address) return false;
-        const auto end = address + size;
-        auto it = mappings.upper_bound(address);
+    bool walk_gpu(uint64_t address, uint64_t end, bool writable, auto it, auto visit) const {
         while (address < end) {
             const bool backed = it != mappings.end() && it->second.start <= address;
             auto stop = end;
             if (backed) {
-                if (!it->second.gpu || (writable && (it->second.flags != 6 || it->second.gpu != gpu_match_cpu)))
+                if (!gpu_allowed(it->second, writable))
                     return false;
                 stop = std::min(stop, it->first);
                 ++it;
@@ -205,7 +257,24 @@ public:
     }
 
     bool gpu_readable(uint64_t address, uint64_t size, bool writable = false) const {
-        return walk_gpu(address, size, writable, [](uint64_t, uint64_t, bool) {});
+        if (!size || size > UINT64_MAX - address) return false;
+        const auto end = address + size;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        span_stats.probe(true);
+        if (host_spans && gpu_grant.covers(address, end, 4) &&
+            gpu_allowed(gpu_grant.mapping, writable)) {
+            span_stats.hit(true);
+            return true;
+        }
+#endif
+        const auto first = mappings.upper_bound(address);
+        if (!walk_gpu(address, end, writable, first, [](uint64_t, uint64_t, bool) {})) return false;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        // Sparse reads may succeed with no backing or across several records.
+        if (host_spans && first != mappings.end() && first->second.start <= address && end <= first->first)
+            remember(first->first, first->second);
+#endif
+        return true;
     }
 
     bool read_prt(uc_engine* uc, uint64_t address, std::span<uint8_t> bytes) const {
@@ -214,7 +283,8 @@ public:
         const auto first = next_prt(address);
         if (first == prt.end() || first->address >= address + bytes.size() ||
             !gpu_readable(address, bytes.size())) return false;
-        return walk_gpu(address, bytes.size(), false, [&](uint64_t pos, uint64_t size, bool backed) {
+        return walk_gpu(address, address + bytes.size(), false, mappings.upper_bound(address),
+                        [&](uint64_t pos, uint64_t size, bool backed) {
             auto* dst = bytes.data() + (pos - address);
             if (backed) check(uc_mem_read(uc, pos, dst, size));
             else std::memset(dst, 0, size);
@@ -222,6 +292,10 @@ public:
     }
 
     void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags, GpuAccess gpu) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        // GPU rights may change even when CPU permissions are unchanged.
+        clear_grants();
+#endif
         invalidate_text();
         constexpr uint64_t page = 16 * 1024;
         auto data = [](unsigned f) { return f == 4 || f == 6; };
@@ -302,6 +376,12 @@ public:
         // the first chunk, including a fence on the last page of the fill.
         engine.finish_gpu_writes();
         if (const auto status = probe_write(address, size); status != CopyResult::ok) return status;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        if (host_spans) {
+            const auto status = prepare_guest_store(address, size);
+            if (status != CopyResult::ok) return status;
+        }
+#endif
         std::array<uint8_t, 16384> block;
         block.fill(byte);
         while (size) {
@@ -313,11 +393,7 @@ public:
         return CopyResult::ok;
     }
 
-    CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
-        auto result = probe_write(address, bytes.size());
-        if (result == CopyResult::ok) engine.write(address, bytes);
-        return result;
-    }
+    CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override;
 };
 
 #ifdef PS5_NATIVE_CHECKED_GUARD
@@ -331,6 +407,7 @@ struct CheckedInstructionState {
 
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
 class CheckedEngine : public Engine, private CheckedInstructionState {
+    friend class CheckedMemory;
 #ifdef PS5_FEX_REPLAY
     friend class FexReplay;
 #endif
@@ -1196,8 +1273,14 @@ private:
             if (preserve) check(uc_mem_write(engine.get(), address, &acknowledged, 8));
         } catch (...) {
             gpu_failure = std::current_exception();
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+            checked.clear_grants();
+#endif
             throw;
         }
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        checked.clear_grants();
+#endif
     }
 
 private:
@@ -1236,6 +1319,9 @@ public:
         }
         std::vector<PrtRange> replacement(ranges.begin(), ranges.end());
         checked.prt.swap(replacement);
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        checked.clear_grants();
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
@@ -1255,6 +1341,11 @@ public:
         ++service_mutations;
 #endif
         synchronize(address, bytes.size());
+        write_synchronized(address, bytes);
+    }
+
+private:
+    void write_synchronized(uint64_t address, std::span<const uint8_t> bytes) {
         // Host writes can replace guest read-only instructions. Unicorn may
         // retain their old translation even when the byte cache is invalid.
         if (!threads.empty() && checked.overlaps_immutable_code(address, bytes.size())) {
@@ -1264,9 +1355,27 @@ public:
 #endif
         }
         checked.invalidate_write(address, bytes.size());
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        checked.span_stats.attempt();
+        // A successful lookup requires RW and forbids X on every page of
+        // one shared allocation. Without the page fence table, stay on
+        // Unicorn for the entire lifetime of a pending publication.
+        constexpr uint64_t limit = uint64_t{1} << 47;
+        if (checked.host_spans && address < limit && bytes.size() <= limit - address &&
+            (!retire || checked_gpu_pages) &&
+            (checked.data_grant(address, address + bytes.size(), 2) ||
+             checked.ordinary_data(address, bytes.size(), true))) {
+            if (auto* dst = shared_memory->lookup(address, bytes.size(), 6)) {
+                std::memmove(dst, bytes.data(), bytes.size());
+                checked.span_stats.direct(bytes.size());
+                return;
+            }
+        }
+#endif
         check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
 
+public:
     void read(uint64_t address, std::span<uint8_t> bytes) override {
         synchronize(address, bytes.size());
         if (bytes.empty() || checked.read_cached_text(address, bytes)) return;
@@ -1867,6 +1976,19 @@ public:
 
 protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    void enable_host_spans() {
+        const auto* option = use_hosts ? std::getenv("PS5_EXPERIMENT_ARM_HOST_SPANS") : nullptr;
+        checked.host_spans = option && std::string_view(option) == "1" ? this : nullptr;
+    }
+#ifdef PS5_ARM_HOST_SPAN_STATS
+    void report_host_spans(uint64_t sequence) {
+        checked.span_stats.flush(sequence, checked.host_spans);
+    }
+#endif
+#ifdef PS5_ARM_NATIVE_READ_STATS
+    uint64_t host_span_hits() const { return checked.span_stats.count(); }
+    uint64_t host_span_writes() const { return checked.span_stats.writes; }
+#endif
     bool service_read_ready(uint64_t address, size_t size) const {
         return !gpu_failure && !pending_access(address, size);
     }
@@ -1923,6 +2045,9 @@ public:
         {
             detach();
         }
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        checked.clear_grants();
+#endif
         layout.erase(region);
         layout.merge(fragments);
 #ifdef PS5_ARM_SERVICE_PROBE
@@ -1934,6 +2059,37 @@ public:
         check(uc_ctl_flush_tb(engine.get()));
     }
 };
+
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+// The guest has already passed a full-width preflight. A publication may
+// revoke any part of the span or install another overlapping publication.
+// Check the entire store again after each callback, before any byte changes.
+CopyResult CheckedMemory::prepare_guest_store(uint64_t address, size_t size) const {
+    while (host_spans->gpu_failure || host_spans->pending_access(address, size)) {
+        engine.finish_gpu_writes();
+        const auto status = probe_write(address, size);
+        if (status != CopyResult::ok) return status;
+    }
+    return CopyResult::ok;
+}
+#endif
+
+CopyResult CheckedMemory::write(uint64_t address, std::span<const uint8_t> bytes) {
+    auto status = probe_write(address, bytes.size());
+    if (status != CopyResult::ok || bytes.empty()) return status;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (host_spans) {
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++host_spans->service_mutations;
+#endif
+        status = prepare_guest_store(address, bytes.size());
+        if (status == CopyResult::ok) host_spans->write_synchronized(address, bytes);
+        return status;
+    }
+#endif
+    engine.write(address, bytes);
+    return CopyResult::ok;
+}
 
 #include "unicorn_checkpoint.inc"
 
@@ -2012,6 +2168,9 @@ public:
         CheckedEngine::profile_frame(sequence);
 #ifdef PS5_ARM_NATIVE_HEADER
         if (use_hosts && time_fallback) {
+#ifdef PS5_ARM_HOST_SPAN_STATS
+            report_host_spans(sequence);
+#endif
             std::fprintf(stderr, "ARM_DEADLINE %llu %llu %llu\n",
                          sequence, checked_deadline_reads, checked_deadline_bypasses);
             checked_deadline_reads = checked_deadline_bypasses = 0;
@@ -2035,6 +2194,7 @@ public:
 #ifdef PS5_ARM_NATIVE_HEADER
         const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
+        enable_host_spans();
         const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
         worker_fences = use_hosts && fences && std::string_view(fences) == "1";
 #endif
@@ -2060,6 +2220,8 @@ public:
     arm_native::Stats thread_stats() const { return stats; }
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_read_hits() const { return text_reads; }
+    uint64_t span_hits() const { return host_span_hits(); }
+    uint64_t span_writes() const { return host_span_writes(); }
 #endif
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
@@ -2272,6 +2434,14 @@ bool arm_native_active(const Engine& engine) {
 #ifdef PS5_ARM_NATIVE_READ_STATS
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
     return dynamic_cast<const FexEngine&>(engine).text_read_hits();
+}
+
+uint64_t host_span_hits_for_test(const Engine& engine) {
+    return dynamic_cast<const FexEngine&>(engine).span_hits();
+}
+
+uint64_t host_span_writes_for_test(const Engine& engine) {
+    return dynamic_cast<const FexEngine&>(engine).span_writes();
 }
 #endif
 
