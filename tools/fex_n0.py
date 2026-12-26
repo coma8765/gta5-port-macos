@@ -35,10 +35,24 @@ def decode(words, lengths, times):
     return ids, retired, first, retired == sizes
 
 
+def validate_window(run, frames):
+    inputs = json.loads((run / 'inputs.json').read_text())
+    first = inputs['load'] + inputs['skip']
+    count = inputs['frames']
+    if first < 2 or count < 1 or len(frames) != count or any(
+            int(row['sequence']) != first + i for i, row in enumerate(frames)):
+        raise ValueError("incomplete window")
+    manifest = run / 'n0.json'
+    if manifest.exists():
+        info = json.loads(manifest.read_text())
+        if (info['first'], info['last']) != (first, first + count - 1):
+            raise ValueError("wrong diagnostic window")
+
+
 def main(run, fde, out):
     os.umask(0o077)
-    ranges = [tuple(map(int, line.split())) for line in fde.read_text().splitlines()]
-    if not ranges or any(a >= b or (i and a < ranges[i-1][1]) for i, (a, b) in enumerate(ranges)):
+    ranges = [] if str(fde) == "-" else [tuple(map(int, line.split())) for line in fde.read_text().splitlines()]
+    if (not ranges and str(fde) != "-") or any(a >= b or (i and a < ranges[i-1][1]) for i, (a, b) in enumerate(ranges)):
         raise ValueError("nonoverlapping sorted [start,end) pairs required")
     sites = load_sites(run / 'n0-sites.tsv', ranges)
     lengths = np.array([x['insns'] for x in sites], dtype=np.uint32)
@@ -47,8 +61,7 @@ def main(run, fde, out):
     lines = []
     with (run / 'frames.csv').open() as f:
         frames = list(csv.DictReader(f))
-    if [int(r['sequence']) for r in frames] != list(range(1821, 1941)):
-        raise ValueError("incomplete window")
+    validate_window(run, frames)
     for row in frames:
         seq = int(row['sequence'])
         words = np.fromfile(run / f'n0-{seq}.bin', dtype='<u4')

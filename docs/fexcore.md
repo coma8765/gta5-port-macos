@@ -1060,3 +1060,5 @@ interval clock reads and omitted checks, including repeated visits to
 the same boundary. It excludes entry and fallback checks. Short runs
 need not reduce clock reads by a factor of 500. Use
 `cpu.continuous_fex_deadline500` for boundary and fallback checks.
+
+See [the native loop bridge](fex-invert.md) for opt-in execution and replay verification and [N0](fex-n0.md) for private checked-block profiling.

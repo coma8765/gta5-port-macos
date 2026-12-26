@@ -1,4 +1,6 @@
 // Compile with clang++ -std=c++20 -O3. Inputs and outputs belong in a private directory.
+#include <charconv>
+#include <string_view>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -28,7 +30,16 @@ std::vector<T> read_all(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
-    check(argc == 3);
+    check(argc == 5);
+    auto parse = [](std::string_view s) {
+        U value{};
+        auto end = s.data() + s.size();
+        auto result = std::from_chars(s.data(), end, value);
+        check(result.ec == std::errc{} && result.ptr == end && value);
+        return value;
+    };
+    const U first = parse(argv[3]), last = parse(argv[4]);
+    check(first <= last && last < UINT64_MAX);
     std::ifstream meta(argv[2]);
     std::vector<Block> sites;
     U id;
@@ -43,7 +54,7 @@ int main(int argc, char** argv) {
             check(bool(meta >> b.reads[i] >> b.writes[i]));
     }
     check(meta.eof());
-    for (unsigned frame=1821; frame<=1940; ++frame) {
+    for (U frame=first; frame<=last; ++frame) {
         auto name = std::string(argv[1]) + "/n0-" + std::to_string(frame);
         auto data = read_all<uint32_t>(name+".bin");
         auto ns = read_all<U>(name+".ns");

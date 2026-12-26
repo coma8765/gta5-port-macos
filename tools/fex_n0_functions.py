@@ -36,7 +36,7 @@ def prepare(folder):
     print('charges without matching disassembly', unknown)
 
 
-def reduce(folder):
+def reduce(folder, midpoint):
     fields = 'self nested visits calls matched read_operands write_operands cuts allocated_ns nested_ns isolated_ns'.split()
     totals = defaultdict(Counter)
     edges = Counter()
@@ -49,7 +49,7 @@ def reduce(folder):
             edges[int(data[0]), int(data[1])] += int(data[2])
         else:
             row = dict(zip(fields, (int(float(v)) for v in data[1:]), strict=True))
-            row['train' if int(frame) <= 1880 else 'test'] = row['self']
+            row['train' if int(frame) <= midpoint else 'test'] = row['self']
             totals[int(data[0])].update(row)
     order = sorted(totals, key=lambda key: -totals[key]['train'])
     with (folder / 'functions.csv').open('w', newline='') as f:
@@ -68,7 +68,11 @@ def reduce(folder):
 
 if __name__ == '__main__':
     run, folder, exe = map(Path, sys.argv[1:])
+    with (folder / 'frames.csv').open() as f:
+        frames = [int(row['frame']) for row in csv.DictReader(f)]
+    if not frames or any(n != frames[0] + i for i, n in enumerate(frames)):
+        raise ValueError("invalid reduced window")
     prepare(folder)
     with (folder / 'stats').open('w') as f:
-        subprocess.run([exe.resolve(), run, folder / 'metadata'], stdout=f, check=True)
-    reduce(folder)
+        subprocess.run([exe.resolve(), run, folder / 'metadata', str(frames[0]), str(frames[-1])], stdout=f, check=True)
+    reduce(folder, (frames[0] + frames[-1]) // 2)

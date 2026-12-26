@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -33,10 +34,25 @@ class FexN0 {
     std::array<uint64_t, 2049> trace{};
     std::vector<uint32_t> lengths, events;
     std::vector<uint64_t> times;
-    bool recording{};
+    static uint64_t boundary(const char* key) {
+        const char* value = std::getenv(key);
+        if (!value) throw std::invalid_argument(key);
+        const auto end = value + std::string_view(value).size();
+        uint64_t n{};
+        const auto result = std::from_chars(value, end, n);
+        if (result.ec != std::errc{} || result.ptr != end || !n)
+            throw std::invalid_argument(key);
+        return n;
+    }
+    const uint64_t begin = boundary("PS5_FEX_N0_BEGIN"), end = boundary("PS5_FEX_N0_END");
+    bool recording{}, finished{};
 public:
+    FexN0() {
+        if (end <= begin) throw std::invalid_argument("n0_window");
+    }
     template<class Memory>
     uint64_t* site(Memory& memory, uint64_t pc, uint64_t size, uint64_t count, uint64_t* id) {
+        if (finished) return nullptr;
         if (!sites) sites = create("n0-sites.tsv");
         if (lengths.size() >= (1u << 23) || count > 255 || size > 4096 || size > UINT64_MAX - pc)
             throw std::runtime_error("n0_span");
@@ -68,7 +84,7 @@ public:
         times.push_back(ns);
     }
     void frame(uint64_t sequence) {
-        if (sequence == 1820) {
+        if (sequence == begin) {
             recording = true;
             std::fprintf(stderr, "FEX_N0 diagnostic only\n");
         } else if (recording) {
@@ -82,8 +98,9 @@ public:
             finish(durations);
             events.clear();
             times.clear();
-            if (sequence == 1940) {
+            if (sequence == end) {
                 recording = false;
+                finished = true;
                 if (sites) finish(sites);
             } else if (sites && std::fflush(sites.get())) throw std::runtime_error("n0_flush");
         }

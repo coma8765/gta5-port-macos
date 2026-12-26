@@ -364,6 +364,44 @@ def check_monitor(samples, load_ns, first_retire_ns, *, exit_sample=None):
     return (first_retire_ns - first) / 1e9
 
 
+def invert_report(lines, warmup, last, requested, counters_only=False):
+    """Validate cumulative checked-loop counters over the requested steady window."""
+    keys = ("chunks", "iterations", "charges", "bridge_ns", "region_calls",
+            "region_fex_ns", "checks", "partials", "declines")
+    samples = {}
+    for line in lines:
+        if not line.startswith("FEX_INVERT "):
+            continue
+        _, seq, mode, *values = line.split()
+        seq = int(seq)
+        require(mode in ("profile", "native", "shadow") and mode == requested,
+                "unexpected inversion experiment mode")
+        require(seq not in samples and len(values) == len(keys), "invalid inversion sample")
+        samples[seq] = dict(zip(keys, map(int, values)))
+    terminal = [line.split()[1:] for line in lines if line.startswith("FEX_INVERT_TOTAL ")]
+    if requested in (None, "", "0"):
+        require(not terminal, "unexpected inversion totals")
+        return None
+    require(list(samples) == list(range(1, last + 1)), "missing inversion frames")
+    prev = dict.fromkeys(keys, 0)
+    for current in samples.values():
+        delta = {k: current[k] - prev[k] for k in keys}
+        require(min(delta.values()) >= 0, "decreasing inversion count")
+        chunks, iters, charges, ns, calls, fex_ns, checks, partial, _ = delta.values()
+        require(not counters_only or ns == fex_ns == 0, "unexpected inversion timer")
+        require(checks == (chunks if requested == "shadow" else 0) and partial <= checks <= calls,
+                "missing inversion shadow checks")
+        require(chunks - partial <= iters <= 68 * chunks and
+                0 <= charges - 15 * iters <= 14 * partial, "invalid inversion retirement")
+        require(requested != "profile" or chunks == ns == 0, "native work in control")
+        prev = current
+    require(terminal == [[str(prev[k]) for k in ("chunks", "charges", "checks")]],
+            "missing or inconsistent inversion totals")
+    totals = {k: samples[last][k] - samples[warmup][k] for k in keys}
+    return dict(mode=requested, exercised=bool(totals["region_calls"] if requested == "profile"
+                                              else totals["charges"]), **totals)
+
+
 def score(args, rss, *, exit_sample=None):
     run = args.output
     log = run / "stderr.log"
@@ -431,17 +469,26 @@ def score(args, rss, *, exit_sample=None):
     if not counters_only and "fallback_reasons" in report.get("steady", {}):
         write_fallback_csv(run / "fallback.csv", report["steady"])
     write_frame_csv(run / "frames.csv", records, args.warmup, per_frame)
+    inversion = invert_report(lines, args.warmup, args.frames, os.environ.get("PS5_FEX_EXPERIMENT_INVERT"),
+                              counters_only)
     n0 = any(line.startswith("FEX_N0 ") for line in lines)
+    if inversion:
+        require(args.backend == "fexcore" and args.reference and not n0, "need isolated inversion run")
+        report["inversion"] = inversion
     if os.environ.get("PS5_FEX_N0") == "1":
         require(n0, "N0 requested but no diagnostic marker found")
     if n0:
-        require(args.warmup == 1820 and args.frames == 1940 and (run / "n0-sites.tsv").is_file() and
-                all((run / f"n0-{seq}.{ext}").is_file() for seq in range(1821, 1941) for ext in ("bin", "ns")),
+        require((run / "n0-sites.tsv").is_file() and
+                all((run / f"n0-{seq}.{ext}").is_file() for seq in range(args.warmup + 1, args.frames + 1) for ext in ("bin", "ns")),
                 "incomplete N0 trace")
         require(args.backend == "fexcore" and args.reference and not counters_only,
                 "N0 requires a referenced timed JIT diagnostic")
         report = dict(diagnostic="N0", timing_eligible=False, first=warm["first"], last=warm["last"])
         bench.save(run / "n0.json", report)
+    elif inversion and inversion["mode"] == "shadow":
+        report = dict(diagnostic="invert-shadow", timing_eligible=False, first=warm["first"],
+                      last=warm["last"], inversion=inversion)
+        bench.save(run / "invert-shadow.json", report)
     else:
         bench.save(run / ("counters-only.json" if counters_only else "gameplay.json"), report)
     print(json.dumps(report, indent=2))
@@ -607,6 +654,14 @@ def main():
             parser.error("coverage diagnostics require --backend fexcore")
         os.environ.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_COVERAGE="1",
                           PS5_FEX_COVERAGE_AFTER=str(args.warmup))
+    invert = os.environ.get("PS5_FEX_EXPERIMENT_INVERT")
+    if invert not in (None, "", "0"):
+        if (invert not in ("profile", "shadow", "native") or args.backend != "fexcore" or
+                args.coverage_only or os.environ.get("PS5_FEX_N0") == "1"):
+            parser.error("require an isolated FEX profile, shadow or native experiment")
+    if os.environ.get("PS5_FEX_N0") == "1":
+        os.environ["PS5_FEX_N0_BEGIN"] = str(args.warmup)
+        os.environ["PS5_FEX_N0_END"] = str(args.frames)
     args.within_ms = 32
     args.capture_unique = False
     args.custom_args = gameplay_options(args)
