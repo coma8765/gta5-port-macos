@@ -705,6 +705,7 @@ struct FexExecutor::Impl {
 #ifdef PS5_ARM_NATIVE_HEADER
     std::unique_ptr<arm_native::Dispatcher> arm;
     uint64_t fex_retired{};
+    unsigned long long xmm_reads{}, xmm_writes{}, xmm_misses{};
 #endif
     bool byte_sums{};
     uint64_t sum_chunks{};
@@ -1959,6 +1960,11 @@ struct FexExecutor::Impl {
         if (hooks.guest && hooks.run.RAMLive)
             std::fprintf(stderr, "FEX_RAM_LIVE %llu\n", hooks.run.RAMLiveSites);
 #endif
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (arm && lazy_state && detailed_timing)
+            std::fprintf(stderr, "ARM_SERVICE_XMM reads=%llu writes=%llu missing=%llu\n",
+                         xmm_reads, xmm_writes, xmm_misses);
+#endif
         if (lazy_state)
             std::fprintf(stderr, "FEX_LAZY_STATE resumes=%llu spills=%llu\n", resumes, spills);
 #ifdef FEXCORE_CHECKED_RETAIN_FLAGS_V1
@@ -2071,6 +2077,37 @@ bool FexExecutor::write_pending(int reg, uint64_t value) {
     impl->thread->CurrentFrame->State.gregs[reg == UC_X86_REG_RAX ? 0 : 11] = value;
     return true;
 }
+
+#ifdef PS5_ARM_NATIVE_HEADER
+// CheckedEngine has matched the paused resident context. A different
+// context, a fallback or a checkpoint materializes its banks first.
+bool FexExecutor::read_pending_xmm(int reg, void* value) {
+    auto& x = *impl;
+    if (!x.arm || !x.pending || (reg != UC_X86_REG_XMM0 && reg != UC_X86_REG_XMM1)) return false;
+    const unsigned i = reg == UC_X86_REG_XMM1;
+    if (!(x.live_vectors & (1u << i))) {
+        if (x.detailed_timing) ++x.xmm_misses;
+        return false;
+    }
+    const auto& lanes = x.thread->CurrentFrame->State.xmm.sse.data[i];
+    static_assert(sizeof(lanes) == 16);
+    std::memcpy(value, lanes, sizeof(lanes));
+    if (x.detailed_timing) ++x.xmm_reads;
+    return true;
+}
+
+bool FexExecutor::write_pending_xmm(int reg, const void* value) {
+    auto& x = *impl;
+    // A dirty bit exports both halves. Never publish a stale high half.
+    if (!x.arm || !x.pending || reg != UC_X86_REG_XMM0 || !(x.live_vectors & 1)) return false;
+    auto& lanes = x.thread->CurrentFrame->State.xmm.sse.data[0];
+    static_assert(sizeof(lanes) == 16);
+    std::memcpy(lanes, value, sizeof(lanes));
+    x.dirty_vectors |= 1;
+    if (x.detailed_timing) ++x.xmm_writes;
+    return true;
+}
+#endif
 
 bool FexExecutor::detailed_timing() const { return impl->detailed_timing; }
 
