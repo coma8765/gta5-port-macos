@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime/agc_prim_tail.hpp"
+#include <bit>
+#include <stdexcept>
 #ifdef PS5_ARM_NATIVE_SERVICES
 #include "cpu/native_service_text.hpp"
 #endif
@@ -8,6 +10,7 @@ namespace ps5::runtime {
 // One DT-init invocation and one immutable image range. No guest pointers,
 // slot contents, stubs, service identities or wrapper decisions are saved.
 class DirectServiceCalls {
+    cpu::Engine& owner;
 #ifdef PS5_ARM_NATIVE_SERVICES
     struct Entry { uint64_t epoch{}, ret{}, slot{}; };
     using Table = std::array<Entry, 256>;
@@ -19,7 +22,7 @@ class DirectServiceCalls {
     }
 public:
     DirectServiceCalls(cpu::Engine& engine, uint64_t first, uint64_t last)
-        : text(cpu::native_service_text(engine)), begin(first), end(last),
+        : owner(engine), text(cpu::native_service_text(engine)), begin(first), end(last),
           table(text ? std::make_unique<Table>() : nullptr) {}
 
     bool known(uint64_t ret, uint64_t slot) const {
@@ -46,9 +49,38 @@ public:
     }
 #else
 public:
-    DirectServiceCalls(cpu::Engine&, uint64_t, uint64_t) {}
+    DirectServiceCalls(cpu::Engine& engine, uint64_t, uint64_t) : owner(engine) {}
     bool known(uint64_t, uint64_t) const { return false; }
     void remember(uint64_t, uint64_t) {}
 #endif
+
+    // Dynamic guards read the current values on every call. Keep fallback
+    // access in the same order so faults and deferred publications are visible.
+    cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) const {
+#ifdef PS5_ARM_NATIVE_SERVICES
+        if (text && text->read_service_operand(address, bytes)) return cpu::CopyResult::ok;
+#endif
+        return owner.memory().read(address, bytes);
+    }
 };
+
+namespace service_guard {
+template<class Memory>
+uint64_t stack_word(Memory& memory, uint64_t address) {
+    std::array<uint8_t, 8> bytes{};
+    if (memory.read(address, bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("init_stack_unreadable");
+    return std::bit_cast<uint64_t>(bytes);
+}
+
+template<class Memory>
+bool slot_and_stub(Memory& memory, uint64_t slot_address, uint64_t trap_pc) {
+    std::array<uint8_t, 8> slot{};
+    std::array<uint8_t, 2> stub{};
+    return memory.read(slot_address, slot) == cpu::CopyResult::ok &&
+           std::bit_cast<uint64_t>(slot) == trap_pc &&
+           memory.read(trap_pc, stub) == cpu::CopyResult::ok &&
+           stub == std::array<uint8_t, 2>{0xcc, 0xc3};
+}
+}
 }

@@ -1624,6 +1624,9 @@ public:
 
 protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    bool service_read_ready(uint64_t address, size_t size) const {
+        return !gpu_failure && !pending_access(address, size);
+    }
     bool worker_gpu_pending() const { return bool(retire); }
     // Loader writes before the first context skip executor invalidation.
     // A checked read under this predicate cannot retire a GPU callback.
@@ -1689,6 +1692,7 @@ class FexEngine final : private Backing, public CheckedEngine
     FexExecutor native;
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{};
+    bool paused_at_service{};
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
     arm_native::Stats stats{};
@@ -1740,6 +1744,20 @@ public:
     bool read_service_text(uint64_t pc, std::span<uint8_t> bytes) override {
         return use_hosts && checked_service_text(pc, bytes);
     }
+    bool read_service_operand(uint64_t address, std::span<uint8_t> bytes) override {
+        // Only the paused owner calls this, after the synchronous quantum has
+        // returned. A miss leaves the output untouched, including on fences
+        // when page fencing is disabled. No borrowed pointer escapes.
+        const auto size = bytes.size();
+        if (!use_hosts || !paused_at_service || (size != 8 && size != 2) ||
+            size > 4096 - address % 4096 || !service_read_ready(address, size)) return false;
+        // The full-page shared mapping must grant data reads, even for code.
+        // Hooked tails and nonshared storage cannot resolve through this TLB.
+        const auto* source = pages.lookup(address, size, 4);
+        if (!source) return false;
+        std::memcpy(bytes.data(), source, size);
+        return true;
+    }
     void release_host(unsigned thread) {
         auto it = hosts.find(thread);
         if (it == hosts.end() || !it->second) return;
@@ -1754,6 +1772,7 @@ public:
 #ifdef PS5_NATIVE_CHECKED_RET
     std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
                                                 uint64_t stop, const Exit& trap) override {
+        paused_at_service = false;
         if (thread >= first_child && hosts.contains(thread)) return std::nullopt;
         return CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
     }
@@ -1761,6 +1780,7 @@ public:
 #endif
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
 #ifdef PS5_ARM_NATIVE_HEADER
+        paused_at_service = false;
         if (thread >= first_child) {
             auto it = hosts.find(thread);
             if (it == hosts.end()) return run_owned(thread, budget, limit, stop);
@@ -1792,6 +1812,9 @@ private:
         native.begin();
         auto result = run_quantum<true>(thread, budget, limit, stop);
         native.end(budget - unspent(), result.reason == Reason::budget);
+#ifdef PS5_ARM_NATIVE_HEADER
+        paused_at_service = result.reason == Reason::service && result.detail == "int3";
+#endif
 #ifdef PS5_FEX_REPLAY
         replay.finish(pc, result.reason, budget);
 #endif

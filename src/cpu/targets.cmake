@@ -249,6 +249,9 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_service_calls COMMAND native_service_calls_test)
             set_tests_properties(cpu.native_service_calls PROPERTIES TIMEOUT 30 ENVIRONMENT
                 "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
+            add_test(NAME cpu.native_service_calls_no_fences COMMAND native_service_calls_test)
+            set_tests_properties(cpu.native_service_calls_no_fences PROPERTIES TIMEOUT 30 ENVIRONMENT
+                "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_GPU_PAGES=0")
             set(span_header "${CMAKE_CURRENT_BINARY_DIR}/native_spans.hpp")
             add_custom_command(OUTPUT "${span_header}" "${CMAKE_CURRENT_BINARY_DIR}/native_spans.inc"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_spans.py" "${span_header}"

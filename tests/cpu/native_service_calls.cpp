@@ -11,6 +11,109 @@ void check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(what);
 }
 
+void guards(bool enabled) {
+    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
+    auto engine = cpu::fexcore();
+    cpu::enable_native_instruction_guard(*engine);
+    constexpr uint64_t code = 0x640000, unreadable = code+8192, data = code+16384;
+    constexpr uint64_t slot = data+8, rsp = data+40, tail = data+16384;
+    engine->map(code,8192,5);
+    engine->map(unreadable,4096,1);
+    engine->map(data,16384,6);
+    engine->protect_data(data,16384,6);
+    engine->map_tail(tail,11);
+    auto put = [&](uint64_t where, uint64_t value) {
+        engine->write(where,std::bit_cast<std::array<uint8_t,8>>(value));
+    };
+    engine->write(code,std::array<uint8_t,3>{0xcc,0xc3,0xcc});
+    put(slot,code);
+    put(rsp,code+2);
+    runtime::DirectServiceCalls reads(*engine,code,code+4096);
+    auto* provider = cpu::native_service_text(*engine);
+    check(bool(provider) == enabled,"provider gate");
+    auto fast = [&](uint64_t address, size_t size) {
+        std::array<uint8_t,8> empty{}, copy{};
+        const bool hit = provider && provider->read_service_operand(address,std::span(copy).first(size));
+        if (!hit) check(copy == empty,"partial fast read on miss");
+        return hit;
+    };
+    auto compare = [&](uint64_t address, size_t size) {
+        std::array<uint8_t,8> a{}, b{};
+        const auto expected = engine->memory().read(address,std::span(a).first(size));
+        check(reads.read(address,std::span(b).first(size)) == expected && a == b,"checked read mismatch");
+    };
+    auto good = [&] { return runtime::service_guard::slot_and_stub(reads,slot,code); };
+    auto ret = [&] { return runtime::service_guard::stack_word(reads,rsp); };
+    auto deadline = [] { return std::chrono::steady_clock::now()+std::chrono::seconds(3); };
+    check(!fast(slot,8),"pre-context operand");
+    const auto id = engine->create({.rip=code,.rsp=rsp});
+    const auto worker = engine->create({.rip=code,.rsp=rsp});
+    check(!fast(slot,8),"pre-service operand");
+    const auto trap = engine->run(id,64,deadline());
+    check(trap.reason == cpu::Reason::service,"service entry");
+    check(fast(rsp,8) == enabled && fast(slot,8) == enabled && fast(code,2) == enabled,"fast gate");
+    check(good() && ret() == code+2,"live operands");
+    put(slot,code+1);
+    check(!good(),"stale slot");
+    put(slot,code);
+    engine->write(code+1,std::array<uint8_t,1>{0x90});
+    check(!good(),"stale stub");
+    engine->write(code+1,std::array<uint8_t,1>{0xc3});
+    put(rsp,code+4);
+    check(good() && ret() == code+4,"stale stack");
+    put(rsp,code+2);
+    put(data+4093,0x12345678);
+    put(tail,0x12345678);
+    for (uint64_t address : {unreadable, unreadable-1, data+4093, tail, tail+4, tail+4096, UINT64_MAX-2}) {
+        check(!fast(address,8),"unsupported fast read");
+        compare(address,8);
+    }
+    check(!fast(slot,4),"wrong width");
+    compare(slot,4);
+    compare(slot,0);
+    for (size_t size : {2,8})
+        for (uint64_t i=0; i<4096; ++i) compare(data+i,size);
+    engine->protect_data(data,16384,4);
+    check(good() && fast(slot,8) == enabled,"read-only mapping");
+    engine->protect_data(data,16384,6);
+    const cpu::GpuWriteRange fence{slot,8};
+    bool joined = false;
+    check(engine->defer_gpu_writes({&fence,1},[&] { joined = true; put(slot,code+1); }),"defer");
+    check(!fast(slot,8) && !joined,"fenced read");
+    check(ret() == code+2 && !joined,"unrelated read retired GPU");
+    check(!good() && joined,"publication order");
+    put(slot,code);
+    check(good() && fast(slot,8) == enabled,"restored slot");
+    // An invalid slot must short-circuit before touching a fenced stub.
+    const cpu::GpuWriteRange stub{data+4096,2};
+    joined = false;
+    check(engine->defer_gpu_writes({&stub,1},[&] {
+        joined = true;
+        engine->write(stub.address,std::array<uint8_t,2>{0xcc,0xc3});
+    }),"defer stub");
+    check(!runtime::service_guard::slot_and_stub(reads,slot,stub.address) && !joined,"speculative stub read");
+    put(slot,stub.address);
+    check(runtime::service_guard::slot_and_stub(reads,slot,stub.address) && joined,"stub visibility");
+    put(slot,code);
+    const auto stopped = engine->try_checked_service_ret(id,64,deadline(),code+2,trap);
+    if (!stopped) check(engine->run(id,64,deadline(),code+2).reason == cpu::Reason::stopped,"guest RET");
+    else check(stopped->reason == cpu::Reason::stopped,"checked RET");
+    check(!fast(slot,8),"not paused at service");
+    check(engine->run(worker,64,deadline()).reason == cpu::Reason::service,"worker trap");
+    check(good() && fast(slot,8) == enabled,"worker to owner");
+    check(engine->run(worker,64,deadline(),code+2).reason == cpu::Reason::stopped,"worker RET");
+    check(!fast(slot,8),"worker pause leaked");
+    check(engine->run(id,64,deadline()).reason == cpu::Reason::service,"second trap");
+    check(engine->defer_gpu_writes({&fence,1},[] { throw std::runtime_error("failed publication"); }),"defer failure");
+    for (auto address : {slot,rsp}) {
+        check(!fast(address,8),"failed fence fast read");
+        bool failed = false;
+        try { runtime::service_guard::stack_word(reads,address); }
+        catch (const std::runtime_error& e) { failed = std::string_view(e.what()) == "failed publication"; }
+        check(failed,"suppressed GPU failure");
+    }
+}
+
 void test(bool enabled) {
     setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
     auto engine = cpu::fexcore();
@@ -88,6 +191,8 @@ void test(bool enabled) {
 int main() try {
     test(false);
     test(true);
+    guards(false);
+    guards(true);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_service_calls %s\n",e.what());
     return 1;

@@ -81,10 +81,7 @@
 namespace ps5::runtime {
 namespace {
 uint64_t stack_word(cpu::Engine& engine, uint64_t address) {
-    std::array<uint8_t, 8> bytes{};
-    if (engine.memory().read(address, bytes) != cpu::CopyResult::ok)
-        throw std::runtime_error("init_stack_unreadable");
-    return std::bit_cast<uint64_t>(bytes);
+    return service_guard::stack_word(engine.memory(), address);
 }
 
 bool valid_arguments(cpu::Engine& engine, const PreparedStartup& startup, const cpu::Registers& regs) {
@@ -395,16 +392,6 @@ bool dynamic_service_call(cpu::Engine& engine, const DtInit& init, DirectService
     }
 }
 
-bool service_slot_and_stub(cpu::Engine& engine, uint64_t slot_address, uint64_t trap_pc) {
-    auto& memory = engine.memory();
-    std::array<uint8_t, 8> slot{};
-    std::array<uint8_t, 2> stub{};
-    return memory.read(slot_address, slot) == cpu::CopyResult::ok &&
-           std::bit_cast<uint64_t>(slot) == trap_pc &&
-           memory.read(trap_pc, stub) == cpu::CopyResult::ok &&
-           stub == std::array<uint8_t, 2>{0xcc, 0xc3};
-}
-
 template<class T>
 std::optional<T> take_pending(std::optional<T>& pending) {
     if (!pending) return std::nullopt;
@@ -661,7 +648,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
             !(callback ? allocator_callback(engine, startup, *callback, before)
                        : service_call(engine, init, direct_calls, site.return_pc, binding.target, thunk, shader_guard, queue)) ||
-            !service_slot_and_stub(engine, binding.target, site.trap_pc))
+            !service_guard::slot_and_stub(engine.memory(), binding.target, site.trap_pc))
             throw std::runtime_error(bad_call);
         return platform_budget(site.return_pc) &&
                finish_platform_call(site.return_pc, before, invoke(before), bad_return);
@@ -782,12 +769,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         auto service = *import.service;
         if (import.scalar) {
             if (!suspended_dcbs || !main.continuation) return std::nullopt;
-            const auto ret = stack_word(engine, before.rsp);
+            const auto ret = service_guard::stack_word(direct_calls, before.rsp);
             if (!dynamic_scalar_frame(*main.continuation, event.exit, ret)) return std::nullopt;
             if (cancel.stop_requested()) engine.cancel();
             if (before.fs != active_fs || before.rsp >= regs.rsp ||
                 !service_call(engine, init, direct_calls, ret, binding.target) ||
-                !service_slot_and_stub(engine, binding.target, pc))
+                !service_guard::slot_and_stub(direct_calls, binding.target, pc))
                 throw std::runtime_error("invalid_live_scalar_call");
             if (!platform_budget(ret)) return false;
             profile.validated(service);
@@ -799,7 +786,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         if ((service == Service::random || service == Service::port_info ||
              service == Service::sampler_gain) && !suspended_dcbs) return std::nullopt;
-        const auto ret = stack_word(engine, before.rsp);
+        const auto ret = service_guard::stack_word(direct_calls, before.rsp);
         if (service == Service::sampler_gain && ret != main.topology_bias + 0x184be) return std::nullopt;
         if (service == Service::payload && dynamic_scratch.expects_patch()) service = Service::scratch_patch;
 
@@ -808,7 +795,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!import.matches || before.fs != active_fs ||
             (before.rsp & 15) != 8 || before.rsp >= regs.rsp ||
             !dynamic_service_call(engine, init, direct_calls, service, ret, binding.target, import.operation) ||
-            !service_slot_and_stub(engine, binding.target, pc))
+            !service_guard::slot_and_stub(direct_calls, binding.target, pc))
             throw std::runtime_error("invalid_dynamic_agc_call");
         profile.validated(service);
         auto run = [&](auto invoke) {
