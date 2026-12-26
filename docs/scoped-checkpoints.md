@@ -256,6 +256,30 @@ about 24 MiB. The output path must be new. This mode excludes checkpoint
 saving and submission or stream capture. It can be used with pad input.
 A varied image can still be a loading screen.
 
+Compare private captures offline in explicit review order. Keep both the
+images and the JSON report private. For example, from the repository root:
+
+```sh
+python3 -B tools/compare_flips.py 001.ppm 002.ppm 003.ppm > review.json
+```
+
+`candidates` lists one-based indices into `frames`. Each entry records the
+path, dimensions, full-file SHA-256 and any exact solid RGB value. Repeated
+hashes point to the first occurrence, even across intervening frames.
+Only the writer's exact P6 header and RGB byte count are accepted. A bad
+input stops the command before it prints a report.
+
+For each new nonuniform image, the tool averages RGB over a grid of up to
+16 × 9 tiles. It compares with all earlier candidates of the same dimensions
+and reports the nearest index and mean absolute difference over tile
+channels (0–255). The first such image becomes a candidate. Later images
+within `--threshold` (default 2, inclusive) are marked `similar`. This
+heuristic depends on input order. Even at zero, tile averages can hide
+small text, selection changes or rearranged pixels. Review all unique
+nonuniform frames (both `candidate` and `similar`) when those details matter.
+A human must inspect the originals to identify content. Separate captures
+alone cannot establish timing or input responsiveness.
+
 The scoped indexed path can retire a contiguous batch of blocking guest
 memory copies after rendering and before the wait for an existing display
 surface. Each endpoint needs an exact, disjoint snapshot in one GPU-visible

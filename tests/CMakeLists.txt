@@ -30,3 +30,6 @@ endif()
 
 add_test(NAME gpu.graphics_archive COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_extract_graphics.py")
+
+add_test(NAME tools.compare_flips COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tools/test_compare_flips.py")
