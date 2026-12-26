@@ -504,7 +504,7 @@ class Snapshotter {
         if (z->front() & (1u << 29)) plane(5, 1024, 512, 32768);
     }
 
-    void sampled_tiles(std::span<const Word,8> image) {
+    void sampled_tiles(std::span<const Word,8> image, Word bank) {
         const auto format = (image[1] >> 20) & 511;
         if ((format == 71 || format == 77) && (image[6] || image[7]))
             return float_planes(image);
@@ -520,6 +520,8 @@ class Snapshotter {
         try {
             if (!indexed_inputs && (image[6] & (1u << 21)))
                 packed.emplace(gpu::dcc_sampled_layout(image));
+            else if ((bank == 0x8c || bank == 0xc) && format == 77)
+                plain = gpu::indexed_plain_rgba32_image(image);
             else plain = gpu::tiled_image_geometry(image, gpu::TiledFormatPolicy::compiled);
         } catch (const gpu::Error&) {
             missing((pointer(image) << 8) & 0xffffffffffffull, 4);
@@ -638,7 +640,7 @@ class Snapshotter {
         else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
         else if (d[3] == 0x90000fac) linear_image(d);
         else if (d[3] == 0xa1b00204 || d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
-        else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c || (d[3] == 0x91b00204 && ((d[1]>>20)&511)==1)) sampled_tiles(d);
+        else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c || (d[3] == 0x91b00204 && ((d[1]>>20)&511)==1)) sampled_tiles(d,bank);
     }
 
     // The declared EUD pointer is relative to the stage user bank. Copy its
@@ -935,7 +937,7 @@ class Snapshotter {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = image_words();
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c || (d[3] == 0x91b00204 && ((d[1]>>20)&511)==1))) {
-                    sampled_tiles(*image);
+                    sampled_tiles(*image,bank);
                 }
             }
         }
@@ -998,6 +1000,13 @@ class Snapshotter {
                 continue;
             }
             if (!mode || mode->front() != 0x4dc6c000) { missing(target, 4); continue; }
+            if (info->front() == 0x40738) {
+                try {
+                    const auto layout = gpu::indexed_plain_rgba32_target(read_cx,i);
+                    fetch(layout.address,layout.size);
+                } catch (const gpu::Error&) { missing(target,4); }
+                continue;
+            }
             // CB_COLOR_INFO swap does not affect byte extent. Fast-clear
             // adds separate pipe-aligned metadata (AnyPS5 DecodeColorBuffer,
             // CmaskLayout), never a substitute for the original color bytes.

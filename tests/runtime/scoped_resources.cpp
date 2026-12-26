@@ -449,6 +449,33 @@ int main() try {
         const auto recovered = std::ranges::find(rebound.resources, stream+32, &gpu::Resource::address);
         check(recovered != rebound.resources.end() && recovered->bytes == selected->bytes);
     }
+    // One 64 KiB tile per uncompressed RGBA32_FLOAT plane. The texture
+    // is read by the vertex stage and no compression metadata is live.
+    {
+        auto capture = [&](uint32_t attr, uint32_t mip) {
+            auto frame = make({0xc0087600,0x8c,texture>>8,77u<<20,0,0x91b00fac,0,mip,0,0,
+                               0xc0016900,0x318,target>>8,0xc0046900,0x31b,0,0x40738,0,attr,
+                               0xc0016900,0x390,0,0xc0016900,0x3b0,0,0xc0016900,0x3b8,0x4dc6c000,
+                               0xc0012d00,3,2});
+            const auto ranges = capture_resources(*engine,mappings,frame,shaders);
+            check(ranges.overflow.empty());
+            if (attr == 0x48 && mip == 0x700000) {
+                check(ranges.missing.empty() && frame.resources.size() == 2);
+                for (auto address : {texture,target}) {
+                    const auto it = std::ranges::find(frame.resources,address,&gpu::Resource::address);
+                    check(it != frame.resources.end() && it->bytes.size() == 65536 &&
+                          it->bytes[0] == (address == texture ? 61 : 62));
+                }
+            } else {
+                check(frame.resources.size() == 1 && ranges.missing.size() == 1 &&
+                      ranges.missing[0].address == (attr == 0x48 ? texture : target) &&
+                      ranges.missing[0].bytes == 4);
+            }
+        };
+        capture(0x48,0x700000);
+        capture(0x180028,0x700000);
+        capture(0x48,0x700080);
+    }
     // Keep both metadata planes separate from the corresponding color.
     {
         constexpr uint32_t source_keys = base + 0x50000, target_keys = base + 0x60000;

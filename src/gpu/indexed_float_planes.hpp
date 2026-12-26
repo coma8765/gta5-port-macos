@@ -3,6 +3,28 @@
 #include "gpu/dcc.hpp"
 
 namespace ps5::gpu {
+// AnyPS5 TextureFormat.cpp format 77 and TextureTiling.cpp thin R64KBX.
+// Uncompressed RGBA32 float has 64 x 64 texels per block, even for 1 x 1.
+inline TiledSurface indexed_plain_rgba32_image(std::span<const Word,8> d) {
+    if ((d[1] & ~0xc00000ffu) != (77u<<20) || (d[2] & ~0x0fffcfffu) ||
+        d[3] != 0x91b00fac || d[4] || d[5] != 0x700000 || d[6] || d[7])
+        throw Error{"unsupported_plain_rgba32_image",0};
+    return color_tiles((Address(d[0])<<8) | (Address(d[1]&255)<<40),
+        1+(d[1]>>30)+((d[2]&4095)<<2),1+(d[2]>>14),TiledPixelFormat::rgba32_float);
+}
+
+inline TiledSurface indexed_plain_rgba32_target(auto&& get, Word slot=0) {
+    if (slot>=8) throw Error{"invalid_indexed_target_slot",0};
+    const Word stride = slot*15;
+    const auto dims = get(0x3b0+slot), base = get(0x318+stride), high = get(0x390+slot);
+    if (!dims || *dims>>28 || !base || !high || *high>255 || get(0x31b+stride)!=0u ||
+        get(0x31c+stride)!=0x40738u || get(0x31d+stride)!=0u ||
+        get(0x31e + stride)!=0x48u || get(0x3b8+slot)!=0x4dc6c000u)
+        throw Error{"unsupported_plain_rgba32_target",0};
+    return color_tiles((Address(*base)<<8) | (Address(*high)<<40),
+        1+(*dims>>14),1+(*dims&16383),TiledPixelFormat::rgba32_float);
+}
+
 // AnyPS5 7251c7a8 TextureFormat.cpp, TextureTiling.cpp and DccMetadata.cpp.
 // These are byte extents only. A single-level R_X 11:11:10 float plane
 // has the same block and metadata geometry as other 32-bit color planes.
