@@ -35,6 +35,8 @@ inline unsigned vector_words(Word x) {
         if (src == 249) return 2; // SDWA
         break;
     case 31: break;
+    case 32: case 33: // V_MADMK_F32 / V_MADAK_F32 always consume K.
+        return src <= 208 || (src >= 240 && src <= 248) || src >= 256 ? 2 : 0;
     default: return 0;
     }
     if (src == 255 || src == 249) return 2;
@@ -55,21 +57,24 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
     };
     std::vector<std::array<Word,4>> result;
     std::array<std::optional<Word>,106> known{};
-    std::bitset<108> pending, skipped;
-    std::optional<size_t> join;
-    auto before_branch = known;
+    std::bitset<108> pending;
+    struct Join {
+        size_t target;
+        decltype(known) incoming;
+        decltype(pending) skipped;
+    };
+    std::vector<Join> joins;
     auto invalidate_pair = [&](Word dst) {
         for (Word i=dst; i<dst+2 && i<known.size(); ++i) known[i].reset();
     };
     for (size_t pc = 0; pc < count;) {
-        if (join) {
-            if (pc > *join) return {}; // Target landed inside an instruction.
-            if (pc == *join) {
-                join.reset();
-                for (size_t i=0;i<known.size();++i)
-                    if (known[i] != before_branch[i]) known[i].reset();
-                pending |= skipped;
-            }
+        while (!joins.empty() && pc >= joins.back().target) {
+            const auto& join = joins.back();
+            if (pc != join.target) return {}; // Target inside an instruction.
+            for (size_t i=0;i<known.size();++i)
+                if (known[i] != join.incoming[i]) known[i].reset();
+            pending |= join.skipped;
+            joins.pop_back();
         }
         const Word x = word(pc++);
         if (!(x >> 31)) {
@@ -89,13 +94,12 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                 switch (dst) {
                 case 0: case 0x20: break; // NOP, INST_PREFETCH
                 case 1:
-                    if (join || (x & 65535)) return {};
+                    if (!joins.empty() || (x & 65535)) return {};
                     return result;
-                case 8: { // CBRANCH_EXECZ, single forward conditional
+                case 8: { // CBRANCH_EXECZ, nested forward conditionals
                     const auto distance = x & 65535;
-                    if (join || !distance || distance >= 32768 || distance >= count - pc) return {};
-                    join = pc + distance;
-                    skipped = pending;
+                    if (!distance || distance >= 32768 || distance >= count - pc ||
+                        joins.size() >= 16 || (!joins.empty() && pc+distance > joins.back().target)) return {};
                     // Carry only complete, aligned sampler definitions into
                     // the conditional. Never assemble a partial descriptor
                     // from definitions on opposite sides of a branch.
@@ -104,7 +108,7 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                         if (!std::all_of(first,first+4,[](auto v) { return v.has_value(); }))
                             std::fill_n(first,4,std::nullopt);
                     }
-                    before_branch = known;
+                    joins.push_back({pc+distance,known,pending});
                     break;
                 }
                 case 12: // WAITCNT lgkmcnt(0)
@@ -114,14 +118,14 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
                 }
                 continue;
             }
-            if (family == 125 && (op == 4 || op == 10 || op == 36)) {
-                // MOV_B64, WQM_B64 and AND_SAVEEXEC_B64 only modify
+            if (family == 125 && (op == 4 || op == 10 || op == 36 || op == 55)) {
+                // MOV_B64, WQM_B64 and SAVEEXEC variants only modify
                 // their destination pair and possibly EXEC/SCC.
                 if (src > 127) return {};
                 invalidate_pair(dst);
                 continue;
             }
-            if (family == 17 && src < 128 && op < 128) { // S_OR_B64
+            if ((family == 15 || family == 17 || family == 21) && src < 128 && op < 128) { // AND/OR/ANDN2_B64
                 invalidate_pair(dst);
                 continue;
             }
@@ -194,15 +198,23 @@ inline std::vector<std::array<Word,4>> indexed_sampler_constants(std::span<const
             continue;
         }
         if (family != 0x3c) return {};
-        // MIMG, contiguous addresses only, no NSA, D16 or status VGPR.
+        // One NSA word may supply the second 2D coordinate. It does
+        // not change the SGPR bases in the second instruction word.
+        if (x & 6) {
+            if ((x & 6) != 2 || ((x >> 3) & 7) != 1 || pc == count || word(pc++) > 255) return {};
+        }
         const Word op = (x >> 18) & 127, dim = (x >> 3) & 7, mask = (x >> 8) & 15;
         const Word texture = ((y >> 16) & 31) * 4, sampler = ((y >> 21) & 31) * 4;
-        if ((x & 0x0203f0c7) || y >> 26 || !mask || (dim != 1 && dim != 5) ||
+        if ((x & 0x0203f0c1) || y >> 26 || !mask || (dim != 1 && dim != 5) ||
             texture + 8 > known.size() || (y & 255) + (dim == 1 ? 2 : 3) > 256 ||
             ((y >> 8) & 255) + std::popcount(mask) > 256) return {};
         if (op == 0 || op == 0x20) continue; // IMAGE_LOAD or ordinary IMAGE_SAMPLE
         if (op != 0x27 || sampler + 4 > known.size() ||
             (sampler < texture + 8 && texture < sampler + 4)) return {};
+        // A sample with no proven scalar constants contributes no
+        // descriptor. Its binding still needs independent table proof.
+        if (std::none_of(known.begin()+sampler,known.begin()+sampler+4,
+                         [](auto value){ return value.has_value(); })) continue;
         std::array<Word,4> descriptor{};
         for (size_t i = 0; i < descriptor.size(); ++i) {
             if (!known[sampler+i]) return {};

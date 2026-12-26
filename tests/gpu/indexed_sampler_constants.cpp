@@ -39,6 +39,20 @@ Samplers decode(const Program& p, size_t trim = 0) {
 void definitions() {
     const Samplers expected{{0xffffffed,0x1c0,0x13579bdf,0}};
     for (Word base : {0u,12u,56u,100u}) check(decode(block(base)) == expected);
+    auto nested = block(12);
+    nested.insert(nested.begin()+5,{control(8,4),control(8,2),mov(44,128),mov(45,128),mov(46,128)});
+    check(decode(nested)==expected);
+    nested[7]=mov(12,128);
+    check(decode(nested).empty());
+    nested[7]=mov(44,128);
+    nested[6]=control(8,5); // Crossing rather than nested targets.
+    check(decode(nested).empty());
+    auto mixed = block(12);
+    mixed.insert(mixed.end()-1,{image,operands(24),32u<<25,control(2,1),
+                                image|2u,operands(12),15});
+    check(decode(mixed)==Samplers{expected.front(),expected.front()});
+    mixed[mixed.size()-2]=256;
+    check(decode(mixed).empty());
     auto arithmetic = block(12);
     arithmetic.insert(arithmetic.begin(),{scalar(38)|107u<<16|144u<<8|106u,
         scalar(2)|106u<<16|255u<<8|107u,0x950u,scalar(111)|107u<<16|0x930u,

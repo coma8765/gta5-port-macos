@@ -75,8 +75,14 @@ inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height
     constexpr BlendEquation over{BlendFactor::one, BlendFactor::one_minus_source_alpha,
                                  BlendOperation::add};
     constexpr BlendEquation sum{BlendFactor::one, BlendFactor::one, BlendOperation::add};
-    const bool additive = (Mesh || rgb_only) && blend.color == sum && blend.alpha == sum;
-    if (blend.enabled && !additive && (Mesh || blend.color != rgb || (blend.alpha != alpha && blend.alpha != over)))
+    // RGBA16Float supports additive accumulation on all four channels.
+    // RGB-only compositing can also weight the destination by source
+    // alpha. Preserve that factor and leave alpha masked off.
+    const bool half_float = read(0xa31c) == 0x10040730;
+    const bool additive = (Mesh || half_float) && blend.color == sum && blend.alpha == sum;
+    constexpr BlendEquation weighted{BlendFactor::one,BlendFactor::source_alpha,BlendOperation::add};
+    const bool composite = rgb_only && blend.color == weighted && blend.alpha == BlendEquation{};
+    if (blend.enabled && !additive && !composite && (Mesh || blend.color != rgb || (blend.alpha != alpha && blend.alpha != over)))
         throw Error{"unsupported_blend", at};
 
     // State.cpp DecodeState: filled faces, first provoking vertex, no

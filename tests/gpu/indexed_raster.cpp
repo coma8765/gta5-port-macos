@@ -365,6 +365,16 @@ int main() {
         const auto& eq = result.raster.blend_equations;
         check(result.write_mask == 7 && eq && eq->enabled &&
               eq->color == BlendEquation{BlendFactor::one,BlendFactor::one,BlendOperation::add});
+        half[0x8e] = 15;
+        const auto all = indexed_raster(draw(half),256,256);
+        check(all.write_mask == 15 && all.raster.blend_equations->alpha == eq->color);
+        half[0x1e0] = 0x60010401;
+        reject(draw(half),"unsupported_blend");
+        half[0x8e] = 7;
+        const auto weighted = indexed_raster(draw(half),256,256);
+        check(weighted.write_mask == 7 && weighted.raster.blend_equations->color ==
+              BlendEquation{BlendFactor::one,BlendFactor::source_alpha,BlendOperation::add});
+        half[0x1e0] = 0x61010101;
         half[0xb5] = 0xbf800000;
         reject(draw(half),"unsupported_viewport");
         half[0xb5] = 0;
