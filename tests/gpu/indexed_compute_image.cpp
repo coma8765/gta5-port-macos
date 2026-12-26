@@ -68,6 +68,56 @@ void fails(std::string_view why, auto operation) {
     throw std::runtime_error("invalid storage image accepted");
 }
 
+void direct_z16_storage() {
+    // Two partial columns and rows. Every untouched swizzle hole must
+    // survive the normalized array write and the following DB read.
+    const Image d{base>>8,7u<<20,(128u<<14)|64,0xd1800204,0,0x700000,0,0};
+    Fixture f(d);
+    const auto z = indexed_z16(d);
+    check(z.width==257 && z.height==129 && z.bytes==4*65536);
+    f.c.resources.back().bytes.resize(z.bytes);
+    auto& bytes = f.current.resources.back().bytes;
+    bytes.assign(z.bytes,0x6e);
+    bytes[65536]=0xfa;
+    const auto v = f.resolve();
+    check(v.layout==IndexedComputeImage::Layout::tiled_z16_array && v.depth==1 &&
+          !v.volume && !v.two_dimensional() && !v.keys.bytes && v.texel_bytes==2 &&
+          v.width==z.width && v.height==z.height && v.range.bytes==z.bytes);
+    check(v.offset(1,1,0)==6 && v.offset(256,0,0)==65536 && v.offset(0,128,0)==131072 &&
+          v.offset(256,128,0)==196608);
+    fails("scoped_storage_coordinates",[&] { v.offset(256,128,1); });
+    auto linear = indexed_storage_linear(v);
+    check(linear==z.linear(bytes) && linear[512]==0xfa);
+    auto expected = bytes;
+    for (Word y=0;y<z.height;++y)
+        for (Word x=0;x<z.width;++x) {
+            const auto i = 2*(size_t(y)*z.width+x);
+            linear[i] = uint8_t(x);
+            linear[i+1] = uint8_t(y);
+            std::memcpy(expected.data()+indexed_depth_offset(z.width,2,x,y),linear.data()+i,2);
+        }
+    const auto result = indexed_storage_results(v,linear);
+    check(result.size()==1 && result[0].address==base && result[0].bytes==expected &&
+          z.linear(result[0].bytes)==linear && bytes[65536]==0xfa);
+    for (auto mutate : {0,1,2,3}) {
+        auto forged = v;
+        if (mutate==0) forged.keys.address=base;
+        if (mutate==1) forged.texel_bytes=4;
+        if (mutate==2) forged.width=256;
+        if (mutate==3) forged.depth=2;
+        fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(forged); });
+    }
+    f.reflected[2]^=1;
+    fails("unverified_indexed_compute_image",[&] { f.resolve(); });
+    f.reflected=d;
+    bytes.pop_back();
+    fails("indexed_write_extent_mismatch",[&] { f.resolve(); });
+    auto bad = d;
+    bad[4]=1;
+    fails("unsupported_indexed_z16",[&] { Fixture(bad).resolve(); });
+    fails("unsupported_scoped_storage_array",[&] { scoped_storage_array(d); });
+}
+
 void standard_float_storage() {
     for (bool rgb11 : {false,true}) {
         const Word rows = rgb11 ? 128 : 64, stride = rgb11 ? 4 : 8;
@@ -533,6 +583,7 @@ void storage_array() {
 }
 
 int main() {
+    direct_z16_storage();
     standard_float_storage();
     tiled_r16_mips();
     thin_r16_volume();

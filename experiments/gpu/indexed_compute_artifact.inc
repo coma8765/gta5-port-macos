@@ -290,9 +290,11 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
         if ([@"storage_image" isEqual:b[@"type"]]) {
             if (!a.image || image || n!=1 || index || it->role!=CompiledBindingRole::guest_images ||
                 (a.image->layout==IndexedComputeImage::Layout::linear_rg16_array && slot!=39) ||
+                (a.image->layout==IndexedComputeImage::Layout::tiled_z16_array && slot!=32) ||
                 boolean(b[@"needs_byte_size"]) || word(b[@"format"]) ||
                 ![(a.image->volume ? @"3d" : @"2d_array") isEqual:b[@"shape"]] ||
-                ![(compute_texture_detail::layout(*a.image).format == MTLPixelFormatR32Float ?
+                ![((a.image->layout==IndexedComputeImage::Layout::tiled_z16_array ||
+                    compute_texture_detail::layout(*a.image).format == MTLPixelFormatR32Float) ?
                    @"float" : @"uint") isEqual:b[@"sample_scalar"]])
                 fail("indexed_grid_image_slot");
             image = true;

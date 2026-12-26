@@ -27,6 +27,7 @@ inline Layout layout(const IndexedComputeImage& image) {
     // Both RG16 shaders write raw channel bits, including the packed half pair.
     if (!image.volume && image.layout != IndexedComputeImage::Layout::standard) {
         return {image.two_dimensional() ? MTLTextureType2D : MTLTextureType2DArray,
+                image.layout == IndexedComputeImage::Layout::tiled_z16_array ? MTLPixelFormatR16Unorm :
                 image.layout == IndexedComputeImage::Layout::standard_rgb11 ? MTLPixelFormatR32Uint :
                 image.layout == IndexedComputeImage::Layout::standard_half4 ? MTLPixelFormatRGBA16Uint :
                 image.layout == IndexedComputeImage::Layout::tiled_r16_mip ? MTLPixelFormatR16Uint :

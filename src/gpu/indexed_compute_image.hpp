@@ -8,6 +8,7 @@
 #include "gpu/indexed_mip.hpp"
 #include "gpu/indexed_r16_mip.hpp"
 #include "gpu/indexed_r16_volume.hpp"
+#include "gpu/indexed_z16.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/scoped_storage_array.hpp"
 #include "gpu/scoped_volume_layout.hpp"
@@ -21,7 +22,7 @@ struct IndexedComputeImage {
     BufferRange keys{};
     std::span<const uint8_t> metadata{};
     enum class Layout { standard, linear_rg16_array, tiled_rg16_2d, linear_r8_2d, linear_rg16_2d,
-                        tiled_r16_volume, tiled_r16_mip, standard_rgb11, standard_half4 };
+                        tiled_r16_volume, tiled_r16_mip, standard_rgb11, standard_half4, tiled_z16_array };
     Layout layout{};
     Word level{};
 
@@ -41,6 +42,8 @@ struct IndexedComputeImage {
         if (layout != Layout::standard) {
             if (x >= width || y >= height || z)
                 throw Error{"scoped_storage_coordinates",0,range.address,range.bytes,"resource"};
+            if (layout == Layout::tiled_z16_array)
+                return indexed_depth_offset(width,2,x,y);
             if (layout == Layout::tiled_r16_mip)
                 return IndexedR16Mip{range.address,range.bytes,width,height,level}.offset(x,y);
             // TextureDetile.comp standardOffset and standard64Extra use
@@ -196,7 +199,8 @@ inline size_t linear_size(const IndexedComputeImage& image) {
         : (image.volume ? image.texel_bytes == 2 :
            image.depth == 1 && (image.texel_bytes == 1 || image.texel_bytes == 4 ||
                (image.layout == Layout::standard_half4 && image.texel_bytes == 8) ||
-               (image.layout == Layout::tiled_r16_mip && image.texel_bytes == 2)));
+               ((image.layout == Layout::tiled_r16_mip || image.layout == Layout::tiled_z16_array) &&
+                image.texel_bytes == 2)));
     if (!supported || !image.width || image.width > limit || !image.height || image.height > limit ||
         !image.depth || image.depth > 2048 || image.bytes.size() != image.range.bytes ||
         !image.range.address || image.range.bytes > indexed_range_payload_limit ||
@@ -206,7 +210,12 @@ inline size_t linear_size(const IndexedComputeImage& image) {
     check_resource_range(image.range.address,image.range.bytes);
     if (image.layout != Layout::tiled_r16_mip && image.level)
         throw Error{"invalid_indexed_compute_texture_extent",0};
-    if (image.layout == Layout::tiled_r16_mip) {
+    if (image.layout == Layout::tiled_z16_array) {
+        const size_t padded = size_t((image.width+255)/256)*((image.height+127)/128)*65536;
+        if (image.volume || image.depth != 1 || image.texel_bytes != 2 || image.keys.bytes ||
+            image.keys.address || image.range.address%65536 || image.range.bytes != padded)
+            throw Error{"invalid_indexed_compute_texture_extent",0};
+    } else if (image.layout == Layout::tiled_r16_mip) {
         const auto v = indexed_r16_mip(image.range.address,image.level);
         if (image.volume || image.depth != 1 || image.texel_bytes != 2 || image.keys.bytes ||
             image.keys.address || v.width != image.width || v.height != image.height ||
@@ -370,6 +379,12 @@ inline IndexedComputeImage resolve_indexed_compute_image(
     IndexedComputeImage image{};
     if (indexed_storage_detail::linear_rg16(descriptor)) {
         image = indexed_storage_detail::linear_rg16_image(descriptor);
+    } else if (descriptor[3] == 0xd1800204 && ((descriptor[1]>>20)&511) == 7) {
+        // A single direct R16_UNORM storage slice aliases the uncompressed
+        // D16 plane. The float shader writes normalized depth, not FP16 bits.
+        const auto z = indexed_z16(descriptor);
+        image = {{z.address,z.bytes},{},z.width,z.height,1,2,false};
+        image.layout = IndexedComputeImage::Layout::tiled_z16_array;
     } else if (descriptor[3] >> 28 == 0xa) {
         const auto v = scoped_volume_layout(descriptor);
         image = {{v.address,v.bytes},{},v.width,v.height,v.depth,2,true};
