@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "compiled_artifact.hpp"
+#include "host_timing.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
 #include "realtime_pipeline_archive.hpp"
@@ -1836,10 +1837,20 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                          NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images,
                          std::span<const OrderedReplayAttachment> initial_attachments = {},
                          ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false, bool display = false,
-                         const FragmentObserver* observer = nullptr) {
+                         const FragmentObserver* observer = nullptr, HostTiming* timing = nullptr) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
+    const auto steady_ns = [] {
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ReplayClock::now().time_since_epoch()).count());
+    };
+    const auto sample_clocks = [&] {
+        const auto before = steady_ns();
+        const double uptime = NSProcessInfo.processInfo.systemUptime;
+        return HostTiming::Calibration{before, steady_ns(), uptime};
+    };
+    const auto initial = timing ? sample_clocks() : HostTiming::Calibration{};
     const auto encode_start = ReplayClock::now();
     std::optional<ReplayCache> ephemeral;
     if (!retained) retained = &ephemeral.emplace();
@@ -2178,6 +2189,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     const double encode_end = prefix.buffer ? NSProcessInfo.processInfo.systemUptime : 0;
     const auto wait_start = ReplayClock::now();
     [commands commit];
+    if (timing) timing->wait_begin = steady_ns();
     [commands waitUntilCompleted];
     auto head = prefix.buffer;
     if (head) {
@@ -2197,6 +2209,13 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         completion->zero_draws = cache.zero_draws;
         completion->gpu_complete_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             readback_start.time_since_epoch()).count();
+        if (timing) {
+            timing->commit_start = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                wait_start.time_since_epoch()).count();
+            timing->calibrate(initial, sample_clocks(), completion->gpu_commit_ns, completion->gpu_complete_ns,
+                              head != nil, head.GPUStartTime, head.GPUEndTime,
+                              commands.GPUStartTime, commands.GPUEndTime);
+        }
         if (commands.GPUStartTime > 0 && commands.GPUEndTime >= commands.GPUStartTime)
             completion->gpu_us = uint64_t((commands.GPUEndTime - commands.GPUStartTime) * 1'000'000);
         if (head) {
@@ -2668,7 +2687,8 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         output.writer = plan.flip_writer;
         output.plan_us = elapsed_us(start);
         const int rc = run_ordered_compiled(plan, capture, artifacts, nullptr, nullptr, nil, nil, nil,
-                                            after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu, input.display, input.observe_fragment);
+                                            after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu, input.display,
+                                            input.observe_fragment, input.host_timing);
         if (rc) throw Error{rc == 77 ? "metal_unavailable" : "ordered_execution_failed", 0, 0, 0, "renderer"};
         return output;
     }

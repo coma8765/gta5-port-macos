@@ -55,6 +55,10 @@ public:
     FexMemory::NativeStats memory_stats;
     void report_memory(uint64_t frame);
 #endif
+#ifdef PS5_ARM_WINDOW_REPLAY
+    std::unique_ptr<class WindowReplay> replay;
+    void report_windows(uint64_t frame);
+#endif
     bool trace_links{};
     Dispatcher();
     static std::span<const uint64_t> warm_sites();

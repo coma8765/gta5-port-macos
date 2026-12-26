@@ -6,6 +6,7 @@
 
 #include <memory>
 
+namespace ps5::gpu { struct HostTiming; }
 namespace ps5::gpu::metal { class AdmittedFrame; }
 
 namespace ps5::runtime::live_profile {
@@ -55,6 +56,7 @@ struct RealtimeCompletion {
     uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
     DisplayFrame display{};
     uint64_t shader_wait_us{};
+    std::shared_ptr<const gpu::HostTiming> host_timing{};
 };
 
 // Called on a serial worker. The submission and its bytes remain valid until
@@ -76,6 +78,7 @@ struct RealtimeFrameTiming {
     uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
     DisplayFrame display{};
     uint64_t shader_prepare_us{}, shader_wait_us{};
+    std::shared_ptr<const gpu::HostTiming> host_timing{};
 };
 using RealtimeFrameObserver = std::function<void(const RealtimeFrameTiming&, std::span<const uint8_t>, const Result&)>;
 

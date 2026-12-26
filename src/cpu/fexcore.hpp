@@ -31,6 +31,16 @@ public:
     };
     void enable_scoped_ss();
     bool enable_lazy_state();
+#ifdef PS5_ARM_SERVICE_PROBE
+    bool resident_arm_service() const;
+    struct ServiceBank {
+        uint64_t gpr[16], lo[16][2], hi[16][2];
+        uint16_t dirty;
+        bool matches_gprs(const Registers&) const;
+        bool operator==(const ServiceBank&) const = default;
+    };
+    bool service_bank(uint64_t rip, uint64_t epoch, ServiceBank&) const;
+#endif
     void materialize(uc_engine*);
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);

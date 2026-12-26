@@ -97,6 +97,58 @@ Run the same input with the option unset and with the desired scope. Compare cha
 
 Measure fallback independently. Subtract consecutive cumulative counts, using zero before frame one. Take native entries from the third number after `ARM_NATIVE` and fallback calls from the fourth number after `FEX_FRAME`. Divide fallback calls by the sum of both counts for each nonempty frame. Report the peak as well as the aggregate. A change to deadline handling can reduce native entries and raise the ratio even when fallback calls stay constant. This ratio does not measure time. Use separate counters-only launches for timings.
 
+### Observe ordinary service transitions
+
+Configure a separate native diagnostic build with `-DPS5_ARM_SERVICE_PROBE=ON`.
+Run the usual detailed live ARM launch with `PS5_EXPERIMENT_ARM_SERVICE_PROBE=1`.
+Counters-only and non-native launches emit no probe rows. This study leaves
+dispatch, guest reads and checked returns unchanged. Exclude it from timings.
+
+Each submission emits one `ARM_SERVICE_PROBE` row. Match `calls` and `checked`
+to the sums of the frame's `ARM_SERVICE` rows. Among checked returns, `drain`
+counts ordinary imports reached inside the single-runnable service loop.
+`owner` requires the matching paused resident context and lazy state support.
+`banks` further requires a generated ARM predecessor with compact flags and
+supported floating-point mode, pending registers and all vector lanes live.
+`math` selects untraced register-only scalar families within `banks`, excluding
+the general float family with output-pointer variants. `pending` and
+`math_pending` count the respective subsets with GPU publication outstanding
+on entry. An outstanding fence need not overlap any service operand.
+
+These are upper bounds for a continuation restricted to those conditions.
+The probe cannot prove a safe return, guard reuse or elapsed savings. Compare
+guest work, outputs and terminal state against a run with the flag unset.
+
+### Check a proposed register-only return
+
+Add `PS5_EXPERIMENT_ARM_SERVICE_SHADOW=1` to the detailed probe launch above.
+The shadow records the existing operand reads on the paused owner. The ordinary
+handler and checked RET still run once. No new guest loads or alternate
+continuation are issued. The arithmetic result comes from the handler, so
+this checks the transition only. Keep this build out of timing comparisons.
+
+For each submission, match the `ARM_SERVICE_SHADOW` frame number to the
+probe. Read the counts in the following order.
+
+* `entered` counts untraced scalar candidates at the stack guard. `guarded`
+  counts those that passed the ordinary caller, binding, frame and budget checks.
+* Deduct `owner_declines`, `charge_declines`, `operand_declines` and
+  `other_declines` from `guarded` to obtain `eligible`. Admission requires
+  a charged native predecessor, the paused owner, the observed stack target,
+  live slot and stub, and a readable register bank. Pending GPU work requires
+  active page fences and successful reads of the specific operands.
+* `eligible` equals `ret_declines` plus `matched` plus `mismatches`.
+  `pending` and `matched_pending` count the GPU-pending subsets of
+  `eligible` and `matched`. A declined checked RET supplies no proof.
+* Require zero mismatches and report coverage against the probe's `math`
+  count. A match checks the published stop, register state, scalar transfers,
+  one tick of RET budget and the expected service and continuation counts.
+  A mismatch is reported without changing guest control flow.
+
+Compare a full replay with a control, including per-frame service counts,
+terminal state and rendered outputs. Matching this observation leaves
+arithmetic accuracy and the safety of any future scheduling change open.
+
 ## What runs where
 
 * Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. When the profile contains an interior entry, a separate cold path handles every instruction boundary of that block. A short budget enters that path with individual access checks and exits exactly at the cut. A guard failure publishes only the completed prefix.
@@ -220,6 +272,34 @@ Every external entry starts without a pending value. A block can inherit one onl
 
 For VAESDEC and VAESDECLAST the checked frontend delegates to a two-operand implementation that reads the old destination and preserves the upper half. The native compiler accepts only register-only VEX.128 forms where the first source equals the destination. The helper also requires a zero upper destination at execution time. Both conditions make the checked and architectural results agree. It reads both operands before publishing the result. If the destination upper half is nonzero or the host feature is unavailable, the helper declines before modifying guest state. Memory forms and other widths remain on the existing path. Each accepted instruction still costs one guest charge.
 
+### Per-frame runtime checks
+
+Check an experimental ARM run with Python 3.10 or later. Supply the expected
+last frame from the launch and the inclusive first frame of the gameplay
+window. The tool reads the complete private stderr log from frame one.
+
+```sh
+python3 -IB tools/arm_runtime_criteria.py "$PRIVATE/stderr.log" --first "$FIRST" --last "$LAST"
+```
+
+The checker reports the share of FEX entries among ARM entries plus FEX
+calls, by differencing cumulative counts. Every frame including startup
+must be strictly below 1%. A zero denominator leaves that claim unverified.
+The window summary also reports the worst individual frame. An aggregate
+ratio alone cannot establish the per-frame limit.
+
+The initial compilation check adds preparation wall time to first-frame
+compile time and subtracts the overlapping warm compilation once. The
+threshold is strictly below 70 ms. Later per-frame compile totals must be
+at most 16 ms. These checks exclude offline generation and application
+startup unrelated to runtime compilation. Detailed deadline counters and
+the shutdown report are required for a clean pass. A counters-only log
+leaves internal deadline coverage unknown.
+
+Exit codes are 0 for a pass, 1 for a measured failure and 2 for unverified
+evidence. Validate the signed build, inputs, frame identities, terminal
+state and rendered outputs separately. The tool does not qualify timings.
+
 ## Synthetic verification
 
 Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.
@@ -249,3 +329,85 @@ The gap between first draw entry and capture is an optimistic opportunity
 for a design that needs that draw. It says nothing about input stability,
 the readiness of earlier fills, or permission to render or publish.
 Recording adds work during capture. Leave it disabled for scored runs.
+
+### Host time with overlapping Metal execution
+
+For a headless Metal diagnostic, add `PS5_EXPERIMENT_ARM_HOST_TIMING=1`
+to both the FEX and native launches. Use the same frame lag, workload and
+sampling settings. Keep the complete stderr log private. Each `RT_FRAME`
+now has a separate `ARM_GPU_SPANS` record. Use the expected final sequence
+from the launch and the first frame of the measurement window.
+
+```sh
+python3 -IB tools/arm_host_time.py "$PRIVATE/stderr.log" --first "$FIRST" --last "$LAST" --rows
+```
+
+The checker reads from frame one, including the predecessor of the chosen
+window. It requires paired ordered markers and a drained final frame. It
+rejects missing or invalid clocks and recomputes the exclusion from the
+recorded spans. Validate inputs, guest state and outputs separately.
+
+* `cpu` is the runtime engine timer, including native entry, handback and
+  fallback. Outer service dispatch and publication are in the host interval.
+* `return_wall` runs from the previous checked guest return to this one.
+  `host` subtracts only verified device execution during a blocked wait.
+  A deferred publication charges that wait to the next return. The final
+  synchronous drain can include both the pending and current submissions.
+* `completion_wall` runs between successive completions, each the later of
+  retirement and guest return. `spacing` subtracts the current publication's
+  exclusion from that interval. Use it to cross-check throughput.
+
+The diagnostic reads [Metal GPU timestamps](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)
+after completion. It brackets system uptime with monotonic samples before
+and after replay. Each span is shortened at both ends by the clock uncertainty.
+Only the union within the interval after both the host join and final commit
+return, ending at worker completion, is excluded. Encoding, commits, gaps
+between buffers, concurrent CPU work, readback and publication remain charged.
+Invalid calibration gives zero credit and invalidates the measurement. Keep
+the unadjusted intervals to assess instrumentation overhead.
+
+### Sampled non-stack window replay
+
+Use a separate Release evaluation directory with the usual checked FEX and
+native header settings. Add `-DPS5_ARM_WINDOW_REPLAY=ON -DPS5_ARM_MEMORY_STATS=OFF
+-DBUILD_TESTING=ON`. The synthetic test also works with
+`-DPS5_ARM_NATIVE_FIXTURE=ON` in place of a private header.
+
+```sh
+cmake --build "$build" --target native_window_replay_test native_memory_test native_memory_stats_test
+ctest --test-dir "$build" -R '^cpu\.native_(window_replay|memory|memory_stats)$' --output-on-failure
+```
+
+Rebuild the signed runner and repeat the same verified workload twice with
+`PS5_EXPERIMENT_ARM_NATIVE=1 PS5_FEX_TIMING=0 PS5_ARM_WINDOW_REPLAY=1`.
+Without the last switch the dispatcher allocates no replay buffer. Keep only
+the aggregate `ARM_WINDOW` lines for this analysis. Check frame counts,
+native charges, fallback and output hashes against the reference separately.
+Discard runs with route drift or rejected hits.
+
+```text
+ARM_WINDOW frame dispatches sampled stack fixed direct misses denied hits short_hits rejected batches measured operations checked_ns control_ns
+```
+
+The dispatcher samples validated calls with a fixed xorshift32 stream
+(approximately 1 in 128). All operand counts refer to sampled calls.
+Stack, fixed (including fallback) and direct attempts are excluded. Denials
+are a subset of ordinary window misses. Hits stay in order in a private
+512-record buffer cleared before any possible window refill and at dispatch
+exit. Short batches below 64 hits are excluded. Check
+`hits = short_hits + rejected + measured` and `operations = 64 * measured`.
+Report coverage and skip intervals with zero operations.
+
+Each batch checks pointer equality individually before timing. Two rounds
+per mode each repeat the batch 32 times in alternating ABBA/BAAB order.
+Both kernels load the same records and sum returned pointers. Only the
+checked kernel selects a slot and applies the original epoch, rights, width,
+extent and host offset calculation. A mismatch or invalid thread CPU clock
+interval rejects the entire batch. No payload is accessed in replay.
+
+For each run, divide summed checked and control thread nanoseconds and their
+signed difference by summed operations per mode. Report all three with
+the sampled and excluded counts. Repeated warm records, runtime widths and
+modes, and selection for long hit sequences differ from compiled gameplay.
+This measures lookup work in replay only. It cannot establish application
+speedup or whether total memory handling fits a 2% CPU budget.
