@@ -553,9 +553,8 @@ private:
             case 0x14: return (op[prefix - 1] & 3) == 0; // VUNPCKLPS
             case 0x53: return (op[prefix - 1] & 3) == 0; // VRCPPS
             case 0xf8: case 0xf9: case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBB/W/Q
-            case 0x55: return (op[prefix - 1] & 7) == 4; // VANDNPS YMM
-            case 0x54:
-                return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM
+            case 0x54: case 0x55: case 0x56:
+                return (op[prefix - 1] & 3) <= 1; // VAND, VANDN and VOR PS/PD
             case 0xe6: return (op[prefix - 1] & 3) == 2;
             case 0x5a: return (op[prefix - 1] & 3) == 1;
             case 0x5c:

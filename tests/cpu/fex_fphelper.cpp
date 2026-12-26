@@ -38,7 +38,7 @@ int main() try {
                      std::optional<uint32_t> expected = {}) {
         const auto pc = code + 64 * (seq / 2);
         const auto addr = fault ? end - 6 : data + 257;
-        const uint32_t mode = std::string_view(name) == "mode" ? 0x3fa0 :
+        const uint32_t mode = reject ? 0x3fa0 :
                               std::string_view(name) == "div_sib" ? 0x1f80 : expected ? 0x1f9f : 0x1fa0;
         State initial{{{d,11,12,13}, {a,21,22,23}, {b,31,32,33}, {mode}}};
         std::vector<uint8_t> bytes{
@@ -88,6 +88,21 @@ int main() try {
             }
             auto result = compare(64);
             if (!cut) trial->profile_frame(seq++);
+            if (std::string_view(name) == "mul_mode") {
+                // Corrected VMULSS rejects non-default rounding before retirement.
+                if (result.reason != Reason::fault || result.detail != "unsupported_vmulss" ||
+                    result.state.rip != first || result.state.rax || result.fault_address)
+                    throw std::runtime_error("VMULSS rounding rejection");
+                for (auto* cpu : {ref.get(), trial.get()}) {
+                    Bytes observed{};
+                    cpu->read(data, observed);
+                    if (observed != std::bit_cast<Bytes>(initial))
+                        throw std::runtime_error("VMULSS fault changed memory");
+                    // Resume at the observer without re-executing the rejected operation.
+                    cpu->write(first, std::vector<uint8_t>(op.size(), 0x90));
+                }
+                result = compare(64);
+            }
             if (fault) {
                 if (result.reason != Reason::fault || result.state.rip != first + 4 ||
                     result.fault_address != end + 2) throw std::runtime_error("helper memory fault");
@@ -110,6 +125,8 @@ int main() try {
             ref->read(data, left);
             trial->read(data, right);
             if (left != right) throw std::runtime_error("helper lanes or MXCSR");
+            if (std::string_view(name) == "mul_mode" && left != std::bit_cast<Bytes>(initial))
+                throw std::runtime_error("VMULSS fault changed lanes or MXCSR");
             if (std::string_view(name) == "packed_pd" || std::string_view(name) == "packed_then_sd") {
                 // In units of the smallest subnormal, vvvv + rm gives
                 // {0 + 1, 21 + 31}. The second helper divides low 1 by 1.
@@ -147,7 +164,7 @@ int main() try {
     probe("packed_then_sd", {0xc5,0xf1,0x58,0xc2, 0xc5,0xfb,0x5e,0xc2},
           0x3ff0000000000000,0,1,2);
     probe("sub_nan", {0xc5,0xf2,0x5c,0xc2}, one,one,0x7f800123,1);
-    probe("mode", {0xc4,0xe1,0x72,0x59,0xc2}, one,one,tiny,0,true);
+    probe("mul_mode", {0xc4,0xe1,0x72,0x59,0xc2}, one,one,tiny,0,true);
     // Check exact SoftFloat results with clear precision and other sticky flags
     // set. A different vvvv must not change the destructive SSE numerator.
     struct Division { uint32_t numerator, divisor, result; };
