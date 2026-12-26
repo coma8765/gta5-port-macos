@@ -159,6 +159,20 @@ A check obtains one writable, non-executable host allocation through the normal 
 
 For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` defined, then use detailed timing. Each `ARM_OFFSETS` row reports sequence, cumulative range probes, internal refreshes (a subset of probes), misses, edges that carried a proof, and original fused guard sites reached with a proof. Subtract endpoints over the measured frames. The last counter less probes estimates logical checks avoided in graph code. An edge can arrive at a cancelled block or a short budget. The counts do not directly measure machine instructions or time. Omit the definition for both arms of the counters-only comparison.
 
+### Experimental stack forwarding
+
+With `--graph-offsets`, add `--graph-stack-forward` to test block-local
+integer MOV forwarding. The generator retains the store and captures its
+source only for an exact reload covered by the same checked allocation.
+Overlapping writes invalidate candidate slots. Unknown aliases, helper
+calls and control transfers end the proof. Return addresses are still
+loaded from guest memory. The optimization assumes exclusive guest access
+during a native block. Keep it off for concurrently mutable backing.
+
+Compare the generated ARM64 code as well as the replay. The host compiler
+can already eliminate a reload, and an extra live value can cause spills.
+Source substitution counts alone cannot establish a speedup.
+
 ### Fixed RIP-relative reads
 
 With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` can use the existing guest page translation cache when the entire operand fits in one 4 KiB page below 2⁴⁷. Only the address is constant. Each guest read checks the translation and reads the current bytes, including changes from earlier aliased stores. A cache miss checks the full range, read permission, executable exclusion and GPU fences. A denied read exits at the original instruction. Cross-page loads, stores and ordinary blocks retain their existing checks.

@@ -1,5 +1,5 @@
 """Emit a bounded native CFG with shared scalar state and precise exits."""
-from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
+from fex_regions_aot import LIMIT, REG, X86_OP_IMM, X86_OP_MEM, X86_OP_REG, literal
 from native_region import local
 
 
@@ -19,7 +19,66 @@ def fixed_read(i):
     return None
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
+def stack_reloads(seq, k, plan, operands, lower):
+    """Map exact integer reloads to their defining MOV within one L block."""
+    import graph_scalar
+    live, stores, loads = {}, {}, {}
+
+    def invalidate(offset, width):
+        # Keep only disjoint slots within this one checked host allocation.
+        for d, w in tuple(live):
+            if offset < d+w and d < offset+width:
+                del live[d, w]
+
+    for j, (i, body, _, _) in enumerate(seq):
+        op = i.mnemonic
+        if op in ('nop', 'lea', 'mov', 'add', 'sub', 'cmp', 'test', 'and', 'or', 'xor'):
+            if op == 'lea' or not any(a.type == X86_OP_MEM for a in i.operands):
+                continue
+        key = k, j
+        if key not in plan.layout or operands.get(j) != plan.slots[key]:
+            live.clear()
+            continue
+        offset, width = slot = plan.layout[key]
+        # A checked narrow XMM read changes only the private register bank.
+        vector = graph_scalar.move(i, body)
+        if vector and vector.load and vector.width == width:
+            invalidate(offset, width)
+            continue
+        if op != 'mov' or width not in (1, 2, 4, 8):
+            live.clear()
+            continue
+        dst, src = i.operands
+        addr = operands[j]
+        bound, _, _ = lower(i, addr)
+        if dst.type == X86_OP_MEM and dst.size == width:
+            if src.type == X86_OP_REG and src.size == width:
+                value = f'(m.r[{REG[i.reg_name(src.reg)]}] & mask({8*width}))'
+            elif src.type == X86_OP_IMM:
+                value = literal(src.imm)
+            else:
+                live.clear()
+                continue
+            if bound == [f'if (!m.write({addr}, {width}, {value})) return;']:
+                invalidate(offset, width)
+                live[slot] = j
+                stores[j] = f'const uint64_t spill{j} = uint{8*width}_t({local(value)});'
+                continue
+        elif (src.type == X86_OP_MEM and src.size == width and dst.type == X86_OP_REG
+              and dst.size == width and len(bound) == 2
+              and bound[0] == f'uint64_t value; if (!m.read({addr}, {width}, value)) return;'):
+            if slot in live:
+                loads[j] = live[slot]
+            else:
+                invalidate(offset, width)
+            continue
+        live.clear()
+    return {n: stores[n] for n in loads.values()}, loads
+
+
+def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, stack_forward=False):
+    if stack_forward and offsets is None:
+        raise ValueError('stack forwarding requires graph offsets')
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -150,6 +209,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                         operands[j] = fixed
         else:
             guards, operands = bind(seq, 'false')
+        captures, reloads = stack_reloads(seq, k, plan, operands, lower) if stack_forward else ({}, {})
         for j, (i, body, out, cc) in enumerate(seq):
             fault = finish(f'return save({literal(i.address)}, true);')
             if j in removed:
@@ -157,6 +217,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             if j in guards:
                 key, expr = guards[j]
                 yield f'  auto* const {key} = {expr}; if (!{key}) {fault}'
+            if j in captures:
+                yield '  ' + captures[j]
             yield '  {'
             access = None
             if scalar and scalar.reg is not None and i.mnemonic.startswith('v'):
@@ -176,6 +238,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                     body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
             elif j in operands:
                 body, _, _ = lower(i, operands[j])
+                if j in reloads:
+                    body = [f'const uint64_t value = spill{reloads[j]};', *body[1:]]
             for line in body:
                 # Both predicted and unexpected returns read the real
                 # guest word. Only proven local destinations skip text().

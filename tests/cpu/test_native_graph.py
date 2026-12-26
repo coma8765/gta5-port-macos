@@ -24,6 +24,71 @@ def choose(blocks, spans, offsets, *, weights=None):
     return native_graph.select(blocks, spans, words, arm.continuations(blocks), weights=weights)
 
 
+class StackForwardTest(unittest.TestCase):
+    def emit(self, code, enabled=True):
+        end = len(bytes.fromhex(code)) + 4
+        blocks, spans = inventory([(0, code+' eb02'), (end, 'ffc1 c3')])
+        graph, = choose(blocks, spans, [0, end, None]*4)
+        output = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph],
+                                    offsets={}, stack_forward=enabled))
+        return output.split('L0: {', 1)[1].split('L1: {', 1)[0]
+
+    def test_snapshot_and_disabled(self):
+        code = '48890424 31c0 c5fa10442410 488b1424 488b0c24'
+        original = self.emit(code, False)
+        self.assertNotIn('spill', original)
+        self.assertEqual(original.count('m.read('), 2)
+        result = self.emit(code)
+        self.assertLess(result.index('spill0 ='), result.index('m.write('))
+        self.assertEqual(result.count('value = spill0;'), 2)
+        self.assertNotIn('m.read(', result)
+        for marker in ('m.write(', 'm.load_vec<', 'integer::logic(flags,', '--left;',
+                       'm.record_entry(', 'regs[2] =', 'regs[1] ='):
+            self.assertGreater(original.count(marker), 0)
+            self.assertEqual(original.count(marker), result.count(marker))
+        # Only the two direct reads (infallible under the matched grant)
+        # lose their refusal paths. Keep the store and XMM fault paths.
+        def exits(text):
+            return [line for line in text.splitlines() if 'return save(' in line and 'm.read(' not in line]
+
+        self.assertEqual(exits(original), exits(result))
+        with self.assertRaises(ValueError):
+            list(arm.emit({}, [], set(), stack_forward=True))
+
+    def test_exact_width_and_redefinition(self):
+        for code, bits in [('880424 8a1424', 8), ('66890424 668b1424', 16),
+                           ('890424 8b1424', 32), ('48890424 488b1424', 64),
+                           ('48c70424ffffffff 488b1424', 64)]:
+            with self.subTest(bits=bits):
+                result = self.emit(code)
+                self.assertIn('value = spill0;', result)
+                self.assertIn(f'spill0 = uint{bits}_t(', result)
+        result = self.emit('48890424 48890c24 488b1424')
+        self.assertIn('value = spill1;', result)
+        self.assertNotIn('spill0', result)
+
+    def test_proof_and_aliases(self):
+        # Disjoint checked writes and affine changes preserve the original bytes.
+        for code in ('48890424 48894c2408 488b1424', '48890424 4889e5 488b5500',
+                     '48890424 4883ec08 488b542408'):
+            self.assertIn('value = spill0;', self.emit(code))
+        for mid in ('488906', '48894c2407', '894c24fd', '4889e5 894d04',
+                    '48890c34', '48010c24', 'c5fa110c24', 'c5fa100424', '4889dc', '50 59', 'f7f1'):
+            with self.subTest(mid=mid):
+                self.assertNotIn('spill', self.emit('48890424 '+mid+' 488b1424'))
+        for code in ('48890424 8b1424', '890424 488b1424', '48894500 488b5500',
+                     '48890424 488b542401', '48890424 5a'):
+            self.assertNotIn('spill', self.emit(code))
+
+    def test_no_edge_or_ret_forwarding(self):
+        blocks, spans = inventory([(0, '48890424 eb02'), (8, '488b1424 48890424 c3')])
+        graph, = choose(blocks, spans, [0, 8, None]*4)
+        result = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph],
+                                    offsets={}, stack_forward=True))
+        self.assertNotIn('spill', result)
+        self.assertIn('uint64_t target; if (!m.read(', result.split('L1: {', 1)[1])
+
+
 class GraphTest(unittest.TestCase):
     def test_calls(self):
         # CALL +8, INC / RET, INC / RET. Neither the continuation nor an

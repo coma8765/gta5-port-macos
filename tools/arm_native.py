@@ -222,7 +222,9 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None):
+def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None, stack_forward=False):
+    if stack_forward and offsets is None:
+        raise ValueError('stack forwarding requires graph offsets')
     yield '// Generated private code. Do not commit.'
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
@@ -268,7 +270,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets)
+        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack,
+                                          offsets=offsets, stack_forward=stack_forward)
     entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]
@@ -389,6 +392,8 @@ def main():
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
     proofs = cli.add_mutually_exclusive_group()
+    cli.add_argument('--graph-stack-forward', action='store_true',
+                     help='forward exact block-local stack reloads (requires --graph-offsets)')
     proofs.add_argument('--graph-offsets', action='store_true',
                         help='share checked stack ranges along compatible graph edges')
     proofs.add_argument('--graph-stack-ranges', action='store_true',
@@ -400,6 +405,8 @@ def main():
         cli.error('--include-startup requires --profile and --warm-sites')
     if args.startup_text and not args.include_startup:
         cli.error('--startup-text requires --include-startup')
+    if args.graph_stack_forward and not args.graph_offsets:
+        cli.error('--graph-stack-forward requires --graph-offsets')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
@@ -477,7 +484,8 @@ def main():
             for pc in warm:
                 print(f'  {literal(pc)},', file=f)
             print('};', file=f)
-        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges, offsets=weights):
+        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
+                         offsets=weights, stack_forward=args.graph_stack_forward):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

@@ -16,6 +16,8 @@ class Plan:
     ranges: dict[int, tuple[int, int]]
     carry: set[tuple[int, int]]
     slots: dict[tuple[int, int], str]
+    # Byte offset and width in the same checked allocation as slots.
+    layout: dict[tuple[int, int], tuple[int, int]]
 
 
 def _block(seq, fuse):
@@ -124,7 +126,7 @@ def plan(graph, blocks, fuse, hits=None):
                 live.add(u)
                 todo.append(u)
 
-    ranges, slots = {}, {}
+    ranges, slots, layout = {}, {}, {}
     for u in sorted(live):
         root, shift = find(u)
         lo, hi = bounds[root]
@@ -135,6 +137,7 @@ def plan(graph, blocks, fuse, hits=None):
                 offset = disp - low
                 if not 0 < width <= hi-lo or not 0 <= offset <= hi-lo-width:
                     raise ValueError('invalid graph stack offset')
+                layout[u, j] = offset, width
                 slots[u, j] = (f'm.operand<false>(anchor + {literal(offset)}, '
                                f'proof, {offset}, {width}, true)')
-    return Plan(ranges, carry, slots)
+    return Plan(ranges, carry, slots, layout)
