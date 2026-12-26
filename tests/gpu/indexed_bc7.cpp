@@ -101,11 +101,11 @@ void compressed_view(IndexedMipFormat format, Word control, Word format_id, Word
     std::vector<uint8_t> raw(bytes);
     for (size_t i=0; i<bytes; ++i)
         raw[i] = uint8_t((i*17) ^ (i>>6) ^ (i>>12) ^ (i>>18));
-    const bool bc1 = format_id == 170;
+    const bool bc1 = format_id == 169 || format_id == 170;
     constexpr Word x8[]{3,6,7,9,11,13,15}, x16[]{6,7,9,11,13,15}, ybits[]{4,5,8,10,12,14};
     const Word stride = bc1 ? 8 : 16;
-    const Word tw = width == 128 ? 32 : bc1 ? 128 : 64;
-    const Word th = width == 128 ? 16 : 64;
+    const Word tw = width == 32 ? 8 : width == 128 ? 32 : bc1 ? 128 : 64;
+    const Word th = width == 32 ? 4 : width == 128 ? 16 : 64;
     for (Word i=0; i<starts.size(); ++i) {
         const auto data = indexed_mip_level(layout,raw,i);
         const Word n = std::max(1u,width>>(i+2));
@@ -132,10 +132,63 @@ void compressed_view(IndexedMipFormat format, Word control, Word format_id, Word
     throw std::runtime_error("truncated compressed view accepted");
 }
 
+void bgra_srgb() {
+    auto d = descriptor(64,64,1);
+    d[1] ^= (181u^130u)<<20;
+    d[3] = 0x90560f2e;
+    d[5] = 0x700060;
+    const auto layout = indexed_mip_layout(d);
+    check(layout.format == IndexedMipFormat::bgra8_srgb && layout.bytes == 24576 &&
+          layout.levels == 7 && layout.tile_mode == 5);
+    constexpr size_t starts[]{8192,4096,2048,1536,1280,1024,768};
+    std::vector<uint8_t> bytes(layout.bytes);
+    for (Word i=0; i<layout.levels; ++i) {
+        bytes[starts[i]] = i+1;
+        bytes[starts[i]+3] = i+91;
+        if (i<6) bytes[starts[i]+16] = i+131;
+    }
+    for (Word i=0; i<layout.levels; ++i) {
+        const auto data = indexed_mip_level(layout,bytes,i);
+        check(data.size() == 4*(64u>>i)*(64u>>i) && data[0] == i+1 && data[3] == i+91);
+        if (i<6) check(data[4*(64>>i)] == i+131);
+    }
+    auto bad = layout;
+    bad.tile_mode = 9;
+    bool rejected = false;
+    try { (void)indexed_mip_level(bad,bytes,0); } catch (const Error&) { rejected = true; }
+    check(rejected);
+    for (Word format : {56u,130u}) {
+        auto mip = descriptor(1024,1024,1);
+        mip[1] ^= (181u^format)<<20;
+        mip[3] = 0x909a0f2e;
+        mip[5] = 0x7000a0;
+        const auto full = indexed_mip_layout(mip);
+        check(full.bytes == 86*tile && full.levels == 11 && full.tile_mode == 9 &&
+              full.format == (format==56 ? IndexedMipFormat::bgra8_unorm : IndexedMipFormat::bgra8_srgb));
+        mip[2] ^= 1u<<14;
+        rejected = false;
+        try { (void)indexed_mip_layout(mip); } catch (const Error&) { rejected = true; }
+        check(rejected);
+    }
+    auto wide = descriptor(4096,4096,1);
+    wide[1] ^= (181u^56u)<<20;
+    wide[3] = 0x909c0f2e;
+    wide[5] = 0x7000c0;
+    check(indexed_mip_layout(wide).bytes == 1366*tile);
+    for (Word other : {0x90100fac,0x90100f2e,0x90970f2e,0x90990f2e,0x90900f2e,0x909d0fac})
+        check(!indexed_mip_control(other));
+}
+
 int main() {
+    bgra_srgb();
     constexpr size_t single[]{0};
     constexpr size_t bc1[]{43*tile,11*tile,3*tile,tile,32768,16384,8192,4096,2048,1536,1280,1024,768};
     constexpr size_t bc5[]{86*tile,22*tile,6*tile,2*tile,tile,32768,16384,8192,4096,2048,1536,1280,1024};
+    constexpr size_t tiny_bc1[]{1280,1024,768,512,256,0};
+    compressed_view(IndexedMipFormat::bc1_srgb,0x90150fac,170,32,1792,tiny_bc1);
+    compressed_view(IndexedMipFormat::bc1_unorm,0x909b0fac,169,2048,43*tile,std::span(bc1).subspan(1));
+    compressed_view(IndexedMipFormat::bc3_srgb,0x90990fac,174,512,6*tile,std::span(bc5).subspan(3));
+    compressed_view(IndexedMipFormat::bc6h_ufloat,0x90900fac,179,512,4*tile,single);
     compressed_view(IndexedMipFormat::bc1_srgb,0x90500fac,170,128,8192,single);
     compressed_view(IndexedMipFormat::bc3_srgb,0x90900fac,174,4096,256*tile,single);
     compressed_view(IndexedMipFormat::bc1_srgb,0x909c0fac,170,4096,171*tile,bc1);

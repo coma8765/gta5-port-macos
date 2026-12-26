@@ -3,38 +3,69 @@
 #include "gpu/indexed_bc7.hpp"
 #include "gpu/indexed_sampled.hpp"
 
+#include <array>
+#include <bit>
+
 namespace ps5::gpu {
 // Single-layer square standard tiled views. Preserve compressed blocks;
 // host texture formats supply channel and sRGB interpretation.
-enum class IndexedMipFormat { bgra8_unorm, bc5_unorm, bc7_srgb, bc1_srgb, bc3_srgb };
+enum class IndexedMipFormat {
+    bgra8_unorm, bc5_unorm, bc7_srgb, bc1_srgb, bc3_srgb,
+    bgra8_srgb, bc1_unorm, bc6h_ufloat
+};
 
 struct IndexedMipLayout {
     Address address;
     size_t bytes;
     Word width, height, levels;
     IndexedMipFormat format;
+    Word tile_mode;
 };
 
+inline bool indexed_mip_control(Word control) {
+    // Preserve the single-level Standard256B path and the existing
+    // scoped 128/512 BGRA views (including the rectangular view).
+    if (control == 0x90150fac || control == 0x90500fac || control == 0x90560f2e ||
+        control == 0x90900fac) return true;
+    const Word last = (control >> 16) & 15;
+    const Word base = control & ~0xf0000u;
+    return last >= 8 && last <= 12 && (base == 0x90900fac || base == 0x9090022c ||
+                                       (base == 0x90900f2e && last != 9));
+}
+
 namespace indexed_mip_detail {
-struct View {
-    Word control, guest_format, width;
-    IndexedMipFormat format;
-    Word levels() const { return ((control >> 16) & 15) + 1; }
-};
 // AnyPS5 7251c7a8 TextureFormat.cpp and GuestTextureResource.cpp.
-// Tile mode 5 uses 4 KiB blocks; mode 9 uses 64 KiB blocks.
+// Mode 1 uses 256 B blocks, mode 5 uses 4 KiB, mode 9 uses 64 KiB.
+struct View {
+    IndexedMipFormat format;
+    Word guest, selectors, stride;
+    bool matches(Word width, Word levels, Word mode) const {
+        if (!std::has_single_bit(width) || width > 4096) return false;
+        if (levels == 1)
+            return (mode == 5 && format == IndexedMipFormat::bc1_srgb) ||
+                   (mode == 9 && (format == IndexedMipFormat::bc3_srgb ||
+                                  format == IndexedMipFormat::bc6h_ufloat));
+        if (levels != Word(std::bit_width(width))) return false;
+        if (mode == 1) return format == IndexedMipFormat::bc1_srgb && levels == 6;
+        if (mode == 5) return format == IndexedMipFormat::bgra8_srgb && levels == 7;
+        return mode == 9 && levels >= 9 && format != IndexedMipFormat::bc6h_ufloat &&
+               !(stride == 4 && levels == 10);
+    }
+};
 inline constexpr View views[] = {
-    {0x90980f2e, 56, 256, IndexedMipFormat::bgra8_unorm},
-    {0x9098022c,177, 256, IndexedMipFormat::bc5_unorm},
-    {0x909b0fac,182,2048, IndexedMipFormat::bc7_srgb},
-    {0x90500fac,170, 128, IndexedMipFormat::bc1_srgb},
-    {0x909c022c,177,4096, IndexedMipFormat::bc5_unorm},
-    {0x90900fac,174,4096, IndexedMipFormat::bc3_srgb},
-    {0x909c0fac,170,4096, IndexedMipFormat::bc1_srgb},
+    {IndexedMipFormat::bgra8_unorm,56,0xf2e,4},
+    {IndexedMipFormat::bgra8_srgb,130,0xf2e,4},
+    {IndexedMipFormat::bc1_unorm,169,0xfac,8},
+    {IndexedMipFormat::bc1_srgb,170,0xfac,8},
+    {IndexedMipFormat::bc3_srgb,174,0xfac,16},
+    {IndexedMipFormat::bc5_unorm,177,0x22c,16},
+    {IndexedMipFormat::bc6h_ufloat,179,0xfac,16},
+    {IndexedMipFormat::bc7_srgb,182,0xfac,16},
 };
 
 // TextureTiling.cpp GetMipTailLayout and FillTiledMipLayout. A shared
-// tail exists only for multiple levels. Larger levels follow smallest first.
+// tail exists only for multiple levels on 4 KiB or 64 KiB tiles. Larger
+// levels follow smallest first, with each dimension padded independently.
 struct Level {
     size_t start;
     Word side, x0, y0;
@@ -44,37 +75,35 @@ struct Geometry {
     size_t bytes = 0;
     std::array<Level,13> mip{};
 
-    explicit Geometry(const View& view) {
-        const bool bgra = view.format == IndexedMipFormat::bgra8_unorm;
-        const bool bc1 = view.format == IndexedMipFormat::bc1_srgb;
-        const bool small = view.control == 0x90500fac;
-        width = small ? 32 : bgra || bc1 ? 128 : 64;
-        height = small ? 16 : bgra ? 128 : 64;
-        stride = bgra ? 4 : bc1 ? 8 : 16;
-        const Word full = bgra ? view.width : view.width/4;
+    Geometry(const View& view, Word pixels, Word levels, Word mode) : stride(view.stride) {
+        const Word block = mode == 1 ? 8 : mode == 5 ? 32 : 128;
+        width = stride == 16 ? block/2 : block;
+        height = stride == 4 ? block : block/2;
+        const Word full = stride == 4 ? pixels : std::max(1u,pixels/4);
         Word tail = 0;
-        while (tail < view.levels() && (view.levels() == 1 || (full>>tail) > width/2))
+        while (tail < levels && (mode == 1 || levels == 1 || (full>>tail) > width/2))
             ++tail;
-        // kMipTailThin64KB. Even sub-4x4 BC levels occupy a complete
-        // compressed block at a distinct position in the tail.
-        constexpr Word positions[][2] = {{64,0},{0,64},{32,0},{0,32},{16,0},
-                                         {8,16},{0,24},{0,16},{8,8}};
-        for (Word i=tail; i<view.levels(); ++i) {
-            mip[i] = {0,std::max(1u,full>>i),positions[i-tail][0]*width/128,
-                      positions[i-tail][1]*height/128};
-            bytes = 65536;
+        // kMipTailThin4KB (4-byte texels) and kMipTailThin64KB.
+        // Sub-4x4 BC levels still occupy distinct compressed blocks.
+        constexpr Word small[][2] = {{16,0},{8,16},{0,24},{0,16},{8,8},{8,0},{0,8},{0,0}};
+        constexpr Word large[][2] = {{64,0},{0,64},{32,0},{0,32},{16,0},
+                                     {8,16},{0,24},{0,16},{8,8}};
+        for (Word i=tail; i<levels; ++i) {
+            const Word j = i-tail;
+            if (mode == 5) mip[i] = {0,std::max(1u,full>>i),small[j][0],small[j][1]};
+            else mip[i] = {0,std::max(1u,full>>i),large[j][0]*width/128,large[j][1]*height/128};
+            bytes = width*height*stride;
         }
         for (Word i=tail; i-- > 0;) {
-            const Word side = full >> i;
+            const Word side = std::max(1u,full>>i);
             mip[i] = {bytes,side,0,0};
-            // Every admitted non-tail level consists of whole tiles.
-            bytes += size_t(side)*side*stride;
+            bytes += size_t(std::max(side,width))*std::max(side,height)*stride;
         }
     }
 };
 
 // TextureDetile.comp standardOffset and standard64Extra for 8-byte
-// elements. A 32x16 Standard4KB tile uses only the low twelve bits.
+// elements. Smaller tiles use the corresponding low address bits.
 inline Word bc1_offset(Word x, Word y) {
     Word result = ((x & 1) << 3) | ((y & 3) << 4) | ((x & 6) << 5);
     for (Word i=2; i<6; ++i)
@@ -83,27 +112,22 @@ inline Word bc1_offset(Word x, Word y) {
 }
 }
 
-inline bool indexed_mip_control(Word control) {
-    for (const auto& view : indexed_mip_detail::views)
-        if (control == view.control) return true;
-    return false;
-}
-
 inline IndexedMipLayout indexed_mip_layout(std::span<const Word> d) {
-    if (d.size() != 8 || (d[2] & ~0x0fffcfffu) || d[4] || d[6] || d[7])
+    if (d.size() != 8 || !indexed_mip_control(d[3]) || (d[2] & ~0x0fffcfffu) || d[4] || d[6] || d[7])
         throw Error{"unsupported_indexed_mip",0};
     const Word width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);
     const Word height = 1 + (d[2] >> 14);
+    const Word levels = ((d[3]>>16)&15) + 1, mode = (d[3]>>20)&31;
     for (const auto& view : indexed_mip_detail::views) {
-        if (d[3] != view.control || (d[1] & ~0xc00000ffu) != (view.guest_format << 20) ||
-            width != height || width != view.width || d[5] != (0x700000u | ((view.levels()-1)<<4)))
-            continue;
+        if ((d[3]&4095) != view.selectors || (d[1] & ~0xc00000ffu) != (view.guest << 20) ||
+            width != height || d[5] != (0x700000u | ((levels-1)<<4)) ||
+            !view.matches(width,levels,mode)) continue;
         const Address base = (Address(d[0]) << 8) | (Address(d[1]&255) << 40);
         if (!base || base % 65536)
             throw Error{"invalid_indexed_mip_base",0,base,0,"resource"};
-        const size_t bytes = indexed_mip_detail::Geometry(view).bytes;
+        const size_t bytes = indexed_mip_detail::Geometry(view,width,levels,mode).bytes;
         check_resource_range(base,bytes);
-        return {base,bytes,width,height,view.levels(),view.format};
+        return {base,bytes,width,height,levels,view.format,mode};
     }
     throw Error{"unsupported_indexed_mip",0};
 }
@@ -111,14 +135,15 @@ inline IndexedMipLayout indexed_mip_layout(std::span<const Word> d) {
 inline std::vector<uint8_t> indexed_mip_level(const IndexedMipLayout& layout,
                                               std::span<const uint8_t> raw, Word level) {
     for (const auto& view : indexed_mip_detail::views) {
-        if (layout.format != view.format || layout.width != view.width || layout.height != view.width ||
-            layout.levels != view.levels() || level >= view.levels()) continue;
-        const indexed_mip_detail::Geometry g(view);
+        if (layout.format != view.format || layout.height != layout.width ||
+            level >= layout.levels || !view.matches(layout.width,layout.levels,layout.tile_mode)) continue;
+        const indexed_mip_detail::Geometry g(view,layout.width,layout.levels,layout.tile_mode);
         if (layout.bytes != g.bytes || raw.size() != g.bytes) break;
         const auto [start,side,x0,y0] = g.mip[level];
         std::vector<uint8_t> linear(size_t(side)*side*g.stride);
+        const Word pitch = std::max(1u,side/g.width);
         for (Word y=0; y<side; ++y) for (Word x=0; x<side; ++x) {
-            const auto tile = (y/g.height)*(side/g.width) + x/g.width;
+            const auto tile = (y/g.height)*pitch + x/g.width;
             const Word tx = x0 + x%g.width, ty = y0 + y%g.height;
             const auto offset = start + tile*g.width*g.height*g.stride +
                 (g.stride == 4 ? standard_texel_offset<128>(128,tx,ty) :
