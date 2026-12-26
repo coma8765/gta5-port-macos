@@ -219,4 +219,48 @@ int main() {
     install();
     descriptor(43, 64, base);
     rejects([&] { call(submit, object, 0); }, "truncated_apr_command");
+
+    // WriteAddress uses a 32-byte host packet and writes exactly one guest qword.
+    constexpr uint64_t header = (32ull << 32) | 2, value = 0x87654321fedcba98ull;
+    const auto last = m.data.size() - 8;
+    auto packet = [&](uint64_t at, uint64_t target, uint64_t payload) {
+        m.put(at, header);
+        m.put(at + 8, target);
+        m.put(at + 16, payload);
+        m.put(at + 24, 0);
+    };
+    descriptor(32, 64, base);
+    packet(base, last, value);
+    check(!call(submit, object, 0) && m.get<uint64_t>(last) == value &&
+          m.get(last - 4) == untouched);
+    descriptor(64, 64, base);
+    packet(base, base + 32, 0);
+    packet(base + 32, out, value);
+    check(!call(with_id, object, 0, id) && !call(wait, m.get(id), 0) &&
+          !m.get<uint64_t>(base + 32) && m.get<uint64_t>(out) == value);
+
+    // Decode the entire snapshot before publishing the ticket or executing an earlier write.
+    auto malformed = [&](unsigned offset, uint64_t bad, std::string_view reason, unsigned size = 64) {
+        descriptor(size, 64, base);
+        packet(base, out, 0);
+        packet(base + 32, last, value);
+        m.put(base + 32 + offset, bad);
+        const auto before = m.data;
+        rejects([&] { call(with_id, object, 0, id); }, reason);
+        check(m.data == before);
+    };
+    malformed(0, header, "truncated_apr_command", 63);
+    malformed(0, (24ull << 32) | 2, "invalid_apr_write_address");
+    malformed(8, 0, "invalid_apr_write_address");
+    malformed(8, last + 1, "invalid_apr_write_address");
+    malformed(24, 1ull << 32, "invalid_apr_write_address");
+    malformed(24, 1, "unsupported_apr_write_flags");
+    malformed(0, 0x205, "unsupported_apr_command");
+    descriptor(32, 64, base);
+    packet(base, m.data.size(), value);
+    rejects([&] { call(submit, object, 0); }, "apr_write_address_denied");
+    packet(base, last, 0);
+    m.writable = false;
+    rejects([&] { call(submit, object, 0); }, "apr_write_address_denied");
+    check(m.get<uint64_t>(last) == value);
 }

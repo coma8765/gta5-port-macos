@@ -100,9 +100,10 @@ class ScopedApr {
     };
 
     struct Event { uint64_t queue, ident, data; };
-    using Operation = std::variant<Read, Event>;
+    struct WriteAddress { uint64_t destination, value; };
+    using Operation = std::variant<Read, Event, WriteAddress>;
 
-    // Apr.cpp _execute, native reads and completion events. Validate the entire immutable
+    // Apr.cpp _execute, native reads, writes and events. Validate the entire immutable
     // snapshot before publishing outputs or running any command.
     std::vector<Operation> decode(std::span<const uint8_t> commands) const {
         std::vector<Operation> ops;
@@ -115,6 +116,18 @@ class ScopedApr {
             if (commands.size() < 4) throw std::runtime_error("truncated_apr_command");
             const content::detail::View view{commands};
             const auto first = view.get<uint32_t>(0);
+            if (first == 2) {
+                // AprCommandBuffer.hpp WriteAddressCommand, shared by the
+                // unversioned and 04_00 AMPR recorders. Only plain stores.
+                if (commands.size() < 32) throw std::runtime_error("truncated_apr_command");
+                const auto address = view.get<uint64_t>(8);
+                if (view.get<uint32_t>(4) != 32 || !address || (address & 7) || view.get<uint32_t>(28))
+                    throw std::runtime_error("invalid_apr_write_address");
+                if (view.get<uint32_t>(24)) throw std::runtime_error("unsupported_apr_write_flags");
+                ops.emplace_back(WriteAddress{address, view.get<uint64_t>(16)});
+                commands = commands.subspan(32);
+                continue;
+            }
             if (first == 6) {
                 // AprCommandBuffer.hpp WriteKernelEventQueueCommand (host encoding).
                 if (!queues) throw std::runtime_error("missing_apr_equeue");
@@ -189,6 +202,11 @@ class ScopedApr {
             if (const auto* event = std::get_if<Event>(&op)) {
                 // Like Apr.cpp, signal in order even after a read failure.
                 (void)queues->trigger_ampr(event->queue, event->ident, event->data);
+            } else if (const auto* write = std::get_if<WriteAddress>(&op)) {
+                // Guest threads are paused throughout synchronous submission.
+                // Publish one aligned qword after all preceding guest copies.
+                if (!store(memory, write->destination, 0, write->value))
+                    throw std::runtime_error("apr_write_address_denied");
             } else if (const auto code = execute(memory, std::get<Read>(op)); code && !status) {
                 status = 0x80020000u | code;
             }
