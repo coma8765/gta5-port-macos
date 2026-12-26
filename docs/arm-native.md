@@ -79,11 +79,23 @@ The wrapper requires a trusted local `ps5_live` beside its CMake cache. It keeps
 
 ## Live execution without a frame deadline
 
-Set `PS5_EXPERIMENT_ARM_CLOCKLESS=1` alongside `PS5_EXPERIMENT_ARM_NATIVE=1` to omit the wall-clock deadline for continued native frame execution. Use this only when the host can cancel the run. A slow guest may take longer than the ordinary wall-clock slice. Omit the option to retain finite timeouts. The switch has no effect without an active ARM dispatcher, live dynamic graphics and a submission continuation.
+Use `PS5_EXPERIMENT_ARM_NATIVE=1` with a prepared native build. Choose the scope with `PS5_EXPERIMENT_ARM_CLOCKLESS`. A guest running without a wall-clock deadline can take longer than the ordinary slice. Keep host cancellation available.
 
-Startup, qualification, initializers and the first submission keep their existing limits. After a verified submission is accepted for continuation, the session passes an unlimited time point through the normal return and dispatch APIs. The CPU can run the remaining guest instructions in one native dispatch without cutting a block at a deadline poll. A later finite request restores deadline checks. Cancellation, instruction and dispatch limits, service and stop addresses, fault delivery and GPU synchronization still apply. Host timing measurements and guest-visible clocks remain enabled as before.
+| Value | Startup execution | Continued execution after a verified submission |
+|---|---|---|
+| Unset or `0` | Normal deadline | Normal frame budget |
+| `1` | Normal deadline | Omit the deadline on eligible native frames |
+| `all` | Omit the deadline after successful preparation on an eligible full live launch | Continue the admitted policy |
 
-To verify the policy, compare two ARM replays of the same executable with the option off and on. Compare the guest work and externally visible results. Native block and FEX entry counts may change at instruction-budget boundaries. With detailed timing, `ARM_DEADLINE` and `ARM_DUE` each report the frame number, actual deadline clock reads and bypassed reads since the previous frame. The former covers the checked adapter and the latter covers FEX preparation and polling. A fully native continued frame should report zero deadline reads for both. An uninterrupted native span can skip a poll location entirely. The bypass counts omit those locations. Use separate counters-only launches for timings.
+Only the exact lowercase value `all` can admit startup execution without a deadline. The live launcher checks its finite preparation deadline first. Admission requires launch mode, an active ARM dispatcher, the normal upload timeout, a nonzero dispatch limit, dynamic graphics, submission continuation, upload slices, preserved join time and a cancellation token that can still stop the launch. Qualification and preparation-only runs keep their limits. Supplying `all` to a session with a finite deadline leaves that deadline intact.
+
+Both options preserve cancellation, instruction and dispatch limits, service and stop addresses, faults, GPU dependencies, host timing measurements and guest-visible clocks. A later finite request restores deadline checks.
+
+### Verify the selected scope
+
+Run the same input with the option unset and with the desired scope. Compare charged guest work, frame records, output hashes and terminal state. With detailed timing, `ARM_DEADLINE` and `ARM_DUE` report the frame number, actual deadline clock reads and bypassed reads. The former covers the checked adapter and the latter covers FEX preparation and polling. For an admitted `all` launch check for zero reads in both streams starting at frame one. With `1`, check continued frames. A native span can skip a polling location entirely, which also omits that location from the bypass count.
+
+Measure fallback independently. Subtract consecutive cumulative counts, using zero before frame one. Take native entries from the third number after `ARM_NATIVE` and fallback calls from the fourth number after `FEX_FRAME`. Divide fallback calls by the sum of both counts for each nonempty frame. Report the peak as well as the aggregate. A change to deadline handling can reduce native entries and raise the ratio even when fallback calls stay constant. This ratio does not measure time. Use separate counters-only launches for timings.
 
 ## What runs where
 
