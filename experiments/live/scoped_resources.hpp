@@ -3,6 +3,7 @@
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
 #include "scoped_extra_inputs.hpp"
+#include "scoped_shader_key.hpp"
 #include "gpu/scalar_views.hpp"
 #include "gpu/indexed_attributes.hpp"
 #include "gpu/indexed_packet.hpp"
@@ -78,6 +79,7 @@ class Snapshotter {
     std::set<std::pair<Address, size_t>> absent;
     std::set<std::pair<Word, Address>> programs;
     std::set<std::array<Word,2>> verified_primitives;
+    std::set<std::array<Word,2>> verified_copies;
     std::map<std::array<Word,2>, gpu::IndexedFetchLayout> layouts;
     size_t index_budget = gpu::generic_vertex_budget;
     size_t read_budget = 128ull << 20;
@@ -195,7 +197,10 @@ class Snapshotter {
             // Copy layout before fetching code, which may coalesce snapshots.
             auto layout = !indexed_inputs && slot == 0xc8
                 ? gpu::indexed_fetch_layout(r.header, header) : std::nullopt;
-            if (fetch(r.code, n, Source::registered_shader).size() != n || slot != 0xc8) return;
+            const auto code = fetch(r.code, n, Source::registered_shader);
+            if (code.size() != n) return;
+            const bool copy = !indexed_inputs && slot == 0x20c && entry == r.code && scoped_copy_kernel(code);
+            if (slot != 0xc8 && !copy) return;
             // Shared code addresses do not authorize a different HI pair,
             // even for the legacy eight-word attribute path.
             const auto bound = shaders.verified_program(engine.memory(),
@@ -203,6 +208,10 @@ class Snapshotter {
                     return code ? a == r.code && bytes == n : a == r.header && bytes == image.size();
                 });
             if (!bound) return;
+            if (copy) {
+                verified_copies.insert(*pair);
+                return;
+            }
             verified_primitives.insert(*pair);
             if (layout) layouts.emplace(*pair, std::move(*layout));
         });
@@ -246,6 +255,14 @@ class Snapshotter {
         const Address base = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
         const Word width = 1 + ((image[1] >> 30) | ((image[2] & 0xfff) << 2));
         const Word height = 1 + ((image[2] >> 14) & 0x3fff);
+        // Single-level R8_UINT copy source with a dense 256-byte-aligned pitch.
+        if (image[3] == 0x90000204) {
+            if ((image[1] & ~0xc00000ffu) != (5u << 20) || (image[2] & ~0x0fffcfffu) ||
+                width % 256 || image[4] || (image[5] & ~0x00700000u) || image[6] || image[7])
+                missing(base, 4);
+            else fetch(base, Address(width)*height);
+            return;
+        }
         const Word pitch = image[4] ? image[4] + 1 : width;
         if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) != (1u << 31) ||
             image[4] > 0x3fff || image[5] || image[6] || image[7] || pitch < width || pitch % 64)
@@ -398,6 +415,18 @@ class Snapshotter {
         // for compute. A short dispatch can leave old image words above it.
         const auto compute_rsrc = at<1>(state.sh, 0x213);
         const Word compute_words = compute_rsrc ? (compute_rsrc->front() >> 1) & 31 : 32;
+        // The two authenticated copy kernels read the output T# indirectly
+        // through s[12:13]. A final constant lane may overlap its first word.
+        if (compute && compute_rsrc && compute_rsrc->front() == 0xb9c) {
+            const auto pair = at<2>(state.sh, 0x20c);
+            if (pair && verified_copies.contains(*pair)) {
+                const auto user = at<14>(state.sh, 0x240);
+                if (!user) throw gpu::Error{"missing_compute_user_data", 0};
+                const auto address = pointer(std::span(*user).last<2>());
+                if (!address || address % 4) missing(address, 32);
+                else fetch(address, 32);
+            }
+        }
         for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
             if ((bank == 0x240) != compute) continue;
             const Word bound = compute ? compute_words : (bank == 0x8c ? vertex_words : 32);
@@ -428,7 +457,11 @@ class Snapshotter {
                         continue;
                     }
                 }
-                if (((d[3] == 0x14204 || d[3] == 0x14004) && stride == 4) ||
+                if (compute && compute_rsrc && d[2] &&
+                    ((d[3] == 0x5204 && (stride == 4 || stride == 16)) ||
+                     (d[3] == 0x14204 && stride == 256))) {
+                    fetch(address, size_t(stride) * d[2]);
+                } else if (((d[3] == 0x14204 || d[3] == 0x14004) && stride == 4) ||
                     (d[3] == 0x5004 && stride == 1)) {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (d[3] == 0xd0100fac) {
@@ -452,8 +485,9 @@ class Snapshotter {
                     i += 4;
                 } else if (d[3] == 0x90100fac) {
                     if (auto image = image_words()) standard_256_image(*image);
-                } else if (d[3] == 0x90000fac) {
+                } else if (d[3] == 0x90000fac || (compute && compute_rsrc && !i && d[3] == 0x90000204)) {
                     if (auto image = image_words()) linear_image(*image);
+                    if (d[3] == 0x90000204) i += 4;
                 } else if (d[3] == 0x01014fac) {
                     try {
                         auto b = gpu::describe_buffer(d, d[2]);

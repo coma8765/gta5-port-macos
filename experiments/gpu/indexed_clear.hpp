@@ -7,7 +7,8 @@
 namespace ps5::gpu {
 inline BufferRange indexed_clear_extent(std::span<const Word,8> d) {
     if (d[3] != 0xd1b00f2e) {
-        const auto image = linear_bgra_image(d);
+        const auto image = runtime::live_profile::scoped_detail::linear_float_store(d[3])
+                         ? linear_data_image(d) : linear_bgra_image(d);
         return {image.address, image.bytes};
     }
     // Single-slice BGRA8 array, SW_64KB_R_X. A uniform store covers

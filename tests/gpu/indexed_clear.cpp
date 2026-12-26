@@ -275,6 +275,37 @@ int main() {
     change(28, 2, "buffer_bounds");
     change(31, 15, "invalid_indexed_clear_extent");
     change(34, 0x61, "invalid_indexed_clear_grid");
+    {
+        auto& words = c.commands.words;
+        std::array<Word,4> raw{0x3f801fff,0xbf803fff,0xffffffff,0xdeadbeef};
+        const auto saved = memory.back().data;
+        memory.back().data = {reinterpret_cast<const uint8_t*>(raw.data()), sizeof(raw)};
+        auto verify = [&](Word expected) {
+            const auto clear = evaluate();
+            check(clear.address == target && clear.bytes.size() == bytes);
+            for (size_t i = 0; i < bytes; ++i)
+                check(clear.bytes[i] == uint8_t(expected >> (8 * (i % 4))));
+        };
+        words[19] = 0xc0000000 | (29u << 20);
+        words[21] = 0xd000022c;
+        verify(0xbc013c00); // Both values are just below the next half in magnitude.
+        raw = {0x7f800001,0x80000000,1,2};
+        verify(0x80007c01); // Retain NaN payload and signed zero.
+        change(21, 0xd0000204, "unsupported_linear_data_image");
+        change(31, 15, "invalid_indexed_clear_extent");
+        change(24, 1, "unsupported_linear_data_image");
+        words[19] = 0xc0000000 | (22u << 20);
+        words[21] = 0xd0000204;
+        verify(0x7f800001);
+        change(21, 0xd000022c, "unsupported_linear_data_image");
+        change(33, 2, "invalid_indexed_clear_extent");
+        words[19] = 0xc0000000 | (27u << 20);
+        words[21] = 0x9000022c; // Valid sampled RG16_UINT, never a clear destination.
+        reject("unsupported_linear_bgra_image");
+        words[19] = original.commands.words[19];
+        words[21] = original.commands.words[21];
+        memory.back().data = saved;
+    }
     memory[1].data = original.resources[1].bytes;
     c.resources[1].bytes[0] ^= 1;
     reject("changed_indexed_clear_program");

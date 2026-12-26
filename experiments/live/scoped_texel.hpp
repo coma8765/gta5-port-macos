@@ -20,6 +20,12 @@ struct ScopedTexel {
 };
 
 namespace scoped_detail {
+// IMAGE_STORE here addresses a 2D array. The linear RG16_UINT view
+// accepted by linear_data_image is a sampled 2D input only.
+inline bool linear_float_store(uint32_t control) {
+    return control == 0xd000022c || control == 0xd0000204;
+}
+
 // AnyPS5 7251c7a8 SpirvFormatConvert.cpp: NormStoreBits. The product
 // fits in 32 bits. Keep its full precision through nearest-even rounding.
 inline uint8_t texel_unorm8(uint32_t bits) {
@@ -100,7 +106,7 @@ inline ScopedTexel encode_scoped_texel(std::span<const uint32_t> d,
 // AnyPS5 TextureTiling.cpp, thin R64KBX for 32-bit texels. A full
 // 128x128 block has no padding. A uniform value is invariant under the
 // in-block address permutation, so only whole blocks can be filled this way.
-// For SW_LINEAR BGRA, the same width restriction makes the 256-byte
+// For SW_LINEAR, the same width restriction makes the 256-byte
 // aligned pitch equal to the active row size. No padding is overwritten.
 inline std::pair<uint64_t, std::vector<uint8_t>> encode_dense_image(
         std::span<const uint32_t> d, const std::array<uint32_t,4>& raw,
@@ -109,15 +115,18 @@ inline std::pair<uint64_t, std::vector<uint8_t>> encode_dense_image(
     uint32_t width, height;
     uint64_t address;
     size_t bytes;
-    if (d[3] == 0xd0000f2e) {
+    const bool float_store = scoped_detail::linear_float_store(d[3]);
+    if (d[3] == 0xd0000f2e || float_store) {
         try {
-            const auto image = gpu::linear_bgra_image(d.first<8>());
+            const auto image = float_store ? gpu::linear_data_image(d.first<8>())
+                                           : gpu::linear_bgra_image(d.first<8>());
             address = image.address;
             width = image.width;
             height = image.height;
             bytes = image.bytes;
         } catch (const gpu::Error& e) {
-            if (std::string_view(e.reason) == "invalid_linear_bgra_extent")
+            if (std::string_view(e.reason) == "invalid_linear_bgra_extent" ||
+                std::string_view(e.reason) == "invalid_linear_data_extent")
                 throw std::runtime_error("invalid_scoped_dense_extent");
             throw std::runtime_error("unsupported_scoped_dense_image");
         }
@@ -136,9 +145,18 @@ inline std::pair<uint64_t, std::vector<uint8_t>> encode_dense_image(
         groups_z != 1 || bytes > (4u << 20))
         throw std::runtime_error("invalid_scoped_dense_extent");
     std::vector<uint8_t> data(bytes);
-    for (unsigned channel = 0; channel < 4; ++channel) {
-        const auto lane = ((d[3] >> (3 * channel)) & 7) - 4;
-        data[lane] = scoped_detail::texel_unorm8(raw[channel]);
+    if (float_store) {
+        // AnyPS5 StoreTexel / EmitFormatStoreComponent: RG16_FLOAT
+        // truncates both lanes toward zero, R32_FLOAT preserves X bits.
+        const uint32_t pixel = d[3] == 0xd000022c
+            ? scoped_detail::texel_half_rtz(raw[0]) | (uint32_t(scoped_detail::texel_half_rtz(raw[1])) << 16)
+            : raw[0];
+        for (unsigned i = 0; i < 4; ++i) data[i] = uint8_t(pixel >> (8 * i));
+    } else {
+        for (unsigned channel = 0; channel < 4; ++channel) {
+            const auto lane = ((d[3] >> (3 * channel)) & 7) - 4;
+            data[lane] = scoped_detail::texel_unorm8(raw[channel]);
+        }
     }
     for (size_t at = 4; at < bytes; at += 4)
         std::memcpy(data.data() + at, data.data(), 4);

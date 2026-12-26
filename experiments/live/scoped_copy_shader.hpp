@@ -63,11 +63,9 @@ inline ScopedCopyShader decode_scoped_copy(const gpu::SubmissionCapture& capture
     require(result.entry && code != capture.resources.end());
     result.code_bytes = code->bytes.size();
     require(result.code_bytes == 384 || result.code_bytes == 336);
-    const auto key = scoped_shader_key(code->bytes);
     // GFX1010 IMAGE_LOAD 2D, followed by IMAGE_STORE 2D_ARRAY or 2D.
     result.array = result.code_bytes == 384;
-    if (key != (result.array ? "589f5fe3b7d8ea84098d460280118247d68041b14d3462d08e783cb5b31693f7"
-                            : scoped_copy_2d_key))
+    if (!scoped_copy_kernel(code->bytes))
         throw std::runtime_error("unsupported_scoped_copy_shader");
 
     std::copy_n(words.begin() + dispatch_offset + 1, 3, result.grid.begin());
