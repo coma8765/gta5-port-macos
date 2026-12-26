@@ -259,6 +259,10 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
                 raise ValueError('unvalidated region entry')
         yield from native_region.emit(path, blocks, bind, lower, fuse)
     graph_roots = set()
+    # Assign a single slot per distinct page in first-use order across
+    # graphs. Only eligible operands actually emitted can reserve a slot.
+    pages = {}
+    graph_lines = []
     for graph in graphs:
         import native_graph
         import native_graph_emit
@@ -268,7 +272,12 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets)
+        graph_lines.extend(native_graph_emit.emit(graph, blocks, bind, lower, fuse,
+                                                  stack=stack, offsets=offsets, pages=pages))
+    if pages:
+        yield '#define PS5_ARM_BOUND_PAGES 1'
+        yield 'inline constexpr uint64_t fixed_pages[]{' + ', '.join(map(literal, pages)) + '};'
+    yield from graph_lines
     entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]

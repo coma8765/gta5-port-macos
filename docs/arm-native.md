@@ -141,7 +141,11 @@ For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` define
 
 ### Fixed RIP-relative reads
 
-With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` can use the existing guest page translation cache when the entire operand fits in one 4 KiB page below 2⁴⁷. Only the address is constant. Each guest read checks the translation and reads the current bytes, including changes from earlier aliased stores. A cache miss checks the full range, read permission, executable exclusion and GPU fences. A denied read exits at the original instruction. Cross-page loads, stores and ordinary blocks retain their existing checks.
+With `--graph-offsets`, a four- or eight-byte RIP-relative load by `MOV`, `VMOVSS` or `VMOVSD` qualifies when the entire operand fits in one 4 KiB page below 2⁴⁷. Regenerate the private header to share a host page pointer across these reads. The generator assigns the first 64 distinct eligible pages across all graphs one slot each. The generated program checks the constant page and slot at compile time. Further pages and older headers keep the checked translation lookup. Cross-page loads, stores and ordinary blocks retain their original checks.
+
+On first use the dispatcher checks the whole page for readable, non-executable storage and pending GPU writes. A denied access exits at its original instruction. A later dispatch can retry a missing mapping. Every load reads the current bytes, including writes through aliases. A single engine owner holds the mappings stable during dispatch. The next dispatch clears the pointers if the data generation changed, including after protection changes, rollback, GPU fence changes or a switch to another memory owner. This optimization depends on those changes occurring only between dispatches.
+
+Run `cpu.native_graph` and `cpu.native_graph_plan` to check these rules against the ordinary dispatcher and inspect the generated bindings in the synthetic program. Compare counters-only replays against the previous header with the same training window and ARM options. Measure the full frame separately from the cost of the load loop.
 
 ### Loading vector operands
 

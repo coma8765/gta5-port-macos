@@ -76,6 +76,7 @@ public:
             return refill(memory, address, width, Write);
         }
     };
+    uint64_t data_generation() const { return data_epoch; }
     uint64_t text_epoch() const { return code_epoch; }
     void bump_text_epoch() { code_epoch = next_epoch(); }
 

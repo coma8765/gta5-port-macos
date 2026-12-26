@@ -375,6 +375,38 @@ void fixed_reads() {
     }
 
     const auto s = seed(13);
+    // Same guest addresses and code, different live owners. Replace the
+    // bytes on each return to an owner without a protection or epoch bump.
+    unsigned pass = 0;
+    for (bool alternate : {false,false,true,true,false}) {
+        auto input = s;
+        put(input,data+4088,0xabcd000000000000ull + (uint64_t(++pass)<<32));
+        put(input,slot,~uint64_t(pass));
+        const Run cfg{.alternate_owner=alternate};
+        compare(offset,input,cfg);
+        auto result = input;
+        offset(result,cfg);
+        require(result.pc==s.pc+96 && result.retired==6 &&
+                result.r[1]==word(input,data+4092,4) && result.lo[8][0]==word(input,slot) &&
+                result.r[3]==s.r[3], "borrowed another owner's page or cached guest values");
+    }
+    // Only the data epoch changes here. Fencing a different byte of a
+    // warm page must revoke the grant until the fence is released.
+    auto fenced = s;
+    offset(fenced,{.fence=data+8});
+    require(fenced.pc==s.pc && !fenced.retired && fenced.r[1]==s.r[1],
+            "first fixed load bypassed a page fence");
+    auto released = s;
+    offset(released,{});
+    require(released.pc==s.pc+96 && released.retired==6 && released.r[1]==word(s,data+4092,4),
+            "released page remained inaccessible");
+    // The preceding lookup missed the third page. Publishing new data
+    // does not invalidate existing grants, so a miss must be retried.
+    auto late = s;
+    const Run mapped{.extra_permissions=4,.extra_value=0x0123456789abcdefull};
+    offset(late,mapped);
+    require(late.retired==8 && late.pc==s.pc+128 && late.r[3]==mapped.extra_value,
+            "late mapping hidden by a cached miss");
     auto crossing = s;
     compare(offset,s,{.fence=data+4100});
     offset(crossing,{.fence=data+4100});

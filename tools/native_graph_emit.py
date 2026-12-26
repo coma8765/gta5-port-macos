@@ -2,8 +2,10 @@
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
 from native_region import local
 
+MAX_FIXED_PAGES = 64
 
-def fixed_read(i):
+
+def fixed_read(i, pages=None):
     """Specialize the address operand of an already admitted move."""
     if i.mnemonic not in ('mov', 'vmovss', 'vmovsd') or i.addr_size != 8 or len(i.operands) != 2:
         return None
@@ -15,11 +17,15 @@ def fixed_read(i):
         return None
     addr = i.address + i.size + mem.disp
     if 0 <= addr <= LIMIT - src.size and addr % 4096 <= 4096 - src.size:
+        base = addr - addr % 4096
+        if pages is not None and (base in pages or len(pages) < MAX_FIXED_PAGES):
+            slot = pages.setdefault(base, len(pages))
+            return f'm.bound_read<fixed_pages, {slot}, {literal(addr)}>()'
         return f'm.fixed_read({literal(addr)})'
     return None
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
+def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, pages=None):
     nodes = graph.nodes
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
@@ -146,7 +152,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
             if offsets is not None:
                 removed = set(bind(seq, 'false')[0]) - guards.keys()
                 for j, (i, *_) in enumerate(seq):
-                    if j not in operands and (fixed := fixed_read(i)) is not None:
+                    if j not in operands and (fixed := fixed_read(i, pages)) is not None:
                         operands[j] = fixed
         else:
             guards, operands = bind(seq, 'false')

@@ -32,6 +32,8 @@ public:
     }
 };
 
+using BoundPages = std::array<const uint8_t*, 64>;
+
 // No generated program can select a host pointer. A guest target must match
 // an entry compiled into this binary and the immutable text generation.
 class Dispatcher {
@@ -39,6 +41,8 @@ class Dispatcher {
     bool valid{};
     std::vector<Entry> table;
     WindowCache windows;
+    uint64_t page_generation{};
+    BoundPages bound_pages{};
     // Keep the layout independent of private build definitions.
     std::unique_ptr<class PrivateTrace> trace;
     bool validate(FexMemory&);

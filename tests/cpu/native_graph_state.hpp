@@ -22,6 +22,7 @@ struct Run {
     uint64_t fence{};
     unsigned extra_permissions{};
     uint64_t extra_value{};
+    bool alternate_owner{};
 };
 struct Stats {
     uint64_t regions, blocks, steps;
@@ -37,11 +38,15 @@ Stats offset(State&, Run);
 Stats RUN_GRAPH(State& s, Run cfg) {
     using namespace ps5::cpu;
     static arm_native::Dispatcher dispatch;
-    static FexMemory memory;
-    static auto* const text = memory.map(code,sizeof(image),5);
-    static auto* const host = memory.map(data,s.page.size(),6);
-    static const bool initialized = (std::memcpy(text,image,sizeof(image)),true);
-    (void)initialized;
+    // Keep both backings alive so a stale owner lookup reads different bytes.
+    struct Backing {
+        FexMemory memory;
+        uint8_t* text = memory.map(code,sizeof(image),5);
+        uint8_t* host = memory.map(data,8192,6);
+        Backing() { std::memcpy(text,image,sizeof(image)); }
+    };
+    static Backing owners[2];
+    auto& [memory,text,host] = owners[cfg.alternate_owner];
     std::memcpy(host,s.page.data(),s.page.size());
     if (cfg.extra_permissions) {
         auto* extra = memory.map(data+s.page.size(),4096,cfg.extra_permissions);

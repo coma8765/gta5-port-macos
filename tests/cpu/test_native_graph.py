@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
 import graph_scalar
 import native_graph
+import native_graph_emit
 
 BASE = 0x100000
 
@@ -25,6 +26,43 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def test_fixed_page_eligibility(self):
+        pages = {}
+        # The last legal starting offset is width-dependent. Advancing
+        # either load by one byte must keep the full-range fallback.
+        for prefix, width in [('8b05', 4), ('488b05', 8), ('c5fa1005', 4), ('c5fb1005', 8)]:
+            opcode = bytes.fromhex(prefix)
+            for shift in (0, 1):
+                offset = 4096-width+shift
+                raw = opcode + (offset-len(opcode)-4).to_bytes(4, 'little')
+                i, = arm.decoder.disasm(raw, BASE)
+                expr = native_graph_emit.fixed_read(i, pages)
+                if shift:
+                    self.assertIsNone(expr)
+                else:
+                    self.assertEqual(expr, f'm.bound_read<fixed_pages, 0, 0x{BASE+offset:x}ULL>()')
+        # No stores, 16-bit loads, segment overrides or address-size overrides.
+        for raw in ('890500000000', '668b0500000000', '648b0500000000', '678b0500000000'):
+            i, = arm.decoder.disasm(bytes.fromhex(raw), BASE+4096)
+            self.assertIsNone(native_graph_emit.fixed_read(i, pages))
+        self.assertEqual(pages, {BASE: 0})
+
+    def test_fixed_page_capacity(self):
+        pages = {}
+        def load(base):
+            i, = arm.decoder.disasm(bytes.fromhex('8b0500000000'), base)
+            return native_graph_emit.fixed_read(i, pages)
+        # Allocate in descending address order. Reaching capacity must
+        # neither evict old bindings nor disable their reuse.
+        limit = native_graph_emit.MAX_FIXED_PAGES
+        for slot in range(limit):
+            addr = BASE + (limit-slot)*4096
+            self.assertEqual(load(addr), f'm.bound_read<fixed_pages, {slot}, 0x{addr+6:x}ULL>()')
+        self.assertEqual(load(BASE), f'm.fixed_read(0x{BASE+6:x}ULL)')
+        self.assertEqual(load(BASE+4096), f'm.bound_read<fixed_pages, {limit-1}, 0x{BASE+4102:x}ULL>()')
+        self.assertEqual(len(pages), limit)
+        self.assertNotIn(BASE, pages)
+
     def test_calls(self):
         # CALL +8, INC / RET, INC / RET. Neither the continuation nor an
         # observed unrelated return is an authorized direct CALL edge.

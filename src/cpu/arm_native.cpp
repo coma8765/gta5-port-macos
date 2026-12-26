@@ -17,6 +17,7 @@ using integer::sext;
 struct Machine {
     FexMemory& memory;
     WindowCache& windows;
+    BoundPages& bound_pages;
     uint64_t* r;
     uint8_t* xmm;
     uint8_t* high;
@@ -106,6 +107,32 @@ struct Machine {
         if ((size != 4 && size != 8) || size > 4096 - addr % 4096)
             return ram<false>(addr, size);
         return memory.ordinary_read(addr, size);
+    }
+    // Only the generated table assigns slots. The address is constant,
+    // but a store through any alias must be visible to the next load.
+    struct BoundRead {
+        uint64_t address;
+        unsigned slot;
+        explicit operator uint64_t() const { return address; }
+    };
+    template<auto& Pages, unsigned Slot, uint64_t Address>
+    static constexpr BoundRead bound_read() {
+        static_assert(std::size(Pages) <= BoundPages{}.size() && Slot < std::size(Pages));
+        static_assert(Address < (uint64_t{1} << 47) && Pages[Slot] == Address - Address % 4096);
+        return {Address, Slot};
+    }
+    template<bool Write>
+    const uint8_t* ram(BoundRead access, unsigned size) const {
+        static_assert(!Write);
+        const auto offset = access.address % 4096;
+        if ((size != 4 && size != 8) || size > 4096 - offset)
+            return ram<false>(fixed_read(access.address), size);
+        auto& page = bound_pages[access.slot];
+        if (!page) {
+            page = memory.ordinary_read(access.address - offset, 4096);
+            if (!page) return nullptr; // A missing mapping can be published later.
+        }
+        return page + offset;
     }
     // Borrow one RW extent per base register, scoped to this Machine.
     // Use separate slots because RBP need not point into the stack.
@@ -333,7 +360,15 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                              uint64_t service, uint8_t& cancel) {
     if (!validate_generation(memory)) return 0;
-    Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
+#ifdef PS5_ARM_BOUND_PAGES
+    // Permissions, GPU fences and mapping lifetime change only between
+    // exclusive dispatches. Epochs are unique even across engine owners.
+    if (page_generation != memory.data_generation()) {
+        bound_pages.fill(nullptr);
+        page_generation = memory.data_generation();
+    }
+#endif
+    Machine m{memory, windows, bound_pages, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
     if (trace_links) m.links = &links;
 #ifdef PS5_ARM_TRACE_FRAME

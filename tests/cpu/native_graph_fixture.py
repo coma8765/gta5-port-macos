@@ -174,12 +174,21 @@ def generate(folder):
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
                 raise ValueError('missing scalar forwarding in graph fixture')
+            # One shared page per guest base, including addresses reused by
+            # another graph. The two crossing loads still need both pages.
+            pages = ', '.join(f'0x{DATA+i*4096:x}ULL' for i in range(3))
+            if (output.count('#define PS5_ARM_BOUND_PAGES 1') != 1 or output.count('fixed_pages[]') != 1 or
+                    f'inline constexpr uint64_t fixed_pages[]{{{pages}}};' not in output or
+                    output.count('m.bound_read<') != 7 or 'm.fixed_read(' in output):
+                raise ValueError('unexpected fixed page table or unbound read')
             for j, targets in [(12, [4088, 8184, 8188, 8184]), (13, [4092, 8184, 8192])]:
                 body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-                if (body.count('m.fixed_read(') != len(targets) or
-                        any(body.count(f'm.fixed_read(0x{DATA+t:x}ULL)') != targets.count(t) for t in targets)):
+                expected = [f'm.bound_read<fixed_pages, {t//4096}, 0x{DATA+t:x}ULL>()' for t in targets]
+                if (body.count('m.bound_read<') != len(targets) or
+                        any(body.count(expr) != expected.count(expr) for expr in expected)):
                     raise ValueError('unexpected fixed read selection')
-        elif marker in output or 'm.fixed_read(' in output:
+        elif any(token in output for token in (marker, 'm.fixed_read(', 'm.bound_read<',
+                                                'fixed_pages', 'PS5_ARM_BOUND_PAGES')):
             raise ValueError('offset optimization in control dispatcher')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(
