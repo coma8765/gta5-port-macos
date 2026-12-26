@@ -23,14 +23,22 @@ void probe(Engine& cpu, uint64_t pc, bool wide, Source form, uint8_t opcode,
     const unsigned width = wide ? 32 : 16;
     const bool fault = form == Source::crossing;
     const auto address = end - width + fault;
-    const uint8_t map = opcode == 0x02 || opcode == 0x29 || (opcode >= 0x38 && opcode <= 0x40) ? 2 : 1;
-    const bool high = opcode == 0x3f && form == Source::reg;
+    const uint8_t map = opcode == 0x02 || opcode == 0x28 || opcode == 0x29 ||
+                        (opcode >= 0x38 && opcode <= 0x40) ? 2 : 1;
+    const bool high = (opcode == 0x3f || opcode == 0x28) && form == Source::reg;
     std::vector<uint8_t> bytes{
         0xc5, 0xfe, 0x6f, 7,          // vmovdqu ymm0, [rdi]
         0xc5, 0xfe, 0x6f, 0x4f, 32,   // vmovdqu ymm1, [rdi+32]
     };
     const uint8_t vex = wide ? 0xfd : 0xf9;
-    if (high) {
+    if (high && opcode == 0x28) {
+        bytes = {
+            0xc5, 0x7e, 0x6f, 0x27,      // vmovdqu ymm12, [rdi]
+            0xc5, 0x7e, 0x6f, 0x77, 32,  // vmovdqu ymm14, [rdi+32]
+            0xc4, 0x42, uint8_t(wide ? 0x1d : 0x19), 0x28, 0xe6,
+            0xc5, 0x7e, 0x7f, 0x27, 0xcc // vmovdqu [rdi], ymm12; int3
+        };
+    } else if (high) {
         bytes = {
             0xc5, 0x7e, 0x6f, 0x17,       // vmovdqu ymm10, [rdi]
             0xc5, 0xfe, 0x6f, 0x77, 32,   // vmovdqu ymm6, [rdi+32]
@@ -107,6 +115,16 @@ void dword_products(Engine& cpu, uint64_t& pc, bool wide, Source form) {
     run(0x40, low);
     run(0xf4, even);
     run(0x02, sums);
+
+    // VPMULDQ sign-extends only even dwords. Include results outside int32_t.
+    using Signed = std::array<int32_t, 8>;
+    constexpr Signed a{INT32_MIN,11,INT32_MIN,13,-1,17,INT32_MAX,19};
+    constexpr Signed b{INT32_MIN,21,5,23,INT32_MIN,27,-2,29};
+    const std::array<int64_t, 4> products{
+        1ll << 62, -10737418240ll, wide ? 1ll << 31 : 0, wide ? -4294967294ll : 0};
+    probe(cpu, pc, wide, form, 0x28, std::bit_cast<Bytes>(a), std::bit_cast<Bytes>(b),
+          std::bit_cast<Bytes>(products));
+    pc += 32;
 }
 
 template<class T>
