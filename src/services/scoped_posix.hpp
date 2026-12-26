@@ -390,6 +390,13 @@ class ScopedPosix {
 public:
     template<class A> void checkpoint(A& ar) { ar(entries, waits, reader_slots, next); }
 
+    // Equivalent to mutex_init with a recursive type attribute.
+    uint32_t create_recursive_mutex(cpu::GuestMemory& memory, uint64_t slot) {
+        uint64_t ignored{};
+        if (!read(memory, slot, ignored)) return fault;
+        return create(memory, slot, Kind::mutex, Attributes{recursive});
+    }
+
     std::optional<Clock::time_point> condition_deadline(uint64_t self) const {
         const auto it = std::ranges::find(waits, self, &Waiter::self);
         return it == waits.end() ? std::nullopt : it->deadline;

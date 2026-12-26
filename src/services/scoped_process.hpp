@@ -20,6 +20,7 @@ struct ScopedProcess {
     // malloc_stats, malloc_stats_fast, malloc_usable_size.
     std::array<uint64_t, 10> allocator{};
     std::array<uint64_t, 12> operators{};
+    uint32_t compiled_sdk = UINT32_MAX;
 
     // C++ v3 offsets 0x10..0x68, verified against the libc operator export
     // thunks and claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt.
@@ -124,6 +125,7 @@ inline ScopedProcess scoped_process(const loader::Plan& plan, std::span<const ui
     const auto size = word(result.parameters);
     require(size >= 0x40 && size <= extent && uint32_t(word(result.parameters + 8)) == 0x4942524f,
             "invalid_scoped_process_parameters");
+    result.compiled_sdk = get(offset(result.parameters + 0x10, 4), uint32_t{});
     result.libc = word(result.parameters + 0x38, true);
     const auto libc_size = word(result.libc);
     const auto version = word(result.libc + 8);

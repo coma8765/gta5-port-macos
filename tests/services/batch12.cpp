@@ -1,5 +1,6 @@
 #include "scoped_bsearch.hpp"
 #include "scoped_qsort.hpp"
+#include "scoped_json_init.hpp"
 #include "scoped_providers.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_memory.hpp"
@@ -261,6 +262,115 @@ void live_sort_limits() {
     }
 }
 
+void json_allocator() {
+    auto engine = cpu::unicorn();
+    auto& e = *engine;
+    e.map(code, 4096, 5);
+    e.map(data, 4096, 6);
+    e.map(top, 4096, 6);
+    constexpr auto allocate = code+256, release = code+288, notify = code+304;
+    constexpr auto allocator = top, table = top+64, params = top+128, self = top+192, pool = top+256;
+    constexpr uint64_t user = 0x123456789abcdef0;
+    e.write(code, std::array<uint8_t,6>{0xe8,59,0,0,0,0xcc});
+    e.write(service, std::array<uint8_t,2>{0xcc,0xc3});
+    // A guest bump allocator with a caller-selected first return address.
+    e.write(allocate, std::array<uint8_t,13>{
+        0x48,0x8b,0x47,8,             // mov rax,[rdi+8]
+        0x48,0x81,0x47,8,128,0,0,0,   // add qword [rdi+8],128
+        0xc3});
+    e.write(release, std::array<uint8_t,6>{0xb8,0x33,0,0,0,0xc3});
+    e.write(notify, std::array<uint8_t,6>{0xb8,0x44,0,0,0,0xc3});
+    auto put = [&](uint64_t at, uint64_t v) {
+        e.write(at,std::bit_cast<std::array<uint8_t,8>>(v));
+    };
+    auto get = [&](uint64_t at) {
+        std::array<uint8_t,8> bytes{};
+        e.read(at,bytes);
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    put(allocator,table);
+    put(table+24,release);
+    put(table+32,notify);
+    put(params,allocator);
+    put(params+8,user);
+    put(params+16,8192);
+    put(self,0xdeadbeef00000000);
+    loader::Mapping image{};
+    image.bias = code;
+    image.module.segments.push_back({0,0,4096,4096,5});
+    services::ScopedJson json;
+    ScopedJsonInit callbacks;
+    callbacks.install(e,stub);
+    constexpr std::array<uint64_t,12> sizes{24,8,24,8,32,48,8,32,104,32,8,8};
+    auto invoke = [&](std::string_view nid, unsigned expected, uint64_t status) {
+        const auto t=e.create({.rip=code,.rsp=top,.rdi=self,.rsi=params});
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        auto run = [&](uint64_t pc) {
+            auto result=e.run(t,64,deadline);
+            check(result.reason==cpu::Reason::service && result.trap_pc==pc);
+            return result.state;
+        };
+        auto r=run(service);
+        auto begin = [&] { return callbacks.begin(e,t,r,code+5,data,top,stub,image,json,nid,0x06000000); };
+        if (!get(table+16)) {
+            rejects("invalid_json_callback_target",begin);
+            check(!callbacks.active());
+            put(table+16,allocate);
+        }
+        if (auto immediate=begin()) {
+            check(!expected && !callbacks.active() && *immediate==status);
+            return;
+        }
+        check(expected && callbacks.active());
+        if (status) rejects("nested_json_callback",begin);
+        constexpr std::array<unsigned,12> release_order{9,11,10,2,1,5,4,3,8,7,6,0};
+        const bool fail_last=expected>sizes.size();
+        for (unsigned i=0;i<expected;++i) {
+            if (fail_last && i==sizes.size()-1) put(allocator+8,0);
+            auto result=run(ScopedJsonInit::stop(stub));
+            check(result.rdi==allocator);
+            if (nid==services::json_legacy_nid && i<sizes.size()) {
+                const bool failed=status && (i==0 ? !fail_last : i==sizes.size()-1);
+                check(result.rsi==sizes[i] && result.rax==(failed ? 0 : pool+i*128) && result.rdx==user);
+            } else if (fail_last && i==sizes.size()) {
+                check(result.rax==0x44 && result.rsi==status && result.rdx==sizes.back() && result.rcx==user);
+            } else {
+                const auto slot=release_order.at(i-(fail_last ? sizes.size()+1 : 0));
+                const auto address=fail_last && slot==sizes.size()-1 ? 0 : pool+slot*128;
+                check(result.rax==0x33 && result.rsi==address && result.rdx==user);
+            }
+            if (!i && status) {
+                auto stale=result;
+                ++stale.fs;
+                rejects("invalid_json_callback_return",[&] { callbacks.resume(e,t,stale,data,top,json); });
+            }
+            check(callbacks.resume(e,t,result,data,top,json)==(i+1==expected));
+        }
+        const auto done=run(code+5);
+        check(!callbacks.active() && done.rax==status && done.rsp==top);
+    };
+    invoke(services::json_legacy_nid,1,0x80848102);
+    check(get(self)==0xdeadbeef00000000 && get(allocator+8)==128);
+    put(allocator+8,pool);
+    // Failed recovery mutex allocation triggers notification and full cleanup.
+    invoke(services::json_legacy_nid,2*sizes.size()+1,0x80848102);
+    check(!callbacks.live() && get(self)==0xdeadbeef00000000);
+    put(allocator+8,pool);
+    invoke(services::json_legacy_nid,sizes.size(),0);
+    check(get(self)==0xdeadbeef00000001 && get(pool)==allocator &&
+          get(pool+8)==user && get(pool+16)==8192);
+    const auto block = [](unsigned i) { return pool + i*128; };
+    check(get(block(1))==block(2) && get(block(2)+8)==0);
+    check(get(block(3))==block(4) && get(block(4))==block(5) &&
+          get(block(5))==block(5) && get(block(5)+8)==block(5));
+    check(get(block(6))==block(7) && get(block(7))==block(8) &&
+          get(block(8))==block(8) && get(block(8)+16)==block(8));
+    check(get(block(10)) && get(block(11)) && get(block(10))!=get(block(11)));
+    invoke(services::json_legacy_nid,0,0x80848111);
+    invoke(services::scoped_json_nids[8],sizes.size(),0);
+    check(get(self)==0xdeadbeef00000000);
+}
+
 void large_fill() {
     using namespace services;
     auto engine = cpu::unicorn();
@@ -385,6 +495,7 @@ int main() try {
     for (const auto mode : {ComparatorCase::modified, ComparatorCase::truncated, ComparatorCase::writable,
                             ComparatorCase::disabled, ComparatorCase::no_image})
         verified_records<12>(mode);
+    json_allocator();
     large_fill();
     math();
 } catch (const std::runtime_error& e) {
