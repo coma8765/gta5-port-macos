@@ -10,6 +10,19 @@
 using namespace ps5;
 
 namespace {
+// Exercise the exact production accounting without allocating large images.
+static_assert([] {
+    using runtime::live_profile::ScopedComputeBudget;
+    ScopedComputeBudget budget;
+    constexpr size_t mib = 1u << 20;
+    if (budget.charge(0) || budget.charge(128*mib + 1) || budget.used) return false;
+    for (int i = 0; i < 8; ++i)
+        if (!budget.charge(8*mib)) return false;
+    if (!budget.charge(64*mib) || !budget.charge(48*mib)) return false;
+    if (budget.charge(80*mib + 1) || budget.used != 176*mib) return false;
+    return budget.charge(80*mib) && !budget.charge(1) && budget.used == 256*mib;
+}());
+
 void check(bool value) {
     if (!value) throw std::runtime_error("scoped_submit_test_failed");
 }
@@ -907,6 +920,28 @@ int main() try {
         store(slot, slab + 2*tile);
         check(!mappings.map(*engine, {.rdi=slot, .rsi=bytes-2*tile, .rdx=0x32, .rcx=0x10,
                                       .r8=(16u << 20) + 2*tile}, all, all));
+        // A read-only tiled plane may exceed the ordinary 4 MiB stage
+        // limit. The whole range must still belong to one reservation.
+        {
+            constexpr uint64_t start = slab + 2*bytes, extent = bytes + tile;
+            store(slot,start);
+            check(!combined.reserve(engine->memory(),slot,extent,0x10,tile));
+            for (uint64_t off : {uint64_t{0},uint64_t{bytes}}) {
+                store(slot,start+off);
+                check(!mappings.map(*engine,{.rdi=slot,.rsi=off ? tile : bytes,.rdx=0x32,
+                    .rcx=0x10,.r8=(24u << 20)+off},all,all));
+            }
+            check(!mappings.owns_virtual(start,extent) && mappings.covers_virtual(start,extent));
+            ScopedWriteSet protected_input(*engine,mappings,capture,desc,&combined);
+            protected_input.protect_offscreen(start,extent);
+            rejected("scoped_write_input_alias",[&]{ protected_input.stage(start+bytes,raw); });
+            rejected("closed_scoped_write_set",[&]{ protected_input.commit(); });
+            auto expired = combined;
+            ScopedWriteSet stale(*engine,mappings,capture,desc,&expired);
+            stale.protect_offscreen(start,extent);
+            check(!expired.munmap(start,extent));
+            rejected("unowned_scoped_offscreen",[&]{ stale.commit(); });
+        }
         constexpr uint64_t keys = image + bytes;
         const std::vector<uint8_t> key_data(page, 0xff), linear(4*tile, 0x55);
         std::ranges::fill(block, 0x93);
