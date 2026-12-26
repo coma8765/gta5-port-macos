@@ -221,6 +221,16 @@ if(PS5_FEXCORE)
         target_link_libraries(native_memory_test PRIVATE ps5_cpu)
         add_test(NAME cpu.native_memory COMMAND native_memory_test)
         if(PS5_ARM_NATIVE_FIXTURE)
+            set(span_header "${CMAKE_CURRENT_BINARY_DIR}/native_spans.hpp")
+            add_custom_command(OUTPUT "${span_header}" "${CMAKE_CURRENT_BINARY_DIR}/native_spans.inc"
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_spans.py" "${span_header}"
+                DEPENDS tools/arm_native.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                        tests/cpu/native_spans.py VERBATIM)
+            add_executable(native_spans_test tests/cpu/native_spans.cpp src/cpu/arm_native.cpp
+                           src/cpu/fex_memory.cpp "${span_header}")
+            target_compile_definitions(native_spans_test PRIVATE PS5_ARM_NATIVE_HEADER="${span_header}")
+            target_include_directories(native_spans_test PRIVATE include src "${CPU_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}")
+            add_test(NAME cpu.native_spans COMMAND native_spans_test)
             set(move_header "${CMAKE_CURRENT_BINARY_DIR}/native_moves.hpp")
             set(move_image "${CMAKE_CURRENT_BINARY_DIR}/native_moves.bin")
             add_custom_command(OUTPUT "${move_header}"

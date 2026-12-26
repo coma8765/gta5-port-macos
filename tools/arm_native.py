@@ -10,7 +10,7 @@ from native_integer import lower as integer
 from native_fp import lower as floating
 
 
-def vector_move(i):
+def vector_move(i, operand=None):
     # Project's checked narrow VEX moves delegate to SSE and preserve YMMH.
     # No broad AVX emulation. Exclude register merges, wide VEX and EVEX.
     widths = {'vmovss': 4, 'vmovsd': 8, 'vmovlps': 8, 'vmovlpd': 8,
@@ -42,7 +42,7 @@ def vector_move(i):
             name = i.reg_name(x.index)
             require(name in REG)
             parts.append(f'{x.scale} * m.r[{REG[name]}]')
-        return ' + '.join(parts)
+        return operand or ' + '.join(parts)
 
     align = int(i.mnemonic == 'vmovaps')
     if dst.type == X86_OP_MEM:
@@ -55,13 +55,13 @@ def vector_move(i):
     return [line], [i.address+i.size], None
 
 
-def lower(i):
+def lower(i, operand=None):
     if not i.mnemonic.startswith('v'):
-        return integer(i)
+        return integer(i, operand)
     try:
-        return vector_move(i)
+        return vector_move(i, operand)
     except Unsupported:
-        return floating(i)
+        return floating(i, operand)
 
 
 def inventory(rows, count):
@@ -131,6 +131,67 @@ def continuations(blocks):
     return targets
 
 
+def fuse(seq):
+    """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
+    # Track ordinary PUSH/POP changes algebraically. Close a group on
+    # any explicit register use (even a read) or implicit clobber. REG
+    # canonicalizes partial registers, including ESP, BP and SPL.
+    active, groups = {}, []
+    delta = 0
+    for j, (i, *_) in enumerate(seq):
+        op, args = i.mnemonic, i.operands
+        mem = [(k, a) for k, a in enumerate(args) if a.type == X86_OP_MEM]
+        base = None
+        stack = op in ('push', 'call', 'pop', 'ret')
+        if stack and not mem:
+            write = op in ('push', 'call')
+            base, disp, width = 4, -8 if write else 0, 8
+        elif not stack and op != 'lea' and len(mem) == 1:
+            k, a = mem[0]
+            x = a.mem
+            if x.base and not x.index and not x.segment and i.addr_size == 8:
+                base = REG.get(i.reg_name(x.base))
+                disp, width = x.disp, a.size
+                write = k == 0 and op not in ('cmp', 'test', 'idiv', 'jmp')
+        if base is not None:
+            pos = disp + (delta if base == 4 else 0)
+            group = active.get(base)
+            if not group or max(group['end'], pos+width) - min(group['start'], pos) > 256:
+                group = active[base] = dict(base=base, start=pos, end=pos+width,
+                                            write=False, uses=[])
+                groups.append(group)
+            group['start'] = min(group['start'], pos)
+            group['end'] = max(group['end'], pos + width)
+            group['write'] |= write
+            group['uses'].append((j, disp, pos, width))
+        changed = {REG.get(i.reg_name(r)) for r in i.regs_access()[1]}
+        changed.update(REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG)
+        if stack:
+            # POP RSP is rejected by the lowerer. Exclude dual accesses
+            # (PUSH/CALL [mem]) above, but account for their stack shift.
+            delta += -8 if op in ('push', 'call') else 8
+            changed.discard(4)
+        for reg in changed:
+            active.pop(reg, None)
+    return [g for g in groups if len(g['uses']) >= 2]
+
+
+def bind(seq, resume):
+    guards, operands = {}, {}
+    for g in fuse(seq):
+        j, disp, pos, _ = g['uses'][0]
+        name = f'window{j}'
+        lo, reg, write = g['start'], g['base'], int(g['write'])
+        # Guest arithmetic is modulo 2^64. A successful full-width RAM
+        # check proves each nonnegative offset fits in that same object.
+        addr = f'm.r[{reg}] + {literal(disp + lo - pos)}'
+        guards[j] = name, f"m.ram<{write}>({addr}, {g['end'] - lo})"
+        for k, d, p, width in g['uses']:
+            addr = f'm.r[{reg}] + {literal(d)}'
+            operands[k] = f'm.operand<{resume}>({addr}, {name}, {p-lo}, {width}, {write})'
+    return guards, operands
+
+
 def emit(blocks, spans, observed):
     yield '// Generated private code. Do not commit.'
     for j, (_, data) in enumerate(spans):
@@ -155,11 +216,15 @@ def emit(blocks, spans, observed):
         # Profiling also publishes mid-block PCs after a budget cut. Keep
         # those cold entry points separate from hot straight-line execution.
         interior = [(j, op.address) for j, (op, *_) in enumerate(seq) if j and op.address in observed]
+        resume = 'Resume' if interior else 'false'
+        guards, operands = bind(seq, resume)
         entrypoints[pc] = f'b{pc}'
         if interior:
             yield 'template<bool Resume>'
             yield f'static inline __attribute__((always_inline)) void code{pc}(Machine& m) {{'
             yield '  auto budget = m.left;'
+            for name, _ in guards.values():
+                yield f'  uint8_t* {name} = nullptr;'
             yield '  if constexpr (Resume) {'
             yield '    switch (m.pc) {'
             for j, address in interior:
@@ -174,15 +239,25 @@ def emit(blocks, spans, observed):
         else:
             yield f'static void b{pc}(Machine& m) {{'
             yield '  const auto budget = m.left;'
+            for name, _ in guards.values():
+                yield f'  uint8_t* {name} = nullptr;'
         yield f'  if (!m.enter({literal(pc)}, {last.address+last.size-pc}, {len(seq)})) return;'
         for j, (i, body, edges, cc) in enumerate(seq):
             if i.address != pc and i.address in observed:
                 yield f'at_{i.address}:'
             yield '  {'
+            exit_at = f'return m.commit({literal(i.address)}, budget - {j});'
+            if j in guards:
+                name, probe = guards[j]
+                yield f'    if constexpr (!{resume}) {{'
+                yield f'      {name} = {probe};'
+                yield f'      if (!{name}) {exit_at}'
+                yield '    }'
+            if j in operands:
+                body, _, _ = lower(i, operands[j])
             for line in body:
                 # Materialize PC and remaining budget only at an edge or a
                 # guard failure. A resume path includes only its own prefix.
-                exit_at = f'return m.commit({literal(i.address)}, budget - {j});'
                 yield '    '+line.replace('return;', exit_at)
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'

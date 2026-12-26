@@ -2,7 +2,7 @@
 from fex_regions_aot import REG, X86_OP_IMM, X86_OP_MEM, X86_OP_REG, literal, require
 
 
-def lower(i):
+def lower(i, operand=None):
     op, args = i.mnemonic, i.operands
     require(i.bytes[0] in (0xc4, 0xc5) and i.addr_size == 8 and not any(i.prefix))
     vex3 = i.bytes[0] == 0xc4
@@ -35,7 +35,7 @@ def lower(i):
             terms.append(literal(end) if i.reg_name(x.base) == 'rip' else gpr(x.base))
         if x.index:
             terms.append(f'{gpr(x.index)} * {x.scale}')
-        return ' + '.join(terms)
+        return operand or ' + '.join(terms)
 
     def word(a, scalar=False, lane=0):
         if a.type == X86_OP_MEM:

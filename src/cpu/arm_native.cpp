@@ -40,14 +40,35 @@ struct Machine {
     uint8_t* ram(uint64_t addr, unsigned size) const {
         return windows[(addr >> 16) & 7].access<Write>(memory, addr, size);
     }
-    bool read(uint64_t addr, unsigned size, uint64_t& value) const {
+    // A proof covers a single block and one host allocation. It cannot
+    // outlive a service or permission change. Keep the guest address for
+    // architectural alignment tests, including on the direct path.
+    struct Direct {
+        uint64_t address;
+        uint8_t* host;
+        unsigned width;
+        bool writable;
+        explicit operator uint64_t() const { return address; }
+    };
+    template<bool Resume>
+    static auto operand(uint64_t addr, uint8_t* base, unsigned offset, unsigned width, bool writable) {
+        if constexpr (Resume) return addr;
+        else return Direct{addr, base + offset, width, writable};
+    }
+    template<bool Write>
+    static uint8_t* ram(Direct access, unsigned size) {
+        // The emitter supplies constants here. Even a mismatched lowering
+        // cannot widen the grant or turn a read into a write.
+        return size == access.width && (!Write || access.writable) ? access.host : nullptr;
+    }
+    bool read(auto addr, unsigned size, uint64_t& value) const {
         auto* p = ram<false>(addr, size);
         if (!p) return false;
         value = 0;
         std::memcpy(&value, p, size);
         return true;
     }
-    bool write(uint64_t addr, unsigned size, uint64_t value) const {
+    bool write(auto addr, unsigned size, uint64_t value) const {
         auto* p = ram<true>(addr, size);
         if (!p) return false;
         std::memcpy(p, &value, size);
@@ -56,8 +77,8 @@ struct Machine {
     // The engine has a single active owner. All YMM banks are resident.
     // Narrow SSE-delegated moves preserve YMMH in the checked reference.
     template<unsigned Width, bool Aligned>
-    bool load_vec(uint64_t addr, unsigned dst) {
-        if (Aligned && (addr & 15)) return false;
+    bool load_vec(auto addr, unsigned dst) {
+        if (Aligned && (uint64_t(addr) & 15)) return false;
         auto* p = ram<false>(addr, Width);
         if (!p) return false;
         auto* v = xmm + 16 * dst;
@@ -67,8 +88,8 @@ struct Machine {
         return true;
     }
     template<unsigned Width, bool Aligned>
-    bool store_vec(uint64_t addr, unsigned src) const {
-        if (Aligned && (addr & 15)) return false;
+    bool store_vec(auto addr, unsigned src) const {
+        if (Aligned && (uint64_t(addr) & 15)) return false;
         auto* p = ram<true>(addr, Width);
         if (!p) return false;
         std::memcpy(p, xmm + 16 * src, Width);

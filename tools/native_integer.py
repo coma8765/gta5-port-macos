@@ -3,10 +3,10 @@ from capstone.x86_const import X86_OP_REG, X86_OP_MEM, X86_OP_IMM
 from fex_regions_aot import COND, REG, Unsupported, literal, lower as base_lower, require
 
 
-def lower(i):
+def lower(i, operand=None):
     """Emit one instruction. Every dynamic refusal precedes any guest update."""
     try:
-        return base_lower(i)
+        return base_lower(i, operand)
     except Unsupported:
         pass
 
@@ -31,7 +31,7 @@ def lower(i):
             terms.append(literal(end) if i.reg_name(x.base) == 'rip' else reg(x.base))
         if x.index:
             terms.append(f'{reg(x.index)} * {x.scale}')
-        return ' + '.join(terms)
+        return operand or ' + '.join(terms)
 
     def read(a):
         if a.type == X86_OP_IMM:
@@ -80,7 +80,8 @@ def lower(i):
             emit('if (!target || target >= (1ULL << 47) || !m.memory.text(target)) return;')
             value = literal(end)
         if op != 'jmp':
-            emit(f'if (!m.write(m.r[4] - 8, 8, {value})) return;')
+            slot = operand or 'm.r[4] - 8'
+            emit(f'if (!m.write({slot}, 8, {value})) return;')
             emit('m.r[4] -= 8;')
         return out, [end] if op == 'push' else [], None
     if op in ('mov', 'movzx', 'movsx', 'cmp', 'add', 'sub', 'test', 'and', 'or', 'xor'):
