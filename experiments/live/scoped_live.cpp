@@ -9,6 +9,7 @@
 #include "scoped_growth.hpp"
 #include "scoped_bsearch.hpp"
 #include "scoped_qsort.hpp"
+#include "scoped_json_init.hpp"
 #include "scoped_event_op.hpp"
 #include "scoped_acb.hpp"
 #include "scoped_packets.hpp"
@@ -279,6 +280,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
     ScopedQsort::install(engine, sort_stub);
     allowed.push_back({ScopedQsort::stop(sort_stub), ScopedQsort::stop(sort_stub) + 1});
+    ScopedJsonInit json_init(posix);
+    constexpr auto json_stub = callbacks + 0x1c0;
+    static_assert(json_stub > ScopedQsort::stop(sort_stub) + 1 && ScopedJsonInit::stop(json_stub) + 2 < callbacks + page);
+    ScopedJsonInit::install(engine, json_stub);
+    allowed.push_back({ScopedJsonInit::stop(json_stub), ScopedJsonInit::stop(json_stub) + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -398,7 +404,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         engine.checkpoint_state(ar);
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
-           cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
+           cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
         if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
@@ -407,6 +413,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     auto transfer = [&](bool load) {
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
+        if (json_init.active()) throw std::runtime_error("checkpoint_pending_json_allocator");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
@@ -513,6 +520,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.calls;
             continue;
         }
+        if (pc == ScopedJsonInit::stop(json_stub)) {
+            progress.nid = json_init.nid();
+            ServiceTimer timer(progress.nid, "libSceJson2.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
+            if (!json_init.resume(engine, thread, regs, context.worker.bottom, context.worker.top, json)) continue;
+            schedule.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            ++progress.calls;
+            continue;
+        }
         if (pc == ScopedQsort::stop(sort_stub)) {
             progress.nid = services::qsort_nid;
             ServiceTimer timer(progress.nid, "libc.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
@@ -532,6 +548,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
+            check(!json_init.active(thread), "unfinished_json_allocator");
             check(!sorts.active(thread), "unfinished_qsort");
             check(!searches.active(thread), "unfinished_bsearch");
             check(!growing.contains(thread), "unfinished_agc_growth");
@@ -543,7 +560,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
-            check(!sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
+            check(!json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
             auto value = context.exits.resume(engine, thread, regs);
             if (value) {
@@ -600,7 +617,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
             growing.at(thread).link.accepts(regs, progress.caller);
-        check(sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
+        check(json_init.accepts(thread, regs, progress.caller) ||
+              sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
               growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
             return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
@@ -802,9 +820,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         } else if constexpr (std::is_same_v<Provider, services::Batch2>) {
                             if (nid == services::Batch2::thread_exit_nid) return context.exits.add(image, r);
                             return h.dispatch_live(nid, engine, thread, r, &files, context.error_slot);
-                        } else if constexpr (std::is_same_v<Provider, services::Batch3>)
+                        } else if constexpr (std::is_same_v<Provider, services::Batch3>) {
+                            if (nid == services::json_legacy_nid)
+                                return json_init.begin(engine, thread, r, progress.caller, context.worker.bottom,
+                                    context.worker.top, json_stub, image, json, nid, process.compiled_sdk);
                             return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
-                        else if constexpr (std::is_same_v<Provider, services::Batch4>) {
+                        } else if constexpr (std::is_same_v<Provider, services::Batch4>) {
                             const auto result = h.dispatch(nid, memory, r, video, engine, mappings, counter, audio, queues, direct, vm);
                             progress.mapped_bytes = mappings.mapped_bytes();
                             return result;
@@ -815,6 +836,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             return h.session6(nid, memory, r, manager, offline);
                     });
                 if (!dispatched) {
+                    if (nid == services::json_legacy_nid && json_init.active(thread)) continue;
                     schedule.sleep_until_ready(event, progress.caller,
                         std::get<services::Batch1>(batches.handlers).deadline(regs.fs));
                     continue;
@@ -923,7 +945,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         std::get<services::Batch6>(batches.handlers).reset_share();
                 }
                 else if (np.supports(regs.rdi)) {
-                    value = np.unload(regs.rdi, !json_values.empty());
+                    value = np.unload(regs.rdi, !json_values.empty() || json_init.live() || json_init.active());
                     if (!value && !np.count(regs.rdi)) {
                         if (regs.rdi == 0xe7) json = {};
                         if (regs.rdi == 0x9d) media.reset(0x9d);
@@ -956,7 +978,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = optional.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module == "libSceJson2.prx") {
                 check(np.json_loaded(), "json_module_not_loaded");
-                value = json.dispatch(nid, engine.memory(), regs, json_allocator_vptr);
+                check(!json_init.active(), "nested_json_callback");
+                if (json_init.live() && (nid == services::scoped_json_nids[6] || nid == services::scoped_json_nids[8])) {
+                    const auto status = json_init.begin(engine, thread, regs, progress.caller, context.worker.bottom,
+                        context.worker.top, json_stub, image, json, nid, process.compiled_sdk);
+                    if (!status) continue;
+                    value = *status;
+                } else value = json.dispatch(nid, engine.memory(), regs, json_allocator_vptr);
             } else if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))
                 value = np.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
@@ -1360,7 +1388,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services40-chain-flips/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services41-chain-flips/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

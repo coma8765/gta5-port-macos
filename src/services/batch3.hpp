@@ -58,7 +58,7 @@ struct Batch3 {
         {"libSceNpCppWebApi", "MRwiBFUbp1A", 492},
         {"libSceNpCppWebApi", "WU4eHoqbTKg", 494},
         {"libSceNpCppWebApi", "JFt2-LCxt4Y", 495},
-        {"libSceJson2", "Cxwy7wHq4J0", 507},
+        {"libSceJson2", json_legacy_nid, 507},
     };
     static bool accepts(std::string_view module, std::string_view library, std::string_view nid) noexcept {
         if (!module.ends_with(".prx") || module.substr(0,module.size()-4) != library) return false;
@@ -236,11 +236,8 @@ public:
         if (op == 462 || op == 463) return 0x80553406; // WebApi2 unavailable
         if (op == 507) {
             if (!json) throw std::runtime_error("missing_json_state");
-            web_owned::Update read(m);
-            if (json->initialized || read.read<uint8_t>(r.rdi)) return 0x80848111;
-            if (!r.rsi) return 0x80848120;
-            if (!read.read<uint64_t>(r.rsi)) return 0x80848102;
-            // Legacy InitParameter requires calling allocator->vtable[2].
+            if (const auto error = json->legacy_status(m, r)) return error;
+            // Only live dispatch can execute a guest allocator.
             throw std::runtime_error("unsupported_json_legacy_allocator_callback");
         }
         return web(op,m,r);

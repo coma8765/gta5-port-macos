@@ -10,6 +10,7 @@
 #include <string_view>
 
 namespace ps5::services {
+inline constexpr auto json_legacy_nid = "Cxwy7wHq4J0";
 // ps5rs data/stubs/by_library/libSceJson2.txt, lifecycle imports only.
 inline constexpr std::array<std::string_view, 9> scoped_json_nids{
     "-hJRce8wn1U", "OcAgPxcq5Vk", "WSOuge5IsCg", "I2QC8PYhJWY", "Eu95jmqn5Rw",
@@ -17,8 +18,8 @@ inline constexpr std::array<std::string_view, 9> scoped_json_nids{
 };
 
 // ABI reference: AnyPS5 7251c7a8 libSceJson2/{include/Api.hpp,Export.cpp}.
-// Only the per-session lifecycle and guest object fields are modeled. No
-// allocator callbacks, default JSON values, parsing or file operations.
+// The live callback bridge separately owns legacy default objects and
+// mutexes. Both initialization ABIs share the session and guest flags.
 class ScopedJson {
     friend struct Batch3;
     struct Parameters {
@@ -51,6 +52,21 @@ class ScopedJson {
 
 public:
     template<class A> void checkpoint(A& ar) { ar(initialized); }
+
+    uint32_t legacy_status(cpu::GuestMemory& memory, const cpu::Registers& r) const {
+        if (initialized || load<uint8_t>(memory, r.rdi)) return already_initialized;
+        if (!r.rsi) return invalid_argument;
+        return load<uint64_t>(memory, r.rsi) ? 0 : 0x80848102;
+    }
+    bool owns(cpu::GuestMemory& memory, uint64_t self) const {
+        return initialized && load<uint8_t>(memory, self);
+    }
+    void publish_legacy(cpu::GuestMemory& memory, uint64_t self, bool ready) {
+        if (initialized == ready || bool(load<uint8_t>(memory, self)) == ready)
+            throw std::runtime_error("changed_json_initializer");
+        store(memory, self, uint8_t(ready));
+        initialized = ready;
+    }
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
                       uint64_t allocator_vptr) {

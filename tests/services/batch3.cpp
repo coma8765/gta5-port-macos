@@ -120,6 +120,12 @@ int main(int argc, char**) {
     stop(482,{.rdi=UINT64_MAX},"native_web_invalid_model");
     CHECK(!call(476,{.rdi=160}) && m.get(256)==1);
     stop(484,{.rdi=128},"web_owned_final_release");
+    CHECK(nid(507)=="Cxwy7wHq4J0");
+    stop(507,{.rdi=UINT64_MAX,.rsi=320},"invalid_json_memory");
+    stop(507,{.rdi=300,.rsi=4090},"invalid_json_memory");
+    m.bytes[300]=1;
+    CHECK(call(507,{.rdi=300,.rsi=UINT64_MAX})==0x80848111);
+    m.bytes[300]=0;
     CHECK(call(507,{.rdi=300})==0x80848120 && call(507,{.rdi=300,.rsi=320})==0x80848102);
     m.set(320,128);
     stop(507,{.rdi=300,.rsi=320},"unsupported_json_legacy_allocator_callback");
