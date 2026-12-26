@@ -36,6 +36,23 @@ int main() {
     reject("unsupported_dcc_key");
     d[7] = base>>16;
     reject("invalid_dcc_range");
+    d[7] = 0;
+    reject("invalid_dcc_range");
+    d[6] = 0;
+    const auto layout = indexed_bgra_layout(d);
+    check(layout.address == base && layout.bytes == bytes.size() && !layout.key_bytes && !layout.key_address);
+    const auto plain = indexed_bgra(d,std::span(memory).first(1));
+    check(plain.srgb && plain.linear[(8*16+7)*4] == bytes[offset]);
+    d[7] = keys>>16;
+    reject("unsupported_indexed_bgra");
+    d[7] = 0;
+    d[1] = 56u<<20;
+    d[2] = 0;
+    bytes[0] = 0x41;
+    const auto pixel = indexed_bgra(d,std::span(memory).first(1));
+    check(!pixel.srgb && pixel.linear.size() == 4 && pixel.linear[0] == 0x41);
+    memory[0].data = std::span(bytes).first(bytes.size()-1);
+    reject("missing_range");
     d[5] = 0;
     reject("unsupported_indexed_bgra");
 }

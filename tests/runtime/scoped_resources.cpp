@@ -137,6 +137,8 @@ int main() try {
         sampled(7,0x90900204,false);
         sampled(56,0x90000f2e,false);
         sampled(22,0x91800204,false);
+        sampled(56,0x91b00f2e,false);
+        sampled(130,0x91b00f2e,false);
         sampled(56,0x91b00f2e,true);
         sampled(130,0x91b00f2e,true);
         typed[2] = 8; // Texture descriptor extends beyond the new pixel user count.
@@ -792,6 +794,8 @@ int main() try {
         observe_image(7,0x90900204,false);
         observe_image(56,0x90000f2e,false);
         observe_image(22,0x91800204,false);
+        observe_image(56,0x91b00f2e,false);
+        observe_image(130,0x91b00f2e,false);
         observe_image(56,0x91b00f2e,true);
         observe_image(130,0x91b00f2e,true);
         extended = original_extended;
