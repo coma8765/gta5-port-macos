@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -52,9 +53,57 @@ void draw(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder) {
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
 
+void nonuniform(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    // Odd extents and distinct row contents expose padding or coordinate errors.
+    std::vector<float> initial(width*height);
+    std::vector<uint8_t> stencil(width*height);
+    for (size_t i = 0; i < initial.size(); ++i) {
+        initial[i] = float(i)/float(initial.size()-1);
+        stencil[i] = uint8_t(i*73+0x59);
+    }
+    const std::span depth(reinterpret_cast<const uint8_t*>(initial.data()),initial.size()*sizeof(float));
+    auto reject = [&](id<MTLCommandBuffer> commands, std::string_view expected) {
+        IndexedDepthUma target;
+        try {
+            target.prepare(device,[MTLRenderPassDescriptor new],width,height,depth,{},commands);
+        } catch (const std::runtime_error& e) {
+            if (expected == e.what()) return;
+            throw;
+        }
+        fail("accepted invalid depth input");
+    };
+    reject(nil,"nonuniform_indexed_depth");
+    for (float bad : {std::numeric_limits<float>::quiet_NaN(),1.25f}) {
+        initial.back() = bad;
+        reject([queue commandBuffer],"invalid_indexed_depth_value");
+    }
+    initial.back() = 1.0f;
+
+    for (bool packed : {false,true}) {
+        auto commands = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor new];
+        IndexedDepthUma target;
+        if (packed) target.prepare(device,pass,width,height,depth,stencil,commands);
+        else target.prepare(device,pass,width,height,depth,{},commands);
+        // No draw: loading and storing the prepass must preserve every texel.
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) fail("nonuniform encoder failed");
+        [encoder endEncoding];
+        target.resolve(device,commands);
+        [commands commit];
+        [commands waitUntilCompleted];
+        if (commands.error) fail(commands.error.localizedDescription.UTF8String ?: "nonuniform submission failed");
+        const auto z = target.pixels(), s = target.stencil_pixels();
+        if (z.size() != depth.size() || std::memcmp(z.data(),depth.data(),depth.size()))
+            fail("nonuniform depth mismatch");
+        if (packed ? s != stencil : !s.empty()) fail("nonuniform stencil mismatch");
+    }
+}
+
 void exercise(id<MTLDevice> device) {
     auto queue = [device newCommandQueue];
     if (!queue) fail("test queue failed");
+    nonuniform(device,queue);
     const std::vector<float> initial(width*height,0.25f);
     const std::span depth(reinterpret_cast<const uint8_t*>(initial.data()),initial.size()*sizeof(float));
     std::vector<uint8_t> stencil(width*height,0x17);
