@@ -26,6 +26,8 @@ class Dispatcher {
     std::unordered_map<uint64_t, Residual> residuals;
 public:
     uint64_t probes{}, entries{}, charges{}, blocks{}, validations{}, rejected{}, ticks{};
+    struct Links { uint64_t frames{}, returns{}, hits{}; } links;
+    bool trace_links{};
     Dispatcher();
     void fallback(uint64_t pc, uint64_t retired);
     void report_fallbacks(uint64_t frame);

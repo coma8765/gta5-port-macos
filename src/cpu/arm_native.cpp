@@ -27,6 +27,29 @@ struct Machine {
     uint64_t blocks{};
 
     bool refused{};
+    Dispatcher::Links* links{};
+
+    // Host-only prediction. The guest never supplies a code pointer. A
+    // hint belongs to one validated Machine and cannot cross a dispatch.
+    struct Hint { uint64_t slot, target; Block run; };
+
+    Hint hints[8]{};
+    unsigned depth{};
+    void predict(uint64_t slot, uint64_t target, Block run) {
+        if (depth == 8) depth = 0;
+        hints[depth++] = {slot, target, run};
+    }
+    Block recall(uint64_t slot, uint64_t target) {
+        if (links) ++links->returns;
+        if (!depth) return nullptr;
+        const auto& hint = hints[--depth];
+        if (hint.slot == slot && hint.target == target) {
+            if (links) ++links->hits;
+            return hint.run;
+        }
+        depth = 0;
+        return nullptr;
+    }
 
     // Cold split entries can consume a short budget one instruction at
     // a time. The full stop, service and cancellation guards still apply.
@@ -172,6 +195,8 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
         std::fprintf(stderr, "ARM_CALLSITE %llu %llu %llu %llu %llu %d\n",
                      frame, pc, cost.calls, cost.empty, cost.retired, int(lookup(pc) != nullptr));
     }
+    std::fprintf(stderr, "ARM_LINKS %llu %llu %llu %llu\n",
+                 frame, links.frames, links.returns, links.hits);
     residuals.clear();
 }
 
@@ -201,6 +226,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     if (!valid) return 0;
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
+    if (trace_links) m.links = &links;
     do {
         const auto before = m.left;
         b(m);
