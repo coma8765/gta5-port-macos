@@ -1984,6 +1984,38 @@ void packed_float_xmm(bool guarded) {
           std::bit_cast<Words>(read(*cpu, data + 64))[0] == 0x1fa5, "packed XMM sticky flags");
 }
 
+void scalar_minmax_rhs_alias(bool guarded, bool maximum) {
+    const Words left{std::bit_cast<uint32_t>(maximum ? 100.f : 3.f),
+                     0x7f800001, 0x80000000, 0xff800000, 1, 2, 3, 4};
+    const Words right{std::bit_cast<uint32_t>(maximum ? 3.f : 100.f),
+                      0x40000000, 0x40400000, 0x40800000, 5, 6, 7, 8};
+    const Words expected{left[0], left[1], left[2], left[3], 0, 0, 0, 0};
+    auto cpu = program({
+        0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0, [rdi]
+        0xc5,0xfe,0x6f,0x4f,32,    // vmovdqu ymm1, [rdi+32]
+        0x0f,0xae,0x57,64,         // ldmxcsr [rdi+64]
+        0xc5,0xfa,uint8_t(maximum ? 0x5f : 0x5d),0xc9, // vmaxss/vminss xmm1, xmm0, xmm1
+        0xc5,0xfe,0x7f,0x07,
+        0xc5,0xfe,0x7f,0x4f,32,0xcc,
+    });
+    if (guarded) enable_native_instruction_guard(*cpu);
+    enable_scoped_vdivss(*cpu);
+    cpu->write(data, std::bit_cast<Ymm>(left));
+    cpu->write(data+32, std::bit_cast<Ymm>(right));
+    cpu->write(data+64, std::bit_cast<Ymm>(Words{0x1f84}));
+    const auto id = cpu->create({.rip=code,.rdi=data});
+    check(run(*cpu,id).reason == Reason::service, "scalar min/max did not retire");
+    const auto actual = std::bit_cast<Words>(read(*cpu,data+32));
+    if (actual[0] != expected[0]) {
+        std::cerr << (maximum ? "VMAXSS 100,3" : "VMINSS 3,100")
+                  << " returned " << std::bit_cast<float>(actual[0]) << '\n';
+        throw std::runtime_error("scalar min/max low lane");
+    }
+    check(actual == expected && cpu->jump_state(id).mxcsr == 0x1f84 &&
+          read(*cpu,data) == std::bit_cast<Ymm>(left),
+          "scalar min/max merge, upper zeroing, source and sticky MXCSR");
+}
+
 void packed_minps(bool guarded) {
     constexpr uint32_t sign = 0x80000000u, one = 0x3f800000u, two = 0x40000000u;
     constexpr uint32_t qnan = 0x7fc12345u, snan = 0xff800123u;
@@ -4119,6 +4151,8 @@ int main(int argc, char** argv) try {
         packed_float_xmm(guarded);
         packed_float_lanes(guarded);
         packed_minps(guarded);
+        scalar_minmax_rhs_alias(guarded, false);
+        scalar_minmax_rhs_alias(guarded, true);
         scalar_add_divide(guarded);
         scalar_double_distinct(guarded);
         scalar_double_divisor_alias(guarded);

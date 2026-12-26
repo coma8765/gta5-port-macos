@@ -515,7 +515,10 @@ private:
                 if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
                 if ((op[prefix - 1] & 7) == 2) return true; // VSUBSS
                 [[fallthrough]];
-            case 0x5b: case 0x5f: case 0xc2:
+            case 0x5b: case 0xc2:
+                return (op[prefix - 1] & 4) != 0;
+            case 0x5d: case 0x5f: // VMINSS/VMAXSS or VMINPS/VMAXPS YMM
+                if ((op[prefix - 1] & 7) == 2) return true;
                 return (op[prefix - 1] & 4) != 0;
             case 0x58: case 0x59:
                 if ((op[prefix - 1] & 7) == 2) return true; // VADDSS/VMULSS including VEX3

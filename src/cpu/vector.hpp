@@ -315,8 +315,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     }
     const bool scalar_double = map == 1 && pp == 3 && !wide &&
         (opcode == 0x58 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e);
+    // The ordinary FEX differential still models the pinned backend's
+    // destructive SSE min/max. Use the existing scoped scalar mode here.
+    const bool scalar_extrema = scoped_vdivss && (opcode == 0x5d || opcode == 0x5f);
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
-        (opcode == 0x5c || ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
+        (opcode == 0x5c || scalar_extrema ||
+         ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
     const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
         (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
     const bool scalar_fma = map == 2 && pp == 1 && !wide && ((opcode & 0xf9) == 0x99 ||
@@ -786,12 +790,22 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!commit_scalar(lanes.data(), status, original)) return {};
         return {next};
     }
-    // VADDSS/VMULSS m32 or VEX3 register and VSUBSS register or memory take the first operand and lanes 1..3 from
-    // VEX.vvvv. The zero-initialized upper half clears YMMH on commit.
+    // The first scalar operand and lanes 1..3 come from VEX.vvvv.
+    // The zero-initialized upper half clears YMMH on commit.
     if (scalar_binary) {
         uint32_t mxcsr{};
         if (!read(UC_X86_REG_XMM0 + lhs, value) || !read(UC_X86_REG_MXCSR, mxcsr)) return {};
         const auto original = mxcsr;
+        if (scalar_extrema) {
+            // MINSS/MAXSS select bits without rounding or FTZ. Apply DAZ to
+            // both inputs and check only exceptions raised by this operation.
+            prepare_scoped_ss(true, mxcsr, value[0], rhs[0]);
+            uint32_t raised{};
+            value[0] = detail::compare_binary32(value[0], rhs[0], opcode, raised, 0);
+            if (raised & ~(original >> 7)) return {0, {}, "unsupported_scoped_ss_mxcsr"};
+            if (!commit_scalar(value.data(), original | raised, original)) return {};
+            return {next};
+        }
         const bool modes = prepare_scoped_ss(scoped_vdivss, mxcsr, value[0], rhs[0]);
         if (modes && (mxcsr & ~63u) != 0x1f80) return {0, {}, "unsupported_scoped_ss_mxcsr"};
         if (opcode == 0x59) {
