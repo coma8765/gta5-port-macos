@@ -23,12 +23,13 @@ Image image(Address base, Word w, Word h, Address meta = 0) {
 }
 IndexedDrawStep draw(Image texture, Word width, Word height, bool packed,
                      Word tiled_info = 0, Address mask = keys, Word clear = 0,
-                     Word linear_info = 0x8828) {
+                     Word linear_info = 0x8828, Word last_mip = 0) {
     const std::array<Word,28> cx{
         0x318, Word(dest >> 8), 0x390, Word(dest >> 40), 0x31b, 0,
         0x31c, tiled_info ? tiled_info : (packed ? 0x10008024u : linear_info),
         0x31d, 0, 0x31e, packed ? 0x180028u : 0x48u,
-        0x3b0, ((width-1) << 14) | (height-1), 0x3b8, packed || tiled_info ? 0x4dc6c000u : 0x4dc00000u,
+        0x3b0, (last_mip << 28) | ((width-1) << 14) | (height-1),
+        0x3b8, packed || tiled_info ? 0x4dc6c000u : 0x4dc00000u,
         0x325, Word(keys >> 8), 0x3a8, Word(keys >> 40),
         0x31f, Word(mask >> 8), 0x398, Word(mask >> 40), 0x323, clear, 0x324, 0
     };
@@ -273,6 +274,46 @@ void rgba16_dcc_roundtrip() {
     check(result.size() == 2 && result[0].bytes == padded && result[1].bytes == active);
 }
 
+void packed_mip_zero() {
+    constexpr std::size_t tile = 65536, mip = 2*tile;
+    // Materialized keys make the nonzero clear register inactive.
+    const auto step = draw({},256,256,true,0x10040718,keys,0x1e0000,0x8828,8);
+    std::vector<uint8_t> src(6*tile,0x73), meta(1536,0xff);
+    for (std::size_t i=0; i<mip; ++i) src[i] = uint8_t(i ^ (i>>9));
+    // Equation 27 at (8,8) and the first pixel of each other tile.
+    src[mip+4096] = 1;
+    src[mip+tile] = 2;
+    src[mip+2*tile] = 3;
+    src[mip+3*tile] = 4;
+    const std::array memory{Snapshot{dest,src},Snapshot{keys,meta}};
+    const auto target = indexed_target(step,memory);
+    check(target.target && !target.arrayed && target.format == IndexedSurfaceFormat::rg11b10_float);
+    check(target.width == 256 && target.height == 256 && target.pixel_bytes() == 4);
+    check(target.address == dest && target.bytes == src.size() &&
+          target.key_address == keys && target.key_bytes == meta.size());
+    check(target.linear.size() == 4*tile && target.linear[(8*256+8)*4] == 1 &&
+          target.linear[128*4] == 2 && target.linear[128*256*4] == 3 &&
+          target.linear[(128*256+128)*4] == 4);
+    auto rendered = target.linear;
+    rendered[(8*256+8)*4+3] = 0x99;
+    rendered[(128*256+128)*4] = 0x81;
+    auto expected = src;
+    expected[mip+4096+3] = 0x99;
+    expected[mip+3*tile] = 0x81;
+    const auto writes = indexed_writeback(target,rendered);
+    check(writes.size() == 2 && writes[0].address == dest && writes[0].bytes == expected &&
+          writes[1].address == keys && writes[1].bytes == meta && src[mip+3*tile] == 4);
+    reject("invalid_indexed_writeback", [&] { indexed_writeback(target,src); });
+    reject("unsupported_dcc_capture", [&] { indexed_target(draw({},256,256,true,0x10040718),memory); });
+    reject("missing_range", [&] { indexed_target(step,std::span(memory).first(1)); });
+    const std::array truncated{Snapshot{dest,std::span(src).first(4*tile)},memory[1]};
+    reject("missing_range", [&] { indexed_target(step,truncated); });
+    meta.back() = 0;
+    reject("unmaterialized_packed_dcc", [&] { indexed_target(step,memory); });
+    std::ranges::fill(meta,0x10);
+    reject("unmaterialized_packed_dcc", [&] { indexed_target(step,memory); });
+}
+
 void packed_roundtrip() {
     constexpr Word width = 129, height = 128;
     const auto step = draw(image(dest, width, height, keys), width, height, true);
@@ -312,4 +353,5 @@ int main() {
     tiled_bgra_roundtrip();
     rgba16_dcc_roundtrip();
     packed_roundtrip();
+    packed_mip_zero();
 }

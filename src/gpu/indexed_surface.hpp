@@ -8,7 +8,9 @@
 #include "gpu/submission.hpp"
 
 namespace ps5::gpu {
-enum class IndexedSurfaceFormat { bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float };
+enum class IndexedSurfaceFormat {
+    bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float, rg11b10_float
+};
 
 struct IndexedTiledBgraTarget {
     TiledSurface color;
@@ -167,6 +169,22 @@ private:
         detile(native, [&](Word x, Word y) { return guest_surface_offset(layout.color, x, y); });
     }
 
+    // FillTiledMipLayout places level zero after the tail and level one.
+    // Keep both complete planes for alias checks and ordered writeback.
+    IndexedSurface(DccCaptureRanges packed, std::span<const Snapshot> memory)
+        : address(packed.address), width(256), height(256),
+          format(IndexedSurfaceFormat::rg11b10_float), bytes(packed.bytes),
+          key_address(packed.key_address), key_bytes(packed.key_bytes), target(true),
+          tiles(rgba_tiles(address + 2*65536, width, height)) {
+        const auto keys = resource_range(key_address, key_bytes, memory);
+        if (!std::ranges::all_of(keys, [](uint8_t key) { return key == 0xff; }))
+            throw Error{"unmaterialized_packed_dcc", 0, key_address, key_bytes, "resource"};
+        const auto color = resource_range(address, bytes, memory);
+        native.assign(color.begin(), color.end());
+        detile(color.subspan(tiles->address - address),
+               [&](Word x, Word y) { return guest_surface_offset(*tiles, x, y); });
+    }
+
     IndexedSurface(DccLayout layout, std::span<const Snapshot> memory)
         : address(layout.address), width(layout.width), height(layout.height),
           format(IndexedSurfaceFormat::rgb10a2_unorm), bytes(layout.bytes),
@@ -204,6 +222,7 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
         return {linear_bgra_target_from_cx(get, slot), memory};
     if (info == 0x8828 || info == 0xa828) return {indexed_tiled_bgra_target_from_cx(get, slot), memory};
     if (info == 0x10008024) return {dcc_target_layout_from_cx(get, slot), memory};
+    if (info == 0x10040718) return {dcc_capture_ranges(get, slot), memory};
     if (info == 0x10040730) return {rgba16_dcc_target_from_cx(get, slot), memory};
     throw Error{"unsupported_indexed_target", 0};
 } catch (Error& e) {
@@ -254,7 +273,7 @@ inline std::vector<Resource> indexed_writeback(const IndexedSurface& target, std
         return out;
     }
     auto data = target.native;
-    write_guest_surface(*target.tiles, linear, data);
+    write_guest_surface(*target.tiles, linear, std::span(data).subspan(target.tiles->address - target.address));
     if (!target.dcc) {
         out.push_back({target.address, std::move(data)});
         if (target.key_bytes) {

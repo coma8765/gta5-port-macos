@@ -975,6 +975,18 @@ int main() try {
         arrays.commit();
         verify(slab,chain);
         verify(keys,codes);
+        {
+            auto layer = std::span(chain).first(6*tile);
+            auto active = std::span(codes).first(layer.size()/256);
+            ScopedWriteSet truncated(*engine,mappings,capture,desc,&combined);
+            rejected("invalid_scoped_mip_array", [&] { truncated.stage_mip_array(slab,layer,keys,active); });
+            ScopedWriteSet single(*engine,mappings,capture,desc,&combined);
+            single.stage_mip_array(slab,layer,keys,active,true);
+            check(single.bytes() == layer.size()+active.size());
+            single.commit();
+            verify(slab,chain);
+            verify(keys,codes);
+        }
         std::copy(chain.begin(),chain.end(),block.begin());
         const gpu::VolumeClearTarget target{{slab,bytes},{keys,bytes/256}};
         {

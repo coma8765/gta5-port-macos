@@ -10,6 +10,7 @@ struct IndexedAttachment {
     BufferRange color, keys;
     Word width, height;
     bool linear_rg16;
+    bool packed_mip{};
     size_t rgba16_keys{}; // Active keys, excluding any captured page padding.
 };
 
@@ -25,11 +26,14 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
         const bool rg16 = info == 0x40714;
         const auto layout = rg16 ? linear_rg16_target_from_cx(get) : linear_bgra_target_from_cx(get);
         out = {{layout.address, layout.bytes}, {}, layout.width, layout.height, rg16};
+    } else if (info == 0x10040718) {
+        const auto planes = dcc_capture_ranges(get,0);
+        out = {{planes.address,planes.bytes},{planes.key_address,planes.key_bytes},256,256,false,true};
     } else if (info == 0x10040730) {
         const auto layout = rgba16_dcc_target_from_cx(get);
         const auto extent = memory.empty() ? layout.key_bytes : rgba16_dcc_key_extent(layout,memory);
         out = {{layout.color.address,layout.color.size},{layout.key_address,extent},
-               layout.color.width,layout.color.height,false,layout.key_bytes};
+               layout.color.width,layout.color.height,false,false,layout.key_bytes};
     } else {
         // DccLayout checks the color and metadata extents, including overlap.
         const auto layout = dcc_target_layout_from_cx(get);

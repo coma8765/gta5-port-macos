@@ -268,13 +268,13 @@ public:
             append(address + off, data.subspan(off, chunk), false, true);
         }
     }
-    // The indexed array validator proves a complete six-layer R64KBX
+    // The indexed attachment or array validator proves a complete R64KBX
     // chain. Stage its resolved color and uncompressed keys together.
     // This allowance is separate from ordinary writes and display planes.
     void stage_mip_array(uint64_t address, std::span<const uint8_t> data,
-                         uint64_t keys, std::span<const uint8_t> codes) {
+                         uint64_t keys, std::span<const uint8_t> codes, bool single_layer = false) {
         begin();
-        constexpr size_t chain = 6 * 6 * 65536;
+        const size_t chain = (single_layer ? 1 : 6) * 6 * 65536;
         if (data.size() != chain || address % 65536 || codes.size() != chain/256 ||
             keys % 4096 || !std::ranges::all_of(codes, [](uint8_t v){ return v == 0xff; }) ||
             chain + codes.size() > (8u << 20) - mip_bytes)

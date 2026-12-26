@@ -70,7 +70,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     std::set<Address> labels;
     std::set<Address> single_mapping;
     std::map<Address,Address> mip_arrays;
-    std::set<Address> mip_keys;
+    std::set<Address> mip_keys, mip_targets;
     std::map<Address,size_t> rgba16_keys;
     std::map<Address,size_t> outputs;
     auto output = [&](Address address, size_t bytes) {
@@ -176,6 +176,12 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             output(shape.color.address,shape.color.bytes);
             if (shape.linear_rg16) single_mapping.insert(shape.color.address);
             if (shape.keys.bytes) output(shape.keys.address,shape.keys.bytes);
+            if (shape.packed_mip) {
+                const auto [it,inserted] = mip_arrays.emplace(shape.color.address,shape.keys.address);
+                if (inserted) require(mip_keys.insert(shape.keys.address).second);
+                else require(it->second == shape.keys.address);
+                mip_targets.insert(shape.color.address);
+            }
             if (shape.rgba16_keys) {
                 const auto [it, inserted] = rgba16_keys.emplace(shape.keys.address,shape.rgba16_keys);
                 require(inserted || it->second == shape.rgba16_keys);
@@ -340,7 +346,17 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         if (auto array = mip_arrays.find(write.address); array != mip_arrays.end()) {
             auto keys = std::ranges::find(writes,array->second,&gpu::Resource::address);
             require(keys != writes.end());
-            journal.stage_mip_array(write.address,write.bytes,keys->address,keys->bytes);
+            const bool single = mip_targets.contains(write.address);
+            if (single) {
+                // Mip-zero rendering cannot publish changes to the tail or
+                // level one, nor reinterpret unresolved compression keys.
+                constexpr size_t prefix = 2*65536;
+                require(write.bytes.size() == 6*65536 &&
+                        std::ranges::equal(std::span(write.bytes).first(prefix),
+                                           gpu::resource_range(write.address,prefix,memory)) &&
+                        std::ranges::equal(keys->bytes,gpu::resource_range(keys->address,1536,memory)));
+            }
+            journal.stage_mip_array(write.address,write.bytes,keys->address,keys->bytes,single);
             continue;
         }
         if (compute_images.contains(write.address)) {

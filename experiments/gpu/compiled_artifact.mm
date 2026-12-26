@@ -3021,6 +3021,7 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     case IndexedSurfaceFormat::rgb10a2_unorm: format = MTLPixelFormatRGB10A2Unorm; break;
     case IndexedSurfaceFormat::rgba8_unorm: format = MTLPixelFormatRGBA8Unorm; break;
     case IndexedSurfaceFormat::bgra8_srgb: format = MTLPixelFormatBGRA8Unorm_sRGB; break;
+    case IndexedSurfaceFormat::rg11b10_float: format = MTLPixelFormatRG11B10Float; break;
     case IndexedSurfaceFormat::rgba16_float: format = MTLPixelFormatRGBA16Float; break;
     case IndexedSurfaceFormat::rg16_float: format = MTLPixelFormatRG16Float; break;
     }
@@ -3353,7 +3354,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         // Distinguish an alpha-only change or clear from varied RGB.
         std::set<uint64_t> colors;
         const uint64_t mask = target.format == IndexedSurfaceFormat::rgba16_float ? 0xffffffffffffull :
-            target.format == IndexedSurfaceFormat::rg16_float ? UINT32_MAX :
+            (target.format == IndexedSurfaceFormat::rg16_float ||
+             target.format == IndexedSurfaceFormat::rg11b10_float) ? UINT32_MAX :
             target.format == IndexedSurfaceFormat::bgra8_unorm ? 0xffffff : 0x3fffffff;
         for (size_t i=0; i<pixels.size() && colors.size()<256; i+=stride) {
             uint64_t value = 0;

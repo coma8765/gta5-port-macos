@@ -19,7 +19,7 @@ void check(bool ok) {
 }
 
 Context target(Word info, Word width, Word height) {
-    const bool dcc = info == 0x10008024 || info == 0x10040730;
+    const bool dcc = info == 0x10008024 || info == 0x10040730 || info == 0x10040718;
     return {{0x318,Word(color >> 8)}, {0x390,Word(color >> 40)},
             {0x31b,0}, {0x31c,info}, {0x31d,0}, {0x31e,dcc ? 0x180028u : 0x48u},
             {0x3b0,((width-1) << 14) | (height-1)}, {0x3b8,dcc ? 0x4dc6c000u : 0x4dc00000u},
@@ -103,6 +103,13 @@ void dense() {
 }
 
 void packed() {
+    auto mip = target(0x10040718,256,256);
+    mip[0x3b0] |= 8u<<28;
+    const auto plane = indexed_attachment(draw(mip));
+    check(plane.packed_mip && !plane.rgba16_keys && plane.color.address == color &&
+          plane.color.bytes == 6*65536 && plane.keys.address == keys && plane.keys.bytes == 1536);
+    reject(draw(mip,color+65536),"indexed_index_alias");
+    reject(draw(mip,keys+1534),"indexed_index_alias");
     const auto cx = target(0x10008024,513,129);
     const auto step = draw(cx);
     const auto layout = indexed_attachment(step);
