@@ -310,7 +310,7 @@ void mesh_groups() {
         std::vector<Word> sh{0xc0197600,0x8b,(11u<<19)|48u,
             0x80000,8u<<16,20,0x4022c,0x81000,16u<<16,1,0x4dfac,
             0x82000,16u<<16,1,0x4dfac,0x83000,16u<<16,1,0x4dfac,
-            0x84000,16u<<16,1,0x4dfac,0x85000,0,0x86000,0};
+            0x84000,16u<<16,1,0x4dfac,0x85000,0,0x86000,0,0xc0027600,0xc8,0x4556,0};
         auto d = step(0x82,sh);
         d.indices = IndexedPacket{17,22,0x70000,0x70000,3,0,3,2,6,1};
         auto users = merged_mesh_users(d);
@@ -328,19 +328,107 @@ void mesh_groups() {
             loads.insert(loads.end(),{0xf400100f,0xfa000000u|n,0xbf8cc07f,0x876a9f40,
                 0x8f6a846a,0xf408130e,0xd4000000,0xbf8cc07f});
         loads.push_back(0xbf810000);
-        std::array<Word,5> selectors{64,1,32,99,1};
-        std::array<Word,8> table{0x87000,64<<16,2,0x5204,0x88000,16<<16,1,0x5204};
+        std::array<Word,5> selectors{64,96,32,99,1};
+        std::array<Word,8> table{0x87000,64<<16,2,0x5204,0x88000,8<<16,2,0x5204};
         memory.push_back({0x85000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}});
         memory.push_back({0x86000,{reinterpret_cast<const uint8_t*>(selectors.data()),sizeof(selectors)}});
         memory.push_back({0x87000,vertex});
         memory.push_back({0x88000,constants});
+        // EXECZ joins the hidden table loads without executing the
+        // four selector chains on the fall-through side.
+        loads[loads.size()-1]=0xbf8cc07f;
+        loads.insert(loads.begin(),0xbf880000 | Word(loads.size()-1));
+        loads.insert(loads.end(),{0xf40c0200,0xfa000000,0xf4080400,0xfa000020,0xbf810000});
+        std::array<Word,12> hidden{0x89000,16<<16,1,0x4dfac,0x8a000,16<<16,1,0x4dfac,
+                                   0x8b000,16<<16,1,0x4dfac};
+        memory.insert(memory.begin()+2,{0x100010000ull,
+            {reinterpret_cast<const uint8_t*>(hidden.data()),sizeof(hidden)}});
+        auto hidden_budget=bound.remaining;
+        check(indexed_mesh_hidden(loads,users.words,memory,hidden_budget)==hidden &&
+              hidden_budget==bound.remaining-48);
         std::vector<Snapshot> physical;
         auto budget = bound.remaining;
         auto select = [&]{return indexed_mesh_selected(loads,users.words,memory,physical,budget);};
         const auto selected = select();
-        check(selected.size()==4 && selected[0].bytes.size()==128 && selected[1].bytes.size()==16 &&
+        check(selected.size()==4 && selected[0].bytes.size()==128 && selected[1].bytes.size()==128 &&
               selected[2].bytes.data()==vertex.data() && selected[3].bytes.data()==constants.data() &&
-              physical.size()==6 && budget==bound.remaining-4*20-2*(128+16));
+              physical.size()==6 && budget==bound.remaining-4*20-3*128-16);
+        for (Word a : {0x89000u,0x8a000u,0x8b000u}) memory.push_back({a,constants});
+        CompiledModule m{};
+        m.stage = CompiledStage::mesh;
+        m.guest_entry = 0x455600;
+        m.physical_addresses = true;
+        m.physical_address_abi = 1;
+        m.runtime_abi = 14;
+        m.specialization = {{8237,0},{8238,UINT32_MAX}};
+        m.memory_offset_dword = 30;
+        m.shader_data_dwords = 34;
+        using Role = CompiledBindingRole;
+        auto binding = [&](Word slot, Role role, Word count) {
+            auto& b = m.bindings.emplace_back();
+            b.binding = slot;
+            b.kind = CompiledBindingKind::storage_buffer;
+            b.role = role;
+            b.count = count;
+        };
+        binding(0,Role::guest_buffers,13);
+        binding(59,Role::bda_page_table,1);
+        binding(60,Role::fault_buffer,1);
+        binding(61,Role::flattened_srt,1);
+        binding(62,Role::shader_data,1);
+        auto& storage=m.bindings[0];
+        storage.buffer_written.resize(13);
+        storage.buffer_atomic.resize(13);
+        storage.buffer_extent={4,8,12,16,12,12,4,16,8,8,8,8,4};
+        storage.buffer_read_bound={0,8,12,16,0,0,4,0,0,0,8,8,4};
+        storage.guest_descriptor={
+            0x70000,0,8,0x31016fac,0x83000,16<<16,1,0,0x82000,16<<16,1,0,
+            0x84000,16<<16,1,0,0x87000,64<<16,2,0x4dfac,0,0,0,0,
+            0x81000,16<<16,1,0,0x87000,64<<16,2,0x4dfac,0x80000,8<<16,20,0x4022c,
+            0,0,0,0,0x8a000,16<<16,1,0,0x8b000,16<<16,1,0,0x89000,16<<16,1,0};
+        auto& flat=m.bindings[3].guest_descriptor;
+        flat={64,0,32,0,0x8a000,16<<16,1,0x4dfac,0x8b000,16<<16,1,0x4dfac,
+              0x89000,16<<16,1,0x4dfac};
+        auto& spill=m.bindings[4].guest_descriptor;
+        for (Word i=0; i<32; ++i) if (i<2 || i>=4) {
+            m.shader_data_user_words.push_back(i);
+            spill.push_back(users.words[i]);
+        }
+        spill.resize(34);
+        std::vector<bool> active(13,true), flat_active(16,true);
+        active[5]=active[9]=flat_active[1]=flat_active[3]=false;
+        auto bind = [&] { return indexed_mesh_resources(m,d,loads,memory,active,flat_active); };
+        const auto result=bind();
+        check(result.buffers.size()==13 && result.buffers[0].data()==indices.data() &&
+              result.buffers[4].size()==128 && result.buffers[7].size()==128 &&
+              result.buffers[5].empty() && result.buffers[9].empty() &&
+              result.buffers[12].size()==16 && result.physical.size()==6);
+        auto deny_binding = [&](std::string_view reason) {
+            try { (void)bind(); check(false); }
+            catch (const Error& e) { check(reason==e.reason && e.offset==d.indices.draw_offset); }
+        };
+        active[5]=true;
+        deny_binding("invalid_mesh_selectors");
+        active[5]=false;
+        storage.guest_descriptor[20]=1;
+        deny_binding("invalid_mesh_activity");
+        storage.guest_descriptor[20]=0;
+        spill.back()=1;
+        deny_binding("unsupported_indexed_memory_offset");
+        spill.back()=0;
+        flat[11]=0;
+        deny_binding("invalid_mesh_hidden_descriptor");
+        flat[11]=0x4dfac;
+        storage.buffer_atomic[12]=true;
+        deny_binding("indexed_storage_write");
+        storage.buffer_atomic[12]=false;
+        ++storage.guest_descriptor[48];
+        deny_binding("indexed_descriptor_mismatch");
+        --storage.guest_descriptor[48];
+        memory.pop_back();
+        deny_binding("missing_range");
+        memory.pop_back();
+        memory.pop_back();
         auto deny_selected = [&](std::string_view reason) {
             try { (void)select(); check(false); }
             catch (const Error& e) { check(reason==e.reason); }
