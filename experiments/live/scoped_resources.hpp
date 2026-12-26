@@ -297,6 +297,12 @@ class Snapshotter {
         return gpu::indexed_data_control(control) || control == 0x91b00f2e;
     }
 
+    void sampled_plane(Address address, size_t bytes) {
+        // Split linear planes must meet the offscreen journal alignment.
+        const bool aligned = !(address % 65536) && !(bytes % 65536);
+        fetch(address,bytes,aligned ? Source::color_plane : Source::mapping);
+    }
+
     void data_image(std::span<const Word,8> d) {
         gpu::BufferRange color{}, keys{};
         try {
@@ -312,9 +318,8 @@ class Snapshotter {
             return missing((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),4);
         }
         if (keys.bytes) fetch(keys.address,keys.bytes);
-        // Split linear planes must meet the offscreen journal alignment.
-        const bool aligned = !(color.address % 65536) && !(color.bytes % 65536);
-        fetch(color.address,color.bytes,d[3] == 0x90000f2e && !aligned ? Source::mapping : Source::color_plane);
+        if (d[3] == 0x90000f2e) sampled_plane(color.address,color.bytes);
+        else fetch(color.address,color.bytes,Source::color_plane);
     }
 
     void linear_image(Words image) {
@@ -591,7 +596,7 @@ class Snapshotter {
                             ? gpu::linear_r32_image(*d) : gpu::linear_r8_image(*d);
                     }
                     catch (const gpu::Error&) { missing((pointer(*d) << 8) & 0xffffffffffffull,4); }
-                    if (layout) fetch(layout->address, layout->bytes);
+                    if (layout) sampled_plane(layout->address,layout->bytes);
                 }
             }
             if (it != pixel_layouts.end()) {
