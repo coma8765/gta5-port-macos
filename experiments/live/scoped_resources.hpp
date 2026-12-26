@@ -16,6 +16,7 @@
 #include "gpu/indexed_unorm_array.hpp"
 #include "gpu/indexed_small_texture.hpp"
 #include "gpu/indexed_data_image.hpp"
+#include "gpu/indexed_z16.hpp"
 #include "gpu/indexed_r16_mip.hpp"
 #include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
@@ -379,6 +380,14 @@ class Snapshotter {
     }
 
     void storage_image(Words image) {
+        if (image[3]==0xa0000f2e && ((image[1]>>20)&511)==56)
+            return bgra_volume(image.first<8>());
+        if (image[3]==0xd1800204 && ((image[1]>>20)&511)==7) {
+            std::optional<gpu::IndexedZ16> z;
+            try { z.emplace(gpu::indexed_z16(image.first<8>())); }
+            catch (const gpu::Error&) { return missing((pointer(image)<<8) & 0xffffffffffffull,4); }
+            return sampled_plane(z->address,z->bytes);
+        }
         if (gpu::indexed_unorm_array_control(image[3])) {
             gpu::IndexedUnormArrayLayout layout;
             try { layout = gpu::indexed_unorm_array_layout(image); }
@@ -499,6 +508,13 @@ class Snapshotter {
         const auto format = (image[1] >> 20) & 511;
         if ((format == 71 || format == 77) && (image[6] || image[7]))
             return float_planes(image);
+        if ((format==23 && image[3]==0x91b0022c) || (format==1 && image[3]==0x91b00204)) {
+            gpu::DccCaptureRanges planes;
+            try { planes = format==23 ? gpu::rg16_dcc_sample_ranges(image) : gpu::r8_dcc_sample_ranges(image); }
+            catch (const gpu::Error&) { return missing((pointer(image)<<8) & 0xffffffffffffull,4); }
+            fetch(planes.key_address,planes.key_bytes);
+            return sampled_plane(planes.address,planes.bytes);
+        }
         std::optional<gpu::DccLayout> packed;
         std::optional<gpu::TiledSurface> plain;
         try {
@@ -622,7 +638,7 @@ class Snapshotter {
         else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
         else if (d[3] == 0x90000fac) linear_image(d);
         else if (d[3] == 0xa1b00204 || d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
-        else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c) sampled_tiles(d);
+        else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c || (d[3] == 0x91b00204 && ((d[1]>>20)&511)==1)) sampled_tiles(d);
     }
 
     // The declared EUD pointer is relative to the stage user bank. Copy its
@@ -918,7 +934,7 @@ class Snapshotter {
                         direct_vertex_float4 = true;
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = image_words();
-                           image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
+                           image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c || (d[3] == 0x91b00204 && ((d[1]>>20)&511)==1))) {
                     sampled_tiles(*image);
                 }
             }

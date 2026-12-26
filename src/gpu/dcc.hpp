@@ -83,6 +83,22 @@ inline DccCaptureRanges r8_dcc_planes(Address base, Address keys, Word width, Wo
     return {base,bytes,keys,key_bytes};
 }
 
+// Format 23 stores two UNORM16 components in the same four-byte
+// R64KBX blocks and DCC pages as RGBA8.
+inline DccCaptureRanges rg16_dcc_sample_ranges(std::span<const Word,8> d) {
+    if ((d[1]&~0xc00000ffu)!=(23u<<20) || (d[2]&~0x0fffcfffu) ||
+        d[3]!=0x91b0022c || d[4] || d[5]!=0x700000 || (d[6]&0xffffff)!=0x6b0000)
+        throw Error{"unsupported_rg16_dcc_sample",0};
+    const auto color = rgba_tiles((Address(d[0])<<8) | (Address(d[1]&255)<<40),
+        1 + (d[1]>>30) + ((d[2]&4095)<<2),1 + (d[2]>>14));
+    const Address keys = (Address(d[7])<<16) | (Address(d[6]>>24)<<8);
+    const auto bytes = dcc_key_count(color);
+    check_resource_range(keys,bytes);
+    if (!keys || (keys < color.address+color.size && color.address < keys+bytes))
+        throw Error{"invalid_dcc_range",0,keys,bytes,"resource"};
+    return {color.address,color.size,keys,bytes};
+}
+
 inline DccCaptureRanges r8_dcc_sample_ranges(std::span<const Word,8> d) {
     if ((d[1] & ~0xc00000ffu) != (1u<<20) || (d[2] & ~0x0fffcfffu) ||
         d[3] != 0x91b00204 || d[4] || d[5] != 0x700000 || (d[6] & 0xffffff) != 0x2b0000)

@@ -162,6 +162,11 @@ int main() {
     const auto linear = image(65,3,56,0x90000f2e);
     exercise(linear,IndexedDataFormat::bgra8_unorm,4,3*512);
     check(indexed_data_image(linear).offset(1,2) == 1028);
+    const auto bytes = image(65,33,14,0x9050022c);
+    exercise(bytes,IndexedDataFormat::rg8_unorm,2,16384);
+    const auto rg8 = indexed_data_image(bytes);
+    check(rg8.offset(63,31)==4094 && rg8.offset(64,0)==4096 &&
+          rg8.offset(0,32)==8192 && rg8.offset(64,32)==12288);
     const auto pair = image(128,32,23,0x9050022c);
     exercise(pair,IndexedDataFormat::rg16_unorm,4,16384);
     exercise(image(33,33,23,0x9050022c),IndexedDataFormat::rg16_unorm,4,16384);

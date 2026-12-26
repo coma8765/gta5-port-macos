@@ -20,6 +20,7 @@
 #include "gpu/indexed_r16_mip.hpp"
 #include "gpu/indexed_bgra.hpp"
 #include "gpu/indexed_data_image.hpp"
+#include "gpu/indexed_z16.hpp"
 #include "gpu/indexed_unorm_array.hpp"
 #include "gpu/indexed_small_texture.hpp"
 #include "gpu/indexed_stage_resources.hpp"
@@ -3193,6 +3194,11 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         const auto a = indexed_small_texture(d,memory);
         return sampled(MTLPixelFormatR8Unorm,a.width,a.height,1,a.width,a.linear.size(),a.linear);
     }
+    if (d[3]==0xd1800204 && ((d[1]>>20)&511)==7) {
+        const auto view = indexed_z16(d);
+        const auto data = view.linear(resource_range(view.address,view.bytes,memory));
+        return sampled(MTLPixelFormatR16Unorm,view.width,view.height,1,view.width*2,data.size(),data);
+    }
     if (indexed_unorm_array_control(d[3])) {
         const auto a = indexed_unorm_array(d,memory);
         const auto format = a.texel_bytes == 4 ? MTLPixelFormatBGRA8Unorm :
@@ -3218,6 +3224,7 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         const auto data = image.detile(resource_range(image.address,image.bytes,memory));
         const auto format = image.format == IndexedDataFormat::r8_uint ? MTLPixelFormatR8Uint :
             image.format == IndexedDataFormat::r16_unorm ? MTLPixelFormatR16Unorm :
+            image.format == IndexedDataFormat::rg8_unorm ? MTLPixelFormatRG8Unorm :
             image.format == IndexedDataFormat::rg16_unorm ? MTLPixelFormatRG16Unorm :
             image.format == IndexedDataFormat::r32_float ? MTLPixelFormatR32Float : MTLPixelFormatBGRA8Unorm;
         return sampled(format,image.width,image.height,1,image.width*image.texel_bytes,data.size(),data);

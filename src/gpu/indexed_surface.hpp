@@ -134,10 +134,10 @@ private:
     // The three UNORM/sRGB targets use the same four-byte R_X equation.
     // Keep their native channel order for upload, including BGRA and sRGB.
     IndexedSurface(DccCaptureRanges ranges, Word dims, IndexedSurfaceFormat kind,
-                   std::optional<Word> clear_word, std::span<const Snapshot> memory)
+                   std::optional<Word> clear_word, std::span<const Snapshot> memory, bool render_target = true)
         : address(ranges.address), width(1 + (dims >> 14)), height(1 + (dims & 16383)),
           format(kind), bytes(ranges.bytes), key_address(ranges.key_address),
-          key_bytes(ranges.key_bytes), target(true), tiles(rgba_tiles(address,width,height)) {
+          key_bytes(ranges.key_bytes), target(render_target), tiles(rgba_tiles(address,width,height)) {
         const auto keys = resource_range(key_address,key_bytes,memory);
         const auto key = keys.front();
         if (!std::ranges::all_of(keys,[key](uint8_t k) { return k == key; }))
@@ -296,6 +296,11 @@ inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const
     }
     if (d[3] == 0x91b00fac) return {dcc_sampled_layout(d), memory};
     if (const auto view = standard_256_view(d)) return {*view, memory};
+    if (d[3] == 0x91b0022c && format == 23) {
+        const auto ranges = rg16_dcc_sample_ranges(d);
+        const Word dims = (((d[1]>>30) + ((d[2]&4095)<<2))<<14) | (d[2]>>14);
+        return {ranges,dims,IndexedSurfaceFormat::rg16_unorm,std::nullopt,memory,false};
+    }
     if (d[3] == 0x91b0022c) return {tiled_image_geometry(d, TiledFormatPolicy::compiled), memory};
     if ((d[1] & ~0xc00000ffu) != (56u << 20) || (d[2] & ~0x0fffcfffu) ||
         d[3] != 0x90900f2e || d[4] || d[5] != 0x700000 || d[6] || d[7])

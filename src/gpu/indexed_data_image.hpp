@@ -5,11 +5,11 @@
 #include <cstring>
 
 namespace ps5::gpu {
-enum class IndexedDataFormat { r16_unorm, bgra8_unorm, r32_float, rg16_unorm, r8_uint };
+enum class IndexedDataFormat { r16_unorm, bgra8_unorm, r32_float, rg16_unorm, r8_uint, rg8_unorm };
 
 inline constexpr Word indexed_data_texel_bytes(IndexedDataFormat format) {
     if (format == IndexedDataFormat::r8_uint) return 1;
-    return format == IndexedDataFormat::r16_unorm ? 2 : 4;
+    return format == IndexedDataFormat::r16_unorm || format == IndexedDataFormat::rg8_unorm ? 2 : 4;
 }
 
 inline bool indexed_data_control(Word control) {
@@ -36,11 +36,15 @@ struct IndexedDataImage {
         // AnyPS5 7251c7a8 TextureDetile.comp standardOffset + standard64Extra.
         // In a 256x128 two-byte block, x0..2 and y0..2 select an 8x8 cell
         // texel. Byte bits 7..15 alternate x3,y3 through x7.
-        const auto block = size_t(y/128)*((width+255)/256) + x/256;
+        const bool small = format == IndexedDataFormat::rg8_unorm;
+        const Word tw = small ? 64 : 256, th = tw/2;
+        const auto block = size_t(y/th)*((width+tw-1)/tw) + x/tw;
+        x %= tw;
+        y %= th;
         Word within = (x&7)*2 + (y&7)*16;
         for (Word i = 0; i < 5; ++i) within |= ((x >> (3+i)) & 1) << (7+2*i);
         for (Word i = 0; i < 4; ++i) within |= ((y >> (3+i)) & 1) << (8+2*i);
-        return block*65536 + within;
+        return block*tw*th*2 + within;
     }
 
     std::vector<uint8_t> detile(std::span<const uint8_t> raw) const {
@@ -78,6 +82,9 @@ inline IndexedDataImage indexed_data_image(std::span<const Word,8> d) {
     } else if (d[3] == 0x90900204 && raw == (7u << 20) && !(base%65536)) {
         format = IndexedDataFormat::r16_unorm;
         bytes = size_t((width+255)/256)*((height+127)/128)*65536;
+    } else if (d[3] == 0x9050022c && raw == (14u << 20) && !(base%4096)) {
+        format = IndexedDataFormat::rg8_unorm;
+        bytes = size_t((width+63)/64)*((height+31)/32)*4096;
     } else if (d[3] == 0x9050022c && raw == (23u << 20) && !(base%4096)) {
         format = IndexedDataFormat::rg16_unorm;
         bytes = size_t((width+31)/32)*((height+31)/32)*4096;
