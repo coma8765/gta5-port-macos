@@ -133,6 +133,9 @@ int main() try {
     std::vector<uint32_t> chain(draw.begin(),draw.end());
     chain.insert(chain.end(),{0xc00c3f00,1,0,0,0,0,0,0,0x2000,0,12,0,0,0,0xc0021018,1,0,0});
     check(offscreen_indexed(chain));
+    auto compute_root = chain;
+    std::ranges::copy(dispatch,compute_root.begin());
+    check(offscreen_indexed(compute_root));
     chain[15] = 0;
     check(!offscreen_indexed(chain));
     std::vector<uint32_t> direct{0xc0021018,1,0,0};
@@ -388,6 +391,70 @@ int main() try {
     check(final[size]==0x84 && final[label-base]==10);
     engine->read(screen,readback);
     check(readback == surface.bytes);
+
+    // Two different offscreen targets. The child inherits the root's format,
+    // changes only the address and dimensions, then publishes a timestamp.
+    constexpr uint32_t child = base+0x8000, target = base+0x9000, child_cx = cx+0x100;
+    auto chained = [&](bool acquire, bool alias, bool stale) {
+        auto source = c;
+        std::memcpy(source.resources[0].bytes.data(),rg.data(),sizeof(rg));
+        const auto destination = alias ? child : target;
+        auto add_words = [&](uint32_t address, const auto& data) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+            source.resources.push_back({address,{bytes,bytes+data.size()*4}});
+        };
+        add_words(child_cx,std::array<uint32_t,4>{0x318,destination>>8,0x3b0,63u<<14});
+        std::vector<uint32_t> body{0xc0039f00,child_cx,0,0x80000000,2,
+                                   0xc0227600,0xc,37};
+        body.resize(5+36); // Complete SET_SH_REG, making the child exactly one 256-byte row.
+        body.insert(body.end(),w.begin()+8,w.begin()+23);
+        body.insert(body.end(),{0xc0064900,0x528,0x60000000,label,0,0,0,0});
+        check(body.size()==64);
+        add_words(child,body);
+        if (!alias) source.resources.push_back({target,std::vector<uint8_t>(256,0x51)});
+        auto& root = source.commands.words;
+        root.resize(23);
+        if (acquire) root.insert(root.end(),w.begin()+23,w.end()-11); // scratch and acquire
+        root.insert(root.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,uint32_t(body.size()),0,0,0,0xffffffff}); // unreachable suffix
+        engine->write(base,{reinterpret_cast<const uint8_t*>(root.data()),root.size()*4});
+        std::vector<gpu::Snapshot> inputs;
+        for (const auto& r : source.resources) {
+            engine->write(r.address,r.bytes);
+            inputs.push_back({r.address,r.bytes});
+        }
+        const auto submitted = gpu::plan_indexed_segments({root,inputs},base,gpu::IndexedTailPolicy::uma);
+        check(submitted.segments.size()==2 && submitted.segments.back().address==child && submitted.draws==2);
+        const std::array outputs{gpu::Resource{image,std::vector<uint8_t>(size,0x63)},
+                                 gpu::Resource{destination,std::vector<uint8_t>(256,0x96)}};
+        ScopedQueueRegisters state;
+        if (stale) engine->write(child+7*4,std::array<uint8_t,1>{38});
+        auto prior = snapshot();
+        auto retire = [&] {
+            return commit_scoped_offscreen(*engine,mappings,vm,state,source,submitted.segments.front().queue,
+                outputs,programs,descriptor,[]{return uint64_t{0x1122334455667788};},
+                nullptr,{},nullptr,&submitted);
+        };
+        if (!acquire || alias || stale) {
+            try { (void)retire(); }
+            catch (const std::runtime_error& e) {
+                check(std::string_view(e.what()) == (stale ? "stale_scoped_offscreen_snapshot" : invalid));
+                check(snapshot()==prior && !state.vertex_present[0] && !state.pixel_present[0]);
+                return;
+            }
+            throw std::runtime_error("accepted invalid offscreen child");
+        }
+        const auto result = retire();
+        check(result.acquires==1 && result.releases==2 && !result.interrupt && !result.blank_flip);
+        prior[scratch-base] = 1;
+        check(state.vertex_present[0] && state.vertex[0]==7 && state.pixel_present[0] && state.pixel[0]==37);
+        for (const auto& r : outputs) std::ranges::copy(r.bytes,prior.begin()+(r.address-base));
+        std::ranges::copy(timestamp,prior.begin()+(label-base));
+        check(snapshot()==prior);
+    };
+    chained(true,false,true);
+    chained(true,true,false);
+    chained(false,false,false);
+    chained(true,false,false);
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

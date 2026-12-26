@@ -27,26 +27,83 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     IndexedExecution out;
     std::vector<Snapshot> memory;
     for (const auto& resource : input.resources) memory.push_back({resource.address,resource.bytes});
+    // A chain replaces the rest of each parent DCB. Keep the original
+    // steps (and their physical offsets), with one logical issue order.
+    struct Located {
+        Address segment;
+        const decltype(queue.steps)::value_type* step;
+    };
+    std::vector<Located> chain;
+    const bool chained = plan && plan->segments.size() > 1;
+    auto overlaps = [](Address a, size_t n, Address b, size_t m) {
+        return a < b ? b-a < n : a-b < m;
+    };
+    auto command_alias = [&](Address a, size_t n) {
+        if (!chained) return overlaps(a,n,input.commands.address,input.commands.words.size()*4);
+        return std::ranges::any_of(plan->segments,[&](const auto& s) {
+            return overlaps(a,n,s.address,s.words*4);
+        });
+    };
+    if (chained) {
+        const auto& root = plan->segments.front();
+        if (&root.queue != &queue || root.address != input.commands.address ||
+            root.words != input.commands.words.size() || plan->wait || plan->flip ||
+            plan->existing_display || plan->before_flip || !plan->copies.empty() ||
+            !plan->guard_inputs.empty() || !plan->depth_entries.empty() ||
+            plan->skipped_context_pairs || !plan->draws)
+            throw Error{"unsupported_indexed_offscreen_chain",0};
+        size_t consumed = 0;
+        for (const auto& s : plan->segments) {
+            if (!s.consumed || s.consumed > s.words || s.offset != consumed ||
+                s.words > max_submission_words-consumed || s.queue.skipped_context_pairs)
+                throw Error{"invalid_indexed_segment",s.offset};
+            consumed += s.consumed;
+            for (const auto& step : s.queue.steps) {
+                if (auto grid = std::get_if<GridStep>(&step); grid && !dispatch)
+                    throw Error{"missing_indexed_grid_proof",grid->offset};
+                chain.push_back({s.address,&step});
+            }
+        }
+        std::erase_if(memory,[&](const Snapshot& r) { return command_alias(r.address,r.data.size()); });
+    }
+    const auto count = chained ? chain.size() : queue.steps.size();
+    auto locate = [&](size_t i) {
+        return chained ? chain[i] : Located{input.commands.address,&queue.steps[i]};
+    };
     // Release labels belong to the submitter. Hide them from all passes,
     // including indirect table resolution, until label execution is modeled.
-    for (const auto& step : queue.steps) {
-        const auto* sync = std::get_if<SyncStep>(&step);
+    for (size_t i=0; i<count; ++i) {
+        const auto* sync = std::get_if<SyncStep>(locate(i).step);
         if (!sync || sync->kind != SyncStep::release || sync->mask != UINT64_MAX) continue;
         const auto address = sync->address;
-        if (address < input.commands.address ? input.commands.address - address < 8 :
-            address - input.commands.address < input.commands.words.size()*sizeof(Word))
+        if (command_alias(address,8))
             throw Error{"indexed_label_alias",sync->offset,address,8};
         std::erase_if(memory,[&](const Snapshot& r) {
             return address < r.address ? r.address - address < 8 : address - r.address < r.data.size();
         });
     }
-    const auto packets = inspect({input.commands.words,memory}, RegisterTables::indexed);
-    // Only the live queue owner can establish inherited graphics state.
-    // An offline capture alone cannot authorize an inline depth call.
-    if (std::ranges::any_of(packets, [](const auto& packet) { return packet.opcode == 0x20; }) &&
-        (!plan || plan->segments.size() != 1 || &plan->segments.front().queue != &queue ||
-         plan->guard_inputs.empty()))
-        throw Error{"missing_indexed_guard_proof",0};
+    std::vector<BufferRange> tables;
+    auto inspect_commands = [&](std::span<const Word> words) {
+        for (const auto& p : inspect({words,memory}, RegisterTables::indexed)) {
+            // Only the live queue owner can establish inherited graphics state.
+            if (p.opcode == 0x20 && (!plan || plan->segments.size() != 1 ||
+                &plan->segments.front().queue != &queue || plan->guard_inputs.empty()))
+                throw Error{"missing_indexed_guard_proof",p.offset};
+            if (!p.pairs.empty()) tables.push_back({p.address,p.pairs.size()*sizeof(Word)});
+        }
+    };
+    if (!chained) inspect_commands(input.commands.words);
+    else {
+        inspect_commands(std::span(input.commands.words).first(plan->segments.front().consumed));
+        for (const auto& s : std::span(plan->segments).subspan(1)) {
+            auto child = std::ranges::find(input.resources,s.address,&Resource::address);
+            if (child == input.resources.end() || child->bytes.size() != s.words*4)
+                throw Error{"invalid_indexed_segment",s.offset,s.address,s.words*4};
+            std::vector<Word> words(s.consumed);
+            std::memcpy(words.data(),child->bytes.data(),s.consumed*4);
+            inspect_commands(words);
+        }
+    }
     size_t budget = 128u << 20;
     auto stage = [&](Resource result, size_t offset) {
         const auto size = result.bytes.size();
@@ -54,10 +111,8 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         budget -= size;
         if (plan) plan->check_guard_write(result.address,size,offset);
         // The reducer already read all tables from the initial snapshots.
-        for (const auto& packet : packets) {
-            if (packet.pairs.empty()) continue;
-            if (result.address < packet.address ? packet.address - result.address < size :
-                result.address - packet.address < packet.pairs.size()*sizeof(Word))
+        for (const auto& table : tables) {
+            if (overlaps(result.address,size,table.address,table.bytes))
                 throw Error{"indexed_write_table_alias",offset,result.address,size};
         }
         auto prior = std::ranges::find(memory,result.address,&Snapshot::address);
@@ -75,8 +130,9 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
     bool pending = false, pending_compute = false;
     IndexedGridHazards hazards;
     size_t ordinal = 0;
-    for (size_t i=0; i<queue.steps.size(); ++i) {
-        const auto& step = queue.steps[i];
+    for (size_t i=0; i<count; ++i) {
+        const auto location = locate(i);
+        const auto& step = *location.step;
         if (auto sync = std::get_if<SyncStep>(&step)) {
             if (sync->kind == SyncStep::blank_flip) throw Error{"indexed_flip_in_offscreen",sync->offset};
             if (sync->kind == SyncStep::acquire && graphics_scratch_acquire(sync->value))
@@ -90,7 +146,8 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             if (dispatch) {
                 if (pending && !pending_compute) throw Error{"missing_indexed_acquire",grid->offset};
                 IndexedGridProof proof{};
-                auto results = dispatch(*grid,{input.commands.address,out.grids},memory,hazards,proof);
+                auto results = dispatch(*grid,{location.segment,out.grids},memory,hazards,proof);
+                proof.segment = location.segment;
                 for (auto& r : results) stage(std::move(r),grid->offset);
                 out.proofs.push_back(std::move(proof));
                 ++out.grids;
@@ -120,11 +177,12 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             if (pending) throw Error{"missing_indexed_acquire",offset};
             // Consecutive draws sharing compatible attachments run inside a
             // single encoder. No synchronization or compute step is crossed.
-            std::vector<IndexedBatchItem> batch{{&draw,input.commands.address,ordinal++}};
-            while (i+1 < queue.steps.size()) {
-                auto next = std::get_if<IndexedDrawStep>(&queue.steps[i+1]);
+            std::vector<IndexedBatchItem> batch{{&draw,location.segment,ordinal++}};
+            while (i+1 < count) {
+                const auto following = locate(i+1);
+                auto next = std::get_if<IndexedDrawStep>(following.step);
                 if (!next || !same_indexed_attachment(draw,*next)) break;
-                batch.push_back({next,input.commands.address,ordinal++});
+                batch.push_back({next,following.segment,ordinal++});
                 ++i;
             }
             std::optional<IndexedMeshTargets> mesh;
@@ -158,7 +216,8 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         }
         pending = true;
     }
-    if (out.changed_pixels.empty() && !standalone_indexed_grid(queue)) throw Error{"missing_indexed_draw",0};
+    if ((chained && ordinal != plan->draws) ||
+        (out.changed_pixels.empty() && !standalone_indexed_grid(queue))) throw Error{"missing_indexed_draw",0};
     return out;
 }
 
@@ -168,6 +227,8 @@ inline IndexedExecution replay_indexed_passes(const SubmissionCapture& input, co
         std::span<const uint8_t> identity, const std::filesystem::path& pack, bool extended,
         const IndexedSegments* plan = nullptr) {
     IndexedGridRenderer dispatch;
+    if (!extended && plan && plan->segments.size() > 1)
+        throw Error{"missing_indexed_stream_position",0};
     // A mixed pack owns every grid ordinal, including paired operations.
     // Never fall back to a legacy validator on a broken or missing member.
     if (extended && std::filesystem::is_directory(pack) &&

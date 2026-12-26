@@ -25,7 +25,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         std::span<const gpu::Resource> writes, const std::set<gpu::Address>& programs,
         uint64_t descriptor, auto&& clock_ticks, const ScopedRegisterHistory* history = nullptr,
         std::span<const gpu::IndexedGridProof> proofs = {},
-        const gpu::OfflineDisplay* scanout = nullptr) {
+        const gpu::OfflineDisplay* scanout = nullptr,
+        const gpu::IndexedSegments* submitted_plan = nullptr) {
     using gpu::Address;
     using gpu::Word;
     auto require = [](bool ok) {
@@ -62,13 +63,56 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     const auto reduced = gpu::plan_indexed_segments(input, capture.commands.address, gpu::IndexedTailPolicy::uma,
         queue.skipped_context_pairs ? gpu::indexed_context_policy() : gpu::IndexedRegisterPolicy::strict);
     require(reduced.skipped_context_pairs == queue.skipped_context_pairs);
-    require(reduced.segments.size() == 1 && (scanout ? reduced.existing_display : !reduced.flip));
+    const bool chained = reduced.segments.size() > 1;
+    require(scanout ? !chained && reduced.existing_display : !reduced.flip);
+    require((!chained || submitted_plan) && reduced.segments.front().queue.steps.size() == queue.steps.size());
+    // Only the physical queue addresses and local packet offsets identify
+    // dispatches. A transfer itself is neither a flush nor an acquire.
+    std::set<Address> children;
+    std::vector<gpu::BufferRange> tables;
+    if (submitted_plan) {
+        const auto& submitted = *submitted_plan;
+        require(!scanout && !submitted.flip && !submitted.wait && !submitted.before_flip &&
+                !submitted.existing_display && submitted.copies.empty() && submitted.guard_inputs.empty() &&
+                submitted.depth_entries.empty() && !submitted.skipped_context_pairs &&
+                !reduced.before_flip && reduced.copies.empty() && reduced.guard_inputs.empty() &&
+                reduced.depth_entries.empty() && !reduced.skipped_context_pairs &&
+                submitted.draws == reduced.draws && submitted.segments.size() == reduced.segments.size() &&
+                &submitted.segments.front().queue == &queue);
+        for (size_t j = 0; j < reduced.segments.size(); ++j) {
+            const auto& segment = reduced.segments[j];
+            const auto& other = submitted.segments[j];
+            require(segment.address == other.address && segment.words == other.words &&
+                    segment.offset == other.offset && segment.consumed == other.consumed &&
+                    segment.queue.steps.size() == other.queue.steps.size() &&
+                    segment.queue.skipped_context_pairs == other.queue.skipped_context_pairs);
+            if (!j) continue;
+            const auto bytes = segment.words * sizeof(Word);
+            const auto it = extents.find(segment.address);
+            require(it != extents.end() && it->second == bytes && children.insert(segment.address).second &&
+                    mappings.owns_virtual(segment.address, bytes) && engine.gpu_readable(segment.address, bytes));
+        }
+    }
     if (!reduced.depth_entries.empty()) {
         require(history);
         check_scoped_depth_programs(capture,reduced,programs,*history);
     }
-    const auto& checked = reduced.segments.front().queue;
-    require(checked.steps.size() == queue.steps.size());
+    // Only command parsing may access child buffers. Keep the full memory
+    // inventory for the final stale check, including discarded suffixes.
+    auto bindings = memory;
+    std::erase_if(bindings,[&](const auto& r) { return children.contains(r.address); });
+    for (const auto& segment : reduced.segments) {
+        std::span<const Word> words = capture.commands.words;
+        std::vector<Word> storage;
+        if (segment.offset) {
+            const auto bytes = gpu::resource_range(segment.address,segment.words*sizeof(Word),memory);
+            storage.resize(segment.consumed);
+            std::memcpy(storage.data(),bytes.data(),storage.size()*sizeof(Word));
+            words = storage;
+        }
+        for (const auto& packet : gpu::inspect({words.first(segment.consumed),bindings},gpu::RegisterTables::indexed))
+            if (!packet.pairs.empty()) tables.push_back({packet.address,packet.pairs.size()*sizeof(Word)});
+    }
     ScopedIndexedPlan plan;
     std::set<Address> labels;
     std::set<Address> single_mapping;
@@ -93,8 +137,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     auto packet_fields = [](const gpu::IndexedPacket& p) {
         return std::tie(p.draw_offset,p.next_offset,p.base,p.address,p.capacity,p.first,p.count,p.width,p.bytes,p.instances,p.automatic);
     };
-    auto verify_grid = [&](const gpu::GridStep& grid, size_t index) {
-        const auto* other = std::get_if<gpu::GridStep>(&queue.steps[index]);
+    if (submitted_plan) same_state(reduced.final_state,submitted_plan->final_state);
+    auto verify_grid = [&](const gpu::GridStep& grid, const gpu::IndexedQueue& supplied, size_t index) {
+        const auto* other = std::get_if<gpu::GridStep>(&supplied.steps[index]);
         require(other && std::tie(grid.offset,grid.x,grid.y,grid.z,grid.control) ==
                 std::tie(other->offset,other->x,other->y,other->z,other->control));
         same_state(other->registers, grid.registers);
@@ -103,8 +148,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     // records descriptors, not a renderer-supplied output address.
     std::vector<gpu::Snapshot> grid_memory;
     if (!proofs.empty()) {
-        grid_memory = memory;
-        for (const auto& step : checked.steps) {
+        grid_memory = bindings;
+        for (const auto& segment : reduced.segments) for (const auto& step : segment.queue.steps) {
             const auto* s = std::get_if<SyncStep>(&step);
             if (!s || s->kind != SyncStep::release || s->mask != UINT64_MAX) continue;
             std::erase_if(grid_memory,[&](const gpu::Snapshot& r) {
@@ -117,13 +162,20 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     std::vector<gpu::BufferRange> static_inputs;
     std::set<Address> compute_images, compute_buffers, mesh_colors, mesh_keys;
     bool pending = false, pending_compute = false, drawn = false;
-    for (size_t i = 0; i < checked.steps.size(); ++i) {
+    const gpu::IndexedDrawStep* adjacent = nullptr;
+    for (size_t part = 0; part < reduced.segments.size(); ++part)
+    for (size_t i = 0; i < reduced.segments[part].queue.steps.size(); ++i) {
+        const auto& segment = reduced.segments[part];
+        const auto& checked = segment.queue;
+        const auto& supplied_queue = part ? submitted_plan->segments[part].queue : queue;
         const auto& step = checked.steps[i];
-        const auto& supplied = queue.steps[i];
+        const auto& supplied = supplied_queue.steps[i];
         require(step.index() == supplied.index());
+        const auto* previous = adjacent;
+        adjacent = std::get_if<gpu::IndexedDrawStep>(&step);
         if (const auto* s = std::get_if<SyncStep>(&step)) {
             require(sync_fields(*s) == sync_fields(std::get<SyncStep>(supplied)));
-            plan.effects.push_back(*s);
+            if (!chained) plan.effects.push_back(*s);
             switch (s->kind) {
             case SyncStep::blank_flip: require(false); break;
             case SyncStep::dma: ++plan.sync.dma; break;
@@ -145,9 +197,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             continue;
         }
         if (pending && !(pending_compute && std::holds_alternative<gpu::GridStep>(step))) {
-            const auto* previous = i ? std::get_if<gpu::IndexedDrawStep>(&checked.steps[i-1]) : nullptr;
-            const auto* next = std::get_if<gpu::IndexedDrawStep>(&step);
-            require(previous && next && gpu::same_indexed_attachment(*previous,*next));
+            require(previous && adjacent && gpu::same_indexed_attachment(*previous,*adjacent));
         }
         pending = true;
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
@@ -162,7 +212,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 }
             }
             if (mesh) {
-                const auto layout = gpu::indexed_mesh_targets(*draw,memory);
+                const auto layout = gpu::indexed_mesh_targets(*draw,bindings);
                 (void)gpu::indexed_mesh_raster(*draw,layout.width,layout.height);
                 for (const auto& target : layout.targets) {
                     output(target.color.address,target.color.bytes);
@@ -175,7 +225,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 drawn = true;
                 continue;
             }
-            const auto shape = gpu::indexed_attachment(*draw,memory);
+            const auto shape = gpu::indexed_attachment(*draw,bindings);
             output(shape.color.address,shape.color.bytes);
             if (shape.linear_rg16 || shape.linear_r8) single_mapping.insert(shape.color.address);
             if (shape.keys.bytes) output(shape.keys.address,shape.keys.bytes);
@@ -192,11 +242,13 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
             drawn = true;
         } else {
             const auto& grid = std::get<gpu::GridStep>(step);
-            verify_grid(grid,i);
+            verify_grid(grid,supplied_queue,i);
+            require(!chained || !proofs.empty());
             if (!proofs.empty()) {
                 require(proof_index < proofs.size());
                 const auto& proof = proofs[proof_index++];
-                require(proof.offset == grid.offset);
+                require(proof.offset == grid.offset &&
+                        (proof.segment == segment.address || (!chained && !proof.segment)));
                 const auto p = gpu::bind_indexed_program(capture.resources,grid);
                 require(programs.contains(p.header_address) && programs.contains(p.code_address));
                 const bool mixed = !proof.images.empty();
@@ -247,7 +299,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 continue;
             }
             if (const auto* peer = gpu::indexed_fill_peer(checked,i,grid)) {
-                verify_grid(*peer,++i);
+                verify_grid(*peer,supplied_queue,++i);
                 for (const auto& range : gpu::indexed_fill_extents(capture,grid,*peer,memory)) {
                     output(range.address,range.bytes);
                     single_mapping.insert(range.address);
@@ -272,7 +324,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 single_mapping.insert(shape.address);
         }
     }
-    require(proof_index == proofs.size() && (drawn || gpu::standalone_indexed_grid(checked)) &&
+    require(proof_index == proofs.size() &&
+            (drawn || (!chained && gpu::standalone_indexed_grid(reduced.segments.front().queue))) &&
             writes.size() == outputs.size());
     // The guest's blocking copies are a disjoint suffix. The paused CPU
     // journal is their sole executor. Neither endpoint may depend on a
@@ -288,7 +341,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     // Registration is proven against whole, disjoint resources. Keep
     // each allocation immutable even after its shader's last dispatch.
     for (const auto address : programs)
-        require(extents.contains(address) && !labels.contains(address) && !outputs.contains(address) &&
+        require(extents.contains(address) && !children.contains(address) && !labels.contains(address) && !outputs.contains(address) &&
                 !destinations.contains(address));
     // Never turn a bound table or an index interval into a mutable label.
     auto immutable = [&](Address a, size_t n) {
@@ -296,7 +349,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         require(end != extents.begin());
         const auto range = std::prev(end);
         require(a-range->first < range->second && n <= range->second-(a-range->first) &&
-                !labels.contains(range->first) && !outputs.contains(range->first) &&
+                !children.contains(range->first) && !labels.contains(range->first) && !outputs.contains(range->first) &&
                 !destinations.contains(range->first));
     };
     if (scanout) {
@@ -308,9 +361,8 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     // Even across acquires, EUD and specialized constants used to compile
     // the shader must stay unchanged for the entire queue.
     for (const auto& r : static_inputs) immutable(r.address,r.bytes);
-    for (const auto& packet : gpu::inspect(input, gpu::RegisterTables::indexed))
-        if (!packet.pairs.empty()) immutable(packet.address, packet.pairs.size()*4);
-    for (const auto& step : checked.steps)
+    for (const auto& r : tables) immutable(r.address,r.bytes);
+    for (const auto& segment : reduced.segments) for (const auto& step : segment.queue.steps)
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
             if (draw->indices.automatic) continue;
             gpu::resource_range(draw->indices.address, draw->indices.bytes, memory);
@@ -321,6 +373,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     size_t captured_outputs = 0;
     for (const auto& r : capture.resources) {
         const auto n = r.bytes.size();
+        if (children.contains(r.address)) {
+            require(!outputs.contains(r.address) && !labels.contains(r.address));
+            continue;
+        }
         if (destinations.contains(r.address)) continue;
         if (labels.erase(r.address)) require(n == 8 && !outputs.contains(r.address));
         else if (auto it = outputs.find(r.address); it != outputs.end()) {
@@ -395,7 +451,27 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     }
     for (const auto& copy : reduced.copies)
         journal.stage(copy.destination,gpu::resource_range(copy.source,copy.bytes,memory));
-    stage_scoped_indexed_sync(plan, journal, clock_ticks);
+    if (!chained) stage_scoped_indexed_sync(plan, journal, clock_ticks);
+    else for (const auto& segment : reduced.segments) {
+        // The reducer proves packet boundaries in this physical segment.
+        // Only a matching scratch payload may mutate a child command word.
+        const SyncStep* nop = nullptr;
+        for (const auto& step : segment.queue.steps) {
+            const auto* s = std::get_if<SyncStep>(&step);
+            if (!s) continue;
+            if (s->kind == SyncStep::nop) nop = s;
+            else if (s->kind == SyncStep::dma || (s->kind == SyncStep::release && s->mask == UINT32_MAX)) {
+                require(nop && nop->length == 10 && nop->offset + 10 <= segment.consumed);
+                const Address payload = segment.address + (nop->offset+1)*4;
+                require(s->address >= payload && s->address-payload < 36 && !(s->address%4));
+                if (!segment.offset) journal.stage_scratch(nop->offset,s->address,Word(s->value),segment.consumed);
+                else journal.stage(s->address,std::bit_cast<std::array<uint8_t,4>>(Word(s->value)));
+            } else if (s->kind == SyncStep::release && s->address) {
+                const Address value = s->timestamp ? clock_ticks() : s->value;
+                journal.stage(s->address,std::bit_cast<std::array<uint8_t,8>>(value));
+            }
+        }
+    }
     std::array<uint8_t,65536> block;
     for (const auto& [address,data] : memory)
         for (size_t off = 0; off < data.size(); off += block.size()) {

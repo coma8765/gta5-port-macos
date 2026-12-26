@@ -107,6 +107,83 @@ void ordered_passes(bool before, bool after, bool wrong_size) {
     check(c == original);
 }
 
+enum class OffscreenCase { valid, draw_grid, grid_grid, grid_draw, no_dispatch, label_alias, table_alias };
+
+void offscreen_chain(OffscreenCase test, std::string_view failure = {}) {
+    constexpr Word first = 0x60000, second = 0x70000, last = 0x80000, label = 0x90000;
+    auto c = fixture();
+    auto grid1 = std::exchange(c.commands.words, {});
+    auto grid2 = grid1;
+    auto& root = c.commands.words;
+    root = {0xc0002f00,1, 0xc0012600,0x50000,0, 0xc0001300,6,
+            0xc0017a00,0x20000243,0x400, 0xc0033500,6,0,6,0};
+    auto tail = root;
+    // Repeated local offsets distinguish physical identity from stream ordinals.
+    if (test == OffscreenCase::table_alias)
+        tail.insert(tail.end(),{0xc0039f00,constants,0,0x80000000,1});
+    tail.insert(tail.end(),{0xc0064900,0x528,0x40000000,
+                            test == OffscreenCase::label_alias ? first : label,0,9,0,0});
+    auto link = [&](auto& parent, Word address, const auto& child, bool acquire) {
+        if (acquire) parent.insert(parent.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+        parent.insert(parent.end(),{0xc00c3f00,1,0,0,0,0,0,0,address,0,Word(child.size()),0,0,0});
+        parent.push_back(0xffffffff); // Unreachable after the jump.
+        Resource snapshot{address,std::vector<uint8_t>(child.size()*4)};
+        std::memcpy(snapshot.bytes.data(),child.data(),snapshot.bytes.size());
+        c.resources.push_back(std::move(snapshot));
+    };
+    link(grid2,last,tail,test != OffscreenCase::grid_draw);
+    link(grid1,second,grid2,test != OffscreenCase::grid_grid);
+    link(root,first,grid1,test != OffscreenCase::draw_grid);
+    c.resources.push_back({label,std::vector<uint8_t>(8)});
+    c.resources.push_back({constants,std::vector<uint8_t>(16)});
+    c.resources.push_back({target,std::vector<uint8_t>(bytes)});
+    const auto original = c;
+    std::vector<Snapshot> initial;
+    for (const auto& r : c.resources) initial.push_back({r.address,r.bytes});
+    const auto plan = plan_indexed_segments({root,initial},c.commands.address);
+    check(plan.segments.size() == 4 && plan.draws == 2 && !plan.flip);
+    size_t draws = 0, grids = 0;
+    auto hidden = [&](auto memory) {
+        for (auto a : {first,second,last,label}) check(find_resource_range(a,4,memory).empty());
+    };
+    auto render = [&](auto batch,auto memory) -> IndexedPassResult {
+        hidden(memory);
+        check(batch.size() == 1 && batch.front().draw->indices.draw_offset == 10);
+        check(batch.front().segment == (draws ? last : c.commands.address));
+        check(batch.front().ordinal == draws++);
+        if (draws == 1) return {{{constants,std::vector<uint8_t>(16,42)}},1,1};
+        check(resource_range(target,bytes,memory).front() == 44);
+        return {{{target,std::vector<uint8_t>(bytes,45)}},2,2};
+    };
+    IndexedGridRenderer dispatch = [&](const GridStep& grid,IndexedStreamPosition pos,auto memory,
+                                       IndexedGridHazards& hazards,IndexedGridProof& proof) {
+        hidden(memory);
+        check(pos.segment == (grids ? second : first) && pos.ordinal == grids && grid.offset == 30);
+        check(resource_range(constants,16,memory).front() == 42);
+        check(resource_range(target,bytes,memory).front() == (grids ? 43 : 0));
+        IndexedComputeBuffers buffers{};
+        buffers.writes.push_back({target,bytes});
+        hazards.validate(buffers,std::nullopt,grid.offset);
+        proof.offset = grid.offset;
+        return std::vector<Resource>{{target,std::vector<uint8_t>(bytes,uint8_t(43+grids++))}};
+    };
+    if (test == OffscreenCase::no_dispatch) dispatch = {};
+    try {
+        const auto result = execute_indexed_passes(c,plan.segments.front().queue,render,&plan,dispatch);
+        check(failure.empty() && draws == 2 && grids == 2 && result.grids == 2);
+        check(result.proofs.size() == 2 && result.proofs[0].segment == first &&
+              result.proofs[1].segment == second && result.proofs[0].offset == result.proofs[1].offset);
+        check(result.writes.size() == 2 && result.writes.back().address == target &&
+              result.writes.back().bytes.front() == 45);
+    } catch (const Error& e) {
+        check(!failure.empty() && failure == e.reason);
+        if (test == OffscreenCase::no_dispatch || test == OffscreenCase::label_alias) check(!draws && !grids);
+        else check(draws == 1 && grids == (test == OffscreenCase::grid_grid ? 1u :
+                                          test == OffscreenCase::grid_draw ? 2u : 0u));
+    }
+    check(c == original);
+}
+
 enum class ChainCase { valid, grid_barrier, draw_barrier, predicate_true, predicate_alias,
                        index_alias, label_alias, wrong_slot, short_output, stale_mask };
 
@@ -293,6 +370,13 @@ void root_display(DisplayCase test) {
 }
 
 int main() {
+    offscreen_chain(OffscreenCase::valid);
+    offscreen_chain(OffscreenCase::draw_grid,"missing_indexed_acquire");
+    offscreen_chain(OffscreenCase::grid_grid,"missing_indexed_acquire");
+    offscreen_chain(OffscreenCase::grid_draw,"missing_indexed_acquire");
+    offscreen_chain(OffscreenCase::no_dispatch,"missing_indexed_grid_proof");
+    offscreen_chain(OffscreenCase::label_alias,"indexed_label_alias");
+    offscreen_chain(OffscreenCase::table_alias,"indexed_write_table_alias");
     root_display(DisplayCase::adjacent);
     root_display(DisplayCase::changed_target);
     root_display(DisplayCase::split);

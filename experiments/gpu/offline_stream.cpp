@@ -344,6 +344,9 @@ int probe_indexed_initial(const char* input, const char* pack) try {
         result = execute_indexed_chain(capture,plan,selected,[&](auto draws,auto current) {
             return replay_indexed_batch(capture,bytes,draws,current,pack);
         });
+    } else if (!plan.flip && plan.segments.size() > 1 && capture.resources.size() != initial &&
+               fs::is_directory(pack)) {
+        result = replay_indexed_passes(capture,plan.segments.front().queue,bytes,pack,true,&plan);
     } else if (plan.flip || plan.segments.size() != 1) {
         size_t grids = 0;
         for (const auto& segment : plan.segments)

@@ -10,6 +10,8 @@ struct IndexedGridProof {
     std::vector<IndexedComputeAccess> accesses;
     std::optional<std::array<Word,8>> image;
     std::vector<IndexedGridImage> images{};
+    // Packet offsets are local to a physical command buffer.
+    Address segment{};
 };
 
 struct IndexedGridHazards {

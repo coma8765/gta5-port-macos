@@ -66,8 +66,14 @@ class ScopedWriteSet {
 
     // Only a real packet boundary authorizes the fixed scratch NOP. A NOP
     // tag embedded in another packet's payload must not grant write access.
-    void check_scratch(size_t offset, uint64_t address) {
-        const auto& words = commands.words;
+    void check_scratch(size_t offset, uint64_t address, size_t consumed) {
+        // A validated transfer discards the suffix. Still protect and
+        // re-read the complete allocation at commit.
+        if (consumed == std::dynamic_extent) consumed = commands.words.size();
+        if (!consumed || consumed > commands.words.size() ||
+            (!scratch_nops.empty() && scratch_nops.size() != consumed))
+            throw std::runtime_error("invalid_scoped_packet");
+        const auto words = std::span(commands.words).first(consumed);
         if (scratch_nops.empty()) {
             scratch_nops.resize(words.size());
             for (size_t i = 0; i < words.size();) {
@@ -322,10 +328,11 @@ public:
         attachment_bytes = data.size();
         append(address, data, false);
     }
-    void stage_scratch(size_t nop_word_offset, uint64_t address, uint32_t value) {
+    void stage_scratch(size_t nop_word_offset, uint64_t address, uint32_t value,
+                       size_t consumed = std::dynamic_extent) {
         static_assert(std::endian::native == std::endian::little);
         begin();
-        check_scratch(nop_word_offset, address);
+        check_scratch(nop_word_offset, address, consumed);
         append(address, std::bit_cast<std::array<uint8_t, 4>>(value), true);
     }
 

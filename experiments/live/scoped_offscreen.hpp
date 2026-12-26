@@ -34,7 +34,7 @@ inline bool offscreen_indexed(std::span<const uint32_t> words) {
         if (size > words.size()) return false;
         if (header == 0xc00c3f00) {
             auto target = gpu::decode_conditional_indirect(words.first(size));
-            if (target && target->words) return draw;
+            if (target && target->words) return draw || dispatch;
         }
         words = words.subspan(size);
     }
@@ -184,8 +184,9 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
             // Direct display chains own their own validated clear steps.
             // Offscreen and existing-display passes dispatch every grid.
             if (extended && (!plan.flip || plan.existing_display))
-                for (const auto& step : plan.segments.front().queue.steps)
-                    grids += std::holds_alternative<gpu::GridStep>(step);
+                for (const auto& segment : plan.segments)
+                    for (const auto& step : segment.queue.steps)
+                        grids += std::holds_alternative<gpu::GridStep>(step);
             requests->prepare(path,original,extended,plan.draws,grids);
             return;
         }
@@ -257,18 +258,25 @@ inline std::optional<ScopedSyncResult> execute_scoped_indexed_stream(cpu::Engine
         return result;
     }
     for (const auto& r : capture.resources) exclude_display(r.address,r.bytes.size());
-    if (plan.segments.size() != 1) throw std::runtime_error("unsupported_indexed_offscreen_chain");
+    const bool chained = plan.segments.size() > 1;
+    // Only extended packs authenticate segment addresses as well as ordinals.
+    if (chained && (!extended || !plan.draws || !plan.guard_inputs.empty() || plan.before_flip))
+        throw std::runtime_error("unsupported_indexed_offscreen_chain");
     const auto& queue = plan.segments.front().queue;
     if (!plan.depth_entries.empty()) history.check_depth_entry();
-    history.check_defaults(queue);
-    const auto programs = verify_scoped_offscreen_programs(engine,shaders,capture,queue,owned,&plan);
+    std::set<gpu::Address> programs;
+    for (const auto& segment : plan.segments) {
+        history.check_defaults(segment.queue);
+        programs.merge(verify_scoped_offscreen_programs(engine,shaders,capture,segment.queue,owned,&plan));
+    }
     if (!plan.draws) {
         if (!gpu::standalone_indexed_grid(queue)) throw std::runtime_error("unsupported_offscreen_compute");
-    } else require_pack(false);
+    } else require_pack(chained);
     auto result = scoped_host_replay(requests, [&] {
         return gpu::replay_indexed_passes(capture,queue,original,path,extended,&plan);
     });
-    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,&history,result.proofs);
+    return commit_scoped_offscreen(engine,mappings,vm,registers,capture,queue,result.writes,programs,descriptor,clock_ticks,
+                                   &history,result.proofs,nullptr,chained ? &plan : nullptr);
 } catch (const gpu::Error& e) {
     throw std::runtime_error(e.reason);
 }
