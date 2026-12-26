@@ -309,7 +309,9 @@ std::array<std::uint8_t, 8> export_mappings(const auto& draw, bool indexed = fal
         // component mapping when CB_COLOR_INFO.SWAP is zero.
         // State.cpp DecodeColorFormatRaw case 6: native packed
         // B10G11R11 float, with red in the low eleven bits.
-        const bool known = (indexed && format == 6u && number == 7u) ||
+        // Case 1: single R8_UNORM maps red to red only for SWAP zero.
+        const bool known = (indexed && format == 1u && number == 0u) ||
+                           (indexed && format == 6u && number == 7u) ||
                            (format == 10u && number == 0u) ||
                            (format == 5u && number == 7u) ||
                            (format == 12u && number == 7u);
