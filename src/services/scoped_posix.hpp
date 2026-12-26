@@ -168,8 +168,8 @@ class ScopedPosix {
         return self;
     }
 
-    uint32_t operate(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
-                     bool kernel, uint64_t self) {
+    std::optional<uint32_t> operate(std::string_view nid, cpu::GuestMemory& memory,
+                                    const cpu::Registers& r, bool kernel, uint64_t self) {
         using namespace scoped_posix;
         const auto slot = r.rdi;
         const bool wait = nid == cond_wait || nid == cond_timedwait;
@@ -371,6 +371,7 @@ class ScopedPosix {
             }
             if (state.depth && state.owner != self) {
                 if (nid == mutex_try) return busy;
+                if (nid == mutex_lock) return std::nullopt;
                 throw std::runtime_error("scoped_lock_wait");
             }
             if (state.depth && (rw || state.attr.type != recursive)) {
@@ -383,6 +384,11 @@ class ScopedPosix {
             ++state.depth;
         }
         return 0;
+    }
+
+    static uint64_t completed(std::optional<uint64_t> result) {
+        if (!result) throw std::runtime_error("scoped_lock_wait");
+        return *result;
     }
 
 public:
@@ -400,23 +406,36 @@ public:
 
     // The caller qualifies the full binding before dispatch. pthread calls
     // report positive errors, while scePthread calls return kernel error bits.
-    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
-                      uint64_t self = 0) {
+    // Only mutex_lock contention returns nullopt. Each retry checks the
+    // live guest slot again. Condition waits and rwlocks retain their signals.
+    std::optional<uint64_t> dispatch_result(std::string_view nid, cpu::GuestMemory& memory,
+                                            const cpu::Registers& r, uint64_t self = 0) {
         if (nid == scoped_posix::thread_self) return identity(memory, self);
         if (std::find(scoped_posix_nids.begin(), scoped_posix_nids.end(), nid) == scoped_posix_nids.end())
             throw std::runtime_error("unsupported_scoped_posix");
         return operate(nid, memory, r, false, self ? self : r.fs);
     }
 
-    uint64_t dispatch_kernel(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
-                             uint64_t self) {
+    std::optional<uint64_t> dispatch_kernel_result(std::string_view nid, cpu::GuestMemory& memory,
+                                                   const cpu::Registers& r, uint64_t self) {
         for (const auto& alias : scoped_posix::aliases) {
             if (nid != alias.kernel) continue;
             if (alias.posix == scoped_posix::thread_self) return identity(memory, self);
             const auto error = operate(alias.posix, memory, r, true, self ? self : r.fs);
-            return error ? 0x80020000u | error : 0;
+            if (!error) return std::nullopt;
+            return *error ? 0x80020000u | *error : 0;
         }
         throw std::runtime_error("unsupported_scoped_pthread");
+    }
+
+    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
+                      uint64_t self = 0) {
+        return completed(dispatch_result(nid, memory, r, self));
+    }
+
+    uint64_t dispatch_kernel(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
+                             uint64_t self) {
+        return completed(dispatch_kernel_result(nid, memory, r, self));
     }
 };
 }

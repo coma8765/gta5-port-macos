@@ -274,6 +274,8 @@ int main() {
                     "wrong scheduler signal or changed slot");
         }
     };
+    auto posix_lock = [&] { return session.dispatch_result(mutex_lock, memory, {.fs = peer, .rdi = mutex}); };
+    auto sce_lock = [&] { return session.dispatch_kernel_result("9UK1vLZQft4", memory, {.rdi = mutex}, peer); };
     require(!call(attr_init, attr) && !call(attr_type, attr, 2) &&
             !call(mutex_init, mutex, attr) && !call(attr_destroy, attr) &&
             !call(mutex_lock, mutex) && !kernel("upoVrzMHFeE", mutex), "nested recursive owner");
@@ -281,9 +283,19 @@ int main() {
             another(mutex_unlock, mutex) == 1 && peer_kernel("tn3VlD0hG60") == 0x80020001,
             "foreign recursive owner");
     blocked([&] { another(mutex_lock, mutex); });
-    require(!call(mutex_unlock, mutex), "release one depth");
+    const auto before_retry = memory.bytes;
+    require(!posix_lock() && !sce_lock() && memory.bytes == before_retry, "mutex wait result");
+    const auto active_token = memory.word(mutex);
+    memory.put(mutex, 0);
+    require(posix_lock() == 22 && sce_lock() == 0x80020016u, "retry skipped token validation");
+    memory.put(mutex, active_token);
+    require(session.dispatch_result(mutex_lock, memory, {.rdi = 128}, peer) == 14 &&
+            session.dispatch_kernel_result("9UK1vLZQft4", memory, {.rdi = 128}, peer) == 0x8002000eu,
+            "missing guest slot treated as contention");
+    require(!call(mutex_unlock, mutex) && !sce_lock(), "release one depth");
     blocked([&] { peer_kernel("9UK1vLZQft4"); });
-    require(!call(mutex_unlock, mutex) && !peer_kernel("9UK1vLZQft4") &&
+    require(!call(mutex_unlock, mutex) && sce_lock() == 0 &&
+            !peer_kernel("9UK1vLZQft4") && !another(mutex_unlock, mutex) &&
             call(mutex_unlock, mutex) == 1 && !another(mutex_unlock, mutex) &&
             !call(mutex_destroy, mutex), "recursive ownership transfer");
 
@@ -291,19 +303,22 @@ int main() {
     require(!call(mutex_lock, mutex) && call(mutex_try, mutex) == 22 &&
             another(mutex_try, mutex) == 16, "adaptive contention vs self");
     blocked([&] { another(mutex_lock, mutex); });
-    require(!call(mutex_unlock, mutex) && !another(mutex_lock, mutex) &&
-            !another(mutex_unlock, mutex) && !call(mutex_destroy, mutex), "adaptive retry");
+    require(!call(mutex_unlock, mutex) && posix_lock() == 0 && !another(mutex_unlock, mutex) &&
+            !another(mutex_lock, mutex) && !another(mutex_unlock, mutex) &&
+            !call(mutex_destroy, mutex), "adaptive retry");
 
     require(!call(rw_init, rw) && !call(rw_read, rw) && !call(rw_read, rw) &&
             !another(rw_read, rw) && another(rw_write, rw) == 11 &&
             session.dispatch(rw_unlock, memory, {.rdi = rw}, third) == 1, "per-thread read depths");
     blocked(writer);
+    blocked([&] { session.dispatch_result(rw_write, memory, {.rdi = rw}, third); });
     require(!another(rw_unlock, rw) && another(rw_unlock, rw) == 1 &&
             !call(rw_unlock, rw) && call(rw_destroy, rw) == 16, "reader ownership preserved");
     blocked(writer);
     require(!call(rw_unlock, rw) && !writer() && call(rw_unlock, rw) == 1 && writer() == 11,
             "writer acquisition and ownership");
     blocked([&] { another(rw_read, rw); });
+    blocked([&] { session.dispatch_result(rw_read, memory, {.rdi = rw}, peer); });
     blocked([&] { call(rw_write, rw); });
     require(!session.dispatch(rw_unlock, memory, {.rdi = rw}, third) &&
             !another(rw_read, rw) && !another(rw_unlock, rw) && !call(rw_destroy, rw),

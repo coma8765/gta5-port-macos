@@ -1102,8 +1102,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                        (std::ranges::count(services::scoped_posix_nids, nid) ||
                         std::ranges::count(services::scoped_pthread_nids, nid))) {
                 const auto op = services::scoped_posix::operation(nid);
-                value = op == nid ? posix.dispatch(nid, engine.memory(), regs, regs.fs)
-                                  : posix.dispatch_kernel(nid, engine.memory(), regs, regs.fs);
+                const auto result = op == nid ? posix.dispatch_result(nid, engine.memory(), regs, regs.fs)
+                                              : posix.dispatch_kernel_result(nid, engine.memory(), regs, regs.fs);
+                if (!result) {
+                    schedule.park(event, progress.caller);
+                    continue;
+                }
+                value = *result;
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
                     schedule.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
