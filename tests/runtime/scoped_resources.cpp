@@ -268,6 +268,41 @@ int main() try {
         sampled(130,0x91b00f2e,false);
         sampled(56,0x91b00f2e,true);
         sampled(130,0x91b00f2e,true);
+        {
+            // Direct R8_UNORM uses only the first eight pixel users.
+            auto packet = typed;
+            packet[2] = 16u << 1;
+            packet[4] = 0xc0100000;
+            packet[5] = 0x7fc07f;
+            packet[6] = 0x90000204;
+            auto observe = [&](const auto& commands) {
+                inputs = make(commands);
+                const auto out = capture_resources(*engine,mappings,inputs,registry);
+                check(out.overflow.empty());
+                return out.missing;
+            };
+            check(observe(packet).empty());
+            extent(texture,512*512);
+            auto malformed = packet;
+            malformed[9] = 1; // No metadata allowed.
+            const auto rejected = observe(malformed);
+            check(rejected.size() == 1 && rejected[0].address == texture && rejected[0].bytes == 4);
+            auto ignored = [&](const auto& commands) {
+                check(observe(commands).empty());
+                check(std::ranges::find(inputs.resources,texture,&gpu::Resource::address) ==
+                      inputs.resources.end());
+            };
+            auto shifted = packet;
+            shifted[0] = 0xc00d7600;
+            shifted.insert(shifted.begin()+3,4,0);
+            ignored(shifted);
+            packet[2] = 7u << 1;
+            ignored(packet);
+            packet.erase(packet.begin()+2);
+            packet[0] = 0xc0087600;
+            packet[1] = 0xc;
+            ignored(packet);
+        }
         typed[2] = 8; // Texture descriptor extends beyond the new pixel user count.
         auto short_bank = make(typed);
         capture_resources(*engine,mappings,short_bank,registry);

@@ -74,10 +74,10 @@ private:
     std::vector<uint8_t> key_padding;
 
     IndexedSurface(LinearColor layout, std::span<const Snapshot> memory,
-                   IndexedSurfaceFormat kind = IndexedSurfaceFormat::bgra8_unorm)
+                   IndexedSurfaceFormat kind = IndexedSurfaceFormat::bgra8_unorm, bool writable = true)
         : address(layout.address), width(layout.width), height(layout.height),
           format(kind), bytes(layout.bytes),
-          key_address(0), key_bytes(0), target(true) {
+          key_address(0), key_bytes(0), target(writable) {
         const auto data = resource_range(address, bytes, memory);
         linear.assign(data.begin(), data.end());
     }
@@ -220,6 +220,8 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
 }
 
 inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const Snapshot> memory) {
+    if (d[3] == 0x90000204)
+        return {linear_r8_image(d), memory, IndexedSurfaceFormat::r8_unorm, false};
     if (d[3] == 0x91b00fac && ((d[1] >> 20) & 0x1ff) == 71) {
         const auto ranges = rgba16_dcc_sample_ranges(d);
         const auto color = color_tiles(ranges.address, 1 + (d[1] >> 30) + ((d[2] & 4095) << 2),

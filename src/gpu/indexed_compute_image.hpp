@@ -3,6 +3,7 @@
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_compute_buffers.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
+#include "gpu/linear_color.hpp"
 #include "gpu/scoped_storage_array.hpp"
 #include "gpu/scoped_volume_layout.hpp"
 
@@ -14,8 +15,16 @@ struct IndexedComputeImage {
     bool volume;
     BufferRange keys{};
     std::span<const uint8_t> metadata{};
+    enum class Layout { standard, linear_rg16_array, tiled_rg16_2d };
+    Layout layout{};
 
     size_t offset(Word x, Word y, Word z) const {
+        if (layout != Layout::standard) {
+            if (x >= width || y >= height || z)
+                throw Error{"scoped_storage_coordinates",0,range.address,range.bytes,"resource"};
+            if (layout == Layout::linear_rg16_array) return (size_t(y)*width+x)*4;
+            return guest_surface_offset({range.address,width,height,range.bytes},x,y);
+        }
         if (keys.bytes) {
             if (x >= width || y >= height || z >= depth)
                 throw Error{"scoped_storage_coordinates",0,range.address,range.bytes,"resource"};
@@ -37,6 +46,17 @@ struct IndexedComputeImage {
 };
 
 namespace indexed_storage_detail {
+inline bool linear_rg16(const std::array<Word,8>& d) {
+    return (d[1] & ~0xc00000ffu) == (29u << 20) && d[3] == 0xd000022c && d[5] == 0x700000;
+}
+
+inline IndexedComputeImage linear_rg16_image(const std::array<Word,8>& d) {
+    const auto r = linear_data_image(d);
+    IndexedComputeImage image{{r.address,r.bytes},{},r.width,r.height,1,4,false};
+    image.layout = IndexedComputeImage::Layout::linear_rg16_array;
+    return image;
+}
+
 inline void check_keys(const IndexedComputeImage& image) {
     const auto key = image.metadata.front();
     if (!std::ranges::all_of(image.metadata,[key](auto k) { return k == key; }))
@@ -64,6 +84,18 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
         const Address keys = (Address(d[7]) << 16) | (Address(d[6] >> 24) << 8);
         const auto ranges = packed_mip_planes(base,keys,layers);
         image = {{base,ranges.bytes},{},256,256,layers,4,false,{keys,ranges.key_bytes}};
+    } else if (linear_rg16(d)) {
+        image = linear_rg16_image(d);
+    } else if (d[3] == 0x91b0022c) {
+        // RG16_UINT, SW_64KB_R_X (equation 27), one mip and slice.
+        // Only the four-byte block geometry is shared with RGBA8.
+        if ((d[1] & ~0xc00000ffu) != (27u << 20) || (d[2] & ~0x0fffcfffu) ||
+            d[4] || d[5] != 0x700000 || d[6] || d[7])
+            throw Error{"unsupported_indexed_rg16_storage",0};
+        const auto r = rgba_tiles((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
+                                  1 + (d[1] >> 30) + ((d[2] & 4095) << 2),1 + (d[2] >> 14));
+        image = {{r.address,r.size},{},r.width,r.height,1,4,false};
+        image.layout = IndexedComputeImage::Layout::tiled_rg16_2d;
     } else if (d[3] >> 28 == 0xa) {
         const auto v = scoped_volume_layout(d);
         image = {{v.address,v.bytes},{},v.width,v.height,v.depth,2,true};
@@ -104,6 +136,17 @@ inline size_t linear_size(const IndexedComputeImage& image) {
         (image.keys.bytes && (image.range.bytes%256 || image.keys.bytes != image.range.bytes/256)))
         throw Error{"invalid_indexed_compute_texture_extent",0};
     check_resource_range(image.range.address,image.range.bytes);
+    using Layout = IndexedComputeImage::Layout;
+    if (image.layout != Layout::standard) {
+        const bool dense = image.layout == Layout::linear_rg16_array;
+        const auto expected = dense ? size_t(image.width)*image.height*4 :
+            size_t((image.width+127)/128)*((image.height+127)/128)*65536;
+        if ((!dense && image.layout != Layout::tiled_rg16_2d) || image.volume ||
+            image.depth != 1 || image.texel_bytes != 4 || image.keys.bytes || image.keys.address ||
+            image.range.bytes != expected || image.range.address % (dense ? 256 : 65536) ||
+            (dense && image.width % 64))
+            throw Error{"invalid_indexed_compute_texture_extent",0};
+    }
     if (image.keys.bytes) {
         check_resource_range(image.keys.address,image.keys.bytes);
         if (!image.keys.address || image.keys.address%256 || image.range.address%65536 ||
@@ -213,12 +256,20 @@ inline IndexedComputeImage resolve_indexed_compute_image(
     const Word slot = layout->direct_rw_images.front();
     require(rsrc && !(*rsrc & 1) && slot + 8 <= ((*rsrc >> 1) & 31),
             "invalid_indexed_compute_users");
+    // The direct RG16_FLOAT shader writes one half encoding per uint
+    // channel. Reflection may expand RG01 to RGBA on that slot alone.
+    if (descriptor[3] == 0xd0000fac && register_value(grid.registers,0x2e40+slot+3) == 0xd000022c) {
+        descriptor[3] = 0xd000022c;
+        require(indexed_storage_detail::linear_rg16(descriptor),"unverified_indexed_compute_image");
+    }
     for (Word i = 0; i < descriptor.size(); ++i)
         require(register_value(grid.registers,0x2e40+slot+i) == descriptor[i],
                 "unverified_indexed_compute_image");
 
     IndexedComputeImage image{};
-    if (descriptor[3] >> 28 == 0xa) {
+    if (indexed_storage_detail::linear_rg16(descriptor)) {
+        image = indexed_storage_detail::linear_rg16_image(descriptor);
+    } else if (descriptor[3] >> 28 == 0xa) {
         const auto v = scoped_volume_layout(descriptor);
         image = {{v.address,v.bytes},{},v.width,v.height,v.depth,2,true};
     } else {

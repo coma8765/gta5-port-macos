@@ -218,7 +218,9 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                         const auto [it,inserted] = rgba16_keys.emplace(view.keys.address,view.keys.bytes);
                         require(inserted || it->second==view.keys.bytes);
                     }
-                    compute_images.insert(view.range.address);
+                    if (view.layout == gpu::IndexedComputeImage::Layout::linear_rg16_array)
+                        single_mapping.insert(view.range.address);
+                    else compute_images.insert(view.range.address);
                 }
                 if (buffers.eud.bytes) static_inputs.push_back(buffers.eud);
                 require(buffers.buffers.size() == proof.accesses.size());
@@ -233,7 +235,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 }
                 if (image) {
                     output(image->range.address,image->range.bytes);
-                    compute_images.insert(image->range.address);
+                    // Linear grids and subsequent draws can share one RG16 plane.
+                    if (image->layout == gpu::IndexedComputeImage::Layout::linear_rg16_array)
+                        single_mapping.insert(image->range.address);
+                    else compute_images.insert(image->range.address);
                 }
                 pending_compute = true;
                 continue;

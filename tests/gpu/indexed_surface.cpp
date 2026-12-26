@@ -138,6 +138,17 @@ void linear_r8_target() {
     const std::array memory{Snapshot{dest,dst}};
     const auto target = indexed_target(step,memory);
     check(target.target && target.format == IndexedSurfaceFormat::r8_unorm && !target.key_bytes);
+    auto d = image(dest,width,height);
+    d[1] = (d[1] & 0xc00000ffu) | (1u << 20);
+    d[3] = 0x90000204;
+    const auto sampled = indexed_texture(d,memory);
+    check(!sampled.target && sampled.format == target.format && sampled.linear == dst);
+    reject("invalid_indexed_writeback", [&] { indexed_writeback(sampled,dst); });
+    for (Word slot : {1u,4u,5u,6u,7u}) {
+        auto bad = d;
+        bad[slot] ^= slot == 1 ? (4u << 20) : 1u;
+        reject("unsupported_linear_r8_image", [&] { indexed_texture(bad,memory); });
+    }
     check(target.pixel_bytes() == 1 && target.width == width && target.height == height);
     check(target.address == dest && target.bytes == dst.size() && target.linear == dst);
     auto changed = target.linear;

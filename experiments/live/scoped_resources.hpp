@@ -557,6 +557,18 @@ class Snapshotter {
                 if (pixel_words > 32) throw gpu::Error{"stage_user_count_overflow", 0};
             }
             const auto it = pair ? pixel_layouts.find(*pair) : pixel_layouts.end();
+            // A direct R8_UNORM sampled image occupies pixel users 0..7.
+            // Compute has a distinct R8_UINT view with the same selectors.
+            if (rsrc && !(rsrc->front() >> 28) && pixel_words >= 8 &&
+                (it == pixel_layouts.end() ||
+                 std::ranges::find(it->second.direct_images,0) != it->second.direct_images.end())) {
+                if (const auto d = at<8>(state.sh,0xc); d && (*d)[3] == 0x90000204) {
+                    std::optional<gpu::LinearColor> layout;
+                    try { layout = gpu::linear_r8_image(*d); }
+                    catch (const gpu::Error&) { missing((pointer(*d) << 8) & 0xffffffffffffull,4); }
+                    if (layout) fetch(layout->address, layout->bytes);
+                }
+            }
             if (it != pixel_layouts.end()) {
                 extended_pointer = it->second.pointer;
                 if (rsrc && !(rsrc->front() >> 28)) {

@@ -24,6 +24,12 @@ inline Layout layout(const IndexedComputeImage& image) {
     const size_t bytes = indexed_storage_detail::linear_size(image);
     const size_t row = size_t(image.width) * image.texel_bytes;
     const size_t plane = row * image.height;
+    // Both RG16 shaders write raw channel bits, including the packed half pair.
+    if (image.layout != IndexedComputeImage::Layout::standard) {
+        const bool array = image.layout == IndexedComputeImage::Layout::linear_rg16_array;
+        return {array ? MTLTextureType2DArray : MTLTextureType2D, MTLPixelFormatRG16Uint,
+                MTLRegionMake2D(0,0,image.width,image.height),row,plane,bytes};
+    }
     return {image.volume ? MTLTextureType3D : MTLTextureType2DArray,
             image.volume ? (image.keys.bytes ? MTLPixelFormatRGBA16Uint : MTLPixelFormatR16Uint) :
                 image.keys.bytes ? MTLPixelFormatR32Uint :

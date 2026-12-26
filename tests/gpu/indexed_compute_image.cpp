@@ -67,6 +67,77 @@ void fails(std::string_view why, auto operation) {
     throw std::runtime_error("invalid storage image accepted");
 }
 
+void storage_rg16() {
+    using Layout = IndexedComputeImage::Layout;
+    constexpr Image direct{base>>8,0xc1d00000,0x1fc01f,0xd000022c,0,0x700000,0,0};
+    Fixture f(direct);
+    f.reflected[3] = 0xd0000fac;
+    const auto linear = f.resolve();
+    check(linear.layout == Layout::linear_rg16_array && !linear.volume && !linear.keys.bytes);
+    check(linear.width == 128 && linear.height == 128 && linear.depth == 1 && linear.texel_bytes == 4);
+    check(linear.offset(8,8,0) == (8*128+8)*4 && linear.range.bytes == 65536);
+    auto pixels = indexed_storage_linear(linear);
+    check(pixels == f.current.resources.back().bytes);
+    pixels[1] = 0x3c;
+    pixels.back() = 0x40;
+    const auto result = indexed_storage_results(linear,pixels);
+    check(result.size() == 1 && result.front().bytes == pixels && linear.bytes[1] == 0);
+    fails("scoped_storage_coordinates",[&] { linear.offset(0,0,1); });
+    for (size_t i=0; i<8; ++i) {
+        f.reflected[i] ^= 1;
+        fails("unverified_indexed_compute_image",[&] { f.resolve(); });
+        f.reflected[i] ^= 1;
+    }
+    auto wrong = direct;
+    wrong[1] = 0xc1b00000;
+    Fixture other(wrong);
+    other.reflected[3] = 0xd0000fac;
+    fails("unverified_indexed_compute_image",[&] { other.resolve(); });
+    wrong = direct;
+    wrong[2] = 0x1fc010;
+    fails("invalid_linear_data_extent",[&] { Fixture(wrong).resolve(); });
+    wrong = direct;
+    wrong[2] = 0xfffcfff;
+    fails("invalid_indexed_compute_texture_extent",[&] { Fixture(wrong).resolve(); });
+
+    // Equation (27,4): the first two rows differ from SW_64KB_Z_X.
+    constexpr Image tiled{base>>8,0xc1b00000,0x1fc01f,0x91b0022c,0,0x700000,0,0};
+    std::vector<uint8_t> bytes(65536,0x27);
+    std::array memory{Snapshot{base,bytes}};
+    const auto surface = indexed_storage_view(tiled,memory);
+    check(surface.layout == Layout::tiled_rg16_2d && !surface.volume && !surface.keys.bytes);
+    check(surface.offset(0,1,0) == 16 && surface.offset(8,8,0) == 4096);
+    fails("scoped_storage_coordinates",[&] { surface.offset(128,0,0); });
+    fails("scoped_storage_coordinates",[&] { surface.offset(0,128,0); });
+    fails("scoped_storage_coordinates",[&] { surface.offset(0,0,1); });
+    for (unsigned i : {2u,3u,4u,5u,6u,7u}) {
+        auto bad = tiled;
+        bad[i] ^= i==2 ? 0x1000u : 1u;
+        fails(i==3 ? "unsupported_scoped_storage_array" : "unsupported_indexed_rg16_storage",
+              [&] { indexed_storage_view(bad,memory); });
+    }
+    auto forged = surface;
+    forged.width = 1;
+    forged.layout = Layout::linear_rg16_array;
+    fails("invalid_indexed_compute_texture_extent",[&] { indexed_storage_linear(forged); });
+    auto partial = tiled;
+    partial[1] = 0x1b00000;
+    partial[2] = (8u<<14) | 32; // 129x9, retain padding in both tiles
+    fails("indexed_write_extent_mismatch",[&] { indexed_storage_view(partial,memory); });
+    bytes.resize(2*65536,0x27);
+    memory[0].data = bytes;
+    const auto view = indexed_storage_view(partial,memory);
+    auto data = indexed_storage_linear(view);
+    check(data.size() == 129*9*4);
+    data[128*4] = 0x31;
+    data[(8*129+8)*4+3] = 0x73;
+    const auto writes = indexed_storage_results(view,data);
+    auto expected = bytes;
+    expected[65536] = 0x31;
+    expected[4099] = 0x73;
+    check(writes.size()==1 && writes[0].bytes==expected && bytes[65536]==0x27);
+}
+
 void storage_volume() {
     constexpr Address keys = 0x100080000ull;
     // Eight by eight, two thin slices. Use high address bits in both planes.
@@ -139,6 +210,7 @@ void storage_array() {
 }
 
 int main() {
+    storage_rg16();
     storage_volume();
     storage_array();
     Fixture f;

@@ -32,13 +32,14 @@ inline LinearColor image(std::span<const Word, 8> d, Plane plane) {
     const Word format = d[1] & ~0xc00000ffu;
     const bool valid = plane == Plane::bgra ?
         (format == (56u << 20) && d[3] == 0xd0000f2e) :
-        plane == Plane::data &&
+        plane == Plane::r8 ? (format == (1u << 20) && d[3] == 0x90000204) :
         ((format == (29u << 20) && d[3] == 0xd000022c) ||  // RG16_FLOAT, array
          (format == (22u << 20) && d[3] == 0xd0000204) ||  // R32_FLOAT, array
          (format == (27u << 20) && d[3] == 0x9000022c));   // RG16_UINT, 2D
     if (!valid || (d[2] & ~0x0fffcfffu) ||
         d[4] || (d[5] & ~0x00700000u) || d[6] || d[7])
-        throw Error{plane == Plane::bgra ? "unsupported_linear_bgra_image" : "unsupported_linear_data_image", 0};
+        throw Error{plane == Plane::bgra ? "unsupported_linear_bgra_image" :
+                    plane == Plane::r8 ? "unsupported_linear_r8_image" : "unsupported_linear_data_image", 0};
     return dense_extent((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
                         1 + (d[1] >> 30) + ((d[2] & 4095) << 2), 1 + (d[2] >> 14), plane);
 }
@@ -70,6 +71,10 @@ inline LinearColor target(auto&& get, Word slot, Plane plane) {
 
 inline LinearColor linear_bgra_image(std::span<const Word, 8> d) {
     return linear_detail::image(d, linear_detail::Plane::bgra);
+}
+
+inline LinearColor linear_r8_image(std::span<const Word, 8> d) {
+    return linear_detail::image(d, linear_detail::Plane::r8);
 }
 
 inline LinearColor linear_data_image(std::span<const Word, 8> d) {

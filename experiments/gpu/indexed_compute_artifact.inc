@@ -263,7 +263,8 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
                     auto& texture=textures[index+element++];
                     if (storage) {
                         const auto& plane=a.views.outputs.at(output);
-                        if (slot!=(plane.volume ? 42 : 39)) fail("invalid_grid_storage_shape");
+                        const bool twoD = plane.layout == IndexedComputeImage::Layout::tiled_rg16_2d;
+                        if (slot!=(plane.volume ? 42 : twoD ? 38 : 39)) fail("invalid_grid_storage_shape");
                         const auto format=compute_texture_detail::layout(plane).format;
                         NSString* expectedScalar = format==MTLPixelFormatR32Float ? @"float" : @"uint";
                         if (![expectedScalar isEqual:b[@"sample_scalar"]]) fail("invalid_grid_storage_scalar");
@@ -297,9 +298,11 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
         }
         if ([@"storage_image" isEqual:b[@"type"]]) {
             if (!a.image || image || n!=1 || index || it->role!=CompiledBindingRole::guest_images ||
+                (a.image->layout==IndexedComputeImage::Layout::linear_rg16_array && slot!=39) ||
                 boolean(b[@"needs_byte_size"]) || word(b[@"format"]) ||
                 ![(a.image->volume ? @"3d" : @"2d_array") isEqual:b[@"shape"]] ||
-                ![(a.image->texel_bytes==4 ? @"float" : @"uint") isEqual:b[@"sample_scalar"]])
+                ![(compute_texture_detail::layout(*a.image).format == MTLPixelFormatR32Float ?
+                   @"float" : @"uint") isEqual:b[@"sample_scalar"]])
                 fail("indexed_grid_image_slot");
             image = true;
             continue;

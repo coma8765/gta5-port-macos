@@ -11,6 +11,20 @@ id<MTLTexture> indexed_grid_sampled(id<MTLDevice> device, const std::array<Word,
         return indexed_sampled_uma(device,d,memory,mipmapped);
     }
 
+    if (binding == 10 && d[3] == 0x9000022c) {
+        const auto view = linear_data_image(d);
+        const auto bytes = resource_range(view.address,view.bytes,memory);
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Uint
+                                    width:view.width height:view.height mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture) fail("indexed_grid_texture_allocation");
+        [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
+                     withBytes:bytes.data() bytesPerRow:size_t(view.width)*4];
+        return texture;
+    }
+
     if (binding == 10) {
         // Format11_11_10UInt. The compiled image load extracts the three
         // fields from X, so supply the exact packed word, without conversion.
