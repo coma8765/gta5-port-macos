@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/indexed_limits.hpp"
 #include "gpu/submission.hpp"
 
 #include <algorithm>
@@ -9,9 +10,6 @@
 #include <vector>
 
 namespace ps5::gpu {
-inline constexpr size_t indexed_range_count_limit = 4096;
-inline constexpr size_t indexed_range_payload_limit = 128u << 20;
-inline constexpr size_t indexed_ranges_limit = indexed_range_payload_limit + 16 + 32 * indexed_range_count_limit;
 
 // Validate the PS5S base capture before extending it with ranges.bin.
 // Unresolved records remain diagnostics only and never authorize reads.
@@ -41,17 +39,19 @@ inline std::vector<BufferRange> append_indexed_ranges(SubmissionCapture& capture
     };
     for (auto* b : {&capture.commands, &capture.vertex, &capture.fragment})
         insert(b->address, b->words.size()*4);
-    for (auto& b : capture.resources) insert(b.address, b.bytes.size());
+    IndexedSnapshotBudget budget;
+    for (auto& b : capture.resources) {
+        require(budget.charge(b.bytes.size()), "invalid_capture_range");
+        insert(b.address, b.bytes.size());
+    }
     std::vector<Resource> pending;
     pending.reserve(count);
-    size_t remaining = indexed_range_payload_limit;
     for (size_t i = 0; i < count; ++i) {
         auto base = next(), size = next();
-        require(size && size <= remaining && size <= data.size(), "invalid_capture_range");
+        require(size && size <= data.size() && budget.charge(size), "invalid_capture_range");
         insert(base, size);
         pending.push_back({base, std::vector<uint8_t>(data.begin(), data.begin()+size)});
         data = data.subspan(size);
-        remaining -= size;
     }
     std::vector<BufferRange> unresolved;
     for (size_t i = 0; i < missing; ++i) unresolved.push_back({next(), next()});

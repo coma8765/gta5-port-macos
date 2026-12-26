@@ -148,7 +148,6 @@ std::vector<Entry> inventory(const fs::path& path) {
 }
 
 std::vector<BufferRange> extend(const Entry& item, SubmissionCapture& capture, Bytes* identity = nullptr) {
-    static_assert(max_ranges == indexed_range_count_limit && max_payload == indexed_range_payload_limit);
     auto bytes = read_file(item.file.parent_path() / "ranges.bin", indexed_ranges_limit);
     require(checksum(bytes) == item.ranges, "capture_resource_checksum");
     const auto before = capture.resources.size();

@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/indexed_limits.hpp"
 #include "../gpu/scoped_mip.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
@@ -85,7 +86,7 @@ class Snapshotter {
     std::set<Address> active_buffers;
     std::map<Address, std::vector<uint8_t>> data;
     std::set<std::pair<Address, size_t>> absent;
-    std::set<Address> split_tables;
+    std::set<Address> split_reads;
     std::set<std::pair<Word, Address>> programs;
     std::set<std::array<Word,2>> verified_primitives;
     std::set<std::array<Word,2>> verified_copies;
@@ -93,7 +94,7 @@ class Snapshotter {
     std::map<std::array<Word,2>, gpu::IndexedDescriptorLayout> pixel_layouts, compute_layouts;
     std::map<std::array<Word,2>, std::vector<Word>> mesh_entries;
     size_t index_budget = gpu::generic_vertex_budget;
-    size_t read_budget = 128ull << 20;
+    gpu::IndexedSnapshotBudget read_budget;
     size_t table_budget = 1ull << 20;
 
     void missing(Address base, size_t n) {
@@ -122,9 +123,9 @@ class Snapshotter {
         }
         if (first != data.end() && first->first <= base &&
             first->first + first->second.size() >= base + n) {
-            // Cached table bytes grant no extra access to command buffers,
+            // Cached table or image bytes grant no extra access to command buffers,
             // sync words or other ordinary operands.
-            if (source == Source::mapping && split_tables.contains(first->first) &&
+            if (source == Source::mapping && split_reads.contains(first->first) &&
                 !mappings.owns_virtual(base, n)) {
                 missing(base,n);
                 return {};
@@ -171,20 +172,19 @@ class Snapshotter {
                 return mappings.covers_virtual(lo, length);
             return mappings.owns_virtual(lo, length);
         };
-        if (length > read_budget || data.size() >= 4096 || !authorized()) {
+        if (data.size() >= gpu::indexed_range_count_limit || !authorized() || !read_budget.charge(length)) {
             missing(base, n);
             return {};
         }
-        read_budget -= length;
         std::vector<uint8_t> bytes(length);
         if (engine.memory().read(lo, bytes) != cpu::CopyResult::ok) {
             missing(base, n);
             return {};
         }
-        for (auto it = first; it != last; ++it) split_tables.erase(it->first);
+        for (auto it = first; it != last; ++it) split_reads.erase(it->first);
         data.erase(first, last);
-        if (source == Source::register_table && !mappings.owns_virtual(lo,length))
-            split_tables.insert(lo);
+        if ((source == Source::register_table || source == Source::color_plane) && !mappings.owns_virtual(lo,length))
+            split_reads.insert(lo);
         auto it = data.emplace(lo, std::move(bytes)).first;
         return std::span(it->second).subspan(base-lo, n);
     }
@@ -312,7 +312,9 @@ class Snapshotter {
             return missing((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),4);
         }
         if (keys.bytes) fetch(keys.address,keys.bytes);
-        fetch(color.address,color.bytes,d[3] == 0x90000f2e ? Source::mapping : Source::color_plane);
+        // Split linear planes must meet the offscreen journal alignment.
+        const bool aligned = !(color.address % 65536) && !(color.bytes % 65536);
+        fetch(color.address,color.bytes,d[3] == 0x90000f2e && !aligned ? Source::mapping : Source::color_plane);
     }
 
     void linear_image(Words image) {
@@ -373,9 +375,9 @@ class Snapshotter {
         const Address layers = image[4] + 1;
         // AnyPS5 TextureFormat and TextureTiling: single-level 64 KiB
         // blocks. A volume has depth blocks, an array has independent slices.
-        if (!(base % 65536) && image[3] == 0xa0900004 && format == 11) {
+        if (!(base % 65536) && ((image[3] == 0xa0900004 && format == 11) || image[3] == 0xa0900204)) {
             std::optional<gpu::ScopedVolumeLayout> volume;
-            try { volume = gpu::scoped_volume_layout(image); }
+            try { volume = image[3] == 0xa0900204 ? gpu::scoped_sampled_volume_layout(image) : gpu::scoped_volume_layout(image); }
             catch (const gpu::Error&) { return missing(base,4); }
             fetch(volume->address, volume->bytes, Source::color_plane);
             return;
@@ -497,7 +499,7 @@ class Snapshotter {
     void compute_sample(std::span<const Word,8> d) {
         if (gpu::indexed_data_control(d[3])) return data_image(d);
         const Address base = (Address(d[0])<<8) | (Address(d[1]&255)<<40);
-        if (d[3]==0xd0900fac) return storage_image(d);
+        if (d[3]==0xd0900fac || d[3]==0xa0900204) return storage_image(d);
         if ((d[1]&~255u)==(56u<<20) && !d[2] && d[5]==0x700000 && !d[6] && !d[7]) {
             if (d[3]==0xb0100f2e && d[4]==5 && !(base%256)) fetch(base,6*256);
             if (d[3]==0xa1b00f2e && !d[4] && !(base%65536)) fetch(base,65536,Source::color_plane);
@@ -548,7 +550,7 @@ class Snapshotter {
             if (bank == 0xc && data_control(d[3])) data_image(d.first<8>());
             else if (d[3] == 0x90100fac || d[3] == 0x90100f2e || d[3] == 0xd0100fac) standard_256_image(d);
             else if (d[3] == 0x90000fac) linear_image(d);
-            else if (d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
+            else if (d[3] == 0xa0900204 || d[3] == 0x90900f2e || (d[3] == 0xa1b00fac && (d[6] || d[7]))) storage_image(d);
             else if (d[3] == 0x91b00fac || d[3] == 0x91b0022c) sampled_tiles(d.first<8>());
         }
     }
@@ -576,14 +578,17 @@ class Snapshotter {
                 if (pixel_words > 32) throw gpu::Error{"stage_user_count_overflow", 0};
             }
             const auto it = pair ? pixel_layouts.find(*pair) : pixel_layouts.end();
-            // A direct R8_UNORM sampled image occupies pixel users 0..7.
+            // A direct R8_UNORM or R32_FLOAT sampled image occupies pixel users 0..7.
             // Compute has a distinct R8_UINT view with the same selectors.
             if (rsrc && !(rsrc->front() >> 28) && pixel_words >= 8 &&
                 (it == pixel_layouts.end() ||
                  std::ranges::find(it->second.direct_images,0) != it->second.direct_images.end())) {
                 if (const auto d = at<8>(state.sh,0xc); d && (*d)[3] == 0x90000204) {
                     std::optional<gpu::LinearColor> layout;
-                    try { layout = gpu::linear_r8_image(*d); }
+                    try {
+                        layout = ((*d)[1] & ~0xc00000ffu) == (22u << 20)
+                            ? gpu::linear_r32_image(*d) : gpu::linear_r8_image(*d);
+                    }
                     catch (const gpu::Error&) { missing((pointer(*d) << 8) & 0xffffffffffffull,4); }
                     if (layout) fetch(layout->address, layout->bytes);
                 }

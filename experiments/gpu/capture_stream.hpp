@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/indexed_limits.hpp"
 #include "gpu/submission.hpp"
 #include "save.hpp"
 #include "offline_display.hpp"
@@ -12,7 +13,7 @@
 
 namespace ps5::gpu::stream {
 namespace fs = std::filesystem;
-inline constexpr size_t max_events = 65536, max_ranges = 4096, max_payload = 128u << 20;
+inline constexpr size_t max_events = 65536, max_ranges = indexed_range_count_limit;
 inline constexpr size_t max_journal = 16u << 20;
 inline constexpr auto index_name = "stream.ps5gpu";
 
@@ -33,7 +34,8 @@ inline uint32_t submission_checksum(std::span<const uint8_t> bytes) {
 // PS5S v1 stays unchanged. Additional large snapshots and unresolved
 // ranges have their own little-endian, address-based record.
 inline std::vector<uint8_t> encode_ranges(std::span<const Resource> extra,
-                                          std::span<const BufferRange> missing) {
+                                          std::span<const BufferRange> missing,
+                                          std::span<const Resource> inline_resources = {}) {
     require(extra.size() <= max_ranges && missing.size() <= max_ranges, "too_many_capture_ranges");
     std::vector<uint8_t> bytes;
     auto append = [&](uint64_t n) {
@@ -41,10 +43,10 @@ inline std::vector<uint8_t> encode_ranges(std::span<const Resource> extra,
     };
     append(extra.size());
     append(missing.size());
-    size_t remaining = max_payload;
+    IndexedSnapshotBudget budget;
+    for (const auto& r : inline_resources) require(budget.charge(r.bytes.size()), "capture_range_limit");
     for (auto& r : extra) {
-        require(!r.bytes.empty() && r.bytes.size() <= remaining, "capture_range_limit");
-        remaining -= r.bytes.size();
+        require(!r.bytes.empty() && budget.charge(r.bytes.size()), "capture_range_limit");
         append(r.address);
         append(r.bytes.size());
         bytes.insert(bytes.end(), r.bytes.begin(), r.bytes.end());
@@ -116,7 +118,7 @@ public:
         if (display) display->validate();
         order.observe(capture.queue_id, capture.sequence);
         auto bytes = encode_submission(capture);
-        auto ranges = encode_ranges(extra, missing);
+        auto ranges = encode_ranges(extra, missing, capture.resources);
         const auto id = std::to_string(count + 1);
         auto path = directory / id;
         require(mkdir(path.c_str(), 0700) == 0, "capture_event_create");

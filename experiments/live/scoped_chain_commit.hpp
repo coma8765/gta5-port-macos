@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/indexed_limits.hpp"
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_surface.hpp"
 #include "scoped_indexed_plan.hpp"
@@ -42,10 +43,9 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
     reserve(descriptor,16);
     reserve(base.commands.address,base.commands.words.size()*4);
     std::vector<gpu::Snapshot> memory;
-    size_t remaining = 128u << 20;
+    gpu::IndexedSnapshotBudget snapshot;
     for (const auto& r : capture.resources) {
-        require(r.bytes.size() <= remaining);
-        remaining -= r.bytes.size();
+        require(snapshot.charge(r.bytes.size()));
         reserve(r.address,r.bytes.size());
         memory.push_back({r.address,r.bytes});
     }

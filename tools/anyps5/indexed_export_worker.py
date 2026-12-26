@@ -47,7 +47,7 @@ def export(args, request):
     ranges = request / "ranges.bin" if "ranges.bin" in files else None
     check_file(frame, 4 << 20)
     if ranges is not None:
-        check_file(ranges, (128 << 20) + 16 + 32 * 4096)
+        check_file(ranges, (256 << 20) + 16 + 32 * 4096)
     if indexed_pack.capture_digest(frame, ranges) != request.name:
         raise ValueError("shader input digest mismatch")
     # pack revalidates a private snapshot and publishes the directory atomically.
