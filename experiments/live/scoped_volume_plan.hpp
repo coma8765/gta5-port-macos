@@ -25,12 +25,22 @@ inline bool packets(const gpu::SubmissionCapture& capture, Effects& effects) noe
     using gpu::Address;
     using gpu::Word;
     using Step = gpu::SyncStep;
-    const std::span<const Word> w = capture.commands.words;
+    const std::span<const Word> commands = capture.commands.words;
     const auto base = capture.commands.address;
     if (capture.origin != gpu::Origin::live || capture.queue_id <= compute_begin ||
-        capture.queue_id > compute_end || !capture.sequence || w.size() != 113 ||
-        !base || base % 4 || base > (Address{1} << 48) - w.size_bytes())
+        capture.queue_id > compute_end || !capture.sequence || commands.size() < 113 ||
+        !base || base % 4 || base > (Address{1} << 48) - commands.size_bytes())
         return false;
+
+    // Early SET_SH_REGs can only touch compute users which the full
+    // launch overwrites before dispatch. No user data is read by the
+    // intervening timestamps or memory wait.
+    const size_t prefix = commands.size() - 113;
+    if (prefix) {
+        if (prefix < 3 || prefix > 12 || commands[0] != (0xc0007600u | Word(prefix-2) << 16) ||
+            commands[1] < 0x240 || commands[1] > 0x24a - (prefix-2)) return false;
+    }
+    const auto w = commands.subspan(prefix);
 
     auto at = [&](size_t offset, std::initializer_list<Word> values) {
         return std::equal(values.begin(), values.end(), w.subspan(offset).begin());
@@ -72,11 +82,12 @@ inline bool packets(const gpu::SubmissionCapture& capture, Effects& effects) noe
 
     // Each external qword must be independent, including the wait source.
     for (size_t i = 0; i < effects.size(); ++i) {
-        const auto& step = effects[i];
+        auto& step = effects[i];
+        step.offset += prefix;
         if (step.kind != Step::release && step.kind != Step::wait) continue;
         const auto address = step.address;
         if (!address || address >> 48 || address % 8 ||
-            (address < base + w.size_bytes() && base < address + 8))
+            (address < base + commands.size_bytes() && base < address + 8))
             return false;
         for (size_t j = 0; j < i; ++j)
             if (effects[j].address == address) return false;
@@ -97,12 +108,12 @@ inline ScopedVolumePlan plan_scoped_volume(const gpu::SubmissionCapture& capture
     const std::span<const gpu::Word> words = capture.commands.words;
     try {
         auto queue = gpu::CommandReducer{}.reduce_indexed(
-            {words.subspan(begin, volume_detail::flush - begin), {}},
-            capture.commands.address + begin * sizeof(gpu::Word));
+            {words.subspan(effects.front().offset + begin, volume_detail::flush - begin), {}},
+            capture.commands.address + (effects.front().offset + begin) * sizeof(gpu::Word));
         if (queue.steps.size() == 1) {
             auto* grid = std::get_if<gpu::GridStep>(&queue.steps.front());
             if (grid && grid->offset == volume_detail::dispatch - begin && grid->registers) {
-                grid->offset += begin;
+                grid->offset += begin + effects.front().offset;
                 return {*grid, {effects.begin(), effects.end()}};
             }
         }

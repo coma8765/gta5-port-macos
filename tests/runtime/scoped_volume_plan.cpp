@@ -153,6 +153,28 @@ void reject(const gpu::SubmissionCapture& capture) {
     throw std::runtime_error("invalid volume submission accepted");
 }
 
+void prefixed() {
+    auto capture = fixture();
+    auto& w = capture.commands.words;
+    w.insert(w.begin(),{0xc00a7600,0x240,0,1,2,3,4,5,6,7,8,9});
+    const auto plan = plan_scoped_volume(capture);
+    check(plan.grid.offset == 86 && plan.effects.size() == 9);
+    const auto plain = plan_scoped_volume(fixture());
+    for (size_t i=0; i<plan.effects.size(); ++i)
+        check(plan.effects[i].offset == plain.effects[i].offset + 12);
+    for (Word i=0; i<10; ++i)
+        check(gpu::register_value(plan.grid.registers,0x2e40+i) == 100+i);
+    w[1] = 0x241;
+    reject(capture); // Leaves one stale user slot.
+    w[1] = 0x240;
+    w[0] ^= 0x10000;
+    reject(capture);
+    w[0] ^= 0x10000;
+    w[15] = Word(capture.commands.address+120*4);
+    w[16] = 0;
+    reject(capture); // Release overlaps the last words of the original stream.
+}
+
 void malformed() {
     const auto valid = fixture();
     auto change = [&](auto edit) {
@@ -188,5 +210,6 @@ void malformed() {
 int main() {
     pending_checkpoint();
     ordered_plan();
+    prefixed();
     malformed();
 }
