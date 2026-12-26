@@ -162,7 +162,10 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);
             if (!runtime.readMemory || !runtime.accessible) throw std::runtime_error("bounded_runtime_callbacks_missing");
             try {
-                return Recompile(request);
+                auto result = Recompile(request);
+                if (result.poisonedSrtReads || result.imageTableFaults)
+                    throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+                return result;
             } catch (const std::exception& error) {
                 std::string_view text(error.what());
                 const char* stage = request.shader.stage == ShaderStage::Vertex ? "vertex" : "fragment";

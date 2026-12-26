@@ -44,6 +44,69 @@ def artifact(path):
     return path
 
 
+def array_image(stage, items, *, abi=False):
+    """Return the indexed fragment texture and sampler counts for ABI comparison."""
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ValueError("invalid indexed bindings")
+    shape = ("shape", "2d_array") if abi else ("image_shape", 2)
+    if not any(b.get(shape[0]) == shape[1] or b.get("binding") == 69 for b in items):
+        return False
+    if stage != "fragment":
+        raise ValueError("invalid indexed array image")
+    counts = {}
+    textures = set()
+    masks = []
+    for b in items:
+        slot = b.get("binding")
+        sampling = (b.get("type") in ("sampled_image", "sampler") if abi else
+                    b.get("kind") in (4, 6) or b.get("role") in (1, 2))
+        if not sampling and slot not in (68, 69, 122) and shape[0] not in b:
+            continue
+        if type(slot) is not int or slot not in (68, 69, 122) or slot in counts:
+            raise ValueError("unexpected indexed sampling binding")
+        sampler = slot == 122
+        # Match bridge::Bindings. Samplers have a separate Metal slot namespace.
+        limit = 16 if sampler else 128
+        count = b.get("count")
+        if type(count) is not int or not 1 <= count <= limit or (slot == 69 and count != 1):
+            raise ValueError("invalid indexed sampling count")
+        counts[slot] = count
+        expected = {"set": 0}
+        if abi:
+            expected.update(type="sampler" if sampler else "sampled_image", needs_byte_size=False)
+            if not sampler:
+                expected.update(shape="2d_array" if slot == 69 else "2d", sample_scalar="float")
+            start = b.get("metal_index")
+            if type(start) is not int or start < 0 or start + count > limit:
+                raise ValueError("invalid indexed Metal slot")
+            if not sampler:
+                slots = range(start, start + count)
+                if not textures.isdisjoint(slots):
+                    raise ValueError("overlapping indexed Metal textures")
+                textures.update(slots)
+        else:
+            expected.update(kind=6 if sampler else 4, role=2 if sampler else 1)
+            if not sampler:
+                expected.update(image_shape=2 if slot == 69 else 1)
+            words = b.get("guest_descriptor")
+            if (not isinstance(words, list) or len(words) != count * (4 if sampler else 8) or
+                    any(type(w) is not int or not 0 <= w <= 0xffffffff for w in words)):
+                raise ValueError("invalid indexed sampling descriptor")
+            usage = b.get("image_samplers")
+            if (not isinstance(usage, list) or len(usage) != (0 if sampler else count) or
+                    (slot == 69 and not usage[0])):
+                raise ValueError("invalid indexed sampler references")
+            masks.extend(usage)
+        if ((sampler and (shape[0] in b or "sample_scalar" in b)) or
+                any(type(b.get(k)) is not type(v) or b[k] != v for k, v in expected.items())):
+            raise ValueError("invalid indexed sampling metadata")
+    # An image fetch without sampling legitimately has a zero mask.
+    if (counts.keys() != {68, 69, 122} or
+            any(type(mask) is not int or not 0 <= mask < (1 << counts[122]) for mask in masks)):
+        raise ValueError("incomplete indexed sampling bindings")
+    return counts
+
+
 def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
     if ranges is None:
         run(args.first_draw, "--indexed-pair", snapshot, str(ordinal), pair)
@@ -66,13 +129,17 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
             if (type(address) is not int or address <= 0 or address % 4 or
                     type(draw.get("ordinal")) is not int or draw["ordinal"] != ordinal):
                 raise ValueError(f"pair{ordinal} {stage} stream draw mismatch")
+        array = array_image(stage, module.get("bindings", []))
         run(args.spirv_val, "--target-env", "vulkan1.1", spv)
         abi = pair / (stage + ".abi.json")
         extra = ["--simd32-vertex"] if stage == "vertex" else []
+        if array:
+            extra.append("--indexed-array-image")
         run(args.translate_stage, spv, stage, pair / (stage + ".metal"), abi,
             "--inline-precise", "--scalar-regions", *extra)
         reflection = json.loads(artifact(abi).read_bytes())
-        if not isinstance(reflection, dict) or reflection.get("entry_point") != stage + "_main":
+        if (not isinstance(reflection, dict) or reflection.get("entry_point") != stage + "_main" or
+                array_image(stage, reflection.get("resources", []), abi=True) != array):
             raise ValueError(f"pair{ordinal} {stage} ABI mismatch")
 
     if {p.name for p in pair.iterdir()} != ARTIFACTS:

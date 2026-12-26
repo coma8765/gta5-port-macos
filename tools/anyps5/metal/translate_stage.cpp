@@ -94,9 +94,10 @@ std::string identifier(std::string name, const char* fallback) {
 }
 
 void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path,
-               bool inline_precise, bool scalar_regions, bool simd32_vertex) {
+               bool inline_precise, bool scalar_regions, bool simd32_vertex, bool indexed_array_image) {
     const bool vertex = stage == "vertex";
     if (!vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
+    if (indexed_array_image && vertex) throw std::runtime_error("expected_indexed_fragment_stage");
     const auto model = vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
     const auto entry = vertex ? "vertex_main" : "fragment_main";
     auto words = read_words(source);
@@ -139,6 +140,7 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
     std::ofstream abi(abi_path);
     abi << std::boolalpha << R"({"entry_point":")" << entry << R"(","resources":[)";
     const char* separator = "";
+    bool found_array = false;
     const auto describe = [&](const auto& bindings, std::string_view type, bool storage) {
         for (const auto& b : bindings) {
             if (!compiler.has_decoration(b.id, spv::DecorationDescriptorSet) ||
@@ -153,10 +155,23 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
                 << R"(,"count":)" << count(shader_type)
                 << R"(,"needs_byte_size":)" << needs_size;
             if (type == "sampled_image") {
-                if (shader_type.image.dim != spv::Dim2D || shader_type.image.arrayed || shader_type.image.ms)
+                const auto& image = shader_type.image;
+                if (image.dim != spv::Dim2D || image.ms)
                     throw std::runtime_error("unsupported_metal_image_shape");
-                const auto& component = compiler.get_type(shader_type.image.type);
-                abi << R"(,"shape":"2d","sample_scalar":")" << scalar_type(component) << '"';
+                const auto& component = compiler.get_type(image.type);
+                if (image.arrayed) {
+                    // The indexed producer declares one texture with array layers,
+                    // independently of the number of plain 2D descriptors.
+                    if (!indexed_array_image || found_array || image.depth || image.sampled != 1 ||
+                        compiler.get_decoration(b.id, spv::DecorationDescriptorSet) != 0 ||
+                        compiler.get_decoration(b.id, spv::DecorationBinding) != 69 ||
+                        count(shader_type) != 1 || component.basetype != SPIRType::Float ||
+                        component.width != 32 || component.vecsize != 1 || component.columns != 1)
+                        throw std::runtime_error("unsupported_metal_image_shape");
+                    found_array = true;
+                }
+                abi << R"(,"shape":")" << (image.arrayed ? "2d_array" : "2d")
+                    << R"(","sample_scalar":")" << scalar_type(component) << '"';
             }
             abi << '}';
             separator = ",";
@@ -165,6 +180,8 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
     describe(resources.storage_buffers, "storage_buffer", true);
     describe(resources.uniform_buffers, "uniform_buffer", false);
     describe(resources.separate_images, "sampled_image", false);
+    if (indexed_array_image && !found_array)
+        throw std::runtime_error("missing_indexed_array_image");
     describe(resources.separate_samplers, "sampler", false);
     abi << R"(],"buffer_size_table_index":)";
     if (compiler.needs_buffer_size_buffer()) abi << options.buffer_size_buffer_index;
@@ -210,12 +227,13 @@ int main(int argc, char** argv) try {
     }
     // Only use for validated paired compiler modules targeting 32 lanes.
     const bool simd32_vertex = argc >= 6 && std::string_view(argv[argc-1]) == "--simd32-vertex";
-    if (simd32_vertex) --argc;
+    const bool indexed_array_image = argc >= 6 && std::string_view(argv[argc-1]) == "--indexed-array-image";
+    if (simd32_vertex || indexed_array_image) --argc;
     const bool inline_precise = argc >= 6 && std::string_view(argv[5]) == "--inline-precise";
     const bool regions = inline_precise && argc == 7 && std::string_view(argv[6]) == "--scalar-regions";
     if (argc != 5 && !(argc == 6 && inline_precise) && !regions)
-        throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex]");
-    translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions, simd32_vertex);
+        throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json [--inline-precise [--scalar-regions]] [--simd32-vertex|--indexed-array-image]");
+    translate(argv[1], argv[2], argv[3], argv[4], inline_precise, regions, simd32_vertex, indexed_array_image);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -29,6 +29,9 @@ class IndexedPack(unittest.TestCase):
         self.ranges = None
         self.bad_draw = {}
         self.fault = ""
+        self.fragment_bindings = []
+        self.fragment_resources = []
+        self.expect_array = False
         mock = patch.object(indexed_pack.subprocess, "run", side_effect=self.tool)
         self.addCleanup(mock.stop)
         mock.start()
@@ -72,6 +75,8 @@ class IndexedPack(unittest.TestCase):
                 (pair / (stage + ".spv")).write_bytes(data)
                 meta = dict(stage=stage, capture_sha256=self.sha, spirv_sha256=hashlib.sha256(data).hexdigest(),
                             draw=dict(index_count=3, packet_word_offset=100 + int(ordinal)))
+                if stage == "fragment":
+                    meta["bindings"] = self.fragment_bindings
                 if self.ranges is not None:
                     meta["draw"].update(segment_address=0x100000004, ordinal=int(ordinal))
                     meta["draw"].update(self.bad_draw)
@@ -91,8 +96,11 @@ class IndexedPack(unittest.TestCase):
         else:
             _, spv, stage, metal, abi, *flags = cmd
             self.calls.append("translate " + stage)
+            extra = ["--simd32-vertex"] if stage == "vertex" else []
+            if stage == "fragment" and self.expect_array:
+                extra.append("--indexed-array-image")
             self.assertEqual(flags, ["--inline-precise", "--scalar-regions"] +
-                             (["--simd32-vertex"] if stage == "vertex" else []))
+                             extra)
             self.assertEqual(spv.stem, stage)
             if self.fault == "translate" and spv.parent.name == "pair1":
                 raise subprocess.CalledProcessError(2, cmd)
@@ -102,7 +110,8 @@ class IndexedPack(unittest.TestCase):
                 metal.symlink_to(self.capture)
             elif self.fault != "missing":
                 metal.write_text(stage)
-            abi.write_text(json.dumps(dict(entry_point=stage + "_main")))
+            resources = self.fragment_resources if stage == "fragment" else []
+            abi.write_text(json.dumps(dict(entry_point=stage + "_main", resources=resources)))
             if self.fault in ("frame", "ranges") and spv.parent.name == "pair1" and stage == "fragment":
                 path = self.snapshots[self.fault]
                 path.chmod(0o600)
@@ -148,6 +157,114 @@ class IndexedPack(unittest.TestCase):
 
     def test_success(self):
         self.check_success()
+
+    def image_pair(self, array):
+        self.fragment_bindings = [dict(set=0, binding=68, kind=4, role=1, count=4, image_shape=1)]
+        self.fragment_resources = [dict(set=0, binding=68, type="sampled_image", count=4,
+                                        shape="2d", sample_scalar="float")]
+        self.expect_array = array
+        if array:
+            self.fragment_bindings[0].update(guest_descriptor=[0]*32, image_samplers=[0,2,2,2])
+            self.fragment_resources[0].update(metal_index=0, needs_byte_size=False)
+            self.fragment_bindings.append(dict(set=0, binding=122, kind=6, role=2, count=2,
+                                               guest_descriptor=[0]*8, image_samplers=[]))
+            self.fragment_resources.append(dict(set=0, binding=122, type="sampler", count=2,
+                                                metal_index=0, needs_byte_size=False))
+            self.fragment_bindings.append(dict(set=0, binding=69, kind=4, role=1, count=1, image_shape=2,
+                                               guest_descriptor=[0]*8, image_samplers=[1]))
+            self.fragment_resources.append(dict(set=0, binding=69, type="sampled_image", count=1,
+                                                shape="2d_array", sample_scalar="float",
+                                                metal_index=4, needs_byte_size=False))
+
+    def test_plain_images_keep_default_translation(self):
+        self.image_pair(False)
+        self.check_success()
+
+    def test_array_opt_in_preserves_plain_images(self):
+        self.stream()
+        self.image_pair(True)
+        self.check_success()
+        abi = json.loads((self.output / "pair0" / "fragment.abi.json").read_bytes())
+        self.assertEqual([b["shape"] for b in abi["resources"] if b["type"] == "sampled_image"],
+                         ["2d", "2d_array"])
+
+    def test_array_slots_follow_reflection_order_independently(self):
+        self.image_pair(True)
+        self.fragment_resources[0]["metal_index"] = 1
+        self.fragment_resources[2]["metal_index"] = 0
+        self.fragment_resources.reverse()
+        self.check_success()
+
+    def test_invalid_array_companions(self):
+        for index, field, value in (
+            (0, "image_shape", 2), (0, "role", True), (0, "guest_descriptor", [0]*31),
+            (0, "image_samplers", [0,2,2]), (0, "image_samplers", [0,2,2,4]),
+            (1, "kind", 4), (1, "role", 1), (1, "count", 0), (1, "image_shape", 1),
+            (1, "guest_descriptor", [0]*7), (1, "image_samplers", [1]),
+            (2, "image_samplers", [True]), (2, "image_samplers", [-1]),
+            (2, "image_samplers", [0]),
+        ):
+            with self.subTest(index=index, field=field, value=value):
+                self.image_pair(True)
+                self.fragment_bindings[index][field] = value
+                self.failed(self.argv)
+                self.assertNotIn("translate fragment", self.calls)
+        for index in (0, 1):
+            self.image_pair(True)
+            self.fragment_bindings.pop(index)
+            self.failed(self.argv)
+
+    def test_invalid_array_metal_bindings(self):
+        for index, field, value in (
+            (0, "count", 3), (0, "sample_scalar", "uint"), (0, "shape", "2d_array"),
+            (0, "metal_index", 125), (0, "needs_byte_size", True),
+            (1, "type", "sampled_image"), (1, "count", 3), (1, "metal_index", 15),
+            (1, "shape", "2d"), (1, "metal_index", False),
+            (2, "metal_index", -1), (2, "metal_index", 3), (2, "metal_index", 128),
+        ):
+            with self.subTest(index=index, field=field, value=value):
+                self.image_pair(True)
+                self.fragment_resources[index][field] = value
+                self.failed(self.argv)
+        for index in (0, 1, 2):
+            self.image_pair(True)
+            self.fragment_resources[index].pop("metal_index")
+            self.failed(self.argv)
+            self.image_pair(True)
+            self.fragment_resources.pop(index)
+            self.failed(self.argv)
+
+    def test_invalid_array_producer(self):
+        for field, value in (("kind", 5), ("role", 2), ("image_shape", 1), ("image_shape", 2.0),
+                             ("binding", 68), ("set", 1), ("count", 2), ("count", True)):
+            with self.subTest(field=field, value=value):
+                self.image_pair(True)
+                self.fragment_bindings[-1][field] = value
+                self.failed(self.argv)
+                self.assertNotIn("translate fragment", self.calls)
+        self.image_pair(True)
+        self.fragment_bindings.append(self.fragment_bindings[-1])
+        self.failed(self.argv)
+        with self.assertRaises(ValueError):
+            indexed_pack.array_image("vertex", self.fragment_bindings[:3])
+
+    def test_invalid_array_reflection(self):
+        for field, value in (("type", "sampler"), ("sample_scalar", "uint"), ("shape", "2d"),
+                             ("binding", 68), ("set", False), ("count", 2)):
+            with self.subTest(field=field, value=value):
+                self.image_pair(True)
+                self.fragment_resources[-1][field] = value
+                self.failed(self.argv)
+        self.image_pair(True)
+        self.fragment_resources.pop()
+        self.failed(self.argv)
+        self.image_pair(True)
+        self.fragment_resources.append(self.fragment_resources[-1])
+        self.failed(self.argv)
+        self.image_pair(True)
+        self.fragment_bindings.pop()
+        self.expect_array = False
+        self.failed(self.argv)
 
     def check_success(self):
         indexed_pack.main(self.argv)
