@@ -118,7 +118,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             const auto& draw = std::get<IndexedDrawStep>(step);
             const auto offset = draw.indices.draw_offset;
             if (pending) throw Error{"missing_indexed_acquire",offset};
-            // Consecutive draws sharing a dense attachment run inside a
+            // Consecutive draws sharing compatible attachments run inside a
             // single encoder. No synchronization or compute step is crossed.
             std::vector<IndexedBatchItem> batch{{&draw,input.commands.address,ordinal++}};
             while (i+1 < queue.steps.size()) {
@@ -127,8 +127,31 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
                 batch.push_back({next,input.commands.address,ordinal++});
                 ++i;
             }
+            std::optional<IndexedMeshTargets> mesh;
+            if (indexed_mesh_route(draw)) {
+                mesh = indexed_mesh_targets(draw,memory);
+                size_t remaining = budget;
+                for (const auto& target : mesh->targets)
+                    for (auto plane : {target.color,target.keys}) {
+                        if (plane.bytes > remaining) throw Error{"indexed_working_set_limit",offset};
+                        remaining -= plane.bytes;
+                        if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
+                    }
+            }
             auto pass = render(std::span<const IndexedBatchItem>(batch),std::span<const Snapshot>(memory));
             if (pass.writes.empty()) throw Error{"empty_indexed_draw_result",offset};
+            if (mesh) {
+                if (pass.writes.size() != 2*mesh->targets.size()) throw Error{"invalid_mesh_outputs",offset};
+                for (const auto& target : mesh->targets)
+                    for (auto plane : {target.color,target.keys}) {
+                        const auto it = std::ranges::find(pass.writes,plane.address,&Resource::address);
+                        if (it == pass.writes.end() || it->bytes.size() != plane.bytes)
+                            throw Error{"invalid_mesh_outputs",offset,plane.address,plane.bytes};
+                        if (plane.address == target.keys.address &&
+                            !std::ranges::all_of(it->bytes,[](auto k) { return k == 0xff; }))
+                            throw Error{"invalid_mesh_keys",offset,plane.address,plane.bytes};
+                    }
+            }
             for (auto& write : pass.writes) stage(std::move(write),offset);
             out.changed_pixels.push_back(pass.changed_pixels);
             out.distinct_rgb.push_back(pass.distinct_rgb);

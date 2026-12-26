@@ -8,6 +8,8 @@
 #include "gpu/indexed_grid_proof.hpp"
 #include "scoped_mip.hpp"
 #include "gpu/indexed_raster.hpp"
+#include "gpu/indexed_mesh_resources.hpp"
+#include "gpu/indexed_mesh_targets.hpp"
 #include "gpu/indexed_streams.hpp"
 #include "gpu/indexed_surface.hpp"
 #include "gpu/indexed_bc7.hpp"
@@ -157,7 +159,11 @@ bool inspect_spirv(std::span<const Word> spirv, CompiledStage stage) {
         if (opcode == 14) { // OpMemoryModel
             if (count != 3 || memory_model) fail("invalid_compiled_spirv");
             memory_model = true;
-            physical |= spirv[i + 1] != 0; // Only Logical addressing is supported.
+            // Mesh packs use PhysicalStorageBuffer64 via the bounded
+            // page table. Other stage owners retain their own ABI gate.
+            if (stage == CompiledStage::mesh && spirv[i+1] != 5348)
+                fail("invalid_mesh_address_model");
+            physical |= spirv[i + 1] != 0;
         } else if (opcode == 17) { // OpCapability
             if (count != 2) fail("invalid_compiled_spirv");
             physical |= spirv[i + 1] == 5347; // PhysicalStorageBufferAddresses
@@ -193,7 +199,8 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     const auto fields = object([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
     if (word(fields[@"version"]) != 2) fail("unsupported_compiled_metadata_version");
     if ((expected == CompiledStage::compute) != (grid_fields != nullptr)) fail("invalid_compiled_stage_entry");
-    const auto name = grid_fields ? @"compute" : expected == CompiledStage::vertex ? @"vertex" : @"fragment";
+    const auto name = grid_fields ? @"compute" : expected == CompiledStage::vertex ? @"vertex" :
+                      expected == CompiledStage::mesh ? @"mesh" : @"fragment";
     if (![name isEqual:fields[@"stage"]] || ![@"main" isEqual:fields[@"entry_point"]])
         fail("invalid_compiled_stage_entry");
     if (![capture_hash isEqual:fields[@"capture_sha256"]]) fail("compiled_draw_capture_mismatch");
@@ -251,6 +258,11 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
         const auto b = object(item);
         const auto kind = static_cast<CompiledBindingKind>(word(b[@"kind"]));
         const auto role = static_cast<CompiledBindingRole>(word(b[@"role"]));
+        if (expected == CompiledStage::mesh) {
+            const auto reads = flags(b[@"buffer_read"]);
+            if (reads != std::vector<bool>(role == CompiledBindingRole::guest_buffers ? 4 : 0,true))
+                fail("invalid_mesh_buffer_reads");
+        }
         if (kind > CompiledBindingKind::sampler || role > CompiledBindingRole::image_storage_table)
             fail("invalid_compiled_binding");
         CompiledBinding entry{word(b[@"set"]), word(b[@"binding"]), kind, role,
@@ -2818,6 +2830,8 @@ struct IndexedStage {
     StageInput input;
     StageBindings<8> bindings{};
     IndexedStageResources resources;
+    IndexedMeshResources mesh{};
+    std::array<Word,3> local{};
     // Flat descriptor order is 2D, 2D array, then volume. Reflection
     // assigns independent Metal texture and sampler slot namespaces.
     std::vector<Word> texture_slots;
@@ -2826,12 +2840,15 @@ struct IndexedStage {
     id<MTLFunction> function;
 };
 
+#include "indexed_mesh_metal.inc"
+
 IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const SubmissionCapture& capture,
                                 const IndexedDrawStep& draw, std::span<const Snapshot> memory,
                                 const std::filesystem::path& dir, NSDictionary* manifest, CompiledStage kind,
                                 std::optional<IndexedStreamPosition> position) {
     const bool vertex = kind == CompiledStage::vertex;
-    const std::string name = vertex ? "vertex" : "fragment";
+    const bool mesh = kind == CompiledStage::mesh;
+    const std::string name = vertex ? "vertex" : mesh ? "mesh" : "fragment";
     const auto file = [&](const char* suffix) { return dir / (name + suffix); };
     auto expected = [&](const char* suffix) -> NSString* {
         NSString* key = [NSString stringWithUTF8String:(name + suffix).c_str()];
@@ -2844,10 +2861,10 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
     auto& input = result.input;
     input = stage(hash, kind, file(".spv").c_str(), file(".json").c_str(), expected(".json"), {}, &draw, position);
     const auto& module = input.module;
-    const auto program = bind_indexed_program(capture.resources,draw,vertex ?
+    const auto program = bind_indexed_program(capture.resources,draw,(vertex || mesh) ?
         IndexedProgramStage::primitive : IndexedProgramStage::pixel);
     if (input.queue != capture.queue_id || input.sequence != capture.sequence ||
-        program.entry != module.guest_entry || module.physical_addresses ||
+        program.entry != module.guest_entry || module.physical_addresses != mesh ||
         module.push_constants.size() > result.bindings.push.size())
         fail("indexed_stage_identity");
     for (const auto& [address, data] : {std::pair{program.header_address, program.header},
@@ -2856,7 +2873,7 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             fail("changed_indexed_shader");
     std::optional<IndexedPixelLayout> layout;
     std::vector<std::array<Word,4>> constants;
-    if (!vertex) {
+    if (!vertex && !mesh) {
         // bind_indexed_program checked the relocated user section. A
         // declared extension cannot fall back to direct descriptor search.
         Address user{};
@@ -2879,7 +2896,16 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
             }
         }
     }
-    result.resources = resolve_indexed_stage_resources(module,draw,memory,layout ? &*layout : nullptr,constants);
+    if (mesh) {
+        const auto code = program.instructions();
+        if (code.size()%4) fail("invalid_mesh_code_size");
+        // Forward branch targets are validated against the full entry.
+        if (code.empty() || code.size()>max_compiled_draw_bytes) fail("invalid_mesh_code_size");
+        std::vector<Word> isa(code.size()/4);
+        std::memcpy(isa.data(),code.data(),code.size());
+        result.mesh = indexed_mesh_resources(module,draw,isa,memory);
+    }
+    else result.resources = resolve_indexed_stage_resources(module,draw,memory,layout ? &*layout : nullptr,constants);
     const auto abi_data = read(file(".abi.json").c_str());
     const auto source = read(file(".metal").c_str());
     if (![digest(module.spirv) isEqual:expected(".spv")] ||
@@ -2887,68 +2913,72 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         ![digest(source) isEqual:expected(".metal")])
         fail("indexed_pack_hash_mismatch");
     const auto abi = json_bytes(abi_data);
-    NSString* entry = vertex ? @"vertex_main" : @"fragment_main";
-    // The stage resolver proved the user payload and layer specialization.
-    // ShaderData replaces push slot zero, so storage begins at index zero.
-    auto& slots = result.bindings;
-    const auto data = std::ranges::find(module.bindings,CompiledBindingRole::shader_data,&CompiledBinding::role);
-    if (data != module.bindings.end()) {
-        if (vertex || abi[@"push_constant"] != NSNull.null || word(abi[@"buffer_size_table_index"]) != 25 ||
-            data->guest_descriptor.empty()) fail("indexed_shader_data_abi");
-        slots.shader_data = data->guest_descriptor;
-        slots.storage_base = 0;
-        slots.shader_data_index = Word(result.resources.buffers.size());
-    } else if (module.bindings.empty() && module.push_constants.empty()) {
-        if (abi[@"push_constant"] != NSNull.null || abi[@"buffer_size_table_index"] != NSNull.null)
-            fail("indexed_empty_stage_abi");
+    NSString* entry = vertex ? @"vertex_main" : mesh ? @"mesh_main" : @"fragment_main";
+    if (mesh) {
+        result.local = indexed_mesh_abi(abi,draw);
     } else {
-        const auto push = object(abi[@"push_constant"]);
-        if (word(abi[@"buffer_size_table_index"]) != 25 ||
-            word(push[@"metal_index"]) || word(push[@"declared_bytes"]) != 128)
-            fail("indexed_translation_abi");
-    }
-    if (![entry isEqual:abi[@"entry_point"]] ||
-        array(abi[@"resources"],16).count != module.bindings.size())
-        fail("indexed_translation_abi");
-    std::set<Word> consumed;
-    std::array<bool,128> used_textures{};
-    std::array<Word,3> image_base{};
-    auto image_group = [](Word slot) { return slot == 72 ? 2 : slot == 69 ? 1 : 0; };
-    for (id item in array(abi[@"resources"],16)) {
-        auto b = object(item);
-        const auto slot = word(b[@"binding"]);
-        auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
-        if (word(b[@"set"]) || it == module.bindings.end() || !consumed.insert(slot).second ||
-            word(b[@"count"]) != it->count) fail("indexed_translation_resource");
-        const bool storage = it->kind == CompiledBindingKind::storage_buffer;
-        NSString* type = storage ? @"storage_buffer" :
-            (it->kind == CompiledBindingKind::sampled_image ? @"sampled_image" : @"sampler");
-        const auto index = word(b[@"metal_index"]);
-        const bool shader_data = it->role == CompiledBindingRole::shader_data;
-        if (![type isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) != (storage && !shader_data))
-            fail("indexed_translation_slot");
-        if (storage) {
-            if (index != (shader_data ? slots.shader_data_index : slots.storage_base))
-                fail("indexed_translation_slot");
-        } else if (it->kind == CompiledBindingKind::sampled_image) {
-            NSString* shape = slot == 72 ? @"3d" : slot == 69 ? @"2d_array" : @"2d";
-            if (![shape isEqual:b[@"shape"]] || ![@"float" isEqual:b[@"sample_scalar"]] ||
-                index >= used_textures.size() || it->count > used_textures.size()-index)
-                fail("indexed_texture_slot");
-            for (Word i=0; i<it->count; ++i)
-                if (std::exchange(used_textures[index+i],true)) fail("indexed_texture_overlap");
-            image_base[image_group(slot)] = index;
+        // The stage resolver proved the user payload and layer specialization.
+        // ShaderData replaces push slot zero, so storage begins at index zero.
+        auto& slots = result.bindings;
+        const auto data = std::ranges::find(module.bindings,CompiledBindingRole::shader_data,&CompiledBinding::role);
+        if (data != module.bindings.end()) {
+            if (vertex || abi[@"push_constant"] != NSNull.null || word(abi[@"buffer_size_table_index"]) != 25 ||
+                data->guest_descriptor.empty()) fail("indexed_shader_data_abi");
+            slots.shader_data = data->guest_descriptor;
+            slots.storage_base = 0;
+            slots.shader_data_index = Word(result.resources.buffers.size());
+        } else if (module.bindings.empty() && module.push_constants.empty()) {
+            if (abi[@"push_constant"] != NSNull.null || abi[@"buffer_size_table_index"] != NSNull.null)
+                fail("indexed_empty_stage_abi");
         } else {
-            if (index >= 16 || it->count > 16-index) fail("indexed_sampler_slot");
-            result.sampler_base = index;
+            const auto push = object(abi[@"push_constant"]);
+            if (word(abi[@"buffer_size_table_index"]) != 25 ||
+                word(push[@"metal_index"]) || word(push[@"declared_bytes"]) != 128)
+                fail("indexed_translation_abi");
         }
-    }
-    for (Word slot : {68u,69u,72u}) {
-        auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
-        if (it == module.bindings.end()) continue;
-        for (Word i=0; i<it->count; ++i) {
-            result.texture_slots.push_back(image_base[image_group(slot)]+i);
-            result.sampler_masks.push_back(it->image_samplers[i]);
+        if (![entry isEqual:abi[@"entry_point"]] ||
+            array(abi[@"resources"],16).count != module.bindings.size())
+            fail("indexed_translation_abi");
+        std::set<Word> consumed;
+        std::array<bool,128> used_textures{};
+        std::array<Word,3> image_base{};
+        auto image_group = [](Word slot) { return slot == 72 ? 2 : slot == 69 ? 1 : 0; };
+        for (id item in array(abi[@"resources"],16)) {
+            auto b = object(item);
+            const auto slot = word(b[@"binding"]);
+            auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
+            if (word(b[@"set"]) || it == module.bindings.end() || !consumed.insert(slot).second ||
+                word(b[@"count"]) != it->count) fail("indexed_translation_resource");
+            const bool storage = it->kind == CompiledBindingKind::storage_buffer;
+            NSString* type = storage ? @"storage_buffer" :
+                (it->kind == CompiledBindingKind::sampled_image ? @"sampled_image" : @"sampler");
+            const auto index = word(b[@"metal_index"]);
+            const bool shader_data = it->role == CompiledBindingRole::shader_data;
+            if (![type isEqual:b[@"type"]] || boolean(b[@"needs_byte_size"]) != (storage && !shader_data))
+                fail("indexed_translation_slot");
+            if (storage) {
+                if (index != (shader_data ? slots.shader_data_index : slots.storage_base))
+                    fail("indexed_translation_slot");
+            } else if (it->kind == CompiledBindingKind::sampled_image) {
+                NSString* shape = slot == 72 ? @"3d" : slot == 69 ? @"2d_array" : @"2d";
+                if (![shape isEqual:b[@"shape"]] || ![@"float" isEqual:b[@"sample_scalar"]] ||
+                    index >= used_textures.size() || it->count > used_textures.size()-index)
+                    fail("indexed_texture_slot");
+                for (Word i=0; i<it->count; ++i)
+                    if (std::exchange(used_textures[index+i],true)) fail("indexed_texture_overlap");
+                image_base[image_group(slot)] = index;
+            } else {
+                if (index >= 16 || it->count > 16-index) fail("indexed_sampler_slot");
+                result.sampler_base = index;
+            }
+        }
+        for (Word slot : {68u,69u,72u}) {
+            auto it = std::ranges::find(module.bindings,slot,&CompiledBinding::binding);
+            if (it == module.bindings.end()) continue;
+            for (Word i=0; i<it->count; ++i) {
+                result.texture_slots.push_back(image_base[image_group(slot)]+i);
+                result.sampler_masks.push_back(it->image_samplers[i]);
+            }
         }
     }
     auto& bindings = result.bindings;
@@ -2965,8 +2995,20 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
     if (@available(macOS 15, *)) options.mathMode = MTLMathModeSafe;
     else fail("indexed_math_mode_unavailable");
     auto library = [device newLibraryWithSource:text options:options error:nil];
-    result.function = native_metal::resolve(device,library,entry,vertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment);
+    const auto type = vertex ? MTLFunctionTypeVertex : mesh ? MTLFunctionTypeMesh : MTLFunctionTypeFragment;
+    result.function = native_metal::resolve(device,library,entry,type);
     if (!result.function) fail("indexed_stage_compile");
+    if (!module.specialization.empty()) {
+        auto values = [MTLFunctionConstantValues new];
+        for (MTLFunctionConstant* c in result.function.functionConstantsDictionary.allValues) {
+            auto it = std::ranges::find(module.specialization,c.index,&CompiledSpecialization::id);
+            if (it == module.specialization.end() || c.type != MTLDataTypeUInt)
+                fail("invalid_indexed_specialization");
+            [values setConstantValue:&it->value type:c.type atIndex:c.index];
+        }
+        result.function = [library newFunctionWithName:entry constantValues:values error:nil];
+        if (!result.function || result.function.functionType != type) fail("indexed_specialization");
+    }
     return result;
 }
 
@@ -3109,21 +3151,32 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         if (!device || !device.hasUnifiedMemory) fail("indexed_uma_required");
         auto hash = digest(original);
         const auto& firstDraw = *items.front().draw;
-        auto target = indexed_target(firstDraw,current);
-        // Hide the active attachment from all buffer, shader and texture reads.
+        const bool mesh = indexed_mesh_route(firstDraw);
+        MeshAttachments layered;
+        std::optional<IndexedSurface> surface;
+        if (mesh) layered.plan = indexed_mesh_targets(firstDraw,current);
+        else surface.emplace(indexed_target(firstDraw,current));
+        // Exclude every active color and metadata plane from sampled, buffer
+        // and physical reads, including indirect references.
         std::vector<Snapshot> memory(current.begin(),current.end());
         std::erase_if(memory,[&](const Snapshot& r) {
             auto overlaps = [&](Address base,size_t bytes) {
                 return bytes && (base < r.address ? r.address-base < bytes : base-r.address < r.data.size());
             };
-            return overlaps(target.address,target.bytes) || overlaps(target.key_address,target.key_bytes);
+            if (mesh) {
+                for (const auto& t : layered.plan.targets)
+                    if (overlaps(t.color.address,t.color.bytes) || overlaps(t.keys.address,t.keys.bytes)) return true;
+                return false;
+            }
+            return overlaps(surface->address,surface->bytes) || overlaps(surface->key_address,surface->key_bytes);
         });
-        const bool present = display && display->selects(target.address);
-        auto output = indexed_texture_uma(device,target,present);
+        const bool present = !mesh && display && display->selects(surface->address);
+        auto output = mesh ? nil : indexed_texture_uma(device,*surface,present);
         auto queue = [device newCommandQueue];
         auto commands = [queue commandBuffer];
         if (!commands) fail("indexed_pipeline_setup");
-        auto encoder = begin_compiled_render(commands,output,nil,firstDraw.indices.draw_offset);
+        auto encoder = mesh ? layered.begin(device,commands,current) :
+            begin_compiled_render(commands,output,nil,firstDraw.indices.draw_offset);
         struct EndPass {
             id<MTLRenderCommandEncoder> encoder;
             ~EndPass() { [encoder endEncoding]; }
@@ -3133,18 +3186,18 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             if (!item.draw || (!single_pair && !item.segment)) fail("invalid_indexed_item");
             const auto& draw = *item.draw;
             const auto& p = draw.indices;
-            if (items.size() > 1 && target.format == IndexedSurfaceFormat::rg16_float) {
+            if (!mesh && items.size() > 1 && surface->format == IndexedSurfaceFormat::rg16_float) {
                 const auto layout = linear_rg16_target_from_cx([&](Word reg) {
                     return register_value(draw.registers,0xa000+reg);
                 });
-                if (layout.address != target.address || layout.width != target.width ||
-                    layout.height != target.height) fail("indexed_attachment_change");
-            } else if (items.size() > 1) {
+                if (layout.address != surface->address || layout.width != surface->width ||
+                    layout.height != surface->height) fail("indexed_attachment_change");
+            } else if (!mesh && items.size() > 1) {
                 const auto layout = indexed_tiled_bgra_target_from_cx([&](Word reg) {
                     return register_value(draw.registers,0xa000+reg);
                 });
-                if (layout.color.address != target.address || layout.color.width != target.width ||
-                    layout.color.height != target.height || layout.cmask != target.key_address)
+                if (layout.color.address != surface->address || layout.color.width != surface->width ||
+                    layout.color.height != surface->height || layout.cmask != surface->key_address)
                     fail("indexed_attachment_change");
             }
             const auto dir = single_pair ? std::filesystem::path(path) :
@@ -3156,16 +3209,23 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             // Its manifest detects stale or mixed products, not authenticity.
             const auto manifest = json_file((std::filesystem::path(pair) / "manifest.json").c_str());
             if (manifest.count != 8) fail("invalid_indexed_manifest");
-            auto vs = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::vertex,position);
+            auto vs = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,mesh ? CompiledStage::mesh : CompiledStage::vertex,position);
             auto ps = load_indexed_stage(device,hash,capture,draw,memory,pair,manifest,CompiledStage::fragment,position);
-            const auto fetch = indexed_streams(capture,draw,vs.input.module,memory);
+            IndexedStreams fetch{};
+            if (mesh) {
+                const auto base = register_value(draw.registers,0xc24a);
+                if (!base || !generic_draw_range(p.count,*base)) fail("invalid_mesh_draw");
+                fetch.minimum = *base;
+                fetch.maximum = *base+p.count-1;
+            } else fetch = indexed_streams(capture,draw,vs.input.module,memory);
             for (const auto* input : {&vs.input,&ps.input})
                 if (input->first_vertex != fetch.minimum || input->vertex_count != fetch.maximum)
                     fail("indexed_vertex_bounds_mismatch");
             if (fetch.streams.size() > 16 || ps.resources.images.size() != ps.texture_slots.size() ||
                 ps.resources.samplers.size() > 8)
                 fail("indexed_resource_count");
-            auto state = indexed_raster(draw,target.width,target.height);
+            auto state = mesh ? indexed_mesh_raster(draw,layered.plan.width,layered.plan.height) :
+                indexed_raster(draw,surface->width,surface->height);
             std::vector<id<MTLTexture>> textures;
             std::vector<id<MTLSamplerState>> samplers;
             std::array<std::optional<bool>,8> mip_usage{};
@@ -3188,60 +3248,65 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 if (!sampler) fail("indexed_sampler_allocation");
                 samplers.push_back(sampler);
             }
-            auto desc = [MTLRenderPipelineDescriptor new];
-            desc.vertexFunction = vs.function;
-            desc.fragmentFunction = ps.function;
-            desc.colorAttachments[0].pixelFormat = output.pixelFormat;
-            configure_blend(desc.colorAttachments[0], *state.raster.blend_equations);
-            if (state.write_mask == 3)
-                desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen;
-            else if (state.write_mask == 7)
-                desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
-            auto layout = [MTLVertexDescriptor vertexDescriptor];
-            std::vector<DrawUpload> streams;
-            // 0 is push data, 1..8 storage and 25 the byte-size table.
-            constexpr size_t first = 9;
-            for (const auto& stream : fetch.streams) {
-                const size_t slot = first + streams.size();
-                auto attr = layout.attributes[stream.location];
-                attr.bufferIndex = slot;
-                switch (stream.format) {
-                case 20: attr.format = MTLVertexFormatUInt; break;
-                case 29: attr.format = MTLVertexFormatHalf2; break;
-                case 56: attr.format = MTLVertexFormatUChar4Normalized; break;
-                case 57: attr.format = MTLVertexFormatChar4Normalized; break;
-                case 60: attr.format = MTLVertexFormatUChar4; break;
-                case 64: attr.format = MTLVertexFormatFloat2; break;
-                case 74: attr.format = MTLVertexFormatFloat3; break;
-                case 77: attr.format = MTLVertexFormatFloat4; break;
-                default: fail("indexed_stream_format");
-                }
-                layout.layouts[slot].stride = stream.stride;
-                layout.layouts[slot].stepRate = 1;
-                layout.layouts[slot].stepFunction = stream.instance ?
-                    MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
-                if (stream.tail) {
-                    const auto size = stream.bytes.size() + stream.tail;
-                    auto padded = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
-                    if (!padded) fail("indexed_vertex_allocation");
-                    stream.write_padded({static_cast<uint8_t*>(padded.contents),size});
-                    streams.push_back({padded,0});
-                } else streams.push_back(uploads.copy(device,stream.bytes,stream.prefix));
-                if (!streams.back().buffer) fail("indexed_vertex_allocation");
-            }
-            desc.vertexDescriptor = layout;
-            NSError* error = nil;
-            auto pipeline = native_metal::pipeline(device,desc,nullptr,&error);
+            IndexedMeshDispatch grid{};
             DrawUpload index{};
-            if (!p.automatic) index = uploads.copy(device,fetch.indices,0);
-            if (!pipeline || (!p.automatic && !index.buffer)) fail("indexed_pipeline_setup");
-            [encoder setRenderPipelineState:pipeline];
-            if (!vs.input.module.push_constants.empty() || !vs.input.module.bindings.empty())
-                bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
+            if (mesh) {
+                grid = layered.bind(device,encoder,draw,vs,ps,current);
+            } else {
+                auto desc = [MTLRenderPipelineDescriptor new];
+                desc.vertexFunction = vs.function;
+                desc.fragmentFunction = ps.function;
+                desc.colorAttachments[0].pixelFormat = output.pixelFormat;
+                configure_blend(desc.colorAttachments[0], *state.raster.blend_equations);
+                if (state.write_mask == 3)
+                    desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen;
+                else if (state.write_mask == 7)
+                    desc.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+                auto layout = [MTLVertexDescriptor vertexDescriptor];
+                std::vector<DrawUpload> streams;
+                // 0 is push data, 1..8 storage and 25 the byte-size table.
+                constexpr size_t first = 9;
+                for (const auto& stream : fetch.streams) {
+                    const size_t slot = first + streams.size();
+                    auto attr = layout.attributes[stream.location];
+                    attr.bufferIndex = slot;
+                    switch (stream.format) {
+                    case 20: attr.format = MTLVertexFormatUInt; break;
+                    case 29: attr.format = MTLVertexFormatHalf2; break;
+                    case 56: attr.format = MTLVertexFormatUChar4Normalized; break;
+                    case 57: attr.format = MTLVertexFormatChar4Normalized; break;
+                    case 60: attr.format = MTLVertexFormatUChar4; break;
+                    case 64: attr.format = MTLVertexFormatFloat2; break;
+                    case 74: attr.format = MTLVertexFormatFloat3; break;
+                    case 77: attr.format = MTLVertexFormatFloat4; break;
+                    default: fail("indexed_stream_format");
+                    }
+                    layout.layouts[slot].stride = stream.stride;
+                    layout.layouts[slot].stepRate = 1;
+                    layout.layouts[slot].stepFunction = stream.instance ?
+                        MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+                    if (stream.tail) {
+                        const auto size = stream.bytes.size() + stream.tail;
+                        auto padded = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+                        if (!padded) fail("indexed_vertex_allocation");
+                        stream.write_padded({static_cast<uint8_t*>(padded.contents),size});
+                        streams.push_back({padded,0});
+                    } else streams.push_back(uploads.copy(device,stream.bytes,stream.prefix));
+                    if (!streams.back().buffer) fail("indexed_vertex_allocation");
+                }
+                desc.vertexDescriptor = layout;
+                NSError* error = nil;
+                auto pipeline = native_metal::pipeline(device,desc,nullptr,&error);
+                if (!p.automatic) index = uploads.copy(device,fetch.indices,0);
+                if (!pipeline || (!p.automatic && !index.buffer)) fail("indexed_pipeline_setup");
+                [encoder setRenderPipelineState:pipeline];
+                if (!vs.input.module.push_constants.empty() || !vs.input.module.bindings.empty())
+                    bind_stage(device,encoder,vs.bindings,true,p.draw_offset,&uploads);
+                for (size_t i=0; i<streams.size(); ++i)
+                    [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
+            }
             if (!ps.input.module.push_constants.empty() || !ps.input.module.bindings.empty())
                 bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
-            for (size_t i=0; i<streams.size(); ++i)
-                [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
             for (size_t i=0; i<textures.size(); ++i)
                 [encoder setFragmentTexture:textures[i] atIndex:ps.texture_slots[i]];
             for (size_t i=0; i<samplers.size(); ++i)
@@ -3251,7 +3316,13 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
             [encoder setFrontFacingWinding:state.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
             [encoder setCullMode:state.cull_back ? MTLCullModeBack : MTLCullModeNone];
-            if (p.automatic) {
+            if (mesh) {
+                const auto& g = grid.groups;
+                const auto& l = grid.local;
+                [encoder drawMeshThreadgroups:MTLSizeMake(g[0],g[1],g[2])
+                    threadsPerObjectThreadgroup:MTLSizeMake(1,1,1)
+                    threadsPerMeshThreadgroup:MTLSizeMake(l[0],l[1],l[2])];
+            } else if (p.automatic) {
                 const auto type = r.topology == PrimitiveTopology::triangle_strip ?
                     MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
                 [encoder drawPrimitives:type vertexStart:fetch.base vertexCount:p.count
@@ -3267,6 +3338,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) fail("indexed_draw_failed");
+        if (mesh) return layered.finish(current);
+        const auto& target = *surface;
         std::vector<uint8_t> pixels(target.linear.size());
         const size_t stride = target.pixel_bytes();
         [output getBytes:pixels.data() bytesPerRow:target.width*stride

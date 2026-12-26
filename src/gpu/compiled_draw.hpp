@@ -6,7 +6,7 @@
 
 namespace ps5::gpu {
 
-enum class CompiledStage : Word { vertex = 0, fragment = 4, compute = 5 };
+enum class CompiledStage : Word { vertex = 0, fragment = 4, compute = 5, mesh = 5365 };
 
 enum class CompiledBindingKind : Word {
     uniform_buffer, storage_buffer, uniform_texel_buffer, storage_texel_buffer,

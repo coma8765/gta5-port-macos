@@ -1,6 +1,7 @@
 #include "../../experiments/gpu/indexed_attachment.hpp"
 #include "../../experiments/gpu/indexed_execution.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
+#include "gpu/indexed_raster.hpp"
 
 #include <cstring>
 #include <map>
@@ -155,8 +156,15 @@ void wide() {
 void mesh_targets() {
     constexpr Word depth = 3, width = 65, height = 33;
     constexpr size_t bytes = 65536 * depth;
+    const auto bits = [](float value) { return std::bit_cast<Word>(value); };
+    constexpr Word corner = width | (height << 16);
     Context cx{{0x2d5,0x2030},{0x1ff,70},{0x29b,2},{0x2ce,5},{0x2ab,7},
                {0x200,0},{0x203,0x10},{0x2f8,0},{0x8e,0xff},{0x8f,0xff},{0x1c5,0x44},
+               {0xc,0},{0xd,corner},{0x94,0},{0x95,corner},{0xb4,0},{0xb5,0},
+               {0x10f,bits(width/2.f)},{0x110,bits(width/2.f)},
+               {0x111,bits(-float(height)/2.f)},{0x112,bits(height/2.f)},
+               {0x113,bits(1)},{0x114,0},{0x204,0x01080000},{0x205,0x240},
+               {0x207,(1u<<18)|(1u<<21)|(1u<<24)},{0x292,2},
                {0x1e0,0x61010101},{0x1e1,0x20010001}};
     for (Word slot : {0u,1u}) {
         const Word stride = 15*slot;
@@ -168,7 +176,7 @@ void mesh_targets() {
         cx[0x3b8 + slot] = 0x4ec6c000 | (depth-1);
         cx[0x323 + stride] = cx[0x324 + stride] = 0;
     }
-    auto step = [](const Context& state) {
+    auto mesh_capture = [](const Context& state) {
         SubmissionCapture capture{};
         capture.commands.address = 0x10000;
         append(capture,state,0);
@@ -181,7 +189,10 @@ void mesh_targets() {
         words.insert(words.end(),{0xc0036400,0x30000,0,0x80000000,2,
             0xc0017600,0x8b,11u<<19,
              0xc0002f00,depth,0xc0017a00,0x20000243,0x400,0xc0012d00,4,2});
-        return std::get<IndexedDrawStep>(reduce(capture).steps.front());
+        return capture;
+    };
+    auto step = [&](const Context& state) {
+        return std::get<IndexedDrawStep>(reduce(mesh_capture(state)).steps.front());
     };
     const std::vector<uint8_t> pixels(bytes), metadata(bytes/256);
     std::vector<Snapshot> memory{{color,pixels},{keys,metadata},
@@ -198,6 +209,25 @@ void mesh_targets() {
     single[0x8e] = single[0x8f] = 15;
     single[0x1c5] = 4;
     check(indexed_mesh_targets(step(single),std::span(memory).first(2)).targets.size() == 1);
+    const auto raster = indexed_mesh_raster(step(single),width,height);
+    check(raster.raster.x == 0 && raster.raster.y == 0 &&
+          raster.raster.width == width && raster.raster.height == height &&
+          raster.raster.scissor_width == width && raster.raster.scissor_height == height &&
+          !raster.cull_back && !raster.front_clockwise && raster.write_mask == 15 &&
+          raster.raster.blend_equations && raster.raster.blend_equations->enabled);
+    auto clipped = cx;
+    clipped[0x205] |= 6;
+    clipped[0x81] = 0x80020003;
+    clipped[0x91] = 0x001e003a;
+    clipped[0x1e0] = 0x20010001;
+    const auto mrt = indexed_mesh_raster(step(clipped),width,height);
+    check(mrt.cull_back && mrt.front_clockwise && mrt.raster.left == 3 && mrt.raster.top == 2 &&
+          mrt.raster.scissor_width == 55 && mrt.raster.scissor_height == 28 &&
+          mrt.raster.blend_equations && !mrt.raster.blend_equations->enabled);
+    try {
+        (void)indexed_raster(step(single),width,height);
+        throw std::runtime_error("legacy raster accepted a mesh draw");
+    } catch (const Error& e) { check(std::string_view(e.reason) == "unsupported_indexed_mesh_route"); }
     auto denied = [&](const Context& state, std::string_view why) {
         const auto d = step(state);
         try { (void)indexed_mesh_targets(d,memory); }
@@ -212,6 +242,98 @@ void mesh_targets() {
         bad.at(reg) = value;
         return bad;
     };
+    check(same_indexed_attachment(step(cx),step(clipped)));
+    check(!same_indexed_attachment(step(cx),step(single)));
+    check(!same_indexed_attachment(step(cx),step(changed(0x334,cx.at(0x334)+1))));
+    check(!same_indexed_attachment(step(cx),step(changed(0x327,cx.at(0x327)+256))));
+
+    // Disjoint planes, two consecutive mesh draws and a global acquire.
+    // The next batch must observe all layers and both metadata planes.
+    auto capture = mesh_capture(cx);
+    auto& commands = capture.commands.words;
+    const std::vector<Word> packet(commands.end()-8,commands.end());
+    commands.insert(commands.end(),packet.begin(),packet.end());
+    commands.insert(commands.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
+    commands.insert(commands.end(),packet.begin(),packet.end());
+    for (auto r : memory) capture.resources.push_back({r.address,{r.data.begin(),r.data.end()}});
+    auto& raw = capture.resources[2].bytes;
+    auto& codes = capture.resources[3].bytes;
+    std::ranges::fill(raw,0x55);
+    std::ranges::fill(codes,0xff);
+    std::ranges::fill(capture.resources.back().bytes,0xc0);
+    const auto queue = reduce(capture);
+    const auto original = capture;
+    size_t calls = 0;
+    auto render = [&](auto batch, auto current) {
+        check(batch.size() == (calls ? 1 : 2));
+        IndexedPassResult pass;
+        for (size_t slot=0; slot<2; ++slot) {
+            auto linear = indexed_mesh_linear(both,slot,current);
+            check(linear.size() == size_t(depth)*height*width*8);
+            const auto index = size_t(width)*height*8; // First texel of slice one.
+            if (!calls) check(linear[index+1] == (slot ? 0x3c : 0x55));
+            else check(linear[index+1] == slot+1);
+            linear[index+1] = uint8_t(slot+calls+1);
+            auto outputs = indexed_mesh_writeback(both,slot,current,linear);
+            check(outputs.size() == 2 && outputs[0].bytes[65536+2048+1] == linear[index+1]);
+            check(outputs[0].bytes.back() == (slot ? 0x3c : 0x55)); // Tile padding
+            check(std::ranges::all_of(outputs[1].bytes,[](auto b) { return b == 0xff; }));
+            for (auto& r : outputs) pass.writes.push_back(std::move(r));
+        }
+        ++calls;
+        return pass;
+    };
+    const auto out = execute_indexed_passes(capture,queue,render);
+    check(calls == 2 && out.writes.size() == 4 && capture == original);
+    auto reject_output = [&](auto mutate, std::string_view reason) {
+        calls = 0;
+        try {
+            (void)execute_indexed_passes(capture,queue,[&](auto batch, auto current) {
+                auto pass = render(batch,current);
+                mutate(pass.writes);
+                return pass;
+            });
+        } catch (const Error& e) {
+            check(e.reason == reason && calls == 1 && capture == original);
+            return;
+        }
+        throw std::runtime_error("invalid mesh write accepted");
+    };
+    reject_output([](auto& writes) { writes.pop_back(); },"invalid_mesh_outputs");
+    reject_output([](auto& writes) { writes.back().bytes[0] = 0; },"invalid_mesh_keys");
+    reject_output([](auto& writes) { writes[2].address = color; },"invalid_mesh_outputs");
+    std::vector<Snapshot> resources{{color,raw},{keys,codes}};
+    std::ranges::fill(codes,0x10);
+    raw[0] = 0x42;
+    const auto expanded = indexed_mesh_linear(both,0,resources);
+    check(expanded[8] == 0x42 && expanded[8*64] == 0x55);
+    auto invalid_write = [&](auto data, std::string_view why) {
+        try { (void)indexed_mesh_writeback(both,0,resources,data); }
+        catch (const Error& e) { check(e.reason == why); return; }
+        throw std::runtime_error("invalid mesh readback accepted");
+    };
+    invalid_write(std::span(expanded).first(8),"invalid_guest_surface_write_extent");
+    codes.back() = 0xff;
+    invalid_write(std::span(expanded),"mixed_dcc_keys");
+    std::ranges::fill(codes,0x11);
+    invalid_write(std::span(expanded),"unsupported_dcc_key");
+    auto deny_raster = [&](Word reg, Word value, std::string_view why) {
+        const auto d = step(changed(reg,value));
+        try { (void)indexed_mesh_raster(d,width,height); }
+        catch (const Error& e) {
+            check(e.reason == why && e.offset == d.indices.draw_offset);
+            return;
+        }
+        throw std::runtime_error("invalid mesh raster accepted");
+    };
+    deny_raster(0x207,0,"unsupported_clip_control");
+    deny_raster(0x207,cx.at(0x207)|(1u<<19),"unsupported_clip_control");
+    deny_raster(0x207,cx.at(0x207)|1,"unsupported_clip_control");
+    deny_raster(0x205,0x241,"unsupported_raster_mode");
+    deny_raster(0x10f,0x7fc00000,"unsupported_viewport");
+    deny_raster(0x94,corner,"unsupported_scissor");
+    deny_raster(0x2d5,0x2010,"unsupported_indexed_mesh_route");
+    deny_raster(0x29b,1,"unsupported_topology");
     denied(changed(0x8e,0xf0),"unsupported_mesh_color_mask");
     denied(changed(0x8f,0x7f),"unsupported_mesh_color_mask");
     denied(changed(0x1c5,4),"unsupported_mesh_color_mask");

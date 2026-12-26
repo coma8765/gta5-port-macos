@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/dcc.hpp"
+#include "gpu/indexed_mesh_targets.hpp"
 #include "gpu/linear_color.hpp"
 #include "gpu/submission.hpp"
 
@@ -54,10 +55,20 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
     throw;
 }
 
-// Only an unchanged dense RG16_FLOAT view may continue in the same pass.
-// Equal byte counts alone do not establish the same row pitch or format.
+// Layered draws may vary per-slot blending inside the same pass, but
+// neither their complete volume geometry nor any plane may change.
 inline bool same_indexed_attachment(const IndexedDrawStep& a, const IndexedDrawStep& b) {
     try {
+        if (indexed_mesh_route(a) || indexed_mesh_route(b)) {
+            if (!indexed_mesh_route(a) || !indexed_mesh_route(b)) return false;
+            const auto x = indexed_mesh_layout(a), y = indexed_mesh_layout(b);
+            if (x.width != y.width || x.height != y.height || x.depth != y.depth ||
+                x.targets.size() != y.targets.size()) return false;
+            for (size_t i=0; i<x.targets.size(); ++i)
+                if (x.targets[i].color.address != y.targets[i].color.address ||
+                    x.targets[i].keys.address != y.targets[i].keys.address) return false;
+            return true;
+        }
         const auto left = indexed_attachment(a);
         if (!left.linear_rg16) return false;
         const auto right = indexed_attachment(b);

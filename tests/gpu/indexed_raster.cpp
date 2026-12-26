@@ -1,5 +1,6 @@
 #include "gpu/indexed_raster.hpp"
 #include "gpu/indexed_mesh.hpp"
+#include "gpu/indexed_mesh_resources.hpp"
 
 #include <map>
 #include <stdexcept>
@@ -50,10 +51,122 @@ void reject(const IndexedDrawStep& step, std::string_view why) {
     throw std::runtime_error("accepted unsupported indexed state");
 }
 
+void mesh_resources(const IndexedDrawStep& draw) {
+    CompiledModule m{};
+    m.stage = CompiledStage::mesh;
+    m.guest_entry = 0x455600;
+    m.physical_addresses = true;
+    m.physical_address_abi = 1;
+    m.runtime_abi = 14;
+    m.specialization = {{8237,0},{8238,UINT32_MAX}};
+    m.memory_offset_dword = 12;
+    m.shader_data_dwords = 13;
+    for (Word i=4; i<16; ++i) m.shader_data_user_words.push_back(i);
+    const auto users = merged_mesh_users(draw);
+    m.push_constants.resize(52);
+    std::memcpy(m.push_constants.data(),users.words.data()+4,48);
+    using Role = CompiledBindingRole;
+    auto binding = [&](Word slot, Role role, Word count) {
+        CompiledBinding b{};
+        b.binding = slot;
+        b.kind = CompiledBindingKind::storage_buffer;
+        b.role = role;
+        b.count = count;
+        m.bindings.push_back(b);
+    };
+    binding(0,Role::guest_buffers,4);
+    binding(59,Role::bda_page_table,1);
+    binding(60,Role::fault_buffer,1);
+    binding(61,Role::flattened_srt,1);
+    auto& storage = m.bindings[0];
+    storage.buffer_written.resize(4);
+    storage.buffer_atomic.resize(4);
+    storage.buffer_extent = {4,32,8,8};
+    storage.buffer_read_bound = {0,32,0,0};
+    storage.guest_descriptor = {0,0,0,0,0x70000,0x100000,2,0,
+                                 0x80000,0x100000,9,0x4022c,0x80000,0x100000,9,0x4022c};
+    m.bindings[3].guest_descriptor = {0x105,0x305};
+    std::array<Word,2> selectors{0x305,0x105};
+    std::array<Word,4> descriptor{0x80000,0x100000,9,0x5204};
+    std::array<uint8_t,32> direct{};
+    std::array<uint8_t,144> vertices{};
+    auto bytes = [](const auto& a) {
+        return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(a.data()),sizeof(a));
+    };
+    std::vector<Snapshot> memory{{0x70000,direct},{0x50000,bytes(selectors)},
+                                 {0x60050,bytes(descriptor)},{0x80000,vertices}};
+    // s[14:15] supplies the selectors. s[12:13] points at a V# table.
+    std::array<Word,12> code{0xf4040407,0xfa000000,0xbf8cc07f,
+        0x87149f11,0x8f158414,0xf4080606,21u<<25,
+        0x87169f10,0x8f178416,0xf4080706,23u<<25,0xbf810000};
+    const auto result = indexed_mesh_resources(m,draw,code,memory);
+    check(result.buffers[0].empty() && result.buffers[1].data() == direct.data() &&
+          result.buffers[2].data() == vertices.data() && result.buffers[3].data() == vertices.data() &&
+          result.buffers[3].size() == vertices.size() && result.physical.size() == 2 &&
+          result.physical[0].address == 0x50000 && result.physical[1].address == 0x60050);
+    auto reject = [&](const CompiledModule& candidate,std::string_view why) {
+        try { (void)indexed_mesh_resources(candidate,draw,code,memory); }
+        catch (const Error& e) {
+            check(e.offset == draw.indices.draw_offset && why == e.reason);
+            return;
+        }
+        throw std::runtime_error("accepted invalid mesh binding");
+    };
+    auto bad = m;
+    bad.physical_address_abi = 0;
+    reject(bad,"unsupported_mesh_abi");
+    bad = m;
+    ++bad.guest_entry;
+    reject(bad,"indexed_stage_entry_mismatch");
+    bad = m;
+    ++bad.push_constants[16];
+    reject(bad,"indexed_push_user_mismatch");
+    bad = m;
+    bad.push_constants.back() = 1;
+    reject(bad,"unsupported_indexed_memory_offset");
+    bad = m;
+    bad.bindings[1].binding = 60;
+    reject(bad,"invalid_mesh_bindings");
+    bad = m;
+    bad.bindings[0].buffer_atomic[1] = true;
+    reject(bad,"indexed_storage_write");
+    bad = m;
+    ++bad.bindings[0].guest_descriptor[12];
+    reject(bad,"indexed_descriptor_mismatch");
+    bad = m;
+    std::ranges::reverse(bad.bindings[3].guest_descriptor);
+    reject(bad,"invalid_mesh_selectors");
+    // Distinct selectors must preserve the order of the two typed fetches.
+    {
+        auto separate = m;
+        const std::array<Word,4> second{0x90000,0x100000,6,0x5204};
+        const std::array<uint8_t,96> data{};
+        selectors[0] = 0x302;
+        separate.bindings[3].guest_descriptor[1] = selectors[0];
+        separate.bindings[0].guest_descriptor[12] = second[0];
+        separate.bindings[0].guest_descriptor[14] = second[2];
+        memory.push_back({0x60020,bytes(second)});
+        memory.push_back({0x90000,data});
+        const auto split = indexed_mesh_resources(separate,draw,code,memory);
+        check(split.buffers[2].data() == vertices.data() && split.buffers[3].data() == data.data() &&
+              split.physical.size() == 3 && split.physical[2].address == 0x60020);
+        memory.resize(4);
+        selectors[0] = 0x305;
+    }
+    memory[3].data = memory[3].data.first(8);
+    reject(m,"missing_range");
+    memory[3].data = vertices;
+    descriptor[3] = 0;
+    reject(m,"indexed_descriptor_mismatch");
+    descriptor[3] = 0x5204;
+    code[2] = 0xbf810000;
+    reject(m,"unsupported_mesh_reads");
+}
+
 void mesh_groups() {
     Bank cx{{0x2d5,0x2030},{0x1ff,70},{0x29b,2},{0x2ce,5},{0x2ab,7},{0x205,1u<<19}};
     Bank uc{{0x242,6},{0x25b,(12u<<9) | 13}};
-    auto step = [&](Word pointer_slot = 0x82) {
+    auto step = [&](Word pointer_slot = 0x82, std::span<const Word> extra = {}) {
         auto table = [](const Bank& bank) {
             std::vector<uint8_t> bytes;
             for (auto [reg,value] : bank)
@@ -64,12 +177,13 @@ void mesh_groups() {
         };
         const auto context = table(cx), user = table(uc);
         const std::array<Snapshot,2> memory{{{0x20000,context},{0x30000,user}}};
-        const std::array<Word,27> words{
+        std::vector<Word> words{
             0xc0039f00,0x20000,0,0x80000000,Word(cx.size()),
             0xc0036400,0x30000,0,0x80000000,Word(uc.size()),
             0xc0027600,pointer_slot,0x10000,1,
             0xc0037600,0x8b,(11u<<19)|4u,71,83,
             0xc0002f00,2,0xc0017a00,0x20000243,0x400,0xc0012d00,6,2};
+        if (!extra.empty()) words.insert(words.end()-8,extra.begin(),extra.end());
         auto queue = CommandReducer{}.reduce_indexed({words,memory},0x10000);
         return std::get<IndexedDrawStep>(queue.steps.at(0));
     };
@@ -120,6 +234,10 @@ void mesh_groups() {
     uc[0x24b] = 1;
     denied_dispatch(step(),local,limits,"invalid_mesh_draw");
     uc.erase(0x24b);
+    const std::array<Word,15> mesh_sh{
+        0xc0027600,0xc8,0x4556,0,0xc0097600,0x8b,(11u<<19)|16u,
+        0x70000,0x100000,2,0x4dfac,0x60000,0,0x50000,0};
+    mesh_resources(step(0x82,mesh_sh));
     {
         cx[0x1ff] = 160;
         auto d = step();

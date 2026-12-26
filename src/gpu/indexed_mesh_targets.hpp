@@ -2,6 +2,7 @@
 
 #include "gpu/dcc.hpp"
 #include "gpu/indexed_mesh.hpp"
+#include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/raster.hpp"
 #include "gpu/submission.hpp"
 
@@ -17,10 +18,13 @@ struct IndexedMeshTargets {
     std::vector<IndexedMeshTarget> targets; // Dense MRT slots in export order.
 };
 
-// Plan complete layered attachments only. Neither DCC materialization nor
-// write authority follows from an address and a matching snapshot.
-inline IndexedMeshTargets indexed_mesh_targets(const IndexedDrawStep& draw,
-                                               std::span<const Snapshot> memory) try {
+inline bool indexed_mesh_route(const IndexedDrawStep& draw) {
+    return draw.indices.automatic && (register_value(draw.registers,0xa2d5).value_or(0) & 0x20);
+}
+
+// Geometry alone can identify compatible consecutive passes. It does not
+// establish snapshot ownership or authorize writeback.
+inline IndexedMeshTargets indexed_mesh_layout(const IndexedDrawStep& draw) try {
     (void)indexed_mesh_plan(draw);
     const auto at = draw.indices.draw_offset;
     auto get = [&](Word reg) { return register_value(draw.registers,0xa000 + reg); };
@@ -71,16 +75,88 @@ inline IndexedMeshTargets indexed_mesh_targets(const IndexedDrawStep& draw,
                         throw Error{"mesh_target_alias",at,b.address,b.bytes};
         result.targets.push_back(target);
     }
+    if (result.width > 2048 || result.height > 2048 || result.depth > 2048)
+        throw Error{"unsupported_rgba16_volume",at};
+    return result;
+} catch (Error& e) {
+    e.offset = draw.indices.draw_offset;
+    throw;
+}
+
+inline IndexedMeshTargets indexed_mesh_targets(const IndexedDrawStep& draw,
+                                               std::span<const Snapshot> memory) try {
+    auto result = indexed_mesh_layout(draw);
+    size_t remaining = indexed_range_payload_limit;
     for (const auto& target : result.targets)
         for (auto plane : {target.color,target.keys}) {
+            if (plane.bytes > remaining) throw Error{"indexed_working_set_limit",0};
+            remaining -= plane.bytes;
             resource_range(plane.address,plane.bytes,memory);
             const auto it = std::ranges::find(memory,plane.address,&Snapshot::address);
             if (it == memory.end() || it->data.size() != plane.bytes)
-                throw Error{"invalid_mesh_snapshot",at,plane.address,plane.bytes};
+                throw Error{"invalid_mesh_snapshot",draw.indices.draw_offset,plane.address,plane.bytes};
         }
     return result;
 } catch (Error& e) {
     e.offset = draw.indices.draw_offset;
     throw;
+}
+
+inline DccCaptureRanges indexed_mesh_planes(const IndexedMeshTargets& layout, size_t slot) {
+    if (slot >= layout.targets.size() || layout.targets.size() > 2)
+        throw Error{"invalid_indexed_target_slot",0};
+    const auto& target = layout.targets[slot];
+    if (layout.width > 2048 || layout.height > 2048 || !layout.depth || layout.depth > 2048 ||
+        target.color.bytes > indexed_range_payload_limit || target.write_mask != 15)
+        throw Error{"unsupported_rgba16_volume",0};
+    const auto ranges = rgba16_dcc_planes(target.color.address,target.keys.address,
+                                         layout.width,layout.height,layout.depth);
+    if (ranges.bytes != target.color.bytes || ranges.key_bytes != target.keys.bytes)
+        throw Error{"invalid_dcc_range",0};
+    return ranges;
+}
+
+inline std::vector<uint8_t> indexed_mesh_linear(const IndexedMeshTargets& layout, size_t slot,
+                                                std::span<const Snapshot> memory) {
+    const auto ranges = indexed_mesh_planes(layout,slot);
+    const auto slice = color_tiles(ranges.address,layout.width,layout.height,TiledPixelFormat::rgba16_float);
+    return indexed_volume_linear(slice,layout.depth,ranges,memory);
+}
+
+// Expand the old allocation before retiring DCC. Padding can share a
+// compressed block with active pixels and must keep its materialized value.
+inline std::vector<Resource> indexed_mesh_writeback(const IndexedMeshTargets& layout, size_t slot,
+        std::span<const Snapshot> memory, std::span<const uint8_t> linear) {
+    const auto ranges = indexed_mesh_planes(layout,slot);
+    if (linear.size() != size_t(layout.width)*layout.height*layout.depth*8)
+        throw Error{"invalid_guest_surface_write_extent",0,ranges.address,linear.size()};
+    const auto slice = color_tiles(ranges.address,layout.width,layout.height,TiledPixelFormat::rgba16_float);
+    const auto color = resource_range(ranges.address,ranges.bytes,memory);
+    const auto keys = resource_range(ranges.key_address,ranges.key_bytes,memory);
+    const auto key = keys.front();
+    if (!std::ranges::all_of(keys,[key](auto k) { return k == key; }))
+        throw Error{"mixed_dcc_keys",0,ranges.key_address,ranges.key_bytes};
+    if (key != 0xff && key != 0x10 && (key & 0x3f))
+        throw Error{"unsupported_dcc_key",0,ranges.key_address,ranges.key_bytes};
+    std::vector<Resource> writes;
+    writes.push_back({ranges.address,std::vector<uint8_t>(ranges.bytes)});
+    auto& native = writes.front().bytes;
+    if (key == 0xff) std::memcpy(native.data(),color.data(),color.size());
+    else if (key) {
+        std::array<uint8_t,8> clear{};
+        if (key & 0x80) clear[1] = clear[3] = clear[5] = 0x3c;
+        if (key & 0x40) clear[7] = 0x3c;
+        for (size_t i = 0; i < native.size(); i += 8)
+            std::memcpy(native.data()+i,key == 0x10 ? color.data()+(i & ~size_t{255}) : clear.data(),8);
+    }
+    auto src = linear.data();
+    for (Word z=0; z<layout.depth; ++z)
+        for (Word y=0; y<layout.height; ++y)
+            for (Word x=0; x<layout.width; ++x) {
+                std::memcpy(native.data()+indexed_volume_offset(slice,x,y,z),src,8);
+                src += 8;
+            }
+    writes.push_back({ranges.key_address,std::vector<uint8_t>(ranges.key_bytes,0xff)});
+    return writes;
 }
 }

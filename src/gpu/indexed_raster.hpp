@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/indexed_queue.hpp"
+#include "gpu/indexed_mesh.hpp"
 #include "gpu/raster.hpp"
 
 #include <algorithm>
@@ -13,10 +14,12 @@ struct IndexedRaster {
     bool front_clockwise;
 };
 
-// Single-sample, single-color triangles. The reducer must start at
+namespace indexed_raster_detail {
+// Single-sample triangles. The reducer must start at
 // queue initialization or carry all previous writes. Optional CX defaults
 // follow AnyPS5 7251c7a8 QueueState.hpp BuildInitialContextRegisters.
-inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Word height) {
+template<bool Mesh>
+inline IndexedRaster decode(const IndexedDrawStep& draw, Word width, Word height) {
     const auto at = draw.indices.draw_offset;
     const auto read = [&](Word reg) { return register_value(draw.registers, reg); };
     const auto require = [&](Word reg) {
@@ -28,7 +31,10 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
         if (read(reg).value_or(initial) != initial) throw Error{reason, at, reg, 4};
     };
     const auto topology = static_cast<PrimitiveTopology>(require(0xc242));
-    if (draw.indices.automatic) {
+    if constexpr (Mesh) {
+        if (indexed_mesh_plan(draw).outputPrimitiveSize != 3)
+            throw Error{"unsupported_topology",at};
+    } else if (draw.indices.automatic) {
         // Type-2 primitive binaries may still be routed to the mesh stage.
         const auto stages = require(0xa2d5);
         if (stages & 0x20u) throw Error{"unsupported_indexed_mesh_route",at};
@@ -50,9 +56,12 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     expect(0xa202, 0xcc0010, "unsupported_color_control");
     const auto mask = require(0xa08e);
     // State.cpp ColorWriteMask: exports to disabled targets cannot write.
-    const Word channels = read(0xa31c) == 0x40714 ? 3 : 15;
-    const bool rgb_only = read(0xa31c) == 0x10040730 && mask == 7;
-    if ((!rgb_only && mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
+    const Word channels = !Mesh && read(0xa31c) == 0x40714 ? 3 : 15;
+    const bool rgb_only = !Mesh && read(0xa31c) == 0x10040730 && mask == 7;
+    if constexpr (Mesh) {
+        if ((mask != 15 && mask != 255) || require(0xa08f) != mask)
+            throw Error{"unsupported_mesh_color_mask", at};
+    } else if ((!rgb_only && mask != 15 && mask != channels) || (require(0xa08f) & channels) != channels)
         throw Error{"unsupported_color_mask", at};
     const auto blend = decode_blend_equations(require(0xa1e0), at);
     // Straight-alpha RGB with separate coverage accumulation. Keep both
@@ -66,8 +75,8 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     constexpr BlendEquation over{BlendFactor::one, BlendFactor::one_minus_source_alpha,
                                  BlendOperation::add};
     constexpr BlendEquation sum{BlendFactor::one, BlendFactor::one, BlendOperation::add};
-    const bool additive = rgb_only && blend.color == sum && blend.alpha == sum;
-    if (blend.enabled && !additive && (blend.color != rgb || (blend.alpha != alpha && blend.alpha != over)))
+    const bool additive = (Mesh || rgb_only) && blend.color == sum && blend.alpha == sum;
+    if (blend.enabled && !additive && (Mesh || blend.color != rgb || (blend.alpha != alpha && blend.alpha != over)))
         throw Error{"unsupported_blend", at};
 
     // State.cpp DecodeState: filled faces, first provoking vertex, no
@@ -77,7 +86,13 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
     expect(0xa2f9, 0x2d, "unsupported_raster_mode");
     expect(0xa08c, 0xaa99aaaa, "unsupported_raster_mode");
     expect(0xa206, 0x43f, "unsupported_viewport");
-    if (require(0xa207) || require(0xa204) != 0x01080000)
+    // State.cpp LayerExports: layered targets use bit 18. Bits 21 and
+    // 24 are allowed alongside it, but bit 19 selects a viewport array.
+    const Word exports = require(0xa207);
+    constexpr Word layer = 1u << 18;
+    constexpr Word allowed = layer | (1u << 21) | (1u << 24);
+    const bool valid_exports = Mesh ? (exports & layer) && !(exports & ~allowed) : !exports;
+    if (!valid_exports || require(0xa204) != 0x01080000)
         throw Error{"unsupported_clip_control", at};
     const auto fp = [&](Word reg) -> double { return std::bit_cast<float>(require(reg)); };
     // AnyPS5 State.cpp separates the clamp bounds from viewport Z scale
@@ -116,5 +131,16 @@ inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Wor
         validate_raster_bounds(raster,width,height,at);
     } else validate_raster(raster, width, height, at, FramePolicy::generic);
     return {raster, mask & channels, bool(mode & 2), bool(mode & 4)};
+}
+}
+
+inline IndexedRaster indexed_raster(const IndexedDrawStep& draw, Word width, Word height) {
+    return indexed_raster_detail::decode<false>(draw,width,height);
+}
+
+// Validate the common raster controls. write_mask and blend_equations
+// describe slot zero. indexed_mesh_targets validates every MRT separately.
+inline IndexedRaster indexed_mesh_raster(const IndexedDrawStep& draw, Word width, Word height) {
+    return indexed_raster_detail::decode<true>(draw,width,height);
 }
 }
