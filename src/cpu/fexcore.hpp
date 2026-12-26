@@ -33,6 +33,10 @@ public:
     void materialize(uc_engine*);
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);
+#ifdef PS5_ARM_NATIVE_HEADER
+    bool read_pending_xmm(int reg, void* value);
+    bool write_pending_xmm(int reg, const void* value);
+#endif
     Boundary dispatch(uc_engine*, Run&);
     bool entry(uint64_t pc);
     void observe_reentry(uint64_t pc, uint64_t instructions);

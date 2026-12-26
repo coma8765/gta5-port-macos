@@ -149,13 +149,13 @@ def fuse(seq):
         if stack and not mem:
             write = op in ('push', 'call')
             base, disp, width = 4, -8 if write else 0, 8
-        elif not stack and op != 'lea' and len(mem) == 1:
+        elif not stack and op not in ('lea', 'nop') and len(mem) == 1:
             k, a = mem[0]
             x = a.mem
             if x.base and not x.index and not x.segment and i.addr_size == 8:
                 base = REG.get(i.reg_name(x.base))
                 disp, width = x.disp, a.size
-                write = k == 0 and op not in ('cmp', 'test', 'idiv', 'jmp')
+                write = k == 0 and op not in ('cmp', 'test', 'idiv', 'div', 'jmp')
         if base is not None:
             pos = disp + (delta if base == 4 else 0)
             group = active.get(base)
@@ -216,17 +216,18 @@ def emit(blocks, spans, observed):
     for pc, seq in blocks.items():
         last = seq[-1][0]
         end = last.address + last.size
-        # Profiling also publishes mid-block PCs after a budget cut. Keep
-        # those cold entry points separate from hot straight-line execution.
-        interior = [(j, op.address) for j, (op, *_) in enumerate(seq) if j and op.address in observed]
-        resume = 'Resume' if interior else 'false'
+        # Only profiled split blocks have a cold copy. A budget cut may
+        # publish any instruction boundary, even one absent from the trace.
+        split = any(i.address in observed for i, *_ in seq[1:])
+        resume = 'Resume' if split else 'false'
         guards, operands = bind(seq, resume)
         entrypoints[pc] = f'b{pc}'
         # Machine::r is fixed for the dispatch. Snapshot only the host
         # pointer, never the guest registers. A guest store or helper call
         # cannot rebind it. Guest memory operands remain free to alias.
         bank = '  [[maybe_unused]] auto* const regs = m.r;'
-        if interior:
+        if split:
+            yield f'static PS5_ARM_BLOCK void r{pc}(Machine&);'
             yield 'template<bool Resume>'
             yield f'static inline __attribute__((always_inline)) PS5_ARM_BLOCK void code{pc}(Machine& m) {{'
             yield bank
@@ -235,10 +236,12 @@ def emit(blocks, spans, observed):
                 yield f'  uint8_t* {name} = nullptr;'
             yield '  if constexpr (Resume) {'
             yield '    switch (m.pc) {'
-            for j, address in interior:
-                entrypoints[address] = f'r{pc}'
+            for j, (i, *_) in enumerate(seq):
+                address = i.address
+                if j:
+                    entrypoints[address] = f'r{pc}'
                 yield f'    case {literal(address)}:'
-                yield f'      if (!m.enter({literal(address)}, {end-address}, {len(seq)-j})) return;'
+                yield f'      if (!m.enter({literal(address)}, {end-address}, 1)) return;'
                 yield f'      budget += {j};'
                 yield f'      goto at_{address};'
             yield '    default: return;'
@@ -250,12 +253,20 @@ def emit(blocks, spans, observed):
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
                 yield f'  uint8_t* {name} = nullptr;'
-        yield f'  if (!m.enter({literal(pc)}, {last.address+last.size-pc}, {len(seq)})) return;'
+        yield f'  if (!m.enter({literal(pc)}, {end-pc}, {len(seq)})) {{'
+        if split:
+            # Only the slow branch checks why entry failed. The cold switch
+            # rechecks cancellation and the full stop/service guard.
+            yield f'    if (budget && budget < {len(seq)}) {{ [[clang::musttail]] return r{pc}(m); }}'
+        yield '    return;'
+        yield '  }'
         for j, (i, body, edges, cc) in enumerate(seq):
-            if i.address != pc and i.address in observed:
+            if split:
                 yield f'at_{i.address}:'
+                if j:
+                    yield f'  if constexpr (Resume) if (budget == {j}) return m.commit({literal(i.address)}, 0);'
             yield '  {'
-            exit_at = f'return m.commit({literal(i.address)}, budget - {j});'
+            exit_at = f'return m.refuse({literal(i.address)}, budget - {j});'
             if j in guards:
                 name, probe = guards[j]
                 yield f'    if constexpr (!{resume}) {{'
@@ -283,7 +294,7 @@ def emit(blocks, spans, observed):
                 yield '    '+go(edges[0])
             yield '  }'
         yield '}'
-        if interior:
+        if split:
             yield f'static PS5_ARM_BLOCK void b{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
             yield f'static PS5_ARM_BLOCK void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
     yield 'static constexpr Entry entries[] = {'

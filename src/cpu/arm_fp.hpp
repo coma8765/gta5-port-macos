@@ -116,6 +116,24 @@ inline void load_dword(auto& m, unsigned d, uint32_t value) {
     std::memset(m.xmm + 16*d + 4, 0, 12);
     mark(m, d);
 }
+inline void load_qword(auto& m, unsigned d, uint64_t value) {
+    const uint64_t out[]{value, 0};
+    std::memcpy(m.xmm + 16*d, out, 16);
+    mark(m, d);
+}
+inline void duplicate_qword(auto& m, unsigned d, uint64_t value) {
+    const uint64_t out[]{value, value};
+    std::memcpy(m.xmm + 16*d, out, 16);
+    m.modified |= 1u << d;
+}
+template<bool Wide>
+inline void broadcast_ss(auto& m, unsigned d, uint32_t value) {
+    const uint32_t out[]{value, value, value, value};
+    std::memcpy(m.xmm + 16*d, out, 16);
+    if constexpr (Wide) std::memcpy(m.high + 16*d, out, 16);
+    else std::memset(m.high + 16*d, 0, 16);
+    m.modified |= 1u << d;
+}
 inline void xor_ps(auto& m, unsigned d, unsigned l, unsigned r) {
     uint64_t x[2], y[2];
     std::memcpy(x, m.xmm + 16*l, 16);
@@ -266,13 +284,13 @@ inline bool rounded(auto& m, unsigned d, Float x) {
     else legacy_write(m, d, std::trunc(x));
     return true;
 }
-template<unsigned Op>
+template<unsigned Op, bool Inclusive = false>
 inline bool select_ss(auto& m, unsigned d, uint32_t rhs) {
     if (!enabled(m)) return false;
     const auto lhs = word(m, d);
     const auto x = std::bit_cast<float>(lhs), y = std::bit_cast<float>(rhs);
     // Strict comparison chooses the second source on ties, including ±0.
-    if constexpr (Op == 0xc2) legacy_write(m, d, x < y ? UINT32_MAX : 0u);
+    if constexpr (Op == 0xc2) legacy_write(m, d, (Inclusive ? x <= y : x < y) ? UINT32_MAX : 0u);
     else legacy_write(m, d, (Op == 0x5d ? x < y : x > y) ? lhs : rhs);
     return true;
 }

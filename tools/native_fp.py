@@ -8,11 +8,11 @@ def lower(i, operand=None):
     vex3 = i.bytes[0] == 0xc4
     ctrl = i.bytes[2 if vex3 else 1]
     wide = bool(ctrl & 4)
-    require(not wide or op in ('vmovups', 'vmovdqu'))
+    require(not wide or op in ('vmovups', 'vmovdqu', 'vmovupd', 'vbroadcastss'))
     w = vex3 and bool(ctrl & 128)
-    require(not w or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si'))
+    require(not w or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vmovq'))
     if vex3:
-        map_id = {'vfmadd213ss': 2, 'vfnmadd213ss': 2, 'vfmadd213sd': 2,
+        map_id = {'vbroadcastss': 2, 'vfmadd213ss': 2, 'vfnmadd213ss': 2, 'vfmadd213sd': 2,
                   'vinsertps': 3, 'vroundss': 3, 'vroundsd': 3}.get(op, 1)
         require((i.bytes[1] & 31) == map_id)
         require(i.bytes[1] & 64 or any(a.type == X86_OP_MEM for a in args))
@@ -66,9 +66,41 @@ def lower(i, operand=None):
         body.append(f'auto* p = m.ram<{int(store)}>({mem(a, width)}, {width}); if (!p) return;')
         return 'p'
 
-    if op in ('vmovdqu', 'vmovups'):
+    if op == 'vmovq':
         reserved()
-        require(len(args) == 2 and (wide or op == 'vmovdqu'))
+        require(len(args) == 2)
+        a, b = args
+        opcode = i.bytes[3 if vex3 else 2]
+        # The checked vector path handles GPR transfers and ordinary
+        # memory operands. SIB forms and XMM copies can be delegated.
+        require((i.modrm >> 6) == 3 or ((i.modrm & 7) != 4 and (not vex3 or i.bytes[1] & 64)))
+        if w:
+            require((ctrl & 3) == 1 and opcode in (0x6e, 0x7e))
+        else:
+            require(((ctrl & 3), opcode) in ((2, 0x7e), (1, 0xd6)))
+            require(a.type == X86_OP_MEM or b.type == X86_OP_MEM)
+        if a.size == 16:
+            statement = f'fp::load_qword(m, {xmm(a)}, {qword(b, True)});'
+        elif a.type == X86_OP_MEM:
+            statement = f'if (!m.write({mem(a, 8)}, 8, {qword(b)})) return;'
+        else:
+            require(a.type == X86_OP_REG and a.size == 8)
+            statement = f'{gpr(a.reg)} = {qword(b)};'
+    elif op == 'vmovddup':
+        # The pinned narrow SSE path duplicates the low qword in XMM and
+        # preserves YMMH. Snapshot the source before touching either lane.
+        reserved()
+        require(len(args) == 2 and not vex3 and args[1].type == X86_OP_MEM)
+        statement = f'fp::duplicate_qword(m, {xmm(args[0])}, {qword(args[1])});'
+    elif op == 'vbroadcastss':
+        reserved()
+        require(len(args) == 2 and args[1].type == X86_OP_MEM and vex3)
+        statement = f'fp::broadcast_ss<{int(wide)}>(m, {xmm(args[0])}, {word(args[1])});'
+    elif op in ('vmovdqu', 'vmovups', 'vmovupd'):
+        reserved()
+        require(len(args) == 2 and (wide or op != 'vmovups'))
+        if op == 'vmovupd' and not wide:
+            require(args[0].type == X86_OP_MEM)
         a, b = args
         if a.type == X86_OP_MEM:
             vector_mem(a, True)
@@ -138,18 +170,19 @@ def lower(i, operand=None):
         ty, src = ('float', word) if op == 'vroundss' else ('double', qword)
         value = f'std::bit_cast<{ty}>({src(args[2])})'
         statement = f'if (!fp::rounded<{mode}>(m, {xmm(args[0])}, {value})) return;'
-    elif op in ('vminss', 'vmaxss', 'vcmpltss'):
+    elif op in ('vminss', 'vmaxss', 'vcmpltss', 'vcmpless'):
         require(len(args) == 3)
         xmm(args[1])
-        if op == 'vcmpltss':
-            require(args[2].type == X86_OP_REG and i.bytes[-1] == 1)
-        opcode = {'vminss': 0x5d, 'vmaxss': 0x5f, 'vcmpltss': 0xc2}[op]
-        statement = f'if (!fp::select_ss<{opcode}>(m, {xmm(args[0])}, {word(args[2])})) return;'
+        if op in ('vcmpltss', 'vcmpless'):
+            require(args[2].type == X86_OP_REG and i.bytes[-1] == (2 if op == 'vcmpless' else 1))
+        opcode = {'vminss': 0x5d, 'vmaxss': 0x5f}.get(op, 0xc2)
+        inclusive = int(op == 'vcmpless')
+        statement = f'if (!fp::select_ss<{opcode}, {inclusive}>(m, {xmm(args[0])}, {word(args[2])})) return;'
     elif op == 'vcvttss2si':
         reserved()
         require(len(args) == 2 and args[0].type == X86_OP_REG and args[0].size == 4)
         statement = f'if (!fp::truncate(m, {gpr(args[0].reg)}, {word(args[1])})) return;'
-    elif op == 'vxorps':
+    elif op in ('vxorps', 'vxorpd'):
         require(len(args) == 3)
         statement = f'fp::xor_ps(m, {xmm(args[0])}, {xmm(args[1])}, {xmm(args[2])});'
     elif op == 'vinsertps':

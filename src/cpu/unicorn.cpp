@@ -368,8 +368,12 @@ private:
 
     void read_register(uc_context* context, int reg, void* value) const {
 #ifdef PS5_FEXCORE
-        if (lazy && resident == context && reg != UC_X86_REG_RIP && reg != UC_X86_REG_RSP)
+        if (lazy && resident == context && reg != UC_X86_REG_RIP && reg != UC_X86_REG_RSP) {
+#ifdef PS5_ARM_NATIVE_HEADER
+            if (lazy->read_pending_xmm(reg, value)) return;
+#endif
             lazy->materialize(engine.get());
+        }
 #endif
         check(resident == context ? uc_reg_read(engine.get(), reg, value)
                                   : uc_context_reg_read(context, reg, value));
@@ -383,6 +387,9 @@ private:
                 std::memcpy(&bits, value, sizeof(bits));
                 if (lazy->write_pending(reg, bits)) return;
             }
+#ifdef PS5_ARM_NATIVE_HEADER
+            if (lazy->write_pending_xmm(reg, value)) return;
+#endif
             lazy->materialize(engine.get());
         }
 #endif
