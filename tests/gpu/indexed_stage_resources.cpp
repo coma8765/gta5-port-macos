@@ -260,7 +260,8 @@ void volume_bytes() {
     color[65536+2048] = 27;
     color[65536+2048+8] = 41;
     const auto volume = indexed_sampled_volume(d,memory);
-    check(volume.width == 4 && volume.height == 4 && volume.depth == 2 &&
+    check(volume.format == IndexedSampledVolume::Format::rgba16_float && volume.row_bytes() == 32 &&
+          volume.width == 4 && volume.height == 4 && volume.depth == 2 &&
           volume.linear.size() == 256 && volume.linear[8] == 19 &&
           volume.linear[128] == 27 && volume.linear[136] == 41);
     std::ranges::fill(keys,0x10);
@@ -283,6 +284,53 @@ void volume_bytes() {
     invalid(truncated,"missing_range");
     d[3] = 0x91b00fac;
     invalid(memory,"unsupported_rgba16_volume");
+}
+
+void sampled_r16_volume() {
+    // Eight padded 32^3 blocks. Write independent coordinates from the
+    // two-byte thick equation, including one active texel in the last block.
+    constexpr size_t block = 65536;
+    std::array<Word,8> d{Word(base>>8),13u<<20,(32u<<14)|8,0xa0900204,32,0x700000,0,0};
+    std::vector<uint8_t> bytes(8*block,0xdd);
+    auto put = [&](size_t at, uint16_t bits) { std::memcpy(bytes.data()+at,&bits,2); };
+    put(0,0x8000);
+    put(2,0x3c00);
+    put(4,0x7e12);
+    put(8,0x0001);
+    put(block,0x4000);
+    put(2*block,0xbc00);
+    put(4*block,0x7c00);
+    put(7*block,0x1234);
+    const std::array memory{Snapshot{base,bytes}};
+    const auto volume = indexed_sampled_volume(d,memory);
+    check(volume.format == IndexedSampledVolume::Format::r16_float &&
+          volume.width == 33 && volume.height == 33 && volume.depth == 33 &&
+          volume.row_bytes() == 66 && volume.linear.size() == 33*33*33*2);
+    auto at = [&](size_t x, size_t y, size_t z) {
+        uint16_t bits{};
+        std::memcpy(&bits,volume.linear.data()+2*((z*33+y)*33+x),2);
+        return bits;
+    };
+    check(at(0,0,0)==0x8000 && at(1,0,0)==0x3c00 && at(0,0,1)==0x7e12 &&
+          at(0,1,0)==1 && at(32,0,0)==0x4000 && at(0,32,0)==0xbc00 &&
+          at(0,0,32)==0x7c00 && at(32,32,32)==0x1234);
+    auto invalid = [&](auto views, std::string_view reason) {
+        try { (void)indexed_sampled_volume(d,views); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("invalid R16 sampled volume accepted");
+    };
+    auto short_view = memory;
+    short_view[0].data = short_view[0].data.first(bytes.size()-1);
+    invalid(short_view,"missing_range");
+    invalid(std::array{memory[0],Snapshot{base+2,std::span(bytes).first(2)}},"overlapping_snapshot");
+    d[1] = 11u<<20;
+    invalid(memory,"unsupported_scoped_volume_layout");
+    d[1] = 13u<<20;
+    d[4] = 2048;
+    invalid(memory,"unsupported_r16_volume");
+    d[4] = 2047;
+    d[2] = (1023u<<14)|255;
+    invalid(memory,"unsupported_r16_volume");
 }
 
 void extended_sampling() {
@@ -439,5 +487,6 @@ int main() {
     sampling();
     volume_binding();
     volume_bytes();
+    sampled_r16_volume();
     extended_sampling();
 }

@@ -3,11 +3,18 @@
 #include "gpu/dcc.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/indexed_stream.hpp"
+#include "gpu/scoped_volume_layout.hpp"
 
 namespace ps5::gpu {
 struct IndexedSampledVolume {
+    enum class Format { rgba16_float, r16_float };
     Word width, height, depth;
     std::vector<uint8_t> linear;
+    Format format = Format::rgba16_float;
+
+    std::size_t row_bytes() const {
+        return std::size_t(width) * (format == Format::r16_float ? 2 : 8);
+    }
 };
 
 // AnyPS5 7251c7a8 TextureDetile.comp equationOffset, thin R64KBX
@@ -61,6 +68,22 @@ inline std::vector<uint8_t> indexed_volume_linear(TiledSurface slice, Word depth
 
 inline IndexedSampledVolume indexed_sampled_volume(std::span<const Word,8> d,
                                                    std::span<const Snapshot> memory) {
+    if (d[3] == 0xa0900204) {
+        const auto v = scoped_sampled_volume_layout(d);
+        if (v.width > 2048 || v.height > 2048 || v.depth > 2048 || v.bytes > indexed_range_payload_limit)
+            throw Error{"unsupported_r16_volume",0};
+        const auto tiled = resource_range(v.address,v.bytes,memory);
+        IndexedSampledVolume out{v.width,v.height,v.depth,{},IndexedSampledVolume::Format::r16_float};
+        out.linear.resize(out.row_bytes()*v.height*v.depth);
+        auto* dst = out.linear.data();
+        for (Word z = 0; z < v.depth; ++z)
+            for (Word y = 0; y < v.height; ++y)
+                for (Word x = 0; x < v.width; ++x) {
+                    std::memcpy(dst,tiled.data()+v.offset(x,y,z),2);
+                    dst += 2;
+                }
+        return out;
+    }
     if (d[3] != 0xa1b00fac) throw Error{"unsupported_rgba16_volume",0};
     const auto ranges = rgba16_dcc_sample_ranges(d);
     const Word width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);

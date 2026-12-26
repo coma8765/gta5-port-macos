@@ -67,6 +67,14 @@ int main() {
     reject("invalid_scoped_volume_base", [] { scoped_volume_layout(descriptor(1,1,1,0)); });
     reject("invalid_scoped_volume_base", [] { scoped_volume_layout(descriptor(1,1,1,base+256)); });
     constexpr auto unsupported = "unsupported_scoped_volume_layout";
+    auto sampled = image;
+    sampled[1] = (sampled[1] & 0xc00000ffu) | (13u << 20);
+    sampled[3] = 0xa0900204;
+    const auto view = scoped_sampled_volume_layout(sampled);
+    check(view.address == v.address && view.width == v.width && view.height == v.height &&
+          view.depth == v.depth && view.bytes == 128*block && view.offset(508,123,63) == v.bytes-324);
+    reject(unsupported, [&] { scoped_volume_layout(sampled); });
+    reject(unsupported, [&] { scoped_sampled_volume_layout(image); });
     reject(unsupported, [&] { scoped_volume_layout(std::span(image).first(7)); });
     std::array<Word,9> oversized{};
     std::ranges::copy(image, oversized.begin());
@@ -75,12 +83,16 @@ int main() {
         auto bad = image;
         bad[index] ^= bits;
         reject(unsupported, [&] { scoped_volume_layout(bad); });
+        bad = sampled;
+        bad[index] ^= bits;
+        reject(unsupported, [&] { scoped_sampled_volume_layout(bad); });
     };
     change(1,1u << 20); // format
     change(1,1u << 8);  // min LOD
     change(2,1u << 12);
     change(2,1u << 28);
     change(3,1);        // channel selector
+    change(3,0x200);    // alpha selector
     change(3,1u << 16); // mip range
     change(3,1u << 20); // swizzle mode
     change(3,1u << 28); // dimension

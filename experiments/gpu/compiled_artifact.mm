@@ -3071,7 +3071,8 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         const auto volume = indexed_sampled_volume(d,memory);
         auto desc = [MTLTextureDescriptor new];
         desc.textureType = MTLTextureType3D;
-        desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        desc.pixelFormat = volume.format == IndexedSampledVolume::Format::r16_float
+            ? MTLPixelFormatR16Float : MTLPixelFormatRGBA16Float;
         desc.width = volume.width;
         desc.height = volume.height;
         desc.depth = volume.depth;
@@ -3079,7 +3080,7 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         desc.usage = MTLTextureUsageShaderRead;
         auto texture = [device newTextureWithDescriptor:desc];
         if (!texture) fail("indexed_volume_allocation");
-        const size_t row = size_t(volume.width)*8;
+        const size_t row = volume.row_bytes();
         [texture replaceRegion:MTLRegionMake3D(0,0,0,volume.width,volume.height,volume.depth)
                    mipmapLevel:0 slice:0 withBytes:volume.linear.data()
                    bytesPerRow:row bytesPerImage:row*volume.height];
