@@ -41,6 +41,15 @@ public:
         return 0;
     }
 
+    // AnyPS5 7251c7a8 libSceAgc/DcbState/src/Init.cpp:19 and tests/Commands.cpp:1346-55
+    // exercise the legacy entry with sentinel addresses and nonzero state.
+    // It forwards only the version. Never dereference the ignored pointer.
+    uint32_t initialize_legacy(uint64_t version) {
+        if (version != 13) throw std::runtime_error("unsupported_agc_version");
+        initialized_ = true;
+        return 0;
+    }
+
     // sceAgcGetIsTrinityMode on the base console profile.
     // https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/src/probe/sections/agc.c#L3451-L3460
     // https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261013-172400.log#L19355-L19356
