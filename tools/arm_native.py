@@ -222,7 +222,29 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None):
+def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None, prefixes=()):
+    graphs = tuple(graphs)
+    if type(prefixes) is not tuple:
+        raise ValueError('expected a tuple of graph prefixes')
+    if prefixes:
+        import graph_prefix
+        if offsets is None or stack:
+            raise ValueError('graph prefixes require graph offsets')
+        graph_prefix.execution(graphs, prefixes)
+    # Prefix budgets rely on exact decoded step counts. Check every graph
+    # against the inventory before emitting any part of the program.
+    shortcuts = continuations(blocks)
+    starts = [pc for pc, _ in spans]
+    regions = regions or {}
+    graph_roots = set()
+    for graph in graphs:
+        import native_graph
+        native_graph.validate(graph, blocks, spans, starts, shortcuts)
+        for k in graph.roots:
+            pc = graph.nodes[k].pc
+            if pc in graph_roots or pc in regions:
+                raise ValueError('duplicate graph entry')
+            graph_roots.add(pc)
     yield '// Generated private code. Do not commit.'
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
@@ -238,18 +260,15 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             return f'[[clang::musttail]] return b{target}(m);'
         return 'return;'
 
-    shortcuts = continuations(blocks)
     # Dispatcher::validate checks these executable spans byte-for-byte.
     # Every shortcut must be covered by that proof, including the target
     # placed in a host hint by a direct CALL. No hint crosses a dispatch.
-    starts = [pc for pc, _ in spans]
     for pc in {pc for options in shortcuts.values() for pc in options}:
         index = bisect_right(starts, pc) - 1
         if index < 0 or not 0 < pc < LIMIT or pc - starts[index] >= len(spans[index][1]):
             raise ValueError('unvalidated return continuation')
     # More than four candidates would otherwise miss the direct ladder.
     predicted = {ret for options in shortcuts.values() if len(options) > 4 for ret in options}
-    regions = regions or {}
     for pc, path in regions.items():
         if not 4 <= len(path) <= 16 or pc != path[0]:
             raise ValueError('invalid region')
@@ -258,17 +277,12 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if j < 0 or target - starts[j] >= len(spans[j][1]):
                 raise ValueError('unvalidated region entry')
         yield from native_region.emit(path, blocks, bind, lower, fuse)
-    graph_roots = set()
     for graph in graphs:
-        import native_graph
         import native_graph_emit
-        native_graph.validate(graph, blocks, spans, starts, shortcuts)
-        for k in graph.roots:
-            pc = graph.nodes[k].pc
-            if pc in graph_roots or pc in regions:
-                raise ValueError('duplicate graph entry')
-            graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets)
+        roots = {graph.nodes[k].pc for k in graph.roots}
+        paths = tuple(p for p in prefixes if p[0] in roots)
+        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack,
+                                          offsets=offsets, prefixes=paths)
     entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]
@@ -388,8 +402,11 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
-    cli.add_argument('--graph-prefix-study', type=int, metavar='N',
-                     help='estimate prefix coverage for 1 to 512 block copies without changing emitted code')
+    prefix = cli.add_mutually_exclusive_group()
+    prefix.add_argument('--graph-prefix-study', type=int, metavar='N',
+                        help='estimate prefix coverage for 1 to 512 block copies without changing emitted code')
+    prefix.add_argument('--graph-prefix-nodes', type=int, metavar='N',
+                        help='emit 1 to 128 specialized graph prefix copies (requires --graph-offsets)')
     cli.add_argument('--graph-prefix-replay', type=Path, action='append', default=[], metavar='TRACE',
                      help='replay a fixed prefix plan on an additional trace, in argument order')
     proofs = cli.add_mutually_exclusive_group()
@@ -408,6 +425,10 @@ def main():
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
         cli.error('--graph-stack-ranges requires --graph-trace')
+    if args.graph_prefix_nodes is not None:
+        import graph_prefix
+        if not args.graph_offsets or not 1 <= args.graph_prefix_nodes <= graph_prefix.MAX_COPIES:
+            cli.error('--graph-prefix-nodes requires --graph-offsets and a limit from 1 to 128')
     if args.graph_prefix_study is not None:
         if not args.graph_offsets or not 1 <= args.graph_prefix_study <= 512:
             cli.error('--graph-prefix-study requires --graph-offsets and a limit from 1 to 512')
@@ -464,12 +485,18 @@ def main():
         observed.update(starts)
     regions = {}
     graphs = []
+    prefixes = ()
     weights = {} if args.graph_offsets else None
     if args.graph_trace:
         import native_graph
         words = native_region.trace_words(args.graph_trace)
         graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
+        if args.graph_prefix_nodes is not None:
+            prefixes = graph_prefix.select(graphs, words, args.graph_prefix_nodes)
+            if not prefixes:
+                cli.error('no graph prefixes selected')
+            print('experimental graph prefix copies', len(prefixes))
         if args.graph_prefix_study is not None:
             import graph_prefix
             paths = graph_prefix.select(graphs, words, args.graph_prefix_study)
@@ -495,7 +522,8 @@ def main():
             for pc in warm:
                 print(f'  {literal(pc)},', file=f)
             print('};', file=f)
-        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges, offsets=weights):
+        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
+                         offsets=weights, prefixes=prefixes):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

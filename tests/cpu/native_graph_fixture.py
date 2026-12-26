@@ -1,5 +1,6 @@
 """Build matching ordinary/graph dispatchers from synthetic x86 blocks only."""
 from pathlib import Path
+import re
 import sys
 
 root = Path(__file__).resolve().parents[2]
@@ -107,7 +108,31 @@ PROGRAMS = [
      (32, rip(13, 32, '4c8b0d', DATA+4094) + ' eb17'),
      (64, rip(13, 64, 'c57b1005', DATA+8184) + ' eb16'),
      (96, rip(13, 96, '488b1d', DATA+8192) + ' eb17')],
+    # Two calls to the same RET. A store through RSI may select the other
+    # continuation, an unrelated address, or an invalid return target.
+    [(0, 'e83b000000 ffc0 eb57'), (32, 'e81b000000 ffca eb37'),
+     (64, '4c8906 c3'), (96, 'ffc3 eb1c')],
 ]
+
+
+def prefixes():
+    # Explicit paths independent of profile ranking. Include a second trip
+    # around loops and leave some legal children in the canonical graph.
+    paths = {
+        0: [(0, 64, 72, 78, 11, 0, 64), (11, 0, 64, 76, 78, 11)],
+        1: [(0, 32, 64, 80, 96, 0, 32)],
+        6: [(0, 32, 64, 96, 0, 32)],
+        7: [(0, 18, 96, 128), (0, 64, 96, 128)],
+        11: [(0, 12, 64, 96, 128, 140, 192), (0, 32, 64, 96)],
+        14: [(0, 64, 5, 96), (32, 64, 37)],
+    }
+    chosen = {}
+    for j in range(len(PROGRAMS)):
+        for offsets in paths.get(j, [(0, 32, 64, 96)]):
+            pcs = tuple(BASE + 256*j + offset for offset in offsets)
+            for n in range(1, len(pcs) + 1):
+                chosen[pcs[:n]] = None
+    return tuple(chosen)
 
 
 def program():
@@ -132,7 +157,7 @@ def program():
             seq = blocks[pc]
             last, _, edges, cc = seq[-1]
             if last.mnemonic == 'ret':
-                kind, possible = 'ret', [start+11]
+                kind, possible = 'ret', [start+5, start+37] if j == 14 else [start+11]
             elif not edges:
                 kind, possible = 'indirect', []
             elif cc is not None:
@@ -143,6 +168,8 @@ def program():
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
         roots = (0, pcs.index(start+11)) if not j else (0,)
+        if j == 14:
+            roots = (0, pcs.index(start+32))
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -161,16 +188,27 @@ def generate(folder):
     if source.count(hook) != 1:
         raise ValueError('missing block-entry hook')
     source = source.replace(hook, hook + '''
+        if (::trace_count < ::admitted.size()) ::admitted[::trace_count] = start;
+        ++::trace_count;
         if (cancel_after && !--cancel_after)
             std::atomic_ref(cancel).store(1, std::memory_order_relaxed);''')
-    for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs), ('offset', graphs)]:
+    for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs),
+                        ('offset', graphs), ('prefix', graphs)]:
         header = f'native_graph_{name}.hpp'
+        copies = prefixes() if name == 'prefix' else ()
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
-                                    offsets={} if name == 'offset' else None))
+                                    offsets={} if name in ('offset', 'prefix') else None,
+                                    prefixes=copies))
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
         marker = 'm.publish_scalar(8, scalar)'
-        if name == 'offset':
+        if name == 'prefix':
+            # Instrument only admitted copies, after all admission checks.
+            output, n = re.subn(r'(?m)^( *m\.record_entry\(.*;.*)// prefix$',
+                                r'\1++::prefix_visits;', output)
+            if n != len(copies):
+                raise ValueError('missing synthetic prefix admission hook')
+        elif name == 'offset':
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
                 raise ValueError('missing scalar forwarding in graph fixture')
@@ -183,6 +221,9 @@ def generate(folder):
             raise ValueError('offset optimization in control dispatcher')
         (folder / header).write_text(output + '\n')
         (folder / f'native_graph_{name}.cpp').write_text(
+            '#include <array>\n#include <cstdint>\n'
+            'static std::array<uint64_t,64> admitted;\n'
+            'static unsigned trace_count, prefix_visits;\n'
             '#define PS5_ARM_OFFSET_STATS 1\n'
             f'#define arm_native arm_graph_{name}\n#define RUN_GRAPH {name}\n'
             f'#define PS5_ARM_NATIVE_HEADER "{header}"\nstatic unsigned cancel_after;\n'

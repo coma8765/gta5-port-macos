@@ -305,17 +305,20 @@ if(PS5_FEXCORE)
             set(graph_sources "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.cpp"
                               "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.cpp"
-                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.cpp")
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.cpp"
+                              "${CMAKE_CURRENT_BINARY_DIR}/native_graph_prefix.cpp")
             add_custom_command(OUTPUT ${graph_sources}
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_ordinary.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_selected.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_granted.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_offset.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/native_graph_prefix.hpp"
                 "${CMAKE_CURRENT_BINARY_DIR}/native_graph_image.hpp"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_graph_fixture.py"
                         "${CMAKE_CURRENT_BINARY_DIR}"
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
-                        tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
+                        tools/native_graph.py tools/native_graph_emit.py tools/graph_prefix.py
+                        tools/graph_grants.py tools/graph_offsets.py
                         tools/graph_scalar.py
                         tools/native_region.py tools/native_frame.py tools/native_packed.py
                         tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py VERBATIM)

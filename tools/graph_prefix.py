@@ -7,6 +7,7 @@ from collections import Counter
 
 
 MAX_NODES = 512
+MAX_COPIES = 128
 MAX_DEPTH = 64
 MIN_VISITS = 128
 MAX_WORDS = 1 << 24  # Same 128 MiB limit as native_region.trace_words.
@@ -74,9 +75,7 @@ def select(graphs, words, limit):
     return tuple(sorted(eligible, key=lambda p: (-counts[p], p))[:limit])
 
 
-def replay(graphs, words, paths):
-    """Count one matched prefix per fragment, then resume generic graph execution."""
-    roots, edges, steps = _index(graphs)
+def _validate(roots, edges, paths):
     selected = set()
     for p in paths:
         if (len(selected) >= MAX_NODES or type(p) is not tuple or not 1 <= len(p) <= MAX_DEPTH or
@@ -88,6 +87,29 @@ def replay(graphs, words, paths):
         elif p[:-1] not in selected or p[-1] not in edges[p[-2]]:
             raise ValueError('missing prefix parent or graph edge')
         selected.add(p)
+    return selected
+
+
+def execution(graphs, paths):
+    """Check a bounded parent-first plan and compute exact path and root budgets."""
+    if type(paths) is not tuple or not 1 <= len(paths) <= MAX_COPIES:
+        raise ValueError('invalid executable prefix count')
+    roots, edges, steps = _index(graphs)
+    _validate(roots, edges, paths)
+    costs, need = {}, {}
+    for path in paths:
+        n = steps[path[-1]]
+        if n > 64:  # Same block cut as arm_native.inventory.
+            raise ValueError('oversized prefix block')
+        costs[path] = costs.get(path[:-1], 0) + n
+        need[path[0]] = max(need.get(path[0], 0), costs[path])
+    return costs, need
+
+
+def replay(graphs, words, paths):
+    """Count one matched prefix per fragment, then resume generic graph execution."""
+    roots, edges, steps = _index(graphs)
+    selected = _validate(roots, edges, paths)
 
     starts = visits = total = continuations = 0
     path = ()

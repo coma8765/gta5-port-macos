@@ -1,6 +1,7 @@
 """Synthetic graph-prefix checks and an offline generator integration test."""
 from array import array
 from collections import Counter, namedtuple
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -127,6 +128,11 @@ class PrefixTest(unittest.TestCase):
         expected = tuple((g.nodes[0].pc,) * n for g in graphs for n in range(1, 65))
         self.assertEqual(graph_prefix.select(graphs, words, 512), expected[:512])
         self.replay([0x2000] * 66, expected[:512], (1, 64, 128, 1), graphs)
+        costs, needs = graph_prefix.execution(graphs, expected[:128])
+        self.assertEqual(needs, {0x2000: 128, 0x2100: 128})
+        self.assertEqual(costs[(0x2000,) * 64], 128)
+        with self.assertRaises(ValueError):
+            graph_prefix.execution(graphs, expected[:129])
         for bad in (expected[:513], expected[:64] + ((0x2000,) * 65,)):
             with self.assertRaises(ValueError):
                 graph_prefix.replay(graphs, [0x2000], bad)
@@ -140,6 +146,8 @@ class PrefixTest(unittest.TestCase):
                     ((A,), (A, D)), ((A,), (A, UNKNOWN)), ((B,), (B, C))):
             with self.subTest(paths=bad), self.assertRaises(ValueError):
                 graph_prefix.replay(GRAPHS, [X, Y], bad)
+            with self.subTest(execution=bad), self.assertRaises(ValueError):
+                graph_prefix.execution(GRAPHS, bad)
 
     def test_invalid_inputs_and_resource_caps(self):
         for graphs in ((MAIN, MAIN), (MAIN._replace(roots=(4,)),),
@@ -155,6 +163,27 @@ class PrefixTest(unittest.TestCase):
         with patch.object(graph_prefix, 'MAX_PREFIXES', 2):
             with self.assertRaises(ValueError):
                 graph_prefix.select(GRAPHS, [A, B, D], 1)
+
+    def test_executable_budgets_and_stale_inventory(self):
+        paths = ((A,), (A, C), (A, B), (A, B, D), (B,), (B, D), (A, C, D))
+        costs, needs = graph_prefix.execution(GRAPHS, paths)
+        self.assertEqual([costs[path] for path in paths], [2, 7, 5, 12, 3, 10, 14])
+        self.assertEqual(needs, {A: 14, B: 10})
+        with self.assertRaises(ValueError):
+            graph_prefix.execution((Graph((0,), (Block(A, 65, 65, 'direct', ()),)),), ((A,),))
+
+        # A forged short cost would authorize execution beyond the budget.
+        import arm_native as arm
+        import native_graph
+        rows = [dict(pc=A, hex='90eb00ebfb', retired=1)]
+        blocks, spans, observed = arm.inventory(rows, 1)
+        graph, = native_graph.select(blocks, spans, [A, A+3, 0] * 150, arm.continuations(blocks))
+        selected = ((A,), (A, A+3))
+        stale = replace(graph, nodes=(replace(graph.nodes[0], steps=1), graph.nodes[1]))
+        for graphs, offsets, bad in [((stale,), {}, selected), ((graph,), None, selected),
+                                     ((graph,), {}, ((A,), (A, A))), ((graph,), {}, ((A+2,),))]:
+            with self.assertRaises(ValueError):
+                next(arm.emit(blocks, spans, observed, graphs=graphs, offsets=offsets, prefixes=bad))
 
     def test_study_cli_keeps_generated_code(self):
         with TemporaryDirectory() as directory:
@@ -176,10 +205,17 @@ class PrefixTest(unittest.TestCase):
                        '--base', hex(base), '--output', header, '--graph-trace', train,
                        '--graph-offsets']
             for options in (['--graph-prefix-study', '0'], ['--graph-prefix-study', '513'],
-                            ['--graph-prefix-replay', held]):
+                            ['--graph-prefix-replay', held], ['--graph-prefix-nodes', '0'],
+                            ['--graph-prefix-nodes', '129'],
+                            ['--graph-prefix-nodes', '1', '--graph-prefix-study', '1'],
+                            ['--graph-prefix-nodes', '1', '--graph-prefix-replay', held]):
                 rejected = subprocess.run(command + options, capture_output=True)
                 self.assertEqual(rejected.returncode, 2)
                 self.assertFalse(header.exists())
+            missing_offsets = subprocess.run(command[:-1] + ['--graph-prefix-nodes', '1'],
+                                             capture_output=True)
+            self.assertEqual(missing_offsets.returncode, 2)
+            self.assertFalse(header.exists())
             normal = subprocess.check_output(command, text=True)
             self.assertNotIn('ARM_GRAPH_PREFIX ', normal)
             original = header.read_bytes()
@@ -196,6 +232,17 @@ class PrefixTest(unittest.TestCase):
             samples = [result['training'], *result['replays']]
             self.assertEqual([tuple(s[k] for k in keys) for s in samples],
                              [(150, 300, 300, 0), (0, 0, 0, 0), (2, 3, 3, 0)])
+
+            self.assertNotIn(b'// prefix', original)
+            for limit in (1, 2, 128):
+                header.unlink()
+                built = subprocess.check_output(command + ['--graph-prefix-nodes', str(limit)], text=True)
+                copies = min(limit, 2)
+                self.assertIn(f'experimental graph prefix copies {copies}', built.splitlines())
+                generated = header.read_text()
+                self.assertEqual(generated.count('// prefix'), copies)
+                self.assertEqual(generated.count('m.record_entry('), 2 + copies)
+                self.assertEqual(generated.count('X0: {'), 1)
 
     def test_small_model(self):
         training = [A, B, D, B, D, 0, A, C, D, A, C, 0, B, D, A, 0, X, Y, 0] * 128

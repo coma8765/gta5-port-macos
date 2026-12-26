@@ -93,11 +93,11 @@ State seed(unsigned k, unsigned variant = 0) {
 }
 
 using Runner = Stats (*)(State&,Run);
-void compare(Runner run, const State& initial, Run cfg) {
+Stats compare(Runner run, const State& initial, Run cfg) {
     auto a = initial, b = initial;
-    ordinary(a,cfg);
-    run(b,cfg);
-    if (!(a == b)) {
+    const auto expected = ordinary(a,cfg);
+    const auto actual = run(b,cfg);
+    if (!(a == b) || expected.path != actual.path) {
         std::fprintf(stderr,"case %u, fixture %llu, budget %llu, stop %llu, service %llu, "
                      "cancel %u, retired %llu/%llu, blocks %llu/%llu, exit %llu/%llu\n",
                      checks,(initial.pc-code)/256,cfg.budget,cfg.stop,cfg.service,cfg.cancel_at,
@@ -105,6 +105,7 @@ void compare(Runner run, const State& initial, Run cfg) {
         throw std::runtime_error("ordinary/graph mismatch");
     }
     ++checks;
+    return actual;
 }
 
 void independent(Runner run, unsigned k) {
@@ -259,7 +260,7 @@ void exercise(Runner run) {
     require(s == seed(0), "stale text");
 }
 
-void scalar_paths() {
+void scalar_paths(Runner run) {
     constexpr uint64_t first = 0xaabbccdd3fc00000ull, second = 0x7654321040200000ull;
     for (bool narrow : {false, true}) for (bool redefine : {false, true}) {
         auto s = seed(11);
@@ -273,7 +274,7 @@ void scalar_paths() {
             auto initial = s;
             if (alias) initial.r[7] = initial.r[6];
             auto a = initial;
-            const auto stats = offset(a,{});
+            const auto stats = run(a,{});
             const auto middle = uint32_t(alias ? second : first);
             const auto final = redefine ? second : middle;
             require(a.retired == (redefine ? 19 : 18) && a.blocks == 7 && a.pc == s.pc+224 &&
@@ -285,21 +286,21 @@ void scalar_paths() {
                     a.modified == 0x104 && a.lo[2][0] == (alias ? 0x40600000 : 0x40200000),
                     "wrong scalar join or FP barrier");
             for (unsigned cut = 0; cut <= a.retired; ++cut) {
-                compare(offset,initial,{.budget=cut});
+                compare(run,initial,{.budget=cut});
                 if (cut && cut < a.retired) {
                     auto resumed = initial;
-                    offset(resumed,{.budget=cut});
-                    compare(offset,resumed,{});
+                    run(resumed,{.budget=cut});
+                    compare(run,resumed,{});
                 }
             }
-            for (unsigned n = 1; n <= 7; ++n) compare(offset,initial,{.cancel_at=n});
+            for (unsigned n = 1; n <= 7; ++n) compare(run,initial,{.cancel_at=n});
         }
         for (Run cfg : {Run{.protect=true},Run{.fence=data+4100},Run{.fence=data+8},
-                        Run{.stop=s.pc+96},Run{.service=s.pc+192}}) compare(offset,s,cfg);
+                        Run{.stop=s.pc+96},Run{.service=s.pc+192}}) compare(run,s,cfg);
         auto refused = s;
         refused.mxcsr = 0x9fc0;
-        compare(offset,refused,{});
-        offset(refused,{});
+        compare(run,refused,{});
+        run(refused,{});
         require(refused.pc == s.pc+128 && refused.retired == 11 &&
                 refused.modified == 0x100 && refused.lo[8][0] == uint32_t(first),
                 "lost scalar before declined FP helper");
@@ -307,9 +308,9 @@ void scalar_paths() {
         // ordinary execution can overwrite it.
         auto miss = s;
         miss.r[10] = data+4;
-        compare(offset,miss,{});
-        compare(offset,miss,{.cancel_at=3});
-        const auto stats = offset(miss,{.cancel_at=3});
+        compare(run,miss,{});
+        compare(run,miss,{.cancel_at=3});
+        const auto stats = run(miss,{.cancel_at=3});
         require(stats.misses == 1 && miss.pc == s.pc+96 && miss.retired == 8 &&
                 miss.lo[8][0] == (narrow ? uint32_t(second) : second), "lost scalar on proof miss");
         // A failed four- or eight-byte replacement must publish the previous
@@ -318,8 +319,8 @@ void scalar_paths() {
             auto fault = s;
             if (store) fault.r[7] = data+8188;
             else fault.r[3] = data+8192-(narrow ? 3 : 7);
-            compare(offset,fault,{});
-            const auto stats = offset(fault,{});
+            compare(run,fault,{});
+            const auto stats = run(fault,{});
             require(fault.pc == s.pc+(store ? 64 : narrow ? 12 : 32) &&
                     fault.retired == (store ? 5 : 3) && stats.steps == fault.retired &&
                     fault.modified == 0x100 && fault.page == s.page && !fault.lo[8][1] &&
@@ -329,7 +330,7 @@ void scalar_paths() {
     }
 }
 
-void fixed_reads() {
+void fixed_reads(Runner run) {
     constexpr auto slot = data+8184;
     for (bool alias : {false,true}) for (uint64_t input : {0x1234567887654321ull,0x8877665544332211ull}) {
         auto s = seed(12);
@@ -349,13 +350,13 @@ void fixed_reads() {
         expected.pc += 128;
         expected.retired = 11;
         expected.blocks = 4;
-        for (unsigned cut = 0; cut <= 11; ++cut) compare(offset,s,{.budget=cut});
-        for (unsigned n = 1; n <= 4; ++n) compare(offset,s,{.cancel_at=n});
+        for (unsigned cut = 0; cut <= 11; ++cut) compare(run,s,{.budget=cut});
+        for (unsigned n = 1; n <= 4; ++n) compare(run,s,{.cancel_at=n});
         for (Run cfg : {Run{.stop=s.pc+64},Run{.service=s.pc+32},Run{.mutate=true},
                         Run{.fence=data+8},Run{.fence=data+4100},Run{.protect=true},Run{}})
-            compare(offset,s,cfg);
+            compare(run,s,cfg);
         auto changed = s;
-        offset(changed,{.protect=true});
+        run(changed,{.protect=true});
         if (alias) {
             require(changed.pc==s.pc+39 && changed.retired==3 && changed.r[0]==input &&
                     changed.page==s.page && changed.lo[8][0]==word(s,data+4088) &&
@@ -364,20 +365,20 @@ void fixed_reads() {
             require(changed==expected,"mixed readable pages rejected fixed load");
         }
         changed = s;
-        offset(changed,{.fence=data+4100});
+        run(changed,{.fence=data+4100});
         require(changed.pc==s.pc+32 && changed.retired==2 && changed.r[0]==s.r[0] &&
                 changed.modified==0x100 && changed.lo[8][0]==word(s,data+4088),
                 "fenced fixed load lost pending scalar");
         changed = s;
-        const auto stats = offset(changed,{});
+        const auto stats = run(changed,{});
         require(changed==expected && stats.regions==1 && stats.steps==11 && stats.blocks==4,
                 "fixed reads missed alias or permission restoration");
     }
 
     const auto s = seed(13);
     auto crossing = s;
-    compare(offset,s,{.fence=data+4100});
-    offset(crossing,{.fence=data+4100});
+    compare(run,s,{.fence=data+4100});
+    run(crossing,{.fence=data+4100});
     require(crossing.pc==s.pc+32 && crossing.retired==2 && crossing.r[9]==s.r[9],
             "crossing read bypassed second-page fence");
     // Reuse the same address after rollback with a new backing and rights.
@@ -385,9 +386,9 @@ void fixed_reads() {
     for (unsigned permissions : {6u,0u,5u,2u,4u,6u,6u}) {
         Run cfg{.extra_permissions=permissions,.extra_value=0xfedcba9876543200ull + ++iteration};
         if (iteration==6) cfg.fence = data+8193;
-        compare(offset,s,cfg);
+        compare(run,s,cfg);
         auto result = s;
-        offset(result,cfg);
+        run(result,cfg);
         const bool readable = !cfg.fence && (permissions==4 || permissions==6);
         require(result.pc==s.pc+(readable ? 128 : 96) && result.retired==(readable ? 8 : 6) &&
                 result.r[3]==(readable ? cfg.extra_value : s.r[3]) &&
@@ -397,20 +398,20 @@ void fixed_reads() {
     }
 }
 
-void offset_paths() {
+void offset_paths(Runner run) {
     auto s = seed(6);
-    auto stats = offset(s,{});
+    auto stats = run(s,{});
     require(stats.probes == 5 && stats.refreshes == 4 && stats.reuses == 15 &&
             stats.groups == 20 && !stats.misses && s.r[4] == sp-40 && word(s,sp-56) == 3,
             "unbalanced stack loop");
     s = seed(7);
-    stats = offset(s,{});
+    stats = run(s,{});
     require(stats.probes == 1 && !stats.refreshes && stats.reuses == 3 && stats.groups == 4 &&
             s.r[4] == sp-32 && word(s,sp-64) == 3, "shared offset path");
     s = seed(7);
     s.r[1] = 4;
-    compare(offset,s,{});
-    stats = offset(s,{});
+    compare(run,s,{});
+    stats = run(s,{});
     require(stats.probes == 2 && stats.refreshes == 1 && stats.reuses == 2 &&
             stats.groups == 4 && s.r[4] == sp && word(s,sp-32) == 3, "incompatible offset path");
     // The full refreshed span crosses the upper bound. Its two actual
@@ -418,24 +419,118 @@ void offset_paths() {
     s = seed(7);
     s.r[1] = 4;
     s.r[4] = data+8192;
-    compare(offset,s,{});
-    stats = offset(s,{});
+    compare(run,s,{});
+    stats = run(s,{});
     require(stats.misses == 1 && stats.blocks == 2 && stats.steps == 7 &&
             s.retired == 14 && s.r[0] == 4 && s.pc == code+7*256+160, "overwide refresh");
     for (Run cfg : {Run{.protect=true},Run{.fence=data+4100}}) {
         s = seed(8);
-        compare(offset,s,cfg);
-        stats = offset(s,cfg);
+        compare(run,s,cfg);
+        stats = run(s,cfg);
         require(stats.probes == 2 && stats.refreshes == 1 && stats.misses == 1 &&
                 stats.reuses == 1 && stats.groups == 2 && stats.blocks == 2 && stats.steps == 7 &&
                 s.retired == 8 && s.blocks == 3 && s.r[0] == 4 && s.pc == code+8*256+66,
                 "failed refresh did not resume ordinary destination");
         cfg.cancel_at = 2;
-        compare(offset,seed(8),cfg);
+        compare(run,seed(8),cfg);
         cfg.cancel_at = 0;
         for (unsigned b = 0; b <= 16; ++b) {
             cfg.budget = b;
-            compare(offset,seed(8),cfg);
+            compare(run,seed(8),cfg);
+        }
+    }
+}
+
+void prefix_paths() {
+    // The counter is injected only beside record_entry in specialized code.
+    // Ensure every synthetic graph actually admits a copy on the normal path.
+    for (unsigned k = 0; k < 15; ++k) {
+        auto s = seed(k);
+        if (k == 11) s.r[10] = sp;
+        require(compare(prefix,s,{}).copies > 0,"inactive prefix fixture");
+        if (k >= 10) {
+            auto full = s;
+            Run cfg{.extra_permissions=k == 13 ? 6u : 0u};
+            ordinary(full,cfg);
+            for (unsigned b = 0; b <= full.retired; ++b) {
+                auto cut = cfg;
+                cut.budget = b;
+                compare(prefix,s,cut);
+            }
+            for (unsigned n = 1; n <= full.blocks; ++n) {
+                auto cancel = cfg;
+                cancel.cancel_at = n;
+                compare(prefix,s,cancel);
+            }
+            for (unsigned off = 0; off < 224; ++off) {
+                compare(prefix,s,{.stop=s.pc+off});
+                compare(prefix,s,{.service=s.pc+off});
+            }
+        }
+        require(!compare(prefix,s,{.stop=s.pc}).copies,"entered stopped prefix");
+        require(!compare(prefix,s,{.service=s.pc}).copies,"entered service prefix");
+        require(!compare(prefix,s,{.mutate=true}).copies,"entered stale prefix");
+        s.cancel = 1;
+        require(!compare(prefix,s,{}).copies,"entered cancelled prefix");
+    }
+    // The first trip through CALL/RET takes the selected odd arm. The
+    // second trip falls through to canonical code at its even arm. Later
+    // visits to either root must stay canonical until this graph exits.
+    auto s = seed(0);
+    require(compare(prefix,s,{}).copies == 7,"loop restarted selected path");
+    require(compare(prefix,s,{.budget=19}).copies == 7,"exact prefix budget declined");
+    require(!compare(prefix,s,{.budget=18}).copies,"short prefix budget admitted");
+    for (unsigned n = 1; n <= 7; ++n)
+        require(compare(prefix,s,{.cancel_at=n}).copies == n,"cancellation crossed prefix guard");
+    s.r[1] = 4;
+    require(compare(prefix,s,{}).copies == 2,"missed first branch divergence");
+    require(compare(prefix,seed(0,8),{}).copies == 4,"invalid RET bypassed selected code");
+    require(compare(prefix,seed(8),{.protect=true}).copies == 2,"refresh admitted inaccessible copy");
+    auto partial = seed(10);
+    partial.hi[0][0] = 0;
+    partial.hi[0][1] = 1ull << 63;
+    require(compare(prefix,partial,{}).copies == 2,"partial VAES refusal bypassed selected code");
+}
+
+void shared_returns() {
+    const auto base = code + 14*256;
+    for (bool second : {false,true}) {
+        const auto natural = base + (second ? 37 : 5);
+        const auto other = base + (second ? 5 : 37);
+        for (auto target : std::array<uint64_t,5>{natural, other, code+3000, data, 0}) {
+            auto initial = seed(14);
+            initial.pc = base + (second ? 32 : 0);
+            // The callee overwrites the actual guest return slot, even when
+            // it chooses a different validated continuation in this graph.
+            initial.r[6] = sp-8;
+            initial.r[8] = target;
+            for (unsigned budget = 0; budget <= 8; ++budget)
+                compare(prefix,initial,{.budget=budget});
+            for (unsigned n = 1; n <= 4; ++n)
+                compare(prefix,initial,{.cancel_at=n});
+            for (unsigned off = 0; off < 100; ++off) {
+                compare(prefix,initial,{.stop=base+off});
+                compare(prefix,initial,{.service=base+off});
+            }
+            compare(prefix,initial,{.fence=sp-8});
+            const auto stats = compare(prefix,initial,{});
+            require(stats.copies == (target == natural ? (second ? 3u : 4u) : 2u),
+                    "RET followed unselected prefix");
+            auto s = initial;
+            prefix(s,{});
+            require(word(s,sp-8) == target,"RET lost guest slot write");
+            if (target == natural || target == other) {
+                require(s.pc == base+128 && s.r[4] == sp && s.retired == 7 && s.blocks == 4 &&
+                        s.r[0] == (target == base+5 ? 4u : 3u) &&
+                        s.r[2] == (target == base+37 ? 0x12345677ull : initial.r[2]),
+                        "incorrect shared RET continuation");
+            } else if (target == code+3000) {
+                require(s.pc == target && s.retired == 3 && s.r[4] == sp,
+                        "unexpected executable RET target lost");
+            } else {
+                require(s.pc == base+67 && s.retired == 2 && s.r[4] == sp-8,
+                        "invalid RET did not leave exact prefix");
+            }
         }
     }
 }
@@ -445,9 +540,14 @@ int main() try {
     exercise(selected);
     exercise(granted);
     exercise(offset);
-    offset_paths();
-    scalar_paths();
-    fixed_reads();
+    exercise(prefix);
+    for (Runner run : {offset, prefix}) {
+        offset_paths(run);
+        scalar_paths(run);
+        fixed_reads(run);
+    }
+    prefix_paths();
+    shared_returns();
     std::printf("%u ordinary/graph comparisons\n",checks);
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_graph %s\n",e.what());

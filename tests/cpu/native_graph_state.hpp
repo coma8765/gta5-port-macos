@@ -26,11 +26,14 @@ struct Run {
 struct Stats {
     uint64_t regions, blocks, steps;
     uint64_t probes, misses, reuses, groups, refreshes;
+    unsigned copies;
+    std::array<uint64_t,64> path;
 };
 Stats ordinary(State&, Run);
 Stats selected(State&, Run);
 Stats granted(State&, Run);
 Stats offset(State&, Run);
+Stats prefix(State&, Run);
 
 #ifdef RUN_GRAPH
 #include "native_graph_image.hpp"
@@ -53,6 +56,8 @@ Stats RUN_GRAPH(State& s, Run cfg) {
         GpuWriteRange range{cfg.fence,1};
         memory.fence_gpu_pages({&range,1});
     }
+    ::admitted.fill(0);
+    ::trace_count = ::prefix_visits = 0;
     cancel_after = cfg.cancel_at;
     const auto before = dispatch.blocks;
     dispatch.trace_links = true;
@@ -62,6 +67,8 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     s.retired = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,s.modified,s.flags,
                                  s.pc,cfg.budget,cfg.stop,cfg.service,s.cancel);
     s.blocks = dispatch.blocks - before;
+    if (::trace_count > ::admitted.size() || ::trace_count != s.blocks || ::prefix_visits > s.blocks)
+        throw std::runtime_error("incorrect synthetic admission count");
     std::memcpy(s.page.data(),host,s.page.size());
     if (cfg.fence) memory.release_gpu_pages();
     // This synthetic backing was never published to a second engine.
@@ -71,7 +78,8 @@ Stats RUN_GRAPH(State& s, Run cfg) {
     if (std::memcmp(text,image,sizeof(image))) throw std::runtime_error("text modified");
     return {dispatch.links.regions,dispatch.links.region_blocks,dispatch.links.region_charges,
             dispatch.links.offset_probes,dispatch.links.offset_misses,dispatch.links.offset_reuses,
-            dispatch.links.offset_groups,dispatch.links.offset_refreshes};
+            dispatch.links.offset_groups,dispatch.links.offset_refreshes,
+            ::prefix_visits,::admitted};
 }
 #endif
 }
