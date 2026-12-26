@@ -64,9 +64,10 @@ CompiledModule module_for(const Words& users, Word count, bool vertex) {
 
 void reject(const CompiledModule& module, const IndexedDrawStep& draw, std::span<const Snapshot> memory,
             std::string_view reason, const IndexedPixelLayout* layout = nullptr,
-            std::span<const std::array<Word,4>> derived = {}) {
+            std::span<const std::array<Word,4>> derived = {},
+            const std::vector<bool>& image_active = {}, const std::vector<bool>& sampler_active = {}) {
     try {
-        (void)resolve_indexed_stage_resources(module, draw, memory, layout, derived);
+        (void)resolve_indexed_stage_resources(module, draw, memory, layout, derived, image_active, sampler_active);
     } catch (const Error& e) {
         check(e.reason == reason && e.offset == draw.indices.draw_offset);
         return;
@@ -85,6 +86,7 @@ void storage() {
     std::array<uint8_t, 320> bytes{};
     const std::array memory{Snapshot{base, bytes}};
     const auto all = resolve_indexed_stage_resources(module, draw, memory);
+    reject(module,draw,memory,"invalid_indexed_stage_activity",nullptr,{},{true},{true});
     check(all.buffers.size() == 5 && all.images.empty() && all.samplers.empty());
     for (size_t i = 0; i < 5; ++i) {
         const auto& v = all.buffers.at(i);
@@ -235,6 +237,10 @@ void volume_binding() {
     plain.bindings.push_back(module.bindings[3]);
     const auto ordered = resolve_indexed_stage_resources(plain,draw_for(mixed,false),memory);
     check(ordered.images.size() == 2 && ordered.images[0][0] == mixed[4] && ordered.images[1][0] == mixed[12]);
+    auto inactive_volume = plain;
+    std::fill_n(inactive_volume.bindings[1].guest_descriptor.begin(),8,0);
+    reject(inactive_volume,draw_for(mixed,false),memory,"invalid_indexed_stage_activity",
+           nullptr,{},{true,false},{true,true});
     plain.bindings[2].binding = 72;
     plain.bindings[2].image_shape = 4;
     plain.bindings.erase(plain.bindings.begin()+1);
@@ -335,6 +341,44 @@ void extended_sampling() {
     check(resolved.buffers.size() == 2 && resolved.buffers[0].address == base+32 &&
           resolved.buffers[0].bytes.size() == 64 && resolved.buffers[1].address == base &&
           resolved.buffers[1].bytes.size() == 32);
+
+    // The first 2D image and sampler are inactive. Their slots still precede
+    // the live descriptors, including the array reflected before binding 68.
+    auto sparse = module;
+    sparse.bindings[1].image_samplers = {8};
+    sparse.bindings[2].image_samplers = {1,2,4};
+    std::fill_n(sparse.bindings[2].guest_descriptor.begin(),8,0);
+    auto& sparse_samplers = sparse.bindings[3];
+    ++sparse_samplers.count;
+    sparse_samplers.guest_descriptor.insert(sparse_samplers.guest_descriptor.begin(),4,0);
+    const std::vector<bool> active{false,true,true,true};
+    const auto live = resolve_indexed_stage_resources(sparse,draw,memory,&layout,derived,active,active);
+    check(live.images.size()==4 && live.images.front()==std::array<Word,8>{} &&
+          std::equal(live.images.begin()+1,live.images.end(),resolved.images.begin()+1));
+    check(live.samplers.size()==4 && live.samplers.front()==std::array<Word,4>{} &&
+          std::equal(live.samplers.begin()+1,live.samplers.end(),resolved.samplers.begin()));
+    check(live.buffers.size()==2 && live.buffers.front().address==base+32);
+    reject(sparse,draw,memory,"indexed_descriptor_mismatch",&layout,derived);
+    reject(sparse,draw,memory,"invalid_indexed_stage_activity",&layout,derived,active,{});
+    reject(sparse,draw,memory,"invalid_indexed_stage_activity",&layout,derived,{},active);
+    reject(sparse,draw,memory,"invalid_indexed_stage_activity",&layout,derived,{false,true},active);
+    reject(sparse,draw,memory,"invalid_indexed_stage_activity",&layout,derived,active,{false,true});
+    auto bad = sparse;
+    bad.bindings[2].guest_descriptor[7] = 1;
+    reject(bad,draw,memory,"invalid_indexed_stage_activity",&layout,derived,active,active);
+    bad = sparse;
+    bad.bindings[3].guest_descriptor[3] = 1;
+    reject(bad,draw,memory,"invalid_indexed_stage_activity",&layout,derived,active,active);
+    bad = sparse;
+    bad.bindings[2].image_samplers[1] |= 1;
+    reject(bad,draw,memory,"invalid_indexed_image_sampler",&layout,derived,active,active);
+    bad = sparse;
+    std::fill_n(bad.bindings[1].guest_descriptor.begin(),8,0);
+    reject(bad,draw,memory,"invalid_indexed_stage_activity",&layout,derived,{false,true,true,false},active);
+    bad = sparse;
+    bad.bindings[0].guest_descriptor[0] ^= 4;
+    reject(bad,draw,memory,"indexed_descriptor_mismatch",&layout,derived,active,active);
+    reject(sparse,draw,memory,"indexed_descriptor_mismatch",&layout,{},active,active);
 
     // Many sites using one constant still prove only one reflected entry.
     std::array<std::array<Word,4>,9> sites{};

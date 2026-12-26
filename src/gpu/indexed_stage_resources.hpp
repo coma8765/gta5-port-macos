@@ -26,7 +26,8 @@ struct IndexedStageResources {
 inline IndexedStageResources resolve_indexed_stage_resources(
         const CompiledModule& module, const IndexedDrawStep& draw, std::span<const Snapshot> snapshots,
         const IndexedPixelLayout* layout = nullptr,
-        std::span<const std::array<Word,4>> derived_samplers = {}) {
+        std::span<const std::array<Word,4>> derived_samplers = {},
+        const std::vector<bool>& image_active = {}, const std::vector<bool>& sampler_active = {}) {
     const auto at = draw.indices.draw_offset;
     auto require = [at](bool valid, const char* reason) {
         if (!valid) throw Error{reason, at, 0, 0, "resource"};
@@ -89,6 +90,20 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         }
     }
     require(!samplers || images || array_image || volume_images, "missing_indexed_sampling_pair");
+    // The caller authenticates both fragment activity arrays. Absent proof
+    // keeps every slot active. Image indices follow binding order 68,69,72.
+    const bool activity = !image_active.empty() || !sampler_active.empty();
+    uint64_t inactive_samplers = 0;
+    if (activity) {
+        size_t image_count = 0;
+        for (const auto* binding : {images, array_image, volume_images})
+            if (binding) image_count += binding->count;
+        require(!vertex && image_active.size() == image_count &&
+                sampler_active.size() == (samplers ? samplers->count : 0),
+                "invalid_indexed_stage_activity");
+        for (size_t i = 0; i < sampler_active.size(); ++i)
+            if (!sampler_active[i]) inactive_samplers |= uint64_t{1} << i;
+    }
     // ResourceTracker::AddSampler reuses a source across sample sites.
     // Equal constants prove one reflected sampler, even if used repeatedly.
     std::array<std::array<Word,4>,8> derived{};
@@ -208,6 +223,14 @@ inline IndexedStageResources resolve_indexed_stage_resources(
             require(samplers || !mask, "missing_indexed_sampling_pair");
             require(mask ? !(mask >> samplers->count) : layout && binding == images,
                     "invalid_indexed_image_sampler");
+            if (activity && !image_active[result.images.size()]) {
+                const auto first = binding->guest_descriptor.begin() + 8*i;
+                require(binding == images && std::all_of(first, first+8, [](Word x) { return !x; }),
+                        "invalid_indexed_stage_activity");
+                result.images.emplace_back();
+                continue;
+            }
+            require(!(mask & inactive_samplers), "invalid_indexed_image_sampler");
             const auto image = descriptor.template operator()<8>(*binding, i);
             const Word dimension = binding == volume_images ? 10u : binding == array_image ? 13u : 9u;
             require((image[3] >> 28) == dimension, "invalid_indexed_image_layout");
@@ -215,8 +238,14 @@ inline IndexedStageResources resolve_indexed_stage_resources(
         }
     }
     if (samplers) {
-        for (Word i = 0; i < samplers->count; ++i)
-            result.samplers.push_back(descriptor.template operator()<4>(*samplers, i));
+        for (Word i = 0; i < samplers->count; ++i) {
+            if (activity && !sampler_active[i]) {
+                const auto first = samplers->guest_descriptor.begin() + 4*i;
+                require(std::all_of(first, first+4, [](Word x) { return !x; }),
+                        "invalid_indexed_stage_activity");
+                result.samplers.emplace_back();
+            } else result.samplers.push_back(descriptor.template operator()<4>(*samplers, i));
+        }
     }
     size_t remaining = max_compiled_draw_bytes;
     for (Word i = 0; storage && i < storage->count; ++i) {

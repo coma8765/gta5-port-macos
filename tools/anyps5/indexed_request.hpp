@@ -177,8 +177,62 @@ std::optional<GridActivity> grid_activity(const ResourceCapture& capture,
             (image ? activity.images : activity.samplers).push_back(*active);
         }
     }
-    if (flat_binding != !flat.empty()) return {};
+    // A fragment can use SRT reads solely to materialize descriptors.
+    // No flattened buffer may escape into the indexed graphics ABI.
+    if (plan.stage == IrShaderStage::Pixel) {
+        if (flat_binding) return {};
+    } else if (flat_binding != !flat.empty()) return {};
     return activity;
+}
+
+// A null Sharp is only a reason to request a control-flow proof. It is
+// never evidence that the corresponding Metal argument is unused.
+bool has_null_sampling_descriptor(const RecompileResult& result) {
+    for (const auto& b : result.bindings) {
+        const size_t width = b.role == DescriptorRole::GuestImages ? 8 :
+                             b.role == DescriptorRole::GuestSamplers ? 4 : 0;
+        if (!width || b.guestDescriptor.size() != width*b.count) continue;
+        for (size_t i=0; i<b.count; ++i)
+            if (std::ranges::all_of(std::span(b.guestDescriptor).subspan(i*width,width),
+                                    [](Word w) { return !w; })) return true;
+    }
+    return false;
+}
+
+std::optional<GridActivity> fragment_activity(const ResourceCapture& resources,
+        const RecompileResult& result, const SrtRuntime& runtime) {
+    const auto& plan = *resources.plan;
+    std::vector<DescriptorValue> values;
+    std::vector<Word> flat;
+    std::vector<uint8_t> sources;
+    SrtWalker{}.EvaluateRuntimeSources(plan,plan.materializationSources,runtime,
+        values,flat,plan.cleanFlatSlots,sources);
+    auto proof = grid_activity(resources,result,runtime,values,flat,sources);
+    if (!proof ||
+        (std::ranges::find(proof->images,0u) == proof->images.end() &&
+         std::ranges::find(proof->samplers,0u) == proof->samplers.end())) return {};
+
+    // resolve_indexed_stage_resources walks images by ABI slot, even
+    // when the compiler reflects the bindings in a different order.
+    std::array<std::span<const Word>,3> groups{};
+    size_t offset = 0;
+    bool sampler = false;
+    for (const auto& b : result.bindings) {
+        if (b.role == DescriptorRole::GuestSamplers) {
+            if (sampler || b.descriptorSet || b.binding != 122 || !b.count) return {};
+            sampler = true;
+        }
+        if (b.role != DescriptorRole::GuestImages) continue;
+        const size_t group = b.binding == 68 ? 0 : b.binding == 69 ? 1 : b.binding == 72 ? 2 : 3;
+        if (b.descriptorSet || !b.count || group >= groups.size() || !groups[group].empty()) return {};
+        groups[group] = std::span(proof->images).subspan(offset,b.count);
+        offset += b.count;
+        if (group && std::ranges::find(groups[group],0u) != groups[group].end()) return {};
+    }
+    GridActivity ordered;
+    for (auto group : groups) ordered.images.insert(ordered.images.end(),group.begin(),group.end());
+    ordered.samplers = std::move(proof->samplers);
+    return ordered;
 }
 
 // AnyPS5 7251c7a8 Dispatch.cpp and ShaderInputState.cpp. Compilation uses
@@ -389,6 +443,7 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         const GuestContext pc{pixel.wave32 ? 32u : 64u, ps_users.first_sgpr, pair.fragment_users,
             std::nullopt, pixel, std::nullopt, memory, fragment_float_mode(*ps.header_resource), {}, {}};
         RequestMemoryView bounded(memory);
+        std::optional<GridActivity> sampling;
         const auto compile = [&](const RecompileRequest& request) {
             const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);
             if (!runtime.readMemory || !runtime.accessible) throw std::runtime_error("bounded_runtime_callbacks_missing");
@@ -396,6 +451,14 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
                 auto result = Recompile(request);
                 if (result.poisonedSrtReads || result.imageTableFaults)
                     throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+                if (request.shader.stage == ShaderStage::Fragment && has_null_sampling_descriptor(result)) {
+                    const auto resources = CaptureResources(request,runtime);
+                    const auto captured = Recompile(request,*resources);
+                    if (captured->poisonedSrtReads || captured->imageTableFaults)
+                        throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+                    sampling = fragment_activity(*resources,*captured,runtime);
+                    if (sampling) return *captured;
+                }
                 return result;
             } catch (const std::exception& error) {
                 std::string_view text(error.what());
@@ -423,7 +486,8 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         write_module((dir / (mesh ? "mesh.spv" : "vertex.spv")).c_str(), vertex_result);
         write_metadata((dir / (mesh ? "mesh.json" : "vertex.json")).c_str(), vertex_result, selected, capture, hash, pair.linked[0].binary);
         write_module((dir / "fragment.spv").c_str(), pixel_result);
-        write_metadata((dir / "fragment.json").c_str(), pixel_result, selected, capture, hash, pair.linked[1].binary);
+        write_metadata((dir / "fragment.json").c_str(), pixel_result, selected, capture, hash,
+                       pair.linked[1].binary, sampling ? &*sampling : nullptr);
         std::printf("mode=%s ordinal=%zu packet_word_offset=%zu index_count=%u index_width=%u compile_success=1\n",
                     ranges_path ? "indexed_stream_pair" : "indexed_pair",
                     ordinal, packet.draw_offset, packet.count, packet.width);

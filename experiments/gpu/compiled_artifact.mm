@@ -183,6 +183,7 @@ bool inspect_spirv(std::span<const Word> spirv, CompiledStage stage) {
 struct StageInput {
     Word queue, sequence, offset, first_vertex, vertex_count;
     CompiledModule module;
+    std::vector<bool> image_active, sampler_active;
 };
 
 StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv,
@@ -207,6 +208,14 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     if (![digest(code) isEqual:fields[@"spirv_sha256"]]) fail("compiled_module_hash_mismatch");
     const auto draw = object(grid_fields ? fields[@"dispatch"] : fields[@"draw"]);
     StageInput input{};
+    if (fields[@"image_active"] || fields[@"sampler_active"]) {
+        if (!indexed || expected != CompiledStage::fragment || !reflection_hash ||
+            !fields[@"image_active"] || !fields[@"sampler_active"])
+            fail("invalid_fragment_activity");
+        input.image_active = flags(fields[@"image_active"]);
+        input.sampler_active = flags(fields[@"sampler_active"]);
+        if (input.image_active.empty()) fail("invalid_fragment_activity");
+    }
     input.queue = word(draw[@"queue"]);
     input.sequence = word(draw[@"sequence"]);
     input.offset = word(draw[@"packet_word_offset"]);
@@ -2907,7 +2916,8 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         std::memcpy(isa.data(),code.data(),code.size());
         result.mesh = indexed_mesh_resources(module,draw,isa,memory);
     }
-    else result.resources = resolve_indexed_stage_resources(module,draw,memory,layout ? &*layout : nullptr,constants);
+    else result.resources = resolve_indexed_stage_resources(module,draw,memory,layout ? &*layout : nullptr,
+        constants,input.image_active,input.sampler_active);
     const auto abi_data = read(file(".abi.json").c_str());
     const auto source = read(file(".metal").c_str());
     if (![digest(module.spirv) isEqual:expected(".spv")] ||
@@ -3143,6 +3153,19 @@ id<MTLSamplerState> indexed_sampler(id<MTLDevice> device, const std::array<Word,
 }
 
 #include "indexed_grid_sampling.inc"
+// A proven inactive resource still needs a type-compatible argument
+// for Metal. This texture has no guest address or writeback authority.
+static id<MTLTexture> inactive_sampled_2d(id<MTLDevice> device) {
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:1 height:1 mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    auto texture = [device newTextureWithDescriptor:d];
+    if (!texture) fail("inactive_texture_allocation");
+    Word zero{};
+    [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
+    return texture;
+}
 #include "indexed_compute_artifact.inc"
 
 namespace {
@@ -3235,6 +3258,10 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             std::array<std::optional<bool>,8> mip_usage{};
             for (size_t i=0; i<ps.resources.images.size(); ++i) {
                 bool mipmapped = false;
+                if (!ps.input.image_active.empty() && !ps.input.image_active[i]) {
+                    textures.push_back(inactive_sampled_2d(device));
+                    continue;
+                }
                 const auto& d = ps.resources.images[i];
                 auto texture = indexed_sampled_uma(device,d,memory,mipmapped);
                 if (!texture || (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
@@ -3247,8 +3274,10 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
                 }
             }
             for (size_t j=0; j<ps.resources.samplers.size(); ++j) {
-                if (!mip_usage[j]) fail("indexed_unused_sampler");
-                auto sampler = indexed_sampler(device,ps.resources.samplers[j],*mip_usage[j]);
+                const bool active = ps.input.sampler_active.empty() || ps.input.sampler_active[j];
+                if (active != mip_usage[j].has_value()) fail("indexed_unused_sampler");
+                auto sampler = active ? indexed_sampler(device,ps.resources.samplers[j],*mip_usage[j]) :
+                    [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
                 if (!sampler) fail("indexed_sampler_allocation");
                 samplers.push_back(sampler);
             }

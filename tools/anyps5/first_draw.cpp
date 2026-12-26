@@ -274,7 +274,7 @@ void write_draw(std::ostream& out, const IndexedSelection& draw) {
 
 void write_metadata(const char* path, const RecompileResult& result, const auto& draw,
                     const SubmissionCapture& capture, std::string_view capture_hash,
-                    const ShaderBinary& binary) {
+                    const ShaderBinary& binary, const GridActivity* fragment_activity = nullptr) {
     const bool fragment = binary.stage == ShaderStage::Fragment;
     const bool compute = binary.stage == ShaderStage::Compute;
     std::ofstream out(path, std::ios::trunc);
@@ -328,6 +328,13 @@ void write_metadata(const char* path, const RecompileResult& result, const auto&
         numbers(attr.resource.fields);
         out << '}';
     });
+    if (fragment_activity) {
+        if (!fragment) throw std::runtime_error("unexpected_fragment_activity");
+        out << R"(,"image_active":)";
+        json_array(out,fragment_activity->images,[&](Word bit) { out << (bit ? "true" : "false"); });
+        out << R"(,"sampler_active":)";
+        json_array(out,fragment_activity->samplers,[&](Word bit) { out << (bit ? "true" : "false"); });
+    }
     out << R"(,"bindings":)";
     json_array(out, result.bindings, [&](const DescriptorBinding& binding) {
         out << R"({"set":)" << binding.descriptorSet << R"(,"binding":)" << binding.binding

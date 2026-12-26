@@ -270,15 +270,7 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
                         texture=indexed_compute_texture(device,plane);
                         outputs.at(output)=texture;
                     } else if (!view.active) {
-                        // Metal requires an argument even on a proven inactive
-                        // path. This allocation never represents guest memory.
-                        auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                            width:1 height:1 mipmapped:NO];
-                        d.storageMode=MTLStorageModeShared;
-                        d.usage=MTLTextureUsageShaderRead;
-                        texture=[device newTextureWithDescriptor:d];
-                        Word zero{};
-                        [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
+                        texture=inactive_sampled_2d(device);
                     } else texture=indexed_grid_sampled(device,view.descriptor,memory,slot);
                     const auto expected = slot==42 || slot==7 ? MTLTextureType3D :
                         slot==39 || slot==4 ? MTLTextureType2DArray : MTLTextureType2D;

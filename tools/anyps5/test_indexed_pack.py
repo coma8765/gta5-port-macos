@@ -78,6 +78,7 @@ class IndexedPack(unittest.TestCase):
                             draw=dict(index_count=3, packet_word_offset=100 + int(ordinal)))
                 if stage == "fragment":
                     meta["bindings"] = self.fragment_bindings
+                    meta.update(getattr(self, "fragment_activity", {}))
                 if self.ranges is not None:
                     meta["draw"].update(segment_address=0x100000004, ordinal=int(ordinal))
                     meta["draw"].update(self.bad_draw)
@@ -320,6 +321,38 @@ class IndexedPack(unittest.TestCase):
             self.fragment_resources.append(dict(set=0, binding=69, type="sampled_image", count=1,
                                                 shape="2d_array", sample_scalar="float",
                                                 metal_index=4, needs_byte_size=False))
+
+    def test_fragment_activity(self):
+        self.image_pair(True)
+        images, samplers, other = self.fragment_bindings
+        images.update(guest_descriptor=[0]*8 + [1]*24, image_samplers=[1,2,2,2])
+        samplers.update(guest_descriptor=[0]*4 + [1]*4)
+        other.update(guest_descriptor=[1]*8, image_samplers=[2])
+        self.fragment_bindings.reverse()  # Flags follow ABI slots, not JSON order.
+        self.fragment_activity = dict(image_active=[False,True,True,True,True], sampler_active=[False,True])
+        self.check_success()
+        check = indexed_pack.check_fragment_activity
+        module = dict(stage="fragment", bindings=self.fragment_bindings, **self.fragment_activity)
+        self.assertFalse(check(dict(stage="fragment", bindings=self.fragment_bindings)))
+        self.assertTrue(check(module | dict(bindings=[images,samplers], image_active=[False,True,True,True])))
+        for change in (dict(stage="vertex"), dict(image_active=[False]), dict(sampler_active=[0,True]),
+                       dict(bindings=self.fragment_bindings + [dict(binding=66, role=6, kind=1)]),
+                       dict(image_active=[0,True,True,True,True]), dict(sampler_active=[False]),
+                       dict(image_active=[True]*5), dict(image_active=[False,False,True,True,True]),
+                       dict(sampler_active=[False,False]), dict(bindings=[images,images,samplers,other])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(module | change)
+        for key in self.fragment_activity:
+            with self.assertRaises(ValueError):
+                check({k:v for k,v in module.items() if k != key})
+        for binding in (images,samplers):
+            binding["guest_descriptor"][0] = 1
+            with self.assertRaises(ValueError):
+                check(module)
+            binding["guest_descriptor"][0] = 0
+        other.update(guest_descriptor=[0]*8, binding=72, image_shape=4)
+        with self.assertRaises(ValueError):
+            check(module | dict(image_active=[False,True,True,True,False]))
 
     def test_volume_with_optional_plain_images(self):
         self.image_pair(True)

@@ -44,7 +44,7 @@ def artifact(path):
     return path
 
 
-def array_image(stage, items, *, abi=False):
+def array_image(stage, items, *, abi=False, check_plain=False):
     """Return the indexed fragment texture and sampler counts for ABI comparison."""
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise ValueError("invalid indexed bindings")
@@ -54,7 +54,9 @@ def array_image(stage, items, *, abi=False):
     if volume and any(b.get("binding") == 68 for b in items):
         slots_expected.add(68)
     if not volume and not any(b.get(shape[0]) == shape[1] or b.get("binding") == 69 for b in items):
-        return False
+        if not check_plain:
+            return False
+        slots_expected = {68, 122} if any(b.get("binding") == 122 for b in items) else {68}
     if stage != "fragment":
         raise ValueError("invalid indexed array image")
     counts = {}
@@ -106,9 +108,43 @@ def array_image(stage, items, *, abi=False):
             raise ValueError("invalid indexed sampling metadata")
     # An image fetch without sampling legitimately has a zero mask.
     if (counts.keys() != slots_expected or
-            any(type(mask) is not int or not 0 <= mask < (1 << counts[122]) for mask in masks)):
+            any(type(mask) is not int or not 0 <= mask < (1 << counts.get(122, 0)) for mask in masks)):
         raise ValueError("incomplete indexed sampling bindings")
     return counts
+
+
+def check_fragment_activity(module):
+    fields = ("image_active", "sampler_active")
+    if not any(key in module for key in fields):
+        return False
+    if module.get("stage") != "fragment" or any(
+            not isinstance(module.get(key), list) or any(type(bit) is not bool for bit in module[key])
+            for key in fields):
+        raise ValueError("invalid fragment activity")
+    bindings = module.get("bindings")
+    counts = array_image("fragment", bindings, check_plain=True)
+    if any(b.get("role") == 6 for b in bindings):
+        raise ValueError("unexpected flattened fragment SRT")
+    images, samplers = (module[key] for key in fields)
+    if (len(images) != sum(counts.get(slot, 0) for slot in (68, 69, 72)) or
+            len(samplers) != counts.get(122, 0)):
+        raise ValueError("unmatched fragment activity flags")
+    disabled = sum(1 << i for i, active in enumerate(samplers) if not active)
+    offset = 0
+    for slot in (68, 69, 72, 122):
+        if slot not in counts:
+            continue
+        b = next(item for item in bindings if item.get("binding") == slot)
+        width = 4 if slot == 122 else 8
+        for i in range(counts[slot]):
+            active = samplers[i] if slot == 122 else images[offset+i]
+            if not active:
+                if slot not in (68, 122) or any(b["guest_descriptor"][width*i:width*(i+1)]):
+                    raise ValueError("invalid inactive fragment descriptor")
+            elif slot != 122 and b["image_samplers"][i] & disabled:
+                raise ValueError("active image references inactive sampler")
+        offset += counts[slot]
+    return True
 
 
 def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
@@ -137,7 +173,8 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
             if (type(address) is not int or address <= 0 or address % 4 or
                     type(draw.get("ordinal")) is not int or draw["ordinal"] != ordinal):
                 raise ValueError(f"pair{ordinal} {stage} stream draw mismatch")
-        array = array_image(stage, module.get("bindings", []))
+        activity = check_fragment_activity(module)
+        array = array_image(stage, module.get("bindings", []), check_plain=activity)
         run(args.spirv_val, "--target-env", "vulkan1.2" if mesh else "vulkan1.1", spv)
         abi = pair / (stage + ".abi.json")
         extra = ["--simd32-vertex"] if stage == "vertex" else []
@@ -148,7 +185,7 @@ def build_pair(run, args, snapshot, pair, ordinal, ranges=None):
             "--inline-precise", *flags, *extra)
         reflection = json.loads(artifact(abi).read_bytes())
         if (not isinstance(reflection, dict) or reflection.get("entry_point") != stage + "_main" or
-                array_image(stage, reflection.get("resources", []), abi=True) != array):
+                array_image(stage, reflection.get("resources", []), abi=True, check_plain=activity) != array):
             raise ValueError(f"pair{ordinal} {stage} ABI mismatch")
 
         if stage == "mesh":

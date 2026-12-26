@@ -99,6 +99,15 @@ Each `gridN` directory has a separate hash manifest. A failed grid
 prevents publication of the whole pack. Preserve queue order from the
 capture when consuming the files.
 
+An indexed fragment can also carry paired top-level `image_active` and
+`sampler_active` arrays. Images follow bindings 68, 69 and 72 in that
+order, then array index within each binding. Samplers follow binding 122.
+A compiler resource walk over the same immutable inputs must prove each
+inactive entry. Only a 2D image or sampler can be inactive, and active
+image masks cannot reference inactive samplers. Metal receives an inert
+argument for such a slot. The slot grants no guest memory access.
+Without both arrays, every reflected descriptor needs its usual proof.
+
 For indexed pairs pass `--ranges ranges.bin` to `indexed_pack.py`. The
 `--sha256` value is the SHA-256 of the five ASCII bytes `PS5I1`, then
 the frame and the ranges file, each preceded by its unsigned 64-bit
