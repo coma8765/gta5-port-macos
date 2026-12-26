@@ -27,12 +27,14 @@ ShaderVertexStageInfo indexed_vertex(const SubmissionCapture& capture, const Pai
     // semantic can modify the format and byte offset of the same raw V#.
     ShaderVertexStageInfo info{};
     info.paClVsOutCntl = require_context(draw, 0x207);
-    if (draw.step.indices.automatic) {
+    const bool mesh = programs.linked[0].binary.stage == ShaderStage::Mesh;
+    if (draw.step.indices.automatic || mesh) {
         const auto layout = ps5::gpu::indexed_fetch_layout(programs.vertex.header,
             programs.vertex.header_resource->bytes, true);
-        if (!layout) throw std::runtime_error("invalid_automatic_vertex_layout");
+        if (!layout) throw std::runtime_error(draw.step.indices.automatic ?
+            "invalid_automatic_vertex_layout" : "invalid_mesh_vertex_layout");
         if (layout->semantics.empty()) return info;
-        if (programs.linked[0].binary.stage == ShaderStage::Mesh)
+        if (mesh)
             throw std::runtime_error("unsupported_mesh_fetch_table");
     }
     const auto tables = vertex_tables(programs.vertex, programs.vertex_users, memory);
@@ -431,7 +433,9 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         // State.cpp routes GS_EN through a mesh program even when the
         // primitive header has type 2. Never emit a plain vertex pair for it.
         std::optional<MeshConfiguration> mesh;
-        if (packet.automatic && (require_context(selected, 0x2d5u) & 0x20u)) {
+        if (require_context(selected, 0x2d5u) & 0x20u) {
+            if (!packet.automatic && !ranges_path)
+                throw std::runtime_error("indexed_mesh_requires_stream");
             const auto m = ps5::gpu::indexed_mesh_plan(*draw);
             mesh = MeshConfiguration{m.inputPrimitive, m.primitivesPerGroup, m.verticesPerGroup,
                 m.maxVertices, m.maxPrimitives, m.threadsPerGroup, m.ldsSizeDwords,
@@ -440,6 +444,19 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
         const auto vs = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::primitive);
         const auto ps = indexed_program(capture, *draw, ps5::gpu::IndexedProgramStage::pixel);
         const auto vs_users = mesh ? ps5::gpu::merged_mesh_users(*draw) : ps5::gpu::graphics_users(*draw, true);
+        if (mesh && !packet.automatic) {
+            // AnyPS5 7251c7a8 Driver/Draw/Draw.cpp setMeshIndexBuffer
+            // supplies the same selected interval as GraphicsDrawParameters.
+            // The raw descriptor reads whole dwords, unlike the min/max
+            // proof above. Its entire rounded view must also be captured.
+            static_assert(MeshIndexBufferUserWord == 4);
+            const auto& words = vs_users.words;
+            const auto at = MeshIndexBufferUserWord;
+            if (words.size() < at + 4 || (words[at] | (Address(words[at+1]) << 32)) != packet.address ||
+                words[at+2] != ((packet.bytes + 3) & ~Address{3}) || words[at+3] != 0x31016facu)
+                throw std::runtime_error("invalid_mesh_index_descriptor");
+            ps5::gpu::resource_range(packet.address, words[at+2], snapshots);
+        }
         const auto ps_users = ps5::gpu::graphics_users(*draw, false);
         const PairPrograms pair(vs, ps, vs_users.words, ps_users.words,
                                 mesh ? ShaderStage::Mesh : ShaderStage::Vertex);
@@ -482,6 +499,9 @@ int run_indexed_pair(const char* path, std::string_view selection, const char* p
             }
         };
         const auto vertex_result = compile({pair.linked[0].binary, vc, Target(bool(mesh)), {0u, 0u, 0u, mesh ? MeshDrawPushOffsetBytes : 124u}, vg, false});
+        if (mesh && !packet.automatic &&
+            (!vertex_result.vertexAttributes.empty() || !vertex_result.vertexInputs.empty()))
+            throw std::runtime_error("unsupported_indexed_mesh_vertex_inputs");
         if (packet.automatic && vertex_result.vertexAttributes.size() != vertex.resourcesNum)
             throw std::runtime_error("automatic_vertex_attribute_mismatch");
         // AnyPS5 Driver::FoldDrawOffsets can change the selected records
