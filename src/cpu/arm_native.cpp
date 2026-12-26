@@ -16,7 +16,7 @@ using integer::mask;
 using integer::sext;
 struct Machine {
     FexMemory& memory;
-    WindowCache& windows;
+    PageCache::View windows;
     uint64_t* r;
     uint8_t* xmm;
     uint8_t* high;
@@ -88,7 +88,7 @@ struct Machine {
 
     template<bool Write>
     uint8_t* ram(uint64_t addr, unsigned size) const {
-        return windows.select(addr).access<Write>(memory, addr, size);
+        return windows.access<Write>(addr, size);
     }
     // The graph knows the address, never the contents or permissions.
     // A single-page access can use the checked translation tag directly.
@@ -333,7 +333,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                              uint64_t service, uint8_t& cancel) {
     if (!validate_generation(memory)) return 0;
-    Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
+    Machine m{memory, {memory, pages}, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel};
     if (trace_links) m.links = &links;
 #ifdef PS5_ARM_TRACE_FRAME

@@ -32,13 +32,75 @@ public:
     }
 };
 
+// One view per native dispatch. Only the engine owner can change mappings,
+// permissions or GPU fences, and only between dispatches. As with the stack
+// extents, a view must end before returning ownership to the caller.
+class PageCache {
+    static constexpr uint64_t page = 4096;
+    struct Grant { uint64_t base; uint8_t* host; };
+    static constexpr size_t slots = 128;
+    std::array<Grant, slots> reads{}, writes{};
+    uint64_t generation{};
+    WindowCache windows;
+
+    static constexpr size_t index(uint64_t addr) { return addr / page % slots; }
+public:
+    class View {
+        FexMemory& memory;
+        PageCache& cache;
+
+        template<bool Write>
+        [[gnu::noinline]] uint8_t* miss(uint64_t addr, unsigned width) const {
+            auto& window = select(addr);
+            const auto offset = addr % page;
+            if (!width || width > page - offset)
+                return window.access<Write>(memory, addr, width);
+            const auto base = addr - offset;
+            auto* p = window.access<Write>(memory, base, page);
+            if (!p) return nullptr;
+            // A store also requires read permission. A read only seeds
+            // the write bank if the entire window already permits writes.
+            const auto slot = index(addr);
+            cache.reads[slot] = {base, p};
+            if constexpr (Write) cache.writes[slot] = {base, p};
+            else window.borrow_writable(memory, [&](uint64_t, uint64_t, uint8_t*) {
+                cache.writes[slot] = {base, p};
+            });
+            return p + offset;
+        }
+    public:
+        View(FexMemory& owner, PageCache& pages) : memory(owner), cache(pages) {
+            if (cache.generation == owner.data_generation()) return;
+            cache.reads.fill({});
+            cache.writes.fill({});
+            // An empty grant names a page that selects a different slot.
+            // Page zero selects slot zero, so give that slot page one.
+            static_assert(slots > 1);
+            cache.reads[0].base = cache.writes[0].base = page;
+            cache.generation = owner.data_generation();
+        }
+        View(const View&) = delete;
+        FexMemory::Window& select(uint64_t addr) const { return cache.windows.select(addr); }
+
+        template<bool Write>
+        [[nodiscard]] uint8_t* access(uint64_t addr, unsigned width) const {
+            if (width && width <= page) {
+                const auto& grant = (Write ? cache.writes : cache.reads)[index(addr)];
+                const auto offset = addr - grant.base;
+                if (offset <= page - width) return grant.host + offset;
+            }
+            return miss<Write>(addr, width);
+        }
+    };
+};
+
 // No generated program can select a host pointer. A guest target must match
 // an entry compiled into this binary and the immutable text generation.
 class Dispatcher {
     uint64_t generation{};
     bool valid{};
     std::vector<Entry> table;
-    WindowCache windows;
+    PageCache pages;
     // Keep the layout independent of private build definitions.
     std::unique_ptr<class PrivateTrace> trace;
     bool validate(FexMemory&);

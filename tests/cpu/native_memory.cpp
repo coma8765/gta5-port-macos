@@ -5,10 +5,12 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string_view>
 
+using ps5::cpu::arm_native::PageCache;
 using ps5::cpu::arm_native::WindowCache;
 using ps5::cpu::FexMemory;
 using ps5::cpu::GpuWriteRange;
@@ -111,6 +113,87 @@ void indexed_windows() {
     check(write(base) == a, "released collision");
     m.discard_unpublished(base, 2*page);
     check(!read(base) && !read(base+page) && read(conflict) == b, "stale cache");
+}
+
+void page_cache_boundaries() {
+    PageCache cache;
+    std::optional<FexMemory> owner(std::in_place);
+    // A view ends before any mapping or permission change. The cache itself
+    // survives a dispatch, including replacement of the owner in place.
+    auto expect = [&](uint64_t addr, unsigned width, uint8_t* read = nullptr, bool rw = false) {
+        PageCache::View view{*owner, cache};
+        check(view.access<false>(addr, width) == read, "page cache read");
+        check(view.access<true>(addr, width) == (rw ? read : nullptr), "page cache write");
+        check(view.access<false>(addr, width) == read, "page cache read after write probe");
+    };
+    constexpr auto limit = uint64_t{1} << 47;
+    expect(0, 1);
+    expect(1, 1);
+    expect(page, 1);
+    expect(page+1, 1);
+    expect(UINT64_MAX, 1);
+    auto* bytes = owner->map(0, 3*page, 6);
+    auto* next = owner->map(3*page, page, 6);
+    auto* edge = owner->map(limit-page, 2*page, 6);
+    expect(0, page, bytes, true);
+    expect(0, 0);
+    expect(0, UINT32_MAX);
+    expect(page, 8, bytes+page, true);
+    expect((uint64_t{1} << 63) | page, 8);
+    expect(limit | page, 8);
+    expect(1, 3*page-1, bytes+1, true);
+    expect(3*page-1, 2);
+    expect(3*page, 1, next, true);
+    expect(limit-1, 1, edge+page-1, true);
+    expect(limit-1, 2);
+    expect(limit, 1);
+    expect(UINT64_MAX, 2);
+
+    owner->protect(page, page, 4);
+    expect(page, 1, bytes+page);
+    expect(page-1, 2, bytes+page-1);
+    expect(0, 3*page, bytes);
+    expect(0, 1, bytes, true);
+    owner->protect(page, page, 6);
+    expect(page, 1, bytes+page, true);
+    owner->fence_gpu_pages(std::array<GpuWriteRange,1>{{{page+17, 1}}});
+    expect(page, 1);
+    expect(page-1, 2);
+    expect(1, 3*page-1);
+    owner->release_gpu_pages();
+    expect(page, 1, bytes+page, true);
+    owner->discard_unpublished(0, 3*page);
+    expect(page, 1);
+    owner->map(page, page, 5);
+    expect(page, 1);
+    expect(3*page, 1, next, true);
+    owner.emplace();
+    expect(3*page, 1);
+    expect(3*page, 1, owner->map(3*page, page, 4));
+}
+
+void page_cache_collisions() {
+    FexMemory m;
+    FexMemory::Window reference;
+    PageCache cache;
+    constexpr auto stride = 256*page;
+    m.map(base, 3*page, 6);
+    for (unsigned elf = 0; elf < 8; ++elf) m.map(base+(elf+1)*stride, page, elf);
+    std::mt19937 random(53041);
+    constexpr unsigned widths[]{0,1,2,4,8,16,32,256,4096,4097,8193,UINT32_MAX};
+    for (unsigned epoch = 0; epoch < 128; ++epoch) {
+        m.protect(base+page, page, (random() & 1) ? 4 : 6);
+        PageCache::View view{m, cache};
+        for (unsigned j = 0; j < 256; ++j) {
+            const auto start = base + (j%2 ? (1+random()%8)*stride : 0);
+            const auto addr = start + (random() & 1 ? random()%page : page-1-random()%16);
+            const auto width = widths[random()%std::size(widths)];
+            const auto* r = view.access<false>(addr, width);
+            const auto* w = view.access<true>(addr, width);
+            check(r == reference.access<false>(m, addr, width) &&
+                  w == reference.access<true>(m, addr, width), "page cache collision mismatch");
+        }
+    }
 }
 
 void differential() {
@@ -238,6 +321,8 @@ int main(int argc, char** argv) {
     revocation();
     differential();
     indexed_windows();
+    page_cache_boundaries();
+    page_cache_collisions();
     if (argc == 2 && std::string_view(argv[1]) == "--benchmark") {
         measure(32768);
         measure(4 * 1024 * 1024);
