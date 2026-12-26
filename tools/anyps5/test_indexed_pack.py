@@ -455,6 +455,62 @@ class IndexedPack(unittest.TestCase):
         self.fragment_resources.reverse()
         self.check_success()
 
+    def array_groups(self):
+        self.image_pair(True)
+        self.fragment_bindings[2].update(count=2, guest_descriptor=[1]*16, image_samplers=[1,2])
+        self.fragment_resources[2].update(count=2)
+        self.fragment_bindings.append(dict(set=0, binding=75, kind=4, role=1, count=1, image_shape=1,
+                                           guest_descriptor=[1]*8, image_samplers=[0]))
+        self.fragment_resources.append(dict(set=0, binding=75, type="sampled_image", count=1,
+                                            shape="2d", sample_scalar="uint",
+                                            metal_index=6, needs_byte_size=False))
+
+    def test_multiple_arrays_and_uint(self):
+        self.array_groups()
+        self.fragment_bindings.append(self.fragment_bindings[2] | dict(binding=72, image_shape=4))
+        self.fragment_resources.append(self.fragment_resources[2] | dict(binding=72, shape="3d", metal_index=7))
+        self.fragment_bindings.reverse()
+        self.fragment_activity = dict(image_active=[False]+[True]*8, sampler_active=[True,True])
+        self.check_success()
+
+    def test_uint_fetch_without_sampler(self):
+        self.array_groups()
+        self.fragment_bindings = self.fragment_bindings[-1:]
+        self.fragment_resources = self.fragment_resources[-1:]
+        self.expect_array = False
+        self.check_success()
+
+    def test_multi_array_masks_and_uint_activity(self):
+        self.array_groups()
+        for index, change in ((2, dict(image_samplers=[1,0])), (2, dict(image_samplers=[1,4])),
+                              (2, dict(image_samplers=[1])), (2, dict(guest_descriptor=[1]*8)),
+                              (3, dict(image_samplers=[1])), (3, dict(image_shape=2)),
+                              (3, dict(kind=5)), (3, dict(binding=76))):
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                bindings = self.fragment_bindings.copy()
+                bindings[index] = bindings[index] | change
+                indexed_pack.array_image("fragment", bindings)
+        module = dict(stage="fragment", bindings=self.fragment_bindings,
+                      image_active=[True]*7, sampler_active=[True,True])
+        with self.assertRaisesRegex(ValueError, "inactive fragment"):
+            indexed_pack.check_fragment_activity(module | dict(image_active=[True]*6+[False]))
+        with self.assertRaisesRegex(ValueError, "inactive sampler"):
+            indexed_pack.check_fragment_activity(module | dict(sampler_active=[False,True]))
+
+    def test_multi_array_abi_limits(self):
+        self.array_groups()
+        for index, change in ((2, dict(count=65)), (2, dict(metal_index=127)),
+                              (3, dict(metal_index=5)), (3, dict(sample_scalar="float")),
+                              (3, dict(sample_scalar="int")), (3, dict(shape="2d_array"))):
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                resources = self.fragment_resources.copy()
+                resources[index] = resources[index] | change
+                indexed_pack.array_image("fragment", resources, abi=True)
+        self.fragment_resources[2].update(metal_index=126)
+        self.assertEqual(indexed_pack.array_image("fragment", self.fragment_resources, abi=True)[69], 2)
+        self.fragment_resources[-1].update(count=2)
+        self.failed(self.argv)
+
     def test_invalid_array_companions(self):
         for index, field, value in (
             (0, "image_shape", 2), (0, "role", True), (0, "guest_descriptor", [0]*31),

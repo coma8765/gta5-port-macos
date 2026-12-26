@@ -205,15 +205,22 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
                     if (!float_view || binding != 4)
                         throw std::runtime_error("unsupported_compute_sampled_array");
                 } else if (image.arrayed) {
-                    // The indexed producer declares one texture with array layers,
-                    // independently of the number of plain 2D descriptors.
-                    if (!indexed_array_image || found_array || image.depth || image.sampled != 1 ||
-                        compiler.get_decoration(b.id, spv::DecorationDescriptorSet) != 0 ||
-                        compiler.get_decoration(b.id, spv::DecorationBinding) != 69 ||
-                        count(shader_type) != 1 || component.basetype != SPIRType::Float ||
-                        component.width != 32 || component.vecsize != 1 || component.columns != 1)
+                    // Binding 69 can be an array of 2D-array descriptors.
+                    // Descriptor count and the individual layer counts are independent.
+                    const auto first = metal_index(compiler,b);
+                    if (!indexed_array_image || found_array || !float_view || binding != 69 ||
+                        count(shader_type) > 64 || first >= 128 || count(shader_type) > 128-first)
                         throw std::runtime_error("unsupported_metal_image_shape");
                     found_array = true;
+                } else if (stage == "fragment" && binding == 75) {
+                    // AnyPS5 sampled unsigned 2D image (65 + 8 + 2).
+                    const auto first = metal_index(compiler,b);
+                    if (image.depth || image.sampled != 1 ||
+                        compiler.get_decoration(b.id, spv::DecorationDescriptorSet) != 0 ||
+                        component.basetype != SPIRType::UInt || component.width != 32 ||
+                        component.vecsize != 1 || component.columns != 1 ||
+                        count(shader_type) > 64 || first >= 128 || count(shader_type) > 128-first)
+                        throw std::runtime_error("unsupported_metal_image_shape");
                 }
                 abi << R"(,"shape":")" << (volume ? "3d" : image.arrayed ? "2d_array" : "2d")
                     << R"(","sample_scalar":")" << scalar_type(component) << '"';
