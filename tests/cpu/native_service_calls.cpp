@@ -9,6 +9,7 @@
 #ifdef PS5_ARM_NATIVE_READ_STATS
 namespace ps5::cpu {
 uint64_t privileged_text_reads_for_test(const Engine&);
+uint64_t shared_data_writes_for_test(const Engine&);
 }
 #endif
 
@@ -83,6 +84,133 @@ void shared_reads(bool enabled) {
     check(!joins && get(ticket) == 13 && joins == 1,"host ticket publication");
     engine->finish_gpu_writes();
     check(joins == 1,"duplicate retirement");
+}
+
+void shared_writes(bool enabled) {
+    using cpu::CopyResult;
+    using Word = std::array<uint8_t,8>;
+    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
+    auto engine = cpu::fexcore();
+    cpu::enable_native_instruction_guard(*engine);
+    auto& memory = engine->memory();
+    constexpr uint64_t data = 0x784000, split = data+16384, adjacent = split+16384;
+    constexpr uint64_t tail = adjacent+4096, code = tail+4096, rwx = code+4096, wo = rwx+4096;
+    constexpr uint64_t first = 0x1122334455667788ull, next = 0x8877665544332211ull;
+    engine->map(data,32768,6);
+    engine->map(adjacent,4096,6);
+    engine->map_tail(tail,11);
+    engine->map(code,4096,5);
+    engine->map(rwx,4096,7);
+    engine->map(wo,4096,2);
+    auto get = [&](uint64_t at) {
+        Word bytes{};
+        engine->read(at,bytes);
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    auto route = [&]([[maybe_unused]] bool eligible, auto action) {
+#ifdef PS5_ARM_NATIVE_READ_STATS
+        const auto before = cpu::shared_data_writes_for_test(*engine);
+#endif
+        action();
+#ifdef PS5_ARM_NATIVE_READ_STATS
+        check(cpu::shared_data_writes_for_test(*engine) == before + (enabled && eligible),
+              "shared write route");
+#endif
+    };
+    auto put = [&](uint64_t at, uint64_t value, bool eligible, bool privileged = false) {
+        route(eligible,[&] {
+            auto bytes = std::bit_cast<Word>(value);
+            if (privileged) engine->write(at,bytes);
+            else check(memory.write(at,bytes) == CopyResult::ok,"checked host write");
+        });
+        check(get(at) == value,"shared write bytes");
+    };
+    auto reject = [&](uint64_t at, CopyResult expected) {
+        route(false,[&] { check(memory.write(at,Word{}) == expected,"checked write permission"); });
+    };
+    put(data+4093,first,true,true);
+    put(split,first,true);
+    put(adjacent-3,first,false); // Two adjacent shared allocations.
+    put(tail-3,next,false);
+    put(tail+3,first,false);
+    reject(tail+4,CopyResult::unmapped);
+    check(get(tail+3) == first,"partial tail changed");
+    reject(UINT64_MAX-3,CopyResult::overflow);
+    route(false,[&] { check(memory.write(UINT64_MAX,{}) == CopyResult::ok,"empty write"); });
+    put(rwx,first,false);
+    put(wo,next,false);
+    Word hidden{};
+    check(memory.read(wo,hidden) == CopyResult::protected_access && hidden == Word{},"write granted read");
+
+    // Warm both guest translations. An immutable code rewrite must still
+    // invalidate the cached bytes and any translation of the old program.
+    constexpr Word ops{0x48,0x8b,7,0xcc,0x48,0x89,7,0xcc}; // load; trap; store; trap
+    put(code,std::bit_cast<uint64_t>(ops),false,true);
+    auto run = [&](uint64_t pc, uint64_t at) {
+        const auto id = engine->create({.rip=pc,.rax=next,.rdi=at});
+        return engine->run(id,64,std::chrono::steady_clock::now()+std::chrono::seconds(3));
+    };
+    auto load = [&](uint64_t at, uint64_t expected) {
+        const auto exit = run(code,at);
+        check(exit.reason == cpu::Reason::service && exit.trap_pc == code+3 &&
+              exit.state.rax == expected && exit.state.rdi == at,"guest observed stale data or code");
+    };
+    load(split,first);
+    check(run(code+4,split).reason == cpu::Reason::service && get(split) == next,"guest store");
+    engine->protect_data(data,16384,6);
+    engine->protect_data(split,16384,4);
+    put(split-3,first,false,true); // Privileged crossing still uses the backend.
+    reject(split-3,CopyResult::protected_access);
+    check(get(split-3) == first,"partial protected write");
+    put(split,first,false,true);
+    reject(split,CopyResult::protected_access);
+    const auto denied = run(code+4,split);
+    check(denied.reason == cpu::Reason::fault && denied.detail == "write_protected" &&
+          denied.fault_address == split && get(split) == first,"stale writable translation");
+    engine->protect_data(split,16384,6);
+    put(split-3,next,true);
+    put(split,next,true);
+    load(split,next);
+    auto replacement = ops;
+    replacement[1] = 0x8d; // lea rax,[rdi]
+    reject(code,CopyResult::protected_access);
+    put(code,std::bit_cast<uint64_t>(replacement),false,true);
+    load(split,split);
+    put(code,std::bit_cast<uint64_t>(ops),false,true);
+
+    // Poll provisionally, then publish before the host overwrite. An
+    // unrelated same-page write must preserve the pending ticket.
+    constexpr uint64_t ticket = data+128;
+    const cpu::GpuWriteRange fence{ticket,8,12};
+    put(ticket,11,true);
+    unsigned joins = 0;
+    check(engine->defer_gpu_writes({&fence,1},[&] {
+        ++joins;
+        check(get(ticket) == 11,"ticket not restored before host write");
+        put(ticket,13,true);
+    }),"write fence");
+    load(ticket,12);
+    const auto* pages = std::getenv("PS5_FEX_GPU_PAGES");
+    put(ticket+8,first,pages && std::string_view(pages) != "1");
+    check(!joins,"disjoint write retired GPU work");
+    check(memory.write(ticket,std::bit_cast<Word>(next)) == CopyResult::ok &&
+          joins == 1 && get(ticket) == next,"host write publication order");
+    engine->finish_gpu_writes();
+    load(ticket,next);
+    check(engine->defer_gpu_writes({&fence,1},[&] {
+        ++joins;
+        check(get(ticket) == next,"mutation before GPU failure");
+        throw std::runtime_error("failed publication");
+    }),"failing write fence");
+    for (auto at : {ticket,split}) route(false,[&] {
+        try { engine->write(at,Word{}); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "failed publication") return;
+            throw;
+        }
+        throw std::runtime_error("GPU failure suppressed by write");
+    });
+    check(joins == 2,"repeated retirement after failure");
 }
 
 void privileged_reads(bool enabled) {
@@ -327,6 +455,8 @@ void test(bool enabled) {
 int main() try {
     shared_reads(false);
     shared_reads(true);
+    shared_writes(false);
+    shared_writes(true);
     privileged_reads(false);
     privileged_reads(true);
     test(false);

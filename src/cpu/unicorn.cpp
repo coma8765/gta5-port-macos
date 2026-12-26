@@ -281,7 +281,7 @@ protected:
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{};
 #ifdef PS5_ARM_NATIVE_READ_STATS
-    uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
+    uint64_t text_reads{}, deferred_text_reads{}, backend_reads{}, shared_writes{};
 #endif
 #endif
     FexExecutor* executor{};
@@ -1095,6 +1095,27 @@ public:
 #endif
         }
         checked.invalidate_write(address, bytes.size());
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        // Resolve after retirement and all invalidations. ELF 6 requires a
+        // single uc_mem_map_ptr backing with ordinary RW data throughout.
+        // Keep privileged writes, tails and crossings on the original path.
+        constexpr uint64_t limit = uint64_t{1} << 47;
+        if (use_hosts && address < limit && bytes.size() <= limit - address) {
+            if (auto* dst = shared_memory->lookup(address, bytes.size(), 6)) {
+                // A protection change may have split the backend mapping.
+                // Preserve its copy order for overlapping source views.
+                const auto to = reinterpret_cast<uintptr_t>(dst);
+                const auto from = reinterpret_cast<uintptr_t>(bytes.data());
+                if ((to < from ? from - to : to - from) >= bytes.size()) {
+                    std::memcpy(dst, bytes.data(), bytes.size());
+#ifdef PS5_ARM_NATIVE_READ_STATS
+                    ++shared_writes;
+#endif
+                    return;
+                }
+            }
+        }
+#endif
         check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
 
@@ -1780,6 +1801,7 @@ public:
     arm_native::Stats thread_stats() const { return stats; }
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_read_hits() const { return text_reads; }
+    uint64_t shared_write_hits() const { return shared_writes; }
 #endif
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
@@ -1892,6 +1914,9 @@ bool arm_native_active(const Engine& engine) {
 #ifdef PS5_ARM_NATIVE_READ_STATS
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
     return dynamic_cast<const FexEngine&>(engine).text_read_hits();
+}
+uint64_t shared_data_writes_for_test(const Engine& engine) {
+    return dynamic_cast<const FexEngine&>(engine).shared_write_hits();
 }
 #endif
 
