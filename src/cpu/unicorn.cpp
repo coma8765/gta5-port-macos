@@ -3,6 +3,10 @@
 #include <cstring>
 #ifdef PS5_FEXCORE
 #include "fex_memory.hpp"
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include "zero_snapshot.hpp"
+#include <arm_neon.h>
+#endif
 #include "fexcore.hpp"
 #ifdef PS5_ARM_NATIVE_HEADER
 #include "native_threads.hpp"
@@ -2134,6 +2138,26 @@ CopyResult CheckedMemory::prepare_guest_store(uint64_t address, size_t size) con
 #endif
 
 #ifdef PS5_FEXCORE
+#if defined(__aarch64__) && defined(__ARM_NEON)
+bool snapshot_is_zero(const uint8_t* live, size_t n) {
+    // Independent accumulators amortize horizontal reductions, with a
+    // bounded early exit on changed images and no vector load past the end.
+    while (n >= 128) {
+        const size_t bytes = std::min<size_t>(4096, n / 128 * 128);
+        std::array<uint8x16_t, 8> lanes{};
+        for (size_t i = 0; i < bytes; i += 128)
+            for (size_t j = 0; j < lanes.size(); ++j)
+                lanes[j] = vorrq_u8(lanes[j], vld1q_u8(live + i + j * 16));
+        const auto lo = vorrq_u8(vorrq_u8(lanes[0], lanes[1]), vorrq_u8(lanes[2], lanes[3]));
+        const auto hi = vorrq_u8(vorrq_u8(lanes[4], lanes[5]), vorrq_u8(lanes[6], lanes[7]));
+        if (vmaxvq_u8(vorrq_u8(lo, hi))) return false;
+        live += bytes;
+        n -= bytes;
+    }
+    return std::all_of(live, live + n, [](uint8_t b) { return b == 0; });
+}
+#endif
+
 std::optional<bool> CheckedMemory::compare_snapshot(uint64_t address, std::span<const uint8_t> expected) {
     auto& owner = static_cast<CheckedEngine&>(engine);
     const size_t n = expected.size();
@@ -2146,6 +2170,10 @@ std::optional<bool> CheckedMemory::compare_snapshot(uint64_t address, std::span<
         return std::nullopt;
     const auto* live = owner.shared_memory->lookup(address, n, 6);
     if (!live) return std::nullopt;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const auto zeros = zero_snapshot();
+    if (expected.data() == zeros.data() && n <= zeros.size()) return snapshot_is_zero(live, n);
+#endif
     return std::memcmp(live, expected.data(), n) == 0;
 }
 
