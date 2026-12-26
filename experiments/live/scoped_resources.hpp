@@ -251,7 +251,7 @@ class Snapshotter {
                 ? gpu::indexed_pixel_layout(r.header, header) : std::nullopt;
             if (!indexed_inputs && slot == 0x20c)
                 descriptors = gpu::captured_compute_layout(r.header, header);
-            if (layout) descriptors = gpu::indexed_vertex_layout(r.header, header);
+            if (layout) descriptors = gpu::captured_vertex_layout(r.header, header);
             if (descriptors && !gpu::program_detail::relocated_program(
                     {r.header, {header.begin(),header.end()}}, slot, (*pair)[0], (*pair)[1],
                     gpu::program_detail::Sections::indexed))
@@ -542,6 +542,22 @@ class Snapshotter {
         return true;
     }
 
+    // Only called for a declared vertex V#. Capture the whole typed
+    // view, not merely the index interval of the fixed-function fetch.
+    bool vertex_records(Words d) {
+        const Word stride = d[1] >> 16;
+        const bool typed = (stride == 2 && (d[3] == 0xb204 || d[3] == 0xd204)) ||
+            (stride == 4 && (d[3] == 0x16204 || d[3] == 0x1d22c ||
+                             d[3] == 0x38fac || d[3] == 0x39fac)) ||
+            (stride == 8 && d[3] == 0x47fac);
+        if (!typed || !d[2]) return false;
+        const auto address = pointer(d) & 0xffffffffffffull;
+        const auto bytes = size_t(d[2])*stride;
+        if (address % std::min(4u,stride)) missing(address,bytes);
+        else fetch(address,bytes,Source::vertex_input);
+        return true;
+    }
+
     // Mixed compute reads are rooted at declared sampled Sharp slots.
     // Storage permissions are checked separately during execution and commit.
     void compute_sample(std::span<const Word,8> d) {
@@ -593,6 +609,7 @@ class Snapshotter {
         std::memcpy(table.data(), raw.data(), raw.size());
         for (auto offset : layout.buffers) {
             const auto d = Words(table).subspan(offset,4);
+            if (bank == 0x8c && vertex_records(d)) continue;
             if (bank == 0x240 && compute_records(d)) continue;
             if (bank == 0x240 && (d[3] == 0x14204 || d[3] == 0x14004) &&
                 d[1] >> 16 == 4 && d[2]) {
@@ -724,9 +741,9 @@ class Snapshotter {
                     if (it != vertex_layouts.end()) {
                         vertex_layout = &it->second;
                         const auto& fetch_layout = layouts.at(*primitive);
-                        if (vertex_layout->pointer+2 <= vertex_words &&
+                        if ((!vertex_layout->words || vertex_layout->pointer+2 <= vertex_words) &&
                             fetch_layout.buffers+2 <= vertex_words && fetch_layout.attributes+2 <= vertex_words) {
-                            extended_inputs(state, *vertex_layout, 0x8c);
+                            if (vertex_layout->words) extended_inputs(state, *vertex_layout, 0x8c);
                             for (Word slot : vertex_layout->direct_images)
                                 if (slot+8 <= vertex_words)
                                     if (auto d = at<8>(state.sh,0x8c+slot)) sampled_input(*d,0x8c);
@@ -785,6 +802,7 @@ class Snapshotter {
                 const auto desc = at<4>(state.sh, bank + i);
                 if (!desc) continue;
                 auto& d = *desc;
+                if (bank == 0x8c && vertex_layout && vertex_records(d)) continue;
                 // Require the full declared image before resolving either plane.
                 // Registers outside the live bank and EUD pointers are not descriptors.
                 if ((d[3] == 0xa1b00fac || d[3] == 0x91b00fac) &&

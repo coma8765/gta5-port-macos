@@ -20,7 +20,7 @@ using IndexedPixelLayout = IndexedDescriptorLayout;
 // ShaderConstants.hpp PtrExtendedUserData. The caller supplies the exact
 // registered, relocated stage header. Never follow a guest pointer here.
 inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
-        Address header, std::span<const uint8_t> h, bool compute, bool capture_images = false,
+        Address header, std::span<const uint8_t> h, bool compute, bool capture = false,
         bool vertex = false) {
     constexpr Address limit = Address{1} << 48;
     if (!header || header % 8 || h.size() < 96 || h.size() > 65536 ||
@@ -51,9 +51,9 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     if (!user || read(*user+42,2) || read(*user+44,2) != 11) return {};
     const Word words = Word(read(*user+40,2));
     const auto direct = section(*user,22,2);
-    if ((!compute && !words) || words > (compute ? 128u : indexed_pixel_eud_words) || !direct) return {};
+    if ((!compute && !words && !(vertex && capture)) || words > (compute ? 128u : indexed_pixel_eud_words) || !direct) return {};
     const Word pointer = Word(read(*direct+5*2,2));
-    // Direct-only compute headers declare no EUD and mark its SGPR absent.
+    // Direct-only headers declare no EUD and mark its SGPR absent.
     if (words ? (pointer >= 31 || ((compute || vertex) && pointer % 2)) : pointer != 0xffff) return {};
     IndexedDescriptorLayout result{pointer,words,{},{},{}};
     std::array<bool,32+indexed_pixel_eud_words> occupied{};
@@ -77,7 +77,7 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
         const auto table = section(*user+8+kind*8,count*2,2);
         // Capture may follow mixed image/sampler tables. Execution still
         // requires its own proof of each read and write.
-        const bool mixed = compute && capture_images && words;
+        const bool mixed = compute && capture && words;
         if (!table || (count && !mixed && kind == (compute ? 2u : 1u))) return {};
         for (size_t i = 0; i < count; ++i) {
             const Word sharp = Word(read(*table+2*i,2));
@@ -104,6 +104,16 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
         }
     }
     return result;
+}
+
+// Direct-only V#s can also be declared by a primitive with no EUD.
+// Limit this capture path to buffer-only layouts; execution continues
+// to resolve non-EUD programs through the direct stage ABI.
+inline auto captured_vertex_layout(Address header, std::span<const uint8_t> h) {
+    auto layout = indexed_descriptor_layout(header,h,false,true,true);
+    if (layout && !layout->words && (layout->direct_buffers.empty() ||
+        !layout->direct_images.empty() || !layout->direct_samplers.empty())) layout.reset();
+    return layout;
 }
 
 inline auto indexed_vertex_layout(Address header, std::span<const uint8_t> h) {

@@ -1153,6 +1153,7 @@ int main() try {
             write(vh,vs);
             services::ScopedShader vertices;
             check(!vertices.create(engine->memory(),slot+40,vh,vc,[](auto...) { return true; }));
+            auto direct_vs = vs;
             engine->read(vh,vs);
             auto vertex = gpu::indexed_vertex_layout(vh,vs);
             check(vertex && vertex->pointer==24 && vertex->words==12 &&
@@ -1188,6 +1189,53 @@ int main() try {
                     exact(cb,records);
                 } else check(!present(eud) && !present(tex) && !present(cb) && !present(texture));
             }
+            auto observe_buffer = [&](uint32_t stride, uint32_t control, uint32_t address) {
+                auto table = extended;
+                table[8] = address;
+                table[9] = stride<<16;
+                table[10] = sizeof(records)/stride;
+                table[11] = control;
+                write(eud,table);
+                second = make({0xc0027600,0xc8,vc>>8,0,0xc0017600,0x8b,60,
+                               0xc0067600,0xa4,eud,0,0,0,0,0,
+                               0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                               0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+                const auto result = capture_resources(*engine,mappings,second,vertices);
+                check(result.overflow.empty());
+                exact(eud,table);
+                return result.missing;
+            };
+            for (const auto [stride,control] : std::array<std::pair<uint32_t,uint32_t>,7>{{
+                     {2,0xb204},{2,0xd204},{4,0x16204},{4,0x1d22c},
+                     {4,0x38fac},{4,0x39fac},{8,0x47fac}}}) {
+                check(observe_buffer(stride,control,cb).empty());
+                exact(cb,records);
+                check(observe_buffer(stride*2,control,cb).empty() && !present(cb));
+            }
+            check(observe_buffer(4,0x16205,cb).empty() && !present(cb));
+            check(!observe_buffer(2,0xb204,cb+1).empty() && !present(cb+1));
+            check(!observe_buffer(8,0x47fac,0x50000000).empty() && !present(0x50000000));
+            write(eud,extended);
+
+            // A direct-only vertex header declares the color V# at 12.
+            // The same encoding at user 16 must not be followed.
+            put(direct_vs,user+40,uint16_t{0});
+            put(direct_vs,direct+10,uint16_t{0xffff});
+            put(direct_vs,images,uint16_t{0x8000});
+            put(direct_vs,images+2,uint16_t{0x8004});
+            put(direct_vs,buffers,uint16_t{0x800c});
+            write(vh,direct_vs);
+            services::ScopedShader direct_registry;
+            check(!direct_registry.create(engine->memory(),slot+40,vh,vc,[](auto...) { return true; }));
+            engine->read(vh,direct_vs);
+            check(gpu::captured_vertex_layout(vh,direct_vs) && !gpu::indexed_vertex_layout(vh,direct_vs));
+            second = make({0xc0027600,0xc8,vc>>8,0,0xc0017600,0x8b,60,
+                           0xc0087600,0x98,cb,4u<<16,12,0x38fac,tex,4u<<16,12,0x38fac,
+                           0xc0002f00,1,0xc0012600,index,0,0xc0001300,3,
+                           0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0});
+            const auto direct_only = capture_resources(*engine,mappings,second,direct_registry);
+            check(direct_only.missing.empty() && !present(tex) && !present(eud));
+            exact(cb,records);
         }
         // A direct T# at user word 4 also appears in the registered Sharp
         // layout. It does not require a separate indexed fetch shader.
