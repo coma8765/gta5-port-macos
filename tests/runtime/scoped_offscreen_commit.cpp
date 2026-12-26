@@ -674,6 +674,72 @@ int main() try {
             engine->read(r.address,bytes);
             check(bytes == r.bytes);
         }
+
+        // A compute write, acquire and specialized read follow the draw.
+        // The physical payload is separate from both the SH user table and
+        // all graphics planes. Authentication still uses real registration.
+        constexpr uint32_t h = base+0x4000, code = base+0x5000;
+        constexpr uint32_t payload = base+0x6000, eud = base+0x7000;
+        std::array<uint32_t,48> header{};
+        header[0]=0x34333231; header[1]=0x18; header[2]=112-8; header[8]=96-32;
+        header[16]=sizeof(header); header[17]=16; header[23]=2;
+        header[24]=0x20c; header[26]=0x20d;
+        header[28]=168-112; header[32]=190-128;
+        header[38]=4; header[39]=11; header[40]=1; // four EUD words, one RW V#
+        header[44]=4u<<16; header[47]=0x8000u<<16; // EUD at s4, V# at s0
+        engine->write(h,std::bit_cast<std::array<uint8_t,sizeof(header)>>(header));
+        engine->write(code,std::array<uint8_t,4>{0,0,0x81,0xbf});
+        check(!shaders.create(engine->memory(),slot+96,h,code,owned));
+        for (auto& r : pass.resources) engine->read(r.address,r.bytes);
+        save(h,sizeof(header));
+        save(code,16);
+        save(eud,16);
+        engine->write(payload,std::vector<uint8_t>(128,0x33));
+        save(payload,128);
+        outputs.push_back(pass.resources.back());
+        const auto draw_words = words.size();
+        auto grids = [&](uint32_t read_base, uint32_t records, uint32_t table) {
+            words.resize(draw_words);
+            std::vector<gpu::IndexedGridProof> proofs;
+            auto grid = [&](uint32_t address,uint32_t count,uint32_t ptr,bool write) {
+                const std::array<uint32_t,4> sharp{address,16u<<16,count,0x5204};
+                words.insert(words.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0,
+                     0xc0027600,0x20c,code>>8,0,0xc0017600,0x213,6u<<1,0xc0067600,0x240});
+                words.insert(words.end(),sharp.begin(),sharp.end());
+                words.insert(words.end(),{ptr,0});
+                proofs.push_back({words.size(),{{sharp,!write,write,!write}},{}});
+                words.insert(words.end(),{0xc0031500,1,1,1,0x41});
+            };
+            grid(payload,8,eud,true);
+            grid(read_base,records,table,false);
+            engine->write(base,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+            std::vector<gpu::Snapshot> snapshots;
+            for (const auto& r : pass.resources) snapshots.push_back({r.address,r.bytes});
+            const auto steps = gpu::CommandReducer{}.reduce_indexed({words,snapshots},base);
+            const auto verified = verify_scoped_offscreen_programs(*engine,shaders,pass,steps,owned);
+            return commit_scoped_offscreen(*engine,mappings,vm,state,pass,steps,outputs,verified,
+                descriptor,[]{return uint64_t{};},nullptr,proofs);
+        };
+        auto reject_grid = [&](uint32_t address,uint32_t count,uint32_t table = eud) {
+            try { (void)grids(address,count,table); }
+            catch (const std::runtime_error& e) {
+                check(std::string_view(e.what()) == invalid);
+                unchanged();
+                return;
+            }
+            throw std::runtime_error("accepted aliased specialized input");
+        };
+        outputs[2].bytes.front() ^= 1; // Earlier independent write must not leak on rejection.
+        outputs.back().bytes.back() ^= 1;
+        reject_grid(payload,8);
+        outputs.back().bytes.back() ^= 1;
+        reject_grid(payload,7); // prefix
+        reject_grid(payload+16,7); // interior
+        reject_grid(payload,8,payload); // EUD alias
+        reject_grid(image,size/16); // equal bytes but a draw output
+        outputs[2].bytes.front() ^= 1;
+        check(grids(payload,8,eud).acquires == 2);
+        unchanged();
     }
     return 0;
 } catch (const std::runtime_error& e) {

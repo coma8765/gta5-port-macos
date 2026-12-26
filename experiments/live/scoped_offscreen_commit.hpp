@@ -139,10 +139,16 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     std::map<Address,Address> mip_arrays;
     std::set<Address> mip_keys, mip_targets;
     std::map<Address,size_t> rgba16_keys;
-    std::map<Address,size_t> outputs;
-    auto output = [&](Address address, size_t bytes) {
-        auto [it, inserted] = outputs.emplace(address, bytes);
-        require(inserted || it->second == bytes);
+    struct Output {
+        size_t bytes;
+        bool compute_buffer_only;
+        bool compare_original{};
+    };
+    std::map<Address,Output> outputs;
+    auto output = [&](Address address, size_t bytes, bool compute_buffer = false) {
+        auto [it, inserted] = outputs.emplace(address, Output{bytes,compute_buffer});
+        require(inserted || it->second.bytes == bytes);
+        it->second.compute_buffer_only &= compute_buffer;
     };
     auto sync_fields = [](const SyncStep& s) {
         return std::tie(s.kind,s.offset,s.length,s.address,s.value,s.mask,s.timestamp,s.interrupt);
@@ -187,7 +193,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     }
     size_t proof_index = 0;
     gpu::IndexedGridHazards hazards;
-    std::vector<gpu::BufferRange> static_inputs;
+    std::vector<gpu::BufferRange> eud_inputs, specialized_inputs;
     std::set<Address> compute_images, compute_buffers, tiled_colors, tiled_keys;
     bool pending = false, pending_compute = false, drawn = false;
     const gpu::IndexedDrawStep* adjacent = nullptr;
@@ -313,15 +319,15 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                         single_mapping.insert(view.range.address);
                     else compute_images.insert(view.range.address);
                 }
-                if (buffers.eud.bytes) static_inputs.push_back(buffers.eud);
+                if (buffers.eud.bytes) eud_inputs.push_back(buffers.eud);
                 require(buffers.buffers.size() == proof.accesses.size());
                 for (size_t j = 0; j < proof.accesses.size(); ++j)
                     if (proof.accesses[j].specialized) {
                         const auto& b = buffers.buffers[j];
-                        static_inputs.push_back({b.address,b.bytes.size()});
+                        specialized_inputs.push_back({b.address,b.bytes.size()});
                     }
                 for (const auto& r : buffers.writes) {
-                    output(r.address,r.bytes);
+                    output(r.address,r.bytes,true);
                     compute_buffers.insert(r.address);
                 }
                 if (image) {
@@ -394,9 +400,19 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         for (const auto& copy : reduced.copies) require(copy.source != display_address);
     }
     for (const auto& r : reduced.guard_inputs) immutable(r.address,r.bytes);
-    // Even across acquires, EUD and specialized constants used to compile
-    // the shader must stay unchanged for the entire queue.
-    for (const auto& r : static_inputs) immutable(r.address,r.bytes);
+    // EUD always stays immutable. Replay already compared each specialized
+    // read against its original snapshot at the point of use. Only a complete
+    // compute V# output can also prove that equivalence at publication.
+    for (const auto& r : eud_inputs) immutable(r.address,r.bytes);
+    for (const auto& r : specialized_inputs) {
+        const auto it = outputs.find(r.address);
+        if (it == outputs.end()) {
+            immutable(r.address,r.bytes); // Also rejects an interior alias.
+            continue;
+        }
+        require(it->second.compute_buffer_only && it->second.bytes == r.bytes);
+        it->second.compare_original = true;
+    }
     for (const auto& r : tables) immutable(r.address,r.bytes);
     for (const auto& segment : reduced.segments) for (const auto& step : segment.queue.steps)
         if (const auto* draw = std::get_if<gpu::IndexedDrawStep>(&step)) {
@@ -416,7 +432,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
         if (destinations.contains(r.address)) continue;
         if (labels.erase(r.address)) require(n == 8 && !outputs.contains(r.address));
         else if (auto it = outputs.find(r.address); it != outputs.end()) {
-            require(it->second == n);
+            require(it->second.bytes == n);
             ++captured_outputs;
         }
         else if (mappings.owns_virtual(r.address,n)) mapped.push_back({r.address,n});
@@ -429,8 +445,10 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
     for (auto r : large) journal.protect_offscreen(r.address,r.bytes);
     for (const auto& write : writes) {
         auto it = outputs.find(write.address);
-        require(it != outputs.end() && it->second == write.bytes.size());
-        gpu::resource_range(write.address, write.bytes.size(), memory);
+        require(it != outputs.end() && it->second.bytes == write.bytes.size());
+        const auto original = gpu::resource_range(write.address,write.bytes.size(),memory);
+        if (it->second.compare_original)
+            require(std::ranges::equal(original,write.bytes));
         outputs.erase(it);
         if (tiled_colors.contains(write.address)) {
             // Complete tiled planes and volumes use the same 64 KiB ownership checks
