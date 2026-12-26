@@ -165,6 +165,116 @@ void direct_vertex_fetch() {
     }
 }
 
+void direct_pixel_fetch() {
+    // One direct T# followed by a scalar V#. No SRT, EUD or sampler.
+    constexpr Address header = 0x100010000;
+    std::array<uint8_t,184> h{};
+    auto put = [&](size_t pos, auto value) {
+        std::memcpy(h.data()+pos,&value,sizeof(value));
+    };
+    h[90] = 1;
+    put(8,header+96);
+    put(96,header+152);
+    put(104,header+176);
+    put(128,header+178);
+    put(140,uint16_t{11});
+    put(142,uint16_t{1});
+    put(148,uint16_t{1});
+    std::fill_n(h.begin()+152,22,0xff);
+    put(178,uint16_t{0x8008});
+    const auto layout = captured_pixel_layout(header,h);
+    check(layout && !layout->words && layout->pointer==0xffff && !indexed_pixel_layout(header,h) &&
+          layout->direct_images==Words{0} && layout->direct_buffers==Words{8});
+    const Words users{0x410000,56u<<20,0,0x91b00f2e,0,0x700000,0,0,0,high,4,0x4dfac};
+    const auto draw = draw_for(users,false);
+    auto module = module_for(users,1,false);
+    module.bindings[0].guest_descriptor = {0,high,4,0};
+    module.bindings[0].buffer_extent = module.bindings[0].buffer_read_bound = {60};
+    auto& image = module.bindings.emplace_back();
+    image.binding = 68;
+    image.role = CompiledBindingRole::guest_images;
+    image.kind = CompiledBindingKind::sampled_image;
+    image.image_shape = image.count = 1;
+    image.image_samplers = {0};
+    image.guest_descriptor.assign(users.begin(),users.begin()+8);
+    std::array<uint8_t,64> bytes{};
+    const std::array memory{Snapshot{base,bytes}};
+    const auto views = resolve_indexed_stage_resources(module,draw,memory,&*layout);
+    check(views.images.size()==1 && std::ranges::equal(views.images[0],image.guest_descriptor) &&
+          views.buffers.size()==1 && views.buffers[0].bytes.data()==bytes.data() &&
+          views.samplers.empty() && views.eud.empty());
+    reject(module,draw,memory,"invalid_indexed_image_sampler");
+    auto bad = *layout;
+    bad.pointer = 0;
+    reject(module,draw,memory,"invalid_indexed_pixel_layout",&bad);
+    bad = *layout;
+    bad.direct_buffers[0] = 4;
+    reject(module,draw,memory,"invalid_indexed_pixel_layout",&bad);
+    bad = *layout;
+    bad.direct_images.clear();
+    reject(module,draw,memory,"invalid_indexed_pixel_layout",&bad);
+    image.image_samplers[0] = 1;
+    reject(module,draw,memory,"missing_indexed_sampling_pair",&*layout);
+    image.image_samplers[0] = 0;
+    image.guest_descriptor[0]++;
+    reject(module,draw,memory,"indexed_descriptor_mismatch",&*layout);
+}
+
+void wide_mesh_fragment() {
+    // A 4-dword user block and seven packed memory-offset words. Static
+    // extents are not evidence of live reads from the 24 inactive slots.
+    const Words users{8,high,36,0x4dfac};
+    const auto draw = draw_for(users,false,Mesh::automatic_strip);
+    auto module = module_for(users,1,false);
+    module.specialization = {{8237,0}};
+    module.shader_data_dwords = 11;
+    module.push_constants.resize(44);
+    auto& b = module.bindings.front();
+    b.count = 25;
+    b.guest_descriptor = {8,high,36,0};
+    b.guest_descriptor.resize(4*b.count);
+    b.buffer_extent.resize(b.count,12);
+    b.buffer_read_bound.resize(b.count);
+    b.buffer_extent[0] = b.buffer_read_bound[0] = 568;
+    b.buffer_written.resize(b.count);
+    b.buffer_atomic.resize(b.count);
+    std::vector<bool> active(b.count,false);
+    active.front() = true;
+    std::array<uint8_t,576> bytes{};
+    const std::array memory{Snapshot{base+8,bytes}};
+    const auto views = resolve_indexed_stage_resources(module,draw,memory,nullptr,{},{},{},active);
+    check(views.buffers.size()==25 && views.buffers[0].bytes.data()==bytes.data() &&
+          views.buffers[0].bytes.size()==bytes.size());
+    for (size_t i=1; i<views.buffers.size(); ++i)
+        check(!views.buffers[i].address && views.buffers[i].bytes.empty());
+    reject(module,draw,memory,"invalid_indexed_binding_count");
+    auto ordinary = module;
+    ordinary.specialization.clear();
+    reject(ordinary,draw_for(users,false),memory,"invalid_indexed_binding_count",nullptr,{},{},{},active);
+    auto invalid = [&](std::string_view why) {
+        reject(module,draw,memory,why,nullptr,{},{},{},active);
+    };
+    active.pop_back();
+    invalid("invalid_indexed_stage_activity");
+    active.push_back(true);
+    invalid("invalid_indexed_scalar_stride");
+    active.back() = false;
+    active.front() = false;
+    invalid("invalid_indexed_stage_activity");
+    active.front() = true;
+    b.buffer_read_bound.back() = 12;
+    invalid("invalid_indexed_stage_activity");
+    b.buffer_read_bound.back() = 0;
+    b.guest_descriptor.back() = 1;
+    invalid("invalid_indexed_stage_activity");
+    b.guest_descriptor.back() = 0;
+    b.buffer_atomic.back() = true;
+    invalid("indexed_storage_write");
+    b.buffer_atomic.back() = false;
+    b.count = 30;
+    invalid("invalid_indexed_binding_count");
+}
+
 void inactive_buffer() {
     const Words users{0,high,1,0x4dfac,16,high,1,0x4dfac};
     std::array<uint8_t,16> bytes{};
@@ -1111,6 +1221,8 @@ int main() {
     storage();
     procedural_vertex();
     direct_vertex_fetch();
+    direct_pixel_fetch();
+    wide_mesh_fragment();
     inactive_buffer();
     vertex_table();
     fragment_payloads();
