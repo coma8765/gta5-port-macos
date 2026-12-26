@@ -8,6 +8,7 @@ OPS = {
     'vpshufd': (1, 1, 0x70), 'vpextrd': (3, 1, 0x16),
     'vshufps': (1, 0, 0xc6), 'vblendvps': (3, 1, 0x4a),
     'vpbroadcastd': (2, 1, 0x58), 'vpinsrd': (3, 1, 0x22),
+    'vaesdec': (2, 1, 0xde), 'vaesdeclast': (2, 1, 0xdf),
 }
 
 
@@ -45,6 +46,15 @@ def lower(i, operand=None):
         if x.index:
             terms.append(f'{gpr(x.index)} * {x.scale}')
         return operand or ' + '.join(terms)
+
+    if op in ('vaesdec', 'vaesdeclast'):
+        # The checked XMM helper reads old dst. Accept only VEX forms
+        # where that agrees with the explicitly encoded first source.
+        require(not wide and i.size == 5 and i.bytes[4] >= 0xc0)
+        dst, lhs, rhs = map(vector, args)
+        require(dst == lhs)
+        last = int(op == 'vaesdeclast')
+        return [f'if (!fp::vaesdec<{last}>(m, {dst}, {rhs})) return;'], [end], None
 
     if op == 'vpextrd':
         # The reference corrects only register destinations. A dword

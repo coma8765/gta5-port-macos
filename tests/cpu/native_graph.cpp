@@ -149,6 +149,30 @@ void independent(Runner run, unsigned k) {
 }
 
 void exercise(Runner run) {
+    {
+        auto prefix = seed(10);
+        prefix.hi[0][0] = 0;
+        prefix.hi[0][1] = 1ull << 63;
+        auto expected = prefix;
+        expected.lo[8][0] = word(prefix,prefix.r[6],4);
+        expected.lo[8][1] = 0;
+        expected.modified = 1u << 8;
+        expected.r[0] = prefix.r[2];
+        expected.pc += 35;
+        expected.retired = 3;
+        expected.blocks = 2;
+        compare(run,prefix,{});
+        const auto stats = run(prefix,{});
+        require(prefix == expected && stats.regions == 1 && stats.blocks == 2 && stats.steps == 3,
+                "VAES refusal lost prefix state or charged the declined operation");
+        // Re-enter at the failing interior PC as the engine does before
+        // falling back. Charges and dirty bits are per dispatch.
+        expected.retired = 0;
+        expected.modified = 0;
+        expected.blocks = 1;
+        run(prefix,{});
+        require(prefix == expected,"VAES retry advanced or changed guest state");
+    }
     for (unsigned k = 0; k < 10; ++k) {
         independent(run,k);
         auto normal = seed(k);

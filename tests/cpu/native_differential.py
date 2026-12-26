@@ -4,7 +4,40 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import REG, decoder, lower
+from fex_regions_aot import Unsupported
 from native_region import FLAGS, modified
+
+
+def vaes_forms():
+    # Only the register forms where the VEX first input is also the
+    # destination agree with the checked frontend's two-operand helper.
+    for opcode in (0xde, 0xdf):
+        for dst in range(16):
+            # Include all-equal, both cross-bank directions and same-bank.
+            rhs = dst ^ (0, 8, 1, 15)[dst % 4]
+            vex = 0xe2 ^ ((dst & 8) << 4) ^ ((rhs & 8) << 2)
+            ctrl = ((15-dst) << 3) | 1
+            modrm = 0xc0 | ((dst & 7) << 3) | (rhs & 7)
+            yield bytes((0xc4, vex, ctrl, opcode, modrm)).hex()
+
+
+def check_vaes_exclusions():
+    # Distinct first input (including a high-register mismatch), memory,
+    # address/segment overrides, L=1, W=1, noncanonical X, SSE and EVEX.
+    for op in ('de', 'df'):
+        for prefix, suffix in (('c4e271', 'c1'), ('c46279', 'c1'), ('c4e271', 'c0'),
+                               ('c4e279', '07'), ('c4e279', '4701'), ('67c4e279', 'c1'),
+                               ('64c4e279', '07'), ('c4e27d', 'c1'), ('c4e2f9', 'c1'),
+                               ('c4a279', 'c1'), ('660f38', 'c1'), ('62f27d08', 'c1')):
+            raw = bytes.fromhex(prefix + op + suffix)
+            insn = next(decoder.disasm(raw, 0x100000), None)
+            if insn is None or insn.size != len(raw):
+                raise ValueError('invalid synthetic exclusion: ' + raw.hex())
+            try:
+                lower(insn)
+            except Unsupported:
+                continue
+            raise ValueError('unexpected native acceptance: ' + raw.hex())
 
 
 def move_compare_forms():
@@ -189,9 +222,11 @@ def forms():
     yield from move_compare_forms()
     yield from packed_forms()
     yield from packed_lane_forms()
+    yield from vaes_forms()
 
 
 def generate():
+    check_vaes_exclusions()
     yield 'static const Op ops[] = {'
     for j, encoded in enumerate(forms()):
         raw = bytes.fromhex(encoded)

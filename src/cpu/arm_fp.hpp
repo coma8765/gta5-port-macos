@@ -35,6 +35,27 @@ inline void load(auto& m, unsigned d, const uint8_t* src) {
     else if constexpr (Clear) std::memset(m.high + 16*d, 0, 16);
     m.modified |= 1u << d;
 }
+template<bool Last>
+inline bool vaesdec(auto& m, unsigned d, unsigned s) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
+    // Checked SSE preserves YMMH, while VEX clears it. Refuse before
+    // publishing anything unless both produce exactly the same result.
+    if (vmaxvq_u8(vld1q_u8(m.high + 16*d))) return false;
+    // Snapshot both XMM operands before publishing an aliasing result.
+    // ARM AESD applies XOR first. The checked x86 helper applies it last.
+    const auto rhs = vld1q_u8(m.xmm + 16*s);
+    auto value = vaesdq_u8(vld1q_u8(m.xmm + 16*d), vdupq_n_u8(0));
+    if constexpr (!Last) value = vaesimcq_u8(value);
+    value = veorq_u8(value, rhs);
+    load<false, false>(m, d, reinterpret_cast<const uint8_t*>(&value));
+    return true;
+#else
+    (void)m;
+    (void)d;
+    (void)s;
+    return false;
+#endif
+}
 template<bool Wide>
 inline void copy(auto& m, unsigned d, unsigned s) {
     if (d == s) return;

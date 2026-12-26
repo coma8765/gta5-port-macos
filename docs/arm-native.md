@@ -94,6 +94,10 @@ For diagnostics only, compile the CPU adapter with `PS5_ARM_OFFSET_STATS` define
 
 On ARM64 a checked scalar load reads only the requested four or eight bytes into a zeroed vector, then writes one XMM register. This keeps the upper half of YMM unchanged. The data is visible to the next guest operation immediately. Generated graphs collect the modified-register bits for loads in a local mask. All exits, including fault and short-budget paths, merge that mask with any changes made by arithmetic helpers before the dispatcher or an ordinary block resumes. Helpers in a graph may add bits, but cannot consume or clear the mask while it is incomplete. Ordinary blocks and previously generated headers continue to update the mask directly.
 
+### Register-only VEX round instructions
+
+For VAESDEC and VAESDECLAST the checked frontend delegates to a two-operand implementation that reads the old destination and preserves the upper half. The native compiler accepts only register-only VEX.128 forms where the first source equals the destination. The helper also requires a zero upper destination at execution time. Both conditions make the checked and architectural results agree. It reads both operands before publishing the result. If the destination upper half is nonzero or the host feature is unavailable, the helper declines before modifying guest state. Memory forms and other widths remain on the existing path. Each accepted instruction still costs one guest charge.
+
 ## Synthetic verification
 
 Configure a separate testing build with `-DPS5_ARM_NATIVE_FIXTURE=ON` and no private header. Build with the same checked dependencies and a Python interpreter that provides Capstone. Run the synthetic checks with the following command.
