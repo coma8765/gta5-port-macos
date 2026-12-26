@@ -1,5 +1,5 @@
-// One D32 or packed D32/S8 pass. The caller ends rendering before resolve and owns submission.
-// A depth read returns a scalar float. Store its bits directly in shared memory.
+// One D16, D32 or packed D32/S8 pass. The caller ends rendering before resolve and owns submission.
+// A depth read returns a scalar float. D16 resolves to a UNORM code, D32 to its raw bits.
 #include "indexed_depth_load.inc"
 
 struct IndexedDepthUma {
@@ -26,15 +26,35 @@ struct IndexedDepthUma {
 
     void prepare(id<MTLDevice> device, MTLRenderPassDescriptor* pass, Word width, Word height,
                  std::span<const uint8_t> linear_depth,
-                 std::span<const uint8_t> linear_stencil = {}, id<MTLCommandBuffer> commands = nil) {
+                 std::span<const uint8_t> linear_stencil = {}, id<MTLCommandBuffer> commands = nil,
+                 bool z16 = false) {
         if (!device.hasUnifiedMemory) fail("indexed_uma_required");
         if (texture || !pass.depthAttachment || pass.depthAttachment.texture ||
             pass.depthAttachment.resolveTexture) fail("invalid_indexed_depth_pass");
         bool restore = false;
-        const float clear = check_depth(width,height,linear_depth,restore);
-        if (restore && !commands) fail("nonuniform_indexed_depth");
         if (linear_depth.size() > device.maxBufferLength) fail("invalid_indexed_depth_extent");
         const bool packed = !linear_stencil.empty();
+        std::vector<float> normalized;
+        auto rows = linear_depth;
+        if (z16) {
+            if (packed || pass.stencilAttachment.texture || pass.stencilAttachment.resolveTexture)
+                fail("invalid_indexed_stencil_pass");
+            const auto count = size_t(width)*height;
+            if (!width || !height || count > device.maxBufferLength/sizeof(float) ||
+                linear_depth.size() != count*sizeof(uint16_t))
+                fail("invalid_indexed_depth_extent");
+            // restore_rows accepts float depth. Carry all 16 bits through
+            // normalization, including values on either side of one half.
+            normalized.resize(count);
+            for (size_t i=0; i<count; ++i) {
+                uint16_t code;
+                std::memcpy(&code,linear_depth.data()+i*sizeof(code),sizeof(code));
+                normalized[i] = float(code)/65535.0f;
+            }
+            rows = {reinterpret_cast<const uint8_t*>(normalized.data()),count*sizeof(float)};
+        }
+        const float clear = check_depth(width,height,rows,restore);
+        if (restore && !commands) fail("nonuniform_indexed_depth");
         if (packed) {
             if (!pass.stencilAttachment || pass.stencilAttachment.texture || pass.stencilAttachment.resolveTexture)
                 fail("invalid_indexed_stencil_pass");
@@ -45,7 +65,8 @@ struct IndexedDepthUma {
                 restore = true;
             }
         }
-        const auto format = packed ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+        const auto format = z16 ? MTLPixelFormatDepth16Unorm :
+                            packed ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
         auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
             width:width height:height mipmapped:NO];
         descriptor.storageMode = MTLStorageModePrivate;
@@ -53,7 +74,7 @@ struct IndexedDepthUma {
         if (packed) descriptor.usage |= MTLTextureUsagePixelFormatView;
         texture = [device newTextureWithDescriptor:descriptor];
         if (!texture) fail("indexed_depth_texture");
-        if (restore) restore_rows(commands,texture,linear_depth,linear_stencil);
+        if (restore) restore_rows(commands,texture,rows,linear_stencil);
         if (packed) {
             stencil = [texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
             if (!stencil) fail("indexed_stencil_view");
@@ -67,17 +88,25 @@ struct IndexedDepthUma {
         pass.depthAttachment.clearDepth = clear;
         pass.depthAttachment.storeAction = MTLStoreActionStore;
         length = linear_depth.size();
+        unorm16 = z16;
     }
 
     void resolve(id<MTLDevice> device, id<MTLCommandBuffer> commands) {
-        const auto format = stencil ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+        const auto format = unorm16 ? MTLPixelFormatDepth16Unorm :
+                            stencil ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
         if (!texture || !commands || submitted || texture.device != device || commands.device != device ||
             texture.pixelFormat != format || texture.textureType != MTLTextureType2D ||
-            texture.width*texture.height*sizeof(float) != length || commands.status > MTLCommandBufferStatusEnqueued)
+            texture.width*texture.height*(unorm16 ? sizeof(uint16_t) : sizeof(float)) != length ||
+            commands.status > MTLCommandBufferStatusEnqueued)
             fail("invalid_indexed_depth_resolve");
         constexpr auto source = R"msl(
 #include <metal_stdlib>
 using namespace metal;
+kernel void indexed_depth_unorm16(depth2d<float, access::read> depth [[texture(0)]],
+                                    device ushort* codes [[buffer(0)]],
+                                    uint2 xy [[thread_position_in_grid]]) {
+    codes[size_t(xy.y) * depth.get_width() + xy.x] = ushort(round(depth.read(xy) * 65535.0f));
+}
 kernel void indexed_depth_bits(depth2d<float, access::read> depth [[texture(0)]],
                                device uint* bits [[buffer(0)]],
                                uint2 xy [[thread_position_in_grid]]) {
@@ -98,7 +127,8 @@ kernel void indexed_depth_stencil_bits(depth2d<float, access::read> depth [[text
         else fail("indexed_math_mode_unavailable");
         auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
                                             options:options error:nil];
-        auto function = [library newFunctionWithName:(stencil ? @"indexed_depth_stencil_bits" : @"indexed_depth_bits")];
+        auto function = [library newFunctionWithName:(unorm16 ? @"indexed_depth_unorm16" :
+                                                      stencil ? @"indexed_depth_stencil_bits" : @"indexed_depth_bits")];
         if (!function) fail("indexed_depth_compile");
         pipeline = [device newComputePipelineStateWithFunction:function error:nil];
         if (!pipeline) fail("indexed_depth_pipeline");
@@ -142,6 +172,7 @@ private:
     id<MTLTexture> stencil = nil;
     id<MTLBuffer> shared_stencil = nil;
     size_t length{};
+    bool unorm16{};
     id<MTLBuffer> shared = nil;
     id<MTLComputePipelineState> pipeline = nil;
     id<MTLCommandBuffer> submitted = nil;

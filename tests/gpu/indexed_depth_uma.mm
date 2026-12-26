@@ -103,10 +103,49 @@ void nonuniform(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     }
 }
 
+void depth16(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    // Sweep all UNORM codes and exercise both uniform clear and restoration.
+    std::vector<uint16_t> codes(256*256,32769);
+    const std::span bytes(reinterpret_cast<const uint8_t*>(codes.data()),codes.size()*sizeof(uint16_t));
+    for (bool varied : {false,true}) {
+        if (varied) for (size_t i=0; i<codes.size(); ++i) codes[i] = uint16_t(i);
+        auto commands = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor new];
+        IndexedDepthUma target;
+        target.prepare(device,pass,256,256,bytes,{},commands,true);
+        if (target.texture.pixelFormat != MTLPixelFormatDepth16Unorm ||
+            pass.depthAttachment.loadAction != (varied ? MTLLoadActionLoad : MTLLoadActionClear))
+            fail("incorrect D16 preparation");
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) fail("D16 encoder failed");
+        [encoder endEncoding];
+        target.resolve(device,commands);
+        [commands commit];
+        [commands waitUntilCompleted];
+        if (commands.error) fail(commands.error.localizedDescription.UTF8String ?: "D16 submission failed");
+        const auto z = target.pixels();
+        if (z.size()!=bytes.size() || std::memcmp(z.data(),bytes.data(),bytes.size()) ||
+            !target.stencil_pixels().empty()) fail("D16 roundtrip mismatch");
+    }
+    for (bool packed : {false,true}) {
+        IndexedDepthUma target;
+        try {
+            target.prepare(device,[MTLRenderPassDescriptor new],256,256,
+                           packed ? bytes : bytes.subspan(1),bytes.first(packed ? codes.size() : 0),nil,true);
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == (packed ? "invalid_indexed_stencil_pass" :
+                                                      "invalid_indexed_depth_extent")) continue;
+            throw;
+        }
+        fail("accepted invalid D16 input");
+    }
+}
+
 void exercise(id<MTLDevice> device) {
     auto queue = [device newCommandQueue];
     if (!queue) fail("test queue failed");
     nonuniform(device,queue);
+    depth16(device,queue);
     const std::vector<float> initial(width*height,0.25f);
     const std::span depth(reinterpret_cast<const uint8_t*>(initial.data()),initial.size()*sizeof(float));
     std::vector<uint8_t> stencil(width*height,0x17);
