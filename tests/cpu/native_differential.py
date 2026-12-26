@@ -6,6 +6,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import decoder, lower
 
 
+def move_compare_forms():
+    # Qword GPR transfers in both directions and unaligned memory.
+    for op in ('6e', '7e'):
+        for rm in ('c0', 'c2', '07', '4701'):
+            yield f'c4e1f9{op}{rm}'
+        yield f'c441f9{op}d3'
+    for op in ('c5fa7e', 'c5f9d6', 'c5fb12'):
+        for rm in ('07', '4701', '4500'):
+            yield op + rm
+    for prefix in ('c5f911', 'c5fd10', 'c5fd11', 'c4e17d10', 'c4e27918', 'c4e27d18'):
+        for rm in ('07', '4701'):
+            yield prefix + rm
+        if prefix.startswith('c4'):
+            yield 'c4a' + prefix[3:] + '444701'
+    # Register aliases, high banks and ordered scalar comparison.
+    for rm in ('c0', 'c1', 'c2'):
+        yield from ('c5f157'+rm, 'c5f957'+rm, 'c5f2c2'+rm+'02', 'c5fac2'+rm+'02')
+    yield from ('c4412957d3', 'c4412ac2d302', 'c5fd10c2', 'c5fd11c2')
+
+
 def packed_forms():
     # Split AVX banks, overlapping sources, unaligned loads and extended SIB.
     for op, prefixes in (('db', ('f1', 'f5')), ('ef', ('f1', 'f5')), ('55', ('f0', 'f4'))):
@@ -22,6 +42,35 @@ def packed_forms():
     for imm in ('00', '01', '02', '03', 'fc', 'ff'):
         for src in ('e37122c2', 'e379224701', '432922d3', 'a37122444701'):
             yield 'c4' + src + imm
+
+
+def packed_lane_forms():
+    # Both widths, old destination as RHS, equal inputs and high registers.
+    for width in (0, 4):
+        for op in ('76', 'fa', 'eb'):
+            for rm in ('c0', 'c1', 'c2'):
+                yield f'c5{0xf1+width:02x}{op}{rm}'
+            yield f'c441{0x29+width:02x}{op}d3'
+            if op == 'eb' or (op == 'fa' and width):
+                yield f'c5{0xf1+width:02x}{op}4701'
+                yield f'c4a1{0x71+width:02x}{op}444701'
+        # Replication, reversal, identity and crossing source pairs.
+        for imm in ('00', '1b', '4e', 'e4', 'ff'):
+            for rm in ('c0', 'c2'):
+                yield f'c5{0xf9+width:02x}70{rm}{imm}'
+                yield f'c5{0xf0+width:02x}c6{rm}{imm}'
+            if width:
+                yield f'c4a17d70444701{imm}'
+            yield f'c4a1{0x70+width:02x}c6444701{imm}'
+        # The selector's high nibble picks any mask, including destination
+        # and either source. The low nibble must have no effect.
+        for mask in ('00', '10', '20', '30', '3f', 'ff'):
+            for rm in ('c0', 'c2', '4701'):
+                yield f'c4e3{0x71+width:02x}4a{rm}{mask}'
+            yield f'c4a3{0x71+width:02x}4a444701{mask}'
+    for imm in ('00', '01', '02', '03', 'fc', 'ff'):
+        yield 'c4e37916c2' + imm
+        yield 'c4437916d3' + imm
 
 
 def forms():
@@ -80,6 +129,9 @@ def forms():
         ffe0 ffd0 ff27 ff17 ff2424 ff1424 ff5424f8 c3'''.split()
     # RIP-relative target slots use the synthetic data buffer's offset 36.
     yield from ('ff25', 'ff15', 'ff35')
+    # DIV refunds zero divisors and overflows before writing either output.
+    yield from """f6f1 f6f3 f637 f7f1 f7f3 f737 0fb6c4 0fb6d5 0fb6d6 0fb6c7
+        660fb6cc 83d000 83d0ff 11d0 11c0 1307 98 660f1f440000 0f1f00""".split()
     # Non-atomic RMW with register and sign-extended immediate sources.
     yield from """010f 66010f 48010f 290f 48290f 2007 0807 3007 800f80
         8307ff 486307 f7d0 f7d8 48f7d0 48f7d8 66f7d0 66f7d8 f6d0 f6d8""".split()
@@ -116,7 +168,9 @@ def forms():
                 yield f'{rex}c1{rm}{n:02x}'
             yield from (f'{rex}d1{rm}', f'{rex}d3{rm}')
 
+    yield from move_compare_forms()
     yield from packed_forms()
+    yield from packed_lane_forms()
 
 
 def generate():

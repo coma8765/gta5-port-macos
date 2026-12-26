@@ -30,10 +30,10 @@ int main() try {
     uint8_t lo[256]{}, hi[256]{}, cancel = 0;
     uint32_t flags = 2, mxcsr = 0x1f80;
     uint16_t dirty = 0;
-    auto run = [&](unsigned budget = 16) {
+    auto run = [&](uint64_t budget = 16, uint64_t stop = 0, uint64_t service = 0) {
         auto block = dispatch.lookup(pc);
         check(block != nullptr, "missing entry");
-        return dispatch.execute(block,memory,r,lo,hi,mxcsr,dirty,flags,pc,budget,0,0,cancel);
+        return dispatch.execute(block,memory,r,lo,hi,mxcsr,dirty,flags,pc,budget,stop,service,cancel);
     };
     r[7] = data;
     r[4] = stack;
@@ -67,6 +67,52 @@ int main() try {
     check(run(2) == 2 && pc == code+2 && r[4] == stack, "return boundary");
     check(!dispatch.rejected && dispatch.charges == 14 && !dirty && mxcsr == 0x1f80,
           "cumulative retirement");
+    // Every budget cut through CALL, INC, RET, PUSH, POP and JMP,
+    // including a second cut from each reachable resume instruction.
+    constexpr unsigned offsets[] = {0, 8, 10, 2, 4, 5, 11};
+    auto reset = [&] {
+        pc = code;
+        r[0] = code+8;
+        r[1] = 0;
+        r[4] = stack;
+        r[7] = data;
+        flags = 2;
+        std::memset(host+1016,0,8);
+    };
+    auto prefix = [&](unsigned n) {
+        check(pc == code+offsets[n] && r[0] == code+8+(n >= 2), "budget PC/register");
+        check(r[4] == stack-8*(n == 1 || n == 2 || n == 4), "budget stack pointer");
+        check(word(stack-8) == (n >= 4 ? uint64_t(-128) : n ? code+2 : 0), "budget stack slot");
+        check(r[1] == (n >= 5 ? uint64_t(-128) : 0) && flags == (n >= 2 ? 6u : 2u),
+              "budget destination/flags");
+    };
+    for (unsigned a = 0; a < 6; ++a) {
+        for (unsigned b = a; b <= 6; ++b) {
+            reset();
+            check(run(a) == a, "first budget");
+            prefix(a);
+            check(run(b-a) == b-a, "second budget");
+            prefix(b);
+            if (b < 6) check(run(UINT64_MAX) == 6-b, "unlimited resume");
+            prefix(6);
+        }
+        reset();
+        check(run(a) == a, "guard setup");
+        cancel = 1;
+        check(!run(1), "cancel ignored");
+        cancel = 0;
+        check(!run(1,pc) && !run(1,0,pc), "stop ignored");
+        prefix(a);
+    }
+    reset();
+    check(run(3) == 3, "short guard setup");
+    check(!run(1,code+4) && !run(1,0,code+5), "interior stop ignored");
+    prefix(3);
+    r[7] = data+4093;
+    check(run(2) == 2, "short prefix before fault");
+    prefix(5);
+    check(!run(1), "bad read committed");
+    prefix(5);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());

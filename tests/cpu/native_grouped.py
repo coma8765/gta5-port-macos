@@ -11,8 +11,8 @@ IMAGE = bytes.fromhex('ffd0 6a80 59 ff27 cc ffc0 c3 cc')
 
 
 def generate(header, image):
-    # 4, 5 and 10 are nested resume PCs reached after a budget or guard exit.
-    rows = [dict(pc=BASE+j, hex=IMAGE[j:].hex(), retired=1) for j in (0, 4, 5, 8, 10)]
+    # Deliberately omit offset 4. A short budget can publish it at runtime.
+    rows = [dict(pc=BASE+j, hex=IMAGE[j:].hex(), retired=1) for j in (0, 5, 8, 10)]
     blocks, spans, observed = inventory(rows, len(rows))
     header.write_text('\n'.join(emit(blocks, spans, observed)) + '\n')
     image.write_text(f'constexpr uint64_t code = {BASE};\n'

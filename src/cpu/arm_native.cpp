@@ -26,8 +26,10 @@ struct Machine {
     uint16_t modified{};
     uint64_t blocks{};
 
-    // On an interior stop or partial budget leave the whole block to the
-    // fallback. Every fault exit preserves the exact retired prefix.
+    bool refused{};
+
+    // Cold split entries can consume a short budget one instruction at
+    // a time. The full stop, service and cancellation guards still apply.
     bool enter(uint64_t start, unsigned bytes, unsigned count) {
         if (left < count || stop - start < bytes || service - start < bytes ||
             std::atomic_ref(cancel).load(std::memory_order_relaxed)) return false;
@@ -35,6 +37,13 @@ struct Machine {
         return true;
     }
     void commit(uint64_t next, uint64_t remaining) { pc = next; left = remaining; }
+
+    // Do not retry a declined fused access as a cold interior entry in
+    // this dispatch. Publish the exact prefix to the caller first.
+    void refuse(uint64_t next, uint64_t remaining) {
+        commit(next, remaining);
+        refused = true;
+    }
 
     template<bool Write>
     uint8_t* ram(uint64_t addr, unsigned size) const {
@@ -195,7 +204,7 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     do {
         const auto before = m.left;
         b(m);
-        if (before == m.left || !m.left) break;
+        if (before == m.left || !m.left || m.refused) break;
         // Dynamic returns are resolved inside native dispatch. Direct edges
         // are compulsory tail calls, including backward branches.
         b = lookup(m.pc);

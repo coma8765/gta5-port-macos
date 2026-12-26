@@ -51,6 +51,9 @@ def lower(i, operand=None):
         high = f'({dst} & ~mask({bits})) | ' if bits < 32 else ''
         emit(f'{dst} = {high}(({expr}) & mask({bits}));')
 
+    if op == 'cwde':
+        require(not args and not i.prefix[2])
+        return ['m.r[0] = uint32_t(sext(m.r[0], 16));'], [end], None
     if op in ('cdq', 'cqo', 'cdqe'):
         require(not args and not i.prefix[2])
         if op == 'cdqe':
@@ -63,6 +66,37 @@ def lower(i, operand=None):
     require(args)
     a = args[0]
     bits = 8*a.size
+    if op == 'nop':
+        # An encoded address in a multi-byte NOP is never dereferenced.
+        require(len(args) == 1 and bytes(i.bytes).removeprefix(bytes([0x66]))[:2] == b'\x0f\x1f')
+        return [], [end], None
+    high = ('ah', 'ch', 'dh', 'bh')
+    if (op == 'movzx' and len(args) == 2 and args[1].type == X86_OP_REG and
+            (name := i.reg_name(args[1].reg)) in high):
+        require(not i.rex and bits in (16, 32))
+        write(a, f'uint8_t(m.r[{high.index(name)}] >> 8)')
+        return out, [end], None
+    if op == 'div':
+        require(len(args) == 1 and bits in (8, 32))
+        emit(f'const uint64_t divisor = {read(a)};')
+        if bits == 8:
+            emit('const auto dividend = uint16_t(m.r[0]);')
+            emit('if (divisor <= (dividend >> 8)) return;')
+            emit('m.r[0] = (m.r[0] & ~mask(16)) | (dividend / divisor) | ((dividend % divisor) << 8);')
+        else:
+            emit('if (divisor <= uint32_t(m.r[2])) return;')
+            emit('const auto dividend = (m.r[2] << 32) | uint32_t(m.r[0]);')
+            emit('m.r[0] = dividend / divisor;')
+            emit('m.r[2] = dividend % divisor;')
+        return out, [end], None
+    if op == 'adc':
+        require(len(args) == 2 and bits == 32 and a.type == X86_OP_REG)
+        emit(f'const uint64_t x = {read(a)};')
+        emit(f'const uint64_t y = uint32_t({read(args[1])});')
+        emit('const uint64_t sum = x + y + (m.flags & 1);')
+        write(a, 'm.logic(sum, 32)')
+        emit('m.flags |= (sum >> 32) | ((x ^ y ^ sum) & 16) | ((~(x ^ y) & (x ^ sum) & 0x80000000) >> 20);')
+        return out, [end], None
     if op in ('jmp', 'call', 'push'):
         # Direct edges and PUSH r64 were handled by base_lower. Capture the
         # input before accessing the stack, even for CALL [rsp-8].
