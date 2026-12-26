@@ -72,6 +72,62 @@ class ScopedLibcRuntime {
         }
         throw std::runtime_error("libc_string_limit");
     }
+    // Read only a possible C-locale subject sequence and its required
+    // lookahead. strtod below decides conversion and the exact end pointer,
+    // including rollback for incomplete prefixes and exponents.
+    static std::string number_prefix(Memory& m, uint64_t at) {
+        std::string s;
+        char c{};
+        auto next = [&] {
+            require(at <= UINT64_MAX - s.size() && scoped_io::get(m, at + s.size(), c));
+        };
+        auto append = [&] {
+            if (s.size() >= 65535) throw std::runtime_error("libc_string_limit");
+            s += c;
+        };
+        auto take = [&] { append(); next(); };
+        auto sign = [&] { if (c == '+' || c == '-') take(); };
+        next();
+        while (c == ' ' || (c >= '\t' && c <= '\r')) take();
+        sign();
+        if ((c | 32) == 'i' || (c | 32) == 'n') {
+            const bool nan = (c | 32) == 'n';
+            const std::string_view word = nan ? "nan" : "infinity";
+            for (size_t i = 0; i < word.size(); ++i) {
+                if ((c | 32) != word[i]) return s;
+                if (!nan && i + 1 == word.size()) { append(); return s; }
+                take();
+            }
+            // The host accepts arbitrary payload bytes up to a closing ')'.
+            if (c == '(') {
+                do { take(); } while (c && c != ')');
+                if (c == ')') append();
+            }
+            return s;
+        }
+        bool hex = false, digits = false;
+        if (c == '0') {
+            take();
+            hex = (c | 32) == 'x';
+            if (hex) take();
+            digits = !hex;
+        }
+        auto decimal = [&] { return c >= '0' && c <= '9'; };
+        auto mantissa = [&] {
+            while (decimal() || (hex && (c | 32) >= 'a' && (c | 32) <= 'f')) {
+                digits = true;
+                take();
+            }
+        };
+        mantissa();
+        if (c == '.') { take(); mantissa(); }
+        if (digits && (c | 32) == (hex ? 'p' : 'e')) {
+            take();
+            sign();
+            while (decimal()) take();
+        }
+        return s;
+    }
     uint64_t tokenize(Memory& m, const Regs& r) {
         const auto delim = string(m,r.rsi);
         auto at = r.rdi;
@@ -139,7 +195,7 @@ public:
         return float(std::sinh(double(x))*y);
     }
     static double number(Memory& m, const Regs& r, bool endptr) {
-        auto s = string(m,r.rdi);
+        auto s = number_prefix(m,r.rdi);
         char* end{};
         // A guest overflow must not leak ERANGE into the host caller.
         const int saved = errno;
