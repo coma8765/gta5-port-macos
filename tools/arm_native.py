@@ -222,7 +222,7 @@ def verified_ret(slot, options, refusal, remaining):
     yield 'return;'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None):
+def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offsets=None, vectors=False):
     yield '// Generated private code. Do not commit.'
     for j, (_, data) in enumerate(spans):
         yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
@@ -268,7 +268,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, stack=False, offse
             if pc in graph_roots or pc in regions:
                 raise ValueError('duplicate graph entry')
             graph_roots.add(pc)
-        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack, offsets=offsets)
+        yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, stack=stack,
+                                          offsets=offsets, vectors=vectors)
     entrypoints = {}
     for pc, seq in blocks.items():
         last = seq[-1][0]
@@ -388,6 +389,8 @@ def main():
     cli.add_argument('--output', type=Path, required=True)
     trace = cli.add_mutually_exclusive_group()
     trace.add_argument('--graph-trace', type=Path, help='select connected graphs from a private block-entry trace')
+    cli.add_argument('--graph-vectors', action='store_true',
+                     help='experimentally keep XMM and MXCSR local to each admitted graph')
     cli.add_argument('--graph-prefix-study', type=int, metavar='N',
                      help='estimate prefix coverage for 1 to 512 block copies without changing emitted code')
     cli.add_argument('--graph-prefix-replay', type=Path, action='append', default=[], metavar='TRACE',
@@ -406,6 +409,8 @@ def main():
         cli.error('--startup-text requires --include-startup')
     if args.graph_offsets and not args.graph_trace:
         cli.error('--graph-offsets requires --graph-trace')
+    if args.graph_vectors and not args.graph_trace:
+        cli.error('--graph-vectors requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
         cli.error('--graph-stack-ranges requires --graph-trace')
     if args.graph_prefix_study is not None:
@@ -495,7 +500,8 @@ def main():
             for pc in warm:
                 print(f'  {literal(pc)},', file=f)
             print('};', file=f)
-        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges, offsets=weights):
+        for line in emit(blocks, spans, observed, regions, graphs, stack=args.graph_stack_ranges,
+                         offsets=weights, vectors=args.graph_vectors):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

@@ -107,6 +107,20 @@ PROGRAMS = [
      (32, rip(13, 32, '4c8b0d', DATA+4094) + ' eb17'),
      (64, rip(13, 64, 'c57b1005', DATA+8184) + ' eb16'),
      (96, rip(13, 96, '488b1d', DATA+8192) + ' eb17')],
+    # Copy XMM0 to XMM8 after a wide load. ADDSS aliases its right
+    # operand, MULSS its left. The scalar store can feed the reload.
+    # JA selects a wide and an aligned store or an indirect side exit.
+    [(0, 'c5fc1006 c57828c0 eb16'),
+     (32, 'c5ba58db c5e259da eb16'),
+     (64, 'c5fa111f c57a1006 c5f82eda 7712 41ffe2'),
+     (96, 'c5fc114720 c5f8295f10 eb14')],
+    # Self-copy XMM4 and double XMM1 in place. VMULSD overwrites
+    # its XMM15 right operand, merging the high qword from XMM6.
+    # Both stores precede a potentially misaligned XMM8 load.
+    [(0, 'c5f8100e c5f828e4 eb16'),
+     (32, 'c5f058c9 c57b107e10 eb15'),
+     (64, 'c4414b59ff c5f8110f eb15'),
+     (96, 'c57b117f10 c5782807 eb15')],
 ]
 
 
@@ -152,7 +166,7 @@ def program():
     return image, blocks, spans, observed, graphs
 
 
-def generate(folder):
+def generate(folder, vectors=False):
     image, blocks, spans, observed, graphs = program()
     # Deterministic cancellation after the Nth admitted block, before the
     # following guard. Only the synthetic copies receive this test hook.
@@ -166,10 +180,13 @@ def generate(folder):
     for name, plans in [('ordinary', ()), ('selected', graphs), ('granted', graphs), ('offset', graphs)]:
         header = f'native_graph_{name}.hpp'
         output = '\n'.join(arm.emit(blocks, spans, observed, graphs=plans, stack=name == 'granted',
-                                    offsets={} if name == 'offset' else None))
+                                    offsets={} if name == 'offset' else None, vectors=vectors))
+        expected = len(plans) if vectors else 0
+        if output.count('GraphVectors g(m);') != expected or output.count('g.save(m);') != expected:
+            raise ValueError('unexpected graph-local vector state')
         if name == 'granted' and 'entry4 =' not in output:
             raise ValueError('fixture missing graph stack grant')
-        marker = 'm.publish_scalar(8, scalar)'
+        marker = ('g' if vectors else 'm') + '.publish_scalar(8, scalar)'
         if name == 'offset':
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
             if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
@@ -192,4 +209,6 @@ def generate(folder):
 
 
 if __name__ == '__main__':
-    generate(Path(sys.argv[1]))
+    if sys.argv[2:] not in ([], ['--graph-vectors']):
+        raise SystemExit('usage: native_graph_fixture.py DIR [--graph-vectors]')
+    generate(Path(sys.argv[1]), '--graph-vectors' in sys.argv[2:])

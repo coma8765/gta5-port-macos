@@ -276,6 +276,58 @@ struct Machine {
     }
     bool cond(unsigned cc) const { return integer::cond(flags, cc); }
 };
+
+// Only generated graphs opting into local XMM state construct this bank.
+// The fp helpers still access resident YMMH directly. Graph integer flags
+// remain authoritative, with flags here used only around fp::compare.
+struct GraphVectors {
+    alignas(16) uint8_t xmm[16 * 16];
+    uint8_t* const high;
+    uint32_t mxcsr, flags;
+    uint16_t modified{};
+
+    explicit GraphVectors(const Machine& m) : high(m.high), mxcsr(m.mxcsr), flags(m.flags) {
+        std::memcpy(xmm, m.xmm, sizeof(xmm));
+    }
+    void save(Machine& m) const {
+        std::memcpy(m.xmm, xmm, sizeof(xmm));
+        m.mxcsr = mxcsr;
+        m.modified |= modified;
+    }
+
+    // Preserve the operand type for checked fixed reads and stack grants.
+    // Even partial-width loads replace all of XMM, only after admission.
+    template<unsigned Width, bool Aligned>
+    bool load_vec(Machine& m, auto addr, unsigned dst) {
+        static_assert(Width == 4 || Width == 8 || Width == 16);
+        if (Aligned && (uint64_t(addr) & 15)) return false;
+        auto* p = m.ram<false>(addr, Width);
+        if (!p) return false;
+        uint8_t value[16]{};
+        std::memcpy(value, p, Width);
+        fp::load<false, false>(*this, dst, value);
+        return true;
+    }
+    template<unsigned Width, bool Aligned>
+    bool store_vec(Machine& m, auto addr, unsigned src) const {
+        static_assert(Width == 4 || Width == 8 || Width == 16);
+        if (Aligned && (uint64_t(addr) & 15)) return false;
+        auto* p = m.ram<true>(addr, Width);
+        if (!p) return false;
+        std::memcpy(p, xmm + 16 * src, Width);
+        return true;
+    }
+    void copy_vec(unsigned dst, unsigned src) {
+        // Machine::copy_vec records a write even on a self-copy.
+        if (dst != src) std::memcpy(xmm + 16 * dst, xmm + 16 * src, 16);
+        modified |= 1u << dst;
+    }
+    void publish_scalar(unsigned dst, uint64_t value) {
+        const uint64_t lanes[2]{value, 0};
+        std::memcpy(xmm + 16 * dst, lanes, sizeof(lanes));
+        modified |= 1u << dst;
+    }
+};
 #include PS5_ARM_NATIVE_HEADER
 
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }

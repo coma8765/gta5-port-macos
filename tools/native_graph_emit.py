@@ -19,8 +19,19 @@ def fixed_read(i):
     return None
 
 
-def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
+def local_vectors(line):
+    # Reuse the checked FP helpers, including nested word and qword reads.
+    # Keep guest memory, guards and refusals on the original Machine.
+    if line.startswith(('if (!m.load_vec<', 'if (!m.store_vec<')):
+        return line.replace('!m.', '!g.', 1).replace('>(', '>(m, ', 1)
+    if 'fp::' in line:
+        line = line.replace('(m, ', '(g, ').replace('m.xmm', 'g.xmm')
+    return line.replace('m.copy_vec(', 'g.copy_vec(')
+
+
+def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None, vectors=False):
     nodes = graph.nodes
+    bank = 'g' if vectors else 'm'
     roots = [nodes[k].pc for k in graph.roots]
     name = f'graph{roots[0]}'
     for pc in roots:
@@ -36,6 +47,8 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     width = max(v.pc + v.size for v in nodes) - start
     yield f'static PS5_ARM_BLOCK void {name}(Machine& m) {{'
     yield f'  bool admit = m.stop - {literal(start)} >= {width} && m.service - {literal(start)} >= {width};'
+    if vectors:
+        yield '  admit &= m.xmm != nullptr;'
     probes, slots = [], {}
     ranges, carry = {}, set()
     scalar = None
@@ -65,12 +78,16 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     yield '  uint64_t regs[16]; std::memcpy(regs, m.r, sizeof(regs));'
     yield '  uint32_t flags = m.flags;'
     yield '  uint16_t loaded = 0;'
+    if vectors:
+        yield '  GraphVectors g(m);'
     if scalar and scalar.reg is not None:
         yield '  uint64_t scalar;'
     yield '  uint64_t left = m.left, count = 0;'
     yield '  auto save = [&](uint64_t pc, bool fault=false) __attribute__((always_inline)) {'
     yield '    std::memcpy(m.r, regs, sizeof(regs)); m.flags = flags;'
     yield '    m.modified |= loaded;'
+    if vectors:
+        yield '    g.save(m);'
     yield '    if (m.links && count) {'
     yield '      ++m.links->regions; m.links->region_blocks += count;'
     yield '      m.links->region_charges += m.left - left;'
@@ -95,7 +112,7 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
     pending = False
 
     def publish():
-        return f'm.publish_scalar({scalar.reg}, scalar);'
+        return f'{bank}.publish_scalar({scalar.reg}, scalar);'
 
     def finish(stmt):
         return '{ ' + publish() + ' ' + stmt + ' }' if pending else stmt
@@ -184,15 +201,17 @@ def emit(graph, blocks, bind, lower, fuse, *, stack=False, offsets=None):
                     line = line.replace('!m.memory.text(target)', f'({other} && !m.memory.text(target))')
                 # Narrow loads can accumulate dirty bits in a graph-local
                 # value. All faults and edge exits merge them in save().
-                if line.startswith('if (!m.load_vec<'):
+                if vectors:
+                    line = local_vectors(line)
+                elif line.startswith('if (!m.load_vec<'):
                     line = line.replace('>(', '>(loaded, ', 1)
                 compare = 'fp::compare(' in line
                 if compare:
-                    yield '    m.flags = flags;'
+                    yield f'    {bank}.flags = flags;'
                 line = local(line).replace('return;', fault)
                 yield '    ' + ('[[clang::always_inline]] ' if 'integer::' in line else '') + line
                 if compare:
-                    yield '    flags = m.flags;'
+                    yield f'    flags = {bank}.flags;'
             yield '    --left;'
             if j+1 == len(seq):
                 if not out:

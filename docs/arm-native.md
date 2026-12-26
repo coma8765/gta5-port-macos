@@ -210,6 +210,24 @@ Detailed timing logs include cumulative `ARM_REGIONS` with sequence, nonempty re
 
 With the same private trace and profile, replace the region arguments with `--graph-trace "$PRIVATE/entries.bin"` for a separate experimental build. Keep `PS5_EXPERIMENT_ARM_NATIVE=1` for the replay. Omit both trace options for ordinary code. This is an offline compilation choice. No trace is read during gameplay.
 
+Use `--graph-vectors` with `--graph-trace` for an experimental graph-local
+XMM bank. This switch is off by default. Use identical generation arguments
+without the switch for the control. Both still require native execution.
+
+After graph admission, the generated function snapshots all sixteen XMM
+registers and MXCSR. Narrow transfers, packed operations and scalar arithmetic
+use that local state alongside the existing integer locals. The upper YMM
+halves stay resident. A graph exit publishes pending scalar results, XMM,
+dirty bits and MXCSR before returning control. Guest memory access, budget
+cuts, cancellation and fallback still use the original checks. Copying
+256 bytes on entry and again on exit can cost more than it saves. Measure
+the full application, including transitions.
+
+To compare the synthetic paths use two fresh Release fixture builds with
+`PS5_ARM_NATIVE_FIXTURE=ON`. Set `PS5_ARM_GRAPH_VECTOR_FIXTURE=ON` in one,
+leave it off in the other and run `cpu.native_graph` in both. That option
+affects only the synthetic fixtures. Private headers use the generator flag.
+
 For an offline coverage estimate, add `--graph-offsets --graph-prefix-study 128`
 and optionally one or more `--graph-prefix-replay "$PRIVATE/test.bin"` arguments.
 The study selects up to 512 copies of blocks along common paths through existing

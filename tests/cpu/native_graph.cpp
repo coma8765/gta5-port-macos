@@ -259,6 +259,97 @@ void exercise(Runner run) {
     require(s == seed(0), "stale text");
 }
 
+void mixed_vectors(Runner run) {
+    auto complete = [run](State s, unsigned steps) {
+        compare(run,s,{});
+        auto result = s;
+        const auto stats = run(result,{});
+        require(result.pc == s.pc+128 && result.retired == steps && result.blocks == 4 &&
+                stats.regions == 1 && stats.steps == steps && stats.blocks == 4,
+                "inactive mixed vector graph");
+        for (unsigned cut = 0; cut <= steps; ++cut) {
+            compare(run,s,{.budget=cut});
+            if (cut && cut < steps) {
+                auto partial = s;
+                run(partial,{.budget=cut});
+                compare(run,partial,{});
+            }
+        }
+        for (unsigned n = 1; n <= 4; ++n) compare(run,s,{.cancel_at=n});
+        for (Run cfg : {Run{.stop=s.pc+36},Run{.service=s.pc+64},
+                        Run{.fence=data+8},Run{.fence=data+4100}}) compare(run,s,cfg);
+        return result;
+    };
+
+    // 2^24 + 1 rounds down to even. Precision must join the seeded
+    // invalid flag and stay set across the exact multiply and compare.
+    auto s = seed(14);
+    s.mxcsr |= 1;
+    put(s,s.r[6],0xaabbccdd4b800000ull);
+    for (bool alias : {false,true}) {
+        auto input = s;
+        if (alias) input.r[7] = input.r[6];
+        const auto a = complete(input,13);
+        const auto dst = input.r[7];
+        require(a.modified == 0x109 && a.mxcsr == 0x1fa1 && a.flags == 2 &&
+                a.lo[3][0] == 0xaabbccdd4b000000ull && a.lo[3][1] == word(s,s.r[6]+8) &&
+                !a.hi[3][0] && !a.hi[3][1] && !std::memcmp(a.hi[8],s.hi[8],16) &&
+                a.lo[8][0] == (alias ? 0x4b000000 : 0x4b800000) && !a.lo[8][1] &&
+                word(a,dst,4) == 0x4b000000 && word(a,dst+16) == a.lo[3][0] &&
+                !std::memcmp(&a.page[dst-data+32],&s.page[s.r[6]-data],32),
+                "scalar merge, alias or sticky flags");
+    }
+    auto fault = [run](State input, Run cfg, unsigned steps, unsigned off, unsigned dirty) {
+        compare(run,input,cfg);
+        const auto start = input.pc;
+        const auto stats = run(input,cfg);
+        require(input.retired == steps && input.pc == start+off && input.modified == dirty &&
+                stats.regions == 1 && stats.steps == steps,"mixed vector fault boundary");
+        return input;
+    };
+    auto a = fault(s,{.protect=true},6,64,0x109);
+    require(a.mxcsr == 0x1fa1 && a.flags == s.flags && a.page == s.page &&
+            a.lo[8][0] == word(s,s.r[6]),"fault lost rounded prefix");
+    auto refused = s;
+    refused.mxcsr = 0x9fc0;
+    a = fault(refused,{},3,32,0x101);
+    require(a.mxcsr == refused.mxcsr && a.lo[3][0] == s.lo[3][0] &&
+            !std::memcmp(a.hi[8],s.hi[8],16),"refused scalar changed destination");
+    refused = s;
+    refused.mxcsr = 0x1f84;
+    refused.lo[2][0] = 0x7f800021; // Signaling NaN, quieted by MULSS.
+    a = fault(refused,{},8,72,0x109);
+    require(a.mxcsr == 0x1fa5 && a.flags == s.flags && word(a,s.r[7],4) == 0x7fc00021,
+            "declined compare lost status, store or flags");
+    put(s,s.r[6],0); // (0 + 1) * .5 == .5, so JA falls through to JMP R10.
+    compare(run,s,{});
+    a = s;
+    const auto side = run(a,{});
+    require(side.steps == 11 && a.retired == 11 && a.pc == s.r[10] && a.flags == 0x42 &&
+            a.mxcsr == s.mxcsr && word(a,s.r[7],4) == 0x3f000000,"FP indirect side exit");
+
+    s = seed(15);
+    put(s,s.r[6],0x400000003f800000ull); // 1, 2, 3, 4
+    put(s,s.r[6]+8,0x4080000040400000ull);
+    put(s,s.r[6]+16,std::bit_cast<uint64_t>(1.5));
+    s.lo[6][0] = std::bit_cast<uint64_t>(2.0);
+    a = complete(s,12);
+    require(a.modified == 0x8112 && a.mxcsr == s.mxcsr && a.flags == s.flags &&
+            a.lo[1][0] == 0x4080000040000000ull && a.lo[1][1] == 0x4100000040c00000ull &&
+            !std::memcmp(a.lo[8],a.lo[1],16) && !std::memcmp(a.hi[8],s.hi[8],16) &&
+            a.lo[15][0] == std::bit_cast<uint64_t>(3.0) && a.lo[15][1] == s.lo[6][1] &&
+            !a.hi[15][0] && !a.hi[15][1],"packed or double operand alias");
+    ++s.r[7];
+    a = fault(s,{},10,101,0x8012);
+    require(word(a,s.r[7]+16) == std::bit_cast<uint64_t>(3.0) &&
+            !std::memcmp(a.lo[8],s.lo[8],16),"unaligned reload lost preceding stores");
+    std::memcpy(&s.page[8176],&s.page[s.r[6]-data],16);
+    s.r[6] = data+8176;
+    a = fault(s,{},4,36,0x12);
+    require(a.lo[1][1] == 0x4100000040c00000ull && !std::memcmp(a.lo[15],s.lo[15],16),
+            "out-of-range load clobbered packed prefix");
+}
+
 void scalar_paths() {
     constexpr uint64_t first = 0xaabbccdd3fc00000ull, second = 0x7654321040200000ull;
     for (bool narrow : {false, true}) for (bool redefine : {false, true}) {
@@ -445,6 +536,7 @@ int main() try {
     exercise(selected);
     exercise(granted);
     exercise(offset);
+    for (Runner run : {selected,granted,offset}) mixed_vectors(run);
     offset_paths();
     scalar_paths();
     fixed_reads();
