@@ -6,9 +6,14 @@ namespace ps5::cpu::arm_native {
 struct Machine;
 // Internal register convention for generated blocks only. Every direct
 // edge, resume wrapper and indirect function pointer must agree.
-#if defined(__aarch64__) && defined(__clang__) && __has_attribute(preserve_none)
+#if defined(__aarch64__) && defined(__clang__)
+// Apple Clang 21 with ASan uses a frame-base register across the
+// indirect call that a preserve_none block is allowed to clobber.
+#if __has_attribute(preserve_none) && !__has_feature(address_sanitizer)
 #define PS5_ARM_BLOCK __attribute__((preserve_none))
-#else
+#endif
+#endif
+#ifndef PS5_ARM_BLOCK
 #define PS5_ARM_BLOCK
 #endif
 using Block = void (PS5_ARM_BLOCK *)(Machine&);

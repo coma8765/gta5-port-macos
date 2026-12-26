@@ -16,7 +16,8 @@ void check(bool ok, const char* what) {
 
 int main() try {
     FexMemory memory;
-    std::memcpy(memory.map(code,4096,5), program, sizeof(program));
+    auto* text = memory.map(code,4096,5);
+    std::memcpy(text, program, sizeof(program));
     auto* host = memory.map(data,4096,6);
     std::memcpy(host,&last,8);
     auto word = [&](uint64_t address) {
@@ -140,6 +141,23 @@ int main() try {
     std::memcpy(host+1016,&changed,8);
     check(run(64) == 5 && pc == code+43 && r[0] == 1 && r[2] == 1 &&
           r[4] == stack, "stale return across dispatch");
+    // Even an exact hint requires current executable bytes. Changing
+    // the continuation or removing execute permission invalidates entry.
+    shared(0);
+    text[41] ^= 1;
+    memory.bump_text_epoch();
+    check(!run(64) && dispatch.rejected == 1 && pc == code+16 && r[4] == stack,
+          "changed continuation");
+    text[41] ^= 1;
+    memory.bump_text_epoch();
+    check(run(64) == 26 && pc == code+43, "restored continuation");
+    shared(0);
+    FexMemory blocked;
+    std::memcpy(blocked.map(code,4096,4), program, sizeof(program));
+    check(!dispatch.execute(dispatch.lookup(pc),blocked,r,lo,hi,mxcsr,dirty,flags,pc,64,0,0,cancel) &&
+          dispatch.rejected == 2 && pc == code+16 && r[4] == stack,
+          "non-executable continuation");
+    check(run(64) == 26 && pc == code+43, "executable continuation");
     // Compare a full trace against every reachable split and resume.
     auto frame = [&](uint64_t dst, uint32_t a = 42, uint32_t b = 77) {
         std::memset(host+896, 0, 160);
@@ -185,6 +203,30 @@ int main() try {
     frame(stack+16);
     check(run(16,0,code+81) == 11 && pc == code+81 && r[4] == stack-24 &&
           flags == 0x16, "frame service");
+    // The entry RBP is intentionally invalid. Only the new frame
+    // pointer and SP can authorize the stores in this nested call.
+    auto nested = [&] {
+        frame(0);
+        r[5] = UINT64_MAX;
+        constexpr uint64_t pair = 0x400000003f800000ULL;
+        std::memcpy(lo, &pair, 8);
+        pc = code+160;
+    };
+    for (unsigned cut = 0; cut <= 25; ++cut) {
+        nested();
+        check(run(cut) == cut, "nested cut");
+        if (cut < 25) check(run(25-cut) == 25-cut, "nested resume");
+        check(pc == last && r[4] == stack+8 && r[5] == UINT64_MAX &&
+              word(stack-32) == 0x4000000040400000ULL, "nested result");
+        check(word(stack-48) == code+196 && word(stack-80) == code+81 &&
+              word(stack-8) == UINT64_MAX, "nested spills");
+    }
+    nested();
+    check(run(25,0,code+96) == 13 && pc == code+96 && r[4] == stack-80,
+          "nested service");
+    nested();
+    check(run(25,code+85) == 20 && pc == code+81 && r[4] == stack-72,
+          "nested stop");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());

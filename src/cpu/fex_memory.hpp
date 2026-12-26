@@ -60,6 +60,12 @@ public:
         uint64_t grant{}; // The high bit narrows this grant to reads.
         uint8_t* refill(FexMemory&, uint64_t, unsigned, bool);
     public:
+        // Borrow a previously checked writable range only until the
+        // current engine dispatch returns. All permission changes, GPU
+        // fences and rollbacks run at paused-engine boundaries.
+        template<class Visitor> void borrow_writable(const FexMemory& owner, Visitor visit) const {
+            if (grant == owner.data_epoch) visit(start, size, host);
+        }
         // Borrow only for this operation. access<false> grants reads only.
         template<bool Write>
         [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width) {

@@ -28,11 +28,20 @@ def generate(header, image):
     leaf = bytes.fromhex('c5fa114424f8 c5fa114c24fc c5fa105c24f8 c5fa111f '
                          'c5fa106424fc c5fa116704 c3')
     program = IMAGE.ljust(64, b'\xcc') + caller.ljust(32, b'\xcc') + leaf
-    for j in (64, 76, 85, 96, 129):
+    # A third frame unpacks two dwords from a qword spill, computes
+    # their sum and passes an address derived from the new RBP.
+    outer = bytes.fromhex('55 4889e5 4883ec20 c5f91345f0 c5fa1045f0 c5fa104df4 '
+                          'c5fa58c1 488d75e8')
+    back = 64 - (160 + len(outer) + 5)
+    outer += bytes([0xe8]) + back.to_bytes(4, 'little', signed=True)
+    program = program.ljust(160, b'\xcc') + outer + bytes.fromhex('4883c420 5d c3')
+    for j in (64, 76, 85, 96, 129, 160, 191, 201):
         rows.append(dict(pc=BASE+j, hex=program[j:].hex(), retired=1))
     blocks, spans, observed = inventory(rows, len(rows))
     if not trace(blocks[BASE+64], blocks, continuations(blocks)):
         raise ValueError('frame specialization missing')
+    if not trace(blocks[BASE+160], blocks, continuations(blocks)):
+        raise ValueError('nested frame specialization missing')
     # Segment-dependent, truncated and indexed input pointers are ineligible.
     for load in ('64488b3c24', '8b3c24', '488b3c04'):
         alternate = caller.replace(bytes.fromhex('488b3c24'), bytes.fromhex(load))
@@ -42,6 +51,15 @@ def generate(header, image):
         temp, _, _ = inventory([dict(pc=BASE, hex=raw.hex(), retired=1)], 1)
         if trace(temp[BASE], temp, continuations(temp)):
             raise ValueError('unsound frame input')
+    # Incomplete immutable metadata cannot authorize a return shortcut.
+    gap = [(pc, data) for pc, data in spans if not pc <= BASE+41 < pc+len(data)]
+    try:
+        list(emit(blocks, gap, observed))
+    except ValueError as error:
+        if str(error) != 'unvalidated return continuation':
+            raise
+    else:
+        raise ValueError('accepted missing continuation span')
     output = '\n'.join(emit(blocks, spans, observed))
     assert 'm.predict(' in output and 'm.recall(' in output
     header.write_text(output + '\n')

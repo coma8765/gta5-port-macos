@@ -17,6 +17,9 @@ class Frame:
         self.saved = {}
         self.forwarded = 0
         self.lines = []
+        # Each scalar lane points at an immutable local spill snapshot,
+        # independent of subsequent writes to its original stack slot.
+        self.lanes = {}
         self.flags = ''
 
     def emit(self, line):
@@ -47,6 +50,7 @@ class Frame:
             if x < d+width and d < x+w:
                 del self.saved[x, w]
         self.saved[d, width] = name, origin
+        return name
 
     def load(self, address, width, result):
         ptr = self.access(address, width)
@@ -57,10 +61,17 @@ class Frame:
             self.emit(f'std::memcpy({result}, &{name}, {width});')
             self.forwarded += 1
             return origin
+        # A narrow read wholly inside an intact wider slot needs only
+        # its bytes. It cannot inherit the wider pointer's provenance.
+        for (x, w), (name, _) in self.saved.items():
+            if x <= d and d+width <= x+w:
+                self.emit(f'std::memcpy({result}, reinterpret_cast<const uint8_t*>(&{name}) + {d-x}, {width});')
+                self.forwarded += 1
+                return None
         self.emit(f'std::memcpy({result}, {ptr}, {width});')
         return None
 
-    def step(self, i):
+    def step(self, i, slot_name=None):
         op, args = i.mnemonic, i.operands
         require(i.addr_size == 8 and not any(i.prefix))
 
@@ -77,7 +88,16 @@ class Frame:
             require(src is not None)
             return src[0], src[1]+x.disp
 
-        if op in ('mov', 'vmovss', 'vmovsd'):
+        if op == 'lea':
+            dst, src = args
+            require(dst.size == 8 and src.type == X86_OP_MEM)
+            j = gpr(dst)
+            base, d = address(src)
+            require(base == 4)
+            self.origin[j] = base, d
+            self.emit(f'regs[{j}] = entrySP + {literal(d)};')
+            return
+        if op in ('mov', 'vmovss', 'vmovsd', 'vmovlpd', 'vmovlps'):
             require(len(args) == 2)
             dst, src = args
             if dst.type == src.type == X86_OP_REG:
@@ -105,10 +125,22 @@ class Frame:
                 require(name.startswith('xmm') and 0 <= int(name[3:]) < 16)
                 j = int(name[3:])
                 ptr = f'm.xmm + {16*j}'
+                key = j, width
                 if write:
-                    self.store(addr, width, ptr)
+                    saved = self.lanes.get(key)
+                    name = self.store(addr, width, '&'+saved if saved else ptr)
+                    if name:
+                        self.lanes[key] = name
                 else:
-                    self.load(addr, width, ptr)
+                    saved = self.saved.get((addr[1], width)) if addr[0] == 4 else None
+                    if saved and saved[0] == self.lanes.get(key):
+                        self.forwarded += 1
+                    else:
+                        self.load(addr, width, ptr)
+                    for k in (4, 8):
+                        self.lanes.pop((j, k), None)
+                    if saved:
+                        self.lanes[key] = saved[0]
                     self.emit(f'std::memset({ptr} + {width}, 0, {16-width});')
                     self.emit(f'm.modified |= {1 << j};')
             return
@@ -122,9 +154,9 @@ class Frame:
                 j = gpr(args[0])
                 self.store(slot, 8, f'&regs[{j}]', self.origin[j])
             else:
-                require(args[0].type == X86_OP_IMM)
-                self.emit(f'const uint64_t resume = {literal(i.address+i.size)};')
-                self.store(slot, 8, '&resume')
+                require(slot_name and args[0].type == X86_OP_IMM)
+                self.emit(f'const uint64_t {slot_name} = {literal(i.address+i.size)};')
+                self.store(slot, 8, '&'+slot_name)
             self.origin[4] = slot  # PUSH RSP saves the pre-decrement value.
             self.emit('regs[4] -= 8;')
         elif op == 'pop':
@@ -145,16 +177,51 @@ class Frame:
         else:
             raise Unsupported()
 
-    def block(self, seq, index, shortcuts):
+    def prefix(self, seq):
+        # An outer call may prepare its arguments with scalar arithmetic.
+        # Keep each dynamic pointer read in place: it may alias the frame.
+        # A dereference must consume the immediately preceding load and
+        # overwrite its own base, so it cannot split an existing RAM group.
+        pointer = None
+        for j, (i, body, _, _) in enumerate(seq[:-1]):
+            op, args = i.mnemonic, i.operands
+            next_pointer = None
+            if op == 'mov' and args[0].type == X86_OP_REG and args[1].type == X86_OP_MEM and (
+                    i.reg_name(args[1].mem.base) == 'rip' or args[1].mem.base == pointer):
+                mem = args[1].mem
+                require(not mem.index and not mem.segment and args[0].size == 8)
+                require(i.reg_name(mem.base) == 'rip' or mem.base == args[0].reg)
+                next_pointer = args[0].reg
+                self.origin[REG[i.reg_name(next_pointer)]] = None
+            elif op in ('vaddss', 'vsubss', 'vmulss', 'vdivss'):
+                require(all(a.type == X86_OP_REG for a in args))
+                self.lanes.clear()
+            else:
+                self.step(i)
+                pointer = None
+                continue
+            pointer = next_pointer
+            fail = f'{{ {self.flags}return m.refuse({literal(i.address)}, m.left - {j}); }}'
+            self.emit('{')
+            for line in body:
+                self.emit('  '+line.replace('return;', fail))
+            self.emit('}')
+
+    def block(self, seq, index, shortcuts, outer=None):
         start, last = seq[0][0].address, seq[-1][0]
         size = last.address+last.size-start
         self.emit(f'if (!m.enter({literal(start)}, {size}, {len(seq)})) {{ {self.flags}return; }}')
-        if not index:
+        # -1 is the optional outer caller. 0, 1 and 2 are the wrapper,
+        # leaf and wrapper continuation respectively.
+        if index == (-1 if outer else 0):
             self.emit('if (m.links) ++m.links->frames;')
-        for i, *_ in seq[:-1]:
-            self.step(i)
-        if not index:
-            self.step(last)
+        if index == -1:
+            self.prefix(seq)
+        else:
+            for i, *_ in seq[:-1]:
+                self.step(i)
+        if index <= 0:
+            self.step(last, 'outer' if index == -1 else 'resume')
             self.emit(f'm.commit({literal(seq[-1][2][0])}, m.left - {len(seq)});')
             return
         # A later external store can overwrite either return slot.
@@ -174,7 +241,7 @@ class Frame:
         else:
             if self.flags:
                 self.emit('  '+self.flags.rstrip())
-            options = shortcuts.get(last.address, ())
+            options = (outer,) if outer else shortcuts.get(last.address, ())
             if len(options) <= 4:
                 for pc in sorted(options):
                     self.emit(f'  if (target == {literal(pc)}) {{ [[clang::musttail]] return b{pc}(m); }}')
@@ -200,16 +267,33 @@ def trace(seq, blocks, shortcuts):
     last, _, edges, _ = seq[-1]
     if last.mnemonic != 'call' or len(edges) != 2:
         return []
-    parts = [seq, *(blocks.get(e) for e in edges)]
-    if any(not s or len(s) > 16 or s[-1][0].mnemonic != 'ret' for s in parts[1:]):
+    # Fuse at most one outer caller. Its continuation may branch or
+    # call again: re-enter the ordinary block only on the exact RET.
+    outer = None
+    inner = blocks.get(edges[0])
+    parts = [seq]
+    if inner and inner[-1][0].mnemonic == 'call':
+        if edges[1] not in blocks or len(seq) > 20:
+            return []
+        outer = edges[1]
+        edges = inner[-1][2]
+        if len(edges) != 2:
+            return []
+        parts.append(inner)
+    parts.extend(blocks.get(e) for e in edges)
+    if any(not s or len(s) > 16 or s[-1][0].mnemonic != 'ret' for s in parts[-2:]):
         return []
     count = sum(map(len, parts))
-    if count > 32:
+    if count > (48 if outer else 32):
         return []
     frame = Frame()
     try:
-        for index, part in enumerate(parts):
-            frame.block(part, index, shortcuts)
+        for index, part in enumerate(parts, -1 if outer else 0):
+            frame.block(part, index, shortcuts, outer)
+        if outer:
+            # Require a single, statically-derived stack grant for the
+            # larger specialization to repay the additional code size.
+            require(len(frame.grants) == 1 and frame.forwarded >= 4)
         return frame.render(count)
     except Unsupported:
         return []

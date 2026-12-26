@@ -71,6 +71,30 @@ int main() try {
     check(run(3) == 0 && pc == code+3*32, "unmapped tail");
     r[5] = UINT64_MAX-3;
     check(run(3) == 0, "wrap");
+
+    // Hot grant must come from one writable allocation only. The two
+    // base registers may alias, point elsewhere, or wrap independently.
+    r[4] = r[5] = data+8192-8;
+    r[0] = 4321;
+    check(run(8) == 2 && r[1] == r[0], "last stack slot");
+    for (uint64_t invalid : {data-1, data+8192-7, UINT64_MAX-2, uint64_t{1}<<47, code}) {
+        r[1] = 99;
+        r[5] = invalid;
+        check(run(8) == 1 && r[1] == 99 && pc == code+8*32+4, "stack reload bounds");
+    }
+    r[5] = r[4];
+    memory.protect(data+4096,4096,4);
+    r[0] = 0;
+    check(run(9) == 1 && r[0] == 4321 && pc == code+9*32+4, "read-only stack");
+    memory.protect(data+4096,4096,6);
+    check(run(8) == 2, "new stack grant");
+    memory.fence_gpu_pages(std::array{GpuWriteRange{data+8191,1}});
+    check(run(8) == 0 && run(9) == 0, "stack GPU revocation");
+    memory.release_gpu_pages();
+    check(run(8) == 2, "released stack");
+    memory.discard_unpublished(data,8192);
+    memory.map(data,8192,5);
+    check(run(8) == 0 && run(9) == 0, "stack remapped as executable");
 } catch (const std::exception& e) {
     std::fprintf(stderr, "native_spans %s\n",e.what());
     return 1;

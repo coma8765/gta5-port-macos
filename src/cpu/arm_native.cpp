@@ -72,6 +72,33 @@ struct Machine {
     uint8_t* ram(uint64_t addr, unsigned size) const {
         return windows[(addr >> 16) & 7].access<Write>(memory, addr, size);
     }
+    // Borrow one RW extent per base register, scoped to this Machine.
+    // Use separate slots because RBP need not point into the stack.
+    // Neither survives a service or protection change. Treat both as
+    // untrusted, including when used as general-purpose data pointers.
+    struct {
+        uint64_t start{}, size{};
+        uint8_t* host{};
+    } stack[2]{};
+    template<bool Write, bool BP>
+    [[gnu::noinline]] uint8_t* stack_miss(uint64_t addr, unsigned size) {
+        auto& window = windows[(addr >> 16) & 7];
+        auto* p = window.access<Write>(memory, addr, size);
+        if (p) window.borrow_writable(memory, [&](uint64_t base, uint64_t bytes, uint8_t* host) {
+            stack[BP] = {base, bytes, host};
+        });
+        return p;
+    }
+    template<bool Write, bool BP>
+    uint8_t* stack_ram(uint64_t addr, unsigned size) {
+        // Unsigned bounds cover wraparound and partial end accesses.
+        // The empty initial grant cannot authorize any byte.
+        const auto& slot = stack[BP];
+        const auto offset = addr - slot.start;
+        if (size && size <= slot.size && offset <= slot.size - size)
+            return slot.host + offset;
+        return stack_miss<Write, BP>(addr, size);
+    }
     // A proof covers a single block and one host allocation. It cannot
     // outlive a service or permission change. Keep the guest address for
     // architectural alignment tests, including on the direct path.

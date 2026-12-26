@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+from bisect import bisect_right
 from pathlib import Path
 
 from fex_regions_aot import (decoder, REG, LIMIT, literal, Unsupported, require,
@@ -135,7 +136,7 @@ def continuations(blocks):
     return targets
 
 
-def fuse(seq):
+def fuse(seq, stack_singles=False):
     """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
     # Track ordinary PUSH/POP changes algebraically. Close a group on
     # any explicit register use (even a read) or implicit clobber. REG
@@ -177,23 +178,47 @@ def fuse(seq):
             changed.discard(4)
         for reg in changed:
             active.pop(reg, None)
-    return [g for g in groups if len(g['uses']) >= 2]
+    return [g for g in groups if len(g['uses']) >= 2 or (stack_singles and g['base'] in (4, 5))]
 
 
 def bind(seq, resume):
     guards, operands = {}, {}
-    for g in fuse(seq):
+    for g in fuse(seq, stack_singles=True):
         j, disp, pos, _ = g['uses'][0]
         name = f'window{j}'
         lo, reg, write = g['start'], g['base'], int(g['write'])
         # Guest arithmetic is modulo 2^64. A successful full-width RAM
         # check proves each nonnegative offset fits in that same object.
         addr = f'regs[{reg}] + {literal(disp + lo - pos)}'
-        guards[j] = name, f"m.ram<{write}>({addr}, {g['end'] - lo})"
+        ram = f'stack_ram<{write}, {int(reg == 5)}>' if reg in (4, 5) else f'ram<{write}>'
+        guards[j] = name, f"m.{ram}({addr}, {g['end'] - lo})"
         for k, d, p, width in g['uses']:
             addr = f'regs[{reg}] + {literal(d)}'
             operands[k] = f'm.operand<{resume}>({addr}, {name}, {p-lo}, {width}, {write})'
     return guards, operands
+
+
+def verified_ret(slot, options, refusal, remaining):
+    """RET to a compiled continuation in this validated immutable epoch."""
+    # Only inventory-produced block entries can be predicted. The ordinary
+    # slot read is authoritative, including a pivot or a changed target.
+    yield f'uint64_t target; if (!m.read({slot}, 8, target)) {refusal}'
+    if len(options) > 4:
+        yield 'if (auto next = m.recall(regs[4], target)) {'
+        yield f'  regs[4] += 8; m.commit(target, {remaining});'
+        yield '  [[clang::musttail]] return next(m);'
+        yield '}'
+    else:
+        for pc in sorted(options):
+            yield f'if (target == {literal(pc)}) {{'
+            yield f'  regs[4] += 8; m.commit(target, {remaining});'
+            yield f'  [[clang::musttail]] return b{pc}(m);'
+            yield '}'
+    # Without an exact match, require the ordinary canonical address and
+    # executable mapping before committing anything, including RSP.
+    yield f'if (!target || target >= (1ULL << 47) || !m.memory.text(target)) {refusal}'
+    yield f'regs[4] += 8; m.commit(target, {remaining});'
+    yield 'return;'
 
 
 def emit(blocks, spans, observed):
@@ -213,6 +238,14 @@ def emit(blocks, spans, observed):
         return 'return;'
 
     shortcuts = continuations(blocks)
+    # Dispatcher::validate checks these executable spans byte-for-byte.
+    # Every shortcut must be covered by that proof, including the target
+    # placed in a host hint by a direct CALL. No hint crosses a dispatch.
+    starts = [pc for pc, _ in spans]
+    for pc in {pc for options in shortcuts.values() for pc in options}:
+        index = bisect_right(starts, pc) - 1
+        if index < 0 or not 0 < pc < LIMIT or pc - starts[index] >= len(spans[index][1]):
+            raise ValueError('unvalidated return continuation')
     # More than four candidates would otherwise miss the direct ladder.
     predicted = {ret for options in shortcuts.values() if len(options) > 4 for ret in options}
     entrypoints = {}
@@ -282,6 +315,13 @@ def emit(blocks, spans, observed):
                 yield f'      {name} = {probe};'
                 yield f'      if (!{name}) {exit_at}'
                 yield '    }'
+            options = shortcuts.get(i.address)
+            if options:
+                slot = operands.get(j, 'regs[4]')
+                for line in verified_ret(slot, options, exit_at, f'budget - {j+1}'):
+                    yield '    '+line
+                yield '  }'
+                continue
             if j in operands:
                 body, _, _ = lower(i, operands[j])
             for line in body:
@@ -290,14 +330,6 @@ def emit(blocks, spans, observed):
                 yield '    '+line.replace('m.r[', 'regs[').replace('return;', exit_at)
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'
-                options = shortcuts.get(i.address, ())
-                if len(options) > 4:
-                    # RET has already read the actual stack slot, checked the
-                    # executable target and advanced RSP. A miss uses lookup.
-                    yield '    if (auto next = m.recall(regs[4] - 8, target)) { [[clang::musttail]] return next(m); }'
-                else:
-                    for target in sorted(options):
-                        yield f'    if (target == {literal(target)}) {{ {go(target)} }}'
                 yield '    return;'
             elif cc is not None:
                 yield f'    if (m.cond({cc})) {{ m.commit({literal(edges[0])}, budget - {j+1}); {go(edges[0])} }}'
