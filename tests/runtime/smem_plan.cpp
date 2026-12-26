@@ -159,24 +159,59 @@ Plan reduced(const SubmissionCapture& capture, bool roots_only = false) {
     for (auto& r : capture.resources) memory.push_back({r.address, r.bytes});
     const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
                                                      capture.commands.address, FramePolicy::generic);
-    ProgramCopies copies;
     Plan expected;
     try {
         expected = roots_only ? roots(capture, frame) : plan(capture, frame);
     } catch (const Error& baseline) {
-        try {
-            (void)plan_borrowed(capture, frame, roots_only, copies);
-            throw std::runtime_error("borrowed planner accepted invalid capture");
-        } catch (const Error& actual) {
-            check(std::string_view(actual.reason) == baseline.reason && actual.offset == baseline.offset &&
-                  actual.address == baseline.address && actual.bytes == baseline.bytes,
-                  "borrowed planner changed error");
+        for (bool reuse : {false, true}) {
+            ProgramCopies copies;
+            try {
+                (void)plan_borrowed(capture, frame, roots_only, copies, reuse);
+                throw std::runtime_error("borrowed planner accepted invalid capture");
+            } catch (const Error& actual) {
+                check(std::string_view(actual.reason) == baseline.reason && actual.offset == baseline.offset &&
+                      actual.address == baseline.address && actual.bytes == baseline.bytes,
+                      "borrowed planner changed error");
+            }
         }
         throw;
     }
+    ProgramCopies copies, reused;
     check(plan_borrowed(capture, frame, roots_only, copies) == expected, "borrowed plan mismatch");
+    check(plan_borrowed(capture, frame, roots_only, reused, true) == expected, "scratch plan mismatch");
     check(copies.avoided && copies.bytes >= copies.avoided * 8, "missing shader copy accounting");
+    check(reused.avoided == copies.avoided && reused.bytes == copies.bytes, "scratch changed copy accounting");
     return expected;
+}
+
+void multiple_draws() {
+    auto c = mixed_sequence::fixture(false, 1, false, true);
+    const auto expected = reduced(c);
+    const auto direct = reduced(c, true);
+    Word ordinal = 1;
+    auto append = [&](std::initializer_list<Word> shader) {
+        const Address pc = 0x500000000ULL + 0x20000 * ++ordinal;
+        mixed_sequence::program(c, pc, shader);
+        mixed_sequence::draw(c, ordinal, pc, 0, 1);
+        c.commands.words.insert(c.commands.words.end()-3, {0xc0017600, 0x0b, 0});
+        return pc;
+    };
+    // Word 1 switches from literal to reachable instruction and back.
+    // Reaching the same offsets in successive draws must restart the walk.
+    constexpr Word nop = 0xbf800000, literal = 0xbe8803ff;
+    append({literal, 0, endpgm});
+    append({0xbf840001, nop, nop, nop, endpgm});
+    const auto last = append({literal, 0, endpgm});
+    check(reduced(c) == expected && reduced(c, true) == direct, "stale draw state");
+    auto replace = [&](const std::array<Word, 4>& program) {
+        auto& bytes = mixed_sequence::resource(c, last).bytes;
+        check(bytes.size() == sizeof(program), "wrong scratch fixture size");
+        std::memcpy(bytes.data(), program.data(), bytes.size());
+    };
+    replace({0xbf840001, literal, 0, endpgm});
+    reject([&] { reduced(c); }, "planner_branch_target");
+    replace({0xbf82ffff, nop, nop, endpgm});
+    reject([&] { reduced(c, true); }, "missing_fragment_end");
 }
 
 void dependent_loads() {
@@ -248,6 +283,7 @@ int main() try {
     pending_writes();
     assembled_shaders();
     draw();
+    multiple_draws();
     dependent_loads();
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';
