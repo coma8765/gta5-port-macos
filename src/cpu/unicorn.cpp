@@ -278,6 +278,9 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
     FexMemory* shared_memory{};
 protected:
     bool checked_gpu_pages{};
+#ifdef PS5_ARM_NATIVE_HEADER
+    bool use_hosts{};
+#endif
     FexExecutor* executor{};
     FexExecutor* lazy{};
     bool reenter{}, mixed_loop{}, single_fallback{}, time_fallback{true};
@@ -1094,8 +1097,21 @@ public:
 
     void read(uint64_t address, std::span<uint8_t> bytes) override {
         synchronize(address, bytes.size());
-        if (!bytes.empty() && !checked.read_cached_text(address, bytes))
-            check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
+        if (bytes.empty() || checked.read_cached_text(address, bytes)) return;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        // Resolve only after synchronization. Host reads, even of a virtual
+        // ticket, must observe publication or the sticky retirement failure.
+        // A full-width hit is one readable uc_mem_map_ptr backing. A tail,
+        // an allocation crossing or a privileged read can still need Unicorn.
+        constexpr uint64_t limit = uint64_t{1} << 47;
+        if (use_hosts && address < limit && bytes.size() <= limit - address) {
+            if (const auto* src = shared_memory->lookup(address, bytes.size(), 4)) {
+                std::memmove(bytes.data(), src, bytes.size());
+                return;
+            }
+        }
+#endif
+        check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
     }
 
     unsigned create(Registers regs) override {
@@ -1691,7 +1707,6 @@ class FexEngine final : private Backing, public CheckedEngine
 {
     FexExecutor native;
 #ifdef PS5_ARM_NATIVE_HEADER
-    bool use_hosts{};
     bool paused_at_service{};
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;

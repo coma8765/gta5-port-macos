@@ -1,5 +1,6 @@
 #include "runtime/direct_service_calls.hpp"
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +10,73 @@ using namespace ps5;
 namespace {
 void check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(what);
+}
+
+void shared_reads(bool enabled) {
+    using cpu::CopyResult;
+    using Word = std::array<uint8_t,8>;
+    setenv("PS5_EXPERIMENT_ARM_NATIVE", enabled ? "1" : "0", 1);
+    auto engine = cpu::fexcore();
+    cpu::enable_native_instruction_guard(*engine);
+    constexpr uint64_t data = 0x744000, split = data+16384, adjacent = split+16384;
+    constexpr uint64_t tail = adjacent+4096, code = tail+8192, hidden = code+4096;
+    auto& memory = engine->memory();
+    engine->map(data,32768,6);
+    engine->map(adjacent,4096,6);
+    engine->map_tail(tail,11);
+    engine->map(code,4096,5);
+    engine->map(hidden,4096,1);
+    std::array<uint8_t,32768> source{}, copy{};
+    for (size_t i = 0; i < source.size(); ++i) source[i] = uint8_t(i*31 + i/4096);
+    engine->write(data,source);
+    engine->protect_data(data,16384,6);
+    engine->protect_data(split,16384,4);
+    check(memory.read(data,copy) == CopyResult::ok && copy == source,"mixed full read");
+    check(memory.write(split,Word{}) == CopyResult::protected_access,"read granted write");
+    auto get = [&](uint64_t at) {
+        Word bytes{};
+        check(memory.read(at,bytes) == CopyResult::ok,"checked host read");
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    auto put = [&](uint64_t at, uint64_t value) {
+        engine->write(at,std::bit_cast<Word>(value));
+    };
+    for (auto at : {data+4093,split-3,adjacent-3,tail-3,tail+3,code+4096-8}) {
+        put(at,1);
+        check(get(at) == 1,"shared or fallback read");
+        put(at,2);
+        check(get(at) == 2,"stale shared read");
+    }
+    const Word sentinel{3,4,5,6,7,8,9,10};
+    auto bytes = sentinel;
+    check(memory.read(tail+4,bytes) == CopyResult::unmapped && bytes == sentinel,"tail overrun");
+    check(memory.read(UINT64_MAX-3,bytes) == CopyResult::overflow && bytes == sentinel,"wrapped read");
+    check(memory.read(UINT64_MAX,{}) == CopyResult::ok,"empty read");
+    put(hidden,42);
+    check(memory.read(hidden,bytes) == CopyResult::protected_access && bytes == sentinel,"execute only");
+    engine->read(hidden,bytes);
+    check(std::bit_cast<uint64_t>(bytes) == 42,"privileged fallback");
+
+    // A guest poll may observe a provisional value. A host read must
+    // retire exactly once, restoring the old word before the callback.
+    constexpr uint64_t ticket = data+128;
+    engine->write(code,std::array<uint8_t,4>{0x48,0x8b,7,0xcc}); // mov rax,[rdi]; int3
+    const auto thread = engine->create({.rip=code,.rdi=ticket});
+    put(ticket,11);
+    check(get(ticket) == 11,"ticket warmup");
+    unsigned joins = 0;
+    const cpu::GpuWriteRange fence{ticket,8,12};
+    check(engine->defer_gpu_writes({&fence,1},[&] {
+        ++joins;
+        check(get(ticket) == 11,"provisional value inside callback");
+        put(ticket,13);
+    }),"virtual fence");
+    const auto poll = engine->run(thread,64,std::chrono::steady_clock::now()+std::chrono::seconds(3));
+    check(poll.reason == cpu::Reason::service && poll.state.rax == 12 && !joins,"guest ticket poll");
+    (void)get(ticket+8);
+    check(!joins && get(ticket) == 13 && joins == 1,"host ticket publication");
+    engine->finish_gpu_writes();
+    check(joins == 1,"duplicate retirement");
 }
 
 void guards(bool enabled) {
@@ -189,6 +257,8 @@ void test(bool enabled) {
 }
 
 int main() try {
+    shared_reads(false);
+    shared_reads(true);
     test(false);
     test(true);
     guards(false);
