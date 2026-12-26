@@ -6,6 +6,75 @@
 using namespace ps5::gpu;
 
 namespace {
+struct Launch {
+    std::vector<Word> groups{8,8,8}, local{256,1,1}, host{128,1,1};
+    Word control = 0x41, multiplier = 1, subgroup = 32;
+    bool full = false, limited = false;
+    GridStep grid;
+
+    explicit Launch(std::array<Word,3> threads = {256,1,1}) {
+        const std::array<Word,10> commands{0xc0037600,0x207,threads[0],threads[1],threads[2],
+            0xc0031500,8,8,8,0x41};
+        auto queue = CommandReducer{}.reduce_indexed({commands,{}},0x10000);
+        grid = std::get<GridStep>(queue.steps.at(0));
+        local.assign(threads.begin(),threads.end());
+    }
+
+    IndexedGridLaunch plan() const {
+        return indexed_grid_launch(grid,groups,local,host,control,multiplier,subgroup,full,limited);
+    }
+};
+
+void launches() {
+    const auto wide = Launch{}.plan();
+    if (wide.threads_x != 128 || !wide.fits(32,128,128) || wide.fits(64,128,128) ||
+        wide.fits(32,127,1024) || wide.fits(32,1024,127))
+        throw std::runtime_error("invalid indexed launch limits");
+    for (auto shape : {std::array<Word,3>{64,1,1},{8,8,1},{4,4,4}}) {
+        Launch single(shape);
+        single.host[0] = 32;
+        const auto plan = single.plan();
+        if (plan.threads_x != 32 || !plan.fits(32,32,32))
+            throw std::runtime_error("single wave launch changed");
+    }
+    auto reject = [](const Launch& request,std::string_view why) {
+        try { (void)request.plan(); }
+        catch (const Error& e) {
+            if (why == e.reason && e.offset == 5) return;
+        }
+        throw std::runtime_error("indexed grid launch rejection mismatch");
+    };
+    auto bad = [&](auto change,std::string_view why = "indexed_grid_identity") {
+        Launch request;
+        change(request);
+        reject(request,why);
+    };
+    bad([](auto& r) { r.control = r.grid.control = 0x8041; });
+    bad([](auto& r) { r.control = r.grid.control = 0x61; });
+    bad([](auto& r) { r.control = 0x43; });
+    bad([](auto& r) { r.groups[1]++; });
+    bad([](auto& r) { r.multiplier = 2; });
+    bad([](auto& r) { r.subgroup = 64; });
+    bad([](auto& r) { r.full = true; });
+    bad([](auto& r) { r.limited = true; });
+    constexpr auto shape = "unsupported_grid_local_size";
+    bad([](auto& r) { r.host = {32,1,1}; },shape);
+    bad([](auto& r) { r.host = {64,2,1}; },shape);
+    bad([](auto& r) { r.host.pop_back(); },shape);
+    bad([](auto& r) { r.local = {64,1,1}; r.host[0]=32; },shape);
+    bad([](auto& r) { r.local.push_back(1); },shape);
+    reject(Launch({16,16,1}),shape);
+    reject(Launch({128,1,1}),shape);
+    reject(Launch({0,1,1}),shape);
+    Launch cap;
+    cap.groups[0] = cap.grid.x = 4096;
+    (void)cap.plan();
+    cap.groups[0] = ++cap.grid.x;
+    reject(cap,"unsupported_grid_size");
+    bad([](auto& r) { r.groups[2] = r.grid.z = 0; },"unsupported_grid_size");
+    bad([](auto& r) { r.groups[0] = r.grid.x = UINT32_MAX; },"unsupported_grid_size");
+}
+
 void conflict(IndexedGridHazards& history, const IndexedComputeBuffers& next,
               std::optional<IndexedComputeImage> image = {}) {
     try { history.validate(next,image,37); }
@@ -24,6 +93,7 @@ IndexedComputeBuffers access(BufferRange r, bool read, bool write) {
 }
 
 int main() {
+    launches();
     IndexedGridHazards history;
     const auto read = access({0x20000,32},true,false);
     const auto write = access({0x20000,32},false,true);

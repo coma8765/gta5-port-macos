@@ -3,6 +3,7 @@
 namespace {
 struct GridArtifacts {
     StageInput input;
+    IndexedGridLaunch launch;
     std::vector<uint8_t> msl;
     NSDictionary* abi;
     std::vector<bool> active;
@@ -43,29 +44,18 @@ GridArtifacts load_grid_artifacts(const SubmissionCapture& capture, NSString* ha
     const auto dispatch = object(fields[@"dispatch"]);
     if (a.input.queue != capture.queue_id || a.input.sequence != capture.sequence ||
         a.input.offset != grid.offset || program.entry != m.guest_entry || m.physical_addresses ||
-        m.runtime_abi != 14 || m.runtime_image_count || m.push_offset || grid.control != 0x41 ||
-        word(dispatch[@"control"]) != grid.control || word(dispatch[@"group_multiplier"]) != 1 ||
-        word(dispatch[@"host_subgroup_size"]) != 32 || boolean(dispatch[@"full_subgroups"]) ||
-        boolean(dispatch[@"thread_limit"]) || ![@"compute_main" isEqual:a.abi[@"entry_point"]] ||
-        words(dispatch[@"groups"]) != std::vector<Word>{grid.x,grid.y,grid.z})
+        m.runtime_abi != 14 || m.runtime_image_count || m.push_offset ||
+        ![@"compute_main" isEqual:a.abi[@"entry_point"]])
         fail("indexed_grid_identity");
+    a.launch = indexed_grid_launch(grid,words(dispatch[@"groups"]),words(dispatch[@"local"]),
+        words(a.abi[@"local"]),word(dispatch[@"control"]),word(dispatch[@"group_multiplier"]),
+        word(dispatch[@"host_subgroup_size"]),boolean(dispatch[@"full_subgroups"]),
+        boolean(dispatch[@"thread_limit"]));
     auto reg = [&](Word index) {
         auto value = register_value(grid.registers,index);
         if (!value) fail("missing_indexed_compute_user");
         return *value;
     };
-    const auto local = words(dispatch[@"local"]);
-    if (local.size()!=3 || words(a.abi[@"local"]) != std::vector<Word>{32,1,1})
-        fail("unsupported_grid_local_size");
-    // Initial contract: one wave64, two guest lanes per host thread.
-    Word threads = 1;
-    for (Word i=0; i<3; ++i) {
-        if (!local[i] || local[i] > 64/threads || local[i] != (reg(0x2e07+i)&0xffff))
-            fail("unsupported_grid_local_size");
-        threads *= local[i];
-    }
-    if (threads != 64 || !grid.x || !grid.y || !grid.z ||
-        uint64_t(grid.x)*grid.y > (1u<<20)/grid.z) fail("unsupported_grid_size");
     const Word count = (reg(0x2e13)>>1)&31;
     if (m.shader_data_user_words.size()!=count || m.memory_offset_dword!=count ||
         m.shader_data_dwords < count || m.shader_data_dwords > a.push.size() ||
@@ -199,7 +189,8 @@ id<MTLComputePipelineState> grid_pipeline(id<MTLDevice> device, const GridArtifa
     auto fn = [library newFunctionWithName:@"compute_main" constantValues:constants error:nil];
     if (!fn || fn.functionType != MTLFunctionTypeKernel) fail("indexed_grid_specialization");
     auto pipeline = [device newComputePipelineStateWithFunction:fn error:nil];
-    if (!pipeline || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 32)
+    if (!pipeline || !a.launch.fits(pipeline.threadExecutionWidth,
+            pipeline.maxTotalThreadsPerThreadgroup,device.maxThreadsPerThreadgroup.width))
         fail("unsupported_grid_pipeline");
     return pipeline;
 }
@@ -346,7 +337,7 @@ std::vector<Resource> dispatch_grid(const GridArtifacts& a, const GridStep& grid
     if (texture) [encoder setTexture:texture atIndex:0];
     for (size_t i=0;i<textures.size();++i) if (textures[i]) [encoder setTexture:textures[i] atIndex:i];
     for (size_t i=0;i<samplers.size();++i) if (samplers[i]) [encoder setSamplerState:samplers[i] atIndex:i];
-    [encoder dispatchThreadgroups:MTLSizeMake(grid.x,grid.y,grid.z) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [encoder dispatchThreadgroups:MTLSizeMake(grid.x,grid.y,grid.z) threadsPerThreadgroup:MTLSizeMake(a.launch.threads_x,1,1)];
     [encoder endEncoding];
     [commands commit];
     [commands waitUntilCompleted];
