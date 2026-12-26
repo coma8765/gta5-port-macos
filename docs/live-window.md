@@ -351,3 +351,21 @@ the descriptor failure reason and prevents live continuation, even if
 legacy diagnostic enrichment succeeds. Offline inputs cannot authorize
 guest reads. Scope qualification to the programs and frames actually
 validated. Passing the synthetic controls alone does not establish gameplay.
+
+## Interactive crash checkpoints
+
+Window launches with a fresh shader request directory record guest controller
+samples in `requests/window.pad` under the session directory. The guest thread
+flushes a complete line on each successful frame retirement. A process crash
+can leave a partial last line, which replay ignores. Keep the session private.
+
+To replay through the last complete frame, use the same build, game image and
+settings and set `PS5_WINDOW_REPLAY` to the previous file's absolute path
+for one launch. The new session writes a separate journal. Live controls take
+over after the recorded samples. A mismatch in guest poll count stops replay.
+Timing and external state can still cause divergence. This replays from startup
+and does not serialize CPU, GPU or save-file state.
+
+For an orderly service failure, inspect `guest.json` in the same directory.
+A failed single NGS2 voice run includes `service_checkpoint.voice_command`
+when its 16-byte record is readable.

@@ -306,7 +306,11 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
         const auto& callers = checkpoint->caller_returns;
         std::cout << R"(,"service_checkpoint":{"preceding_submission":)" << checkpoint->preceding_submission
                   << R"(,"caller_returns":[)" << callers[0] << ',' << callers[1] << ',' << callers[2]
-                  << ',' << callers[3] << R"(],"save_mount_mode":)" << number(checkpoint->save_mount_mode) << '}';
+                  << ',' << callers[3] << R"(],"save_mount_mode":)" << number(checkpoint->save_mount_mode);
+        if (const auto& command = checkpoint->voice_command)
+            std::cout << R"(,"voice_command":[)" << (*command)[0] << ',' << (*command)[1]
+                      << ',' << (*command)[2] << ',' << (*command)[3] << ']';
+        std::cout << '}';
     }
     if (const auto& mount = r.continuing_save_mount_result)
         std::cout << R"(,"continuing_save_mount":{"mode":)" << (*mount)[0]

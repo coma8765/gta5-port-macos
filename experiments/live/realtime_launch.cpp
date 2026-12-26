@@ -6,6 +6,7 @@
 #include "realtime.hpp"
 #include "menu_trace.hpp"
 #include "window_export.hpp"
+#include "window_checkpoint.hpp"
 #include "window_shader_store.hpp"
 #include "shader_projection.hpp"
 #include "shader_queue.hpp"
@@ -381,6 +382,7 @@ bool sample_frame(gpu::Word sequence) {
 }
 
 struct RunTiming {
+    std::shared_ptr<WindowCheckpoint> checkpoint;
 #ifdef PS5_ARM_PC_SAMPLE
     std::optional<ArmPcSample> pc_sample;
 #endif
@@ -398,6 +400,7 @@ struct RunTiming {
     std::stop_token pending_stop;
 
     void retired(const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba, const Result& result) {
+        if (checkpoint) checkpoint->retire(timing.sequence);
         if (trace) trace->pixels(timing.sequence, rgba);
         if (!sample_directory.empty() && sample_frame(timing.sequence)) {
             const auto path = sample_directory / (std::to_string(timing.sequence) + ".rgba");
@@ -541,6 +544,11 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         limits.pad_input = [input] { return input->sample_pad(); };
     }
     if (!requests.empty()) gpu::create_shader_requests(requests);
+    if (options.window && limits.pad_input && !requests.empty()) {
+        auto journal = timing->checkpoint = std::make_shared<WindowCheckpoint>(
+            requests / "window.pad", std::getenv("PS5_WINDOW_REPLAY"));
+        limits.pad_input = [journal, input = limits.pad_input] { return journal->sample(input()); };
+    }
     RealtimePrepare prepare;
     if (options.prepare_shaders)
         prepare = [renderer](const RealtimeSubmission& input, auto stop) { renderer->prepare(input, stop); };
@@ -559,6 +567,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         try {
             if (!result.submission_for_file()) throw std::runtime_error("realtime_missing_submission");
             const auto seq = result.submission_for_file()->sequence;
+            if (timing->checkpoint) timing->checkpoint->submit(seq);
             // The menu controls input for the next guest slice. Interactive
             // decisions and the frame limit must be resolved synchronously.
             // The initial export can require a full storage proof. Finish
