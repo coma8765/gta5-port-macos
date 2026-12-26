@@ -3552,6 +3552,60 @@ std::vector<uint8_t> copy_kernel(bool scalar) {
     return body;
 }
 
+void scoped_vector_compaction() {
+    constexpr size_t iterations = 9, start = 39, size = iterations*128;
+    constexpr uint64_t cursor = source+start+64;
+    std::array<uint8_t,size+96> initial{};
+    for (size_t i=0; i<initial.size(); ++i) initial[i] = uint8_t(i*37 + i/17);
+    auto execute = [&](bool scoped, uint64_t budget, uint64_t stop) {
+        auto cpu = program({
+            // Load four vectors from RSI-64 through RSI+63 before any overlapping store.
+            0xc5,0xfc,0x10,0x46,0xc0, 0xc5,0xfc,0x10,0x4e,0xe0,
+            0xc5,0xfc,0x10,0x16,      0xc5,0xfc,0x10,0x5e,0x20,
+            0xc5,0xfc,0x11,0x46,0xb0, 0xc5,0xfc,0x11,0x4e,0xd0,
+            0xc5,0xfc,0x11,0x56,0xf0, 0xc5,0xfc,0x11,0x5e,0x10,
+            0x48,0x83,0xee,0x80, 0x48,0x83,0xc7,0xf8, 0x75,0xcf, // RSI += 128, RDI -= 8, jne -49
+            0x9c,0x58, // pushfq, pop rax
+            0xc5,0xfc,0x11,0x02,      0xc5,0xfc,0x11,0x4a,0x20,
+            0xc5,0xfc,0x11,0x52,0x40, 0xc5,0xfc,0x11,0x5a,0x60, 0xcc
+        });
+        if (scoped) enable_scoped_vector_moves(*cpu);
+        cpu->map(source,page,6);
+        cpu->write(source,initial);
+        const auto id = cpu->create({.rip=code,.rsp=data+page,.rdi=iterations*8,.rsi=cursor,.rdx=data});
+        auto result = run(*cpu,id,budget,stop);
+        auto expected = initial;
+        decltype(initial) actual{};
+        if (stop || budget < 11*iterations) {
+            // Stop after the first store, including after a complete batch.
+            const size_t done = stop ? 0 : budget/11;
+            check(result.reason == (stop ? Reason::stopped : Reason::budget) &&
+                  result.state.rip == code+24 && result.state.rsi == cursor+done*128 &&
+                  result.state.rdi == (iterations-done)*8, "compaction crossed stop or budget");
+            std::copy_n(initial.begin()+start,done*128+32,expected.begin()+start-16);
+            cpu->read(source,actual);
+            check(actual == expected, "compaction wrote past partial iteration");
+            result = run(*cpu,id,256);
+        }
+        const auto& r = result.state;
+        check(result.reason == Reason::service && result.trap_pc == code+70 &&
+              r.rsi == cursor+size && !r.rdi && (r.rax & 0x8d5) == 0x55, "compaction exit state");
+        std::copy_n(initial.begin()+start,size,expected.begin()+start-16);
+        cpu->read(source,actual);
+        check(actual == expected, "compaction data or sentinel");
+        std::array<uint8_t,128> vectors{};
+        cpu->read(data,vectors);
+        check(std::equal(vectors.begin(),vectors.end(),initial.begin()+start+size-128), "compaction final YMMs");
+        return std::tuple{r.rax,r.rsi,r.rdi,actual,vectors};
+    };
+    const auto expected = execute(false,256,0);
+    check(execute(true,256,0) == expected, "compaction disagrees with ordinary execution");
+    for (bool scoped : {false,true})
+        check(execute(scoped,256,code+24) == expected &&
+              execute(scoped,16,0) == expected && execute(scoped,38,0) == expected,
+              "compaction resume disagrees with ordinary execution");
+}
+
 // Emit an original forward-copy kernel with distinct stack offsets. RWX
 // code always takes the scalar path and serves as the reference.
 void forward_loop(uint64_t from, uint64_t to, uint64_t budget, uint64_t stop = 0) {
@@ -4082,6 +4136,7 @@ int main(int argc, char** argv) try {
     rewritten_operand(false);
     rewritten_operand(true);
     byte_runs();
+    scoped_vector_compaction();
     for (unsigned budget : {29, 30, 45, 56, 1024, 2048, 2580, 2581})
         forward_loop(source, source + 3, budget);
     forward_loop(source, source + 512, 3000);

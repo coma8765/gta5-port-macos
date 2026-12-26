@@ -8,6 +8,7 @@
 #include "vex.hpp"
 #include "aes_rounds.hpp"
 #include "forward_copy.hpp"
+#include "vector_move.hpp"
 #include "complement_copy.hpp"
 #include "native_blocks.hpp"
 #include "paeth.hpp"
@@ -294,6 +295,7 @@ private:
     uc_context* resident{};
     bool resident_dispatch{};
     bool scoped_vdivss{};
+    bool scoped_vector_moves{};
 #ifdef PS5_NATIVE_CHECKED_RET
     const bool ret_diagnostics = [] {
         const char* value = std::getenv("PS5_RET_DIAGNOSTICS");
@@ -430,6 +432,12 @@ private:
     // Unicorn's translation-time end address alone misses those stops.
     bool at_stop(uint64_t pc) const {
         return pc && (pc == checkpoint || pc == service_stop);
+    }
+    bool compact_vectors(uc_engine* uc, uint64_t pc) {
+        if (service_stop || retire || gpu_failure || pc%4096 > 4096-vector_move::width ||
+            checkpoint-pc < vector_move::width || (remaining & 1023) < 21) return true;
+        const auto op = checked.immutable_text(uc,pc);
+        return !op || vector_move::batch(uc,checked,op,remaining);
     }
     enum class Correction { none, vex, rounds, paeth, fill, copy, complement };
 
@@ -678,6 +686,8 @@ private:
             return;
         }
         case Correction::vex:
+            if (self.scoped_vector_moves && size == 5 && !self.compact_vectors(uc,pc))
+                return self.halt(Reason::fault,"vector_move_commit_failed");
             const auto step = correct_vex(uc, self.checked, pc, size, self.resident_dispatch, self.scoped_vdivss);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
@@ -1420,6 +1430,8 @@ public:
                 result = UC_ERR_OK;
                 break;
             }
+            if (scoped_vector_moves && !compact_vectors(engine.get(),pc))
+                throw std::runtime_error("vector_move_commit_failed");
             auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
@@ -1471,6 +1483,10 @@ public:
 
     void enable_loop_batching() { batch_complement_copy = true; }
 
+    void enable_scoped_vector_moves() {
+        if (began_execution()) throw std::logic_error("late_scoped_vector_moves");
+        scoped_vector_moves = true;
+    }
     void enable_scoped_vdivss() {
         if (began_execution()) throw std::logic_error("late_scoped_vdivss");
         scoped_vdivss = true;
@@ -1742,6 +1758,10 @@ void enable_loop_batching(Engine& engine) {
 
 void enable_native_instruction_guard(Engine& engine) {
     if (auto* backend = dynamic_cast<CheckedEngine*>(&engine)) backend->enable_native_instruction_guard();
+}
+
+void enable_scoped_vector_moves(Engine& engine) {
+    dynamic_cast<Unicorn&>(engine).enable_scoped_vector_moves();
 }
 
 void enable_scoped_vdivss(Engine& engine) {
