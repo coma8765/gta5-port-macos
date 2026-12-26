@@ -152,6 +152,29 @@ void bgra_srgb() {
         check(data.size() == 4*(64u>>i)*(64u>>i) && data[0] == i+1 && data[3] == i+91);
         if (i<6) check(data[4*(64>>i)] == i+131);
     }
+    auto single = d;
+    single[3] = 0x90500f2e;
+    single[5] = 0x700000;
+    const auto level = indexed_mip_layout(single);
+    check(level.format == IndexedMipFormat::bgra8_srgb && level.levels == 1 &&
+          level.bytes == 16384 && level.tile_mode == 5);
+    std::vector<uint8_t> tiles(level.bytes);
+    for (Word i=0; i<4; ++i) tiles[4096*i+3] = 41+i;
+    const auto flat = indexed_mip_level(level,tiles,0);
+    for (Word i=0; i<4; ++i)
+        check(flat[((i/2)*32*64+(i%2)*32)*4+3] == 41+i);
+    single[0] += 16;
+    check(indexed_mip_layout(single).address == level.address + 4096);
+    ++single[0];
+    bool misaligned = false;
+    try { (void)indexed_mip_layout(single); }
+    catch (const Error& e) { misaligned = std::string_view(e.reason) == "invalid_indexed_mip_base"; }
+    check(misaligned);
+    --single[0];
+    single[5] = d[5];
+    bool stale_tail = false;
+    try { (void)indexed_mip_layout(single); } catch (const Error&) { stale_tail = true; }
+    check(stale_tail);
     auto bad = layout;
     bad.tile_mode = 9;
     bool rejected = false;

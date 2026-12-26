@@ -1158,6 +1158,30 @@ int main() try {
         exact(eud,extended);
         exact(cb,records);
         exact(tex,tile);
+        // A single-level sRGB view can be direct or extended. Both
+        // preserve the complete four-tile footprint with no mip tail.
+        {
+            constexpr uint32_t a = pc+0x11000, b = pc+0x16000;
+            std::array<uint8_t,16384> first_tile{}, second_tile{};
+            first_tile.fill(0x31);
+            second_tile.fill(0x92);
+            write(a,first_tile);
+            write(b,second_tile);
+            auto table = extended;
+            const std::array<uint32_t,8> srgb{a>>8,0xc8200000,0xfc00f,0x90500f2e,0,0x700000,0,0};
+            std::ranges::copy(srgb,table.begin());
+            write(eud,table);
+            second = make({0xc0047600,8,pc>>8,0,0,30u<<1,
+                           0xc0087600,0x10,b>>8,0xc8200000,0xfc00f,0x90500f2e,0,0x700000,0,0,
+                           0xc0027600,0x28,eud,0,
+                           0xc0002f00,1, 0xc0012600,index,0, 0xc0001300,3,
+                           0xc0017a00,0x20000243,0x400, 0xc0033500,3,0,3,0});
+            auto captured = capture_resources(*engine,mappings,second,registry);
+            check(captured.overflow.empty() && captured.missing.empty());
+            exact(a,first_tile);
+            exact(b,second_tile);
+            write(eud,extended);
+        }
         // A primitive has a separate user bank. Its extended pointer
         // and two fetch pointers must all fit and be disjoint from T#s.
         {

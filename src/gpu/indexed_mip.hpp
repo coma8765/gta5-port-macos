@@ -26,7 +26,7 @@ inline bool indexed_mip_control(Word control) {
     // Preserve the single-level Standard256B path and the existing
     // scoped 128/512 BGRA views (including the rectangular view).
     if (control == 0x90150fac || control == 0x90500fac || control == 0x90560f2e ||
-        control == 0x90900fac) return true;
+        control == 0x90500f2e || control == 0x90900fac) return true;
     const Word last = (control >> 16) & 15;
     const Word base = control & ~0xf0000u;
     return last >= 8 && last <= 12 && (base == 0x90900fac || base == 0x9090022c ||
@@ -42,7 +42,8 @@ struct View {
     bool matches(Word width, Word levels, Word mode) const {
         if (!std::has_single_bit(width) || width > 4096) return false;
         if (levels == 1)
-            return (mode == 5 && format == IndexedMipFormat::bc1_srgb) ||
+            return (mode == 5 && (format == IndexedMipFormat::bc1_srgb ||
+                                  format == IndexedMipFormat::bgra8_srgb)) ||
                    (mode == 9 && (format == IndexedMipFormat::bc3_srgb ||
                                   format == IndexedMipFormat::bc6h_ufloat));
         if (levels != Word(std::bit_width(width))) return false;
@@ -123,7 +124,9 @@ inline IndexedMipLayout indexed_mip_layout(std::span<const Word> d) {
             width != height || d[5] != (0x700000u | ((levels-1)<<4)) ||
             !view.matches(width,levels,mode)) continue;
         const Address base = (Address(d[0]) << 8) | (Address(d[1]&255) << 40);
-        if (!base || base % 65536)
+        // Standard4KB uses unmodified block addresses, including bits 12..15.
+        const size_t alignment = mode == 5 ? 4096 : 65536;
+        if (!base || base % alignment)
             throw Error{"invalid_indexed_mip_base",0,base,0,"resource"};
         const size_t bytes = indexed_mip_detail::Geometry(view,width,levels,mode).bytes;
         check_resource_range(base,bytes);

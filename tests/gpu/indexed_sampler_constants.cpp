@@ -197,6 +197,8 @@ void sampler_states() {
     expect(0x092,0x05500000,{false,false,true,false,1,0});
     expect(0x000,0x06500000,{true,true,true,false,1,0});
     expect(0x000,0x0a500000,{true,true,true,true,1,0});
+    expect(0x600,0x05000000,{true,true,false,false,1,0});
+    expect(0x812,0x05000000,{false,true,false,false,1,0});
     expect(0x092,0x05000000,{false,false,false,false,1,0});
     expect(0x812,0x06f00000,{false,true,true,false,16,0});
     expect(0x600,0x06f00f00,{true,true,true,false,8,15});
@@ -209,7 +211,7 @@ void sampler_states() {
         }
         check(false);
     };
-    for (Word filters : {0x06f00001u,0x06f03fffu,0x06f00f04u,0x06f030fcu,
+    for (Word filters : {0x05000001u,0x05100000u,0x06f00001u,0x06f03fffu,0x06f00f04u,0x06f030fcu,
                          0x06f01000u,0x06f03000u,0x06f02000u,0x06d00000u,
                          0x02f00000u,0x0ef00000u,0x07f00000u,0x06a00000u})
         reject({0x600,0xfff000,filters,0});
