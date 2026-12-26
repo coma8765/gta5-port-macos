@@ -28,6 +28,37 @@ void readback_layout() {
             expected.insert(expected.end(), {red, 60, 90});
         }
         check(live::scoped_readback_ppm(display, 1, guest) == expected);
+
+        live::ScopedReadback cache;
+        unsigned saves{}, reads{};
+        auto capture = [&](bool changes = true, std::string_view dir = "session") {
+            cache.capture(display, reads % 2, dir, changes, [&](std::span<uint8_t> out) {
+                ++reads;
+                std::ranges::copy(guest, out.begin());
+                return cpu::CopyResult::ok;
+            }, [&](const auto& ppm) {
+                check(ppm == expected);
+                ++saves;
+            });
+        };
+        capture();
+        capture();
+        guest[3] ^= 1; // alpha
+        guest.back() ^= 1; // row or tile padding
+        capture();
+        check(saves == 1 && reads == 3);
+        const auto red = format ? 0u : 2u;
+        guest[red] ^= 1;
+        expected[header.size()] ^= 1;
+        capture();
+        guest[red] ^= 1;
+        expected[header.size()] ^= 1;
+        capture();
+        check(saves == 3); // A -> B -> A
+        capture(true, "other");
+        capture(false);
+        capture(false);
+        check(saves == 6 && reads == 8);
         guest.pop_back();
         bool rejected = false;
         try { (void)live::scoped_readback_ppm(display, 1, guest); }

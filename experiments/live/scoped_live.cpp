@@ -197,6 +197,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    ScopedReadback readback;
     ScopedQueueRegisters queue_registers;
     services::ScopedAudio audio;
     services::ScopedAjm ajm;
@@ -358,7 +359,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             batch_flip(flip.argument, ticks);
             ++progress.chain_flips;
             session.begin_scoped_flip_interval();
-            dump_scoped_flip(engine, video, flip.handle, flip.index);
+            dump_scoped_flip(engine, video, flip.handle, flip.index, readback);
         } else {
             check(chain.rewind != 0, "missing_scoped_rewind");
             journal.commit();

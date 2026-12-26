@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 
 namespace ps5::runtime::live_profile {
@@ -44,9 +45,44 @@ inline std::vector<uint8_t> scoped_readback_ppm(const gpu::OfflineDisplay& displ
     return ppm;
 }
 
+// Session-local diagnostic state only. Compare across alternating slots.
+// Raw equality avoids untile/encode work. PPM equality also excludes alpha,
+// pitch and tile padding changes. Advance the cache only after saving.
+class ScopedReadback {
+    gpu::OfflineDisplay previous{};
+    std::vector<uint8_t> scratch, last_guest, last_ppm;
+    std::string last_directory;
+public:
+    void capture(const gpu::OfflineDisplay& display, uint32_t index, std::string_view directory,
+                 bool changes_only, auto&& read, auto&& save) {
+        display.validate();
+        const auto bytes = display.allocation_size();
+        if (index >= display.addresses.size() || bytes > (64u << 20))
+            throw std::runtime_error("invalid_scoped_readback");
+        std::vector<uint8_t> temporary;
+        auto& guest = changes_only ? scratch : temporary;
+        guest.resize(bytes);
+        if (read(guest) != cpu::CopyResult::ok)
+            throw std::runtime_error("unreadable_scoped_surface");
+        const bool same_stream = changes_only && directory == last_directory;
+        if (same_stream && display == previous && guest == last_guest) return;
+        auto ppm = scoped_readback_ppm(display, index, guest);
+        if (!same_stream || ppm != last_ppm) save(ppm);
+        if (changes_only) {
+            last_directory = directory;
+            previous = display;
+            last_guest.swap(guest);
+            last_ppm = std::move(ppm);
+        } else {
+            last_directory.clear();
+        }
+    }
+};
+
 // Opt-in diagnostic for a validated, retired surface while the guest is
 // paused. No surface allocation or filesystem work in the ordinary path.
-inline void dump_scoped_flip(cpu::Engine& engine, const ScopedVideo& video, uint32_t handle, uint32_t index) {
+inline void dump_scoped_flip(cpu::Engine& engine, const ScopedVideo& video, uint32_t handle,
+                             uint32_t index, ScopedReadback& readback) {
     const char* directory = std::getenv("PS5_SCOPED_READBACK_DIR");
     if (!directory || !*directory) return;
     const auto* group = video.registration(handle);
@@ -60,15 +96,16 @@ inline void dump_scoped_flip(cpu::Engine& engine, const ScopedVideo& video, uint
     const auto bytes = display.allocation_size();
     if (attr[9] != 0x80000000 || bytes > (64u << 20) || !engine.gpu_readable(address, bytes))
         throw std::runtime_error("invalid_scoped_readback");
-    std::vector<uint8_t> guest(bytes);
-    if (engine.memory().read(address, guest) != cpu::CopyResult::ok)
-        throw std::runtime_error("unreadable_scoped_surface");
-    const auto ppm = scoped_readback_ppm(display, index, guest);
-    struct stat info{};
-    if ((mkdir(directory, 0700) && errno != EEXIST) || lstat(directory, &info) || !S_ISDIR(info.st_mode))
-        throw std::runtime_error("capture_create_failed");
-    const auto path = std::string(directory) + "/flip-" + std::to_string(sequence) + ".ppm";
-    gpu::save_capture(path.c_str(), ppm);
+    const char* flag = std::getenv("PS5_SCOPED_READBACK_CHANGES");
+    readback.capture(display, index, directory, flag && std::string_view(flag) == "1",
+        [&](std::span<uint8_t> guest) { return engine.memory().read(address, guest); },
+        [&](std::span<const uint8_t> ppm) {
+            struct stat info{};
+            if ((mkdir(directory, 0700) && errno != EEXIST) || lstat(directory, &info) || !S_ISDIR(info.st_mode))
+                throw std::runtime_error("capture_create_failed");
+            const auto path = std::string(directory) + "/flip-" + std::to_string(sequence) + ".ppm";
+            gpu::save_capture(path.c_str(), ppm);
+        });
 }
 
 } // namespace ps5::runtime::live_profile

@@ -113,7 +113,7 @@ struct ScopedChainState {
     size_t bytes{};
     // A consumer can sample a prior pass, never a partially forwarded
     // range or the allocation it is rendering into.
-    std::vector<uint8_t> read(uint64_t target, uint64_t at, size_t n, auto&& guest) const {
+    auto read(uint64_t target, uint64_t at, size_t n, auto&& guest) const {
         if (!at || !n || at > UINT64_MAX - n)
             throw std::runtime_error("invalid_scoped_chain_input");
         for (const auto& [base, prior] : images) {
@@ -121,13 +121,13 @@ struct ScopedChainState {
             if (target == base || at < base || n > prior.pixels.size() - (at-base))
                 throw std::runtime_error("scoped_chain_input_alias");
             const auto begin = prior.pixels.begin() + (at-base);
-            return {begin, begin + n};
+            return decltype(guest(at, n))(begin, begin + n);
         }
         return guest(at, n);
     }
     void stage(ScopedWriteSet& journal) {
-        for (const auto& [address,image] : images)
-            journal.stage_chain_surface(address, image.pixels);
+        for (auto& [address,image] : images)
+            journal.stage_owned_chain_surface(address, std::move(image.pixels));
         bytes = 0;
         images.clear();
     }
@@ -234,8 +234,16 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         const auto data = input(base, uint64_t(get(sh,0x8d) >> 12) << 4);
         raster_scoped_triangle(run_scoped_chain_shader(vs, ps, data, base), surface, image.pixels);
     } else {
+        // Each shader load consumes its input before the next one.
+        // Borrow prior private tile data until the draw finishes. Guest
+        // reads retain their checked copy until the next guest load.
+        std::vector<uint8_t> scratch;
+        auto guest = [&](uint64_t at, size_t bytes) -> std::span<const uint8_t> {
+            scratch = input(at, bytes);
+            return scratch;
+        };
         auto read = [&](uint64_t at, size_t bytes) {
-            return state.read(address, at, bytes, input);
+            return state.read(address, at, bytes, guest);
         };
         stage_chain_effect(cx, sh, uc, vs, ps, read, surface, image.pixels);
     }
