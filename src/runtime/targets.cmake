@@ -169,6 +169,11 @@ if(BUILD_TESTING)
         add_test(NAME runtime.dynamic_agc COMMAND dynamic_agc_test)
         set_tests_properties(runtime.dynamic_agc PROPERTIES TIMEOUT 10)
 
+        add_executable(draw_timeline_test tests/runtime/draw_timeline.cpp)
+        target_include_directories(draw_timeline_test PRIVATE src include)
+        add_test(NAME runtime.draw_timeline COMMAND draw_timeline_test)
+        set_tests_properties(runtime.draw_timeline PROPERTIES TIMEOUT 10)
+
         add_executable(dynamic_scratch_state_test tests/runtime/dynamic_scratch_state.cpp)
         target_include_directories(dynamic_scratch_state_test PRIVATE src)
         target_link_libraries(dynamic_scratch_state_test PRIVATE ps5_cpu)

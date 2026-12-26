@@ -184,3 +184,23 @@ ctest --test-dir "$TEST_BUILD" --output-on-failure -R '^cpu\.(arm_native|arm_war
 ```
 
 The fixtures exercise checked versus generated state, both halves of vector registers, flags, memory, invalidation, returns, exact budget cuts, GPU fences, worker lifecycle, and cold plans. A second check compares the full replay, terminal state and sparse images against the independent reference. Agreement on one title does not establish general compatibility or the requested performance targets.
+
+## Draw production diagnostic
+
+Set `PS5_EXPERIMENT_DRAW_TIMELINE=1` only for a diagnostic live launch. A
+`DRAW_TIMELINE` line records each captured submission in steady-clock
+nanoseconds. Match its sequence to an accepted `RT_FRAME` from the same run.
+The command snapshot can precede a later resource or rendering failure.
+
+`activation_ns` marks the captured baseline. Each pair in `production_ns` and
+`commit_ns` brackets one dynamic automatic draw from entry to checked return
+and packet validation. `handoff_ns` precedes the submission callback and
+`capture_begin_ns` follows any required GPU drain. Use positional matching
+only on complete rows. An existing baseline draw, invalid generation,
+uncertain packet boundary, missing or altered draw, or more than 4,096
+draws prevents complete coverage. A baseline may already contain work.
+
+The gap between first draw entry and capture is an optimistic opportunity
+for a design that needs that draw. It says nothing about input stability,
+the readiness of earlier fills, or permission to render or publish.
+Recording adds work during capture. Leave it disabled for scored runs.
