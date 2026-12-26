@@ -184,6 +184,38 @@ void block_constants() {
     check(decode(lane)==expected);
 }
 
+void cube_constants() {
+    // Independent bases. A literal and an inline shift define the two
+    // filter words. Cube coordinate arithmetic only modifies VGPRs.
+    constexpr Word cube = (image & ~Word(56)) | (3u<<3);
+    constexpr Word cmpx = (62u<<25) | (209u<<17) | 249u;
+    Program p{
+        mov(15,128),movk(12,0x92),bfm(13,12,12),scalar(30)|(14u<<16)|(152u<<8)|133,
+        scalar(27)|(20u<<16)|(8u<<8)|6, // S_NOR_B64
+        cmpx,0x8000u|(22u<<8),scalar(126)|(4u<<16)|(130u<<8)|2,
+        image,operands(12),control(5,1),mov(10,128),
+        mov(18,255),0xa500000,mov(19,128),movk(16,0x92),bfm(17,12,12)
+    };
+    for (Word op=0x144; op<=0x147; ++op)
+        p.insert(p.end(),{(0x35u<<26)|(op<<16)|4,256u|(257u<<9)|(258u<<18)});
+    p.insert(p.end(),{cube,operands(16)|253u,end});
+    const std::array<Word,4> first{0x92,0xfff000,0x5000000,0};
+    const std::array<Word,4> second{0x92,0xfff000,0xa500000,0};
+    check(decode(p)==Samplers{first,second});
+    for (auto i : {3,4,6}) {
+        auto q=p;
+        if (i==3) q[i]&=~255u; // No proof of the shifted source.
+        if (i==4) q[i]=scalar(27)|(14u<<16)|(8u<<8)|6;
+        if (i==6) q[i]=0x8000u|(12u<<8); // SDWA destination aliases s12.
+        check(decode(q)==Samplers{second});
+    }
+    auto skipped=p;
+    skipped[10]=control(5,3);
+    check(decode(skipped)==Samplers{first});
+    p[p.size()-2]=operands(16)|254u; // Three VGPR coordinates must fit.
+    check(decode(p).empty());
+}
+
 void sampler_states() {
     auto expect = [](Word mode, Word filters, IndexedSamplerState expected) {
         const auto s = indexed_sampler_state({mode,0xfff000,filters,0});
@@ -269,6 +301,7 @@ void boundaries() {
 int main() {
     sampler_states();
     block_constants();
+    cube_constants();
     definitions();
     loop_constants();
     {

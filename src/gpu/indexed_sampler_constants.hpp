@@ -32,7 +32,7 @@ inline unsigned vector_words(Word x, bool extended = false) {
         break;
     case 62: // VOPC, implicit VCC
         switch ((x >> 17) & 255) {
-        case 2: case 3: case 11: case 14: case 17: case 20: case 193: case 214:
+        case 2: case 3: case 11: case 14: case 17: case 20: case 193: case 209: case 214:
             if (!extended) return 0;
             break;
         case 1: case 4: case 6: case 13: case 130: case 194: case 197: break;
@@ -353,18 +353,21 @@ inline std::vector<std::array<Word,4>> block_constants(std::span<const uint8_t> 
             } else {
                 switch (family) {
                 case 126:
-                    if (dst != 6 && dst != 8 && dst != 10) return {};
+                    if (dst != 4 && dst != 6 && dst != 8 && dst != 10) return {};
                     break;
-                case 2: case 3: case 7: case 10: case 14: case 16: case 30: case 39: case 49:
+                case 2: case 3: case 7: case 10: case 14: case 16: case 39: case 49:
                     e.width = 1;
                     break;
-                case 11: case 15: case 17: case 21: case 23: case 33: case 41:
+                case 11: case 15: case 17: case 21: case 23: case 27: case 33: case 41:
                     e.width = 2;
                     break;
-                case 36: {
+                case 30: case 36: {
                     e.width = 1;
                     const auto bits=integer(lo), shift=integer(hi);
-                    if (bits && shift) e.constant = ((Word{1} << (*bits&31))-1) << (*shift&31);
+                    if (bits && shift) {
+                        const auto value = family == 30 ? *bits : (Word{1} << (*bits&31))-1;
+                        e.constant = value << (*shift&31);
+                    }
                     break;
                 }
                 default: return {};
@@ -381,6 +384,7 @@ inline std::vector<std::array<Word,4>> block_constants(std::span<const uint8_t> 
                 const Word op=(x>>16)&1023;
                 switch (op) {
                 case 0x101: case 0x141: case 0x14b: case 0x151: case 0x154:
+                case 0x144: case 0x145: case 0x146: case 0x147: // V_CUBE* writes a VGPR
                 case 0x157: case 0x346: case 0x347: break;
                 case 0x11f: case 0x12f: case 0x169: case 0x16a: case 0x362: case 0x369:
                     if ((y>>18)&511) return {}; // No third source or literal.
@@ -403,7 +407,7 @@ inline std::vector<std::array<Word,4>> block_constants(std::span<const uint8_t> 
             case 0x3c: {
                 const Word op=(x>>18)&127, dim=(x>>3)&7, nsa=(x>>1)&3;
                 if ((x&0x0203f0c1) || y>>26 || !(x&0xf00) ||
-                    (dim!=1 && dim!=2 && dim!=5) || nsa>1) return {};
+                    (dim!=1 && dim!=2 && dim!=5 && !(dim==3 && op==0x27)) || nsa>1) return {};
                 if (op==0x27) {
                     const auto texture=((y>>16)&31)*4, sampler=((y>>21)&31)*4;
                     if (texture+8>106 || sampler+4>106 ||
