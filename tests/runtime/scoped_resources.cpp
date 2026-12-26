@@ -460,6 +460,17 @@ int main() try {
         }
     }
 
+    for (uint32_t format : {0xb004u, 0xb204u}) {
+        for (uint32_t stride : {2u,4u}) {
+            second = make({0xc0017602,0x213,8, 0xc0047602,0x240,texture,stride<<16,5,format,
+                           0xc0031502,1,1,1,0x41});
+            const auto result = capture_resources(*engine,mappings,second,shaders);
+            check(result.missing.empty() && result.overflow.empty());
+            if (stride == 2) verify(texture,10,61);
+            else check(second.resources.empty());
+        }
+    }
+
     // Observe each T# independently so a matching render target cannot
     // conceal a missing image dependency. The linear rows are unpadded.
     {
@@ -781,6 +792,15 @@ int main() try {
         exact(eud,table);
         exact(cb,records);
         exact(tex,tile);
+        auto halfwords = table;
+        halfwords[1] = 2u<<16;
+        halfwords[2] = 128;
+        halfwords[3] = 0xb204;
+        write(eud,halfwords);
+        dispatch(0,8);
+        exact(eud,halfwords);
+        exact(tex,tile);
+        write(eud,table);
         auto relocated = shader;
         engine->read(ph,relocated);
         check(!gpu::indexed_pixel_layout(ph,relocated));

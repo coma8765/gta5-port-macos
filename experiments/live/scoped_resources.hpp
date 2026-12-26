@@ -412,6 +412,16 @@ class Snapshotter {
         }
     }
 
+    // R16 buffer views appear both inline and in extended compute tables.
+    // Capture the declared records only, without granting write authority.
+    bool compute_halfwords(Words d) {
+        if ((d[3] != 0xb004 && d[3] != 0xb204) || d[1] >> 16 != 2 || !d[2]) return false;
+        const auto address = pointer(d) & 0xffffffffffffull;
+        if (address % 2) missing(address, size_t(d[2])*2);
+        else fetch(address, size_t(d[2])*2);
+        return true;
+    }
+
     // The declared EUD pointer is relative to the stage user bank. Copy its
     // table before fetching any nested ranges which could coalesce with it.
     void extended_inputs(const Registers& state, const gpu::IndexedDescriptorLayout& layout, Word bank) {
@@ -425,6 +435,7 @@ class Snapshotter {
         std::memcpy(table.data(), raw.data(), raw.size());
         for (auto offset : layout.buffers) {
             const auto d = Words(table).subspan(offset,4);
+            if (bank == 0x240 && compute_halfwords(d)) continue;
             if (bank == 0x240 && (d[3] == 0x14204 || d[3] == 0x14004) &&
                 d[1] >> 16 == 4 && d[2]) {
                 fetch(pointer(d) & 0xffffffffffffull, size_t(d[2])*4);
@@ -590,6 +601,7 @@ class Snapshotter {
                         continue;
                     }
                 }
+                if (compute && compute_rsrc && compute_halfwords(d)) continue;
                 if (compute && compute_rsrc && d[2] &&
                     ((d[3] == 0x5204 && (stride == 4 || stride == 16)) ||
                      (d[3] == 0x14204 && stride == 256))) {
