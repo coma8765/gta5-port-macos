@@ -1,4 +1,8 @@
 #include "runtime/service_index.hpp"
+#ifdef PS5_ARM_SERVICE_RESUME
+#include "cpu/native_service_text.hpp"
+#include "runtime/arm_service_resume.hpp"
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
 #include "runtime/arm_service_probe.hpp"
 #include "runtime/arm_service_shadow.hpp"
@@ -614,6 +618,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     };
     ServiceProfile profile(engine, measured_engine_time && cpu::arm_native_service_timing(engine)
                                        ? measured_engine_time : nullptr);
+#ifdef PS5_ARM_SERVICE_RESUME
+    auto* const resume_source = trace_counts.empty() && service_option("PS5_EXPERIMENT_ARM_SERVICE_RESUME")
+                                ? cpu::native_service_text(engine) : nullptr;
+    cpu::NativeServiceText* draining_resume{};
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     auto* const probe_source = measured_engine_time && service_option("PS5_EXPERIMENT_ARM_SERVICE_PROBE") &&
                                cpu::arm_native_service_timing(engine) ? cpu::native_service_text(engine) : nullptr;
@@ -797,6 +806,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!platform_budget(ret)) return false;
             profile.validated(service);
             const auto complete_scalar = [&](auto, auto invoke) {
+#ifdef PS5_ARM_SERVICE_RESUME
+                // The live frame, CALL, slot, stub and budget checks all precede
+                // this point. Run the original handler and checked RET once.
+                if (draining_resume && !joining && !waiting_parent &&
+                    resumable_math(import, bool(scalar_trace), main_thread, event.thread, runnable))
+                    draining_resume->arm_math_resume(event.thread, event.exit);
+#endif
                 const auto ok = finish_platform_call(ret, before, invoke(before), "invalid_live_scalar_return");
                 if (ok) ++continued_calls;
                 return ok;
@@ -1998,7 +2014,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
 #ifdef PS5_ARM_SERVICE_PROBE
                         service_probe.draining = true;
 #endif
+#ifdef PS5_ARM_SERVICE_RESUME
+                        draining_resume = resume_source;
+#endif
                         if (!drain_dynamic_services(event, pending_boundary, advance, ordinary)) return event;
+#ifdef PS5_ARM_SERVICE_RESUME
+                        draining_resume = nullptr;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
                         service_probe.draining = false;
 #endif

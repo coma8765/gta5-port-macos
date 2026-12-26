@@ -281,8 +281,24 @@ protected:
 #ifdef PS5_ARM_NATIVE_HEADER
     bool use_hosts{}, worker_fences{};
     arm_native::Worker* fence_host{};
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
     uint64_t service_mutations{};
+#endif
+#ifdef PS5_ARM_SERVICE_RESUME
+    struct MathResume {
+        enum Phase { idle, exited, armed, committed } phase{};
+        bool enabled{};
+        unsigned owner{};
+        uint64_t mutations{}, fs{}, target{};
+    } math;
+
+    void math_register_write(uc_context* context, int reg) {
+        // Only the service's own result and status writes precede commit.
+        // Even a same-value setter after commit ends the opportunity.
+        if (math.phase != MathResume::armed || resident != context ||
+            (reg != UC_X86_REG_XMM0 && reg != UC_X86_REG_RAX))
+            math.phase = MathResume::idle;
+    }
 #endif
     uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
 #ifdef PS5_ARM_NATIVE_READ_STATS
@@ -362,6 +378,9 @@ private:
     }
 
     void spill_resident() {
+#ifdef PS5_ARM_SERVICE_RESUME
+        math.phase = MathResume::idle;
+#endif
         if (!resident) return;
 #ifdef PS5_FEXCORE
         if (lazy) lazy->materialize(engine.get());
@@ -391,6 +410,9 @@ private:
     }
 
     void write_register(uc_context* context, int reg, const void* value) {
+#ifdef PS5_ARM_SERVICE_RESUME
+        math_register_write(context, reg);
+#endif
 #ifdef PS5_FEXCORE
         if (lazy && resident == context && reg != UC_X86_REG_RIP) {
             if (reg == UC_X86_REG_RAX || reg == UC_X86_REG_R11) {
@@ -978,7 +1000,7 @@ public:
                           reinterpret_cast<void*>(tail_access), this,
                           tail_end > saved.size() ? tail_end - saved.size() : 0, address + 4095));
         checked.record(address, size, 6);
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
         ++service_mutations;
 #endif
     }
@@ -1002,7 +1024,7 @@ public:
             check(uc_mem_map(engine.get(), address, size, prot));
         }
         checked.record(address, size, flags);
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
         ++service_mutations;
 #endif
     }
@@ -1060,7 +1082,7 @@ public:
         if (checked_gpu_pages) shared_memory->fence_gpu_pages(fenced);
 #endif
         ticket = next_ticket;
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
         ++service_mutations;
 #endif
         retire = std::move(callback);
@@ -1078,7 +1100,7 @@ public:
 
 private:
     void retire_gpu_writes() {
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
         ++service_mutations;
 #endif
         std::function<void()> callback;
@@ -1110,7 +1132,7 @@ public:
     void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
         finish_gpu_writes();
         checked.protect_data(engine.get(), address, size, flags);
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
         ++service_mutations;
 #endif
 #ifdef PS5_FEXCORE
@@ -1129,7 +1151,7 @@ public:
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (bytes.empty()) return;
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
         ++service_mutations;
 #endif
         synchronize(address, bytes.size());
@@ -1204,6 +1226,9 @@ public:
     }
 
     void set_service_stop(unsigned thread, uint64_t entry) override {
+#ifdef PS5_ARM_SERVICE_RESUME
+        math.phase = MathResume::idle;
+#endif
         auto& t = threads.at(thread);
         if (entry && !checked.immutable_text(engine.get(), entry))
             throw std::runtime_error("invalid_service_entry");
@@ -1232,6 +1257,9 @@ public:
         auto* context = threads.at(thread).saved.get();
 #ifdef UC_X86_RESIDENT_RAX
         if (resident == context) {
+#ifdef PS5_ARM_SERVICE_RESUME
+            math_register_write(context, UC_X86_REG_RAX);
+#endif
 #ifdef PS5_FEXCORE
             if (lazy && lazy->write_pending(UC_X86_REG_RAX, value)) return;
 #endif
@@ -1712,11 +1740,13 @@ protected:
         return !gpu_failure && !pending_access(address, size);
     }
     bool worker_gpu_pending() const { return bool(retire); }
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
     bool resident_owner(unsigned thread) const {
         return !gpu_failure && !fence_host && lazy && resident && thread < threads.size() &&
                resident == threads[thread].saved.get();
     }
+#endif
+#ifdef PS5_ARM_SERVICE_PROBE
     bool service_controls(uint32_t& flags, uint32_t& mxcsr) const {
         // Register-only queries on the matched resident. No guest memory
         // access, vector materialization, callback or deadline check.
@@ -1792,6 +1822,11 @@ class FexEngine final : private Backing, public CheckedEngine
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
     arm_native::Stats stats{};
+#ifdef PS5_ARM_SERVICE_RESUME
+    bool math_owner(unsigned thread) const {
+        return thread == math.owner && service_mutations == math.mutations && resident_owner(thread);
+    }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     struct Observation {
         enum Phase { idle, reading, ready, committed } phase{};
@@ -1863,6 +1898,10 @@ public:
 #ifdef PS5_ARM_NATIVE_HEADER
         const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
+#if defined(PS5_ARM_SERVICE_RESUME) && defined(PS5_NATIVE_CHECKED_RET) && !defined(PS5_FEX_REPLAY)
+        const auto* resume = std::getenv("PS5_EXPERIMENT_ARM_SERVICE_RESUME");
+        math.enabled = use_hosts && resume && std::string_view(resume) == "1";
+#endif
         const auto* fences = std::getenv("PS5_EXPERIMENT_ARM_WORKER_FENCES");
         worker_fences = use_hosts && fences && std::string_view(fences) == "1";
 #endif
@@ -1892,6 +1931,21 @@ public:
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
     NativeServiceText* service_text() { return use_hosts ? this : nullptr; }
+#ifdef PS5_ARM_SERVICE_RESUME
+    void arm_math_resume(unsigned thread, const Exit& trap) override {
+        // The caller has checked the binding and live operands. No borrowed
+        // memory, operand or permission survives the call.
+        const bool exited = math.phase == MathResume::exited;
+        math.phase = MathResume::idle;
+        if (!exited || !paused_at_service || !math_owner(thread) ||
+            trap.reason != Reason::service || trap.detail != "int3" || trap.fault_address ||
+            !trap.trap_pc || trap.state.rip - 1 != trap.trap_pc || trap.state.fs != math.fs ||
+            (trap.state.rsp & 15) != 8 || !native.matches_math_trap(trap.state) ||
+            (worker_gpu_pending() && (!checked_gpu_pages || !pages.has_gpu_fences()))) return;
+        math.phase = MathResume::armed;
+    }
+    uint64_t math_resume_hits() const override { return native.math_resume_hits(); }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     Snapshot service_snapshot(unsigned thread) const override {
         if (!use_hosts || !paused_at_service || !resident_owner(thread)) return {};
@@ -1989,6 +2043,11 @@ public:
         --stats.active_workers;
     }
     ~FexEngine() override {
+#ifdef PS5_ARM_SERVICE_RESUME
+        if (math.enabled && native.detailed_timing())
+            std::fprintf(stderr, "ARM_SERVICE_RESUME hits=%llu\n",
+                         static_cast<unsigned long long>(math_resume_hits()));
+#endif
         if (use_hosts) std::fprintf(stderr, "ARM_NATIVE_THREADS workers=%u handoffs=%llu gpu_owner_runs=%llu\n",
                                     stats.workers, stats.handoffs, stats.gpu_owner_runs);
     }
@@ -1996,6 +2055,11 @@ public:
     std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
                                                 uint64_t stop, const Exit& trap) override {
         if (fence_host) return std::nullopt;
+#ifdef PS5_ARM_SERVICE_RESUME
+        const bool armed = math.phase == MathResume::armed && paused_at_service &&
+                           math_owner(thread) && trap.state.fs == math.fs && native.matches_math_trap(trap.state);
+        math.phase = MathResume::idle;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         auto& o = observation;
         const bool observed = o.phase == Observation::ready && paused_at_service && thread == o.thread &&
@@ -2004,14 +2068,20 @@ public:
 #endif
         paused_at_service = false;
         if (thread >= first_child && hosts.contains(thread)) return std::nullopt;
-#ifdef PS5_ARM_SERVICE_PROBE
         auto result = CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
+#ifdef PS5_ARM_SERVICE_PROBE
         if (observed && result && budget && unspent() == budget - 1 && o.same_return(*result))
             o.phase = Observation::committed;
-        return result;
-#else
-        return CheckedEngine::try_checked_service_ret(thread, budget, limit, stop, trap);
 #endif
+#ifdef PS5_ARM_SERVICE_RESUME
+        if (armed && result && budget && unspent() == budget - 1 &&
+            result->reason == Reason::stopped && result->state.rip == stop &&
+            result->state.rsp == trap.state.rsp + 8 && result->state.fs == math.fs) {
+            math.target = stop;
+            math.phase = MathResume::committed;
+        }
+#endif
+        return result;
     }
 #endif
 #endif
@@ -2061,10 +2131,25 @@ private:
         const auto pc = replay.before(*this, thread, budget, stop);
 #endif
         native.begin();
+#ifdef PS5_ARM_SERVICE_RESUME
+        // Consume on the next owner run even if the normal entry guards
+        // reject the budget, deadline or cancellation before dispatch.
+        if (math.phase == MathResume::committed && math_owner(thread))
+            native.resume_math_at(math.target);
+        math.phase = MathResume::idle;
+#endif
         auto result = run_quantum<true>(thread, budget, limit, stop);
         native.end(budget - unspent(), result.reason == Reason::budget);
 #ifdef PS5_ARM_NATIVE_HEADER
         paused_at_service = result.reason == Reason::service && result.detail == "int3";
+#ifdef PS5_ARM_SERVICE_RESUME
+        if (math.enabled && paused_at_service && thread < first_child) {
+            math.phase = MathResume::exited;
+            math.owner = thread;
+            math.fs = result.state.fs;
+            math.mutations = service_mutations;
+        }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         if (paused_at_service) observation.paused = result.state;
 #endif

@@ -149,6 +149,50 @@ Compare a full replay with a control, including per-frame service counts,
 terminal state and rendered outputs. Matching this observation leaves
 arithmetic accuracy and the safety of any future scheduling change open.
 
+### Reuse controls after a checked math return
+
+The default-off build option `-DPS5_ARM_SERVICE_RESUME=ON` adds an experimental
+path selected by `PS5_EXPERIMENT_ARM_SERVICE_RESUME=1` during native execution.
+Use a separate build without service probes for measurements. A build with
+sampled FEX replay keeps reuse disabled.
+
+The pilot targets the sole runnable main owner in the ordinary service drain.
+The engine publishes the usual guest state at INT3. After the caller, binding,
+stack and stub checks, untraced register-only math can arm a single use of
+the published flags and MXCSR. The handler and checked RET still execute.
+A successful RET supplies the next RIP. Only the same resident owner can
+reuse these controls on its next primary entry. The dispatcher still checks
+host FP mode, cancellation, stop, budget, executable permission and GPU
+fences. It performs the original block lookup. Worker execution, materialized
+registers, changed mappings, writes outside the expected result transfers
+and GPU publication invalidate the observation. The ordinary path remains
+available at each decline.
+
+Detailed launches report `ARM_SERVICE_RESUME hits` at shutdown. A hit counts
+a skipped control import. The following lookup may still decline. An enabled
+build also records predecessor state while runtime reuse is off. Compare a
+build without the option to measure that shared cost.
+
+For a fixture build with checked FEX, configure `PS5_ARM_NATIVE_FIXTURE=ON`
+and `PS5_ARM_SERVICE_RESUME=ON`. Run the CPU and runtime cases twice.
+
+```sh
+cmake --build "$B" --target native_service_resume_test arm_service_resume_test
+ctest --test-dir "$B" --repeat until-fail:2 --output-on-failure --no-tests=error \
+    -R '^(cpu[.]native_service_resume_[01]|runtime[.]arm_service_resume)$'
+```
+
+For a small paired experiment use the CPU test environment with
+`PS5_FEX_TIMING=0`. Alternate the runtime option between 0 and 1 in both
+orders with `native_service_resume_test --bench-pending` for a disjoint
+pending GPU write and `--bench` for the unfenced control. Each process
+warms 4,096 trips then times 65,536. Compare elapsed time per trip after
+verifying measured hits and successful teardown. The timer includes
+synthetic operand checks, scalar arithmetic, state transfers, checked RET
+and the next dispatch through INT3. It excludes engine startup, the
+scheduler and caller verification. Use full application replays to assess
+frame costs.
+
 ## What runs where
 
 * Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. When the profile contains an interior entry, a separate cold path handles every instruction boundary of that block. A short budget enters that path with individual access checks and exits exactly at the cut. A guard failure publishes only the completed prefix.

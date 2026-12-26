@@ -174,6 +174,12 @@ if(BUILD_TESTING)
         add_test(NAME runtime.draw_timeline COMMAND draw_timeline_test)
         set_tests_properties(runtime.draw_timeline PROPERTIES TIMEOUT 10)
 
+        if(PS5_ARM_SERVICE_RESUME)
+            add_executable(arm_service_resume_test tests/runtime/arm_service_resume.cpp)
+            target_include_directories(arm_service_resume_test PRIVATE src include)
+            add_test(NAME runtime.arm_service_resume COMMAND arm_service_resume_test)
+        endif()
+
         if(PS5_ARM_SERVICE_PROBE)
             foreach(name arm_service_probe arm_service_shadow)
                 add_executable(${name}_test tests/runtime/${name}.cpp)

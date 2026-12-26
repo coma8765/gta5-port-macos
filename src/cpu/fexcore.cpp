@@ -686,9 +686,13 @@ struct FexExecutor::Impl {
     std::optional<uint64_t> coverage_after;
     // Only the single resident context may own deferred register banks.
     bool lazy_state{}, pending{};
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
     bool native_service{};
     uint64_t service_rip{}, service_epoch{}, service_charges{};
+#endif
+#ifdef PS5_ARM_SERVICE_RESUME
+    uint64_t resume_pc{}, resume_hits{};
+    uint32_t service_flags{}, service_mxcsr{};
 #endif
     uint16_t live_vectors{}, dirty_vectors{};
     unsigned long long resumes{}, spills{};
@@ -1175,6 +1179,9 @@ struct FexExecutor::Impl {
         // Keep full YMM values across linked blocks, deadline polls and
         // checked refills. A fresh Unicorn handoff invalidates that residency.
         FexFPHelper fp;
+#ifdef PS5_ARM_SERVICE_RESUME
+        fp.mxcsr = r.resume_mxcsr; // FPCR and guest mode are still checked below.
+#endif
 #ifdef PS5_ARM_NATIVE_HEADER
         bool resume_native = false;
         bool fp_checked = false;
@@ -1271,7 +1278,7 @@ struct FexExecutor::Impl {
             // publication. Absent that proof, retain the global handoff.
             if (r.gpu_pending && !memory.has_gpu_fences()) return decline(Decline::memory_gpu);
             if (*code == 0xcc) {
-#if defined(PS5_ARM_SERVICE_PROBE) && defined(FEXCORE_CHECKED_VEX_V1)
+#if (defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)) && defined(FEXCORE_CHECKED_VEX_V1)
                 // Compact flags are abandoned before any mixed execution.
                 native_service = imported && resume_native && compact && fp_enabled;
 #endif
@@ -1284,11 +1291,17 @@ struct FexExecutor::Impl {
                 ++r.pc;
                 --r.remaining;
                 ++services;
-#if defined(PS5_ARM_SERVICE_PROBE) && defined(FEXCORE_CHECKED_VEX_V1)
+#if (defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)) && defined(FEXCORE_CHECKED_VEX_V1)
                 if (native_service && r.primary) {
                     service_rip = r.pc;
                     service_epoch = memory.text_epoch();
                     service_charges = initial - r.remaining;
+#ifdef PS5_ARM_SERVICE_RESUME
+                    // Cache exactly the compact export. leave() still writes
+                    // the checked context, including RIP, RSP and controls.
+                    service_flags = FexExit{r.pc, flags, nullptr}.merged_flags(compact_flags);
+                    service_mxcsr = fp.mxcsr;
+#endif
                 }
 #endif
                 return leave(Boundary::service);
@@ -2095,17 +2108,40 @@ void FexExecutor::invalidate() {
 #endif
 }
 
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
+static bool service_gprs_match(const auto& gpr, const Registers& r) {
+    // Independent check of overlay's public GPR mapping, plus resident RSP.
+    // RIP and FS belong to the checked context, outside this bank.
+    return gpr[0] == r.rax && gpr[1] == r.rcx && gpr[2] == r.rdx && gpr[4] == r.rsp &&
+           gpr[5] == r.rbp && gpr[6] == r.rsi && gpr[7] == r.rdi && gpr[8] == r.r8 &&
+           gpr[9] == r.r9 && gpr[11] == r.r11;
+}
+#endif
+
+#ifdef PS5_ARM_SERVICE_RESUME
+bool FexExecutor::matches_math_trap(const Registers& trap) const {
+    const auto& x = *impl;
+    return x.native_service && x.pending && x.live_vectors == 0xffff && x.service_charges > 1 &&
+           x.service_rip == trap.rip && x.service_epoch == x.memory.text_epoch() &&
+           service_gprs_match(x.thread->CurrentFrame->State.gregs, trap);
+}
+
+void FexExecutor::resume_math_at(uint64_t target) {
+    auto& x = *impl;
+    if (x.pending && x.native_service && x.service_epoch == x.memory.text_epoch())
+        x.resume_pc = target;
+}
+
+uint64_t FexExecutor::math_resume_hits() const { return impl->resume_hits; }
+#endif
+
 #ifdef PS5_ARM_SERVICE_PROBE
 bool FexExecutor::resident_arm_service() const {
     return impl->native_service && impl->pending && impl->live_vectors == 0xffff;
 }
 
 bool FexExecutor::ServiceBank::matches_gprs(const Registers& r) const {
-    // Independent check of overlay's public GPR mapping, plus resident RSP.
-    // RIP and FS belong to the checked context, outside this bank.
-    return gpr[0] == r.rax && gpr[1] == r.rcx && gpr[2] == r.rdx && gpr[4] == r.rsp &&
-           gpr[5] == r.rbp && gpr[6] == r.rsi && gpr[7] == r.rdi && gpr[8] == r.r8 &&
-           gpr[9] == r.r9 && gpr[11] == r.r11;
+    return service_gprs_match(gpr, r);
 }
 
 bool FexExecutor::service_bank(uint64_t rip, uint64_t epoch, ServiceBank& bank) const {
@@ -2430,7 +2466,10 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
     return true;
 }
 void FexExecutor::begin() {
-#ifdef PS5_ARM_SERVICE_PROBE
+#ifdef PS5_ARM_SERVICE_RESUME
+    impl->resume_pc = 0;
+#endif
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
     impl->service_charges = 0;
 #endif
     impl->before = impl->fallback_calls;
@@ -2438,7 +2477,7 @@ void FexExecutor::begin() {
 }
 void FexExecutor::end(uint64_t charged, bool budget) {
     auto& x = *impl;
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
     // Require this primary ARM predecessor plus INT3 to account for the
     // whole quantum, including any otherwise invisible reference fallback.
     if (budget || x.service_charges != charged || x.fallback_calls != x.before) x.service_charges = 0;
@@ -2544,7 +2583,7 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
 
 FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     auto& x = *impl;
-#ifdef PS5_ARM_SERVICE_PROBE
+#if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
     x.native_service = false;
     x.service_charges = 0;
 #endif
@@ -2556,6 +2595,18 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     constexpr int ids[]{UC_X86_REG_RIP, UC_X86_REG_EFLAGS};
     void* inputs[]{&r.pc, &flags};
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
+#ifdef PS5_ARM_SERVICE_RESUME
+    const auto resume = x.resume_pc;
+    x.resume_pc = 0;
+    if (resume && r.primary && x.pending && x.hooks.guest && !x.profit && x.deadline_500x) {
+        // A committed near RET changed only RIP/RSP. Consume once, even
+        // if fetch, the stop guard or the first native lookup declines.
+        r.pc = resume;
+        flags = x.service_flags;
+        r.resume_mxcsr = x.service_mxcsr;
+        ++x.resume_hits;
+    } else
+#endif
     if (x.hooks.guest && x.profit && r.primary) {
         // Most measured entries are retained. Decide before reconstructing
         // lazy flags, reading code, starting timers or touching FEX state.

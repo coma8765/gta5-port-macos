@@ -5,6 +5,12 @@ namespace ps5::cpu {
 // Borrowed by the paused session owner. An epoch of zero forbids both
 // lookup and publication, even when a previous proof still matches.
 struct NativeServiceText {
+#ifdef PS5_ARM_SERVICE_RESUME
+    // Only after the ordinary math guards. The next checked RET still owns
+    // all validation and charging. No instruction or guest access here.
+    virtual void arm_math_resume(unsigned, const Exit&) {}
+    virtual uint64_t math_resume_hits() const { return 0; }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     struct Snapshot { bool resident{}, native{}, gpu_pending{}; };
     virtual Snapshot service_snapshot(unsigned) const { return {}; }

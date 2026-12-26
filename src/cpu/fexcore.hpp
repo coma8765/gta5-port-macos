@@ -28,8 +28,16 @@ public:
         bool gpu_pending, primary;
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
+#ifdef PS5_ARM_SERVICE_RESUME
+        uint32_t resume_mxcsr{};
+#endif
     };
     bool enable_lazy_state();
+#ifdef PS5_ARM_SERVICE_RESUME
+    bool matches_math_trap(const Registers&) const;
+    void resume_math_at(uint64_t);
+    uint64_t math_resume_hits() const;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     bool resident_arm_service() const;
     struct ServiceBank {
