@@ -3,7 +3,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from arm_native import decoder, lower
+from arm_native import REG, decoder, lower
+from native_region import FLAGS, modified
 
 
 def move_compare_forms():
@@ -199,6 +200,16 @@ def generate():
             raw += (0x200000 + 36 - (pc + len(raw) + 4)).to_bytes(4, 'little')
         insn = next(decoder.disasm(raw, pc))
         body, edges, cc = lower(insn)
+        # Independent decoder check of each regional exit map. Capstone
+        # also marks undefined DIV flags and some read-only operands.
+        writes = {insn.reg_name(r) for r in insn.regs_access()[1]}
+        effects = modified(insn, body)
+        for name in writes:
+            if name in REG and not effects & (1 << REG[name]):
+                if insn.mnemonic not in ('test', 'cdq', 'cqo'):
+                    raise ValueError(f'{encoded} missing regional write to {name}')
+        if writes & {'eflags', 'rflags'} and not effects & FLAGS and insn.mnemonic not in ('div', 'idiv'):
+            raise ValueError(f'{encoded} missing regional flag write')
         indirect = insn.mnemonic in ('ret', 'jmp', 'call')
         expected = [] if indirect else [insn.address + len(raw)]
         if insn.size != len(raw) or cc is not None or edges != expected:

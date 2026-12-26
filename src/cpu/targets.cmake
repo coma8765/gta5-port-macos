@@ -137,6 +137,13 @@ if(BUILD_TESTING)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/fex_build.cmake")
+set(PS5_ARM_TRACE_FRAME "OFF" CACHE STRING "Diagnostic native block trace frame, one-based, or OFF")
+if(NOT "${PS5_ARM_TRACE_FRAME}" STREQUAL "OFF")
+    if(NOT PS5_FEXCORE OR NOT "${PS5_ARM_TRACE_FRAME}" MATCHES "^[1-9][0-9]*$" OR
+       PS5_ARM_TRACE_FRAME GREATER 4294967295)
+        message(FATAL_ERROR "PS5_ARM_TRACE_FRAME requires checked FEX and a positive 32-bit frame number")
+    endif()
+endif()
 if(PS5_FEXCORE)
     option(PS5_FEX_REPLAY "Enable diagnostic in-memory replay of a sampled guest quantum" OFF)
     set(PS5_FEX_STATIC_HEADER "" CACHE FILEPATH "Trusted, privately generated static region header")
@@ -170,8 +177,11 @@ if(PS5_FEXCORE)
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py" --raw "${native_image}"
                     --base 0x1700000 --output "${PS5_ARM_NATIVE_HEADER}.tmp"
             COMMAND "${CMAKE_COMMAND}" -E rename "${PS5_ARM_NATIVE_HEADER}.tmp" "${PS5_ARM_NATIVE_HEADER}"
-            DEPENDS tools/arm_native.py tools/native_frame.py tools/native_packed.py tools/native_fp.py tools/native_integer.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
+            DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_fp.py tools/native_integer.py tools/fex_regions_aot.py tests/cpu/fex_regions_aot.py VERBATIM)
         add_custom_target(arm_fixture DEPENDS "${PS5_ARM_NATIVE_HEADER}")
+    endif()
+    if(PS5_ARM_TRACE_FRAME AND NOT PS5_ARM_NATIVE_HEADER)
+        message(FATAL_ERROR "PS5_ARM_TRACE_FRAME requires a generated native program")
     endif()
     if(PS5_FEX_STATIC_HEADER AND PS5_ARM_NATIVE_HEADER)
         message(FATAL_ERROR "Choose exactly one private compiler")
@@ -182,6 +192,9 @@ if(PS5_FEXCORE)
             target_compile_definitions(${adapter} PRIVATE PS5_FEXCORE)
             if(PS5_ARM_NATIVE_HEADER)
                 target_sources(${adapter} PRIVATE src/cpu/arm_native.cpp)
+                if(PS5_ARM_TRACE_FRAME)
+                    target_compile_definitions(${adapter} PRIVATE PS5_ARM_TRACE_FRAME=${PS5_ARM_TRACE_FRAME})
+                endif()
                 target_compile_definitions(${adapter} INTERFACE PS5_ARM_NATIVE_SERVICES)
                 target_compile_definitions(${adapter} PRIVATE PS5_ARM_NATIVE_HEADER="${PS5_ARM_NATIVE_HEADER}")
                 if(PS5_ARM_NATIVE_FIXTURE)
@@ -239,13 +252,21 @@ if(PS5_FEXCORE)
             set(span_header "${CMAKE_CURRENT_BINARY_DIR}/native_spans.hpp")
             add_custom_command(OUTPUT "${span_header}" "${CMAKE_CURRENT_BINARY_DIR}/native_spans.inc"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_spans.py" "${span_header}"
-                DEPENDS tools/arm_native.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
                         tests/cpu/native_spans.py VERBATIM)
             add_executable(native_spans_test tests/cpu/native_spans.cpp src/cpu/arm_native.cpp
                            src/cpu/fex_memory.cpp "${span_header}")
             target_compile_definitions(native_spans_test PRIVATE PS5_ARM_NATIVE_HEADER="${span_header}")
             target_include_directories(native_spans_test PRIVATE include src "${CPU_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}")
             add_test(NAME cpu.native_spans COMMAND native_spans_test)
+            foreach(frame IN ITEMS 1 3)
+                set(target native_trace_${frame}_test)
+                add_executable(${target} tests/cpu/native_trace.cpp src/cpu/arm_native.cpp src/cpu/fex_memory.cpp)
+                target_compile_definitions(${target} PRIVATE PS5_ARM_NATIVE_HEADER="native_trace.hpp" PS5_ARM_TRACE_FRAME=${frame})
+                target_include_directories(${target} PRIVATE include src/cpu tests/cpu "${CPU_INCLUDE}")
+                add_test(NAME cpu.native_trace_${frame} COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_trace.py" "$<TARGET_FILE:${target}>" "${frame}")
+            endforeach()
             set(move_header "${CMAKE_CURRENT_BINARY_DIR}/native_moves.hpp")
             set(move_image "${CMAKE_CURRENT_BINARY_DIR}/native_moves.bin")
             add_custom_command(OUTPUT "${move_header}"
@@ -254,7 +275,7 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/arm_native.py" --raw "${move_image}"
                         --base 0x1620000 --output "${move_header}.tmp"
                 COMMAND "${CMAKE_COMMAND}" -E rename "${move_header}.tmp" "${move_header}"
-                DEPENDS tools/arm_native.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_moves.py VERBATIM)
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tests/cpu/native_moves.py VERBATIM)
             add_executable(native_moves_test tests/cpu/native_moves.cpp src/cpu/arm_native.cpp "${move_header}")
             target_compile_definitions(native_moves_test PRIVATE PS5_ARM_NATIVE_HEADER="${move_header}")
             target_include_directories(native_moves_test PRIVATE src "${CPU_INCLUDE}")
@@ -267,7 +288,7 @@ if(PS5_FEXCORE)
             add_custom_command(OUTPUT "${group_header}" "${group_image}"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_grouped.py"
                         "${group_header}" "${group_image}"
-                DEPENDS tools/arm_native.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
                         tests/cpu/native_grouped.py VERBATIM)
             add_executable(native_grouped_test tests/cpu/native_grouped.cpp src/cpu/arm_native.cpp
                            "${group_header}" "${group_image}")
@@ -279,7 +300,7 @@ if(PS5_FEXCORE)
             set(diff_header "${CMAKE_CURRENT_BINARY_DIR}/native_differential.hpp")
             add_custom_command(OUTPUT "${diff_header}"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_differential.py" "${diff_header}"
-                DEPENDS tools/arm_native.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
                         tests/cpu/native_differential.py VERBATIM)
             add_executable(native_differential_test tests/cpu/native_differential.cpp "${diff_header}")
             target_include_directories(native_differential_test PRIVATE src/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
@@ -299,6 +320,8 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_threads COMMAND native_threads_test)
             set_tests_properties(cpu.native_threads PROPERTIES TIMEOUT 30 ENVIRONMENT
                 "PS5_EXPERIMENT_ARM_NATIVE=1;PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1")
+            add_test(NAME cpu.native_warm_sites COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_warm.py")
             add_test(NAME cpu.native_integer COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_integer.py")
             add_executable(arm_native_test tests/cpu/fex_regions_aot.cpp)

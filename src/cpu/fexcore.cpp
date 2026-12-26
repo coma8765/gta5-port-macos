@@ -1665,6 +1665,9 @@ struct FexExecutor::Impl {
             if (std::string_view(arm_mode) != "1" || !continuous_requested() || ahead)
                 throw std::invalid_argument("arm_native_requires_checked_jit");
             arm = std::make_unique<arm_native::Dispatcher>();
+#ifdef FEXCORE_CHECKED_METRICS_V1
+            if (!arm->warm_sites().empty()) checked_plan.pending = true;
+#endif
 #else
             throw std::invalid_argument("arm_native_header_unavailable");
 #endif
@@ -2292,13 +2295,38 @@ bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_po
         const auto count = x.hooks.run.CompiledBlocks;
         const auto bytes = x.hooks.run.EmittedBytes;
 #endif
-        const bool prepared = x.checked_plan.prepare(x.memory, settings, stop, [&](uint64_t pc) {
+        auto compile = [&](uint64_t pc) {
             x.ctx->CompileRIP(x.thread, pc);
             x.used = x.hooks.run.CompiledBlocks; // Include warmed code in invalidation.
-        });
+        };
+        bool prepared = x.checked_plan.prepare(x.memory, settings, stop, compile);
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_METRICS_V1)
         if (x.arm) {
             if (!x.checked_plan.recording) x.hooks.collecting = nullptr;
+            // The optional private N0 tail is only a compilation hint. Match
+            // the current program first, then decode live immutable memory
+            // through the checked frontend. No guest instructions run here.
+            const auto hints = x.arm->warm_sites();
+            if (!hints.empty()) {
+                prepared = true;
+                size_t submitted = 0;
+                const auto before = x.hooks.run.CompiledBlocks;
+                if (!stop() && x.arm->validate_generation(x.memory)) {
+                    fenv_t saved;
+                    fegetenv(&saved);
+                    for (auto pc : hints) {
+                        // Recorded starts have priority within the existing startup cap.
+                        if (stop() || x.hooks.run.CompiledBlocks - count >= 16384) break;
+                        if (pc && pc < (1ULL << 47) && x.memory.text(pc)) {
+                            compile(pc);
+                            ++submitted;
+                        }
+                    }
+                    fesetenv(&saved);
+                }
+                std::fprintf(stderr, "ARM_OFFLINE entries=%zu submitted=%zu regions=%llu\n",
+                             hints.size(), submitted, x.hooks.run.CompiledBlocks - before);
+            }
             std::fprintf(stderr, "ARM_WARM regions=%llu compile_ns=%llu bytes=%llu wall_ns=%llu\n",
                          x.hooks.run.CompiledBlocks - count, x.hooks.run.CompileNS - ns,
                          x.hooks.run.EmittedBytes - bytes, now() - start);

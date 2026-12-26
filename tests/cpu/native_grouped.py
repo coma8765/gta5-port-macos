@@ -1,10 +1,12 @@
 """Generate overlapping synthetic profile rows to exercise grouped dispatch."""
+from array import array
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import emit, inventory, continuations
 from native_frame import trace
+from native_region import select
 
 BASE = 0x100000
 # CALL rax / PUSH -128 / POP rcx / JMP [rdi] / trap / INC eax / RET / trap
@@ -37,6 +39,13 @@ def generate(header, image):
     program = program.ljust(160, b'\xcc') + outer + bytes.fromhex('4883c420 5d c3')
     for j in (64, 76, 85, 96, 129, 160, 191, 201):
         rows.append(dict(pc=BASE+j, hex=program[j:].hex(), retired=1))
+    # Repeated arithmetic loop with an internal call, stack aliases,
+    # conditional exit and the carry from ADD consumed by DEC.
+    loop = bytes.fromhex('8945fc 8b5dfc e815000000 ffc9 75f1')
+    callee = bytes.fromhex('01d3 895df8 8b45f8 01f8 8945f4 8b55f4 c3')
+    program = program.ljust(256, b'\xcc') + loop.ljust(32, b'\xcc') + callee
+    for j in (256, 259, 267, 269, 288, 304):
+        rows.append(dict(pc=BASE+j, hex=program[j:].hex(), retired=1))
     blocks, spans, observed = inventory(rows, len(rows))
     if not trace(blocks[BASE+64], blocks, continuations(blocks)):
         raise ValueError('frame specialization missing')
@@ -60,7 +69,13 @@ def generate(header, image):
             raise
     else:
         raise ValueError('accepted missing continuation span')
-    output = '\n'.join(emit(blocks, spans, observed))
+    path = [BASE+256, BASE+288, BASE+267]
+    if select(blocks, array('Q', (path+[0])*50), 1):
+        raise ValueError('region crossed a dispatch boundary')
+    regions = select(blocks, array('Q', path*100+[0]), 1)
+    if regions.get(path[0]) != tuple((path*6)[:16]):
+        raise ValueError('missing training path')
+    output = '\n'.join(emit(blocks, spans, observed, regions))
     assert 'm.predict(' in output and 'm.recall(' in output
     header.write_text(output + '\n')
     image.write_text(f'constexpr uint64_t code = {BASE};\n'
