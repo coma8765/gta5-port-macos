@@ -1781,6 +1781,9 @@ protected:
         return !gpu_failure && !pending_access(address, size);
     }
     bool worker_gpu_pending() const { return bool(retire); }
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+    bool publishing_gpu_writes() const { return retirement_depth != 0; }
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
     bool resident_owner(unsigned thread) const {
         return !gpu_failure && !fence_host && lazy && resident && thread < threads.size() &&
@@ -1835,6 +1838,10 @@ public:
         }
         layout.erase(region);
         layout.merge(fragments);
+#ifdef PS5_CHECKED_ARM_DIRECT_COPY
+        // Even a fresh allocation at the same address needs a new service pause.
+        copies.owner = UINT_MAX;
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         // Discard operands observed before this change to the guest map.
         ++service_mutations;
@@ -2215,7 +2222,7 @@ private:
 #ifdef PS5_ARM_NATIVE_HEADER
         paused_at_service = result.reason == Reason::service && result.detail == "int3";
 #ifdef PS5_CHECKED_ARM_DIRECT_COPY
-        if (copies.enabled && paused_at_service && thread < first_child) {
+        if (copies.enabled && paused_at_service && thread < first_child && !publishing_gpu_writes()) {
             copies.owner = thread;
             copies.host = std::this_thread::get_id();
         }

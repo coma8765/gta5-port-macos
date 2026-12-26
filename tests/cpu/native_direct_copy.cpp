@@ -190,9 +190,74 @@ void publication(bool enabled) {
     f.reject(dst+page,src+page,8,"publish_failed");
 }
 
-void remap() {
-    // Only Unicorn exposes unmap_data. Its ordinary snapshot path must
-    // observe the new bytes even when the guest address is identical.
+void nested_publication(bool enabled) {
+    Fixture f(enabled);
+    auto& e = *f.engine;
+    f.pause(f.owner);
+    const cpu::GpuWriteRange pending{fence,8};
+    check(e.defer_gpu_writes({&pending,1},[&] {
+        // A service reached during publication cannot re-arm the owner.
+        f.pause(f.owner);
+        f.decline(dst,src,8);
+    }),"nested defer");
+    e.finish_gpu_writes();
+    f.decline(dst,src,8);
+    f.pause(f.owner);
+    f.transfer(dst,src,8,true);
+}
+
+void fex_remap(bool enabled) {
+    Fixture f(enabled);
+    auto& e = *f.engine;
+    const auto worker = e.create({.rip=code});
+    constexpr auto hole = aux + page;
+    // Plain data permits a 4 KiB hole inside a single 16 KiB host page.
+    // Prime both the read translations and the direct copy at its edges.
+    e.map(aux,region,6);
+    const auto original = pattern(region,43);
+    e.write(aux,original);
+    e.write(src,pattern(32,91));
+    f.pause(f.owner);
+    f.transfer(dst,hole-8,32,true);
+    f.transfer(dst+64,hole+page-8,32,true);
+    const auto before = snapshot(e,dst,96);
+    e.unmap_data(hole,page);
+    f.decline(dst,aux,32); // even intact ranges require a new pause
+    f.pause(f.owner);
+    f.reject(dst,hole-8,32,"memcpy_read_denied");
+    f.reject(hole-8,src,32,"memcpy_write_denied");
+    f.reject(hole-8,hole+page-8,32,"memcpy_read_denied"); // both invalid
+    check(snapshot(e,dst,96) == before &&
+          snapshot(e,aux,page) == Bytes(original.begin(),original.begin()+page) &&
+          snapshot(e,hole+page,region-2*page) == Bytes(original.begin()+2*page,original.end()),
+          "hole fault modified a surviving range");
+    f.transfer(dst,aux,32,true);
+    f.transfer(dst+64,hole+page,32,true);
+
+    e.map(hole,page,6);
+    check(snapshot(e,hole,page) == Bytes(page),"remap exposed stale bytes");
+    const auto fresh = pattern(page,53);
+    e.write(hole,fresh);
+    e.protect_data(aux,region,4);
+    f.pause(f.owner);
+    f.transfer(dst,hole,32,true);
+    check(snapshot(e,dst,32) == Bytes(fresh.begin(),fresh.begin()+32),"stale source span");
+    f.reject(hole,src,32,"memcpy_write_denied");
+    e.protect_data(aux,region,6);
+    f.transfer(hole,src,32,true);
+    // Checked permissions now span all three slices. A single host pointer
+    // must still stop at either edge of the replacement allocation.
+    f.transfer(dst,hole-8,32,false);
+    f.transfer(hole+page-8,src,32,false);
+    e.reset_thread(worker,{.rip=code});
+    f.decline(dst,hole,32);
+    f.pause(f.owner);
+    f.transfer(dst,hole,32,true);
+}
+
+void unicorn_remap() {
+    // The ordinary Unicorn snapshot path must also observe the new bytes
+    // even when the guest address is identical.
     auto e = cpu::unicorn();
     e->map(dst,page,6);
     for (auto seed : {3u,11u}) {
@@ -261,7 +326,9 @@ int main(int argc, char** argv) try {
         check(option == (enabled ? "" : "--off"),"mode mismatch");
         correctness(enabled);
         publication(enabled);
-        remap();
+        nested_publication(enabled);
+        fex_remap(enabled);
+        unicorn_remap();
     }
 } catch (const std::exception& ex) {
     std::fprintf(stderr,"native_direct_copy %s\n",ex.what());
