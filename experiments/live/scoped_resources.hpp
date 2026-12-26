@@ -14,6 +14,7 @@
 #include "gpu/indexed_copy_views.hpp"
 #include "gpu/indexed_bgra.hpp"
 #include "gpu/indexed_unorm_array.hpp"
+#include "gpu/indexed_small_texture.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_sampled.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
@@ -248,7 +249,7 @@ class Snapshotter {
             auto layout = !indexed_inputs && slot == 0xc8
                 ? gpu::indexed_fetch_layout(r.header, header) : std::nullopt;
             auto descriptors = !indexed_inputs && slot == 8
-                ? gpu::indexed_pixel_layout(r.header, header) : std::nullopt;
+                ? gpu::captured_pixel_layout(r.header, header) : std::nullopt;
             if (!indexed_inputs && slot == 0x20c)
                 descriptors = gpu::captured_compute_layout(r.header, header);
             if (layout) descriptors = gpu::captured_vertex_layout(r.header, header);
@@ -380,7 +381,10 @@ class Snapshotter {
             gpu::IndexedUnormArrayLayout layout;
             try { layout = gpu::indexed_unorm_array_layout(image); }
             catch (const gpu::Error&) { return missing((pointer(image)<<8) & 0xffffffffffffull,4); }
-            return sampled_plane(layout.address,layout.bytes);
+            // The tiled layout proves its own block alignment and padded extent.
+            // Permit adjacent mappings only for this exact read-only image.
+            fetch(layout.address,layout.bytes,Source::color_plane);
+            return;
         }
         if (image[3] == 0xa1b00204) {
             // Capture the original selectors. The normalized writable view
@@ -580,7 +584,13 @@ class Snapshotter {
     }
 
     void sampled_input(std::span<const Word,8> d, Word bank) {
-        if (bank == 0x8c && gpu::indexed_mip_control(d[3])) {
+        if (bank != 0x240 && gpu::indexed_small_texture_control(d[3])) {
+            gpu::IndexedUnormArrayLayout layout;
+            try { layout = gpu::indexed_small_texture_layout(d); }
+            catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
+            return sampled_plane(layout.address,layout.bytes);
+        }
+        if ((bank == 0x8c || bank == 0xc) && gpu::indexed_mip_control(d[3])) {
             gpu::IndexedMipLayout layout;
             try { layout = gpu::indexed_mip_layout(d); }
             catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
@@ -673,13 +683,15 @@ class Snapshotter {
                 }
             }
             if (it != pixel_layouts.end()) {
-                extended_pointer = it->second.pointer;
+                if (it->second.words) extended_pointer = it->second.pointer;
                 if (rsrc && !(rsrc->front() >> 28)) {
-                    if (*extended_pointer+2 <= pixel_words) extended_inputs(state, it->second, 0xc);
+                    if (extended_pointer && *extended_pointer+2 <= pixel_words) extended_inputs(state, it->second, 0xc);
                     for (Word at_word : it->second.direct_images) {
                         if (at_word+8 > pixel_words) continue;
                         const auto d = at<8>(state.sh,0xc+at_word);
                         if (d && gpu::indexed_bgra_volume_control((*d)[3])) sampled_bgra_volume_slots |= 1u << at_word;
+                        else if (d && (gpu::indexed_mip_control((*d)[3]) ||
+                                       gpu::indexed_small_texture_control((*d)[3]))) sampled_input(*d,0xc);
                         else if (d && gpu::indexed_unorm_array_control((*d)[3])) storage_image(*d);
                         else if (d && data_control((*d)[3])) data_image(*d);
                     }

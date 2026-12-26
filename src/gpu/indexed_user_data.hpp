@@ -51,7 +51,7 @@ inline std::optional<IndexedDescriptorLayout> indexed_descriptor_layout(
     if (!user || read(*user+42,2) || read(*user+44,2) != 11) return {};
     const Word words = Word(read(*user+40,2));
     const auto direct = section(*user,22,2);
-    if ((!compute && !words && !(vertex && capture)) || words > (compute ? 128u : indexed_pixel_eud_words) || !direct) return {};
+    if ((!compute && !words && !capture) || words > (compute ? 128u : indexed_pixel_eud_words) || !direct) return {};
     const Word pointer = Word(read(*direct+5*2,2));
     // Direct-only headers declare no EUD and mark its SGPR absent.
     if (words ? (pointer >= 31 || ((compute || vertex) && pointer % 2)) : pointer != 0xffff) return {};
@@ -118,6 +118,13 @@ inline auto captured_vertex_layout(Address header, std::span<const uint8_t> h) {
 
 inline auto indexed_vertex_layout(Address header, std::span<const uint8_t> h) {
     return indexed_descriptor_layout(header,h,false,false,true);
+}
+
+// Direct pixel images still need immutable snapshots when there is no EUD.
+inline auto captured_pixel_layout(Address header, std::span<const uint8_t> h) {
+    auto layout = indexed_descriptor_layout(header,h,false,true);
+    if (layout && !layout->words && layout->direct_images.empty()) layout.reset();
+    return layout;
 }
 
 inline auto indexed_pixel_layout(Address header, std::span<const uint8_t> h) {

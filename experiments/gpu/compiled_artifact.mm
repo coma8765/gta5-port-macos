@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <map>
 
 #include "compiled_artifact.hpp"
 #include "indexed_texture_lease.hpp"
@@ -18,6 +19,7 @@
 #include "gpu/indexed_bgra.hpp"
 #include "gpu/indexed_data_image.hpp"
 #include "gpu/indexed_unorm_array.hpp"
+#include "gpu/indexed_small_texture.hpp"
 #include "gpu/indexed_stage_resources.hpp"
 #include "gpu/indexed_sampled_volume.hpp"
 #include "gpu/indexed_sampler_constants.hpp"
@@ -2939,6 +2941,12 @@ IndexedStage load_indexed_stage(id<MTLDevice> device, NSString* hash, const Subm
         ![digest(source) isEqual:expected(".metal")])
         fail("indexed_pack_hash_mismatch");
     const auto abi = json_bytes(abi_data);
+    if (id native = abi[@"native_barycentric"]) {
+        const auto topology = register_value(draw.registers,0xc242);
+        if (!boolean(native) || kind != CompiledStage::fragment || draw.indices.automatic ||
+            topology != Word(PrimitiveTopology::triangle_list) || !device.supportsShaderBarycentricCoordinates)
+            fail("unsupported_indexed_barycentric");
+    }
     NSString* entry = vertex ? @"vertex_main" : mesh ? @"mesh_main" : @"fragment_main";
     if (mesh) {
         result.local = indexed_mesh_abi(abi,draw);
@@ -3150,10 +3158,16 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
     if (indexed_mip_control(d[3])) {
         const auto layout = indexed_mip_layout(d);
         const auto raw = resource_range(layout.address,layout.bytes,memory);
-        const bool bgra = layout.format == IndexedMipFormat::bgra8_unorm;
+        const bool bgra = layout.format == IndexedMipFormat::bgra8_unorm ||
+                          layout.format == IndexedMipFormat::bgra8_srgb;
         if (!bgra && !device.supportsBCTextureCompression) fail("unsupported_indexed_bc_device");
-        const bool bc1 = layout.format == IndexedMipFormat::bc1_srgb;
-        const auto format = bgra ? MTLPixelFormatBGRA8Unorm : bc1 ? MTLPixelFormatBC1_RGBA_sRGB :
+        const bool bc1 = layout.format == IndexedMipFormat::bc1_srgb ||
+                         layout.format == IndexedMipFormat::bc1_unorm;
+        const auto format = layout.format == IndexedMipFormat::bgra8_srgb ? MTLPixelFormatBGRA8Unorm_sRGB :
+            bgra ? MTLPixelFormatBGRA8Unorm :
+            layout.format == IndexedMipFormat::bc1_unorm ? MTLPixelFormatBC1_RGBA :
+            bc1 ? MTLPixelFormatBC1_RGBA_sRGB :
+            layout.format == IndexedMipFormat::bc6h_ufloat ? MTLPixelFormatBC6H_RGBUfloat :
             layout.format == IndexedMipFormat::bc3_srgb ? MTLPixelFormatBC3_RGBA_sRGB :
             layout.format == IndexedMipFormat::bc5_unorm ? MTLPixelFormatBC5_RGUnorm :
                                                            MTLPixelFormatBC7_RGBAUnorm_sRGB;
@@ -3173,9 +3187,14 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
         mipmapped = layout.levels>1;
         return texture;
     }
+    if (indexed_small_texture_control(d[3])) {
+        const auto a = indexed_small_texture(d,memory);
+        return sampled(MTLPixelFormatR8Unorm,a.width,a.height,1,a.width,a.linear.size(),a.linear);
+    }
     if (indexed_unorm_array_control(d[3])) {
         const auto a = indexed_unorm_array(d,memory);
-        const auto format = a.texel_bytes == 1 ? MTLPixelFormatR8Unorm :
+        const auto format = a.texel_bytes == 4 ? MTLPixelFormatBGRA8Unorm :
+            a.texel_bytes == 1 ? MTLPixelFormatR8Unorm :
             a.rg ? MTLPixelFormatRG8Unorm : MTLPixelFormatR16Unorm;
         const size_t row = size_t(a.width)*a.texel_bytes;
         return sampled(format,a.width,a.height,a.layers,row,row*a.height,a.linear);
@@ -3285,8 +3304,13 @@ id<MTLSamplerState> indexed_graphics_sampler(id<MTLDevice> device, const std::ar
     return [device newSamplerStateWithDescriptor:d];
 }
 
+// Sampled resources are immutable within one encoder. Never share views
+// across a compute boundary or publications to the guest.
+using IndexedTextureCache = std::map<std::array<Word,8>,id<MTLTexture>>;
+
 void bind_indexed_descriptors(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
-                         const IndexedStage& stage, std::span<const Snapshot> memory, bool vertex) {
+                         const IndexedStage& stage, std::span<const Snapshot> memory, bool vertex,
+                         IndexedTextureCache& cache) {
     if (stage.resources.images.size() != stage.texture_slots.size() ||
         stage.resources.samplers.size() > indexed_sampler_limit)
         fail("indexed_resource_count");
@@ -3306,7 +3330,8 @@ void bind_indexed_descriptors(id<MTLDevice> device, id<MTLRenderCommandEncoder> 
             continue;
         }
         const auto& d = stage.resources.images[i];
-        auto texture = indexed_sampled_uma(device,d,memory,mipmapped);
+        auto& texture = cache[d];
+        if (!texture) texture = indexed_sampled_uma(device,d,memory,mipmapped);
         if (!texture || (texture.pixelFormat == MTLPixelFormatR8Uint) != stage.unsigned_textures[i] ||
             (texture.textureType == MTLTextureType2DArray) != ((d[3] >> 28) == 13))
             fail("indexed_texture_shape");
@@ -3392,6 +3417,7 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             ~EndPass() { [encoder endEncoding]; }
         } pass{encoder};
         DrawUploads uploads;
+        IndexedTextureCache texture_cache;
         for (const auto& item : items) @autoreleasepool {
             if (!item.draw || (!single_pair && !item.segment)) fail("invalid_indexed_item");
             const auto& draw = *item.draw;
@@ -3516,8 +3542,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             }
             if (!ps.sampled_only && (!ps.input.module.push_constants.empty() || !ps.input.module.bindings.empty()))
                 bind_stage(device,encoder,ps.bindings,false,p.draw_offset,&uploads);
-            if (!mesh) bind_indexed_descriptors(device,encoder,vs,memory,true);
-            bind_indexed_descriptors(device,encoder,ps,memory,false);
+            if (!mesh) bind_indexed_descriptors(device,encoder,vs,memory,true,texture_cache);
+            bind_indexed_descriptors(device,encoder,ps,memory,false,texture_cache);
             const auto& r = state.raster;
             [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
             [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];

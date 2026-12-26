@@ -316,6 +316,19 @@ int main() try {
             }
             write(descriptors,std::array<uint32_t,4>{stream,16u<<16,8,0x5204});
             write(attr,std::array<uint32_t,2>{0,0});
+            auto tiled_array = [&](uint32_t layers, bool wait) {
+                std::vector<uint32_t> packet{0xc0087600,0x0c,image>>8,0xc3800000,0xfc00f,
+                    0xd0500f2e,layers-1,0x700000,0,0,0xc0012d00,3,2};
+                if (wait) packet.insert(packet.end(),{0xc0079300,0x10,mid-4,0,0,0,0,0,0});
+                inputs = make(packet);
+                return capture_resources(*engine,mappings,inputs,registry).missing;
+            };
+            check(tiled_array(3,false).empty());
+            extent(image,49152);
+            const auto split_wait = tiled_array(3,true);
+            check(split_wait.size()==1 && split_wait[0].address==mid-4 && split_wait[0].bytes==8);
+            const auto truncated = tiled_array(7,false);
+            check(truncated.size()==1 && truncated[0].address==image && truncated[0].bytes==114688);
             for (auto format : {56u,22u}) {
                 auto sample = [&](uint32_t address, uint32_t height, bool wait) {
                     auto packet = typed;
@@ -1027,6 +1040,17 @@ int main() try {
         check(layout && layout->pointer == 28 && layout->words == 28);
         check(layout->images == std::vector<gpu::Word>{0,8});
         check(layout->buffers == std::vector<gpu::Word>{16,20,24});
+        auto direct_ps = h;
+        put(direct_ps,user+40,uint16_t{0});
+        put(direct_ps,direct+10,uint16_t{0xffff});
+        put(direct_ps,images,uint16_t{0});
+        put(direct_ps,images+2,uint16_t{0x8008});
+        for (size_t i=0;i<3;++i) put(direct_ps,buffers+2*i,uint16_t(0x800c+4*i));
+        const auto direct_layout = gpu::captured_pixel_layout(address,direct_ps);
+        check(direct_layout && !direct_layout->words && direct_layout->direct_images == std::vector<gpu::Word>{0});
+        check(!gpu::indexed_pixel_layout(address,direct_ps));
+        put(direct_ps,direct+10,uint16_t{28});
+        check(!gpu::captured_pixel_layout(address,direct_ps));
         auto large = h;
         put(large,user+40,uint16_t{256});
         put(large,images+2,uint16_t{280});
