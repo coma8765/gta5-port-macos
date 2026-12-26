@@ -9,7 +9,8 @@
 
 namespace ps5::gpu {
 enum class IndexedSurfaceFormat {
-    bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float, rg11b10_float, r8_unorm
+    bgra8_unorm, rgb10a2_unorm, rgba8_unorm, bgra8_srgb, rg16_float, rgba16_float, rg11b10_float, r8_unorm,
+    r32_float
 };
 
 struct IndexedTiledBgraTarget {
@@ -220,6 +221,8 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
 }
 
 inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const Snapshot> memory) {
+    if (d[3] == 0x90000204 && (d[1] & ~0xc00000ffu) == (22u << 20))
+        return {linear_r32_image(d), memory, IndexedSurfaceFormat::r32_float, false};
     if (d[3] == 0x90000204)
         return {linear_r8_image(d), memory, IndexedSurfaceFormat::r8_unorm, false};
     if (d[3] == 0x91b00fac && ((d[1] >> 20) & 0x1ff) == 71) {

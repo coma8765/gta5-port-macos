@@ -10,7 +10,7 @@ struct LinearColor {
 };
 
 namespace linear_detail {
-enum class Plane { bgra, data, r8 };
+enum class Plane { bgra, data, r8, r32 };
 
 // AnyPS5 7251c7a8 ColorTargetLayout.cpp, SW_LINEAR. Only dense rows
 // whose active bytes already satisfy the 256-byte pitch alignment.
@@ -20,6 +20,7 @@ inline LinearColor dense_extent(Address base, Word width, Word height, Plane pla
     const auto bytes = pitch * height;
     if (!base || pitch % 256 || base > (Address{1} << 48) - bytes)
         throw Error{plane == Plane::bgra ? "invalid_linear_bgra_extent" :
+                    plane == Plane::r32 ? "invalid_linear_r32_extent" :
                     plane == Plane::r8 ? "invalid_linear_r8_extent" : "invalid_linear_data_extent",
                     0, base, bytes, "resource"};
     return {base, width, height, bytes};
@@ -33,12 +34,14 @@ inline LinearColor image(std::span<const Word, 8> d, Plane plane) {
     const bool valid = plane == Plane::bgra ?
         (format == (56u << 20) && d[3] == 0xd0000f2e) :
         plane == Plane::r8 ? (format == (1u << 20) && d[3] == 0x90000204) :
+        plane == Plane::r32 ? (format == (22u << 20) && d[3] == 0x90000204) :
         ((format == (29u << 20) && d[3] == 0xd000022c) ||  // RG16_FLOAT, array
          (format == (22u << 20) && d[3] == 0xd0000204) ||  // R32_FLOAT, array
          (format == (27u << 20) && d[3] == 0x9000022c));   // RG16_UINT, 2D
     if (!valid || (d[2] & ~0x0fffcfffu) ||
         d[4] || (d[5] & ~0x00700000u) || d[6] || d[7])
         throw Error{plane == Plane::bgra ? "unsupported_linear_bgra_image" :
+                    plane == Plane::r32 ? "unsupported_linear_r32_image" :
                     plane == Plane::r8 ? "unsupported_linear_r8_image" : "unsupported_linear_data_image", 0};
     return dense_extent((Address(d[0]) << 8) | (Address(d[1] & 255) << 40),
                         1 + (d[1] >> 30) + ((d[2] & 4095) << 2), 1 + (d[2] >> 14), plane);
@@ -75,6 +78,12 @@ inline LinearColor linear_bgra_image(std::span<const Word, 8> d) {
 
 inline LinearColor linear_r8_image(std::span<const Word, 8> d) {
     return linear_detail::image(d, linear_detail::Plane::r8);
+}
+
+// AnyPS5 7251c7a8 TextureFormat.cpp maps format 22 to R32_SFLOAT.
+// This sampled 2D view is distinct from the compute array descriptor.
+inline LinearColor linear_r32_image(std::span<const Word, 8> d) {
+    return linear_detail::image(d, linear_detail::Plane::r32);
 }
 
 inline LinearColor linear_data_image(std::span<const Word, 8> d) {

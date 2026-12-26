@@ -3044,6 +3044,7 @@ id<MTLTexture> indexed_texture_uma(id<MTLDevice> device, const IndexedSurface& s
     case IndexedSurfaceFormat::rg11b10_float: format = MTLPixelFormatRG11B10Float; break;
     case IndexedSurfaceFormat::rgba16_float: format = MTLPixelFormatRGBA16Float; break;
     case IndexedSurfaceFormat::r8_unorm: format = MTLPixelFormatR8Unorm; break;
+    case IndexedSurfaceFormat::r32_float: format = MTLPixelFormatR32Float; break;
     case IndexedSurfaceFormat::rg16_float: format = MTLPixelFormatRG16Float; break;
     }
     auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:s.width height:s.height mipmapped:NO];

@@ -130,6 +130,35 @@ void sampled_256() {
         reject("unsupported_indexed_texture", [&] { indexed_texture(bad,memory); });
 }
 
+void linear_r32_sample() {
+    constexpr Word width = 512, height = 512;
+    constexpr Address base = (Address{7} << 40) | source;
+    auto d = image(base, width, height);
+    d[1] = Word(base >> 40) | (22u << 20) | ((width - 1) << 30);
+    d[3] = 0x90000204;
+    std::vector<uint8_t> raw(width * height * 4);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = uint8_t(i ^ (i >> 11));
+    const std::array memory{Snapshot{base,raw}};
+    const auto sampled = indexed_texture(draw(d,width,height,false), memory);
+    check(!sampled.target && !sampled.arrayed && !sampled.key_bytes &&
+          sampled.format == IndexedSurfaceFormat::r32_float && sampled.pixel_bytes() == 4 &&
+          sampled.width == width && sampled.height == height && sampled.address == base &&
+          sampled.bytes == raw.size() && sampled.linear == raw);
+    reject("invalid_indexed_writeback", [&] { indexed_writeback(sampled,raw); });
+    const std::array short_input{Snapshot{base,std::span(raw).first(raw.size()-1)}};
+    reject("missing_range", [&] { indexed_texture(d,short_input); });
+    reject("unsupported_linear_data_image", [&] { linear_data_image(d); });
+    reject("unsupported_linear_r8_image", [&] { linear_r8_image(d); });
+    for (Word slot : {1u,2u,3u,4u,5u,6u,7u}) {
+        auto bad = d;
+        bad[slot] ^= slot == 1 ? (1u << 20) : slot == 2 ? (1u << 12) : 1u;
+        reject("unsupported_linear_r32_image", [&] { linear_r32_image(bad); });
+    }
+    auto bad_pitch = d;
+    bad_pitch[1] ^= 1u << 30;
+    reject("invalid_linear_r32_extent", [&] { indexed_texture(bad_pitch,memory); });
+}
+
 void linear_r8_target() {
     constexpr Word width = 512, height = 512, info = 0x8004;
     const auto step = draw({},width,height,false,0,keys,0,info);
@@ -421,6 +450,7 @@ int main() {
     standard_to_linear();
     sampled_256();
     linear_r8_target();
+    linear_r32_sample();
     rg16_sampled_and_target();
     tiled_bgra_roundtrip();
     rgba16_dcc_roundtrip();
