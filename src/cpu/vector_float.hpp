@@ -254,7 +254,7 @@ inline uint32_t scoped_divide_bits(uint32_t lhs, uint32_t rhs, uint32_t& mxcsr) 
 
 // VCMPPS uses four mutually exclusive relations. Predicate bit 4
 // reverses quiet/signaling behavior without changing the result mask.
-inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t& status, unsigned predicate) {
+inline uint32_t compare_binary32(uint32_t a, uint32_t b, unsigned opcode, uint32_t& status, unsigned predicate) {
     constexpr uint32_t sign = 0x80000000u;
     const auto x = a & ~sign, y = b & ~sign;
     enum Relation : unsigned { less = 1, equal = 2, greater = 4, unordered = 8 };
@@ -268,7 +268,7 @@ inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t&
     if (x > 0x7f800000u || y > 0x7f800000u) {
         const bool signaling = ((predicate & 3) == 1 || (predicate & 3) == 2) != bool(predicate & 16);
         const auto snan = [](uint32_t v) { return v > 0x7f800000u && v < 0x7fc00000u; };
-        if (maximum || signaling || snan(x) || snan(y)) status |= 1;
+        if (opcode != 0xc2 || signaling || snan(x) || snan(y)) status |= 1;
         relation = unordered;
     } else {
         if ((x && x < 0x800000u) || (y && y < 0x800000u)) status |= 2;
@@ -279,8 +279,10 @@ inline uint32_t compare_binary32(uint32_t a, uint32_t b, bool maximum, uint32_t&
             relation = smaller ? less : greater;
         }
     }
-    // MAXPS forwards the second operand unchanged on unordered or equal inputs.
-    if (maximum) return relation == greater ? a : b;
+    // MINPS and MAXPS forward the second operand on unordered or equal
+    // inputs, preserving its NaN payload, signaling bit and sign of zero.
+    if (opcode == 0x5d) return relation == less ? a : b;
+    if (opcode == 0x5f) return relation == greater ? a : b;
     return (truth[predicate & 15] & relation) ? UINT32_MAX : 0;
 }
 
@@ -301,7 +303,7 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
     for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) {
         auto a = lhs[i], b = rhs[i];
         // Integer inputs and comparison masks must never be processed as
-        // floats. MAXPS forwards its selected operand without FTZ rounding.
+        // floats. MINPS/MAXPS select an operand without FTZ rounding.
         if (opcode == 0x5b && pp == 0) {
             result[i] = dword_to_binary32(b, status);
             continue;
@@ -313,9 +315,9 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
         }
         const auto prior = status;
         prepare_scoped_fp(modes, status, a, b);
-        if (opcode == 0x5b || opcode == 0x5f || opcode == 0xc2) {
+        if (opcode == 0x5b || (scoped && opcode == 0x5d) || opcode == 0x5f || opcode == 0xc2) {
             result[i] = opcode == 0x5b ? truncate_binary32(b, status)
-                                      : compare_binary32(a, b, opcode == 0x5f, status, predicate);
+                                      : compare_binary32(a, b, opcode, status, predicate);
             status |= prior;
             continue;
         }

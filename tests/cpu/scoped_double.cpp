@@ -294,6 +294,42 @@ struct Cases {
               scoped,pack({two,half,neg|two,neg|half}),0);
     }
 
+    void extrema_packed() {
+        constexpr uint32_t one=0x3f800000, two=0x40000000, neg=0x80000000;
+        constexpr uint32_t nan=0x7fc12345, snan=0xff812345, inf=0x7f800000;
+        using Words=std::array<uint32_t,8>;
+        auto pack=[](Words v) { return std::bit_cast<Lanes>(v); };
+        const auto a=pack({neg|two,one,neg,0,nan,one,inf,neg|inf});
+        const auto b=pack({neg|one,neg|two,0,neg,two,snan,neg|inf,one});
+        for (bool wide : {false,true}) for (uint8_t op : {0x5d,0x5f}) {
+            const auto vex=uint8_t(wide ? 0xfc : 0xf8);
+            const unsigned width=wide ? 32 : 16;
+            // Equal zeros and unordered pairs forward the second operand bit-for-bit.
+            auto lanes=op==0x5d ? Words{neg|two,neg|two,0,neg,two,snan,neg|inf,neg|inf}
+                                : Words{neg|one,one,0,neg,two,snan,inf,one};
+            if (!wide) lanes[4]=lanes[5]=lanes[6]=lanes[7]=0;
+            const auto expected=pack(lanes);
+            const std::vector<uint8_t> reg{0xc5,vex,op,0xc1};
+            const std::vector<uint8_t> mem{0xc5,vex,op,0x44,0x0a,108};
+            probe(reg,a,b,scoped|4,expected,wide ? 1 : 0);
+            probe(mem,a,b,scoped,expected,wide ? 1 : 0,UINT64_MAX,3,{},width);
+            probe(mem,a,b,scoped,a,0,UINT64_MAX,3,"read_unmapped",width,true);
+            for (auto mode : {0x1f00,0x3f80})
+                probe(reg,a,b,mode,a,0,UINT64_MAX,0,"unsupported_packed_float_mxcsr");
+            probe(reg,pack({nan,one}),pack({one,nan}),scoped,pack({one,nan}),1);
+            // FTZ alone cannot flush a selected subnormal. DAZ preserves its sign.
+            const auto sub=pack({1,neg|1});
+            probe(reg,sub,sub,0x9f80,sub,2);
+            probe(reg,sub,sub,scoped,pack({0,neg}),0);
+        }
+        probe({0xc5,0xfc,0x10,0x17,  // vmovups ymm2, [rdi]
+               0xc5,0xec,0x5d,0xd1,  // vminps ymm2, ymm2, ymm1
+               0xc5,0xec,0x5f,0xd1,  // vmaxps ymm2, ymm2, ymm1
+               0xc5,0xfc,0x11,0x17,  // vmovups [rdi], ymm2
+               0xc5,0xfc,0x10,0x07}, // vmovups ymm0, [rdi]
+              a,b,scoped,b,1);
+    }
+
     void truncate() {
         const std::vector<uint8_t> reg32{0xc5,0xfb,0x2c,0xc0}, mem32{0xc5,0xfb,0x2c,0x06};
         const std::vector<uint8_t> reg64{0xc4,0xe1,0xfb,0x2c,0xc0}, mem64{0xc4,0xe1,0xfb,0x2c,0x06};
@@ -328,6 +364,8 @@ int main(int argc, char** argv) try {
     {
         auto strict = make_cpu();
         Cases defaults{*strict};
+        defaults.probe({0xc5,0xec,0x5d,0xd1},{},{},0x1f80,{},0,
+                       UINT64_MAX,0,"invalid_instruction");
         for (uint8_t selector : {3,5})
             defaults.probe({0xc5,0xfc,0xc2,0xc1,selector},{},{},0x1f80,{},0,
                            UINT64_MAX,0,"unsupported_packed_float");
@@ -343,6 +381,7 @@ int main(int argc, char** argv) try {
     cases.compare_packed();
     cases.blend_double();
     cases.divide_packed();
+    cases.extrema_packed();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     std::fprintf(stderr, "%s\n", error.what());
