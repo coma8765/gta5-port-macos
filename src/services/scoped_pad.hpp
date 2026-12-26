@@ -58,6 +58,8 @@ class ScopedPad {
     }
 
 public:
+    bool initialized() const { return pad.initialized(); }
+    bool known_handle(uint32_t handle) const { return pad.connected(handle); }
     template<class A> void checkpoint(A& ar) { ar(pad, closed, triggers, vibration_mode); }
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {

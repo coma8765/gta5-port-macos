@@ -36,10 +36,14 @@ inline uint64_t scoped_calloc(Heap& heap, cpu::GuestMemory& memory, uint64_t cou
     return address;
 }
 
+// Match the existing scoped direct-map fill ceiling. Only the explicit
+// large-mappings profile may lift ordinary guest data to this limit.
+inline constexpr uint64_t scoped_large_fill_limit = 128ull << 20;
+
 // Caller qualifies the bare NID and maps the session's Heap arenas RW before
 // dispatch. Return the guest RAX value. No host pointer crosses this boundary.
 inline uint64_t scoped_memory(std::string_view nid, Heap& heap, cpu::GuestMemory& memory,
-                              const cpu::Registers& r) {
+                              const cpu::Registers& r, bool large_mappings = false) {
     if (nid == malloc_nid) return heap.malloc(r.rdi);
     if (nid == calloc_nid) return scoped_calloc(heap, memory, r.rdi, r.rsi);
     if (nid == realloc_nid) {
@@ -66,6 +70,12 @@ inline uint64_t scoped_memory(std::string_view nid, Heap& heap, cpu::GuestMemory
             throw std::runtime_error("invalid_scoped_memory_range");
     };
     check(r.rdi);
+    if (fill && large_mappings && r.rdx > max_memset_bytes) {
+        if (r.rdx > scoped_large_fill_limit) throw std::runtime_error("memset_limit");
+        if (memory.fill(r.rdi, static_cast<uint8_t>(r.rsi), r.rdx) != cpu::CopyResult::ok)
+            throw std::runtime_error("memset_write_denied");
+        return r.rdi;
+    }
     if (fill) return guest_owned_memset(memory, heap, r.rdi, r.rsi, r.rdx);
     check(r.rsi);
     if (nid == memcpy_nid) return guest_memcpy(memory, r.rdi, r.rsi, r.rdx);

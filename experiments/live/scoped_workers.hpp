@@ -99,6 +99,7 @@ private:
         if ((a.affinity_explicit && !selected) || a.solo || (!a.inherit && ((a.policy != 1 && a.policy != 3) ||
             a.priority < 256 || a.priority > 767)))
             return 45;
+        if (a.stack_address || a.guard_size > guard_size) return 45;
         if (a.stack_size < guard_size || a.stack_size > max_stack) return 22;
         if (named && r.r8) {
             auto bad_name = [&](uint32_t error) {

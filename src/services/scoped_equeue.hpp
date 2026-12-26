@@ -3,6 +3,7 @@
 #include "ps5/cpu.hpp"
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <list>
 #include <map>
 #include <optional>
@@ -27,6 +28,7 @@ inline constexpr std::array<std::string_view, 8> scoped_driver_nids{
 // AnyPS5 7251c7a8 libkernel/Equeue/Equeue.cpp:314,528,732-848,869,943.
 // Serialized session. No host descriptors, wall-clock waits or implicit completions.
 class ScopedEqueue {
+    friend struct Batch4;
     static constexpr uint32_t error = 0x80020000, bad = error + 9, fault = error + 14, invalid = error + 22;
     static constexpr int16_t user = -11, graphics = -14, ampr = -25;
     struct Event {
@@ -48,6 +50,9 @@ class ScopedEqueue {
     using Queue = std::list<Registration>;
     std::map<uint64_t, Queue> queues;
     uint32_t next = 1;
+    using Clock = std::chrono::steady_clock;
+    struct TimedWait { uint64_t handle; Clock::time_point until; };
+    std::map<uint64_t, TimedWait> timed; // One suspended call per guest FS.
 
     static bool store(cpu::GuestMemory& m, uint64_t address, auto value) {
         return address && address <= UINT64_MAX - (sizeof(value) - 1) &&
@@ -59,6 +64,12 @@ class ScopedEqueue {
     }
 
     uint32_t wait(cpu::GuestMemory& m, const cpu::Registers& r) {
+        // Copy the timeout only once. Another waiter can consume the event
+        // between notification and retry, so keep the original deadline.
+        auto previous = timed.extract(r.fs);
+        if (previous && !r.r8) previous = {}; // A fresh untimed call has no deadline.
+        if (previous && previous.mapped().handle != r.rdi)
+            throw std::runtime_error("changed_equeue_wait");
         auto fail = [&](uint32_t status) {
             if (r.rcx) store(m, r.rcx, uint32_t{0});
             return status;
@@ -69,12 +80,12 @@ class ScopedEqueue {
         if (!r.rsi) return fail(fault);
         if (!r.rcx) return invalid;
         std::array<uint8_t, 4> timeout{};
-        if (r.r8 && (r.r8 > UINT64_MAX - 3 || m.read(r.r8, timeout) != cpu::CopyResult::ok))
+        if (!previous && r.r8 && (r.r8 > UINT64_MAX - 3 || m.read(r.r8, timeout) != cpu::CopyResult::ok))
             return fail(fault);
         const auto cap = std::min<uint32_t>(uint32_t(r.rdx), 1024);
         auto& queue = it->second;
         std::vector<Event> events;
-        events.reserve(cap);
+        if (!queue.empty()) events.reserve(cap);
         Queue requeued;
         // Like CollectTriggered, dequeue before guest copyout and move serviced
         // registrations behind those that still await their first turn.
@@ -89,13 +100,23 @@ class ScopedEqueue {
             if (entry->pending.empty()) continue;
             const auto n = std::min(entry->pending.size(), cap - events.size());
             for (size_t i = 0; i < n; ++i)
-                events.push_back({entry->id, entry->filter, 0x21, 0, entry->pending[i], entry->udata});
+                events.push_back({entry->id, entry->filter, uint16_t(entry->filter == -13 ? 1 : 0x21),
+                                  entry->filter == -13 ? uint32_t(entry->pending[i] >> 12) & 15u : 0u,
+                                  entry->pending[i], entry->udata});
             entry->pending.erase(entry->pending.begin(), entry->pending.begin() + n);
             requeued.splice(requeued.end(), queue, entry);
         }
         queue.splice(queue.end(), requeued);
         if (events.empty()) {
-            if (!r.r8 || std::bit_cast<uint32_t>(timeout)) throw std::runtime_error("equeue_would_block");
+            if (!r.r8) throw std::runtime_error("equeue_would_block");
+            const auto now = Clock::now();
+            const auto until = previous ? previous.mapped().until :
+                now + std::chrono::microseconds(std::bit_cast<uint32_t>(timeout));
+            if (until > now) {
+                if (timed.size() >= 65) return fail(error + 35);
+                timed.emplace(r.fs, TimedWait{r.rdi, until});
+                throw std::runtime_error("equeue_would_block");
+            }
             return store(m, r.rcx, uint32_t{0}) ? error + 60 : fault;
         }
         const size_t bytes = events.size() * sizeof(Event);
@@ -106,7 +127,14 @@ class ScopedEqueue {
     }
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(queues, next); }
+    template<class A> void checkpoint(A& ar) { ar(queues, next, timed); }
+
+    bool has_timed_waits() const { return !timed.empty(); }
+    Clock::time_point deadline(uint64_t fs) const { return timed.at(fs).until; }
+    bool timed_ready(uint64_t fs) const {
+        auto it = timed.find(fs);
+        return it != timed.end() && can_resume(it->second.handle);
+    }
 
     // A destroyed queue must wake the waiter so it can report EBADF.
     bool can_resume(uint64_t handle) const {

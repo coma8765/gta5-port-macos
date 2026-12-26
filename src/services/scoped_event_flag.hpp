@@ -108,6 +108,21 @@ class ScopedEventFlag {
 public:
     template<class A> void checkpoint(A& ar) { ar(flags, waits, next); }
 
+    uint32_t poll(cpu::GuestMemory& m, const cpu::Registers& r) {
+        auto it = flags.find(r.rdi);
+        if (it == flags.end()) return missing;
+        auto& flag = it->second;
+        Wait request{r.fs, r.rdi, r.rsi, r.rcx, 0, uint32_t(r.rdx)};
+        const auto mode = request.mode;
+        if (!request.mask || !(mode & 3) || (mode & 3) == 3 || (mode & 0x30) == 0x30) return invalid;
+        if (!(flag.attr & 0x20) && std::ranges::any_of(waits, [&](auto& w) {
+                return w.handle == r.rdi && !w.status && !w.elapsed(Clock::now());
+            })) return report(m, r.rcx, 0, denied);
+        if (!matches(flag.bits, request)) return report(m, r.rcx, flag.bits, base + 16);
+        if (report(m, r.rcx, flag.bits, 0)) return fault;
+        consume(flag.bits, request);
+        return 0;
+    }
     bool ready(uint64_t fs) const {
         auto it = std::ranges::find(waits, fs, &Wait::fs);
         return it != waits.end() && (it->status || it->elapsed(Clock::now()));

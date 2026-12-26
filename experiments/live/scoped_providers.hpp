@@ -2,6 +2,7 @@
 
 #include "scoped_fallback.hpp"
 #include "scoped_extensions.hpp"
+#include "scoped_batches.hpp"
 #include "scoped_video.hpp"
 #include "services/scoped_event_flag.hpp"
 #include "offline_dependencies.hpp"
@@ -262,6 +263,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
             install(services::scoped_vsnprintf_nid);
+            if (next > batch_first) throw std::runtime_error("scoped_callback_batch_collision");
         }
         if (dep.dependency == "libSceAvPlayer.native.prx" && dep.module == "libSceAvPlayer" &&
             dep.library == "libSceAvPlayer" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
@@ -386,6 +388,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
         }
     }
     extend_scoped_dependencies(options);
+    ScopedBatches::offer(options);
     return options;
 }
 

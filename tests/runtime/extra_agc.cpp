@@ -110,7 +110,7 @@ int main() try {
     check(!call("GPbUp9jXQa8",dcb,1,2,0,false) && cursor()==p);
     check(call("GPbUp9jXQa8",dcb,1,2)==p && word(0)==0xc0021018 && word(1)==1 && word(2)==2 && !word(3));
     check(!call("RTpj-tIlvZc",0x100000001ull) && call("SwI6QxqwAC0",0)==1);
-    check(!call("T6xuVw0KUJo",4));
+    check(!call("T6xuVw0KUJo",0x100000004ull) && extra.last_debug_id()==4);
     check(call("hFQ9pUxoLQ4",0,p)==0x8a6c0049);
     check(call("OQTgEXyihvA",data+1,page)==0x8a6c0002);
     check(!call("OQTgEXyihvA",data,page) && !get.operator()<uint64_t>(data));

@@ -3,9 +3,11 @@
 #include "scoped_validation.hpp"
 #include "runtime/additional_services.hpp"
 #include "scoped_stream.hpp"
+#include "scoped_submit.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
+#include "scoped_bsearch.hpp"
 #include "scoped_event_op.hpp"
 #include "scoped_acb.hpp"
 #include "scoped_packets.hpp"
@@ -21,6 +23,7 @@
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
+#include "services/batch11.hpp"
 #include "services/scoped_query.hpp"
 #include "services/scoped_shader.hpp"
 #include "scoped_schedule.hpp"
@@ -36,6 +39,7 @@
 
 #include <iostream>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 
 namespace ps5::runtime::live_profile {
@@ -168,7 +172,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     using scoped_detail::check;
     services::ScopedVm vm;
     services::ScopedDirect direct;
-    services::ScopedMap mappings(options.extended_mappings);
+    auto mappings = options.large_mappings ? services::ScopedMap::large()
+                                           : services::ScopedMap(options.extended_mappings);
     const auto map_direct = [&](const cpu::Registers& args) {
         const auto result = mappings.map(engine, args,
             [&](auto start, auto size) { return vm.contains(start, size); },
@@ -204,6 +209,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     ScopedUpdateModule updates;
     services::ScopedModules modules;
     services::ScopedOptional optional;
+    ScopedBatches batches;
     services::ScopedTrophy trophy;
     ScopedUds uds;
     services::ScopedPeripherals peripherals;
@@ -253,6 +259,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     constexpr auto growth_stop = ScopedGrowth::stop(growth_stub);
     ScopedGrowth::install(engine, growth_stub);
     allowed.push_back({growth_stop, growth_stop + 1});
+    ScopedBsearch searches;
+    constexpr auto search_stub = callbacks + 0x140;
+    static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
+    ScopedBsearch::install(engine, search_stub);
+    allowed.push_back({ScopedBsearch::stop(search_stub), ScopedBsearch::stop(search_stub) + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -284,15 +295,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     bool initialized = false;
     // Only the loader and immutable callback targets are rebuilt. All mutable
     // scoped providers live here, including the state behind file_stat.
+    auto batch_flip = [&](uint64_t argument, uint64_t ticks) {
+        services::Batch4::on_flip(queues, argument, ticks);
+        schedule.notify_queues(queues);
+    };
     auto state = [&](checkpoint::Archive& ar) {
         engine.checkpoint_state(ar);
         ar.resume_clock();
         ar(progress, pending, initialized, workers, schedule, recent, window,
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
-           posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc);
+           posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
     };
     auto transfer = [&](bool load) {
+        if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
         checkpoint::Archive archive(options.extended_mappings);
@@ -393,7 +409,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.calls;
             continue;
         }
+        if (pc == ScopedBsearch::stop(search_stub)) {
+            progress.nid = "NesIgTmfF0Q";
+            if (!searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
+            schedule.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            ++progress.calls;
+            continue;
+        }
         if (pc == ScopedWorkers::return_trap) {
+            check(!searches.active(thread), "unfinished_bsearch");
             check(!growing.contains(thread), "unfinished_agc_growth");
             check(thread != main_thread && regs.rsp == context.worker.top, "invalid_worker_return");
             schedule.finish(thread, regs.rax);
@@ -567,6 +592,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 capture, descriptor, clock_ticks, [&](uint64_t at, uint64_t bytes, bool code) {
                                     return owns_shader_range(engine, mappings, heap, plan, at, bytes, code);
                                 }, [&] { return counter.read(); }, options.varied ? &varied_flip : nullptr, vm);
+                            batch_flip(video.last_flip_argument(), video.last_flip_ticks());
                             ++progress.indexed_flips;
                             session.begin_scoped_flip_interval();
                         } else {
@@ -582,11 +608,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             const auto ticks = counter.read();
                             journal.commit();
                             video.retire_validated_flip(pending_flip.index, pending_flip.argument, ticks);
+                            batch_flip(pending_flip.argument, ticks);
                             result = pending_flip.sync;
                             graphics = true;
                         }
                     }
-                    if (result.blank_flip) video.retire_blank(counter.read());
+                    if (result.blank_flip) {
+                        const auto ticks = counter.read();
+                        video.retire_blank(ticks);
+                        batch_flip(0, ticks);
+                    }
                     progress.retired_releases += result.releases;
                     progress.retired_dma += result.dma;
                     progress.retired_waits += result.waits;
@@ -602,6 +633,34 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 ++progress.retired_submissions;
                 if (progress.stream) progress.stream->retire();
                 value = 0;
+            } else if (pc >= batch_first && pc < batch_end) {
+                const auto& module = *b.required.module;
+                if (module == "libSceNpAuth.prx") check(np.count(0x9d), "extended_module_not_loaded");
+                if (module == "libSceNpTrophy2.prx") check(modules.loaded(0x110), "trophy_module_not_loaded");
+                if (module == "libSceJson2.prx") check(np.json_loaded(), "json_module_not_loaded");
+                if (module == services::uds_module) check(uds.loaded(), "uds_not_loaded");
+                value = batches.dispatch(pc, module, nid, regs,
+                    [&](auto& h, cpu::Registers& r) -> uint64_t {
+                        auto& memory = engine.memory();
+                        using Provider = std::remove_cvref_t<decltype(h)>;
+                        if constexpr (std::is_same_v<Provider, services::Batch1>) {
+                            auto result = h.session(nid, memory, r, startup.entry.rdi, counter, flags, attrs, kernel,
+                                                    schedule, posix, file_stat, app.path(), apr, context.error_slot);
+                            if (nid == "4czppHBiriw" || nid == "R1Jvn8bSCW8")
+                                schedule.notify_sleepers([&](uint64_t fs) { return h.ready(fs); });
+                            return result;
+                        } else if constexpr (std::is_same_v<Provider, services::Batch2>)
+                            return h.dispatch_live(nid, engine, thread, r, &files, context.error_slot);
+                        else if constexpr (std::is_same_v<Provider, services::Batch3>)
+                            return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
+                        else if constexpr (std::is_same_v<Provider, services::Batch4>)
+                            return h.dispatch(nid, memory, r, video, engine, mappings, counter, audio, queues, direct, vm);
+                        else if constexpr (std::is_same_v<Provider, services::Batch5>)
+                            return h.dispatch(nid, memory, r, playgo, app, pad, offline.extra_save);
+                        else
+                            return h.session6(nid, memory, r, manager, offline);
+                    });
+                if (b.required.module == "libSceVideoOut.prx") schedule.notify_queues(queues);
             } else if (pc >= web_model_end && pc < extended_end) {
                 const auto& ext = extended_import(pc, b.required.module.value_or(""), nid);
                 if (ext.gate) check(np.supports(ext.gate) ? np.count(ext.gate) != 0 : modules.loaded(ext.gate),
@@ -619,7 +678,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         break;
                     }
                     value = media.dispatch(nid, memory, regs, intent.is_initialized(),
-                                           ajm.valid_context(uint32_t(regs.rdi)), offline.extra_save.is_initialized());
+                                           ajm.valid_context(uint32_t(regs.rdi)), offline.extra_save.is_initialized(), &web);
                     break;
                 case ExtendedService::json:
                     check(np.json_loaded(), "json_module_not_loaded");
@@ -638,6 +697,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case ExtendedService::libc: {
                     const auto& ids = services::libc_runtime_nids;
                     value = regs.rax;
+                    if (nid == "NesIgTmfF0Q" && regs.rdx) {
+                        check(regs.r8 >= image.bias && std::ranges::any_of(image.module.segments, [&](const auto& s) {
+                            const auto address = regs.r8 - image.bias;
+                            return (s.flags & 3) == 1 && address >= s.vaddr && address - s.vaddr < s.filesz;
+                        }), "invalid_bsearch_target");
+                        searches.begin(engine, thread, regs, progress.caller, context.worker.bottom,
+                                       context.worker.top, search_stub);
+                        continue;
+                    }
                     if (nid == ids[0]) {
                         const auto [x,y] = engine.scalar_args(thread);
                         engine.set_scalar_result(thread, crt.scaled_sinh(x,y));
@@ -650,14 +718,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
             } else if (pc == user_trap + 226 && b.required.module == "libSceAgc.prx" &&
                        nid == agc_suspend_point_nid) {
-                // AnyPS5 7251c7a8 Driver/Queues/Submission.cpp:1131. A suspend
-                // boundary consumes a queue serial. All prior scoped work has
-                // retired synchronously, so no worker wait or interrupt is due.
-                check(agc.initialized(), "invalid_agc_setup");
-                ++progress.serials[0];
-                if (progress.stream) progress.stream->suspend(progress.serials[0]);
-                ++progress.suspend_points;
-                value = 0;
+                value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
             } else if (const auto idx = services::progression_index(b, pc);
                        idx && services::progression_imports[*idx].group != services::ProviderGroup::basic) {
                 const auto& entry = services::progression_imports[*idx];
@@ -680,12 +741,24 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = manager.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
                 const bool loaded = regs.rdi == ScopedUpdateModule::id ? updates.count != 0 :
+                                    regs.rdi == services::share_module_id ? offline.share_loaded() :
+                                    regs.rdi == services::ScopedPlayGo::module_id ? playgo.load_count() != 0 :
+                                    regs.rdi == services::ScopedAppContent::module_id ? app.load_count() != 0 :
+                                    regs.rdi == services::ScopedDialogs::module_id ? dialogs.load_count() != 0 :
                                     np.supports(regs.rdi) ? np.count(regs.rdi) != 0 :
                                     regs.rdi == services::uds_module_id ? uds.loaded() : modules.loaded(regs.rdi);
                 value = loaded ? 0 : 0x805a1001;
             } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
                 if (regs.rdi == ScopedUpdateModule::id) value = updates.unload(regs.rdi);
                 else if (regs.rdi == services::uds_module_id) value = uds.unload();
+                else if (regs.rdi == services::ScopedPlayGo::module_id) value = playgo.unload();
+                else if (regs.rdi == services::ScopedAppContent::module_id) value = app.unload();
+                else if (regs.rdi == services::ScopedDialogs::module_id) value = dialogs.unload();
+                else if (regs.rdi == services::share_module_id) {
+                    value = offline.unload_share();
+                    if (!value && !offline.share_loaded())
+                        std::get<services::Batch6>(batches.handlers).reset_share();
+                }
                 else if (np.supports(regs.rdi)) {
                     value = np.unload(regs.rdi, !json_values.empty());
                     if (!value && !np.count(regs.rdi)) {
@@ -727,6 +800,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = offline.share(nid);
             else if (b.required.module == "libSceSaveData.native.prx" && nid == services::save_mount_nid)
                 value = offline.mount(engine.memory(), regs);
+            else if (b.required.module == "libSceSaveData.native.prx" && nid == services::save_unmount_nid)
+                value = offline.unmount(engine.memory(), regs);
             else if (b.required.module == "libSceSaveData.native.prx" && std::ranges::count(services::scoped_save_nids, nid))
                 value = offline.save(nid);
             else if (b.required.module == "libSceNpUniversalDataSystem.prx")
@@ -830,6 +905,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = scoped_sh_pairs(engine, regs);
                 else if (pc == user_trap + 170 && nid == prim_nid)
                     value = scoped_prim(engine, nid, regs, stack);
+                else if (pc == user_trap + 178 && nid == interpolant_nid)
+                    value = scoped_interp(engine, nid, regs, stack);
                 else if (pc == user_trap + 180 && nid == sh_direct_nid)
                     value = scoped_registers(engine, nid, regs, stack);
                 else if (pc == user_trap + 156 && nid == set_flip_nid)
@@ -860,10 +937,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (b.required.module && scoped_ajm_call(pc, *b.required.module, nid)) {
                 value = ajm.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module && scoped_audio_call(pc, *b.required.module, nid)) {
-                if (schedule.delay(event, progress.caller, audio.delay_us(nid, regs))) continue;
-                value = audio.dispatch(nid, engine.memory(), regs);
+                if (nid == services::scoped_audio2_nids[11] && uint32_t(regs.rsi)) {
+                    std::chrono::steady_clock::time_point wake;
+                    const auto result = audio.blocking_push(regs, wake);
+                    if (!result) {
+                        schedule.sleep_until_ready(event, progress.caller, wake);
+                        continue;
+                    }
+                    value = *result;
+                } else {
+                    if (schedule.delay(event, progress.caller, audio.delay_us(nid, regs))) continue;
+                    value = audio.dispatch(nid, engine.memory(), regs);
+                }
             } else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid)) {
                 value = video.dispatch(engine, mappings, nid, regs);
+                if (!value && nid == scoped_video_nids[1])
+                    std::get<services::Batch4>(batches.handlers).close_video(queues);
                 if (!value && nid == scoped_video_nids[4]) {
                     // The virtual display runs at 60000/1001 Hz. Sleep this
                     // worker until the next tick, rechecking the port on wake.
@@ -973,7 +1062,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                       "cross_reservation_copy");
                 value = mappings.copy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
             } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
-                value = services::scoped_memory(nid, heap, engine.memory(), regs);
+                value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
             else if (pc == wcscpy_trap && b.required.module == "libc.prx" && nid == services::wcscpy_nid)
@@ -993,6 +1082,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = counter.frequency();
             else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
                 value = counter.read();
+            else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid))
+                value = services::batch11_dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
                 value = services::scoped_vsnprintf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
@@ -1030,6 +1121,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else throw std::runtime_error("unsupported_scoped_service");
         } catch (const std::runtime_error& error) {
             const std::string_view reason(error.what());
+            if (reason == "semaphore_wait" && nid == "Zxa0VhQVTsk") {
+                schedule.sleep_until_ready(event, progress.caller,
+                    std::get<services::Batch1>(batches.handlers).deadline(regs.fs));
+                continue;
+            }
             if (reason == "scoped_cond_release") schedule.wake();
             else if (reason == "event_flag_wait" && nid == services::scoped_event_flag_nids[3]) {
                 schedule.sleep_until_ready(event, progress.caller, flags.deadline(regs.fs));
@@ -1038,9 +1134,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 reason != "equeue_would_block") throw;
             if (reason == "scoped_cond_release" &&
                 (services::scoped_posix::operation(nid) == services::scoped_posix::cond_wait ||
-                 nid == services::scoped_posix::cond_timedwait))
+                 nid == services::scoped_posix::cond_timedwait || nid == "BmMjYxmew1w"))
                 schedule.sleep_until_ready(event, progress.caller, posix.condition_deadline(regs.fs));
-            else if (reason == "equeue_would_block" && !regs.r8)
+            else if (reason == "equeue_would_block" && regs.r8)
+                schedule.sleep_until_ready(event, progress.caller, queues.deadline(regs.fs));
+            else if (reason == "equeue_would_block")
                 schedule.sleep_on_queue(event, progress.caller);
             else schedule.park(event, progress.caller);
             continue;
@@ -1063,6 +1161,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
     try {
+        if (options.large_mappings && (options.enabled() || options.extended_mappings))
+            throw std::runtime_error("invalid_large_mapping_options");
         if (options.validate_runtime) progress.validation = std::make_unique<ScopedValidation>();
         auto tree = content::open_tree(source);
         const auto entry = content::describe(*tree).entry;
@@ -1092,7 +1192,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services25-scoped-extensions/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services29-web-modules/unicorn-2.1.4/x86_64");
 #if defined(__arm64__)
             hash.string("arm64");
 #else

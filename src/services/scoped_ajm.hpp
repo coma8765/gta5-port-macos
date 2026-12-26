@@ -6,6 +6,8 @@
 #include <bit>
 #include <cstdint>
 #include <stdexcept>
+#include <map>
+#include <set>
 #include <string_view>
 
 namespace ps5::services {
@@ -19,11 +21,21 @@ inline constexpr std::array<std::string_view, 7> scoped_ajm_nids{
 // instance, batch execution or job completion is exposed by this muted endpoint.
 class ScopedAjm {
     static constexpr uint32_t invalid_parameter = 0x80930005u;
+    static constexpr uint32_t bad_context = 0x80930002u, exhausted = 0x80930007u;
+    // Bounded offline bookkeeping. Registration does not install a decoder.
+    static constexpr size_t context_limit = 64, module_limit = 256;
+    std::map<uint32_t, std::set<uint32_t>> active;
     uint32_t next_context = 1;
 
 public:
-    bool valid_context(uint32_t id) const { return id && id < next_context; }
-    template<class A> void checkpoint(A& ar) { ar(next_context); }
+    bool valid_context(uint32_t id) const { return active.contains(id); }
+    template<class A> void checkpoint(A& ar) {
+        ar(next_context, active);
+        if (active.size() > context_limit) throw std::runtime_error("invalid_ajm_checkpoint");
+        for (const auto& [id, modules] : active)
+            if (!id || (next_context && id >= next_context) || modules.size() > module_limit)
+                throw std::runtime_error("invalid_ajm_checkpoint");
+    }
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [initialize, finalize, register_module, unregister_module,
@@ -32,9 +44,14 @@ public:
             // The first argument is ignored. A failed copyout consumes no ID.
             if (!r.rsi || r.rsi > UINT64_MAX - 3) return invalid_parameter;
             if (!next_context) throw std::runtime_error("scoped_ajm_context_exhausted");
+            if (active.size() == context_limit) return exhausted;
             static_assert(std::endian::native == std::endian::little);
             const auto bytes = std::bit_cast<std::array<uint8_t, 4>>(next_context);
-            if (memory.write(r.rsi, bytes) != cpu::CopyResult::ok) return invalid_parameter;
+            const auto slot = active.try_emplace(next_context).first;
+            if (memory.write(r.rsi, bytes) != cpu::CopyResult::ok) {
+                active.erase(slot);
+                return invalid_parameter;
+            }
             ++next_context;
             return 0;
         }
@@ -47,8 +64,27 @@ public:
             const auto bytes = std::bit_cast<std::array<uint8_t, 24>>(info);
             return memory.write(r.rdx, bytes) == cpu::CopyResult::ok ? 0 : invalid_parameter;
         }
-        if (nid == register_module) return r.rdx ? invalid_parameter : 0;
-        if (nid == finalize || nid == unregister_module) return 0;
+        const auto id = uint32_t(r.rdi);
+        if (nid == finalize) {
+            // Finalize is idempotent for issued IDs. Retire the context
+            // so extended job APIs cannot subsequently use a stale ID.
+            if (!id || (next_context && id >= next_context)) return bad_context;
+            active.erase(id);
+            return 0;
+        }
+        if (nid == register_module || nid == unregister_module) {
+            if (nid == register_module && r.rdx) return invalid_parameter;
+            auto it = active.find(id);
+            if (it == active.end()) return bad_context;
+            auto& modules = it->second;
+            const auto codec = uint32_t(r.rsi);
+            if (nid == unregister_module) modules.erase(codec);
+            else {
+                if (modules.size() == module_limit && !modules.contains(codec)) return exhausted;
+                modules.insert(codec);
+            }
+            return 0;
+        }
         throw std::runtime_error("unsupported_scoped_ajm");
     }
 };

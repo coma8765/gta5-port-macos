@@ -247,6 +247,8 @@ public:
             return result ? fail(result & 0xffff) : 0;
         }
 
+        const bool each = nid == "C+Khtbbx2g8";
+        if (each) nid = both;
         const bool prefix = nid == prefixed || nid == both;
         if (!prefix && nid != plain && nid != sized) throw std::runtime_error("unsupported_apr_call");
         const auto paths = prefix ? r.rsi : r.rdi;
@@ -255,11 +257,12 @@ public:
         const auto sizes = nid == both ? r.r8 : nid == sized ? r.rcx : 0;
         const auto failed = nid == both ? r.r9 : nid == plain ? r.rcx : r.r8;
         // The prefixed sized entry also implements the IDs-only wrapper.
-        if (!r.rdi || !paths || !outputs || (nid == sized && !sizes)) return fail(22);
+        if (!r.rdi || !paths || !outputs || ((each || nid == sized) && !sizes)) return fail(22);
         if (!count) return 0;
         if (count > 65536) throw std::runtime_error("apr_batch_limit");
         size_t budget = 8u << 20;
         std::string base;
+        uint32_t resolved = 0;
         if (prefix && !copy_path(memory, r.rdi, base, budget)) return fail(14);
         for (uint32_t i = 0; i < count; ++i) {
             std::array<uint8_t, 8> pointer{};
@@ -275,12 +278,15 @@ public:
             }
             const uint64_t size = id == missing ? 0 : files[id].size;
             if (!store(memory, outputs, i, id) || (sizes && !store(memory, sizes, i, size))) return fail(14);
-            if (id == missing) {
+            if (each) {
+                if (failed && !store(memory, failed, i, id == missing ? 0x80020002u : 0u)) return fail(14);
+                resolved += id != missing;
+            } else if (id == missing) {
                 if (failed && !store(memory, failed, 0, i)) return fail(14);
                 return fail(2);
             }
         }
-        return 0;
+        return resolved;
     }
 };
 }

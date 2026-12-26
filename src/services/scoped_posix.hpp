@@ -192,7 +192,9 @@ class ScopedPosix {
                 waits.erase(w);
                 return expired ? 60 : 0; // Guest ETIMEDOUT, with mutex reacquired.
             }
-            if (nid == cond_timedwait) {
+            if (kernel && nid == cond_timedwait) {
+                deadline = Clock::now() + std::chrono::microseconds(uint32_t(r.rdx));
+            } else if (nid == cond_timedwait) {
                 // AnyPS5 7251c7a8 libkernel/Pthread/Posix/Cond.cpp, absolute
                 // realtime timespec copied once, before releasing the mutex.
                 std::array<uint8_t, 16> bytes{};
@@ -410,6 +412,10 @@ public:
 
     uint64_t dispatch_kernel(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
                              uint64_t self) {
+        if (nid == "BmMjYxmew1w") {
+            const auto error = operate(scoped_posix::cond_timedwait, memory, r, true, self);
+            return error ? 0x80020000u | error : 0;
+        }
         for (const auto& alias : scoped_posix::aliases) {
             if (nid != alias.kernel) continue;
             if (alias.posix == scoped_posix::thread_self) return identity(memory, self);

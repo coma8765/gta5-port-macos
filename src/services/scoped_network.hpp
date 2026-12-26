@@ -2,6 +2,7 @@
 #include "services/scoped_web.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <bit>
 #include <charconv>
 #include <ctime>
 #include <unistd.h>
@@ -235,11 +236,17 @@ public:
         if (nid == network_ctl_nids[0])
             return !r.rsi ? 0x80412107 : (id < 1 || id > 21) ? 0x80412106 : 0x80412108;
         auto index = [&](const auto& ids) { return size_t(std::ranges::find(ids, nid)-ids.begin()); };
-        const auto h = index(network_http_nids);
-        if (h < network_http_nids.size()) return http(h, m, r, web);
-        const auto n = index(network_net_nids), p = index(network_posix_nids);
+        // The Net and POSIX tables are disjoint. A known Net call does
+        // not need to walk either the HTTP or POSIX table.
+        const auto n = index(network_net_nids);
         const bool net = n < network_net_nids.size();
-        if (!net && p == network_posix_nids.size()) throw std::runtime_error("unsupported_scoped_network");
+        auto p = network_posix_nids.size();
+        if (!net) {
+            const auto h = index(network_http_nids);
+            if (h < network_http_nids.size()) return http(h, m, r, web);
+            p = index(network_posix_nids);
+            if (p == network_posix_nids.size()) throw std::runtime_error("unsupported_scoped_network");
+        }
         auto fail = [&](uint32_t code) -> uint64_t {
             if (error_slot && !put(m, error_slot, code)) throw std::runtime_error("scoped_errno_write_denied");
             if (net) return n == 8 ? 0u : 0x80410100u | code;
@@ -270,17 +277,38 @@ public:
                 if (len > uint32_t(r.rcx)) return fail(28);
                 return write(m,r.rdx,{reinterpret_cast<const uint8_t*>(text),len}) ? r.rdx : fail(14);
             }
-            std::string text;
-            if (!string(m, r.rsi, text, 256)) return fail(14);
-            if (net) {
-                if (auto ws = text.find_first_of(" \t\r\n\v\f"); ws != text.npos) {
-                    if (id == 28 && text.substr(0,ws).find('.') == text.npos) return 0;
-                    text.resize(ws);
+            // AnyPS5 libSceNet/Export.cpp:3687. Net stops at the first
+            // whitespace, even if the following guest page is inaccessible.
+            // POSIX inet_pton still requires a NUL-terminated input string.
+            std::array<char,256> text;
+            size_t len = 0;
+            bool whitespace = false;
+            for (;; ++len) {
+                uint8_t byte{};
+                if (len == text.size() || r.rsi > UINT64_MAX-len ||
+                    !read(m,r.rsi+len,{&byte,1})) return fail(14);
+                if (!byte) break;
+                if (net && std::string_view(" \t\r\n\v\f").find(char(byte)) != std::string_view::npos) {
+                    whitespace = true;
+                    break;
                 }
-                if (id == 2) for (size_t i=1; i<text.size(); ++i)
-                    if (text[i-1]=='0' && (i==1 || text[i-2]=='.') && text[i]>='0' && text[i]<='9') return 0;
+                text[len] = char(byte);
             }
-            if (inet_pton(af,text.c_str(),bytes.data()) != 1) return 0;
+            text[len] = 0;
+            if (net) {
+                const std::string_view head(text.data(),len);
+                const auto colon = head.rfind(':');
+                const bool dotted = id == 28 && colon != head.npos && head.find('.',colon) != head.npos;
+                if (id == 28 && !dotted && whitespace) return 0;
+                if (id == 2 || dotted) {
+                    const auto start = dotted ? colon+1 : 0;
+                    for (size_t i=start; i+1<len; ++i)
+                        if (text[i]=='0' && (i==start || text[i-1]=='.') &&
+                            text[i+1]>='0' && text[i+1]<='9') return 0;
+                    if (dotted && inet_pton(AF_INET,text.data()+start,bytes.data()) != 1) return 0;
+                }
+            }
+            if (inet_pton(af,text.data(),bytes.data()) != 1) return 0;
             return !r.rdx || write(m,r.rdx,address) ? 1 : fail(14);
         }
         if (n == 2) {
@@ -336,7 +364,36 @@ public:
             return 0;
         }
         if (p == 13) return 78; // pthread errors are returned directly
-        if (p == 16 && int32_t(id)<=0) return id ? fail(22) : 0;
+        if (p == 16) {
+            // AnyPS5 Socket.cpp SelectDescriptors and SocketPoll.hpp SelectSetBytes.
+            // The offline console accepts writes to stdout and stderr immediately.
+            std::array<uint8_t, 16> timeout{};
+            if (r.r8 && !read(m, r.r8, timeout)) return fail(14);
+            const auto [sec, usec] = std::bit_cast<std::array<int64_t, 2>>(timeout);
+            if (int32_t(id) < 0 || sec < 0 || usec < 0 || usec >= 1000000) return fail(22);
+            if (id > 1024) return fail(78); // extended sets unsupported
+            const std::array<uint64_t, 3> pointers{r.rsi, r.rdx, r.rcx};
+            const size_t bytes = ((id + 63) / 64) * 8;
+            std::array<uint8_t, 128> bits{};
+            uint8_t writable = 0;
+            for (size_t i = 0; bytes && i < pointers.size(); ++i) {
+                if (!pointers[i]) continue;
+                if (!read(m, pointers[i], std::span(bits).first(bytes))) return fail(14);
+                const size_t used = (id + 7) / 8;
+                if (id % 8) bits[used - 1] &= uint8_t((1u << (id % 8)) - 1);
+                if ((bits[0] & ~7u) || std::any_of(bits.begin() + 1, bits.begin() + used,
+                                                  [](uint8_t b) { return b != 0; })) return fail(9);
+                if (i == 1) writable = bits[0] & 6;
+            }
+            // Waiting requires scheduler integration. Never consume a delay here.
+            if (!writable && (!r.r8 || sec || usec)) return fail(78);
+            bits.fill(0);
+            for (size_t i = 0; bytes && i < pointers.size(); ++i) {
+                bits[0] = i == 1 ? writable : 0;
+                if (pointers[i] && !write(m, pointers[i], std::span(bits).first(bytes))) return fail(14);
+            }
+            return std::popcount(writable);
+        }
         // Descriptor-based operations cannot target host sockets or files.
         return fail(9);
     }

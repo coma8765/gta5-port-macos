@@ -37,6 +37,11 @@ struct GuestMemory {
     virtual ~GuestMemory() = default;
     [[nodiscard]] virtual CopyResult read(uint64_t address, std::span<uint8_t>) = 0;
     [[nodiscard]] virtual CopyResult write(uint64_t address, std::span<const uint8_t>) = 0;
+    // Optional bulk fill. Backends must preflight the entire destination
+    // before writing any part. A backend without that capability fails closed.
+    [[nodiscard]] virtual CopyResult fill(uint64_t, uint8_t, size_t size) {
+        return size ? CopyResult::protected_access : CopyResult::ok;
+    }
 };
 struct GpuWriteRange {
     uint64_t address, size;

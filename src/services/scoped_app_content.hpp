@@ -72,7 +72,14 @@ public:
         return 0;
     }
 
+    uint32_t unload() {
+        if (!loads) return 0x805a1001u;
+        if (loads == 1 && active) throw std::runtime_error("app_content_mount_active");
+        if (!--loads) { ready = false; }
+        return 0;
+    }
     uint32_t load_count() const { return loads; }
+    bool initialized() const { return ready; }
     bool mounted() const { return active; }
     std::string_view path() const { return active ? temporary : std::string_view{}; }
 

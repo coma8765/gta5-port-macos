@@ -264,6 +264,27 @@ int main() try {
     schedule.wake();
     check(schedule.next(traps).thread == parent, "missing event wake");
     schedule.validate(44);
+    auto& request = idle.exit.state;
+    request.rsi = data + 640;
+    request.rdx = 1;
+    request.rcx = data + 672;
+    request.r8 = data + 680;
+    auto receive = [&] { return queues.dispatch(ops[7], memory, request); };
+    check(!receive(), "consume previous notification");
+    for (uint64_t timeout : {500u, 30000000u}) {
+        check(memory.write(request.r8, std::bit_cast<Word>(timeout)) == cpu::CopyResult::ok, "set timeout");
+        expect(receive, "equeue_would_block");
+        schedule.sleep_until_ready(idle, 45, queues.deadline(parent_fs));
+        if (timeout > 500) {
+            check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}), "timed event");
+            schedule.notify_queues(queues);
+            schedule.wake();
+        }
+        check(schedule.next(traps).thread == parent, "missing timed queue wake");
+        schedule.validate(45);
+        check(receive() == (timeout == 500 ? 0x8002003cu : 0u) && !queues.has_timed_waits(),
+              "timed queue completion");
+    }
     schedule.park(resumed, 43);
     expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
     for (unsigned i = 4; i < ScopedWorkers::max_workers; ++i)
