@@ -48,6 +48,68 @@ inline IndexedMeshDirect indexed_mesh_direct(const IndexedDrawStep& draw,
     return out;
 }
 
+struct IndexedMeshSelected {
+    Word selector;
+    std::array<Word,4> descriptor;
+    std::span<const uint8_t> bytes;
+};
+
+// Repeat the bounded ISA walk on the staged inputs. A selector only
+// authorizes its own V# and that V# only authorizes its entire backing.
+// BDA receives the scalar words and descriptors, never a whole heap.
+inline std::vector<IndexedMeshSelected> indexed_mesh_selected(std::span<const Word> instructions,
+        std::span<const Word> merged, std::span<const Snapshot> memory,
+        std::vector<Snapshot>& physical, size_t& remaining) {
+    if (merged.size()!=32) throw Error{"invalid_mesh_users",0};
+    auto pointer = [&](Word i) {
+        const auto a = merged[i] | (Address(merged[i+1])<<32);
+        if (!a || a%4 || a>=(Address{1}<<48)) throw Error{"invalid_mesh_pointer",0};
+        return a;
+    };
+    const auto table = pointer(28), selectors = pointer(30);
+    std::vector<IndexedMeshSelected> result;
+    std::optional<BufferRange> expected;
+    size_t n = 0;
+    mesh_scalar_reads(instructions,merged.subspan(8),[&](Address address,size_t bytes) {
+        const auto data = resource_range(address,bytes,memory);
+        if (bytes>remaining) throw Error{"invalid_mesh_buffer_extent",0,address,bytes};
+        remaining -= bytes;
+        switch (n++ % 3) {
+        case 0: {
+            if (bytes!=4 || address<selectors || address-selectors>124 || result.size()>=32)
+                throw Error{"invalid_mesh_selectors",0,address,bytes};
+            auto& view = result.emplace_back();
+            std::memcpy(&view.selector,data.data(),4);
+            break;
+        }
+        case 1: {
+            auto& view = result.back();
+            if (bytes!=16 || address!=table+16*(view.selector&31u))
+                throw Error{"invalid_mesh_descriptor_address",0,address,bytes};
+            std::memcpy(view.descriptor.data(),data.data(),16);
+            expected = mesh_vertex_range(view.descriptor,MeshReadPolicy::indexed);
+            if (!expected) throw Error{"invalid_mesh_vertex_range",0,address,bytes};
+            break;
+        }
+        default:
+            if (!expected || address!=expected->address || bytes!=expected->bytes)
+                throw Error{"invalid_mesh_vertex_range",0,address,bytes};
+            result.back().bytes = data;
+            expected.reset();
+            return data;
+        }
+        for (const auto& r : physical) {
+            if (r.address==address && r.data.size()==bytes) return data;
+            if (r.address<address+bytes && address<r.address+r.data.size())
+                throw Error{"overlapping_mesh_reads",0,address,bytes};
+        }
+        physical.push_back({address,data});
+        return data;
+    },MeshReadPolicy::indexed);
+    if (!n || n%3) throw Error{"unsupported_mesh_reads",0};
+    return result;
+}
+
 // The caller binds the exact registered instructions and authenticates the
 // compiled artifact. All returned views borrow the immutable draw snapshots.
 inline IndexedMeshResources indexed_mesh_resources(const CompiledModule& module,

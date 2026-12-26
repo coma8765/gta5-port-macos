@@ -322,6 +322,35 @@ void mesh_groups() {
         const auto bound = direct();
         check(bound.views[0].size()==8 && bound.views[0].data()==indices.data() &&
               bound.views[1].size()==160 && bound.views[5].size()==16);
+        std::vector<Word> loads;
+        for (Word n : {0u,4u,8u,16u})
+            loads.insert(loads.end(),{0xf400100f,0xfa000000u|n,0xbf8cc07f,0x876a9f40,
+                0x8f6a846a,0xf408130e,0xd4000000,0xbf8cc07f});
+        loads.push_back(0xbf810000);
+        std::array<Word,5> selectors{64,1,32,99,1};
+        std::array<Word,8> table{0x87000,64<<16,2,0x5204,0x88000,16<<16,1,0x5204};
+        memory.push_back({0x85000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}});
+        memory.push_back({0x86000,{reinterpret_cast<const uint8_t*>(selectors.data()),sizeof(selectors)}});
+        memory.push_back({0x87000,vertex});
+        memory.push_back({0x88000,constants});
+        std::vector<Snapshot> physical;
+        auto budget = bound.remaining;
+        auto select = [&]{return indexed_mesh_selected(loads,users.words,memory,physical,budget);};
+        const auto selected = select();
+        check(selected.size()==4 && selected[0].bytes.size()==128 && selected[1].bytes.size()==16 &&
+              selected[2].bytes.data()==vertex.data() && selected[3].bytes.data()==constants.data() &&
+              physical.size()==6 && budget==bound.remaining-4*20-2*(128+16));
+        auto deny_selected = [&](std::string_view reason) {
+            try { (void)select(); check(false); }
+            catch (const Error& e) { check(reason==e.reason); }
+        };
+        table[3]=0;
+        deny_selected("invalid_mesh_vertex_range");
+        table[3]=0x5204;
+        memory.pop_back();
+        deny_selected("missing_range");
+        budget=147;
+        deny_selected("invalid_mesh_buffer_extent");
         auto reject = [&](std::string_view reason) {
             try { (void)direct(); check(false); }
             catch (const Error& e) { check(reason==e.reason); }
