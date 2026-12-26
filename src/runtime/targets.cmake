@@ -19,6 +19,15 @@ if(PS5_SOURCE_SMEM_COLLECTOR AND NOT TARGET ps5_cpu)
     message(FATAL_ERROR "The source SMEM collector requires ps5_cpu")
 endif()
 
+include("${PROJECT_SOURCE_DIR}/src/cpu/profile_window.cmake")
+if(NOT "${PS5_ARM_PROFILE_WINDOW}" STREQUAL "")
+    if(NOT TARGET ps5_cpu)
+        message(FATAL_ERROR "PS5_ARM_PROFILE_WINDOW requires ps5_cpu")
+    endif()
+    target_compile_definitions(ps5_runtime PRIVATE
+        PS5_ARM_PROFILE_AFTER=${arm_profile_after} PS5_ARM_PROFILE_END=${arm_profile_end})
+endif()
+
 if(TARGET ps5_cpu)
     target_sources(ps5_runtime PRIVATE src/services/vorbis.cpp)
     set(PS5_STB_VORBIS_FILE "" CACHE FILEPATH "Optional local copy of the pinned stb_vorbis.c")

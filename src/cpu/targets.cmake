@@ -4,6 +4,10 @@ if(NOT PS5_CPU_REUSE_MXCSR)
 endif()
 
 if(BUILD_TESTING AND PS5_CPU)
+    if(Python3_VERSION VERSION_GREATER_EQUAL 3.10)
+        add_test(NAME cpu.arm_profile COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_profile.py")
+    endif()
     add_test(NAME cpu_serialized_report COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/cpu/test_serialized.py")
 endif()
@@ -35,7 +39,8 @@ elseif(PS5_CPU_PROFILE_USE)
     endif()
     target_compile_options(ps5_cpu PRIVATE "-fprofile-instr-use=${PS5_CPU_PROFILE_USE}"
         -Werror=profile-instr-out-of-date)
-    set_property(SOURCE src/cpu/unicorn.cpp src/cpu/rosetta.cpp APPEND PROPERTY
+    set_property(SOURCE src/cpu/unicorn.cpp src/cpu/rosetta.cpp src/cpu/arm_native.cpp
+        src/cpu/fexcore.cpp src/cpu/fex_state.cpp src/cpu/fex_memory.cpp APPEND PROPERTY
         OBJECT_DEPENDS "${PS5_CPU_PROFILE_USE}")
 endif()
 

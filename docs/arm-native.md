@@ -48,6 +48,29 @@ The compiler checks every intersecting N0 publication against the segment. A par
 
 The runtime checks immutable text as usual. Fallback handles the end of the new sequence and any declined instruction. Check charge counts and the live replay separately. A candidate entry in the header does not guarantee a successful execution.
 
+### Train the CPU compiler on a private replay
+
+Choose a training interval before the scored frames. Set `AFTER` and `END` to positive decimal frame numbers with `AFTER < END`. The training build resets LLVM counters after `AFTER` and dumps them after `END`. Keep the program header, build options and replay inputs identical between training and evaluation. Use two new build directories and an absolute private output path.
+
+In a shell supporting arrays, put the usual CMake arguments from above in `BUILD_ARGS`. Put your existing live arguments after the executable in `LIVE_ARGS`, including `--execute-launch`, `--experimental-fexcore`, `--experimental-realtime` and `--realtime-frames "$END"`. Use fresh paths for the launcher's own outputs. Keep the usual ARM runtime environment and pass a known-good Unicorn stderr log covering the same prefix.
+
+```sh
+umask 077
+cmake -S . -B "$TRAIN" "${BUILD_ARGS[@]}" -DPS5_FEXCORE=ON \
+  -DPS5_CPU_AUTO_PGO=OFF -DPS5_CPU_PROFILE_GENERATE=ON \
+  -DPS5_ARM_PROFILE_WINDOW="$AFTER:$END"
+cmake --build "$TRAIN" --target ps5_live
+PS5_EXPERIMENT_ARM_NATIVE=1 python3 -B tools/arm_profile.py \
+  --window "$AFTER:$END" --reference "$REFERENCE/stderr.log" --output "$PROFILE" \
+  -- "$TRAIN/ps5_live" "${LIVE_ARGS[@]}"
+cmake -S . -B "$EVAL" "${BUILD_ARGS[@]}" -DPS5_FEXCORE=ON \
+  -DPS5_CPU_AUTO_PGO=OFF -DPS5_CPU_PROFILE_GENERATE=OFF \
+  -DPS5_ARM_PROFILE_WINDOW= -DPS5_CPU_PROFILE_USE="$PROFILE/cpu.profdata"
+cmake --build "$EVAL" --target ps5_live
+```
+
+The wrapper requires a trusted local `ps5_live` beside its CMake cache. It keeps the working directory and live settings, directs LLVM output to a new private directory and captures both logs. It checks process success, the reset and dump sequence, generated ARM activity and the reference frame counters. Only the raw profile for the directly launched process goes to `xcrun llvm-profdata`. Keep all files private. Use the evaluation build for separate replay correctness and performance checks. Matching counters alone cannot establish image or terminal-state equality.
+
 ## What runs where
 
 * Direct branches and calls use compulsory tail calls. An indirect edge reads a guest target and uses the compiled lookup table. A predicted return still has to match the actual stack slot. When the profile contains an interior entry, a separate cold path handles every instruction boundary of that block. A short budget enters that path with individual access checks and exits exactly at the cut. A guard failure publishes only the completed prefix.
