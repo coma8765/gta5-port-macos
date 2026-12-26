@@ -87,7 +87,59 @@ void full_chain(IndexedMipFormat format) {
 }
 }
 
+// Independent starts in 64 KiB tiles and bit positions from the
+// Standard4KB and Standard64KB thin layouts. Inspect every block.
+void compressed_view(IndexedMipFormat format, Word control, Word format_id, Word width,
+                     size_t bytes, std::span<const size_t> starts) {
+    auto d = descriptor(width,width,1);
+    d[1] ^= (181u ^ format_id) << 20;
+    d[3] = control;
+    d[5] |= Word(starts.size()-1) << 4;
+    const auto layout = indexed_mip_layout(d);
+    check(indexed_mip_control(control) && layout.format == format && layout.levels == starts.size() &&
+          layout.bytes == bytes && layout.width == width && layout.height == width);
+    std::vector<uint8_t> raw(bytes);
+    for (size_t i=0; i<bytes; ++i)
+        raw[i] = uint8_t((i*17) ^ (i>>6) ^ (i>>12) ^ (i>>18));
+    const bool bc1 = format_id == 170;
+    constexpr Word x8[]{3,6,7,9,11,13,15}, x16[]{6,7,9,11,13,15}, ybits[]{4,5,8,10,12,14};
+    const Word stride = bc1 ? 8 : 16;
+    const Word tw = width == 128 ? 32 : bc1 ? 128 : 64;
+    const Word th = width == 128 ? 16 : 64;
+    for (Word i=0; i<starts.size(); ++i) {
+        const auto data = indexed_mip_level(layout,raw,i);
+        const Word n = std::max(1u,width>>(i+2));
+        check(data.size() == size_t(n)*n*stride);
+        for (Word y=0; y<n; ++y) for (Word x=0; x<n; ++x) {
+            size_t offset = starts[i] + (y/th*(n/tw)+x/tw)*tw*th*stride;
+            for (Word bit=0; (1u<<bit)<tw; ++bit)
+                offset += (((x>>bit)&1u) << (bc1 ? x8[bit] : x16[bit]));
+            for (Word bit=0; (1u<<bit)<th; ++bit)
+                offset += (((y>>bit)&1u) << ybits[bit]);
+            check(offset+stride <= bytes && !std::memcmp(data.data()+(y*n+x)*stride,raw.data()+offset,stride));
+        }
+    }
+    for (size_t i=0; i<8; ++i) {
+        auto bad = d;
+        bad[i] ^= i == 1 ? 1u<<20 : 1u;
+        try { (void)indexed_mip_layout(bad); }
+        catch (const Error&) { continue; }
+        throw std::runtime_error("invalid compressed view accepted");
+    }
+    raw.pop_back();
+    try { (void)indexed_mip_level(layout,raw,0); }
+    catch (const Error& e) { check(std::string_view(e.reason) == "invalid_indexed_mip_level"); return; }
+    throw std::runtime_error("truncated compressed view accepted");
+}
+
 int main() {
+    constexpr size_t single[]{0};
+    constexpr size_t bc1[]{43*tile,11*tile,3*tile,tile,32768,16384,8192,4096,2048,1536,1280,1024,768};
+    constexpr size_t bc5[]{86*tile,22*tile,6*tile,2*tile,tile,32768,16384,8192,4096,2048,1536,1280,1024};
+    compressed_view(IndexedMipFormat::bc1_srgb,0x90500fac,170,128,8192,single);
+    compressed_view(IndexedMipFormat::bc3_srgb,0x90900fac,174,4096,256*tile,single);
+    compressed_view(IndexedMipFormat::bc1_srgb,0x909c0fac,170,4096,171*tile,bc1);
+    compressed_view(IndexedMipFormat::bc5_unorm,0x909c022c,177,4096,342*tile,bc5);
     full_chain(IndexedMipFormat::bgra8_unorm);
     full_chain(IndexedMipFormat::bc5_unorm);
     full_chain(IndexedMipFormat::bc7_srgb);
