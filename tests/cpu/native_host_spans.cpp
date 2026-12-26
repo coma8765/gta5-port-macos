@@ -173,6 +173,38 @@ std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
           get(base)==68 && get(mid)==61,"fill failed to revalidate after publication");
     snapshot(base,3*unit+11);
 
+    if (native && spans) {
+        // A previously writable packet can lose its grant during a join.
+        // The guest must never fall through to the privileged store, even
+        // when only the final four bytes have become read-only.
+        constexpr uint64_t prior = 0x1020304050607080ull;
+        constexpr Word next{1,2,3,4,5,6,7,8};
+        for (auto at : {mid,mid-4}) for (bool rearm : {false,true}) {
+            e->protect_data(base,3*unit,6);
+            put(at,prior);
+            unsigned retired = 0;
+            auto revoke = [&] {
+                ++retired;
+                check(get(at)==prior,"guest store preceded revocation");
+                e->protect_data(mid,unit,4);
+            };
+            check(e->defer_gpu_writes({&range,1},[&] {
+                if (!rearm) return revoke();
+                ++retired;
+                check(e->defer_gpu_writes({&range,1},revoke),"rearm overlapping fence");
+            }),"revoke fence");
+            auto before = writes();
+            const auto result = mem.write(at,next);
+            check(result==protected_access && retired==(rearm ? 2u : 1u),
+                  "guest write ignored publication revocation");
+            check(writes()==before && get(at)==prior && !e->gpu_writable(mid,8),
+                  "revoked write changed bytes or retained grant");
+            store(false,[&] { e->write(at,next); });
+            check(get(at)==std::bit_cast<uint64_t>(next) && mem.write(at,Word{})==protected_access,
+                  "revocation changed privileged write semantics");
+        }
+    }
+
     const GpuWriteRange poisoned{base,8};
     check(e->defer_gpu_writes({&poisoned,1},[&] {
         ++joins;

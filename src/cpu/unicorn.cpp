@@ -60,6 +60,8 @@ void check(uc_err status) {
     if (status != UC_ERR_OK) throw std::runtime_error(uc_strerror(status));
 }
 
+class CheckedEngine;
+
 class CheckedMemory final : public GuestMemory {
     friend class CheckedEngine;
     Engine& engine;
@@ -76,7 +78,8 @@ class CheckedMemory final : public GuestMemory {
     std::unique_ptr<Pages> plain;
 
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
-    bool host_spans{};
+    CheckedEngine* host_spans{};
+    CopyResult prepare_guest_store(uint64_t address, size_t size) const;
     mutable HostSpanStats span_stats;
     // One ordinary and one GPU-visible data mapping, both by value. These
     // certify permissions only. Actual accesses still synchronize and look
@@ -321,6 +324,12 @@ public:
         // the first chunk, including a fence on the last page of the fill.
         engine.finish_gpu_writes();
         if (const auto status = probe_write(address, size); status != CopyResult::ok) return status;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        if (host_spans) {
+            const auto status = prepare_guest_store(address, size);
+            if (status != CopyResult::ok) return status;
+        }
+#endif
         std::array<uint8_t, 16384> block;
         block.fill(byte);
         while (size) {
@@ -332,11 +341,7 @@ public:
         return CopyResult::ok;
     }
 
-    CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
-        auto result = probe_write(address, bytes.size());
-        if (result == CopyResult::ok) engine.write(address, bytes);
-        return result;
-    }
+    CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override;
 };
 
 #ifdef PS5_NATIVE_CHECKED_GUARD
@@ -350,6 +355,7 @@ struct CheckedInstructionState {
 
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
 class CheckedEngine : public Engine, private CheckedInstructionState {
+    friend class CheckedMemory;
 #ifdef PS5_FEX_REPLAY
     friend class FexReplay;
 #endif
@@ -1246,6 +1252,11 @@ public:
         ++service_mutations;
 #endif
         synchronize(address, bytes.size());
+        write_synchronized(address, bytes);
+    }
+
+private:
+    void write_synchronized(uint64_t address, std::span<const uint8_t> bytes) {
         // Host writes can replace guest read-only instructions. Unicorn may
         // retain their old translation even when the byte cache is invalid.
         if (!threads.empty() && checked.overlaps_immutable_code(address, bytes.size())) {
@@ -1275,6 +1286,7 @@ public:
         check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
 
+public:
     void read(uint64_t address, std::span<uint8_t> bytes) override {
         synchronize(address, bytes.size());
         if (bytes.empty() || checked.read_cached_text(address, bytes)) return;
@@ -1855,7 +1867,7 @@ protected:
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
     void enable_host_spans() {
         const auto* option = use_hosts ? std::getenv("PS5_EXPERIMENT_ARM_HOST_SPANS") : nullptr;
-        checked.host_spans = option && std::string_view(option) == "1";
+        checked.host_spans = option && std::string_view(option) == "1" ? this : nullptr;
     }
 #ifdef PS5_ARM_HOST_SPAN_STATS
     void report_host_spans(uint64_t sequence) {
@@ -1936,6 +1948,37 @@ public:
         check(uc_ctl_flush_tb(engine.get()));
     }
 };
+
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+// The guest has already passed a full-width preflight. A publication may
+// revoke any part of the span or install another overlapping publication.
+// Check the entire store again after each callback, before any byte changes.
+CopyResult CheckedMemory::prepare_guest_store(uint64_t address, size_t size) const {
+    while (host_spans->gpu_failure || host_spans->pending_access(address, size)) {
+        engine.finish_gpu_writes();
+        const auto status = probe_write(address, size);
+        if (status != CopyResult::ok) return status;
+    }
+    return CopyResult::ok;
+}
+#endif
+
+CopyResult CheckedMemory::write(uint64_t address, std::span<const uint8_t> bytes) {
+    auto status = probe_write(address, bytes.size());
+    if (status != CopyResult::ok || bytes.empty()) return status;
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (host_spans) {
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++host_spans->service_mutations;
+#endif
+        status = prepare_guest_store(address, bytes.size());
+        if (status == CopyResult::ok) host_spans->write_synchronized(address, bytes);
+        return status;
+    }
+#endif
+    engine.write(address, bytes);
+    return CopyResult::ok;
+}
 
 #include "unicorn_checkpoint.inc"
 
