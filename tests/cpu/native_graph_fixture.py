@@ -73,7 +73,7 @@ PROGRAMS = [
      (32, '48895424f0 4c8b4424f0 4889dc eb11'),
      (64, 'ffc0 4c894424f8 4c8b4c24f8 eb12'),
      (96, '4c894c24f0 4c8b5424f0 eb14')],
-    # Scalar XMM loads preserve YMMH. Their dirty bits must survive
+    # Scalar VEX loads clear YMMH. Their dirty bits must survive
     # a checked arithmetic helper, short exits and a failed second load.
     [(0, 'c57a1006 eb1a'),
      (32, 'c5fb104e08 eb19'),

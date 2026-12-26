@@ -15,7 +15,7 @@ import native_region
 
 
 def vector_move(i, operand=None):
-    # Project's checked narrow VEX moves delegate to SSE and preserve YMMH.
+    # Checked VEX loads and register moves clear the high YMM bank.
     # No broad AVX emulation. Exclude register merges, wide VEX and EVEX.
     widths = {'vmovss': 4, 'vmovsd': 8, 'vmovlps': 8, 'vmovlpd': 8,
               'vmovaps': 16, 'vmovups': 16}

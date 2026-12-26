@@ -18,6 +18,11 @@ CASES = [
     ("c57810c0", "A", 16), ("c57811c0", "B", 16),
     ("c5f828c0", "I", 16),
     ("c4217a10444ef8", "L", 4),  # vmovss xmm8,[rsi+2*r9-8]
+    ("c57a6f06", "L", 16), ("c57a7f06", "S", 16),  # vmovdqu
+    ("c4217a6f444ef8", "L", 16),  # vmovdqu xmm8,[rsi+2*r9-8]
+    ("c57a6fc0", "A", 16), ("c57a7fc0", "B", 16), ("c5fa6fc0", "I", 16),
+    ("c57b1206", "Q", 8),   # vmovddup xmm8,[rsi]
+    ("c4417855c0", "V", 16),  # vandnps xmm8,xmm0,xmm8
 ]
 IMAGE = b"".join((SEED + bytes.fromhex(code) + DUMP).ljust(32, b"\xcc")
                  for code, _, _ in CASES)
@@ -28,13 +33,13 @@ def check(lazy):
     for index, (code, kind, width) in enumerate(CASES):
         # P is read-only, U unmapped, G GPU fenced, M misaligned VMOVAPS.
         modes = "N"
-        if kind in ("L", "S"):
+        if kind in ("L", "S", "Q"):
             modes += "UG"
             modes += "M" if code in ("c5782806", "c5782906") else "D"
             if kind == "S":
                 modes += "P"
         for mode in modes:
-            trials.append(f"{index} {kind} {width} {mode}\n")
+            trials.append(f"{index} {kind} {width} {mode} {len(bytes.fromhex(code))}\n")
     env = {k:v for k,v in os.environ.items() if not k.startswith("PS5_")}
     env.update(PS5_FEX_CONTINUOUS="1", PS5_FEX_PRIMARY="1", PS5_EXPERIMENT_ARM_NATIVE="1",
                PS5_FEX_PREFIX_POLLS="1", PS5_FEX_MULTIBLOCK="1", PS5_FEX_VECTOR_HINTS=str(lazy),
@@ -50,7 +55,7 @@ def check(lazy):
         raise RuntimeError(f"missing native records {len(rows)} / {len(trials)}")
     charged = 0
     for seq, (row, trial) in enumerate(zip(rows, trials), 1):
-        charged += trial.split()[-1] in ("N", "D")
+        charged += trial.split()[3] in ("N", "D")
         if row[0] != seq or row[2:4] != [charged, charged] or row[5] < 1 or row[6]:
             raise RuntimeError(f"native execution mismatch {trial.strip()} {row} expected {charged}")
     print(f"lazy={lazy} comparisons={len(trials)} native={charged} guard_exits={len(trials)-charged}")

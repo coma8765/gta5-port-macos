@@ -87,8 +87,7 @@ def lower(i, operand=None):
             require(a.type == X86_OP_REG and a.size == 8)
             statement = f'{gpr(a.reg)} = {qword(b)};'
     elif op == 'vmovddup':
-        # The pinned narrow SSE path duplicates the low qword in XMM and
-        # preserves YMMH. Snapshot the source before touching either lane.
+        # Snapshot the single source qword before publishing the VEX result.
         reserved()
         require(len(args) == 2 and not vex3 and args[1].type == X86_OP_MEM)
         statement = f'fp::duplicate_qword(m, {xmm(args[0])}, {qword(args[1])});'
@@ -107,9 +106,7 @@ def lower(i, operand=None):
             statement = f'fp::store<{int(wide)}>(m, p, {xmm(b)});'
         elif b.type == X86_OP_MEM:
             vector_mem(b)
-            # The checked XMM SIB load clears YMMH. Plain loads are SSE-delegated.
-            clear = int((i.modrm & 7) == 4)
-            statement = f'fp::load<{int(wide)}, {clear}>(m, {xmm(a)}, p);'
+            statement = f'fp::load<{int(wide)}>(m, {xmm(a)}, p);'
         else:
             statement = f'fp::copy<{int(wide)}>(m, {xmm(a)}, {xmm(b)});'
     elif op in ('vaddps', 'vsubps', 'vmulps'):

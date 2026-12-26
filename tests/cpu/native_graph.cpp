@@ -8,6 +8,9 @@ unsigned checks;
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
+bool cleared(const State& s, unsigned reg) {
+    return !s.hi[reg][0] && !s.hi[reg][1];
+}
 uint64_t word(const State& s, uint64_t addr, unsigned width = 8) {
     uint64_t value = 0;
     std::memcpy(&value,s.page.data()+(addr-data),width);
@@ -139,7 +142,7 @@ void independent(Runner run, unsigned k) {
         const auto initial = seed(k);
         require(s.modified == 0x106 && s.lo[8][0] == 0x3fc00000 && !s.lo[8][1] &&
                 s.lo[1][0] == word(initial,s.r[6]+8) && !s.lo[1][1] &&
-                !std::memcmp(s.hi[8],initial.hi[8],16) && !std::memcmp(s.hi[1],initial.hi[1],16) &&
+                cleared(s,8) && cleared(s,1) &&
                 !s.hi[2][0] && !s.hi[2][1] && word(s,s.r[7],4) == 0x40200000 &&
                 word(s,s.r[7]+8) == s.lo[1][0], "scalar loads and helper");
     } else if (k == 5) {
@@ -156,6 +159,7 @@ void exercise(Runner run) {
         auto expected = prefix;
         expected.lo[8][0] = word(prefix,prefix.r[6],4);
         expected.lo[8][1] = 0;
+        expected.hi[8][0] = expected.hi[8][1] = 0;
         expected.modified = 1u << 8;
         expected.r[0] = prefix.r[2];
         expected.pc += 35;
@@ -228,8 +232,10 @@ void exercise(Runner run) {
     fault(5,35,{},5,64);
     auto s = seed(9);
     s.r[6] = data+8188;
+    const auto initial = s;
     run(s,{});
-    require(s.retired == 2 && s.pc == code+9*256+32 && s.modified == 0x100,
+    require(s.retired == 2 && s.pc == code+9*256+32 && s.modified == 0x100 && cleared(s,8) &&
+            !std::memcmp(s.hi[1],initial.hi[1],16),
             "narrow last-page load");
     s = seed(9,26);
     run(s,{});
@@ -281,7 +287,7 @@ void scalar_paths() {
                     stats.groups == 1 && !stats.misses, "inactive scalar graph");
             require(word(a,a.r[7]) == (narrow ? uint32_t(second) : second) &&
                     word(a,sp-8) == middle && word(a,a.r[7]+8) == final &&
-                    a.lo[8][0] == final && !a.lo[8][1] && !std::memcmp(a.hi[8],s.hi[8],16) &&
+                    a.lo[8][0] == final && !a.lo[8][1] && cleared(a,8) &&
                     a.modified == 0x104 && a.lo[2][0] == (alias ? 0x40600000 : 0x40200000),
                     "wrong scalar join or FP barrier");
             for (unsigned cut = 0; cut <= a.retired; ++cut) {
@@ -301,7 +307,7 @@ void scalar_paths() {
         compare(offset,refused,{});
         offset(refused,{});
         require(refused.pc == s.pc+128 && refused.retired == 11 &&
-                refused.modified == 0x100 && refused.lo[8][0] == uint32_t(first),
+                refused.modified == 0x100 && cleared(refused,8) && refused.lo[8][0] == uint32_t(first),
                 "lost scalar before declined FP helper");
         // Fail the new RSP proof after a pending load and cancel before
         // ordinary execution can overwrite it.
@@ -311,7 +317,7 @@ void scalar_paths() {
         compare(offset,miss,{.cancel_at=3});
         const auto stats = offset(miss,{.cancel_at=3});
         require(stats.misses == 1 && miss.pc == s.pc+96 && miss.retired == 8 &&
-                miss.lo[8][0] == (narrow ? uint32_t(second) : second), "lost scalar on proof miss");
+                cleared(miss,8) && miss.lo[8][0] == (narrow ? uint32_t(second) : second), "lost scalar on proof miss");
         // A failed four- or eight-byte replacement must publish the previous
         // full-width value. A refused store must publish its actual source.
         for (bool store : {false, true}) {
@@ -322,7 +328,7 @@ void scalar_paths() {
             const auto stats = offset(fault,{});
             require(fault.pc == s.pc+(store ? 64 : narrow ? 12 : 32) &&
                     fault.retired == (store ? 5 : 3) && stats.steps == fault.retired &&
-                    fault.modified == 0x100 && fault.page == s.page && !fault.lo[8][1] &&
+                    fault.modified == 0x100 && fault.page == s.page && !fault.lo[8][1] && cleared(fault,8) &&
                     fault.lo[8][0] == (store ? (narrow ? uint32_t(second) : second) : first),
                     "scalar fault lost committed prefix");
         }
@@ -343,6 +349,7 @@ void fixed_reads() {
         expected.r[2] = word(expected,slot+4,4);
         expected.lo[8][0] = word(expected,slot,4);
         expected.lo[8][1] = 0;
+        expected.hi[8][0] = expected.hi[8][1] = 0;
         expected.modified = 1u<<8;
         put(expected,s.r[6],expected.lo[8][0]);
         expected.r[9] = word(expected,data+4093);
@@ -359,14 +366,14 @@ void fixed_reads() {
         if (alias) {
             require(changed.pc==s.pc+39 && changed.retired==3 && changed.r[0]==input &&
                     changed.page==s.page && changed.lo[8][0]==word(s,data+4088) &&
-                    !changed.lo[8][1] && changed.modified==0x100,"protected store lost fixed read");
+                    !changed.lo[8][1] && cleared(changed,8) && changed.modified==0x100,"protected store lost fixed read");
         } else {
             require(changed==expected,"mixed readable pages rejected fixed load");
         }
         changed = s;
         offset(changed,{.fence=data+4100});
         require(changed.pc==s.pc+32 && changed.retired==2 && changed.r[0]==s.r[0] &&
-                changed.modified==0x100 && changed.lo[8][0]==word(s,data+4088),
+                changed.modified==0x100 && cleared(changed,8) && changed.lo[8][0]==word(s,data+4088),
                 "fenced fixed load lost pending scalar");
         changed = s;
         const auto stats = offset(changed,{});
@@ -392,7 +399,7 @@ void fixed_reads() {
         require(result.pc==s.pc+(readable ? 128 : 96) && result.retired==(readable ? 8 : 6) &&
                 result.r[3]==(readable ? cfg.extra_value : s.r[3]) &&
                 result.r[1]==word(s,data+4092,4) && result.r[9]==word(s,data+4094) &&
-                result.lo[8][0]==word(s,slot) && result.modified==0x100 && result.page==s.page,
+                result.lo[8][0]==word(s,slot) && result.modified==0x100 && cleared(result,8) && result.page==s.page,
                 "fixed read used a stale, executable or denied mapping");
     }
 }
