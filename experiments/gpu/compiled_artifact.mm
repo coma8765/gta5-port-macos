@@ -3514,9 +3514,8 @@ IndexedPassResult render_indexed_batch(const SubmissionCapture& capture, std::sp
             auto overlaps = [&](Address base,size_t bytes) {
                 return bytes && (base < r.address ? r.address-base < bytes : base-r.address < r.data.size());
             };
-            // Query draws cannot write DB. The depth attachment is a separate
-            // private view of the validated expanded bytes. Pixel sampling
-            // may use those same immutable guest rows, never the metadata.
+            // Pixel reads may share immutable expanded depth, never metadata.
+            if (post && indexed_post_depth_readable(gbuffer.plan.depth,r)) return false;
             if (query && r.address == gbuffer.plan.depth.depth.address &&
                 r.data.size() == gbuffer.plan.depth.depth.bytes) return false;
             if (post && gbuffer.active(overlaps)) return true;

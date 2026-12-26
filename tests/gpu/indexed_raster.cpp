@@ -592,6 +592,10 @@ void post_depth() {
         const auto layout = indexed_post_depth_layout(d);
         const auto raster = indexed_post_depth_raster(d,64,64);
         check(raster.write_mask == cx.at(0x8e));
+        check(indexed_post_depth_readable(layout,memory[0]) == (control == 0x701 || control == 0x763));
+        check(!indexed_post_depth_readable(layout,memory[1]));
+        check(!indexed_post_depth_readable(layout,memory[2]));
+        check(!indexed_post_depth_readable(layout,{0x50000,std::span(depth).first(32)}));
         const auto planes = indexed_post_depth_writes(d);
         check(planes.size()==1 && planes[0].bytes==65536);
         const auto src = indexed_post_depth_snapshot(d,memory);

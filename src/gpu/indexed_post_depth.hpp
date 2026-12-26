@@ -93,6 +93,13 @@ inline IndexedRaster indexed_post_depth_raster(const IndexedDrawStep& draw, Word
     return indexed_raster_detail::decode<false,false,true>(draw,width,height);
 }
 
+// An expanded depth-only HTILE can remain sampled while the stencil
+// plane changes. A partial snapshot cannot establish plane identity.
+inline bool indexed_post_depth_readable(const IndexedDepthLayout& d, const Snapshot& r) {
+    return d.depth_only_keys && !d.write_depth && d.write_stencil &&
+           r.address == d.depth.address && r.data.size() == d.depth.bytes;
+}
+
 // D32/S8 writes S8 only and has depth-only HTILE. D16 has no metadata.
 inline std::vector<BufferRange> indexed_post_depth_writes(const IndexedDrawStep& draw) {
     const auto d = indexed_post_depth_layout(draw);
