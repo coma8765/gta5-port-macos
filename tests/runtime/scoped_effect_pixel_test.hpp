@@ -121,6 +121,37 @@ void test_scoped_effect_raster() {
         for (unsigned x=0;x<surface.width;++x) color(x,y,{64,128,191,255});
     draw();
     check(!samples && pixels==expected);
+    // Compare all bytes against an independent texel address calculation.
+    // Exercise full tiles, partial columns and rows, and tile rows cut by
+    // both depth planes. Nonuniform padding catches over-wide stores.
+    auto verify_solid=[&](unsigned width,unsigned height,float top,float bottom,
+                           std::array<float,4> factor,std::array<uint8_t,4> rgba) {
+        const auto target=gpu::rgba_tiles(0xa00000,width,height);
+        std::vector<uint8_t> bytes(target.size);
+        for (size_t i=0;i<bytes.size();++i) bytes[i]=uint8_t(i*17+i/256);
+        auto reference=bytes;
+        auto vertices=corners;
+        vertices[0].position[2]=top;
+        vertices[1].position[2]=vertices[2].position[2]=bottom;
+        for (unsigned y=0;y<height;++y) {
+            const double depth=top+(double(bottom)-top)*((y+.5)/height);
+            if (depth<0 || depth>1) continue;
+            for (unsigned x=0;x<width;++x)
+                std::memcpy(reference.data()+gpu::guest_surface_offset(target,x,y),rgba.data(),4);
+        }
+        auto no_texture=[](uint64_t,size_t) -> std::span<const uint8_t> {
+            throw std::logic_error("flat_effect_queried_texture");
+        };
+        scoped_detail::raster_effect(vertices,{factor},regs,no_texture,target,bytes);
+        check(bytes==reference);
+    };
+    verify_solid(256,128,0,1,{0,0,0,0},{0,0,0,0});
+    verify_solid(259,259,1,0,{1,.5f,.25f,.75f},{255,128,64,191});
+    verify_solid(131,512,-.5f,1.5f,{.25f,.25f,.25f,.25f},{64,64,64,64});
+    verify_solid(257,384,1.25f,-.25f,{.75f,0,1,0},{191,0,255,0});
+    // Exercise inclusive pixel centers exactly at z=0 and z=1.
+    verify_solid(129,256,-1.f/256,1.f-1.f/256,{0,1,0,.5f},{0,255,0,128});
+    verify_solid(129,256,1.f+1.f/256,1.f/256,{0,1,0,.5f},{0,255,0,128});
     // A single opaque texel in a transparent image changes one pixel
     // in the second tile. Preserve the destination and all row padding.
     regs[0x1e0]=0x65010501;
