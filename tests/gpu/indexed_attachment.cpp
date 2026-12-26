@@ -64,6 +64,26 @@ void reject(const IndexedDrawStep& step, std::string_view reason, std::span<cons
     throw std::runtime_error("invalid indexed attachment accepted");
 }
 
+void plain_tiles() {
+    for (Word info : {0x40730u,0x40738u,0x8828u}) {
+        auto cx = target(info,129,65);
+        cx[0x3b8] = 0x4dc6c000;
+        const auto step = draw(cx);
+        const auto t = indexed_attachment(step);
+        const size_t blocks = info == 0x8828 ? 2 : info == 0x40730 ? 4 : 6;
+        check(t.tiled_plain && !t.linear_rg16 && !t.linear_r8 && !t.packed_mip &&
+              !t.keys.address && !t.keys.bytes && !t.rgba16_keys && t.width == 129 &&
+              t.height == 65 && t.color.address == color && t.color.bytes == blocks*65536);
+        reject(draw(cx,color + t.color.bytes - 8),"indexed_index_alias");
+        cx[0x31b] = 1;
+        reject(draw(cx),info == 0x8828 ? "unsupported_tiled_bgra_target" : "unsupported_plain_float_target");
+    }
+    check(!indexed_attachment(draw(target(0x8828,128,3))).tiled_plain);
+    auto compressed = target(0x10040738,64,64);
+    compressed[0x323] = compressed[0x324] = 0;
+    check(!indexed_attachment(draw(compressed)).tiled_plain);
+}
+
 void dense() {
     const auto cx = target(0x40714,128,3);
     const auto rg = draw(cx);
@@ -847,6 +867,7 @@ int main() {
     version_budget();
     geometry();
     dense();
+    plain_tiles();
     packed();
     wide();
     mesh_targets();

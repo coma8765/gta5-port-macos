@@ -17,6 +17,7 @@ struct IndexedAttachment {
     bool packed_mip{};
     size_t rgba16_keys{}; // Active float keys, excluding captured page padding.
     bool linear_r8{};
+    bool tiled_plain{};
 };
 
 // Derive one color slot's output footprint without reading guest pixels.
@@ -28,7 +29,12 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c + slot*15);
     IndexedAttachment out{};
-    if (info == 0x10008004 || info == 0x10008014) {
+    if (info == 0x40730 || info == 0x40738 || (info == 0x8828 && get(0x3b8+slot)==0x4dc6c000)) {
+        const auto layout = info == 0x8828 ? indexed_tiled_bgra_target_from_cx(get,slot).color
+                                          : indexed_plain_float_target(get,slot);
+        out = {{layout.address,layout.size},{},layout.width,layout.height,false};
+        out.tiled_plain = true;
+    } else if (info == 0x10008004 || info == 0x10008014) {
         const auto planes = dcc_capture_ranges(get,slot);
         const auto dims = *get(0x3b0+slot);
         out = {{planes.address,planes.bytes},{planes.key_address,planes.key_bytes},

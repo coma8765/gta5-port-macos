@@ -13,16 +13,20 @@ inline TiledSurface indexed_plain_rgba32_image(std::span<const Word,8> d) {
         1+(d[1]>>30)+((d[2]&4095)<<2),1+(d[2]>>14),TiledPixelFormat::rgba32_float);
 }
 
-inline TiledSurface indexed_plain_rgba32_target(auto&& get, Word slot=0) {
+// AnyPS5 DecodeColorBuffer. DCC and CMASK are disabled. The color
+// plane still covers full R_X blocks, including the last partial tile.
+inline TiledSurface indexed_plain_float_target(auto&& get, Word slot=0) {
     if (slot>=8) throw Error{"invalid_indexed_target_slot",0};
     const Word stride = slot*15;
+    const auto info = get(0x31c+stride);
     const auto dims = get(0x3b0+slot), base = get(0x318+stride), high = get(0x390+slot);
     if (!dims || *dims>>28 || !base || !high || *high>255 || get(0x31b+stride)!=0u ||
-        get(0x31c+stride)!=0x40738u || get(0x31d+stride)!=0u ||
+        (info!=0x40738u && info!=0x40730u) || get(0x31d+stride)!=0u ||
         get(0x31e + stride)!=0x48u || get(0x3b8+slot)!=0x4dc6c000u)
-        throw Error{"unsupported_plain_rgba32_target",0};
+        throw Error{"unsupported_plain_float_target",0};
     return color_tiles((Address(*base)<<8) | (Address(*high)<<40),
-        1+(*dims>>14),1+(*dims&16383),TiledPixelFormat::rgba32_float);
+        1+(*dims>>14),1+(*dims&16383),
+        info==0x40738u ? TiledPixelFormat::rgba32_float : TiledPixelFormat::rgba16_float);
 }
 
 // AnyPS5 7251c7a8 TextureFormat.cpp, TextureTiling.cpp and DccMetadata.cpp.

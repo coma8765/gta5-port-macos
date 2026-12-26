@@ -352,6 +352,47 @@ void tiled_bgra_roundtrip() {
     check(layout.color.size == 33423360 && layout.cmask_bytes == 81920);
 }
 
+void plain_float_roundtrip() {
+    for (Word info : {0x40730u,0x40738u}) {
+        const bool wide = info == 0x40738;
+        const Word pixel = wide ? 16 : 8;
+        const auto format = wide ? IndexedSurfaceFormat::rgba32_float : IndexedSurfaceFormat::rgba16_float;
+        for (Word width : {1u,wide ? 65u : 129u}) {
+            const Word height = width == 1 ? 1 : 65;
+            const auto step = draw({},width,height,false,info);
+            std::vector<uint8_t> native((width == 1 ? 1 : 4)*65536,0x5d);
+            native[0] = 1;
+            if (width > 1) native[65536+(wide ? 1024 : 0)] = 2;
+            const std::array memory{Snapshot{dest,native}};
+            const auto target = indexed_target(step,memory);
+            check(target.target && target.format == format && target.address == dest &&
+                  !target.key_bytes && !target.key_address && target.bytes == native.size() &&
+                  target.linear.size() == width*height*pixel && target.linear.front() == 1);
+            if (width > 1) check(target.linear[(width-1)*pixel] == 2);
+            auto rendered = target.linear;
+            rendered.back() = 7;
+            rendered.front() = 42;
+            const auto writes = indexed_writeback(target,rendered);
+            check(writes.size() == 1 && writes[0].address == dest &&
+                  writes[0].bytes.size() == native.size() && writes[0].bytes.back() == 0x5d &&
+                  writes[0].bytes.front() == 42 && native.front() == 1);
+            const std::array next{Snapshot{dest,writes[0].bytes}};
+            auto d = image(dest,width,height);
+            d[1] = (d[1]&0xc00000ffu) | ((wide ? 77u : 71u)<<20);
+            d[3] = 0x91b00fac;
+            const auto sampled = indexed_texture(d,next);
+            check(!sampled.target && sampled.format == format && sampled.linear == rendered &&
+                  !sampled.key_bytes && indexed_surfaces_overlap(target,sampled));
+            reject("invalid_indexed_writeback",[&] { indexed_writeback(sampled,rendered); });
+            const std::array truncated{Snapshot{dest,std::span(native).first(native.size()-1)}};
+            reject("missing_range",[&] { indexed_target(step,truncated); });
+        }
+        reject("unsupported_plain_float_target",[&] {
+            indexed_target(draw({},1,1,true,info),{});
+        });
+    }
+}
+
 void rgba32_dcc_roundtrip() {
     constexpr Word w = 65, h = 65;
     const auto step = draw({}, w, h, true, 0x10040738);
@@ -643,6 +684,7 @@ int main() {
     linear_r32_sample();
     rg16_sampled_and_target();
     tiled_bgra_roundtrip();
+    plain_float_roundtrip();
     rgba16_dcc_roundtrip();
     rgba32_dcc_roundtrip();
     packed_roundtrip();

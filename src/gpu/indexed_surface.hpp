@@ -123,6 +123,16 @@ private:
         });
     }
 
+    IndexedSurface(TiledSurface layout, std::span<const Snapshot> memory, bool writable)
+        : address(layout.address), width(layout.width), height(layout.height),
+          format(layout.format == TiledPixelFormat::rgba32_float ? IndexedSurfaceFormat::rgba32_float :
+                 IndexedSurfaceFormat::rgba16_float), bytes(layout.size),
+          key_address(0), key_bytes(0), target(writable), tiles(layout) {
+        const auto data = resource_range(address,bytes,memory);
+        if (writable) native.assign(data.begin(),data.end());
+        detile(data,[&](Word x, Word y){ return guest_surface_offset(layout,x,y); });
+    }
+
     IndexedSurface(IndexedTiledBgraTarget layout, std::span<const Snapshot> memory)
         : address(layout.color.address), width(layout.color.width), height(layout.color.height),
           format(IndexedSurfaceFormat::bgra8_unorm), bytes(layout.color.size),
@@ -278,6 +288,8 @@ inline IndexedSurface indexed_target(const IndexedDrawStep& draw, std::span<cons
     if (slot >= 8) throw Error{"invalid_indexed_target_slot", 0};
     auto get = [&](Word reg) { return register_value(draw.registers, 0xa000 + reg); };
     const auto info = get(0x31c + 15 * slot);
+    if (info == 0x40730 || info == 0x40738)
+        return {indexed_plain_float_target(get,slot),memory,true};
     if (info == 0x10008004) return {indexed_r8_dcc_target(get,slot),memory};
     if (info == 0x8004 && get(0x3b8 + slot) == 0x4dc00000)
         return {linear_r8_target_from_cx(get, slot), memory, IndexedSurfaceFormat::r8_unorm};
@@ -316,6 +328,11 @@ inline IndexedSurface indexed_texture(std::span<const Word,8> d, std::span<const
     if (d[3] == 0x90000204)
         return {linear_r8_image(d), memory, IndexedSurfaceFormat::r8_unorm, false};
     const auto format = (d[1] >> 20) & 0x1ff;
+    if (d[3] == 0x91b00fac && (format == 71 || format == 77) && !d[6] && !d[7]) {
+        const auto layout = format == 77 ? indexed_plain_rgba32_image(d) :
+                                          tiled_image_geometry(d,TiledFormatPolicy::compiled);
+        return {layout,memory,false};
+    }
     if (d[3] == 0x91b003ac && format == 36) {
         const auto ranges = indexed_float_sample_ranges(d);
         const Word dims = (((d[1] >> 30) | ((d[2] & 4095) << 2)) << 14) | (d[2] >> 14);
