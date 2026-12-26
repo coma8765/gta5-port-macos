@@ -33,6 +33,24 @@ int main() try {
         0xc0053c00, 0x13, scratch, 0, 1, UINT32_MAX, 0x19,
         0xc0017904, 0x342, 0xc8000000,
         0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103e0});
+    {
+        auto packet = std::vector<uint32_t>(w.begin()+nop,w.end());
+        packet.back() = 0x183c0;
+        const auto at = dcb + nop*4;
+        const auto effects = gpu::decode_graphics_sync(packet,at);
+        check(effects.back().kind == gpu::SyncStep::acquire && effects.back().value == packet.back());
+        auto invalid = [&](auto words) {
+            try { (void)gpu::decode_graphics_sync(words,at); }
+            catch (const std::runtime_error&) { return; }
+            throw std::runtime_error("bad scratch acquire accepted");
+        };
+        invalid(std::span(packet).last(8));
+        packet.back() ^= 1;
+        invalid(packet);
+        packet.back() ^= 1;
+        packet[40] ^= 1;
+        invalid(packet);
+    }
     std::vector<size_t> offsets;
     for (auto first : {0u, 6u}) {
         w.insert(w.end(), {0xc0036300, 0x900000, 0, 0x80000000, 2, 0xc0087600, 0x8c});

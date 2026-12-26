@@ -144,7 +144,7 @@ inline ScopedSyncResult commit_scoped_chain(cpu::Engine& engine, const services:
                     break;
                 case SyncStep::wait: ++result.waits; break;
                 case SyncStep::acquire:
-                    if (effect->value == 0x103c0 || effect->value == 0x103e0) acquired = true;
+                    if (gpu::graphics_scratch_acquire(effect->value)) acquired = true;
                     ++result.acquires;
                     break;
                 case SyncStep::event: case SyncStep::nop: break;

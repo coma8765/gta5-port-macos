@@ -331,6 +331,11 @@ void indexed_buffer_acquire() {
     reject(acquire);
     reject(Words(stream.begin()+20,stream.end()));
     auto ordinary = acquire;
+    ordinary.back() = 0x183c0;
+    reject(ordinary); // Only valid inside a complete scratch sequence.
+    auto after_flush = stream;
+    after_flush.back() = 0x183c0;
+    reject(after_flush);
     ordinary.back() = 0x103c0;
     check(reducer.reduce_indexed({ordinary,{}},base).steps.size() == 1);
     prefix.insert(prefix.end(),{0xc00c3f00,1,0,0,0,0,0,0,child,0,8,0,0,0});

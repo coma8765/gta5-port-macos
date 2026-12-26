@@ -7,6 +7,13 @@
 
 namespace ps5::gpu {
 
+// AnyPS5 Command/src/Memory.cpp preserves GCR bit 15. The additional
+// writeback does not remove the invalidate bits from the global acquire.
+// Accept these controls only after the scratch sequence validates.
+inline constexpr bool graphics_scratch_acquire(uint64_t control) {
+    return control == 0x103c0 || control == 0x103e0 || control == 0x183c0;
+}
+
 // Size of one sync unit in dwords, including the entire inseparable
 // NOP / immediate DMA / release / tagged wait / acquire scratch sequence.
 // This is a header classifier only. Check remaining.size() before slicing.
@@ -59,13 +66,13 @@ inline std::vector<SyncStep> decode_graphics_sync(std::span<const uint32_t> word
         } else {
             const auto start = base ? base + at * 4 : 0;
             // The strict decoder checks all scratch fields, including the
-            // closing global acquire. Two graphics-only GCR variants share
+            // closing global acquire. The graphics-only GCR variants share
             // that layout. Adapt only this field for structural validation,
             // leaving the input and returned cache operation unchanged.
             std::array<uint32_t, 47> scratch;
             require(p.size() == scratch.size());
             std::copy(p.begin(), p.end(), scratch.begin());
-            if (p.back() == 0x103c0 || p.back() == 0x103e0) scratch.back() = 0x320;
+            if (graphics_scratch_acquire(p.back())) scratch.back() = 0x320;
             for (auto step : decode_sync_span(scratch, start)) {
                 if (step.kind == SyncStep::dma && start)
                     require(step.address >= start + 4 && step.address < start + 40);

@@ -132,7 +132,7 @@ inline ScopedSyncResult commit_scoped_offscreen(cpu::Engine& engine, const servi
                 break;
             case SyncStep::acquire:
                 ++plan.sync.acquires;
-                if (s->value == 0x103c0 || s->value == 0x103e0) {
+                if (gpu::graphics_scratch_acquire(s->value)) {
                     pending = pending_compute = false;
                     hazards.acquire();
                 }

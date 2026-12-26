@@ -23,6 +23,11 @@ int main() {
     };
     for (size_t i = 9; i < valid.size(); ++i)
         if (!rejected(std::span(valid).first(i))) return 2;
+    auto writeback = valid;
+    writeback[steps[6].offset + 7] = 0x183c0;
+    if (decode_scoped_sync(writeback,base)[6].value != 0x183c0) return 11;
+    writeback[steps[6].offset + 7] ^= 1;
+    if (!rejected(writeback)) return 12;
     auto reused = valid;
     reused[15] = 1;
     if (decode_scoped_sync(reused, base).size() != steps.size()) return 3;

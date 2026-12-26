@@ -97,7 +97,7 @@ inline IndexedExecution execute_indexed_chain(const SubmissionCapture& capture,
     size_t ordinal = 0;
     for (const auto& segment : plan.segments) for (const auto& step : segment.queue.steps) {
         if (const auto* sync = std::get_if<SyncStep>(&step)) {
-            if (sync->kind == SyncStep::acquire && (sync->value == 0x103c0 || sync->value == 0x103e0))
+            if (sync->kind == SyncStep::acquire && graphics_scratch_acquire(sync->value))
                 pending = false;
             continue;
         }

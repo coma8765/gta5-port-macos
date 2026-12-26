@@ -79,7 +79,7 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
         const auto& step = queue.steps[i];
         if (auto sync = std::get_if<SyncStep>(&step)) {
             if (sync->kind == SyncStep::blank_flip) throw Error{"indexed_flip_in_offscreen",sync->offset};
-            if (sync->kind == SyncStep::acquire && (sync->value == 0x103c0 || sync->value == 0x103e0))
+            if (sync->kind == SyncStep::acquire && graphics_scratch_acquire(sync->value))
             {
                 pending = pending_compute = false;
                 hazards.acquire();
