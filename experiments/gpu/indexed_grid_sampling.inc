@@ -6,7 +6,7 @@ id<MTLTexture> indexed_grid_sampled(id<MTLDevice> device, const std::array<Word,
     // draw view. The descriptor decoders validate the format and full planes.
     if ((binding == 3 && indexed_data_control(d[3])) ||
         (binding == 4 && d[3] == 0xd0900fac) ||
-        (binding == 7 && (d[3] == 0xa1b00fac || d[3] == 0xa0900204))) {
+        (binding == 7 && (d[3] == 0xa1b00fac || d[3] == 0xa0900204 || d[3] == 0xa1b00204))) {
         bool mipmapped = false;
         return indexed_sampled_uma(device,d,memory,mipmapped);
     }

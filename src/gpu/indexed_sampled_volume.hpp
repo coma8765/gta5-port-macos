@@ -2,6 +2,7 @@
 
 #include "gpu/dcc.hpp"
 #include "gpu/guest_surface_write.hpp"
+#include "gpu/indexed_r16_volume.hpp"
 #include "gpu/indexed_stream.hpp"
 #include "gpu/scoped_volume_layout.hpp"
 
@@ -68,8 +69,7 @@ inline std::vector<uint8_t> indexed_volume_linear(TiledSurface slice, Word depth
 
 inline IndexedSampledVolume indexed_sampled_volume(std::span<const Word,8> d,
                                                    std::span<const Snapshot> memory) {
-    if (d[3] == 0xa0900204) {
-        const auto v = scoped_sampled_volume_layout(d);
+    const auto r16 = [&](const auto& v) {
         if (v.width > 2048 || v.height > 2048 || v.depth > 2048 || v.bytes > indexed_range_payload_limit)
             throw Error{"unsupported_r16_volume",0};
         const auto tiled = resource_range(v.address,v.bytes,memory);
@@ -83,7 +83,9 @@ inline IndexedSampledVolume indexed_sampled_volume(std::span<const Word,8> d,
                     dst += 2;
                 }
         return out;
-    }
+    };
+    if (d[3] == 0xa0900204) return r16(scoped_sampled_volume_layout(d));
+    if (d[3] == 0xa1b00204) return r16(indexed_r16_volume(d));
     if (d[3] != 0xa1b00fac) throw Error{"unsupported_rgba16_volume",0};
     const auto ranges = rgba16_dcc_sample_ranges(d);
     const Word width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);

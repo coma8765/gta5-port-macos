@@ -333,6 +333,53 @@ void sampled_r16_volume() {
     invalid(memory,"unsupported_r16_volume");
 }
 
+void sampled_thin_r16_volume() {
+    // SW_64KB_R_X 257x129x3. Each thin slice has four padded blocks.
+    // Independent byte positions from TextureSwizzleEquations.hpp (27,2).
+    constexpr size_t block = 65536;
+    std::array<Word,8> d{Word(base>>8),13u<<20,(128u<<14)|64,0xa1b00204,2,0x700000,0,0};
+    std::vector<uint8_t> bytes(12*block,0xdd);
+    auto put = [&](size_t at, uint16_t bits) { std::memcpy(bytes.data()+at,&bits,2); };
+    put(0,0x8000);
+    put(2,0x3c00);
+    put(16,0x0001);
+    put(384,0x7e12);
+    put(block,0xbc00);
+    put(2*block,0x7c00);
+    put(4*block+2048,0x4000);
+    put(11*block+1024,0x1234);
+    const std::array memory{Snapshot{base,bytes}};
+    const auto volume = indexed_sampled_volume(d,memory);
+    check(volume.format == IndexedSampledVolume::Format::r16_float &&
+          volume.width == 257 && volume.height == 129 && volume.depth == 3 &&
+          volume.row_bytes() == 514 && volume.linear.size() == 257*129*3*2);
+    auto at = [&](size_t x, size_t y, size_t z) {
+        uint16_t bits{};
+        std::memcpy(&bits,volume.linear.data()+2*((z*129+y)*257+x),2);
+        return bits;
+    };
+    check(at(0,0,0)==0x8000 && at(1,0,0)==0x3c00 && at(0,1,0)==1 &&
+          at(8,0,0)==0x7e12 && at(256,0,0)==0xbc00 && at(0,128,0)==0x7c00 &&
+          at(0,0,1)==0x4000 && at(256,128,2)==0x1234);
+    auto invalid = [&](auto views, std::string_view reason) {
+        try { (void)indexed_sampled_volume(d,views); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("invalid thin R16 sampled volume accepted");
+    };
+    auto truncated = memory;
+    truncated[0].data = truncated[0].data.first(bytes.size()-1);
+    invalid(truncated,"missing_range");
+    invalid(std::array{memory[0],Snapshot{base+2,std::span(bytes).first(2)}},"overlapping_snapshot");
+    d[1] = 11u<<20;
+    invalid(memory,"unsupported_indexed_r16_volume");
+    d[1] = 13u<<20;
+    d[6] = 1;
+    invalid(memory,"unsupported_indexed_r16_volume");
+    d[6] = 0;
+    d[4] = 2047;
+    invalid(memory,"unsupported_r16_volume");
+}
+
 void extended_sampling() {
     // Direct array, unfiltered 2D input, sampler, and a pointer above 4 GiB.
     constexpr Address table = base+4096;
@@ -488,5 +535,6 @@ int main() {
     volume_binding();
     volume_bytes();
     sampled_r16_volume();
+    sampled_thin_r16_volume();
     extended_sampling();
 }
