@@ -8,6 +8,7 @@
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
 #include "scoped_bsearch.hpp"
+#include "scoped_qsort.hpp"
 #include "scoped_event_op.hpp"
 #include "scoped_acb.hpp"
 #include "scoped_packets.hpp"
@@ -266,6 +267,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
     allowed.push_back({ScopedBsearch::stop(search_stub), ScopedBsearch::stop(search_stub) + 1});
+    ScopedQsort sorts;
+    constexpr auto sort_stub = callbacks + 0x180;
+    static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
+    ScopedQsort::install(engine, sort_stub);
+    allowed.push_back({ScopedQsort::stop(sort_stub), ScopedQsort::stop(sort_stub) + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -310,6 +316,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
     };
     auto transfer = [&](bool load) {
+        if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
@@ -411,6 +418,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.calls;
             continue;
         }
+        if (pc == ScopedQsort::stop(sort_stub)) {
+            progress.nid = services::qsort_nid;
+            ServiceTimer timer(progress.nid, "libc.prx", progress.calls, progress.indexed_flips);
+            if (!sorts.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
+            schedule.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            ++progress.calls;
+            continue;
+        }
         if (pc == ScopedBsearch::stop(search_stub)) {
             progress.nid = "NesIgTmfF0Q";
             if (!searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
@@ -421,6 +437,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
+            check(!sorts.active(thread), "unfinished_qsort");
             check(!searches.active(thread), "unfinished_bsearch");
             check(!growing.contains(thread), "unfinished_agc_growth");
             check(!bridge.active(), "worker_callback_active");
@@ -431,7 +448,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
-            check(!searches.active(thread) && !growing.contains(thread) && !bridge.active(),
+            check(!sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
             auto value = context.exits.resume(engine, thread, regs);
             if (value) {
@@ -488,7 +505,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
             growing.at(thread).link.accepts(regs, progress.caller);
-        check(context.exits.accepts(regs, progress.caller) || growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
+        check(sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
+              growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
             return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
                    progress.caller - image.bias - s.vaddr < s.filesz;
@@ -1107,9 +1125,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = counter.frequency();
             else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
                 value = counter.read();
-            else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid))
-                value = services::batch11_dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
+            else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid)) {
+                if (nid == services::qsort_nid && regs.rsi >= 2) {
+                    check(ScopedThreadExit::executable(image, regs.rcx), "invalid_qsort_target");
+                    if (!services::verified_sort_u32(engine.memory(), regs)) {
+                        sorts.begin(engine, thread, regs, progress.caller, context.worker.bottom,
+                                    context.worker.top, sort_stub);
+                        continue;
+                    }
+                    check(regs.rdi > regs.rsp + 7 || regs.rdi + (regs.rsi * 4 - 1) < regs.rsp,
+                          "invalid_qsort_entry");
+                    services::sort_u32(engine.memory(), regs.rdi, regs.rsi);
+                    value = regs.rax;
+                } else value = services::batch11_dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
                 value = services::scoped_vsnprintf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
                 value = services::scoped_printf(engine.memory(), regs);
@@ -1218,7 +1247,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services34-playgo-table/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services35-guest-qsort/unicorn-2.1.4/x86_64");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");
