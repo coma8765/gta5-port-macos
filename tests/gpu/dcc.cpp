@@ -298,6 +298,19 @@ void target() {
               ranges.bytes == (wide ? 262144 : 131072) && ranges.key_bytes == (wide ? 1024 : 4096));
         reject("unsupported_packed_dcc_target", [&] { dcc_target_layout_from_cx(get, slot); });
     }
+    cx[0x31c+stride] = 0x10040718;
+    cx[0x3b0+slot] = (8u<<28) | (255u<<14) | 255u;
+    const auto packed = dcc_capture_ranges(get,slot);
+    reject("unsupported_packed_dcc_target", [&] { dcc_target_layout_from_cx(get,slot); });
+    reject("unsupported_rgba16_dcc_target", [&] { rgba16_dcc_target_from_cx(get,slot); });
+    check(packed.address == color && packed.bytes == 6*65536 &&
+          packed.key_address == metadata && packed.key_bytes == 1536);
+    for (Word bit : {1u,1u<<14,1u<<28}) {
+        cx[0x3b0+slot] ^= bit;
+        reject("unsupported_dcc_capture", [&] { dcc_capture_ranges(get,slot); });
+        cx[0x3b0+slot] ^= bit;
+    }
+    cx[0x3b0+slot] = (127u<<14) | 255u;
     cx[0x31c+stride] = 0x10008828;
     cx.erase(0x3a8+slot);
     reject("missing_dcc_register", [&] { dcc_capture_ranges(get, slot); });

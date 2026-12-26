@@ -375,6 +375,22 @@ int main() try {
         const auto& image = capture.resources.front();
         check(image.address == target && image.bytes.size() == 65536 && image.bytes.front() == 62);
     }
+    {
+        // A mip-zero render view still aliases the full compute mip chain.
+        auto capture = make({0xc0016900,0x318,large>>8, 0xc0016900,0x390,0,
+                             0xc0046900,0x31b,0,0x10040718,0,0x180028,
+                             0xc0016900,0x325,target>>8, 0xc0016900,0x3a8,0,
+                             0xc0016900,0x3b0,0x803fc0ff, 0xc0016900,0x3b8,0x4dc6c000,
+                             0xc0012d00,3,2});
+        const auto ranges = capture_resources(*engine,mappings,capture,shaders);
+        check(ranges.missing.empty() && ranges.overflow.empty() && capture.resources.size()==2);
+        auto plane = [&](uint64_t address, size_t bytes, uint8_t first) {
+            const auto it = std::ranges::find(capture.resources,address,&gpu::Resource::address);
+            check(it!=capture.resources.end() && it->bytes.size()==bytes && it->bytes.front()==first);
+        };
+        plane(large,6*65536,63);
+        plane(target,1536,62);
+    }
     // A banked GE_INDEX_TYPE controls both offset and byte extent.
     for (auto [type, width] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{0, 2}, {1, 4}, {2, 1}}}) {
         auto draw = make({0xc0012600, indices, 0, 0xc0017a00, 0x20000243, 0x400 | type,

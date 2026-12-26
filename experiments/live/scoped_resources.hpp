@@ -786,10 +786,11 @@ class Snapshotter {
                 fetch(ranges.address,ranges.bytes,Source::color_plane);
                 continue;
             }
-            if (!base || !hi || !info || !dims || hi->front() > 255 || dims->front() >> 28) continue;
+            if (!base || !hi || !info || !dims || hi->front() > 255 ||
+                (dims->front() >> 28 && info->front() != 0x10040718)) continue;
             Address target = (Address(base->front()) << 8) | (Address(hi->front()) << 40);
             if (!target || !info->front()) continue;
-            const Word width = 1 + (dims->front() >> 14);
+            const Word width = 1 + ((dims->front() >> 14) & 16383);
             const Word height = 1 + (dims->front() & 16383);
             if (mode && mode->front() == 0x09000000 && info->front() == 0x8028 && !(width % 64)) {
                 fetch(target, Address(width)*height*4);

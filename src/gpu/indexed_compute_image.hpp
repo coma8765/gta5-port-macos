@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/dcc.hpp"
 #include "gpu/indexed_compute_buffers.hpp"
 #include "gpu/indexed_mesh_targets.hpp"
 #include "gpu/scoped_storage_array.hpp"
@@ -61,12 +62,8 @@ inline IndexedComputeImage resolve(const std::array<Word,8>& d,
             throw Error{"unsupported_indexed_array_layout",0};
         const Address base = (Address(d[0]) << 8) | (Address(d[1] & 255) << 40);
         const Address keys = (Address(d[7]) << 16) | (Address(d[6] >> 24) << 8);
-        const size_t bytes = layers * 6 * 65536;
-        check_resource_range(base,bytes);
-        check_resource_range(keys,bytes/256);
-        if (!base || base%65536 || !keys || keys%4096 || (keys<base+bytes && base<keys+bytes/256))
-            throw Error{"invalid_dcc_range",0,keys,bytes/256};
-        image = {{base,bytes},{},256,256,layers,4,false,{keys,bytes/256}};
+        const auto ranges = packed_mip_planes(base,keys,layers);
+        image = {{base,ranges.bytes},{},256,256,layers,4,false,{keys,ranges.key_bytes}};
     } else if (d[3] >> 28 == 0xa) {
         const auto v = scoped_volume_layout(d);
         image = {{v.address,v.bytes},{},v.width,v.height,v.depth,2,true};

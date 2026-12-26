@@ -114,6 +114,19 @@ inline DccCaptureRanges rgba16_dcc_volume_ranges(auto&& get, Word slot) {
         1 + (dims >> 14),1 + (dims & 16383),depth);
 }
 
+// FillTiledMipLayout puts the tail and level one before the four
+// 64 KiB level-zero tiles of a 256-square nine-level R64KBX chain.
+// DccKeyCount covers the entire chain, including inactive mips.
+inline DccCaptureRanges packed_mip_planes(Address base, Address keys, Word layers) {
+    if (layers != 1 && layers != 6) throw Error{"unsupported_packed_layers",0};
+    const std::size_t bytes = layers * 6 * 65536;
+    check_resource_range(base,bytes);
+    check_resource_range(keys,bytes/256);
+    if (!base || base%65536 || !keys || keys%4096 || (keys<base+bytes && base<keys+bytes/256))
+        throw Error{"invalid_dcc_range",0,keys,bytes/256};
+    return {base,bytes,keys,bytes/256};
+}
+
 inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
     if (slot >= 8) throw Error{"invalid_dcc_slot", 0};
     const Word stride = 15 * slot;
@@ -128,14 +141,17 @@ inline DccCaptureRanges dcc_capture_ranges(auto&& get, Word slot) {
         return {packed.address, packed.bytes, packed.key_address, packed.key_bytes};
     }
     const auto hi = read(0x390 + slot), key_hi = read(0x3a8 + slot), dims = read(0x3b0 + slot);
-    if (hi > 255 || key_hi > 255 || dims >> 28 || read(0x31b + stride) ||
+    const bool packed = info == 0x10040718;
+    if (hi > 255 || key_hi > 255 || (packed ? dims != 0x803fc0ff : dims >> 28 != 0) ||
+        read(0x31b + stride) ||
         read(0x31d + stride) || read(0x31e + stride) != 0x180028 || read(0x3b8 + slot) != 0x4dc6c000)
         throw Error{"unsupported_dcc_capture", 0};
     // Use the four- or eight-byte tile geometry only.
-    if (info != 0x10040730 && info != 0x10008828 && info != 0x10008e28 && info != 0x10008014)
+    if (!packed && info != 0x10040730 && info != 0x10008828 && info != 0x10008e28 && info != 0x10008014)
         throw Error{"unsupported_dcc_capture", 0};
     const auto address = (Address(hi) << 40) | (Address(read(0x318 + stride)) << 8);
     const auto keys = (Address(key_hi) << 40) | (Address(read(0x325 + stride)) << 8);
+    if (packed) return packed_mip_planes(address,keys,1);
     const auto surface = color_tiles(address, 1 + (dims >> 14), 1 + (dims & 16383),
         info == 0x10040730 ? TiledPixelFormat::rgba16_float : TiledPixelFormat::rgba8_unorm);
     const auto bytes = dcc_key_count(surface);
