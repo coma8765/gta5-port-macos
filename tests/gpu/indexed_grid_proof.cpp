@@ -157,6 +157,16 @@ int main() {
     table.eud={0x60000,data.size()};
     std::array<Word,12> ordered{9,10,11,12,1,2,3,4,5,6,7,8};
     validate_grid_table(layout,table,memory,ordered,{},13);
+    std::array<std::array<Word,4>,1> sampler{{{0x92,0xfff000,0x05000000,0}}};
+    table.direct_samplers.push_back(sampler.front());
+    validate_grid_table(layout,table,memory,ordered,sampler,13);
+    sampler[0][3] ^= 1;
+    try {
+        validate_grid_table(layout,table,memory,ordered,sampler,13);
+        return 1;
+    } catch (const Error& e) {
+        if (e.offset != 13 || std::string_view(e.reason) != "unverified_grid_sampler") throw;
+    }
     auto reject = [&](auto flat, std::vector<bool> activity) {
         try { validate_grid_table(layout,table,memory,flat,{},13,activity); }
         catch (const Error& e) { if (e.offset==13) return; }

@@ -61,6 +61,7 @@ inline void validate_grid_table(const IndexedDescriptorLayout& layout,
             continue;
         }
         if (s==std::array<Word,4>{0x92,0xfff000,0x5500000,0}) continue;
+        if (std::ranges::find(buffers.direct_samplers,s)!=buffers.direct_samplers.end()) continue;
         if (!std::ranges::any_of(layout.samplers,[&](Word i){return matches(i,s.data(),4);}))
             throw Error{"unverified_grid_sampler",at};
     }

@@ -18,6 +18,7 @@ struct IndexedComputeBuffers {
     // One borrowed view per reflected guest element, in binding order.
     std::vector<BufferView> buffers;
     std::vector<BufferRange> reads, writes;
+    std::vector<std::array<Word,4>> direct_samplers{};
 };
 
 // The caller authenticates the compiled module, dispatch and reflected access
@@ -79,8 +80,10 @@ inline IndexedComputeBuffers resolve_indexed_compute_buffers(
     }
     for (Word index : layout->direct_images)
         require(index + 8 <= count, "invalid_indexed_compute_users");
-    for (Word index : layout->direct_samplers)
-        require(index + 4 <= count, "invalid_indexed_compute_users");
+    for (Word index : layout->direct_samplers) {
+        require(index <= count && count-index >= 4, "invalid_indexed_compute_users");
+        result.direct_samplers.push_back({words[index],words[index+1],words[index+2],words[index+3]});
+    }
 
     auto exact = [](BufferRange range, std::span<const Snapshot> memory) {
         const auto it = std::ranges::find(memory,range.address,&Snapshot::address);
