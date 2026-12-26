@@ -490,13 +490,18 @@ class Snapshotter {
         }
     }
 
-    // R16 buffer views appear both inline and in extended compute tables.
-    // Capture the declared records only, without granting write authority.
-    bool compute_halfwords(Words d) {
-        if ((d[3] != 0xb004 && d[3] != 0xb204) || d[1] >> 16 != 2 || !d[2]) return false;
+    // R16 and strided R8 views can be inline or in extended compute tables.
+    // Snapshot the declared records, including gaps. Reflection and the
+    // commit journal separately verify permission to write.
+    bool compute_records(Words d) {
+        const Word stride = d[1] >> 16;
+        const bool half = stride == 2 && (d[3] == 0xb004 || d[3] == 0xb204);
+        const bool bytes = (stride == 4 || stride == 16) && d[3] == 0x5204;
+        if (!d[2] || (!half && !bytes)) return false;
         const auto address = pointer(d) & 0xffffffffffffull;
-        if (address % 2) missing(address, size_t(d[2])*2);
-        else fetch(address, size_t(d[2])*2);
+        const auto length = size_t(d[2])*stride;
+        if (address % std::min(4u,stride)) missing(address,length);
+        else fetch(address,length);
         return true;
     }
 
@@ -534,7 +539,7 @@ class Snapshotter {
         std::memcpy(table.data(), raw.data(), raw.size());
         for (auto offset : layout.buffers) {
             const auto d = Words(table).subspan(offset,4);
-            if (bank == 0x240 && compute_halfwords(d)) continue;
+            if (bank == 0x240 && compute_records(d)) continue;
             if (bank == 0x240 && (d[3] == 0x14204 || d[3] == 0x14004) &&
                 d[1] >> 16 == 4 && d[2]) {
                 fetch(pointer(d) & 0xffffffffffffull, size_t(d[2])*4);
@@ -748,10 +753,8 @@ class Snapshotter {
                         continue;
                     }
                 }
-                if (compute && compute_rsrc && compute_halfwords(d)) continue;
-                if (compute && compute_rsrc && d[2] &&
-                    ((d[3] == 0x5204 && (stride == 4 || stride == 16)) ||
-                     (d[3] == 0x14204 && stride == 256))) {
+                if (compute && compute_rsrc && compute_records(d)) continue;
+                if (compute && compute_rsrc && d[2] && d[3] == 0x14204 && stride == 256) {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (((d[3] == 0x14204 || d[3] == 0x14004) && stride == 4) ||
                     (d[3] == 0x5004 && stride == 1)) {
