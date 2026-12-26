@@ -609,7 +609,12 @@ class Snapshotter {
     }
 
     void compute_image_input(std::span<const Word,8> d, bool writable) {
-        if (((d[1]>>20)&511) == 13 && gpu::indexed_r16_mip_control(d[3])) {
+        if (writable && (d[3]==0x909003ac || d[3]==0x90900fac) && gpu::indexed_float_sample_control(d)) {
+            gpu::DccCaptureRanges image;
+            try { image = gpu::indexed_float_sample_ranges(d); }
+            catch (const gpu::Error&) { return missing((pointer(d)<<8)&0xffffffffffffull,4); }
+            fetch(image.address,image.bytes,Source::color_plane);
+        } else if (((d[1]>>20)&511) == 13 && gpu::indexed_r16_mip_control(d[3])) {
             gpu::IndexedR16Mip layout;
             try { layout = gpu::indexed_r16_mip(d); }
             catch (const gpu::Error&) { return missing((pointer(d)<<8) & 0xffffffffffffull,4); }
@@ -793,7 +798,7 @@ class Snapshotter {
                         vertex_layout = &it->second;
                         const auto& fetch_layout = layouts.at(*primitive);
                         if ((!vertex_layout->words || vertex_layout->pointer+2 <= vertex_words) &&
-                            ((!vertex_layout->words && fetch_layout.semantics.empty() && vertex_words>=12) ||
+                            ((vertex_layout->procedural && fetch_layout.semantics.empty() && vertex_words>=12) ||
                              (fetch_layout.buffers+2 <= vertex_words && fetch_layout.attributes+2 <= vertex_words))) {
                             if (vertex_layout->words) extended_inputs(state, *vertex_layout, 0x8c);
                             for (Word slot : vertex_layout->direct_images)

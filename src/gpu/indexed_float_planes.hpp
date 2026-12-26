@@ -45,7 +45,7 @@ inline DccCaptureRanges indexed_rgb11_planes(Address address, Address keys, Word
 inline bool indexed_float_sample_control(std::span<const Word,8> d) {
     const Word format = (d[1]>>20)&511;
     return (format == 71 && d[3] == 0x90900fac) ||
-           (format == 36 && d[3] == 0x91b003ac);
+           (format == 36 && (d[3] == 0x91b003ac || d[3] == 0x909003ac));
 }
 
 inline DccCaptureRanges indexed_float_sample_ranges(std::span<const Word,8> d) {
@@ -58,6 +58,12 @@ inline DccCaptureRanges indexed_float_sample_ranges(std::span<const Word,8> d) {
         // Standard64KB, one 128 x 64 block per padded region, no DCC.
         if (d[6] || d[7]) throw Error{"unsupported_indexed_float_sample",0};
         const auto image = color_tiles(base,width,height,TiledPixelFormat::rgba16_float);
+        return {base,image.size,0,0};
+    }
+    if (d[3] == 0x909003ac) {
+        if (d[6] || d[7]) throw Error{"unsupported_indexed_float_sample",0};
+        // Standard64KB uses 128x128 blocks for four-byte pixels.
+        const auto image = color_tiles(base,width,height);
         return {base,image.size,0,0};
     }
     if ((d[6]&0xffffff)!=0x6b0000) throw Error{"unsupported_indexed_float_sample",0};

@@ -476,6 +476,13 @@ void target() {
         reject("invalid_dcc_range",[&]{ indexed_float_sample_ranges(d); });
     }
     std::array<Word,8> half{Word(color>>8),Word(color>>40)|0xc4700000,0x21bc3bf,0x90900fac,0,0x700000,0,0};
+    auto thin = half;
+    thin[1] = Word(color>>40) | 0xc2400000;
+    thin[3] = 0x909003ac;
+    const auto packed_thin = indexed_float_sample_ranges(thin);
+    check(packed_thin.address==color && packed_thin.bytes==510*65536 && !packed_thin.key_bytes);
+    thin[7] = 1;
+    reject("unsupported_indexed_float_sample",[&]{ indexed_float_sample_ranges(thin); });
     const auto rgba = indexed_float_sample_ranges(half);
     std::vector<uint8_t> tiled(4*65536);
     tiled[8]=1; tiled[16]=2; tiled[65536]=3; tiled[2*65536]=4; tiled[3*65536+7]=5;

@@ -3180,6 +3180,16 @@ id<MTLTexture> indexed_sampled_uma(id<MTLDevice> device, const std::array<Word,8
                 withBytes:bytes.data()+slice*layer bytesPerRow:row bytesPerImage:slice];
         return texture;
     };
+    if (d[3] == 0x909003ac && indexed_float_sample_control(d)) {
+        const auto layout = indexed_float_sample_ranges(d);
+        const Word width = 1+(d[1]>>30)+((d[2]&4095)<<2), height = 1+(d[2]>>14);
+        const auto raw = resource_range(layout.address,layout.bytes,memory);
+        std::vector<uint8_t> bytes(size_t(width)*height*4);
+        for (Word y=0; y<height; ++y)
+            for (Word x=0; x<width; ++x)
+                std::memcpy(bytes.data()+(size_t(y)*width+x)*4,raw.data()+standard_texel_offset<128>(width,x,y),4);
+        return sampled(MTLPixelFormatRG11B10Float,width,height,1,width*4,bytes.size(),bytes);
+    }
     if (d[3] == 0x90900fac && indexed_float_sample_control(d)) {
         const auto layout = indexed_float_sample_ranges(d);
         const Word width = 1+(d[1]>>30)+((d[2]&4095)<<2), height = 1+(d[2]>>14);
