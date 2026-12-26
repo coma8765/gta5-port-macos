@@ -118,6 +118,46 @@ int main() try {
     auto make = [=](std::vector<uint32_t> words) {
         return gpu::SubmissionCapture{gpu::Origin::live, 1, 1, 0x7000, {base+8192, std::move(words)}, {}, {}, {}};
     };
+    // Occlusion WRITE_DATA clears 256 bytes. The two 248-byte EVENT_WRITEs
+    // at +0 and +8 share that snapshot, while RELEASE_MEM owns a distinct
+    // adjacent qword. Capture must retain the pre-submit bytes throughout.
+    {
+        constexpr uint32_t end = base + (8u << 20);
+        std::array<uint8_t,256> counters{};
+        for (size_t i = 0; i < counters.size(); ++i) counters[i] = uint8_t(255-i);
+        constexpr std::array<uint8_t,8> completion{8,7,6,5,4,3,2,1};
+        for (uint32_t query : {base + 32768, end - 256}) {
+            const bool released = query + 256 < end;
+            write(query,counters);
+            if (released) write(query+256,completion);
+            std::vector<uint32_t> words{0xc0423700,0x40100200,query,0};
+            words.resize(68,0);
+            words.insert(words.end(),{
+                0xc0024600,0x139,query,0,
+                0xc0002f00,1,0xc0012600,indices,0,0xc0001300,3,
+                0xc0017a00,0x20000243,0x400,0xc0033500,3,0,3,0,
+                0xc0024600,0x139,query+8,0,
+                0xc0064900,0x06200514,0x40000000,query+256,0,1,0,0});
+            auto capture = make(std::move(words));
+            const auto ranges = capture_resources(*engine,mappings,capture,shaders);
+            check(ranges.overflow.empty() && capture.resources.size() == (released ? 3u : 2u));
+            auto exact = [&](uint32_t address, const auto& expected) {
+                const auto it = std::ranges::find(capture.resources,address,&gpu::Resource::address);
+                check(it != capture.resources.end() && std::ranges::equal(it->bytes,expected));
+                std::array<uint8_t,sizeof(expected)> live{};
+                engine->read(address,live);
+                check(live == expected);
+            };
+            exact(query,counters);
+            if (released) {
+                check(ranges.missing.empty());
+                exact(query+256,completion);
+            } else {
+                check(ranges.missing.size() == 1 && ranges.missing.front().address == end &&
+                      ranges.missing.front().bytes == 8);
+            }
+        }
+    }
     // A registered primitive declares its tables at the end of a 24-word
     // user bank. Only the effective vertex interval belongs in the snapshot.
     {
