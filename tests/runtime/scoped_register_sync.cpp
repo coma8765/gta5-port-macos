@@ -112,12 +112,12 @@ int main() try {
 
     // An inline release-only tail may restore both extended graphics banks.
     // No interrupt, scratch traffic, dispatch or draw is implied.
+    auto bank = [&](uint32_t first, uint32_t count, uint32_t value) {
+        w.insert(w.end(), {0xc0007600u | (count << 16), first});
+        for (uint32_t i = 0; i < count; ++i) w.push_back(value + i);
+    };
     auto restore = [&](uint32_t pixels, uint32_t vertices) {
         w.clear();
-        auto bank = [&](uint32_t first, uint32_t count, uint32_t value) {
-            w.insert(w.end(), {0xc0007600u | (count << 16), first});
-            for (uint32_t i = 0; i < count; ++i) w.push_back(value + i);
-        };
         bank(0x240, 12, 100);
         bank(0xc, pixels, 200);
         bank(0x8c, vertices, 300);
@@ -165,6 +165,59 @@ int main() try {
     for (size_t i = 0; i < 12; ++i) { restored.words[i] = 100+i; restored.present[i] = true; }
     for (size_t i = 0; i < 28; ++i) { restored.pixel[i] = 200+i; restored.pixel_present[i] = true; }
     for (size_t i = 0; i < 24; ++i) { restored.vertex[i] = 300+i; restored.vertex_present[i] = true; }
+    check(snapshot() == expected && same(restored));
+
+    // A full scratch barrier can terminate in a non-interrupting qword
+    // fence. Without that barrier the same releases belong to the inline path.
+    w = {0xc0039f00, 0, 0, 0x80000000, 0};
+    bank(0x240, 14, 400);
+    bank(0xc, 12, 500);
+    bank(0x8c, 8, 600);
+    const auto prefix = w.size();
+    const auto nop = prefix + 16; // initial timestamp and four cache events
+    const auto target = dcb + uint32_t(nop + 1) * 4;
+    for (auto word : sync_tail) w.push_back(word == scratch ? target : word);
+    const auto last = w.size() - 8;
+    w[last+2] = 0x40000000;
+    w[last+5] = 0x89abcdef;
+    w[last+6] = 0x12345678;
+    auto plain = capture;
+    auto& words = plain.commands.words;
+    words.erase(words.begin()+prefix+8, words.begin()+last-8);
+    check(ScopedQueueRegisters::matches(plain) && !matches_scoped_register_sync(plain));
+    check(matches_scoped_register_sync(capture) && !ScopedQueueRegisters::matches(capture));
+
+    engine->write(label + 24, std::bit_cast<std::array<uint8_t,8>>(UINT64_MAX));
+    regs.present[13] = regs.pixel_present[11] = regs.vertex_present[7] = false;
+    restored = regs;
+    auto reject = [&](size_t index, uint32_t replacement, std::string_view reason) {
+        const auto old = std::exchange(w[index], replacement);
+        upload();
+        const auto before = snapshot();
+        bool rejected = false;
+        try { (void)run(); }
+        catch (const std::runtime_error& e) { rejected = e.what() == reason; }
+        check(rejected && snapshot() == before && same(restored));
+        w[index] = old;
+    };
+    reject(last-8+2, 0x42000000, "unsupported_scoped_submission");
+    reject(nop+33, 2, "unsatisfied_scoped_wait");
+    reject(last+3, descriptor, "scoped_write_input_alias");
+    w[last+3] = 0;
+    check(!matches_scoped_register_sync(capture));
+    w[last+3] = label + 16;
+    upload();
+    expected = snapshot();
+    const auto fence = run();
+    check(!fence.interrupt && !fence.blank_flip && fence.releases == 4 &&
+          fence.waits == 1 && fence.acquires == 1 && fence.dma == 1);
+    const std::array<uint64_t,3> published{1, 2, 0x1234567889abcdefull};
+    std::memcpy(expected.data() + (label - base), published.data(), sizeof(published));
+    expected[target-base] = 1;
+    restored.present[13] = restored.pixel_present[11] = restored.vertex_present[7] = true;
+    for (size_t i = 0; i < 14; ++i) restored.words[i] = 400+i;
+    for (size_t i = 0; i < 12; ++i) restored.pixel[i] = 500+i;
+    for (size_t i = 0; i < 8; ++i) restored.vertex[i] = 600+i;
     check(snapshot() == expected && same(restored));
     return 0;
 } catch (const std::runtime_error& e) {
