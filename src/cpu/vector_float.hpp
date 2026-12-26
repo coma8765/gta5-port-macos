@@ -60,6 +60,26 @@ inline uint32_t widen_half(uint16_t raw, uint32_t& flags) {
     return sign | ((112 + exponent) << 23) | (fraction << 13);
 }
 
+// Binary32 widens exactly, including subnormal inputs. Use integer bits
+// to avoid host denormal modes and preserve the payload of a quieted NaN.
+inline uint64_t widen_binary32(uint32_t bits, bool daz, uint32_t& flags) {
+    const uint64_t sign = uint64_t(bits & 0x80000000u) << 32;
+    const unsigned exponent = (bits >> 23) & 255;
+    const uint64_t fraction = bits & 0x7fffff;
+    if (exponent == 255) {
+        if (!fraction) return sign | 0x7ff0000000000000ULL;
+        if (!(fraction & 0x400000)) flags |= 1;
+        return sign | 0x7ff8000000000000ULL | (fraction << 29);
+    }
+    if (!exponent) {
+        if (!fraction || daz) return sign;
+        flags |= 2;
+        const unsigned shift = 24 - std::bit_width(fraction);
+        return sign | (uint64_t(897 - shift) << 52) | (((fraction << shift) & 0x7fffff) << 29);
+    }
+    return sign | (uint64_t(exponent + 896) << 52) | (fraction << 29);
+}
+
 // VCVTPD2PS under the default masked round-to-nearest-even mode. Work
 // with the source bits to avoid host flush modes and NaN canonicalization.
 inline uint32_t narrow_binary64(uint64_t raw, uint32_t& status) {

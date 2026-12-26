@@ -559,7 +559,7 @@ private:
             case 0x54: case 0x55: case 0x56:
                 return (op[prefix - 1] & 3) <= 1; // VAND, VANDN and VOR PS/PD
             case 0xe6: return (op[prefix - 1] & 3) == 2;
-            case 0x5a: return (op[prefix - 1] & 3) == 1;
+            case 0x5a: return (op[prefix - 1] & 3) <= 1; // VCVTPS2PD / VCVTPD2PS
             case 0x5c:
                 if ((op[prefix - 1] & 7) == 3) return true; // VSUBSD
                 if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
