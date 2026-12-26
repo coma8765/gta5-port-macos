@@ -462,6 +462,12 @@ void terminal_service_checkpoint(cpu::Engine& engine, const PreparedStartup& sta
         frame = parent;
     }
     const auto trap = result.exit.trap_pc;
+    if (services::ngs2_voice_run_binding(*startup.targets.at(trap), trap) &&
+        regs.rdx == 1 && regs.rsi && regs.rsi <= UINT64_MAX - 15) {
+        std::array<uint8_t, 16> command{};
+        if (engine.memory().read(regs.rsi, command) == cpu::CopyResult::ok)
+            checkpoint.voice_command = std::bit_cast<std::array<uint32_t, 4>>(command);
+    }
     if (services::save_mount_binding(*startup.targets.at(trap), trap) && regs.rdi && regs.rdi <= UINT64_MAX - 36) {
         std::array<uint8_t, 4> mode{};
         if (engine.memory().read(regs.rdi + 32, mode) == cpu::CopyResult::ok)

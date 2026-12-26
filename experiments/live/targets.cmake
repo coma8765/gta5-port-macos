@@ -160,6 +160,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
                             TIMEOUT 10 SKIP_RETURN_CODE 77)
     endif()
 
+    add_executable(window_checkpoint_test tests/live/window_checkpoint.cpp)
+    target_include_directories(window_checkpoint_test PRIVATE experiments/live src include)
+    target_compile_features(window_checkpoint_test PRIVATE cxx_std_20)
+    add_test(NAME live.window.checkpoint COMMAND window_checkpoint_test)
+
     add_executable(live_shader_queue_test tests/live/shader_queue.cpp)
     target_compile_features(live_shader_queue_test PRIVATE cxx_std_20)
     add_test(NAME live.shader.queue COMMAND live_shader_queue_test)

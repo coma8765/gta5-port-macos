@@ -185,6 +185,7 @@ struct Result {
         unsigned preceding_submission{};
         std::array<uint64_t, 4> caller_returns{};
         std::optional<uint32_t> save_mount_mode;
+        std::optional<std::array<uint32_t, 4>> voice_command;
     };
     std::optional<ServiceCheckpoint> service_checkpoint;
     std::optional<std::array<uint32_t, 2>> continuing_save_mount_result;
