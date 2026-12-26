@@ -405,6 +405,10 @@ void dual_targets() {
         catch (const Error& e) { check(e.reason == reason); return; }
         throw std::runtime_error("accepted invalid dual targets");
     };
+    check(indexed_dual_route(first));
+    check(!indexed_dual_route(changed(0x8e,15)));
+    check(indexed_dual_route(changed(0x8e,0x1f)));
+    reject(changed(0x8e,0x1f),"unsupported_dual_targets");
     reject(changed(0x8e,15),"unsupported_dual_targets");
     reject(changed(0x8f,15),"unsupported_dual_targets");
     reject(changed(0x1c5,0x44),"unsupported_dual_targets");
@@ -492,16 +496,23 @@ void version_budget() {
 
 enum class Boundary { adjacent, changed, event, acquire };
 
-void grouping(Boundary boundary) {
+void grouping(Boundary boundary, bool extra_exports = false) {
     SubmissionCapture capture{};
     capture.commands.address = 0x10000;
     auto cx = target(0x40714,128,3);
+    if (extra_exports) {
+        cx[0x8e] = 15;
+        cx[0x8f] = 0xff;
+        cx[0x1c5] = 0x59;
+    }
     append(capture,cx,0x40000);
     auto& words = capture.commands.words;
     if (boundary == Boundary::event) words.insert(words.end(),{0xc0004600,0x407});
     if (boundary == Boundary::acquire)
         words.insert(words.end(),{0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,0x103c0});
     if (boundary == Boundary::changed) cx[0x318] += 16;
+    // Changing only the disabled export must preserve one single-target batch.
+    if (extra_exports) cx[0x1c5] = 0x49;
     const auto second = words.size()+15;
     append(capture,cx,0x50000);
     capture.resources.push_back({0x40000,std::vector<uint8_t>(12)});
@@ -548,6 +559,7 @@ int main() {
     wide();
     mesh_targets();
     dual_targets();
+    grouping(Boundary::adjacent,true);
     for (auto boundary : {Boundary::adjacent,Boundary::changed,Boundary::event,Boundary::acquire})
         grouping(boundary);
 }

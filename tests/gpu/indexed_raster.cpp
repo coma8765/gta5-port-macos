@@ -482,6 +482,10 @@ int main() {
         check(!state.front_clockwise && state.cull_back == cull);
     }
     auto cx = context(256,true);
+    auto extra_exports = cx;
+    extra_exports[0x8f] = 0xff;
+    extra_exports[0x1c5] = 0x49;
+    check(indexed_raster(draw(extra_exports),256,256).write_mask == 15);
     auto coverage = cx;
     coverage[0x1e0] = 0x61070504;
     const auto blended = indexed_raster(draw(coverage), 256, 256);

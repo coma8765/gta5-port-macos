@@ -66,8 +66,10 @@ inline IndexedAttachment indexed_attachment(const IndexedDrawStep& draw,
 }
 
 inline bool indexed_dual_route(const IndexedDrawStep& draw) {
-    return !indexed_mesh_route(draw) && (register_value(draw.registers,0xa08e) == 0xff ||
-        register_value(draw.registers,0xa08f) == 0xff || register_value(draw.registers,0xa1c5) == 0x49);
+    // CB_TARGET_MASK controls writes. A fragment shader may export to a
+    // disabled slot. Route even partial slot-1 writes to strict pair validation.
+    const auto mask = register_value(draw.registers,0xa08e);
+    return !indexed_mesh_route(draw) && mask && (*mask & 0xf0);
 }
 
 using IndexedDualTargets = std::array<IndexedAttachment,2>;
