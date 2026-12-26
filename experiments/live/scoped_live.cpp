@@ -167,7 +167,8 @@ uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
 
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
-             const services::ScopedProcess& process, const content::Tree& tree, Progress& progress,
+             const services::ScopedProcess& process, const content::Tree& tree,
+             const content::Application& application, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, checkpoint::Digest identity) {
     using scoped_detail::check;
     services::ScopedVm vm;
@@ -222,7 +223,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPosix posix;
     services::ScopedEventFlag flags;
     services::ScopedThreadAttrs attrs;
-    services::ScopedAppContent app;
+    services::ScopedAppContent app(application.user_defined_params);
     services::ScopedPlayGo playgo(tree);
     services::Random random;
     services::Counter counter;
@@ -1165,7 +1166,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
             throw std::runtime_error("invalid_large_mapping_options");
         if (options.validate_runtime) progress.validation = std::make_unique<ScopedValidation>();
         auto tree = content::open_tree(source);
-        const auto entry = content::describe(*tree).entry;
+        const auto application = content::describe(*tree);
+        const auto& entry = application.entry;
         uint64_t remaining = module_read_budget;
         constexpr std::string_view path = "sce_module/libc.prx";
         const auto image = read_planned_module(*tree, entry, remaining);
@@ -1192,7 +1194,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (options.enabled()) {
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
-            hash.string("PS5STATE/4/scoped-abi2/services30-offline-modules/unicorn-2.1.4/x86_64");
+            hash.string("PS5STATE/4/scoped-abi2/services31-app-integers/unicorn-2.1.4/x86_64");
+            for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");
 #else
@@ -1221,7 +1224,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
         try {
-            execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted, options, hash.finish());
+            execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress, interrupted, options, hash.finish());
         } catch (...) {
             if (progress.stream) progress.stream->finish();
             throw;

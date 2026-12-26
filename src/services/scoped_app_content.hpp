@@ -21,6 +21,8 @@ class ScopedAppContent {
     static constexpr uint32_t parameter = 0x80d90002u;
     static constexpr uint32_t busy = 0x80d90003u;
     static constexpr std::string_view temporary = "/temp0";
+    // Immutable package metadata is bound to the checkpoint identity.
+    std::array<uint32_t, 4> params{};
     uint32_t loads{};
     bool ready{}, active{};
 
@@ -60,6 +62,10 @@ class ScopedAppContent {
     }
 
 public:
+    ScopedAppContent() = default;
+    explicit ScopedAppContent(std::array<uint32_t, 4> values) : params(values) {}
+    const auto& user_defined_params() const { return params; }
+
     template<class A> void checkpoint(A& ar) { ar(loads, ready, active); }
 
     // libSceSysmodule/{ModuleTable.hpp,Export.cpp}. The caller qualifies the

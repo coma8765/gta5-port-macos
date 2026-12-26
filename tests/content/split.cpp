@@ -80,6 +80,22 @@ void generated() {
     }
     verify(root);
     auto tree = open_tree(root);
+    using Params = std::array<uint32_t, 4>;
+    check(describe(*tree).user_defined_params == Params{});
+    auto params = [&](std::string_view json) {
+        std::ofstream(app/"sce_sys/param.json") << json;
+        return describe(*tree).user_defined_params;
+    };
+    check(params(R"({"userDefinedParam1":-2147483648,"userDefinedParam2":4294967295,
+                     "userDefinedParam3":-2,"userDefinedParam4":17})") ==
+          Params{0x80000000, UINT32_MAX, 0xfffffffe, 17});
+    check(params(R"({"nested":{"userDefinedParam1":42},"userDefinedParam3":7})") ==
+          Params{0, 0, 7, 0});
+    for (auto value : {"-2147483649", "4294967296", "1.0", "1e2", "true", "null", "\"3\"", "[]", "{}"})
+        expect_error("invalid_metadata", [&] {
+            params(std::string(R"({"userDefinedParam2":)") + value + "}");
+        });
+    check(params("{}") == Params{});
     check(!tree->stat("hidden") && tree->list("sce_module").size() == 1);
     fs::create_symlink(root/"file-list.txt", source/"sce_module/escape");
     expect_error("not_regular_file", [&] { tree->read("sce_module/escape", 0, 1); });

@@ -107,9 +107,11 @@ private:
         if (!app.load_count()) throw std::runtime_error("app_content_module_not_loaded");
         if (!app.initialized()) return 0x80d90001;
         if (op==257) {
-            if (!r.rsi || uint32_t(r.rdi)>4) return invalid;
-            // The shared Application has neither SKU nor user-defined integers.
-            throw std::runtime_error("missing_app_integer_metadata");
+            const auto id=uint32_t(r.rdi);
+            if (!r.rsi || id>app.user_defined_params().size()) return invalid;
+            // SKU flag requires an entitlement source separate from param.json.
+            if (!id) throw std::runtime_error("missing_app_integer_metadata");
+            return write(m,r.rsi,app.user_defined_params()[id-1]) ? 0 : invalid;
         }
         if (op<=74) {
             std::array<uint8_t,20> label{};
