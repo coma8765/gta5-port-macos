@@ -305,6 +305,39 @@ void mesh_groups() {
         p.address += width;
         denied(indexed,"invalid_mesh_draw");
     }
+    {
+        std::vector<Word> sh{0xc0197600,0x8b,(11u<<19)|48u,
+            0x80000,8u<<16,20,0x4022c,0x81000,16u<<16,1,0x4dfac,
+            0x82000,16u<<16,1,0x4dfac,0x83000,16u<<16,1,0x4dfac,
+            0x84000,16u<<16,1,0x4dfac,0x85000,0,0x86000,0};
+        auto d = step(0x82,sh);
+        d.indices = IndexedPacket{17,22,0x70000,0x70000,3,0,3,2,6,1};
+        auto users = merged_mesh_users(d);
+        std::array<uint8_t,8> indices{0,0,1,0,2,0,0xff,0xff};
+        std::array<uint8_t,160> vertex{};
+        std::array<uint8_t,20> constants{};
+        std::vector<Snapshot> memory{{0x70000,indices},{0x80000,vertex}};
+        for (Word i=1; i<5; ++i) memory.push_back({0x80000+4096*i,constants});
+        auto direct = [&] { return indexed_mesh_direct(d,users.words,memory); };
+        const auto bound = direct();
+        check(bound.views[0].size()==8 && bound.views[0].data()==indices.data() &&
+              bound.views[1].size()==160 && bound.views[5].size()==16);
+        auto reject = [&](std::string_view reason) {
+            try { (void)direct(); check(false); }
+            catch (const Error& e) { check(reason==e.reason); }
+        };
+        indices[4]=3; // guest base vertex is 17
+        reject("invalid_mesh_index");
+        indices[4]=2;
+        memory[0].data = std::span(indices).first(6);
+        reject("missing_range");
+        memory[0].data = indices;
+        users.words[15] = 0x4022c;
+        reject("invalid_mesh_direct_descriptor");
+        users.words[15] = 0x4dfac;
+        users.words[14] = UINT32_MAX;
+        reject("invalid_mesh_buffer_extent");
+    }
     const auto list = indexed_mesh_plan(step());
     check(list.inputPrimitive == 4 && list.primitivesPerGroup == 4 && list.verticesPerGroup == 12 &&
           list.threadsPerGroup == 96 && list.provokingVertex == 0);

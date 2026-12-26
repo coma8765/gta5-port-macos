@@ -7,9 +7,46 @@
 
 namespace ps5::gpu {
 struct IndexedMeshResources {
-    std::array<std::span<const uint8_t>,4> buffers{};
+    std::vector<std::span<const uint8_t>> buffers;
     std::vector<Snapshot> physical;
 };
+
+// Direct indexed triangle list with a packed RG32_FLOAT vertex stream,
+// four scalar Float4 views, and two indirect user pointers. Preserve raw
+// (unrebased) indices for the mesh stage. Only the bounds proof adds base.
+struct IndexedMeshDirect {
+    std::array<std::span<const uint8_t>,6> views;
+    size_t remaining{max_compiled_draw_bytes};
+};
+
+inline IndexedMeshDirect indexed_mesh_direct(const IndexedDrawStep& draw,
+        std::span<const Word> merged, std::span<const Snapshot> memory) {
+    const auto& p = draw.indices;
+    const auto descriptor = indexed_mesh_index_descriptor(p);
+    const auto base = register_value(draw.registers,0xc24a);
+    if (!base || merged.size()!=32 || !std::ranges::equal(descriptor,merged.subspan(4,4)))
+        throw Error{"invalid_mesh_users",p.draw_offset};
+    IndexedMeshDirect out;
+    auto reserve = [&](Address a, uint64_t n) {
+        if (!a || !n || n>out.remaining)
+            throw Error{"invalid_mesh_buffer_extent",p.draw_offset,a,n};
+        check_resource_range(a,n);
+        out.remaining -= n;
+        return resource_range(a,n,memory);
+    };
+    out.views[0] = reserve(p.address,descriptor[2]);
+    for (size_t i=1; i<out.views.size(); ++i) {
+        const auto v = merged.subspan(4+4*i,4);
+        const Address a = v[0] | (Address(v[1] & 65535)<<32);
+        const Word stride = v[1] >> 16;
+        if (a%4 || stride!=(i==1 ? 8u : 16u) || v[3]!=(i==1 ? 0x4022cu : 0x4dfacu))
+            throw Error{"invalid_mesh_direct_descriptor",p.draw_offset};
+        out.views[i] = reserve(a,uint64_t(stride)*v[2]);
+    }
+    for (auto i : effective_indices(out.views[0].first(p.bytes),p.width,*base))
+        if (i>=merged[10]) throw Error{"invalid_mesh_index",p.draw_offset};
+    return out;
+}
 
 // The caller binds the exact registered instructions and authenticates the
 // compiled artifact. All returned views borrow the immutable draw snapshots.
@@ -33,6 +70,7 @@ inline IndexedMeshResources indexed_mesh_resources(const CompiledModule& module,
             module.guest_entry == ((Address(*hi & 255) << 40) | (Address(*lo) << 8)),
             "indexed_stage_entry_mismatch");
 
+    require(draw.indices.automatic,"unsupported_indexed_mesh_bindings");
     // Four disabled system dwords, a direct untyped buffer and two raw
     // pointers. All four packed byte offsets are zero for direct views.
     const auto users = merged_mesh_users(draw);
@@ -79,6 +117,7 @@ inline IndexedMeshResources indexed_mesh_resources(const CompiledModule& module,
     const Address direct = u[8] | (Address(u[9] & 65535) << 32);
     require(direct && !(direct%4),"invalid_mesh_pointer");
     IndexedMeshResources result;
+    result.buffers.resize(4);
     result.buffers[1] = resource_range(direct,32,memory);
     const Address table = pointer(12), selectors = pointer(14);
     const auto& flat = module.bindings[3].guest_descriptor;
