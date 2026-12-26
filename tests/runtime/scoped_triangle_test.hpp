@@ -64,9 +64,28 @@ void test_scoped_triangle() {
             for (uint32_t x=0;x<size;++x)
                 if (extent==3 || x+y+1<size)
                     std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),&triangle.rgba,4);
+        std::vector<uint8_t> first_pass;
+        raster_scoped_triangle(triangle,surface,first_pass,guest);
+        check(first_pass==expected);
         raster_scoped_triangle(triangle,surface,guest);
         check(guest==expected); // includes tile padding and uncovered texels
     };
+    // Nonuniform originals expose accidental padding, tile or row swaps.
+    for (float extent : {-1.f, 1.f, 3.f}) {
+        const auto wide = gpu::rgba_tiles(0x800000,385,259);
+        std::vector<uint8_t> original(wide.size), first_pass;
+        for (size_t i=0;i<original.size();++i) original[i]=uint8_t((i>>16) ^ i);
+        auto reference = original;
+        ScopedChainTriangle triangle{{{{-1,1,0,1},{extent,1,0,1},{-1,-extent,0,1}}},0x11223344};
+        raster_scoped_triangle(triangle,wide,reference);
+        raster_scoped_triangle(triangle,wide,first_pass,original);
+        check(first_pass==reference);
+        triangle.position[1][0]=1;
+        triangle.rgba=0xaabbccdd;
+        raster_scoped_triangle(triangle,wide,reference);
+        raster_scoped_triangle(triangle,wide,first_pass);
+        check(first_pass==reference);
+    }
     // Complementary triangles sharing a diagonal through pixel centers.
     // Draw in both orders to detect double hits, cracks and padding writes.
     auto shared_edge = [&](bool reverse) {

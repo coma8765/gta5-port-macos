@@ -283,7 +283,42 @@ int main() try {
         journal.stage_chain_surface(image, block);
         fails("scoped_draw_read_after_write", [&] { journal.protect_draw_input(image+tile-4,8); });
     }
-    for (unsigned owned : {0u,1u,2u}) {
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.capture_chain_surface(image, tile);
+        fails("incomplete_scoped_attachment", [&] { journal.commit(); });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.capture_chain_surface(image, tile);
+        fails("invalid_scoped_attachment", [&] {
+            journal.stage_owned_chain_surface(image,std::vector<uint8_t>(2*tile));
+        });
+    }
+    {
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.capture_chain_surface(image, tile);
+        journal.protect_draw_input(image+tile-4,8);
+        fails("scoped_write_input_alias", [&] {
+            journal.stage_owned_chain_surface(image,std::vector<uint8_t>(tile));
+        });
+    }
+    {
+        // A mutation between capture and staging must not become the new
+        // baseline, even if only the last padding byte changed.
+        ScopedWriteSet journal(*engine, mappings, capture, descriptor);
+        journal.stage(label,block.first(8));
+        auto before=journal.capture_chain_surface(image,tile);
+        engine->write(image+tile-1,std::array<uint8_t,1>{0xa5});
+        check(before.back()==0);
+        journal.stage_owned_chain_surface(image,std::vector<uint8_t>(tile,0x37));
+        fails("stale_scoped_write_target", [&] { journal.commit(); });
+        std::vector<uint8_t> observed(tile);
+        engine->read(image,observed);
+        check(observed.front()==0 && observed.back()==0xa5);
+        engine->write(image+tile-1,std::array<uint8_t,1>{0});
+    }
+    for (unsigned owned : {0u,1u,2u,3u}) {
         InterruptedCommit interrupted(*engine);
         ScopedWriteSet journal(interrupted, mappings, capture, descriptor);
         std::vector<uint8_t> before(2*tile), after(before.size());
@@ -291,7 +326,8 @@ int main() try {
         journal.stage(label, block.first(8));
         for (unsigned i=1; i<=2; ++i) {
             const auto target=image+(i-1)*tile;
-            if (owned==i) journal.stage_owned_chain_surface(target,std::vector<uint8_t>(tile,0x37));
+            if (owned==3) journal.capture_chain_surface(target,tile);
+            if (owned==i || owned==3) journal.stage_owned_chain_surface(target,std::vector<uint8_t>(tile,0x37));
             else journal.stage_chain_surface(target,block);
         }
         check(journal.size()==3 && journal.bytes()==2*tile+8);
