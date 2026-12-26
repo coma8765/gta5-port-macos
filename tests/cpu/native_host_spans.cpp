@@ -1,0 +1,211 @@
+#include <ps5/cpu.hpp>
+#include <bit>
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+#include <vector>
+
+#ifdef PS5_ARM_NATIVE_READ_STATS
+namespace ps5::cpu {
+uint64_t host_span_hits_for_test(const Engine&);
+uint64_t host_span_writes_for_test(const Engine&);
+}
+#endif
+
+namespace {
+using namespace ps5::cpu;
+using Word = std::array<uint8_t,8>;
+constexpr uint64_t unit = 16384, low = 0x804000, base = low + (1ull << 32);
+constexpr uint64_t mid = base + unit, end = mid + unit, tail = end + unit;
+constexpr uint64_t code = 0xa00000;
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+// Compare fresh real FEX engines. Neither path can satisfy this fixture by
+// bypassing the checked memory service interface or caching the packet bytes.
+std::vector<uint8_t> trial(bool native, bool pages, bool spans) {
+    using enum CopyResult;
+    check(!setenv("PS5_EXPERIMENT_ARM_HOST_SPANS",spans ? "1" : "0",1),"span setting");
+    auto e = fexcore();
+    enable_native_instruction_guard(*e);
+    check(arm_native_active(*e) == native,"native setting");
+    auto& mem = e->memory();
+    std::vector<uint8_t> observed;
+    auto snapshot = [&](uint64_t addr, size_t size) {
+        auto offset = observed.size();
+        observed.resize(offset+size);
+        check(mem.read(addr,std::span(observed).subspan(offset)) == ok,"snapshot");
+    };
+    auto put = [&](uint64_t addr, uint64_t value) {
+        check(mem.write(addr,std::bit_cast<Word>(value)) == ok,"store");
+    };
+    auto get = [&](uint64_t addr) {
+        Word value{};
+        check(mem.read(addr,value) == ok,"load");
+        return std::bit_cast<uint64_t>(value);
+    };
+    auto denied = [&](uint64_t addr, CopyResult why) {
+        constexpr Word keep{1,2,3,4,5,6,7,8};
+        auto dst = keep;
+        check(mem.read(addr,dst) == why && dst == keep,"partial read on denial");
+        check(mem.write(addr,keep) == why && mem.fill(addr,42,8) == why,"partial grant");
+    };
+    auto hits = [&] { return host_span_hits_for_test(*e); };
+    auto writes = [&] { return host_span_writes_for_test(*e); };
+    auto store = [&](bool eligible, auto op) {
+        const auto before = writes();
+        op();
+        check(writes()==before+unsigned(eligible && native && spans),"wrong direct store route");
+    };
+    auto repeat = [&](auto op) {
+        op();
+        auto count = hits();
+        op();
+        check((hits() > count) == (native && spans),"wrong permission cache activation");
+    };
+
+    e->map(base,3*unit,6);
+    e->map(low,unit,4); // Same low 32 bits, different allocation and permission.
+    e->map_tail(tail,11);
+    e->map(code,4096,5);
+    e->map(code+4096,4096,1);
+    e->map(code+8192,4096,7);
+    repeat([&] { store(true,[&] { put(mid,17); }); });
+    repeat([&] { check(get(mid)==17,"CPU data"); });
+    check(!e->gpu_readable(base,8) && !e->gpu_writable(mid,8),"CPU-only visible");
+    check(mem.write(low,Word{}) == protected_access && get(low)==0,"truncated address");
+    const GpuWriteRange cpu_only{mid,8};
+    check(!e->defer_gpu_writes({&cpu_only,1},[] {}),"accepted CPU-only fence");
+    // A same-flags change promotes only the middle third to GPU visibility.
+    e->protect_data(mid,unit,6);
+    repeat([&] { check(e->gpu_readable(mid,unit),"GPU read"); });
+    repeat([&] { check(e->gpu_writable(end-8,8),"GPU write"); });
+    check(!e->gpu_readable(mid-1,2) && !e->gpu_writable(end-1,2),"GPU fragment leak");
+    put(mid-4,0x123456789abcdef0ull);
+    e->protect_data(mid,unit,4);
+    check(e->gpu_readable(mid,8) && !e->gpu_writable(mid,8),"stale GPU write");
+    check(mem.write(mid-4,Word{}) == protected_access &&
+          mem.fill(mid-4,0,8) == protected_access && get(mid-4)==0x123456789abcdef0ull,
+          "denied crossing changed prefix");
+    store(false,[&] { e->write(mid,std::bit_cast<Word>(uint64_t{23})); });
+    check(get(mid)==23 && mem.write(mid,Word{}) == protected_access,"privileged write granted guest");
+    snapshot(base,3*unit);
+
+    // Valid bytes in a hooked tail do not authorize the rest of its host page.
+    store(false,[&] { put(tail+3,31); });
+    denied(tail+4,unmapped);
+    check(get(tail+3)==31 && !e->gpu_readable(tail,1),"tail overwrite");
+    denied(code+4096,protected_access);
+    store(false,[&] { put(code+8192,37); });
+    check(get(code+8192)==37,"writable executable fallback");
+    denied(UINT64_MAX-3,overflow);
+    check(mem.read(UINT64_MAX,{})==ok && mem.write(UINT64_MAX,{})==ok &&
+          mem.fill(UINT64_MAX,1,0)==ok && !e->gpu_readable(mid,0) &&
+          !e->gpu_writable(UINT64_MAX-3,8),"empty or wrapped access");
+
+    e->protect_data(base,3*unit,6);
+    const GpuWriteRange range{mid,8};
+    unsigned joins = 0;
+    check(e->defer_gpu_writes({&range,1},[&] {
+        ++joins;
+        check(e->gpu_writable(base,3*unit) && get(mid)==23,"retirement before unmap");
+    }),"unmap fence");
+    e->unmap_data(mid,unit);
+    check(joins==1 && e->gpu_writable(base,unit) && e->gpu_writable(end,unit) &&
+          !e->gpu_readable(mid,1),"unmap visibility");
+    denied(mid,unmapped);
+    denied(mid-4,unmapped);
+    e->map(mid,unit,4);
+    check(get(mid)==0 && mem.write(mid,Word{})==protected_access &&
+          !e->gpu_readable(mid,1),"remap kept old data or grants");
+    e->protect_data(base,3*unit,6);
+    store(false,[&] { put(mid-4,0xdeadbeef); });
+    check(get(mid-4)==0xdeadbeef,"joined permission across allocations");
+
+    // Growing packets repeatedly alias the earlier count and payload.
+    for (unsigned words = 1; words <= 68; ++words) {
+        put(base+8*words,words*31);
+        put(base,words);
+        snapshot(base,8*(words+1));
+        check(get(base)==words && get(base+8*words)==words*31,"stale packet");
+    }
+    put(mid,41);
+    e->write(code,std::array<uint8_t,4>{0x48,0x8b,7,0xcc}); // mov rax,[rdi]; int3
+    const auto owner = e->create({.rip=code,.rdi=mid});
+    const GpuWriteRange ticket{mid,8,42};
+    check(e->defer_gpu_writes({&ticket,1},[&] {
+        ++joins;
+        check(get(mid)==41,"provisional ticket leaked");
+        put(mid,43);
+    }),"deferred ticket");
+    auto poll = [&] {
+        const auto limit = std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        auto result = e->run(owner,64,limit);
+        check(result.reason==Reason::service,"ticket dispatch");
+        return result.state.rax;
+    };
+    check(poll()==42 && joins==1,"guest ticket");
+    store(false,[&] { put(mid+8,44); }); // Disjoint, but still on the ticket page.
+    store(pages,[&] { put(end,45); });
+    check(get(mid+8)==44 && get(end)==45 && joins==1,"adjacent host access drained ticket");
+    check(get(mid)==43 && joins==2,"missed host ticket hazard");
+    e->finish_gpu_writes();
+    check(joins==2,"duplicate publication");
+    store(false,[&] { e->write(code,std::array<uint8_t,6>{0xb8,51,0,0,0,0xcc}); });
+    e->reset_thread(owner,{.rip=code,.rdi=mid});
+    check(poll()==51 && mem.write(code,Word{})==protected_access,"stale executable translation");
+
+    check(e->defer_gpu_writes({&range,1},[&] {
+        ++joins;
+        check(get(mid)==43,"host store ran before publication");
+        put(mid,58);
+    }),"store fence");
+    put(mid+4,59);
+    check(joins==3 && get(mid)==((uint64_t{59}<<32)|58),"partial store publication order");
+    check(e->defer_gpu_writes({&range,1},[&] {
+        ++joins;
+        put(mid,61);
+        e->protect_data(mid,unit,4);
+    }),"fill fence");
+    check(mem.fill(base,99,unit+8)==protected_access && joins==4 &&
+          get(base)==68 && get(mid)==61,"fill failed to revalidate after publication");
+    snapshot(base,3*unit+11);
+
+    const GpuWriteRange poisoned{base,8};
+    check(e->defer_gpu_writes({&poisoned,1},[&] {
+        ++joins;
+        throw std::runtime_error("failed publication");
+    }),"failure fence");
+    auto fails = [](auto op) {
+        try { op(); }
+        catch (const std::runtime_error& ex) {
+            if (std::string_view(ex.what())=="failed publication") return;
+            throw;
+        }
+        throw std::runtime_error("publication failure hidden");
+    };
+    fails([&] { (void)get(base); });
+    fails([&] { put(end,0); });
+    fails([&] { (void)get(mid); });
+    fails([&] { e->finish_gpu_writes(); });
+    check(joins==5 && (hits()!=0)==(native && spans) && (writes()!=0)==(native && spans),
+          "sticky failure or disabled hits");
+    return observed;
+}
+}
+
+int main(int argc, char** argv) try {
+    check(argc==2,"missing mode");
+    const std::string_view mode = argv[1];
+    check(mode=="native" || mode=="no_native" || mode=="no_pages","invalid mode");
+    const bool native = mode!="no_native";
+    check(!setenv("PS5_EXPERIMENT_ARM_NATIVE",native ? "1" : "0",1) &&
+          !setenv("PS5_FEX_GPU_PAGES",mode=="no_pages" ? "0" : "1",1),"environment");
+    const auto reference = trial(native,mode!="no_pages",false);
+    check(reference == trial(native,mode!="no_pages",true),"host span byte mismatch");
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"native_host_spans: %s\n",e.what());
+    return 1;
+}
