@@ -15,21 +15,26 @@ std::array<Word,3> indexed_mesh_abi(NSDictionary* abi, const IndexedDrawStep& dr
         local[0] != plan.threadsPerGroup/(wave32 ? 1 : 2))
         fail("invalid_mesh_stage_abi");
     // Metal slots 1..count mirror the CPU-validated guest buffer array.
-    // Reserve three more for BDA pages, faults and the SRT before slot 30.
+    // After those come BDA pages, faults, flattened SRT and (when
+    // spilling) ShaderData. Slot 30 remains the byte size table.
     const auto count = vs.mesh.buffers.size();
-    if (!count || count > 26) fail("invalid_mesh_resource_count");
+    const bool spill = !draw.indices.automatic;
+    const Word last_binding = spill ? 62 : 61;
+    const size_t resources = spill ? 5 : 4;
+    if (count != (spill ? 13u : 4u) || vs.input.module.bindings.size()!=resources)
+        fail("invalid_mesh_resource_count");
     std::set<Word> seen;
-    for (id item in array(abi[@"resources"],4)) {
+    for (id item in array(abi[@"resources"],resources)) {
         auto r = object(item);
         const Word slot = word(r[@"binding"]);
-        if ((slot && (slot<59 || slot>61)) || !seen.insert(slot).second ||
+        if ((slot && (slot<59 || slot>last_binding)) || !seen.insert(slot).second ||
             word(r[@"set"]) || ![@"storage_buffer" isEqual:r[@"type"]] ||
             word(r[@"metal_index"]) != (slot ? count+1+(slot-59) : 1) ||
             word(r[@"count"]) != (slot ? 1 : count) ||
             boolean(r[@"needs_byte_size"]) != (slot==0 || slot==59))
             fail("invalid_mesh_resource_abi");
     }
-    if (seen.size()!=4) fail("missing_mesh_resource_abi");
+    if (seen.size()!=resources) fail("missing_mesh_resource_abi");
     return {local[0],local[1],local[2]};
 }
 
@@ -56,7 +61,7 @@ struct MeshAddressTable {
             if (!std::ranges::equal(raw,vs.mesh.buffers[0])) fail("mesh_index_mismatch");
         }
         const auto table_index = vs.mesh.buffers.size()+1;
-        std::array<Word,28> sizes{};
+        std::array<Word,15> sizes{};
         auto push = vs.bindings.push;
         std::memcpy(push.data()+grid.push_offset,grid.push.data(),sizeof(grid.push));
         [encoder setMeshBytes:push.data() length:push.size() atIndex:0];
@@ -66,11 +71,17 @@ struct MeshAddressTable {
             backing.push_back(b);
             return b;
         };
+        const auto& bindings = vs.input.module.bindings;
+        const auto descriptors = std::span(bindings.front().guest_descriptor);
+        if (descriptors.size()!=4*vs.mesh.buffers.size()) fail("invalid_mesh_descriptor_count");
         for (size_t i=0;i<vs.mesh.buffers.size();++i) {
             const auto bytes = vs.mesh.buffers[i];
-            // Automatic draws have no index stream. Bind an inert slot with
-            // a zero logical size for the compiler's disabled index branch.
-            if (bytes.empty() != (i==0 && packet.automatic) || bytes.size()>max_submission_bytes)
+            // The CPU resolver proves inactivity. Only a disabled automatic
+            // index or null selected V# can use a zero-length Metal slot.
+            const bool inert = packet.automatic ? i==0 :
+                (i==4 || i==5 || i==7 || i==9) &&
+                std::ranges::all_of(descriptors.subspan(4*i,4),[](Word v){ return !v; });
+            if (bytes.empty() != inert || bytes.size()>max_submission_bytes)
                 fail("mesh_buffer_extent");
             const Word unused = 0;
             auto b = !bytes.empty() ? buffer(bytes.data(),bytes.size()) : buffer(&unused,sizeof(unused));
@@ -98,13 +109,20 @@ struct MeshAddressTable {
         auto pages = buffer(table.data(),table.size());
         const std::array<Word,10> zero{};
         fault = buffer(zero.data(),sizeof(zero));
-        const auto& bindings = vs.input.module.bindings;
         const auto flat = std::ranges::find(bindings,CompiledBindingRole::flattened_srt,&CompiledBinding::role);
-        if (flat==bindings.end() || flat->guest_descriptor.size()!=2) fail("mesh_missing_srt");
-        auto srt = buffer(flat->guest_descriptor.data(),2*sizeof(Word));
+        if (flat==bindings.end() || flat->guest_descriptor.size()!=(packet.automatic ? 2u : 16u))
+            fail("mesh_missing_srt");
+        auto srt = buffer(flat->guest_descriptor.data(),flat->guest_descriptor.size()*sizeof(Word));
         [encoder setMeshBuffer:pages offset:0 atIndex:table_index];
         [encoder setMeshBuffer:fault offset:0 atIndex:table_index+1];
         [encoder setMeshBuffer:srt offset:0 atIndex:table_index+2];
+        if (!packet.automatic) {
+            const auto& data = bindings.back();
+            if (data.role!=CompiledBindingRole::shader_data || data.binding!=62 ||
+                data.guest_descriptor.size()!=34) fail("mesh_missing_shader_data");
+            auto payload = buffer(data.guest_descriptor.data(),data.guest_descriptor.size()*sizeof(Word));
+            [encoder setMeshBuffer:payload offset:0 atIndex:table_index+3];
+        }
         [encoder setMeshBytes:sizes.data() length:(table_index+1)*sizeof(Word) atIndex:30];
     }
     void verify() const {
