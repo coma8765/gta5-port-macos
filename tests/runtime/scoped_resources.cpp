@@ -1600,6 +1600,53 @@ int main() try {
         };
         observe_dense(mixed_registry,5,false);
         observe_dense(mixed_registry,6,false);
+        // A single selected R16_FLOAT level still depends on the whole
+        // tiled chain. Keep its base, shared tail and last byte observable.
+        constexpr uint32_t chain = base + (32u << 20), bytes = 171u << 16;
+        write(slot,uint64_t(chain));
+        check(!mappings.map(*engine,{.rdi=slot,.rsi=bytes,.rdx=0x32,.rcx=0x10,
+                                     .r8=32u<<20},all,all));
+        write(slot,uint64_t(base));
+        write(chain+0x500,uint8_t{0x31}); // L10
+        write(chain+0x2b0000,uint8_t{0x82}); // L0
+        write(chain+bytes-1,uint8_t{0x9d});
+        auto observe_r16 = [&](const auto& registered, bool direct_slot) {
+            const unsigned words = direct_slot ? 16 : 6;
+            auto capture_level = [&](unsigned count, uint32_t at, uint32_t max_mip) {
+                const std::array<uint32_t,8> view{at>>8,0xc0d00000,0x1ffc1ff,
+                    direct_slot ? 0x90900204u : 0x909aa204u,0,max_mip,0,0};
+                auto table = original_extended;
+                if (!direct_slot) std::ranges::copy(view,table.begin());
+                write(eud,table);
+                second = make({0xc0027602,0x20c,pc>>8,0, 0xc0017602,0x213,count<<1,
+                               0xc0027602,0x244,eud,0});
+                auto& packets = second.commands.words;
+                if (direct_slot) {
+                    packets.insert(packets.end(),{0xc0087602,0x248});
+                    packets.insert(packets.end(),view.begin(),view.end());
+                }
+                packets.insert(packets.end(),{0xc0031502,1,1,1,0x41});
+                auto result = capture_resources(*engine,mappings,second,registered);
+                if (count>=6) exact(eud,table);
+                else check(!present(eud));
+                return result;
+            };
+            auto short_bank = capture_level(words-1,chain,0x7000a0);
+            check(short_bank.overflow.empty() && short_bank.missing.empty());
+            auto malformed = capture_level(words,chain,0x700090);
+            check(malformed.overflow.empty() && malformed.missing.size()==1 &&
+                  malformed.missing.front().address==chain && malformed.missing.front().bytes==4);
+            // A readable tail alone does not prove a complete backing.
+            auto partial = capture_level(words,chain+65536,0x7000a0);
+            check(partial.overflow.empty() && partial.missing.size()==1 &&
+                  partial.missing.front().address==chain+65536 && partial.missing.front().bytes==bytes);
+            auto full = capture_level(words,chain,0x7000a0);
+            check(full.missing.empty() && full.overflow.size()==1 && !present(chain));
+            const auto& image = full.overflow.front();
+            check(image.address==chain && image.bytes.size()==bytes &&
+                  image.bytes[0x500]==0x31 && image.bytes[0x2b0000]==0x82 && image.bytes.back()==0x9d);
+        };
+        observe_r16(mixed_registry,false);
         put(shader,images,uint16_t{8});
         write(ph,shader);
         write(eud,original_extended);
@@ -1607,6 +1654,7 @@ int main() try {
         check(!direct_registry.create(engine->memory(),slot+32,ph,pc,[](auto...) { return true; }));
         observe_dense(direct_registry,15,true);
         observe_dense(direct_registry,16,true);
+        observe_r16(direct_registry,true);
     }
     std::array<uint8_t, 8> actual{};
     engine->read(label, actual);
