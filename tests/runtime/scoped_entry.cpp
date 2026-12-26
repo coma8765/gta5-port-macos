@@ -230,8 +230,21 @@ void scoped_defaults() {
     guest->write(mode, std::array<uint8_t, 2>{1, 0x55});
     check(!agc.trinity(memory, mode) && read(mode, uint16_t{}) == 0x5500, "AGC v7 Trinity output");
     rejects("invalid_agc_setup", [&] { agc.get(*guest, 13, true); });
-    rejects("agc_state_unreadable", [&] { agc.initialize(memory, 0, 13); });
-    rejects("unsupported_agc_state", [&] { agc.initialize(memory, state, 13); });
+    // Commands.cpp:1346-55 also exercises the legacy v13 entry with
+    // 0x12345678 in an ignored word. It must not depend on guest readability.
+    constexpr auto last_word = state + 28;
+    guest->write(last_word, std::bit_cast<std::array<uint8_t, 4>>(uint32_t{0x12345678}));
+    for (auto ignored : std::array<uint64_t, 6>{0, 1, state, last_word, last_word + 1, UINT64_MAX}) {
+        ScopedAgc fresh;
+        rejects("unsupported_agc_version", [&] { fresh.initialize(memory, ignored, 0x10000000dULL); });
+        check(!fresh.initialized(), "rejected version initialized AGC");
+        check(!fresh.initialize(memory, ignored, 13) && fresh.initialized() &&
+              fresh.get(*guest, 13, false) == Defaults::public_base &&
+              fresh.get(*guest, 13, true) == Defaults::internal_base,
+              "AGC v13 inspected ignored argument");
+        rejects("invalid_agc_setup", [&] { fresh.get(*guest, 7, false); });
+    }
+    check(read(last_word, uint32_t{}) == 0x12345678, "AGC v13 mutated ignored word");
     rejects("invalid_agc_setup", [&] { agc.get(*guest, 13, false); });
 
     // Independent samples from AnyPS5 7251c7a8 Command/include/RegisterDefaultsData.hpp.
