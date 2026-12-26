@@ -279,10 +279,11 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 protected:
     bool checked_gpu_pages{};
 #ifdef PS5_ARM_NATIVE_HEADER
-    bool use_hosts{};
+    bool use_hosts{}, direct_host_writes{};
     uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_reads{}, deferred_text_reads{}, backend_reads{};
+    uint64_t shared_writes{}, shared_write_bytes{}, backend_writes{};
 #endif
 #endif
     FexExecutor* executor{};
@@ -1111,6 +1112,26 @@ public:
 #endif
         }
         checked.invalidate_write(address, bytes.size());
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+        // Keep initial loading on the backend. Synchronization above can
+        // publish GPU resources and change the mapping, so resolve only now.
+        // A full-width RW grant excludes code, tails and allocation crossings.
+        constexpr uint64_t limit = uint64_t{1} << 47;
+        if (direct_host_writes && !threads.empty() && !retire &&
+            address < limit && bytes.size() <= limit - address) {
+            if (auto* dst = shared_memory->lookup(address, bytes.size(), 6)) {
+                std::memmove(dst, bytes.data(), bytes.size());
+#ifdef PS5_ARM_NATIVE_READ_STATS
+                ++shared_writes;
+                shared_write_bytes += bytes.size();
+#endif
+                return;
+            }
+        }
+#ifdef PS5_ARM_NATIVE_READ_STATS
+        if (use_hosts) ++backend_writes;
+#endif
+#endif
         check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
 
@@ -1767,6 +1788,9 @@ public:
             std::fprintf(stderr, "ARM_TEXT_READS frame=%llu hits=%llu deferred=%llu backend=%llu\n",
                          sequence, text_reads, deferred_text_reads, backend_reads);
             text_reads = deferred_text_reads = backend_reads = 0;
+            std::fprintf(stderr, "ARM_HOST_WRITES frame=%llu hits=%llu bytes=%llu backend=%llu\n",
+                         sequence, shared_writes, shared_write_bytes, backend_writes);
+            shared_writes = shared_write_bytes = backend_writes = 0;
         }
 #endif
         native.frame(sequence);
@@ -1780,6 +1804,8 @@ public:
 #ifdef PS5_ARM_NATIVE_HEADER
         const auto* experiment = std::getenv("PS5_EXPERIMENT_ARM_NATIVE");
         use_hosts = !aot && native.primary_execution() && experiment && std::string_view(experiment) == "1";
+        const auto* writes = std::getenv("PS5_EXPERIMENT_ARM_HOST_WRITES");
+        direct_host_writes = use_hosts && writes && std::string_view(writes) == "1";
 #endif
         const auto* gpu_pages = std::getenv("PS5_FEX_GPU_PAGES");
         checked_gpu_pages = native.primary_execution() && (!gpu_pages || std::string_view(gpu_pages) == "1");
@@ -1803,6 +1829,7 @@ public:
     arm_native::Stats thread_stats() const { return stats; }
 #ifdef PS5_ARM_NATIVE_READ_STATS
     uint64_t text_read_hits() const { return text_reads; }
+    uint64_t shared_write_hits() const { return shared_writes; }
 #endif
     bool arm_active() const { return use_hosts; }
     bool service_timing() const { return use_hosts && native.detailed_timing(); }
@@ -1915,6 +1942,9 @@ bool arm_native_active(const Engine& engine) {
 #ifdef PS5_ARM_NATIVE_READ_STATS
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
     return dynamic_cast<const FexEngine&>(engine).text_read_hits();
+}
+uint64_t shared_writes_for_test(const Engine& engine) {
+    return dynamic_cast<const FexEngine&>(engine).shared_write_hits();
 }
 #endif
 

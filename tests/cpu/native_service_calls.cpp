@@ -9,6 +9,7 @@
 #ifdef PS5_ARM_NATIVE_READ_STATS
 namespace ps5::cpu {
 uint64_t privileged_text_reads_for_test(const Engine&);
+uint64_t shared_writes_for_test(const Engine&);
 }
 #endif
 
@@ -83,6 +84,85 @@ void shared_reads(bool enabled) {
     check(!joins && get(ticket) == 13 && joins == 1,"host ticket publication");
     engine->finish_gpu_writes();
     check(joins == 1,"duplicate retirement");
+}
+
+void shared_writes(bool native, const char* option, bool enabled) {
+    using cpu::CopyResult;
+    using Word = std::array<uint8_t,8>;
+    setenv("PS5_EXPERIMENT_ARM_NATIVE", native ? "1" : "0", 1);
+    if (option) setenv("PS5_EXPERIMENT_ARM_HOST_WRITES",option,1);
+    else unsetenv("PS5_EXPERIMENT_ARM_HOST_WRITES");
+    auto engine = cpu::fexcore();
+    // Changing the option after creation cannot switch a live engine.
+    setenv("PS5_EXPERIMENT_ARM_HOST_WRITES",enabled ? "0" : "1",1);
+    cpu::enable_native_instruction_guard(*engine);
+    auto& memory = engine->memory();
+    constexpr uint64_t data = 0x784000, split = data+16384, next = split+16384;
+    constexpr uint64_t tail = next+4096, code = tail+4096, wx = code+4096;
+    engine->map(data,32768,6);
+    engine->map(next,4096,6);
+    engine->map_tail(tail,11);
+    engine->map(code,4096,5);
+    engine->map(wx,4096,7);
+    engine->protect_data(data,32768,6);
+    auto put = [&](uint64_t address, uint64_t value, [[maybe_unused]] unsigned hits) {
+#ifdef PS5_ARM_NATIVE_READ_STATS
+        const auto before = cpu::shared_writes_for_test(*engine);
+#endif
+        check(memory.write(address,std::bit_cast<Word>(value)) == CopyResult::ok,"host write");
+#ifdef PS5_ARM_NATIVE_READ_STATS
+        check(cpu::shared_writes_for_test(*engine) == before + (enabled ? hits : 0),"host write route");
+#endif
+        Word bytes{};
+        check(memory.read(address,bytes) == CopyResult::ok && std::bit_cast<uint64_t>(bytes) == value,
+              "host write visibility");
+    };
+    put(data,1,0);
+    engine->write(code,std::array<uint8_t,4>{0x48,0x8b,7,0xcc});
+    const auto id = engine->create({.rip=code,.rdi=data});
+    put(data+4093,2,1);
+    put(next-3,3,0);
+    put(tail+3,4,0);
+    put(wx,5,0);
+    put(split-4,6,1);
+    engine->protect_data(split,16384,4);
+    check(memory.write(split-4,Word{}) == CopyResult::protected_access,"partial write");
+    Word bytes{};
+    check(memory.read(split-4,bytes) == CopyResult::ok && std::bit_cast<uint64_t>(bytes) == 6,
+          "denied write changed prefix");
+#ifdef PS5_ARM_NATIVE_READ_STATS
+    const auto before = cpu::shared_writes_for_test(*engine);
+    engine->write(split,Word{1}); // Privileged writes may still use Unicorn.
+    check(cpu::shared_writes_for_test(*engine) == before,"stale writable grant");
+#endif
+    engine->protect_data(split,16384,6);
+    put(split-4,7,1);
+    check(memory.write(tail+4,Word{}) == CopyResult::unmapped,"partial tail");
+    check(memory.write(UINT64_MAX-3,Word{}) == CopyResult::overflow,"wrapped write");
+    check(memory.write(UINT64_MAX,{}) == CopyResult::ok,"empty write");
+    std::array<uint8_t,16384> resource{};
+    resource.back() = 17;
+    const cpu::GpuWriteRange fence{data,resource.size()};
+    unsigned joined = 0;
+    check(engine->defer_gpu_writes({&fence,1},[&] {
+        ++joined;
+        check(memory.write(data,resource) == CopyResult::ok,"resource publication");
+    }),"defer host write");
+    put(split,9,0);
+    check(!joined,"unrelated write retired GPU");
+    put(data,10,2); // Callback publication followed by the triggering host write.
+    check(joined == 1,"host write skipped retirement");
+    check(memory.read(split-8,bytes) == CopyResult::ok && bytes.back() == 17,"partial publication");
+    const auto exit = engine->run(id,64,std::chrono::steady_clock::now()+std::chrono::seconds(3));
+    check(exit.reason == cpu::Reason::service && exit.state.rax == 10,"guest saw stale host write");
+    check(engine->defer_gpu_writes({&fence,1},[] { throw std::runtime_error("failed publication"); }),
+          "defer write failure");
+    for (auto address : {data,split}) {
+        bool failed = false;
+        try { (void)memory.write(address,Word{}); }
+        catch (const std::runtime_error& e) { failed = std::string_view(e.what()) == "failed publication"; }
+        check(failed,"host write hid publication failure");
+    }
 }
 
 void privileged_reads(bool enabled) {
@@ -325,6 +405,11 @@ void test(bool enabled) {
 }
 
 int main() try {
+    shared_writes(false,"1",false);
+    shared_writes(true,nullptr,false);
+    shared_writes(true,"0",false);
+    shared_writes(true,"1",true);
+    setenv("PS5_EXPERIMENT_ARM_HOST_WRITES","1",1);
     shared_reads(false);
     shared_reads(true);
     privileged_reads(false);
