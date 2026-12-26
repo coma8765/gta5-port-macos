@@ -115,6 +115,30 @@ void queue_steps() {
     check(bind_indexed_program(resources, draw, Stage::pixel).entry == code + 0x4000);
     check(bind_indexed_program(resources, grid).entry == code + 0x8000);
     reject([&] { (void)bind_indexed_program(resources, draw, Stage::compute); }, "invalid_indexed_program_stage");
+    // A fused primitive carries two entry points in one allocation.
+    auto& h = resources.front();
+    h.bytes[92] = 4;
+    const Word gs = Word((code+256)>>8);
+    put(h,112,0x88); put(h,116,gs); put(h,120,0x89); put(h,124,high);
+    reject([&] { (void)bind_indexed_program(resources,draw,Stage::primitive); }, "invalid_fused_program_pair");
+    auto paired = [&](Word low, Word hi) {
+        std::vector<Word> commands{0xc0027600u,0x88u,low,hi};
+        commands.insert(commands.end(),words.begin(),words.end());
+        const auto q = CommandReducer{}.reduce_indexed({commands,{}},0x100000);
+        return bind_indexed_program(resources,std::get<IndexedDrawStep>(q.steps[0]),Stage::primitive);
+    };
+    check(paired(gs,high).entry == code);
+    reject([&] { (void)paired(gs+1,high); }, "invalid_fused_program_pair");
+    reject([&] { (void)paired(gs,high ^ flags); }, "invalid_fused_program_pair");
+    // Nonlocal geometry entries are independent stage state.
+    put(h,116,gs+16);
+    check(bind_indexed_program(resources,draw,Stage::primitive).entry == code);
+    put(h,116,gs);
+    // An earlier empty resource must never shadow the validated span.
+    const auto address = h.address;
+    resources.insert(resources.begin(),Resource{address,{}});
+    check(paired(gs,high).entry == code);
+    reject([&] { (void)paired(gs+1,high); }, "invalid_fused_program_pair");
     auto missing = grid;
     missing.registers = draw.registers;
     reject([&] { (void)bind_indexed_program(resources, missing); }, "missing_indexed_program_register");

@@ -3,6 +3,7 @@
 #include "gpu/buffer_view.hpp"
 #include "gpu/indexed_queue.hpp"
 #include "gpu/shader/program_sections.hpp"
+#include <algorithm>
 
 namespace ps5::gpu {
 enum class IndexedProgramStage : uint8_t { compute = 0, pixel = 1, primitive = 2 };
@@ -74,7 +75,29 @@ inline IndexedProgram from_registers(std::span<const Resource> resources, Indexe
     const auto reg = 0x2c00 + indexed_program_register(stage);
     const auto low = register_value(registers, reg), high = register_value(registers, reg + 1);
     if (!low || !high) throw Error{"missing_indexed_program_register", offset, 0, 0, "resource"};
-    return bind_indexed_program(resources, stage, *low, *high, offset);
+    const auto bound = bind_indexed_program(resources, stage, *low, *high, offset);
+    if (stage == IndexedProgramStage::primitive) {
+        // The export tool and Metal consumer also read standalone captures.
+        // A second relocated GS entry in this same allocation belongs to
+        // the same draw. Its presence alone does not select a shader stage.
+        const auto& header = *std::ranges::find_if(resources,[&](const Resource& r) {
+            return r.bytes.data() == bound.header.data() && r.bytes.size() == bound.header.size();
+        });
+        const auto sh = read_field(header,32,8) - header.address;
+        const auto count = header.bytes[92]; // sections already validated
+        for (size_t i=0; i+1<count; ++i) {
+            const auto pos = sh+8*i;
+            if (read_field(header,pos,4) != 0x88 || read_field(header,pos+8,4) != 0x89) continue;
+            const auto address = (read_field(header,pos+4,4)<<8) | (read_field(header,pos+12,1)<<40);
+            if (address < bound.code_address || address-bound.code_address >= bound.code.size()) continue;
+            const auto gs = register_value(registers,0x2c88);
+            const auto gs_hi = register_value(registers,0x2c89);
+            if (!gs || !gs_hi || !relocated_program(header,0x88,*gs,*gs_hi,Sections::indexed))
+                throw Error{"invalid_fused_program_pair",offset,address,0,"resource"};
+            break;
+        }
+    }
+    return bound;
 }
 }
 
