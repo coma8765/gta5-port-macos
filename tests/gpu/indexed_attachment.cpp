@@ -463,6 +463,33 @@ void dual_targets() {
     reject_output(bad,"invalid_dual_outputs");
 }
 
+void version_budget() {
+    IndexedVersionBudget budget;
+    constexpr size_t single = 128u << 20;
+    auto reject_charge = [&](size_t bytes) {
+        const auto before = budget.remaining;
+        try { budget.charge(bytes,27); }
+        catch (const Error& e) {
+            check(e.offset == 27 && std::string_view(e.reason) == "indexed_working_set_limit" &&
+                  budget.remaining == before);
+            return;
+        }
+        throw std::runtime_error("accepted invalid indexed version charge");
+    };
+    reject_charge(0);
+    reject_charge(single+1);
+    reject_charge(SIZE_MAX);
+    budget.charge(single,0);
+    auto projected = budget;
+    projected.charge(single,1);
+    check(projected.remaining == 0 && budget.remaining == single);
+    // Repeated updates consume the cumulative allowance independently.
+    for (unsigned i=0; i<15; ++i) budget.charge(8u<<20,i+1);
+    reject_charge((8u<<20)+1);
+    budget.charge(8u<<20,16);
+    reject_charge(1);
+}
+
 enum class Boundary { adjacent, changed, event, acquire };
 
 void grouping(Boundary boundary) {
@@ -515,6 +542,7 @@ void grouping(Boundary boundary) {
 }
 
 int main() {
+    version_budget();
     dense();
     packed();
     wide();

@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/indexed_segments.hpp"
 #include "gpu/indexed_grid_proof.hpp"
+#include "gpu/indexed_limits.hpp"
 
 #include "compiled_artifact.hpp"
 #include "indexed_grid.hpp"
@@ -17,6 +18,18 @@ struct IndexedExecution {
 
 using IndexedGridRenderer = std::function<std::vector<Resource>(
     const GridStep&, IndexedStreamPosition, std::span<const Snapshot>, IndexedGridHazards&, IndexedGridProof&)>;
+
+// Charge every staged version, including replacements. Only the final
+// version of each range is presented to the separate guest write journal.
+struct IndexedVersionBudget {
+    size_t remaining = 256u << 20;
+
+    void charge(size_t bytes, size_t offset) {
+        if (!bytes || bytes > indexed_range_payload_limit || bytes > remaining)
+            throw Error{"indexed_working_set_limit",offset};
+        remaining -= bytes;
+    }
+};
 
 // Synchronous, offscreen work only. All shader snapshots borrow the initial
 // submission. A new version becomes visible only after a global acquire.
@@ -135,11 +148,10 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             inspect_commands(words);
         }
     }
-    size_t budget = 128u << 20;
+    IndexedVersionBudget budget;
     auto stage = [&](Resource result, size_t offset) {
         const auto size = result.bytes.size();
-        if (!size || size > budget) throw Error{"indexed_working_set_limit",offset};
-        budget -= size;
+        budget.charge(size,offset);
         if (plan) plan->check_guard_write(result.address,size,offset);
         // The reducer already read all tables from the initial snapshots.
         for (const auto& table : tables) {
@@ -219,11 +231,10 @@ inline IndexedExecution execute_indexed_passes(const SubmissionCapture& input, c
             std::optional<IndexedMeshTargets> mesh;
             std::optional<IndexedDualTargets> dual;
             auto preflight = [&](const auto& targets) {
-                size_t remaining = budget;
+                auto projected = budget;
                 for (const auto& target : targets)
                     for (auto plane : {target.color,target.keys}) {
-                        if (plane.bytes > remaining) throw Error{"indexed_working_set_limit",offset};
-                        remaining -= plane.bytes;
+                        projected.charge(plane.bytes,offset);
                         if (plan) plan->check_guard_write(plane.address,plane.bytes,offset);
                     }
             };
