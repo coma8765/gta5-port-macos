@@ -135,7 +135,7 @@ def continuations(blocks):
     return targets
 
 
-def fuse(seq):
+def fuse(seq, stack_singles=False):
     """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
     # Track ordinary PUSH/POP changes algebraically. Close a group on
     # any explicit register use (even a read) or implicit clobber. REG
@@ -177,19 +177,20 @@ def fuse(seq):
             changed.discard(4)
         for reg in changed:
             active.pop(reg, None)
-    return [g for g in groups if len(g['uses']) >= 2]
+    return [g for g in groups if len(g['uses']) >= 2 or (stack_singles and g['base'] in (4, 5))]
 
 
 def bind(seq, resume):
     guards, operands = {}, {}
-    for g in fuse(seq):
+    for g in fuse(seq, stack_singles=True):
         j, disp, pos, _ = g['uses'][0]
         name = f'window{j}'
         lo, reg, write = g['start'], g['base'], int(g['write'])
         # Guest arithmetic is modulo 2^64. A successful full-width RAM
         # check proves each nonnegative offset fits in that same object.
         addr = f'regs[{reg}] + {literal(disp + lo - pos)}'
-        guards[j] = name, f"m.ram<{write}>({addr}, {g['end'] - lo})"
+        ram = f'stack_ram<{write}, {int(reg == 5)}>' if reg in (4, 5) else f'ram<{write}>'
+        guards[j] = name, f"m.{ram}({addr}, {g['end'] - lo})"
         for k, d, p, width in g['uses']:
             addr = f'regs[{reg}] + {literal(d)}'
             operands[k] = f'm.operand<{resume}>({addr}, {name}, {p-lo}, {width}, {write})'
