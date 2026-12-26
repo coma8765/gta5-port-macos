@@ -138,7 +138,7 @@ void varied_capture_options() {
               "unexpected varied capture parse result");
         if (valid)
             check(options.varied_capture && std::string_view(options.varied_capture) == "frame.ppm" &&
-                  !options.varied && !options.save, "lost independent varied capture");
+                  !options.varied && !options.save && !options.restored_display, "lost independent varied capture");
         return options;
     };
     constexpr auto capture = "--capture-varied-flip", save = "--checkpoint-save";
@@ -160,6 +160,31 @@ void varied_capture_options() {
     parse({capture, "frame.ppm", save, "next", "--checkpoint-before-import", "abcdefghijk"}, false);
     parse({capture, "frame.ppm", save, "next", "--checkpoint-after-exports", "1",
            "--shader-store", "/store", "--shader-requests", "/requests"}, false);
+}
+
+void restored_display_options() {
+    auto parse = [](std::vector<const char*> flags, bool valid) {
+        flags.insert(flags.begin(), 3, nullptr);
+        Checkpoints options;
+        check(options.parse(static_cast<int>(flags.size()), flags.data()) == valid,
+              "unexpected restored display parse result");
+        if (valid)
+            check(options.restored_display && std::string_view(options.restored_display) == "frame.ppm" &&
+                  options.load && !options.varied && !options.varied_capture && !options.save,
+                  "lost independent restored display capture");
+    };
+    constexpr auto capture = "--capture-restored-display", load = "--checkpoint-load";
+    parse({load, "previous", capture, "frame.ppm"}, true);
+    parse({capture, "frame.ppm", load, "previous", "--extended-mappings", "--shader-store", "/store"}, true);
+    parse({capture, "frame.ppm"}, false);
+    parse({load, "previous", capture}, false);
+    parse({load, "previous", capture, ""}, false);
+    parse({load, "previous", capture, "frame.ppm", "--checkpoint-save", "next", "--checkpoint-on-varied-flip"}, false);
+    parse({load, "previous", capture, "frame.ppm", "--pad-stdin"}, false);
+    parse({load, "previous", capture, "frame.ppm", "--checkpoint-observe-from", "1"}, false);
+    parse({load, "previous", capture, "frame.ppm", "--shader-store", "/store", "--shader-requests", "/requests"}, false);
+    for (auto other : {capture, "--capture-varied-flip", "--capture-submission", "--gpu-capture-dir"})
+        parse({load, "previous", capture, "frame.ppm", other, "output"}, false);
 }
 
 void scoped_flip_interval() {
@@ -561,6 +586,7 @@ int main() try {
     varied_flip_options();
     deadline_options();
     varied_capture_options();
+    restored_display_options();
     scoped_flip_interval();
     scoped_defaults();
     const auto objects = backing();

@@ -48,9 +48,10 @@ namespace {
 // Read the active guest allocation only after retirement. Intermediate
 // attachments and host presentation textures do not establish scanout.
 std::vector<uint8_t> read_scoped_flip(cpu::Engine& engine, const services::ScopedMap& mappings,
-                                      const ScopedVideo& video) {
+                                      const ScopedVideo& video, gpu::DisplayCapture mode) {
     const auto handle = video.blank_handle();
     const auto slot = video.active_slot();
+    if (slot == UINT32_MAX) throw std::runtime_error("no_active_display");
     video.validate_surface(engine, mappings, handle, slot);
     const auto& group = *video.registration(handle);
     const auto attr = std::bit_cast<std::array<uint32_t,20>>(group.attribute);
@@ -61,7 +62,7 @@ std::vector<uint8_t> read_scoped_flip(cpu::Engine& engine, const services::Scope
     gpu::Resource source{display.addresses[slot], std::vector<uint8_t>(display.allocation_size())};
     if (engine.memory().read(source.address, source.bytes) != cpu::CopyResult::ok)
         throw std::runtime_error("unreadable_indexed_display");
-    return gpu::indexed_varied_ppm(source, display.width, display.height);
+    return gpu::indexed_display_ppm(source, display.width, display.height, mode);
 }
 
 struct Progress {
@@ -364,6 +365,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     if (options.load) {
         transfer(true);
+        if (options.restored_display) {
+            // Inspect the restored allocation before a pending event or compute
+            // job can change it. No new flip has occurred in this invocation.
+            const auto ppm = read_scoped_flip(engine, mappings, video, gpu::DisplayCapture::snapshot);
+            gpu::save_capture(options.restored_display, ppm);
+            progress.saved = true;
+            return;
+        }
         if ((options.calls && options.calls < progress.calls) ||
             (options.submissions && options.submissions < progress.retired_submissions) ||
             (options.before_event && options.before_event <= progress.events))
@@ -1197,7 +1206,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (!init_trap && !progress.calls) initialized = true;
         ++progress.calls;
         if (presented && options.varied_capture) {
-            const auto ppm = read_scoped_flip(engine, mappings, video);
+            const auto ppm = read_scoped_flip(engine, mappings, video, gpu::DisplayCapture::varied_only);
             if (!ppm.empty()) {
                 gpu::save_capture(options.varied_capture, ppm);
                 progress.saved = true;
@@ -1213,7 +1222,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
                     services::Pad::Source input, Window* window) {
     if ((window && options.pad_stdin) || bool(input) != (options.pad_stdin || window) ||
-        (input && options.save)) return 2;
+        (input && options.save) || (options.restored_display && (!options.load || input))) return 2;
     Progress progress;
     progress.capture_path = options.capture;
     std::unique_ptr<cpu::Engine> engine;
@@ -1285,7 +1294,8 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted, con
         if (progress.stream) progress.stream->finish();
         progress.executed = engine->began_execution();
         if (options.observe) progress.report_trace();
-        progress.print(options.varied_capture ? "varied_flip_saved" : "checkpoint_saved");
+        progress.print(options.restored_display ? "restored_display_saved" :
+                       options.varied_capture ? "varied_flip_saved" : "checkpoint_saved");
         return 0;
     } catch (const gpu::Error& error) {
         progress.executed = engine && engine->began_execution();

@@ -229,8 +229,26 @@ color. This compares active BGRA8 pixels within each flip, ignoring alpha
 and allocation padding. It starts watching after restore. A hit is a
 candidate for visual review and does not imply a recognizable scene.
 
-For an image alone, use `--capture-varied-flip NEW_PPM` with an optional
-`--checkpoint-load FILE`. After each indexed flip, the scoped runner reads
+To inspect the exact active slot at a saved boundary, including a transient
+flip that may disappear on resume, run the following with the same mapping
+and shader-store options used to save the checkpoint.
+
+```sh
+build/ps5_live "$GAME" --execute-scoped --checkpoint-load "$STATE/flip.ps5state" \
+  --capture-restored-display "$NEW_PPM"
+```
+
+After validating the restore, the runner reads the registered tiled BGRA8
+surface before processing any pending guest work. It writes a private P6
+file at a new path even for uniform RGB and exits with
+`restored_display_saved`. A blank or absent active slot fails with
+`no_active_display`. No flip is retired. The cumulative execution and flip
+counters reflect the checkpoint and `varied_flip_detected` stays false.
+Use this option headlessly without pad input, observation, shader requests,
+checkpoint saving or other captures.
+
+For the next varied image after launch or restore, use
+`--capture-varied-flip NEW_PPM` with an optional `--checkpoint-load FILE`. After each indexed flip, the scoped runner reads
 the active registered tiled BGRA8 surface from committed guest memory.
 It skips uniform RGB, writes the first varied image as a private binary
 P6 file and exits with `varied_flip_saved`. At 3840×2160 the file takes

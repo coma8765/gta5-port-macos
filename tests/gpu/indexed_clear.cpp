@@ -342,7 +342,10 @@ void varied_ppm() {
             pixel[3] = uint8_t(y*3+x);
         }
     // Flat yellow with varying alpha and unrelated tile padding.
-    check(indexed_varied_ppm(surface,3,2).empty());
+    check(indexed_display_ppm(surface,3,2,DisplayCapture::varied_only).empty());
+    std::vector<uint8_t> uniform{'P','6','\n','3',' ','2','\n','2','5','5','\n'};
+    for (unsigned i = 0; i < 6; ++i) uniform.insert(uniform.end(), {255,255,0});
+    check(indexed_display_ppm(surface,3,2,DisplayCapture::snapshot) == uniform);
     surface.bytes[guest_surface_offset(layout,2,0)] = 17;
     surface.bytes[guest_surface_offset(layout,0,1)+1] = 10;
     surface.bytes[guest_surface_offset(layout,2,1)+2] = 128;
@@ -351,11 +354,14 @@ void varied_ppm() {
         'P','6','\n','3',' ','2','\n','2','5','5','\n',
         255,255,0, 255,255,0, 255,255,17,
         255,10,0, 255,255,0, 128,255,0};
-    check(indexed_varied_ppm(surface,3,2) == expected && surface == before);
+    check(indexed_display_ppm(surface,3,2,DisplayCapture::varied_only) == expected && surface == before);
+    check(indexed_display_ppm(surface,3,2,DisplayCapture::snapshot) == expected && surface == before);
     surface.bytes.pop_back();
-    try { (void)indexed_varied_ppm(surface,3,2); }
-    catch (const Error& e) { check(std::string_view(e.reason) == "indexed_display_extent"); return; }
-    throw std::runtime_error("short indexed scanout accepted");
+    for (auto mode : {DisplayCapture::varied_only, DisplayCapture::snapshot}) {
+        try { (void)indexed_display_ppm(surface,3,2,mode); }
+        catch (const Error& e) { check(std::string_view(e.reason) == "indexed_display_extent"); continue; }
+        throw std::runtime_error("short indexed scanout accepted");
+    }
 }
 
 enum class DisplayCase { adjacent, changed_target, split };

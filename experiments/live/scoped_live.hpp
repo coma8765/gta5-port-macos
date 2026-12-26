@@ -18,6 +18,7 @@ struct Checkpoints {
     bool extended_mappings{}, pad_stdin{};
     const char* shader_requests{};
     const char* varied_capture{};
+    const char* restored_display{};
     uint64_t exports{}; // Per invocation, unlike cumulative guest submissions.
 
     bool before_deadline{};
@@ -52,6 +53,7 @@ struct Checkpoints {
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-varied-flip" && !varied_capture) varied_capture = argv[i];
+            else if (flag == "--capture-restored-display" && !restored_display) restored_display = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
             else if (flag == "--checkpoint-before-import" && nid.empty() && arg.size() == 11) nid = arg;
             else {
@@ -70,6 +72,9 @@ struct Checkpoints {
         // External input cannot be serialized or replayed on a failure retry.
         if (pad_stdin && save) return false;
         if (varied_capture && (save || capture || gpu_directory)) return false;
+        // A restored display is read once before scheduling any guest work.
+        if (restored_display && (!load || save || capture || varied_capture || gpu_directory ||
+                                 shader_requests || pad_stdin || observe)) return false;
         if (exports && !shader_requests) return false;
         if (shader_requests) {
             if (!shader_store || failure || capture) return false;

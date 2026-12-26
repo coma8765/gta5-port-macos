@@ -5,8 +5,11 @@
 #include <vector>
 
 namespace ps5::gpu {
-inline std::vector<uint8_t> indexed_varied_ppm(const Resource& source, Word width, Word height) {
-    if (!read_indexed_display(source,width,height)) return {};
+enum class DisplayCapture { varied_only, snapshot };
+
+inline std::vector<uint8_t> indexed_display_ppm(const Resource& source, Word width, Word height,
+                                                DisplayCapture mode) {
+    if (!read_indexed_display(source,width,height) && mode == DisplayCapture::varied_only) return {};
     // Pack directly from the validated scanout without a second full BGRA image.
     const auto surface = rgba_tiles(source.address,width,height);
     const auto header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
